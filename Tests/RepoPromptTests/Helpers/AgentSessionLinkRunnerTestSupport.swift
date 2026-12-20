@@ -207,8 +207,6 @@ final class AgentSessionLinkRunnerHarness {
     /// view-model seam does. This lets adapter tests exercise required-claim refusal at the physical
     /// provider boundary without duplicating runner logic.
     var forcedAutoWakeID: UUID?
-    /// Fake exact-returned support at reservation and final provider handoff.
-    var routineQuietCheckIn = false
     /// Explicit opt-in for harness-backed overseer message proof and release (fail-closed by default).
     var allowsOverseerMessages = false
     private(set) var restoredDraftTexts: [String] = []
@@ -395,8 +393,7 @@ final class AgentSessionLinkRunnerHarness {
                             dispatchID: effectiveDispatchID,
                             epoch: harnessBox.promptEpoch,
                             inventory: harnessBox.inventory,
-                            passiveNotices: harnessBox.passiveNotices,
-                            routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil
+                            passiveNotices: harnessBox.passiveNotices
                         ) { request in
                             AgentSessionLinkPrompts.rendered(request)
                         }
@@ -446,13 +443,13 @@ final class AgentSessionLinkRunnerHarness {
                         proof: proof,
                         allowsOverseerMessages: allowMessages,
                         isOverseerMessageStillAuthorized: { _ in allowMessages },
-                        wakeClaimSupportsAdmission: { $0.passive != nil || $0.overseerMessage != nil || $0.routineQuietMode != nil },
+                        wakeClaimSupportsAdmission: { $0.passive != nil || $0.overseerMessage != nil },
                         current: {
                             guard let harnessBox else { return .nothingOwed }
                             let effectiveID = harnessBox.forcedAutoWakeID.map { AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0) } ?? dispatchID
                             return harnessBox.claimStore.claimOutcome(
                                 dispatchID: effectiveID, epoch: harnessBox.promptEpoch, inventory: harnessBox.inventory,
-                                passiveNotices: harnessBox.passiveNotices, routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil,
+                                passiveNotices: harnessBox.passiveNotices,
                                 render: AgentSessionLinkPrompts.rendered
                             )
                         },

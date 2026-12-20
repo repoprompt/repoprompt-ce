@@ -124,8 +124,6 @@ extension MCPHostRouteResources {
                     return try await host.executeHostAskUser(args, invocation: invocation)
                 case .agentSelf:
                     return try await host.executeHostSelf(args, invocation: invocation)
-                case .selfNoop:
-                    return await host.executeHostSelfNoop(args, invocation: invocation)
                 case .selfConfigureWake:
                     return try await host.executeHostSelfConfigureWake(args, invocation: invocation)
                 case .setStatus:
@@ -262,15 +260,6 @@ extension AgentSessionRuntimeHost {
               await ServerNetworkManager.shared.runPurpose(for: connectionID) == .agentModeRun,
               hostFileCommand(connection)?.identity == original.identity else { return nil }
         return original
-    }
-
-    func executeHostSelfNoop(_ args: [String: Value], invocation: ToolInvocationContext) async -> Value {
-        if let origin = AgentSelfMCPCallOrigin.current, let links = scope.linkExecution {
-            links.enterSelfNoopBody(origin: origin, invocationID: invocation.invocationID, argumentsAreEmpty: args.isEmpty)
-            let endpoint = await hostObserverEndpoint(invocation.metadata)
-            links.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocation.invocationID)
-        }
-        return AgentSelfNoopTool.acknowledgement
     }
 
     func executeHostSelfConfigureWake(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {

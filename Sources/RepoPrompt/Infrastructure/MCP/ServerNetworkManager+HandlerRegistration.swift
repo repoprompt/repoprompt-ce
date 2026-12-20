@@ -433,15 +433,6 @@ extension ServerNetworkManager {
                     throw catalogSampleRejected("retained_catalog", incarnation: incarnation, runID: completed.runID)
                 }
             }
-            // Follow-up crosses actors. A new list may have installed evidence while this
-            // response had no qualified commit of its own.
-            let actualSelfNoop = completed.result.tools.filter { $0.name == MCPWindowToolName.selfNoop }
-            if let runID = completed.runID, let observation = runCatalogObservationByRunID[runID],
-               observation.routeToken == completed.shapingRoute,
-               let observed = observation.returnedCatalog?[MCPWindowToolName.selfNoop], observed != actualSelfNoop
-            {
-                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
-            }
         }
         if let route = completed.shapingRoute {
             runCatalogListSuccessByConnectionID[incarnation.connectionID] = .init(socket: incarnation, runID: route.runID)

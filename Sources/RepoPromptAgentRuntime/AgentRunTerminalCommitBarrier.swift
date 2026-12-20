@@ -87,7 +87,6 @@ package final class AgentRunTerminalCommitBarrier {
         let supportsFollowUp: Bool
         let providerSuccessor: ProviderSuccessor?
         let notifyTurnComplete: Bool
-        let classifiesQuietCheckIn: Bool
         let terminalAnchor: TerminalAnchor
         let providerDrainGeneration: UInt64
         let providerBuffersAreDrained: () -> Bool
@@ -109,7 +108,6 @@ package final class AgentRunTerminalCommitBarrier {
             supportsFollowUp: Bool,
             providerSuccessor: ProviderSuccessor? = nil,
             notifyTurnComplete: Bool,
-            classifiesQuietCheckIn: Bool = false,
             terminalAnchor: TerminalAnchor = .automatic,
             providerDrainGeneration: UInt64 = 0,
             providerBuffersAreDrained: @escaping () -> Bool = { true },
@@ -130,7 +128,6 @@ package final class AgentRunTerminalCommitBarrier {
             self.supportsFollowUp = supportsFollowUp
             self.providerSuccessor = providerSuccessor
             self.notifyTurnComplete = notifyTurnComplete
-            self.classifiesQuietCheckIn = classifiesQuietCheckIn
             self.terminalAnchor = terminalAnchor
             self.providerDrainGeneration = providerDrainGeneration
             self.providerBuffersAreDrained = providerBuffersAreDrained
@@ -178,22 +175,6 @@ package final class AgentRunTerminalCommitBarrier {
         else {
             assertionFailure("Terminal commit requires a terminal run state")
             return nil
-        }
-        // Await only the existing completed-declaration FIFO before acquiring terminal ownership.
-        // A reentrant Stop must be free to settle through this same lifecycle while delivery is
-        // queued. The full duplicate/owner/run/drain prologue below revalidates after the await;
-        // no pending-terminal queue or retry authority is introduced.
-        var observationCutAllowsQuiet = true
-        if request.terminalState == .completed, request.classifiesQuietCheckIn,
-           !lifecycle.terminalCommitInProgress,
-           lifecycle.lastTerminalCommitRevision?.ownership != request.ownership,
-           validatesOwnership(request),
-           binding.providerDrainGeneration == request.providerDrainGeneration,
-           request.providerBuffersAreDrained(),
-           let observations = binding.terminalObservations,
-           observations.canFlushQuietToolObservations
-        {
-            observationCutAllowsQuiet = await observations.flushQuietToolObservations()
         }
         guard !lifecycle.terminalCommitInProgress else {
             recordRejection("commit_in_progress", request: request)
@@ -342,14 +323,6 @@ package final class AgentRunTerminalCommitBarrier {
             return nil
         }
 
-        binding.sealQuietCheckIn(
-            owner: request.ownership,
-            terminalState: request.terminalState,
-            normal: request.classifiesQuietCheckIn
-                && observationCutAllowsQuiet
-                && (binding.terminalObservations?.quietToolObservationsAreComplete() ?? true),
-            hasSuccessor: queuedInstruction != nil || providerSuccessor != nil
-        )
         let attemptTeardown = lifecycle.claimTerminalTeardown(
             ownership: request.ownership,
             terminalState: request.terminalState

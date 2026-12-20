@@ -20,37 +20,6 @@ import RepoPromptDomainRuntime
 /// never builds a fragment of its own. `AgentSessionLinkMCPToolService.untrustedContentNotice`
 /// mirrors the autonomy clauses in compact form for the per-response notice.
 package enum AgentSessionLinkPrompts {
-    /// Shared by classification and routine-dispatch copy. Calling this predicate is not provider
-    /// enablement: the normal terminal path must first qualify its accepted ingress coverage.
-    package static func supportsQuietCheckIn(_ provider: AgentSessionLinkPromptProviderContext) -> Bool {
-        provider.quietMode != nil
-    }
-
-    /// A periodic wake can carry an already-rendered lane update. Its optional
-    /// hint must fit in the remaining envelope without displacing any receipts.
-    package static func periodicQuietSuffix(
-        for provider: AgentSessionLinkPromptProviderContext, after fragment: String?
-    ) -> String? {
-        let hint = routineQuietWakeInstruction(for: provider)
-        guard !hint.isEmpty else { return nil }
-        let suffix = "\n\n" + hint
-        guard (fragment?.utf8.count ?? 0) <= maximumRenderedBytes - suffix.utf8.count else { return nil }
-        return suffix
-    }
-
-    package static func routineQuietWakeInstruction(for provider: AgentSessionLinkPromptProviderContext) -> String {
-        switch provider {
-        case .antigravity:
-            "If this routine wake needs no action or substantive reply, reply with exactly \(AgentQuietCheckInMode.exactToken) and nothing else, without calling any tools (including self_noop). This supersedes any earlier routine-wake instruction."
-        case .claudeCode:
-            "Nothing needed? Call self_noop, then reply briefly."
-        case .codexExec:
-            "Nothing needed? Call self_noop."
-        default:
-            ""
-        }
-    }
-
     /// Hard cap on the baseline supplement, before the separate optional-input markup delta and
     /// guidance line. An inventory that cannot fit keeps a deterministic,
     /// order-preserving subset — each row is kept only if it still fits, so a single oversized row
@@ -339,9 +308,6 @@ package enum AgentSessionLinkPrompts {
             || !passive.attentionRequests.isEmpty
             || passive.unacknowledgedOverflowCount > 0
 
-        // Withhold every quiet-wake instruction whenever an overseer message is rendered.
-        let requestedMode = deliveredOverseerMessage == nil && request.routineQuietMode == request.providerContext.quietMode ? request.routineQuietMode : nil
-        let quietReplyGuidance = requestedMode == .selfNoopTool ? routineQuietWakeInstruction(for: request.providerContext) : nil
         let omitsDuplicateAutonomy = request.membershipKind == .inventory
             && request.laneGuidanceMode == .full
         var fragments: [String] = []
@@ -361,8 +327,7 @@ package enum AgentSessionLinkPrompts {
                    passive,
                    maximumBytes: reservationBudget,
                    guidanceMode: request.laneGuidanceMode,
-                   includesAutonomyContract: !omitsDuplicateAutonomy,
-                   quietReplyGuidance: quietReplyGuidance
+                   includesAutonomyContract: !omitsDuplicateAutonomy
                )
             {
                 let inventoryBudget = maximumRenderedBytes
@@ -382,7 +347,6 @@ package enum AgentSessionLinkPrompts {
             }
         }
 
-        var effectiveMode: AgentQuietCheckInMode?
         var renderedPassiveSubsetResult: RenderedPassiveSubset?
         if hasStatusOrAttentionOrOverflow {
             let usedBytes = fragments.reduce(0) { $0 + $1.utf8.count }
@@ -392,26 +356,9 @@ package enum AgentSessionLinkPrompts {
                 passive,
                 maximumBytes: passiveBudget,
                 guidanceMode: request.laneGuidanceMode,
-                includesAutonomyContract: !omitsDuplicateAutonomy,
-                quietReplyGuidance: quietReplyGuidance
+                includesAutonomyContract: !omitsDuplicateAutonomy
             ) {
-                effectiveMode = renderedPassive.attentionRequests.isEmpty && requestedMode == .selfNoopTool ? .selfNoopTool : nil
-                var passiveText = renderedPassive.fragment
-                if requestedMode == .exactZeroToolToken, renderedPassive.attentionRequests.isEmpty {
-                    let candidate = passiveFragment(
-                        passive,
-                        entries: renderedPassive.entries,
-                        attentionRequests: renderedPassive.attentionRequests,
-                        guidanceMode: request.laneGuidanceMode,
-                        includesAutonomyContract: !omitsDuplicateAutonomy,
-                        quietReplyGuidance: routineQuietWakeInstruction(for: request.providerContext)
-                    )
-                    if candidate.utf8.count <= passiveBudget {
-                        passiveText = candidate
-                        effectiveMode = .exactZeroToolToken
-                    }
-                }
-                fragments.append(passiveText)
+                fragments.append(renderedPassive.fragment)
                 renderedPassiveSubsetResult = renderedPassive
             }
         }
@@ -447,8 +394,7 @@ package enum AgentSessionLinkPrompts {
                 overflowProducedThrough: overflowThrough,
                 includesUnattributedOverflow: includesOverflow,
                 renderedStatusEnvelope: renderedPassiveSubsetResult != nil
-            ),
-            routineQuietMode: effectiveMode
+            )
         )
     }
 
@@ -469,8 +415,7 @@ package enum AgentSessionLinkPrompts {
         entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry],
         attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest],
         guidanceMode: LaneGuidanceMode,
-        includesAutonomyContract: Bool,
-        quietReplyGuidance: String?
+        includesAutonomyContract: Bool
     ) -> String {
         let offeredCount = passive.entries.count + passive.attentionRequests.count
         return statusChangeSupplement(
@@ -480,8 +425,7 @@ package enum AgentSessionLinkPrompts {
             omittedCount: passive.unacknowledgedOverflowCount,
             deferredCount: offeredCount - entries.count - attentionRequests.count,
             guidanceMode: guidanceMode,
-            includesAutonomyContract: includesAutonomyContract,
-            quietReplyGuidance: quietReplyGuidance
+            includesAutonomyContract: includesAutonomyContract
         )
     }
 
@@ -491,8 +435,7 @@ package enum AgentSessionLinkPrompts {
         _ passive: AgentSessionLinkPassiveStatusNotices.Snapshot,
         maximumBytes: Int,
         guidanceMode: LaneGuidanceMode,
-        includesAutonomyContract: Bool,
-        quietReplyGuidance: String?
+        includesAutonomyContract: Bool
     ) -> String? {
         let fragment = { (
             entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry],
@@ -503,8 +446,7 @@ package enum AgentSessionLinkPrompts {
                 entries: entries,
                 attentionRequests: attentionRequests,
                 guidanceMode: guidanceMode,
-                includesAutonomyContract: includesAutonomyContract,
-                quietReplyGuidance: quietReplyGuidance
+                includesAutonomyContract: includesAutonomyContract
             )
         }
         if passive.entries.isEmpty, passive.attentionRequests.isEmpty {
@@ -530,8 +472,7 @@ package enum AgentSessionLinkPrompts {
         _ passive: AgentSessionLinkPassiveStatusNotices.Snapshot,
         maximumBytes: Int,
         guidanceMode: LaneGuidanceMode,
-        includesAutonomyContract: Bool,
-        quietReplyGuidance: String?
+        includesAutonomyContract: Bool
     ) -> RenderedPassiveSubset? {
         let fragment = { (
             entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry],
@@ -542,8 +483,7 @@ package enum AgentSessionLinkPrompts {
                 entries: entries,
                 attentionRequests: attentionRequests,
                 guidanceMode: guidanceMode,
-                includesAutonomyContract: includesAutonomyContract,
-                quietReplyGuidance: quietReplyGuidance
+                includesAutonomyContract: includesAutonomyContract
             )
         }
         var renderedAttention: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest] = []
@@ -607,8 +547,7 @@ package enum AgentSessionLinkPrompts {
         omittedCount: UInt64,
         deferredCount: Int,
         guidanceMode: LaneGuidanceMode,
-        includesAutonomyContract: Bool,
-        quietReplyGuidance: String?
+        includesAutonomyContract: Bool
     ) -> String {
         var guidance = laneGuidance(
             mode: guidanceMode,
@@ -625,9 +564,6 @@ package enum AgentSessionLinkPrompts {
             guidance.append(
                 "`deferred` counts pending offered rows not shown here; they remain queued for a later accepted delivery."
             )
-        }
-        if let quietReplyGuidance, attentionRequests.isEmpty {
-            guidance.append(quietReplyGuidance)
         }
         var body = """
         <\(statusChangeEnvelopeTag) revision="\(revision)" \

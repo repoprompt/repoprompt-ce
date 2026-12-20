@@ -1072,9 +1072,6 @@ extension ServerNetworkManager {
             if hasAnyActiveLink || hasActivatedOverseer {
                 grants.insert(MCPWindowToolName.agentSessionLink)
             }
-            if hasActiveOutboundLink {
-                grants.insert(MCPWindowToolName.selfNoop)
-            }
             if canListBecomeOverseer {
                 grants.insert(MCPWindowToolName.becomeOverseer)
             }

@@ -161,7 +161,6 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         let session = writer.session
         let working = session.workingTranscriptProjection
         let archive = session.archivedTranscriptSnapshot
-        let hidden = session.quietLedger.hiddenSourceIDs
         let host = writer.currentCanonicalHost
         let activation = host?.workspaceActivation
         let availability = activation?.modelAvailability ?? .current
@@ -183,8 +182,8 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         }
         let runningStatus = session.runningStatusText?.trimmingCharacters(in: .whitespacesAndNewlines)
         return Snapshot(
-            archivedRows: displayRows(archive.rows, blocks: archive.blocks, anchors: archive.rowAnchorIndex, hidden: hidden),
-            workingRows: displayRows(working.workingRows, blocks: working.workingBlocks, anchors: working.rowAnchorIndex, hidden: hidden),
+            archivedRows: displayRows(archive.rows, blocks: archive.blocks, anchors: archive.rowAnchorIndex, hidden: []),
+            workingRows: displayRows(working.workingRows, blocks: working.workingBlocks, anchors: working.rowAnchorIndex, hidden: []),
             runState: session.runState,
             runningStatusText: runningStatus?.isEmpty == false ? runningStatus : nil,
             selectedAgent: session.selectedAgent,

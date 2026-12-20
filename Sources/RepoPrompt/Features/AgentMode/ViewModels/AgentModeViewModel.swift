@@ -67,10 +67,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     @Published var activeTranscriptPresentation: AgentTranscriptPresentationSnapshot = .empty {
         didSet {
-            // Hydration/performance can change without a revision, including during batched sync.
-            if let tabID = activeTranscriptPresentation.tabID {
-                sessions[tabID]?.quietTranscriptDisplayCache = nil
-            }
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
         }
@@ -98,7 +94,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func syncTranscriptUIState() {
-        if prepareQuietTranscriptDisplay() { ui.transcript.update(makeTranscriptUISnapshot()) }
+        ui.transcript.update(makeTranscriptUISnapshot())
         // The same publication point reports the initial selected restoration to the sidebar join and
         // propagates owner-pending transitions to the sidebar projection (§5.3/§5.5).
         synchronizeSidebarRestoreSelectedSide()

@@ -1395,7 +1395,7 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
                 decorated.fragment.utf8.count,
                 AgentSessionLinkPrompts.maximumRenderedBytes + AgentSessionLinkPrompts.maximumLocalInputDeltaBytes + escaped.utf8.count + 1
             )
-            let expectedBytes = name == "short" ? (8881, 9159, 87) : name == "capped" ? (8881, 9804, 732) : (9040, 12891, 3660)
+            let expectedBytes = name == "short" ? (8809, 9087, 87) : name == "capped" ? (8809, 9732, 732) : (8968, 12819, 3660)
             XCTAssertEqual(baseline.fragment.utf8.count, expectedBytes.0)
             XCTAssertEqual(decorated.fragment.utf8.count, expectedBytes.1)
             XCTAssertEqual(decorated.markupDeltaBytes, expectedBytes.2)

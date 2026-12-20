@@ -31,7 +31,6 @@ package enum AgentSessionTranscriptRuntime {
         _ presentation: AgentBuiltTranscriptPresentation,
         sourceItems: [AgentChatItem]? = nil,
         expectedSourceItemsRevision: Int? = nil,
-        reconcilesQuietSourceRetirement: Bool = true,
         isLiveRefresh: Bool = false,
         preparedHydrationSyncState: AgentDerivedTranscriptSyncState? = nil,
         to session: AgentTabSession
@@ -45,7 +44,6 @@ package enum AgentSessionTranscriptRuntime {
             session.compactSummaryOnlyToolResultsAndAlignEphemeralPayloadMap()
             return false
         }
-        let previousQuietSourceAnchors = reconcilesQuietSourceRetirement ? session.fullTranscriptProjection.rowAnchorIndex : [:]
         session.transcript = presentation.transcript
         session.installLocalInputSeed(presentation.localInputSeed)
         session.baseTranscriptProjection = presentation.baseProjection
@@ -71,7 +69,6 @@ package enum AgentSessionTranscriptRuntime {
             #endif
         }
         session.transcriptProjection = materializedProjection(for: session)
-        if reconcilesQuietSourceRetirement { session.reconcileQuietSourceIDs(previousAnchors: previousQuietSourceAnchors) }
         session.transcriptProjectionProtection = presentation.projectionProtection
         session.transcriptCanonicalVisibleRowCount = presentation.canonicalVisibleRowCount
         session.transcriptProjectionCounts = presentation.projectionCounts

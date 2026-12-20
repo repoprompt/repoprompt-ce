@@ -78,7 +78,7 @@ final class AgentSessionLinkRuntimeBridge {
         let endpoint: DomainAgentSessionLinkEndpointIdentity
         let sourceSequence: UInt64
         let snapshot: DomainAgentSessionObservationSnapshot
-        let runFacts: AgentRunQuietFacts?
+        let supplementalNeedsUser: Bool?
     }
 
     final class TargetPublicationChain {
@@ -571,8 +571,8 @@ final class AgentSessionLinkRuntimeBridge {
             return .init(envelope.snapshot.status)
         }
 
-        func test_pairedRunFacts(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> AgentRunQuietFacts? {
-            await authority.observationSnapshot(forTargetEndpoint: endpoint)?.runFacts
+        func test_pairedSupplementalNeedsUser(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool? {
+            await authority.observationSnapshot(forTargetEndpoint: endpoint)?.supplementalNeedsUser
         }
 
         /// Deterministic completion supersession; no production suspension is added.

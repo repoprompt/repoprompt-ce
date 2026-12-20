@@ -143,7 +143,6 @@ extension AgentModeRunService {
             let captured = AgentSessionLinkDispatchContext(session: session, dispatchID: dispatchID)
             let outcome = claimAgentSessionLinkPrompt(session, dispatchID)
             return AgentSessionLinkDecoratedAgentMessage(
-                quietMarkerProducerLifetime: session.retainQuietMarkerProducer(for: outcome.claim),
                 dispatchContext: captured,
                 message: AgentSessionLinkPromptComposer.decorated(message, with: outcome.claim),
                 claim: outcome.claim,

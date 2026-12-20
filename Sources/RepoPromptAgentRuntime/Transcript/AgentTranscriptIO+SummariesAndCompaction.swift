@@ -21,45 +21,13 @@ extension AgentTranscriptIO {
         } else {
             turn.completedAt = nil
         }
-        // The same conclusion-selection pass serves canonical and certified local views.
-        // A carrier must already exist unless every certified member is an independently
-        // certified host marker. A late marker may land after a new user request; capture
-        // that recipient's ordinary state here, never borrow the older wake's baseline.
         var canonicalConclusion = ConclusionInputs()
-        var localConclusion = ConclusionInputs()
-        var hasLocalInputs = turn.quietLocal != nil
-        var hasCertifiedMember = false
-        var allCertifiedMembersAreHostMarkers = true
         for activity in activities {
-            if let wakeID = activity.quietCheckInWakeID {
-                hasCertifiedMember = true
-                let isHostMarker = activity.itemKind == .system && wakeID == activity.id
-                allCertifiedMembersAreHostMarkers = allCertifiedMembersAreHostMarkers && isHostMarker
-                if !hasLocalInputs, isHostMarker {
-                    localConclusion = canonicalConclusion
-                    hasLocalInputs = true
-                }
-            } else if hasLocalInputs {
-                localConclusion.append(activity)
-            }
             canonicalConclusion.append(activity)
         }
         turn.conclusionActivityID = canonicalConclusion.conclusionID
-        if !hasCertifiedMember {
-            turn.quietLocal = nil
-        }
-        if hasCertifiedMember, turn.quietLocal != nil || allCertifiedMembersAreHostMarkers {
-            turn.quietLocal = AgentTranscriptQuietLocalTurn(
-                summary: nil, conclusionActivityID: localConclusion.conclusionID,
-                completedAt: localConclusion.lastActivityAt ?? turn.request?.timestamp ?? turn.startedAt
-            )
-        }
         for index in turn.responseSpans.indices {
-            let summaries = buildCollapsedSummaries(for: turn.responseSpans[index], in: turn)
-            turn.responseSpans[index].collapsedSummary = summaries.canonical
-            if turn.quietLocal != nil {
-                turn.responseSpans[index].quietLocal = AgentTranscriptQuietLocalSpan(collapsedSummary: summaries.local)
-            }
+            turn.responseSpans[index].collapsedSummary = buildCollapsedSummary(for: turn.responseSpans[index], in: turn)
         }
         if isCompleted, turn.retentionTier == .full {
             let toolCount = AgentTranscriptProjectionBuilder.standaloneToolBlockCount(for: turn)
@@ -77,15 +45,10 @@ extension AgentTranscriptIO {
         } else {
             turn.frozenDetailedToolTailLimit = nil
         }
-        // Keep both outputs from the already-required passes: this same build may
-        // downshift before a full-tier trim has cleared the canonical summary.
         if includeSummaries {
-            let summaries = buildSummaries(for: turn)
-            turn.summary = summaries.canonical
-            turn.quietLocal?.summary = summaries.local
+            turn.summary = buildSummary(for: turn)
         } else {
             turn.summary = nil
-            turn.quietLocal?.summary = nil
         }
     }
 
@@ -179,31 +142,20 @@ extension AgentTranscriptIO {
         }
     }
 
-    static func buildSummaries(for turn: AgentTranscriptTurn) -> (canonical: AgentTranscriptTurnSummary?, local: AgentTranscriptTurnSummary?) {
+    static func buildSummary(for turn: AgentTranscriptTurn) -> AgentTranscriptTurnSummary? {
         let activities = turn.allActivities
         #if DEBUG
             AgentTranscriptDebugInstrumentation.emitSummaryTraversal(.init(phase: "turn-summary", turnID: turn.id, activityCount: activities.count))
         #endif
         var canonical = SummaryInputs()
-        var local = SummaryInputs()
         for activity in activities {
             canonical.append(activity, conclusionID: turn.conclusionActivityID)
-            if let baseline = turn.quietLocal, activity.quietCheckInWakeID == nil {
-                local.append(activity, conclusionID: baseline.conclusionActivityID)
-            }
         }
-        return (
-            turnSummary(canonical, in: turn, previous: turn.summary),
-            turn.quietLocal.map { turnSummary(local, in: turn, previous: $0.summary) } ?? nil
-        )
-    }
-
-    static func buildSummary(for turn: AgentTranscriptTurn) -> AgentTranscriptTurnSummary? {
-        buildSummaries(for: turn).canonical
+        return turnSummary(canonical, in: turn, previous: turn.summary)
     }
 
     static func turnSummary(_ inputs: SummaryInputs, in turn: AgentTranscriptTurn, previous: AgentTranscriptTurnSummary?) -> AgentTranscriptTurnSummary? {
-        guard turn.request != nil || inputs.activityCount > 0 || turn.quietLocal != nil else { return nil }
+        guard turn.request != nil || inputs.activityCount > 0 else { return nil }
         let toolExecutions = inputs.executions
         let notableTools = Array(NSOrderedSet(array: toolExecutions.compactMap { summarizedToolName($0.toolName) })) as? [String] ?? toolExecutions.compactMap { summarizedToolName($0.toolName) }
         let keyPaths = Array(NSOrderedSet(array: toolExecutions.flatMap(\.keyPaths))) as? [String] ?? []
@@ -233,30 +185,17 @@ extension AgentTranscriptIO {
         return normalized
     }
 
-    static func buildCollapsedSummaries(
+    static func buildCollapsedSummary(
         for span: AgentTranscriptProviderResponseSpan, in turn: AgentTranscriptTurn
-    ) -> (canonical: AgentTranscriptGroupedHistorySummary?, local: AgentTranscriptGroupedHistorySummary?) {
+    ) -> AgentTranscriptGroupedHistorySummary? {
         #if DEBUG
             AgentTranscriptDebugInstrumentation.emitSummaryTraversal(.init(phase: "span-summary", turnID: turn.id, activityCount: span.activities.count))
         #endif
         var canonical = SummaryInputs()
-        var local = SummaryInputs()
-        for activity in span.activities {
-            // Span tool statistics exclude the conclusion as well, matching the original owner.
-            if activity.id != turn.conclusionActivityID {
-                canonical.append(activity, conclusionID: turn.conclusionActivityID)
-            }
-            if let baseline = turn.quietLocal, activity.quietCheckInWakeID == nil, activity.id != baseline.conclusionActivityID {
-                local.append(activity, conclusionID: baseline.conclusionActivityID)
-            }
+        for activity in span.activities where activity.id != turn.conclusionActivityID {
+            canonical.append(activity, conclusionID: turn.conclusionActivityID)
         }
-        return (collapsedSummary(canonical), turn.quietLocal == nil ? nil : collapsedSummary(local))
-    }
-
-    static func buildCollapsedSummary(
-        for span: AgentTranscriptProviderResponseSpan, in turn: AgentTranscriptTurn
-    ) -> AgentTranscriptGroupedHistorySummary? {
-        buildCollapsedSummaries(for: span, in: turn).canonical
+        return collapsedSummary(canonical)
     }
 
     static func collapsedSummary(_ inputs: SummaryInputs) -> AgentTranscriptGroupedHistorySummary? {
@@ -1080,34 +1019,20 @@ package enum AgentTranscriptCompactor {
     private static func trimTurnForRetention(_ turn: inout AgentTranscriptTurn) {
         switch turn.retentionTier {
         case .full:
-            turn.quietLocal?.summary = nil
             turn.summary = nil
             for index in turn.responseSpans.indices {
                 turn.responseSpans[index].collapsedSummary = nil
-                turn.responseSpans[index].quietLocal = nil
             }
         case .condensed, .summary, .archived:
             let snapshot = turn
-            // Capture both views in the owner's already-required summary passes, before
-            // the existing destructive trim. Never merge a lossy prefix into new work.
             if turn.summary == nil {
-                let summaries = AgentTranscriptIO.buildSummaries(for: snapshot)
-                turn.summary = summaries.canonical
-                turn.quietLocal?.summary = summaries.local
+                turn.summary = AgentTranscriptIO.buildSummary(for: snapshot)
             }
             for index in turn.responseSpans.indices {
                 trimSpanForRetention(&turn.responseSpans[index], in: snapshot, tier: turn.retentionTier)
             }
             if let summary = turn.summary {
                 turn.summary = normalizeSummaryForRetention(summary, tier: turn.retentionTier)
-            }
-            if let summary = turn.quietLocal?.summary {
-                turn.quietLocal?.summary = normalizeSummaryForRetention(summary, tier: turn.retentionTier)
-            }
-            if turn.retentionTier == .archived {
-                for index in turn.responseSpans.indices {
-                    turn.responseSpans[index].quietLocal = nil
-                }
             }
         }
     }
@@ -1122,11 +1047,6 @@ package enum AgentTranscriptCompactor {
         }
         if span.completedAt == nil, span.lifecycle != .open {
             span.completedAt = span.lastActivityAt ?? span.startedAt
-        }
-        if turn.summary == nil, turn.quietLocal != nil, span.quietLocal == nil, tier != .full {
-            let summaries = AgentTranscriptIO.buildCollapsedSummaries(for: span, in: turn)
-            span.collapsedSummary = span.collapsedSummary ?? summaries.canonical
-            span.quietLocal = AgentTranscriptQuietLocalSpan(collapsedSummary: summaries.local)
         }
         switch tier {
         case .full:
@@ -1181,8 +1101,6 @@ package struct AgentTranscriptTurnProjectionCache: Equatable {
         package let activityCount: Int
         package let conclusionActivityID: UUID?
         package let frozenDetailedToolTailLimit: Int?
-        package var quietLocal: AgentTranscriptQuietLocalTurn?
-        package var excludingQuiet: Bool = false
         package var replyPresentation: Bool = false
         package var activityRevisions: [UUID] = []
         package var effectiveTailLimit: Int?
@@ -1201,8 +1119,6 @@ package struct AgentTranscriptTurnProjectionCache: Equatable {
             activityCount: Int,
             conclusionActivityID: UUID?,
             frozenDetailedToolTailLimit: Int?,
-            quietLocal: AgentTranscriptQuietLocalTurn? = nil,
-            excludingQuiet: Bool = false,
             replyPresentation: Bool = false,
             activityRevisions: [UUID] = [],
             effectiveTailLimit: Int? = nil,
@@ -1220,8 +1136,6 @@ package struct AgentTranscriptTurnProjectionCache: Equatable {
             self.activityCount = activityCount
             self.conclusionActivityID = conclusionActivityID
             self.frozenDetailedToolTailLimit = frozenDetailedToolTailLimit
-            self.quietLocal = quietLocal
-            self.excludingQuiet = excludingQuiet
             self.replyPresentation = replyPresentation
             self.activityRevisions = activityRevisions
             self.effectiveTailLimit = effectiveTailLimit

@@ -9,7 +9,6 @@
             let name: String
             let items: [AgentChatItem]
             let terminal: AgentSessionRunState
-            var quiet: [UUID: AgentTranscriptQuietLocalTurn] = [:]
         }
 
         private func id(_ value: Int) -> UUID {
@@ -45,13 +44,6 @@
             edited[10].toolArgsJSON = "{\"path\":\"Changed.swift\"}"
             edited[11].toolResultJSON = "{\"path\":\"Changed.swift\",\"content\":\"revised\"}"
             edited[12].text = "Revised middle narration."
-            var quiet = tools
-            for index in 34 ..< 37 {
-                quiet[index].quietCheckInWakeID = id(9000)
-            }
-            let baseline = AgentTranscriptQuietLocalTurn(
-                summary: nil, conclusionActivityID: tools[33].id, completedAt: tools[33].timestamp
-            )
             var prelude = row(100, kind: .assistant, text: "Orphan prelude")
             prelude.sequenceIndex = -1
             var multiple = [prelude]
@@ -65,16 +57,12 @@
                 Case(name: "tools_running", items: tools, terminal: .running),
                 Case(name: "mid_turn_edit", items: edited, terminal: .running),
                 Case(name: "terminal_completed", items: edited, terminal: .completed),
-                Case(name: "quiet_running", items: quiet, terminal: .running, quiet: [tools[0].id: baseline]),
-                Case(name: "quiet_completed", items: quiet, terminal: .completed, quiet: [tools[0].id: baseline]),
                 Case(name: "turn_boundaries", items: multiple, terminal: .completed)
             ]
         }
 
         private func imported(_ fixture: Case) -> AgentTranscript {
-            AgentTranscriptIO.importLegacyItems(
-                fixture.items, terminalState: fixture.terminal, quietLocalBaselines: fixture.quiet
-            )
+            AgentTranscriptIO.importLegacyItems(fixture.items, terminalState: fixture.terminal)
         }
 
         func testConsecutiveEmptyTurnsKeepActivitiesAndLifecyclesIsolated() throws {
@@ -166,22 +154,22 @@
                 refreshed.turns[0].responseSpans[0].fullRenderGroupedHistoryCache?.activityRevision,
                 fresh.turns[0].responseSpans[0].activityRevision
             )
-            let prior = AgentTranscriptProjectionBuilder.buildWithCaches(from: first, turnCaches: [:], excludingQuiet: true, replyPresentation: true)
-            for variant in cases().filter({ ["tools_running", "mid_turn_edit", "terminal_completed", "quiet_completed"].contains($0.name) }) {
+            let prior = AgentTranscriptProjectionBuilder.buildWithCaches(from: first, turnCaches: [:], replyPresentation: true)
+            for variant in cases().filter({ ["tools_running", "mid_turn_edit", "terminal_completed"].contains($0.name) }) {
                 let next = imported(variant)
                 var classified: [UUID] = []
                 let warm = AgentTranscriptProjectionBuilder.buildWithCaches(
-                    from: next, turnCaches: prior.updatedTurnCaches, excludingQuiet: true, replyPresentation: true,
+                    from: next, turnCaches: prior.updatedTurnCaches, replyPresentation: true,
                     onReplyClassification: { classified.append($0) }
                 )
                 let cold = AgentTranscriptProjectionBuilder.buildWithCaches(
-                    from: next, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+                    from: next, turnCaches: [:], replyPresentation: true
                 )
                 XCTAssertEqual(warm.projection, cold.projection, variant.name)
                 XCTAssertEqual(classified, [next.turns[0].id], variant.name)
                 classified = []
                 let reused = AgentTranscriptProjectionBuilder.buildWithCaches(
-                    from: next, turnCaches: warm.updatedTurnCaches, excludingQuiet: true, replyPresentation: true,
+                    from: next, turnCaches: warm.updatedTurnCaches, replyPresentation: true,
                     onReplyClassification: { classified.append($0) }
                 )
                 XCTAssertEqual(reused.projection, cold.projection, variant.name)

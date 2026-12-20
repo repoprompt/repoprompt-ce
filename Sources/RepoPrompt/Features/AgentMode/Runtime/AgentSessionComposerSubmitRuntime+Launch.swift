@@ -63,7 +63,6 @@ extension AgentSessionComposerSubmitRuntime {
                     owner.stream.flushPendingAssistantDelta(session)
                 }
                 links.agentSelfCompactCancelForAcceptedLocalInput(session)
-                session.noteAcceptedTaskInput()
                 var row = request.row
                 row.sequenceIndex = session.nextSequenceIndex
                 let handover = request.providerSwitchPreparation?.accepting(row.id, session: session)
@@ -306,12 +305,12 @@ extension AgentSessionComposerSubmitRuntime {
                   session.pendingHandoffRevision == handoffRevision, receipt.command.isCurrent,
                   receipt.item.kind == .user, session.items.last == receipt.item,
                   let tail = session.transcript.turns.last, tail.retentionTier == .full,
-                  tail.conclusionActivityID == nil, tail.quietLocal == nil,
+                  tail.conclusionActivityID == nil,
                   tail.request == AgentTranscriptRequestAnchor(from: receipt.item) else { return false }
             // Import creates one empty span with the request, before any provider activity.
             guard let span = tail.responseSpans.first else { return true }
             return tail.responseSpans.count == 1 && span.activities.isEmpty && span.providerTurnID == nil
-                && span.quietLocal == nil && span.collapsedSummary == nil
+                && span.collapsedSummary == nil
         }
         guard !savedHandover || ownsUnsentTail() else { return false }
         // Preserve owed user data before row removal can synchronously notify a presenter.

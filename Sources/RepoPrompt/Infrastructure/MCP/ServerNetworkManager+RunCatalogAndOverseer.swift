@@ -406,7 +406,6 @@ extension ServerNetworkManager {
               runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
         let runID = initialRouteToken?.runID ?? runIDByConnectionID[connectionID]
         let synthetic = capturedIncarnation == nil
-        let actualSelfNoop = returnedCatalog?[MCPWindowToolName.selfNoop]
         let completionWatermark = catalogStartWatermark
         guard let runID, runIDByConnectionID[connectionID] == runID,
               synthetic || initialRouteToken?.runID == runID
@@ -487,24 +486,10 @@ extension ServerNetworkManager {
             && offerInputs != nil && offerInputs == currentOfferInputs
             && offerInputs?.advertisementRevision == Self.catalogAdvertisementRevision
             && (offerExpiresAt.map { Date() < $0 } ?? true)
-        let observedSelfNoop = currentObservation?.returnedCatalog?[MCPWindowToolName.selfNoop]
-        let contradictsObservedSelfNoop = !offerIsCurrent && observedSelfNoop != nil && observedSelfNoop != actualSelfNoop
-        if !synthetic, !mergesLateSurface, let observation = currentObservation, currentRouteToken == initialRouteToken,
-           routeIsCurrent, let initialRouteToken, contradictsObservedSelfNoop
-        {
-            return stageList(route: initialRouteToken, needsRelist: isEnabledState) { manager in
-                manager.prepareRunCatalogObservation(
-                    runID: runID, routeToken: initialRouteToken,
-                    hasAgentSessionLink: nil,
-                    hasAnyActiveLink: observation.hasAnyActiveLink, hasActiveOutboundLink: observation.hasActiveOutboundLink,
-                    origin: .invalidation
-                )
-            }
-        }
         if ownsObservation, catalogIsCurrent || mergesLateSurface {
             if !synthetic, routeIsCurrent, let route = finalSnapshot?.routeToken {
                 let qualifiedInputs = offerIsCurrent ? offerInputs : nil
-                let needsRelist = !membershipAgrees || (mergesLateSurface && isEnabledState && contradictsObservedSelfNoop)
+                let needsRelist = !membershipAgrees
                 return stageList(route: route, needsRelist: needsRelist) { manager in
                     if let qualifiedInputs {
                         guard qualifiedInputs.advertisementRevision == Self.catalogAdvertisementRevision,
@@ -575,7 +560,7 @@ extension ServerNetworkManager {
             )
         } else { nil }
         return .init(
-            needsRelist: routeIsCurrent && (!membershipAgrees || (mergesLateSurface && isEnabledState && contradictsObservedSelfNoop))
+            needsRelist: routeIsCurrent && !membershipAgrees
                 && runCatalogSocketIsCurrent(incarnation) && isCurrentCatalogRouteToken(initialRouteToken),
             requiresRetry: requiresObservation && retainedReadyCatalog == nil,
             retainedReadyCatalog: retainedReadyCatalog
@@ -603,56 +588,7 @@ extension ServerNetworkManager {
               inputs.advertisementRevision == Self.catalogAdvertisementRevision,
               projection.hasUnchangedOffer, projection.containsReturnedTool(definition)
         else { return false }
-        guard definition.name == MCPWindowToolName.selfNoop else { return offered == inputs }
-
-        // A persistent client may keep a direct self_noop offer across unrelated catalog churn.
-        // Reprove only its original definition against live policy, without treating the old list as current.
-        guard offered.matchesExceptRegistryAndLinks(inputs),
-              let current = await liveSelfNoopDefinition(route: currentRoute), current.tool == definition,
-              await runCatalogOfferInputs(route: currentRoute) == inputs,
-              isEnabledState, isCurrentCatalogRouteToken(currentRoute),
-              inputs.advertisementRevision == Self.catalogAdvertisementRevision,
-              runCatalogObservationByRunID[routeToken.runID]?.projectionRevision == projection.projectionRevision
-        else { return false }
-        let now = Date()
-        return projection.hasUnchangedOffer(at: now) && (current.expiresAt.map { now < $0 } ?? true)
-    }
-
-    private func liveSelfNoopDefinition(route: AgentSessionLinkRunCatalogRouteToken) async -> (tool: MCP.Tool, expiresAt: Date?)? {
-        let connectionID = route.connectionID
-        let linkExpiry = await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.catalogConsentExpiresAt(endpoint: route.observerEndpoint)
-        let scopeExpiry = await Self.runCatalogScopeOfferExpiry(grantedTo: route.observerEndpoint.sessionID)
-        let expiresAt = [scopeExpiry, linkExpiry].compactMap(\.self).min()
-        guard expiresAt.map({ Date() < $0 }) ?? true,
-              let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
-              grants.routeToken == route, grants.hasActiveOutboundLink else { return nil }
-        let policy = effectivePolicyState(for: connectionID)
-        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
-        let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
-            restricted: policy.restricted, additional: policy.additional.union(grants.additionalGrants),
-            taskLabelKind: policy.taskLabelKind, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
-            hasExactAgentSessionLinkGrant: grants.hasAnyActiveLink,
-            canBecomeOverseer: grants.canListBecomeOverseer, hasActivatedOverseer: grants.hasActivatedOverseer
-        )
-        let routeSupport = await resolvedRouteToolSupport(forConnection: connectionID, windowID: presentationWindowByConnection[connectionID] ?? route.observerEndpoint.windowID)
-        guard let current = await domainHost.advertisedTool(
-            named: MCPWindowToolName.selfNoop, scope: .window(id: route.observerEndpoint.windowID),
-            request: .init(
-                isGloballyEnabled: isEnabledState,
-                disabledToolNames: disabled,
-                policy: domainPolicy,
-                agentSessionLinkSurface: grants.toolSurface, routeToolSupport: routeSupport,
-                hasActiveAgentRoute: isCurrentCatalogRouteToken(route)
-            )
-        ) else { return nil }
-        guard expiresAt.map({ Date() < $0 }) ?? true else { return nil }
-        let tool = MCP.Tool(
-            name: current.name,
-            description: advertisedToolDescription(for: current.name, baseDescription: current.description, purpose: policy.purpose),
-            inputSchema: Self.projectedToolSchema(current.inputSchema, toolName: current.name, purpose: policy.purpose),
-            annotations: CodexMCPToolAnnotationProjection.project(current.annotations.mcpAnnotations, clientIdentifier: clientIdentifier(forConnection: connectionID))
-        )
-        return (tool, expiresAt)
+        return offered == inputs
     }
 
     /// Two bounded revision collections establish a coherent sample across the input owners.
@@ -669,14 +605,13 @@ extension ServerNetworkManager {
         let registry = domainHost.registry
         let scope = MCPDomainToolRegistrationScope.window(id: route.observerEndpoint.windowID)
         let registryRevision = await registry.scopePresence(requiredToolNames: [], scope: scope).revision
-        let selfNoopRegistration = await registry.resolve(toolName: MCPWindowToolName.selfNoop, scope: scope)?.handle
         let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
         let outbound = await authority.observerLinkSetRevision(route.observerEndpoint.sessionID)
         let inbound = await authority.targetLinkSetRevision(route.observerEndpoint.sessionID)
         guard revision == Self.catalogAdvertisementRevision, isCurrentCatalogRouteToken(route) else { return nil }
         return MCPRunCatalogOfferInputs(
             advertisementRevision: revision, registryID: registry.registryID, registryRevision: registryRevision,
-            selfNoopRegistration: selfNoopRegistration, outboundRevision: outbound, inboundRevision: inbound,
+            outboundRevision: outbound, inboundRevision: inbound,
             policyRevision: runPolicyStateByRunID[route.runID]?.admissionRevision,
             connectionPolicyRevision: policyGenerationByConnectionID[route.connectionID] ?? 0,
             connectionIdentity: connections[route.connectionID].map { ObjectIdentifier($0) },

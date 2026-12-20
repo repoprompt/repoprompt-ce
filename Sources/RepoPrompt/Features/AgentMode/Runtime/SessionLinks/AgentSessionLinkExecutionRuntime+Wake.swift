@@ -695,7 +695,6 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> Bool {
         let effectiveID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
         guard effectiveID.isAutoWakeFamily else {
-            session.noteAcceptedTaskInput() // Prior ordinary physical dispatch cannot become routine.
             return true
         }
         guard let wakeID = effectiveID.autoWakeID else { return false }
@@ -729,8 +728,6 @@ extension AgentSessionLinkExecutionRuntime {
                 attempt.physicalOutcome = .ambiguous
                 session.oversight.pendingAutoWake = attempt
                 session.noteMonitorObservationInputsChanged()
-            } else {
-                session.noteAcceptedTaskInput() // Reentry cannot borrow periodic quiet origin.
             }
             return true
         }
@@ -799,16 +796,6 @@ extension AgentSessionLinkExecutionRuntime {
                 return false
             }
             guard let fingerprint = attempt.wakeFingerprint else { return false }
-            if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner) {
-                let mode = session.quietLedger.provider(owner: owner) == .init(agentKind: session.selectedAgent)
-                    && claim.observerEndpoint == attempt.observerEndpoint
-                    && attempt.admissionBasis == .routineStatusOrOverflow
-                    && claim.passive?.receipt.deliveredAttentionOccurrences.isEmpty == true
-                    ? claim.routineQuietMode : nil
-                session.quietLedger.recordPhysicalDispatch(
-                    owner: owner, wakeID: wakeID, routineQuietMode: mode, alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
-                )
-            }
             attempt.phase = .dispatching
             attempt.attemptedFingerprint = AgentSessionLinkPassiveStatusNotices
                 .WakeEligibilityFingerprint(
@@ -842,10 +829,6 @@ extension AgentSessionLinkExecutionRuntime {
                 attempt.observerEndpoint,
                 attempt.attemptedFingerprint,
                 "dispatching"
-            )
-        } else if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner) {
-            session.quietLedger.recordPhysicalDispatch(
-                owner: owner, wakeID: wakeID, routineQuietMode: nil, alreadyAcquired: true
             )
         }
         return true
@@ -1318,8 +1301,6 @@ extension AgentSessionLinkExecutionRuntime {
               attempt.phase == .scheduled || attempt.phase == .awaitingSettlement
         else { return nil }
         let stopFence = AgentRunStartStopFence(session: session)
-        attempt.routineQuietCandidate = attempt.admissionBasis == .routineStatusOrOverflow
-            && agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .idleFollowUp
         attempt.phase = .preparingDispatch
         attempt.attemptedFingerprint = nil
         attempt.physicalOutcome = .notAttempted

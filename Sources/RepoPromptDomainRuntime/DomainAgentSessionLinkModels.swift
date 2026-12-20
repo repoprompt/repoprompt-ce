@@ -1221,28 +1221,12 @@ package struct DomainAgentSessionLinkAuthoritySnapshot: Equatable, Sendable {
     }
 }
 
-/// Process-local cumulative proof. Unknown is represented by nil, never saturated fresh facts.
-package struct AgentRunQuietFacts: Equatable, Hashable, Sendable {
-    package let settledThrough: UInt64
-    package let ordinaryThrough: UInt64
-    /// Supplemental live-wait evidence; nil is unknown, never a quiet-counter proof.
-    package let supplementalNeedsUser: Bool?
-
-    package init?(settledThrough: UInt64, ordinaryThrough: UInt64, supplementalNeedsUser: Bool? = nil) {
-        guard ordinaryThrough <= settledThrough else { return nil }
-        self.settledThrough = settledThrough
-        self.ordinaryThrough = ordinaryThrough
-        self.supplementalNeedsUser = supplementalNeedsUser
-    }
-
-    package static let zero = AgentRunQuietFacts(settledThrough: 0, ordinaryThrough: 0)!
-}
-
-/// Private, process-local accepted publication. Authority transports facts without interpreting them.
+/// Private, process-local accepted publication.
 /// Canonicalization (including idleSince) and source acceptance are one actor transaction.
 package struct DomainAgentSessionLinkObservationEnvelope: Sendable {
     package let endpoint: DomainAgentSessionLinkEndpointIdentity
     package let sourcePublicationSequence: UInt64
     package let snapshot: DomainAgentSessionObservationSnapshot
-    package let runFacts: AgentRunQuietFacts?
+    /// Supplemental live-wait evidence (e.g. Codex hook review or instruction wait).
+    package let supplementalNeedsUser: Bool?
 }

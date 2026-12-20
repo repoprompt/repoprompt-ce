@@ -198,28 +198,6 @@ final class OffMainRuntimePrimitivesTests: XCTestCase {
         XCTAssertFalse(store.hasTask(for: key))
     }
 
-    func testConcurrentAccountingClaimsOneRowPerTab() async {
-        let state = ACPToolCorrelationState()
-        let tab = UUID()
-        let other = UUID()
-        let row = UUID()
-        let wins = await withTaskGroup(of: Int.self) { group in
-            for _ in 0 ..< 32 {
-                group.addTask { state.claimAccountedAntigravitySelfNoopRow(row, tabID: tab) ? 1 : 0 }
-            }
-            var wins = 0
-            for await result in group {
-                wins += result
-            }
-            return wins
-        }
-        XCTAssertEqual(wins, 1)
-        XCTAssertTrue(state.claimAccountedAntigravitySelfNoopRow(row, tabID: other))
-        state.reset(for: tab)
-        XCTAssertTrue(state.claimAccountedAntigravitySelfNoopRow(row, tabID: tab))
-        XCTAssertFalse(state.claimAccountedAntigravitySelfNoopRow(row, tabID: other))
-    }
-
     func testACPToolCorrelationStateRunsSafelyOffMainActor() async {
         let correlation = ACPToolCorrelationState()
         let tabID = UUID()
@@ -311,19 +289,11 @@ final class OffMainRuntimePrimitivesTests: XCTestCase {
         }
     #endif
 
-    func testRoutingProfileStoreAndQuietLedgerRunOffMainActor() async {
+    func testRoutingProfileStoreRunsOffMainActor() async {
         let store = RoutingProfileStore()
         let digest = await Task.detached {
             store.snapshot().digest
         }.value
         XCTAssertFalse(digest.isEmpty)
-
-        let valid = await Task.detached {
-            let ledger = AgentRunQuietLedger()
-            XCTAssertTrue(AgentRunQuietLedger.isValidCorrelationString("corr-123"))
-            XCTAssertFalse(AgentRunQuietLedger.isValidCorrelationString(" bad "))
-            return ledger.hostMarkerIDs.isEmpty
-        }.value
-        XCTAssertTrue(valid)
     }
 }

@@ -159,7 +159,6 @@ extension AgentSessionLinkExecutionRuntime {
               ownsInstructionWait(command: command, waitID: waitID),
               let wait = session.instructionWait else { return false }
         defer { withExtendedLifetime(owner) {} }
-        session.noteAcceptedTaskInput() // User and lane-update continuations reuse, never reset, the attempt.
         let released = inputProof.flatMap { proof in
             claim.map { agentSessionLinkHandoffProviderInput(for: session, dispatchID: $0.dispatchID, claim: $0, proof: proof) }
         }

@@ -22,10 +22,6 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
             runtime.canonicalTool(name: MCPWindowToolName.agentSelf, freshnessPolicy: .none) { [dependencies] _, args in
                 try await dependencies.executeAgentSelf(args)
             },
-            runtime.canonicalTool(name: MCPWindowToolName.selfNoop, freshnessPolicy: .none) { [dependencies] invocation, args in
-                _ = try await dependencies.requireAgentModeConnection(invocation.context, MCPWindowToolName.selfNoop)
-                return try await dependencies.executeAgentSelf(args)
-            },
             runtime.canonicalTool(name: MCPWindowToolName.selfConfigureWake, freshnessPolicy: .none) { [dependencies] invocation, args in
                 _ = try await dependencies.requireAgentModeConnection(invocation.context, MCPWindowToolName.selfConfigureWake)
                 return try await dependencies.executeAgentSelf(args)

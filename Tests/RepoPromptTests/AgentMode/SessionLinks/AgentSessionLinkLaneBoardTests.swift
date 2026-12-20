@@ -198,10 +198,9 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         let target = try XCTUnwrap(viewModel.agentSessionLinkCandidates(isWindowClosing: false).first { $0.sessionID == sessionID })
         _ = try viewModel.linkExecutionRuntime.transcriptWriter(for: target).get()
         XCTAssertTrue(session.permitsBoundOperationAndSave)
-        XCTAssertNotNil(session.quietRunFacts(capturedState: .waitingForUser))
         func evidence() -> Bool? {
             guard case let .success(writer) = viewModel.linkExecutionRuntime.transcriptWriter(for: target) else { return nil }
-            return AgentSessionLinkObservationProjection.runFacts(for: writer.session, capturedStatus: .awaitingUser)?.supplementalNeedsUser
+            return AgentSessionLinkObservationProjection.supplementalNeedsUser(for: writer.session)
         }
         XCTAssertEqual(evidence(), false)
         var publishedEvidence: [Bool] = []
@@ -1055,12 +1054,12 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
             let incoming = observation(helpers: helpers)
             XCTAssertNotEqual(incoming, previous, "internal equality must retain availability")
             XCTAssertEqual(try encoder.encode(AgentSessionLinkResponseRenderer.laneBoardValue(incoming.board)), encoded)
-            let result = await authority.publishTargetSnapshot(endpoint: target, snapshot: incoming, sourcePublicationSequence: sequence, runFacts: .init(settledThrough: sequence, ordinaryThrough: sequence))
+            let result = await authority.publishTargetSnapshot(endpoint: target, snapshot: incoming, sourcePublicationSequence: sequence, supplementalNeedsUser: sequence == 3)
             XCTAssertEqual(result, .unchanged(changeSequence: initial.changeSequence))
             let cached = await authority.observationSnapshot(forTargetEndpoint: target)
             XCTAssertEqual(cached?.snapshot.board.directRunningHelperCount, helpers)
             XCTAssertEqual(cached?.sourcePublicationSequence, sequence)
-            XCTAssertEqual(cached?.runFacts?.settledThrough, sequence)
+            XCTAssertEqual(cached?.supplementalNeedsUser, sequence == 3)
             let state = await authority.targetState(for: lease)
             XCTAssertEqual(state?.changeSequence, initial.changeSequence)
             let diagnostics = await authority.snapshot()

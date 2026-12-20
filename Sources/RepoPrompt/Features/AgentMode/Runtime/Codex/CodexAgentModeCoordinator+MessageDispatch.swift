@@ -591,7 +591,7 @@ extension CodexAgentModeCoordinator {
         var monitoring: AgentSessionLinkDecoratedProviderText?
         // All bounded retries retain the shared lifetime through their last possible acceptance.
         // Auth replay only reattaches an acknowledged auto-wake claim; it never accepts it again.
-        defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
+        // Guard against race: if the turn ended before provider input release, bail out.
         var releasedMonitoringClaim: AgentSessionLinkOutboundPromptClaim?
         defer { session.oversight.releaseOverseerMessages(for: promptDispatchID) }
         func acceptMonitoring() {

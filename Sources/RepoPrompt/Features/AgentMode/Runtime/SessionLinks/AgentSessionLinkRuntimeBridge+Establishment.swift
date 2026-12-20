@@ -938,7 +938,7 @@ extension AgentSessionLinkRuntimeBridge {
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
         let seed = host.agentSessionLinkObservationSnapshot(for: liveTarget)
-        let seedFacts = host.agentSessionLinkRunFacts(for: liveTarget, capturedStatus: seed.status)
+        let seedSupplementalNeedsUser = host.agentSessionLinkSupplementalNeedsUser(for: liveTarget)
         let seedSequence = allocateSourcePublicationSequence(for: targetEndpoint.sessionID)
 
         // Prompt claiming is linearized with this observer's membership write, and the fence has to
@@ -962,7 +962,7 @@ extension AgentSessionLinkRuntimeBridge {
             reservation: reservation,
             initialSnapshot: seed,
             sourcePublicationSequence: seedSequence,
-            runFacts: seedFacts
+            supplementalNeedsUser: seedSupplementalNeedsUser
         )
         /// The new first-lane exception, and a delegated Add whose scope authority ended during the
         /// activation hop, must not publish inventory for a consumed activation. Rollback remains in
@@ -1080,8 +1080,8 @@ extension AgentSessionLinkRuntimeBridge {
             // replay burst reproduces it and is correctly dropped instead of advancing
             // `change_sequence`.
             lastPublishedSnapshotBySession[targetEndpoint.sessionID] = seed
-            let initialFrame = seedFacts?.supplementalNeedsUser == nil ? nil : TargetPublicationFrame(
-                endpoint: targetEndpoint, sourceSequence: seedSequence, snapshot: seed, runFacts: seedFacts
+            let initialFrame = seedSupplementalNeedsUser == nil ? nil : TargetPublicationFrame(
+                endpoint: targetEndpoint, sourceSequence: seedSequence, snapshot: seed, supplementalNeedsUser: seedSupplementalNeedsUser
             )
             installObservation(for: liveTarget, initialActivity: seed.lastActivityAt, initialFrame: initialFrame)
         } else if chains[targetEndpoint.sessionID] == nil {

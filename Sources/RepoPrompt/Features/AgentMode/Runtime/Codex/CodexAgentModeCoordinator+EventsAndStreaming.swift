@@ -42,41 +42,13 @@ extension CodexAgentModeCoordinator {
             onCalled: { [weak self, weak session] invocationID, toolName, args in
                 guard let self, let session else { return }
                 if let capturedOwner, !session.isCurrentRunAttemptForCurrentBinding(capturedOwner, expectedRunID: runID) { return }
-                observeCodexHostIdentity(session: session, owner: capturedOwner, runID: runID, hostID: invocationID, isResult: false, isError: false)
                 handleCodexToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
             },
             onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
                 guard let self, let session else { return }
                 if let capturedOwner, !session.isCurrentRunAttemptForCurrentBinding(capturedOwner, expectedRunID: runID) { return }
-                observeCodexHostIdentity(session: session, owner: capturedOwner, runID: runID, hostID: invocationID, isResult: true, isError: isError)
                 handleCodexToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
             }
-        )
-    }
-
-    private func observeCodexHostIdentity(
-        session: AgentTabSession,
-        owner: AgentRunOwnership?,
-        runID: UUID,
-        hostID: UUID,
-        isResult: Bool,
-        isError: Bool
-    ) {
-        guard let owner, session.selectedAgent == .codexExec,
-              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
-        else {
-            session.noteUncertainToolCorrelation()
-            return
-        }
-        _ = session.quietLedger.observeCodexHost(
-            owner: owner,
-            runID: runID,
-            currentThreadID: session.codexConversationID,
-            currentTurnID: currentAuthoritativeNativeToolTurnID(for: session),
-            context: MCPInvocationContextBridge.current,
-            hostID: hostID,
-            isResult: isResult,
-            isError: isError
         )
     }
 
@@ -87,7 +59,6 @@ extension CodexAgentModeCoordinator {
         session: AgentTabSession
     ) {
         guard isRepoPromptTrackerToolName(toolName) else { return }
-        if invocationID == nil { session.noteUncertainToolCorrelation() }
         logCodexTranscriptOrdering(
             "tracker toolCall received",
             session: session,
@@ -117,7 +88,6 @@ extension CodexAgentModeCoordinator {
         session: AgentTabSession
     ) {
         guard isRepoPromptTrackerToolName(toolName) else { return }
-        if invocationID == nil { session.noteUncertainToolCorrelation() }
         logCodexTranscriptOrdering(
             "tracker toolResult received",
             session: session,
@@ -783,8 +753,7 @@ extension CodexAgentModeCoordinator {
     }
 
     private func finalizeStreamingItems(in session: AgentTabSession) {
-        // Flag-only finalization preserves the allocated range, as on the shared VM path.
-        session.mutateItemsBatch(touchActivity: false, preservesQuietRange: true) { items in
+        session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].isStreaming {
                 items[index].isStreaming = false
             }
@@ -812,7 +781,6 @@ extension CodexAgentModeCoordinator {
         notifyOnCompleted: Bool = true,
         deleteDeferredFilesWhenFailureHasNoInFlight: Bool = false,
         providerSuccessor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = nil,
-        classifiesQuietCheckIn: Bool = false,
         expectedOwnership: AgentRunOwnership? = nil
     ) async {
         guard let ownership = session.activeRunOwnership,
@@ -823,7 +791,6 @@ extension CodexAgentModeCoordinator {
         }
         guard expectedOwnership == nil || expectedOwnership == ownership else { return }
         let expectedRunID = session.runID
-        if session.hasOwnPendingQuietInteraction { session.quietLedger.noteOccurrence(owner: ownership) }
         let resumeTimedOut = session.codexNativeStartupDisposition == .resumeTimedOut
         if resumeTimedOut {
             // Consume the startup failure exactly once, before any terminal await.
@@ -875,19 +842,6 @@ extension CodexAgentModeCoordinator {
             .deleteFiles
         }
         let terminalBinding = terminalSessionBinder(session)
-        #if DEBUG
-            let usesInjectedCut = session.test_flushQuietToolObservations != nil
-        #else
-            let usesInjectedCut = false
-        #endif
-        if !usesInjectedCut {
-            terminalBinding.terminalObservations = CodexTerminalObservationDelegate(
-                coordinator: self,
-                session: session,
-                ownership: ownership,
-                expectedRunID: expectedRunID
-            )
-        }
         let request = AgentRunTerminalCommitBarrier.Request(
             binding: terminalBinding,
             ownership: ownership,
@@ -904,7 +858,6 @@ extension CodexAgentModeCoordinator {
             supportsFollowUp: providerSuccessor == nil,
             providerSuccessor: providerSuccessor,
             notifyTurnComplete: turnStatus == .completed && notifyOnCompleted,
-            classifiesQuietCheckIn: classifiesQuietCheckIn,
             providerDrainGeneration: session.providerTerminalDrainGeneration,
             providerBuffersAreDrained: { [weak self] in
                 self?.codexTerminalBuffersAreDrained(session) == true
@@ -1012,38 +965,6 @@ extension CodexAgentModeCoordinator {
             return
         }
         if let ownership = session.activeRunOwnership {
-            switch event {
-            case let .assistantDelta(text), let .canonicalAssistantDelta(text, _):
-                session.quietLedger.noteDeclarationAssistantText(owner: ownership, text: text)
-            case let .assistantCompleted(payload):
-                session.quietLedger.noteDeclarationAssistantText(owner: ownership, text: payload.text)
-            default: break
-            }
-            var provisionalDeclaration = false
-            let nativeTool: (String, UUID?, CodexNativeSessionController.MCPToolIdentity?, Bool, Bool)? = switch event {
-            case let .toolCall(name, id, _, identity): (name, id, identity, false, false)
-            case let .toolResult(name, id, _, _, error, identity): (name, id, identity, true, error != false)
-            default: nil
-            }
-            if let (name, nativeID, identity, isResult, isError) = nativeTool,
-               AgentToolTrackingSupport.isExplicitRepoPromptTool(name)
-            {
-                let exact = session.quietLedger.observeCodexNative(
-                    owner: ownership,
-                    runID: session.runID,
-                    currentThreadID: session.codexConversationID,
-                    currentTurnID: currentAuthoritativeNativeToolTurnID(for: session),
-                    identity: identity,
-                    nativeID: nativeID,
-                    isResult: isResult,
-                    isError: isError
-                )
-                provisionalDeclaration = exact && !isError
-                    && MCPIntegrationHelper.canonicalRepoPromptToolName(name) == MCPWindowToolName.selfNoop
-                #if DEBUG
-                    if let identity, exact, session.test_codexQuietDeclarationMembership?(identity) == true { provisionalDeclaration = true }
-                #endif
-            }
             let progress: (kind: AgentRunLivenessSignalKind, stage: AgentRunLifecycleStage, retryIntent: AgentRunRetryIntent) = switch event {
             case .toolCall, .toolResult, .commandExecutionRunning:
                 (.toolActivity, .running, .none)
@@ -1071,8 +992,7 @@ extension CodexAgentModeCoordinator {
                 ownership: ownership,
                 kind: progress.kind,
                 stage: progress.stage,
-                retryIntent: progress.retryIntent,
-                quietDeclarationRepresentation: provisionalDeclaration
+                retryIntent: progress.retryIntent
             )
         }
         #if DEBUG
@@ -1568,7 +1488,6 @@ extension CodexAgentModeCoordinator {
                 reason: "turn-completed-\(status)",
                 errorMessage: failureMessage,
                 providerSuccessor: providerSuccessor,
-                classifiesQuietCheckIn: status == .completed && completionOwnership != nil,
                 expectedOwnership: completionOwnership
             )
             AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] turnCompleted turnID=\(turnID ?? "nil") status=\(status) items=\(session.items.count) runState=\(session.runState)")
@@ -1722,53 +1641,5 @@ extension CodexAgentModeCoordinator {
                 )
             }
         #endif
-    }
-}
-
-@MainActor
-private final class CodexTerminalObservationDelegate: AgentRunTerminalObservationDelegate {
-    private weak var coordinator: CodexAgentModeCoordinator?
-    private weak var session: AgentTabSession?
-    private let ownership: AgentRunOwnership
-    private let expectedRunID: UUID?
-
-    init(
-        coordinator: CodexAgentModeCoordinator,
-        session: AgentTabSession,
-        ownership: AgentRunOwnership,
-        expectedRunID: UUID?
-    ) {
-        self.coordinator = coordinator
-        self.session = session
-        self.ownership = ownership
-        self.expectedRunID = expectedRunID
-    }
-
-    var canFlushQuietToolObservations: Bool {
-        true
-    }
-
-    func flushQuietToolObservations() async -> Bool {
-        guard let coordinator, let session, let runID = expectedRunID,
-              session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: runID),
-              session.quietLedger.acceptedDeclarationInvocationID(owner: ownership) != nil,
-              !coordinator.activeToolQuery(runID),
-              !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: coordinator.windowID, runID: runID),
-              let tracker = coordinator.toolTrackingByTabID[session.tabID] else { return false }
-        // Host-call identity may itself be waiting in this already-enqueued FIFO. Exact
-        // native result and complete host association remain mandatory at the second cut.
-        await tracker.waitForPendingEventDeliveries()
-        return true
-    }
-
-    func quietToolObservationsAreComplete() -> Bool {
-        guard let coordinator, let session, let runID = expectedRunID,
-              session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: runID),
-              let id = session.quietLedger.acceptedDeclarationInvocationID(owner: ownership),
-              !coordinator.activeToolQuery(runID),
-              !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: coordinator.windowID, runID: runID) else { return false }
-        return session.quietLedger.codexAssociationIsComplete(
-            owner: ownership, hostID: id, runID: runID, threadID: session.codexConversationID
-        ) && session.quietLedger.declarationMaySeal(owner: ownership, canonicalInvocations: [id])
     }
 }

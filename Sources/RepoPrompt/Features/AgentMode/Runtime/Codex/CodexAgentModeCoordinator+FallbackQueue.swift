@@ -528,7 +528,6 @@ extension CodexAgentModeCoordinator {
             session: session,
             dispatchID: promptDispatchID
         )
-        defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         let requiredLaneUnavailable = monitoring?.mustAbortDispatch == true
             || (monitoring == nil && AgentSessionLinkExecutionRuntime.dispatchRequiresLaneBatch(session, promptDispatchID))
         guard !requiredLaneUnavailable else {
@@ -539,10 +538,9 @@ extension CodexAgentModeCoordinator {
             await failCodexFallbackDispatch(session: session, entry: head, message: nil)
             return false
         }
-        session.noteAcceptedTaskInput() // Fallback replay on reused/new ownership remains ordinary.
         await controller.prepareUserTurnPermissions()
         let inputProof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
-        // Managed metadata and quiet qualification can suspend too, even without local input.
+        // Managed metadata proof can suspend too, even without local input.
         guard ownsFallbackDispatch()
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)

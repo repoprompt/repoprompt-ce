@@ -107,7 +107,6 @@ def validate_shard_args(shard_count: int, shard_index: int) -> None:
 # Estimates NEVER select/skip tests or relax deadlines
 # or coverage. No clock, environment, cache, or network input may change the plan.
 SLOW_SUITE_ESTIMATES = (
-    ('RepoPromptTests.AgentQuietCheckInModelTests', 78959, 1),
     ('RepoPromptTests.AgentRunStartBudgetTests', 55797, 8),
     ('RepoPromptTests.AgentSessionHandoffWorktreeBindingTests', 35543, 20),
     ('RepoPromptTests.AgentSessionLaneFirstSaveTests', 33775, 48),

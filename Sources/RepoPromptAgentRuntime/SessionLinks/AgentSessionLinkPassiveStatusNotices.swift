@@ -94,10 +94,8 @@ package struct AgentSessionLinkPassiveStatusNotices {
         package let idleSince: Date?
         package let waitingOn: DomainAgentSessionWaitingOn?
         package let latestVisibleAssistantPreview: String?
-        /// Proof from this exact publication only; nil never means zero.
-        package var runFacts: AgentRunQuietFacts?
         package let managedMetadata: ManagedMetadata?
-        /// Wait evidence is separate from status identity and counters-only receipt proof.
+        /// Wait evidence is separate from status identity.
         package var hasPendingInteraction: Bool
         package var supplementalNeedsUser: Bool?
 
@@ -112,7 +110,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
                 && lhs.status == rhs.status && lhs.idleForSend == rhs.idleForSend
                 && lhs.idleSince == rhs.idleSince && lhs.waitingOn == rhs.waitingOn
                 && lhs.latestVisibleAssistantPreview == rhs.latestVisibleAssistantPreview
-                && lhs.runFacts == rhs.runFacts
         }
 
         package func hash(into hasher: inout Hasher) {
@@ -125,7 +122,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
             hasher.combine(idleSince)
             hasher.combine(waitingOn)
             hasher.combine(latestVisibleAssistantPreview)
-            hasher.combine(runFacts)
         }
 
         package init(
@@ -138,16 +134,13 @@ package struct AgentSessionLinkPassiveStatusNotices {
             idleSince: Date? = nil,
             waitingOn: DomainAgentSessionWaitingOn? = nil,
             latestVisibleAssistantPreview: String? = nil,
-            runFacts: AgentRunQuietFacts? = nil,
+            supplementalNeedsUser: Bool? = nil,
             managedMetadata: ManagedMetadata? = nil,
             hasPendingInteraction: Bool = false
         ) {
             self.managedMetadata = managedMetadata
             self.hasPendingInteraction = hasPendingInteraction
-            supplementalNeedsUser = runFacts?.supplementalNeedsUser
-            self.runFacts = runFacts.flatMap {
-                AgentRunQuietFacts(settledThrough: $0.settledThrough, ordinaryThrough: $0.ordinaryThrough)
-            }
+            self.supplementalNeedsUser = supplementalNeedsUser
             self.reference = reference
             self.targetEndpoint = targetEndpoint
             self.targetSessionID = targetSessionID
@@ -200,36 +193,13 @@ package struct AgentSessionLinkPassiveStatusNotices {
         /// inside one queue epoch, and a single failed attempt would suppress every future identical
         /// transition for the life of the link.
         package let edgeSequence: UInt64
-        /// This row's current paired proof. Never filled from the observation cache or old receipt.
-        package let runFacts: AgentRunQuietFacts?
-        /// The immutable payable cutoff; a same-status unpaired refresh may retain an older one.
-        package let receiptSettledThrough: UInt64?
-        /// Known same-endpoint coverage survives unknown current proof.
-        package let ordinaryThrough: UInt64?
-        /// Opening cutoff from a preceding fresh observation, preserved through coalescing.
-        /// Never reconstructed from the representation cache or a later closing cutoff.
-        package let openingSettledThrough: UInt64?
-
-        /// Read-only snapshot projection of the reducer's ONE live position, not another counter,
-        /// receipt cutoff, or debt flag. Only snapshot construction writes this value copy.
-        fileprivate var deliveredThroughAtSnapshot: UInt64?
 
         package var isStatusEdge: Bool {
             Self.isStatusEdge(from: fromStatus, to: toStatus)
         }
 
         package var isRoutineWakeEligible: Bool {
-            let freshIdle = toStatus == .idle && runFacts != nil
-            let unpaid = ordinaryThrough.map { ordinary in
-                deliveredThroughAtSnapshot.map { ordinary > $0 } ?? true
-            } ?? false
-            if freshIdle, let runFacts, let openingSettledThrough,
-               runFacts.settledThrough > openingSettledThrough,
-               let deliveredThroughAtSnapshot, runFacts.ordinaryThrough <= deliveredThroughAtSnapshot
-            {
-                return false
-            }
-            return isStatusEdge || (freshIdle && unpaid)
+            isStatusEdge
         }
 
         fileprivate static func isStatusEdge(from: Status, to: Status) -> Bool {
@@ -260,17 +230,9 @@ package struct AgentSessionLinkPassiveStatusNotices {
             latestVisibleAssistantPreview: String? = nil,
             changeSequence: UInt64,
             edgeSequence: UInt64? = nil,
-            runFacts: AgentRunQuietFacts? = nil,
-            receiptSettledThrough: UInt64? = nil,
-            ordinaryThrough: UInt64? = nil,
-            openingSettledThrough: UInt64? = nil,
             managedMetadata: ManagedMetadata? = nil
         ) {
             self.managedMetadata = managedMetadata
-            self.runFacts = runFacts
-            self.receiptSettledThrough = receiptSettledThrough ?? runFacts?.settledThrough
-            self.ordinaryThrough = ordinaryThrough ?? runFacts?.ordinaryThrough
-            self.openingSettledThrough = openingSettledThrough
             self.edgeSequence = edgeSequence ?? changeSequence
             self.reference = reference
             self.targetEndpoint = targetEndpoint
@@ -497,44 +459,19 @@ package struct AgentSessionLinkPassiveStatusNotices {
             /// Occurrence identity of this exact transition. Stable across metadata refreshes,
             /// strictly advancing for a genuinely new transition.
             package let edgeSequence: UInt64
-            package var ordinaryThrough: UInt64?
-
-            /// A coverage row's displayed pair may rebase without becoming a new occurrence.
-            /// Real edges always advance edgeSequence; legacy unknown-only rows keep shape identity.
-            package static func == (lhs: Self, rhs: Self) -> Bool {
-                lhs.reference == rhs.reference && lhs.targetEndpoint == rhs.targetEndpoint
-                    && lhs.edgeSequence == rhs.edgeSequence && lhs.ordinaryThrough == rhs.ordinaryThrough
-                    && (
-                        lhs.ordinaryThrough != nil
-                            || (lhs.fromStatus == rhs.fromStatus && lhs.toStatus == rhs.toStatus)
-                    )
-            }
-
-            package func hash(into hasher: inout Hasher) {
-                hasher.combine(reference)
-                hasher.combine(targetEndpoint)
-                hasher.combine(edgeSequence)
-                hasher.combine(ordinaryThrough)
-                if ordinaryThrough == nil {
-                    hasher.combine(fromStatus)
-                    hasher.combine(toStatus)
-                }
-            }
 
             package init(
                 reference: DomainAgentSessionLinkReference,
                 targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
                 fromStatus: Status,
                 toStatus: Status,
-                edgeSequence: UInt64,
-                ordinaryThrough: UInt64? = nil
+                edgeSequence: UInt64
             ) {
                 self.reference = reference
                 self.targetEndpoint = targetEndpoint
                 self.fromStatus = fromStatus
                 self.toStatus = toStatus
                 self.edgeSequence = edgeSequence
-                self.ordinaryThrough = ordinaryThrough
             }
         }
 
@@ -650,8 +587,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
                         targetEndpoint: $0.targetEndpoint,
                         fromStatus: $0.fromStatus,
                         toStatus: $0.toStatus,
-                        edgeSequence: $0.edgeSequence,
-                        ordinaryThrough: $0.ordinaryThrough
+                        edgeSequence: $0.edgeSequence
                     )
                 },
                 attentionOccurrences: attentionRequests.map(\.occurrence),
@@ -664,14 +600,12 @@ package struct AgentSessionLinkPassiveStatusNotices {
     package struct DeliveredStatus: Hashable {
         package let reference: DomainAgentSessionLinkReference
         package let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
-        package let settledThrough: UInt64?
         package let toStatus: Status
         package let changeSequence: UInt64
         package let isRoutineWakeEligible: Bool
 
         package init(entry: PendingEntry) {
             targetEndpoint = entry.targetEndpoint
-            settledThrough = entry.receiptSettledThrough
             reference = entry.reference
             toStatus = entry.toStatus
             changeSequence = entry.changeSequence
@@ -730,7 +664,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
     private struct Observation: Hashable {
         let sample: Sample
         let observedAt: Date
-        let lastKnownRunFacts: AgentRunQuietFacts?
 
         var targetEndpoint: DomainAgentSessionLinkEndpointIdentity {
             sample.targetEndpoint
@@ -744,21 +677,19 @@ package struct AgentSessionLinkPassiveStatusNotices {
             sample.status
         }
 
-        init(sample: Sample, observedAt: Date, lastKnownRunFacts: AgentRunQuietFacts? = nil) {
+        init(sample: Sample, observedAt: Date) {
             self.sample = sample
             self.observedAt = observedAt
-            self.lastKnownRunFacts = sample.runFacts ?? lastKnownRunFacts
         }
 
         /// The latest sample time enriches a future attention occurrence but is not itself queue
         /// content. Re-observing byte-identical state must not advance the reducer revision.
         static func == (lhs: Observation, rhs: Observation) -> Bool {
-            lhs.sample == rhs.sample && lhs.lastKnownRunFacts == rhs.lastKnownRunFacts
+            lhs.sample == rhs.sample
         }
 
         func hash(into hasher: inout Hasher) {
             hasher.combine(sample)
-            hasher.combine(lastKnownRunFacts)
         }
     }
 
@@ -780,23 +711,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
     /// lane-less snapshot, which the fence would read as "no lane is selected any more" and use to
     /// retract a live attempt and reset every consumed-epoch watermark.
     package private(set) var autoWakeLanes: [AutoWakeLane] = []
-
-    private struct DeliveredRunPosition {
-        let target: DomainAgentSessionLinkEndpointIdentity
-        var through: UInt64?
-        /// Ordinary watermark this lane's evicted rows already disclosed as anonymous overflow.
-        /// Representation-only: it never pays, and a late exact receipt still advances `through`.
-        /// A quiet close may not re-represent this debt as a fresh occurrence; only a newer ordinary
-        /// watermark can, which keeps quiet churn from inflating overflow or failure identity.
-        var overflowDisclosedOrdinaryThrough: UInt64?
-    }
-
-    /// One position per live lane, not per pending row. Target unreadability does not retire it.
-    private var deliveredRunThrough: [DomainAgentSessionLinkReference: DeliveredRunPosition] = [:]
-
-    package func deliveredRunThrough(for reference: DomainAgentSessionLinkReference) -> UInt64? {
-        deliveredRunThrough[reference]?.through
-    }
 
     package struct LocalInputFrontier {
         package let target: DomainAgentSessionLinkEndpointIdentity
@@ -853,23 +767,14 @@ package struct AgentSessionLinkPassiveStatusNotices {
     }
 
     package var snapshot: Snapshot {
-        // Reuse the existing <=16 sorted entry buffer. Projection does not mutate the queue or own
-        // payment state; admission must see payment even when status cleanup intentionally retained
-        // a newer row. No per-claim position map or extra index travels with the snapshot.
-        var entries = orderedPendingEntries
-        for index in entries.indices {
-            if let position = deliveredRunThrough[entries[index].reference], position.target == entries[index].targetEndpoint {
-                entries[index].deliveredThroughAtSnapshot = position.through
-            }
-        }
-        return Snapshot(
+        Snapshot(
             observerEndpoint: observerEndpoint,
             queueEpoch: queueEpoch,
             queueRevision: queueRevision,
             linkSetRevision: linkSetRevision,
             isEnabled: isEnabled,
             isDeliverable: isEnabled && isDeliverable,
-            entries: entries,
+            entries: orderedPendingEntries,
             attentionRequests: orderedPendingAttentionRequests,
             overseerMessages: orderedPendingOverseerMessages,
             unacknowledgedOverflowCount: overflowProduced - overflowAcknowledged,
@@ -917,7 +822,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
         pendingAttentionByReference.removeAll()
         clearOverseerMessages()
         lastObservedStatus = baselines(from: samples, observedAt: observedAt)
-        resetDeliveredPositions(samples)
         advanceQueueRevision()
     }
 
@@ -937,7 +841,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
         isDeliverable = false
         self.linkSetRevision = linkSetRevision
         lastObservedStatus.removeAll()
-        deliveredRunThrough.removeAll()
         pendingByReference.removeAll()
         pendingAttentionByReference.removeAll()
         clearOverseerMessages()
@@ -984,7 +887,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
             localInputFrontiers.removeAll()
             isDeliverable = deliverable
             lastObservedStatus = newBaselines
-            resetDeliveredPositions(samples)
             pendingByReference.removeAll()
             pendingAttentionByReference.removeAll()
             clearOverseerMessages()
@@ -1001,8 +903,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         let currentByReference = samplesByReference(samples)
         changed = retireInactiveAttention(samples: currentByReference) || changed
         let currentReferences = Set(currentByReference.keys)
-        let removedReferences = Set(deliveredRunThrough.keys).subtracting(currentReferences)
-            .union(Set(lastObservedStatus.keys).subtracting(currentReferences))
+        let removedReferences = Set(lastObservedStatus.keys).subtracting(currentReferences)
             .union(Set(pendingByReference.keys).subtracting(currentReferences))
             .union(Set(pendingAttentionByReference.keys).subtracting(currentReferences))
             .union(Set(pendingOverseerMessagesByReference.keys).subtracting(currentReferences))
@@ -1010,7 +911,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
         if !removedReferences.isEmpty {
             changed = true
             for reference in removedReferences {
-                deliveredRunThrough.removeValue(forKey: reference)
                 lastObservedStatus.removeValue(forKey: reference)
                 pendingByReference.removeValue(forKey: reference)
                 pendingAttentionByReference.removeValue(forKey: reference)
@@ -1019,12 +919,14 @@ package struct AgentSessionLinkPassiveStatusNotices {
             }
         }
 
-        for var sample in sortedSamples(currentByReference.values) {
+        for sample in sortedSamples(currentByReference.values) {
             let reference = sample.reference
-            let priorPosition = deliveredRunThrough[reference]
-            let isNewLane = priorPosition?.target != sample.targetEndpoint
-            if isNewLane {
-                deliveredRunThrough[reference] = DeliveredRunPosition(target: sample.targetEndpoint, through: nil)
+            let targetEndpointChanged =
+                (lastObservedStatus[reference].map { $0.targetEndpoint != sample.targetEndpoint } ?? false)
+                    || (pendingByReference[reference].map { $0.targetEndpoint != sample.targetEndpoint } ?? false)
+                    || (pendingAttentionByReference[reference].map { $0.targetEndpoint != sample.targetEndpoint } ?? false)
+                    || (pendingOverseerMessagesByReference[reference].map { $0.sourceEndpoint != sample.targetEndpoint } ?? false)
+            if targetEndpointChanged {
                 lastObservedStatus.removeValue(forKey: reference)
                 pendingByReference.removeValue(forKey: reference)
                 pendingAttentionByReference.removeValue(forKey: reference)
@@ -1033,20 +935,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
                 changed = true
             }
             if sample.status == .unavailable {
-                sample.hasPendingInteraction = false
-                sample.supplementalNeedsUser = nil
-                // Remove public detail/attention, not the same-endpoint monotonic cache. An
-                // unavailable placeholder has NO fresh pair and cannot baseline, close, or pay;
-                // its existing Observation cache rejects a regressing first return without a resume
-                // flag or a second map. Default-unknown hosts keep their upstream removal behavior.
-                if let known = lastObservedStatus[reference]?.lastKnownRunFacts {
-                    sample.runFacts = nil
-                    let unavailable = Observation(sample: sample, observedAt: observedAt, lastKnownRunFacts: known)
-                    changed = lastObservedStatus[reference] != unavailable || changed
-                    lastObservedStatus[reference] = unavailable
-                } else {
-                    changed = lastObservedStatus.removeValue(forKey: reference) != nil || changed
-                }
+                changed = lastObservedStatus.removeValue(forKey: reference) != nil || changed
                 changed = pendingByReference.removeValue(forKey: reference) != nil || changed
                 changed = pendingAttentionByReference.removeValue(forKey: reference) != nil || changed
                 // A source status gap doesn't revoke the exact link or reset its message spacing.
@@ -1055,50 +944,13 @@ package struct AgentSessionLinkPassiveStatusNotices {
 
             let preceding = lastObservedStatus[reference]
             changed = noteNeedsUserEntry(sample: sample, preceding: preceding, observedAt: observedAt) || changed
-            if let incoming = sample.runFacts, let known = preceding?.lastKnownRunFacts,
-               incoming.settledThrough < known.settledThrough || incoming.ordinaryThrough < known.ordinaryThrough
-            {
-                sample.runFacts = nil
-            }
-            if let incoming = sample.runFacts, let delivered = deliveredRunThrough[reference]?.through,
-               incoming.settledThrough < delivered { sample.runFacts = nil }
-            let priorStatus = preceding?.status == .unavailable ? sample.status : preceding?.status ?? sample.status
-            let statusChanged = priorStatus != sample.status
-            let immediateEdge = PendingEntry.isStatusEdge(from: priorStatus, to: sample.status)
             // Decoration is not status debt. Preserve occurrence/receipt identity and the status
             // timestamp even when a provider already holds a frozen claim with older cached facts.
             if let entry = pendingByReference[reference], entry.managedMetadata != sample.managedMetadata {
                 pendingByReference[reference]?.managedMetadata = sample.managedMetadata
                 changed = true
             }
-            let oldEntry = pendingByReference[reference]
-            let known = sample.runFacts ?? preceding?.lastKnownRunFacts
-            // First proof baselines a fresh lane, never an already-observed unpaid status edge.
-            let isBaseline = deliveredRunThrough[reference]?.through == nil && sample.runFacts != nil
-                && oldEntry == nil && !immediateEdge
-            if isBaseline {
-                deliveredRunThrough[reference]?.through = sample.runFacts?.settledThrough
-            }
-            let delivered = deliveredRunThrough[reference]?.through
-            let owesCoverage = known.map { facts in
-                delivered.map { facts.ordinaryThrough > $0 } ?? (oldEntry != nil || immediateEdge)
-            } ?? false
-            let overflowDisclosed = deliveredRunThrough[reference]?.overflowDisclosedOrdinaryThrough
-            let owesUndisclosedCoverage = owesCoverage
-                && known.map { facts in overflowDisclosed.map { facts.ordinaryThrough > $0 } ?? true } ?? false
-            let freshIdleDebt = sample.status == .idle && sample.runFacts != nil && owesCoverage
-            let newOrdinary = sample.runFacts.map { $0.ordinaryThrough > (preceding?.lastKnownRunFacts?.ordinaryThrough ?? 0) } ?? false
-            let reacquired = sample.runFacts != nil && preceding?.sample.runFacts == nil
-            changed = changed || statusChanged
-            let quietInterval: Bool = if let opening = preceding?.sample.runFacts, let closing = sample.runFacts {
-                closing.settledThrough > opening.settledThrough
-                    && closing.ordinaryThrough == opening.ordinaryThrough
-            } else {
-                false
-            }
-            lastObservedStatus[reference] = Observation(
-                sample: sample, observedAt: observedAt, lastKnownRunFacts: known
-            )
+            lastObservedStatus[reference] = Observation(sample: sample, observedAt: observedAt)
             if let attention = pendingAttentionByReference[reference], !attention.hasSameCurrentMetadata(as: sample) {
                 pendingAttentionByReference[reference] = attention.refreshed(from: sample, observedAt: observedAt)
                 changed = true
@@ -1106,78 +958,59 @@ package struct AgentSessionLinkPassiveStatusNotices {
                 pendingAttentionByReference[reference]?.managedMetadata = sample.managedMetadata
                 changed = true
             }
-            // A first observation is a silent baseline, but a surviving position returning from an
-            // unavailable/proof gap must recover owed work BEFORE same-status early return.
-            let recoverDebt = freshIdleDebt && owesUndisclosedCoverage && !isBaseline && (newOrdinary || reacquired)
-            if preceding == nil && !recoverDebt { continue }
-            let quietClose = sample.status == .idle && quietInterval
-            var origin = oldEntry?.fromStatus ?? priorStatus
-            if sample.status == .waiting, statusChanged, let oldEntry, !oldEntry.isStatusEdge {
-                // A retained coverage-only waiting row cannot swallow the next real waiting edge.
-                origin = priorStatus
-            }
-            let coalescedEdge = PendingEntry.isStatusEdge(from: origin, to: sample.status)
-            let retainsCoverage = oldEntry != nil && owesCoverage
-            // A quiet successor may be the first observed close after ordinary coverage was
-            // sampled only while running. Quiet proof cannot suppress that still-unpaid coverage,
-            // but debt an eviction already disclosed as overflow is not a fresh occurrence.
-            let shouldRepresent = retainsCoverage || recoverDebt || (oldEntry != nil && !statusChanged)
-                || (statusChanged && coalescedEdge && (!quietClose || owesUndisclosedCoverage))
-            if !shouldRepresent {
-                if statusChanged, oldEntry != nil {
-                    pendingByReference.removeValue(forKey: reference)
-                    changed = true
-                }
+
+            guard let preceding else {
+                changed = true
                 continue
             }
 
-            let advancesEdge = recoverDebt && newOrdinary
-                || (statusChanged && !quietClose && ((sample.status == .idle && immediateEdge) || coalescedEdge))
-            let cutoff = sample.runFacts?.settledThrough ?? (!statusChanged ? oldEntry?.receiptSettledThrough : nil)
-            // A frozen old cutoff is payable, but cannot masquerade as current fresh idle proof.
-            let opening: UInt64? = if advancesEdge || oldEntry == nil {
-                // A new occurrence uses its immediately preceding frame, not the retained display
-                // origin. Quiet refresh/coalescing preserves the old occurrence's boundary.
-                preceding?.sample.runFacts?.settledThrough
-            } else {
-                // Positive quiet evidence can supply an unknown occurrence opening, without
-                // replacing an earlier known boundary or acknowledging the pending ordinary work.
-                oldEntry?.openingSettledThrough ?? (quietClose ? preceding?.sample.runFacts?.settledThrough : nil)
+            let priorStatus = preceding.status
+            let statusChanged = priorStatus != sample.status
+            let oldEntry = pendingByReference[reference]
+            if statusChanged {
+                changed = true
+                let origin = oldEntry?.fromStatus ?? priorStatus
+                if PendingEntry.isStatusEdge(from: origin, to: sample.status) {
+                    nextChangeSequence += 1
+                    pendingByReference[reference] = PendingEntry(
+                        reference: reference,
+                        targetEndpoint: sample.targetEndpoint,
+                        targetSessionID: sample.targetSessionID,
+                        displayName: sample.displayName,
+                        fromStatus: origin,
+                        toStatus: sample.status,
+                        observedAt: observedAt,
+                        idleForSend: sample.idleForSend,
+                        idleSince: sample.idleSince,
+                        waitingOn: sample.waitingOn,
+                        latestVisibleAssistantPreview: sample.latestVisibleAssistantPreview,
+                        changeSequence: nextChangeSequence,
+                        edgeSequence: nextChangeSequence,
+                        managedMetadata: sample.managedMetadata
+                    )
+                } else if oldEntry != nil {
+                    pendingByReference.removeValue(forKey: reference)
+                }
+            } else if let oldEntry, !oldEntry.hasSameFinalMetadata(as: sample) {
+                nextChangeSequence += 1
+                pendingByReference[reference] = PendingEntry(
+                    reference: reference,
+                    targetEndpoint: sample.targetEndpoint,
+                    targetSessionID: sample.targetSessionID,
+                    displayName: sample.displayName,
+                    fromStatus: oldEntry.fromStatus,
+                    toStatus: sample.status,
+                    observedAt: observedAt,
+                    idleForSend: sample.idleForSend,
+                    idleSince: sample.idleSince,
+                    waitingOn: sample.waitingOn,
+                    latestVisibleAssistantPreview: sample.latestVisibleAssistantPreview,
+                    changeSequence: nextChangeSequence,
+                    edgeSequence: oldEntry.edgeSequence,
+                    managedMetadata: sample.managedMetadata
+                )
+                changed = true
             }
-            if quietClose, let oldEntry { origin = oldEntry.fromStatus }
-            // A facts-only refresh cannot turn the same positively paid idle occurrence into a
-            // new status debt. A real intervening edge still follows the ordinary path above.
-            if !statusChanged, sample.status == .idle, !owesCoverage,
-               let oldEntry, oldEntry.hasSameFinalMetadata(as: sample),
-               oldEntry.runFacts != sample.runFacts, let closing = oldEntry.runFacts,
-               let opening = oldEntry.openingSettledThrough, closing.settledThrough > opening,
-               let delivered, closing.ordinaryThrough <= delivered
-            {
-                origin = .idle
-            }
-            let ordinary = known?.ordinaryThrough ?? oldEntry?.ordinaryThrough
-            if let oldEntry, !statusChanged, !advancesEdge,
-               oldEntry.hasSameFinalMetadata(as: sample), oldEntry.runFacts == sample.runFacts,
-               oldEntry.receiptSettledThrough == cutoff,
-               oldEntry.ordinaryThrough == ordinary, oldEntry.openingSettledThrough == opening
-            { continue }
-            // Losing only proof freshness does not change the status the frozen receipt rendered.
-            // Keep that receipt applicable; real edges and visible metadata changes still advance it.
-            let preservesStatusReceipt = !statusChanged && !advancesEdge && sample.runFacts == nil
-                && oldEntry?.hasSameFinalMetadata(as: sample) == true
-            nextChangeSequence += 1
-            pendingByReference[reference] = PendingEntry(
-                reference: reference, targetEndpoint: sample.targetEndpoint, targetSessionID: sample.targetSessionID,
-                displayName: sample.displayName, fromStatus: origin, toStatus: sample.status,
-                observedAt: observedAt, idleForSend: sample.idleForSend, idleSince: sample.idleSince,
-                waitingOn: sample.waitingOn, latestVisibleAssistantPreview: sample.latestVisibleAssistantPreview,
-                changeSequence: preservesStatusReceipt ? oldEntry?.changeSequence ?? nextChangeSequence : nextChangeSequence,
-                edgeSequence: advancesEdge ? nextChangeSequence : oldEntry?.edgeSequence ?? nextChangeSequence,
-                runFacts: sample.runFacts, receiptSettledThrough: cutoff,
-                ordinaryThrough: ordinary, openingSettledThrough: opening,
-                managedMetadata: sample.managedMetadata
-            )
-            changed = true
         }
 
         let overflowCount = enforcePendingBound()
@@ -1385,35 +1218,13 @@ package struct AgentSessionLinkPassiveStatusNotices {
 
         // Each receipt names only rendered rows; a newer partial receipt may omit these statuses.
         for delivered in receipt.deliveredStatuses {
-            guard var position = deliveredRunThrough[delivered.reference], position.target == delivered.targetEndpoint else { continue }
-            // An actual rendered receipt may establish an unknown position; proof alone cannot.
-            if let cutoff = delivered.settledThrough, position.through.map({ cutoff > $0 }) ?? true {
-                position.through = cutoff
-                deliveredRunThrough[delivered.reference] = position
-                changed = true
-            }
-            guard let current = pendingByReference[delivered.reference], current.targetEndpoint == delivered.targetEndpoint else { continue }
-            let exact = current.toStatus == delivered.toStatus && current.changeSequence <= delivered.changeSequence
-            let unpaid = current.ordinaryThrough.map { ordinary in position.through.map { ordinary > $0 } ?? true } ?? false
-            if !unpaid, exact || (!current.isStatusEdge && current.ordinaryThrough != nil) {
-                pendingByReference.removeValue(forKey: delivered.reference)
-                changed = true
-            } else if exact, unpaid, delivered.settledThrough == nil {
-                // Settle the shown status, not its unpaid coverage. This inert hitchhiker can only
-                // independently readmit after fresh idle proof; no payment is invented.
-                nextChangeSequence += 1
-                pendingByReference[delivered.reference] = PendingEntry(
-                    reference: current.reference, targetEndpoint: current.targetEndpoint,
-                    targetSessionID: current.targetSessionID, displayName: current.displayName,
-                    fromStatus: current.toStatus, toStatus: current.toStatus, observedAt: current.observedAt,
-                    idleForSend: current.idleForSend, idleSince: current.idleSince, waitingOn: current.waitingOn,
-                    latestVisibleAssistantPreview: current.latestVisibleAssistantPreview,
-                    changeSequence: nextChangeSequence, edgeSequence: current.edgeSequence,
-                    ordinaryThrough: current.ordinaryThrough,
-                    managedMetadata: current.managedMetadata
-                )
-                changed = true
-            }
+            guard let current = pendingByReference[delivered.reference],
+                  current.targetEndpoint == delivered.targetEndpoint,
+                  current.toStatus == delivered.toStatus,
+                  current.changeSequence <= delivered.changeSequence
+            else { continue }
+            pendingByReference.removeValue(forKey: delivered.reference)
+            changed = true
         }
 
         if receipt.queueRevision > lastAcceptedReceiptRevision {
@@ -1491,26 +1302,11 @@ package struct AgentSessionLinkPassiveStatusNotices {
         }
     }
 
-    private mutating func resetDeliveredPositions(_ samples: [Sample]) {
-        deliveredRunThrough = [:]
-        for sample in samples {
-            deliveredRunThrough[sample.reference] = DeliveredRunPosition(
-                target: sample.targetEndpoint, through: sample.status == .unavailable ? nil : sample.runFacts?.settledThrough
-            )
-        }
-    }
-
     private mutating func enforcePendingBound() -> Int {
         let overflowCount = max(0, pendingByReference.count - Self.maximumPendingTargetCount)
         guard overflowCount > 0 else { return 0 }
         for entry in orderedPendingEntries.prefix(overflowCount) {
             pendingByReference.removeValue(forKey: entry.reference)
-            if let ordinary = entry.ordinaryThrough, var position = deliveredRunThrough[entry.reference],
-               position.target == entry.targetEndpoint
-            {
-                position.overflowDisclosedOrdinaryThrough = max(position.overflowDisclosedOrdinaryThrough ?? 0, ordinary)
-                deliveredRunThrough[entry.reference] = position
-            }
         }
         return overflowCount
     }

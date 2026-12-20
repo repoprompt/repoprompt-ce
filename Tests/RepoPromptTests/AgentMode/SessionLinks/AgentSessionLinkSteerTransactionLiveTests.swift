@@ -328,8 +328,7 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 let fixture = try makeFixture()
                 let session = fixture.session
                 session.installRunID(UUID())
-                let owner = session.beginRunAttempt(source: "waiting-quiet-race")
-                session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
+                let owner = session.beginRunAttempt(source: "waiting-owner-race")
                 session.runState = .waitingForUser
 
                 let resumed = Task { @MainActor in
@@ -351,12 +350,11 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 } else {
                     XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "accepted task", tabID: fixture.tabID), .submitted)
                 }
-                XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner), "Acceptance precedes serial/augmentation waits")
                 XCTAssertTrue(session.items.contains { $0.kind == .user })
                 if replaceOwner {
                     _ = session.beginRunAttempt(source: "replacement-owner")
                 } else {
-                    session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
+                    _ = session.endRunAttempt(ifCurrentAttemptID: owner.attemptID, source: "waiting-owner-race")
                 }
                 session.codexDispatchSerialGate.finish(ticket)
                 try await AsyncTestWait.waitUntil("stale prepared row rollback") {
@@ -367,10 +365,8 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 session.instructionContinuation?.resume(throwing: CancellationError())
                 session.instructionWait = nil
                 _ = try? await resumed.value
-                XCTAssertEqual(session.quietLedger.facts?.ordinaryThrough, 1)
                 if replaceOwner {
-                    let successor = try XCTUnwrap(session.activeRunOwnership)
-                    XCTAssertTrue(session.quietLedger.isOpen(owner: successor))
+                    XCTAssertNotNil(session.activeRunOwnership)
                 }
             }
         }

@@ -172,7 +172,6 @@ package struct AgentRunTranscriptProjectionHooks {
 /// Named for the same reason its text-shaped sibling is: a tuple would let a call site keep
 /// compiling while silently ignoring the abort.
 package struct AgentSessionLinkDecoratedAgentMessage {
-    package var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
     package var dispatchContext: AgentSessionLinkDispatchContext?
     package let message: AgentMessage
     package let claim: AgentSessionLinkOutboundPromptClaim?
@@ -180,13 +179,11 @@ package struct AgentSessionLinkDecoratedAgentMessage {
     package let mustAbortDispatch: Bool
 
     package init(
-        quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?,
         dispatchContext: AgentSessionLinkDispatchContext?,
         message: AgentMessage,
         claim: AgentSessionLinkOutboundPromptClaim?,
         mustAbortDispatch: Bool
     ) {
-        self.quietMarkerProducerLifetime = quietMarkerProducerLifetime
         self.dispatchContext = dispatchContext
         self.message = message
         self.claim = claim
@@ -390,33 +387,6 @@ package struct AgentRunCoreHooks {
     }
 }
 
-#if DEBUG
-    @MainActor
-    private final class DebugQuietTerminalObservationDelegate: AgentRunTerminalObservationDelegate {
-        // Keep the completion check paired with the flush even if a new attempt replaces the hooks.
-        private let flush: (@MainActor () async -> Bool)?
-        private let isComplete: AgentDispatchCondition
-
-        init(session: AgentTabSession) {
-            flush = session.test_flushQuietToolObservations
-            isComplete = session.test_quietToolObservationsAreComplete
-        }
-
-        var canFlushQuietToolObservations: Bool {
-            flush != nil
-        }
-
-        func flushQuietToolObservations() async -> Bool {
-            guard let flush else { return false }
-            return await flush()
-        }
-
-        func quietToolObservationsAreComplete() -> Bool {
-            isComplete()
-        }
-    }
-#endif
-
 @MainActor
 private final class AgentRunBoundTerminalSession: AgentRunTerminalSessionBinding {
     private let session: AgentTabSession
@@ -428,9 +398,6 @@ private final class AgentRunBoundTerminalSession: AgentRunTerminalSessionBinding
         self.session = session
         self.hooks = hooks
         successorFence = AgentRunStartStopFence(session: session)
-        #if DEBUG
-            terminalObservations = DebugQuietTerminalObservationDelegate(session: session)
-        #endif
     }
 
     var tabID: UUID {
@@ -503,15 +470,6 @@ private final class AgentRunBoundTerminalSession: AgentRunTerminalSessionBinding
             ?? AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: false)
     }
 
-    func sealQuietCheckIn(
-        owner: AgentRunOwnership,
-        terminalState: AgentSessionRunState,
-        normal: Bool,
-        hasSuccessor: Bool
-    ) {
-        session.sealQuietCheckIn(owner: owner, terminalState: terminalState, normal: normal, hasSuccessor: hasSuccessor)
-    }
-
     func flushPendingAssistantDelta() {
         hooks.transcript.flushPendingAssistantDelta(session)
     }
@@ -529,7 +487,6 @@ private final class AgentRunBoundTerminalSession: AgentRunTerminalSessionBinding
     }
 
     func cancelPendingInteractions(reviewReason: String) {
-        if session.hasOwnPendingQuietInteraction { session.noteAcceptedTaskInput() }
         hooks.interactions.cancelPendingQuestion(session)
         hooks.interactions.cancelPendingApproval(session)
         hooks.interactions.cancelPendingApplyEditsReview(session, reviewReason)

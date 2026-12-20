@@ -193,6 +193,6 @@ final class AgentSessionLinkObservationProjectionTests: XCTestCase {
         )
         session.bindingRestoration.persistentSessionBindingIdentity = binding
         session.bindingRestoration.restorationReadiness = .pending(token)
-        XCTAssertNil(AgentSessionLinkObservationProjection.runFacts(for: session, capturedStatus: .idle))
+        XCTAssertNil(AgentSessionLinkObservationProjection.supplementalNeedsUser(for: session))
     }
 }

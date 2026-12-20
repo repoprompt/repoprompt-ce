@@ -75,7 +75,6 @@ extension AgentModeChatDetailView {
     private struct TranscriptPresentationChangeKey: Equatable {
         let tabID: UUID?
         let revision: Int
-        let displayMaskRevision: UInt64
         let isCompressedHistoryRevealed: Bool
         let isTranscriptWindowExpanded: Bool
         let visibleBlockCount: Int
@@ -90,7 +89,6 @@ extension AgentModeChatDetailView {
         return TranscriptPresentationChangeKey(
             tabID: presentation.tabID,
             revision: presentation.revision,
-            displayMaskRevision: transcriptSnapshot.displayMaskRevision,
             isCompressedHistoryRevealed: presentation.isCompressedHistoryRevealed,
             isTranscriptWindowExpanded: presentation.isTranscriptWindowExpanded,
             visibleBlockCount: presentation.visibleBlocks.count,

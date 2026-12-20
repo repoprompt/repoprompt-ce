@@ -177,8 +177,6 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         XCTAssertFalse(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
             for: session, projectionProtection: session.transcriptProjectionProtection
         ))
-        let owner = session.beginRunAttempt(source: "restored quiet wake")
-        XCTAssertNil(session.quietLedger.baseline(owner: owner))
         return session
     }
 
@@ -220,13 +218,6 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
             let turn = try XCTUnwrap(session.transcript.turns.last)
             XCTAssertEqual(turn.retentionTier, .full)
             XCTAssertNotNil(turn.completedAt)
-            let owner = session.beginRunAttempt(source: "restored quiet wake")
-            if preparedWithPendingQuestion {
-                XCTAssertNil(session.quietLedger.baseline(owner: owner), "The prepared import policy no longer matches the live session")
-            } else {
-                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.turnID, turn.id)
-                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.sourceRevision, session.sourceItemsRevision)
-            }
         }
     }
 

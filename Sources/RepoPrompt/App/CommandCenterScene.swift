@@ -205,7 +205,7 @@ enum CommandCenterConversationHost {
                 guard isCurrent(), !session.terminalCommitInProgress else { return nil }
                 let display = CommandCenterConversationRows.build(
                     transcript: session.transcript, working: session.items,
-                    hiddenIDs: session.quietLedger.hiddenSourceIDs, limit: limit
+                    hiddenIDs: [], limit: limit
                 )
                 return .init(
                     windowID: window.windowID, workspaceID: owner.location.workspaceID,
@@ -279,7 +279,7 @@ enum CommandCenterConversationHost {
                 guard isCurrent(), !session.terminalCommitInProgress else { return nil }
                 let display = CommandCenterConversationRows.build(
                     transcript: session.transcript, working: session.items,
-                    hiddenIDs: session.quietLedger.hiddenSourceIDs, limit: limit
+                    hiddenIDs: [], limit: limit
                 )
                 let title = AgentMCPCanonicalSessionResolver.displayName(for: writer, fallback: fallbackTitle)
                 return .init(

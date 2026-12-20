@@ -567,15 +567,13 @@ package enum AgentTranscriptProjectionBuilder {
     package static func build(
         from transcript: AgentTranscript,
         protection: AgentTranscriptProjectionProtection = .none,
-        context: AgentToolResultProcessingContext? = nil,
-        excludingQuiet: Bool = false
+        context: AgentToolResultProcessingContext? = nil
     ) -> AgentTranscriptProjection {
         buildWithCaches(
             from: transcript,
             protection: protection,
             turnCaches: [:],
-            context: context,
-            excludingQuiet: excludingQuiet
+            context: context
         ).projection
     }
 
@@ -584,7 +582,6 @@ package enum AgentTranscriptProjectionBuilder {
         protection: AgentTranscriptProjectionProtection = .none,
         turnCaches: [UUID: AgentTranscriptTurnProjectionCache],
         context: AgentToolResultProcessingContext? = nil,
-        excludingQuiet: Bool = false,
         replyPresentation: Bool = false,
         onReplyClassification: ((UUID) -> Void)? = nil
     ) -> AgentTranscriptProjectionBuildResult {
@@ -594,7 +591,6 @@ package enum AgentTranscriptProjectionBuilder {
             reusablePrefix: nil,
             turnCaches: turnCaches,
             processingContext: context,
-            excludingQuiet: excludingQuiet,
             replyPresentation: replyPresentation,
             onReplyClassification: onReplyClassification
         )
@@ -618,42 +614,32 @@ package enum AgentTranscriptProjectionBuilder {
         protection: AgentTranscriptProjectionProtection,
         turnCaches: [UUID: AgentTranscriptTurnProjectionCache],
         context: AgentToolResultProcessingContext? = nil,
-        excludingQuiet: Bool = true,
         replyPresentation: Bool = true
     ) -> FinalFullTurnProjectionUpdateResult? {
         guard protection == previousProtection,
               transcript.turns.count == previousTranscript.turns.count,
               !transcript.turns.isEmpty,
-              let canonicalPreviousFinal = previousTranscript.turns.last,
-              let canonicalCurrentFinal = transcript.turns.last,
-              canonicalPreviousFinal.id == canonicalCurrentFinal.id,
-              canonicalPreviousFinal.retentionTier == .full,
-              canonicalCurrentFinal.retentionTier == .full
+              let previousFinal = previousTranscript.turns.last,
+              let currentFinal = transcript.turns.last,
+              previousFinal.id == currentFinal.id,
+              previousFinal.retentionTier == .full,
+              currentFinal.retentionTier == .full
         else {
             return nil
         }
-        let previousFinal = excludingQuiet
-            ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalPreviousFinal)
-            : canonicalPreviousFinal
-        let currentFinal = excludingQuiet
-            ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalCurrentFinal)
-            : canonicalCurrentFinal
-        guard previousFinal.retentionTier == .full,
-              currentFinal.retentionTier == .full,
-              standaloneToolBlockCount(for: previousFinal, excludingQuiet: excludingQuiet)
-              == standaloneToolBlockCount(for: currentFinal, excludingQuiet: excludingQuiet),
-              normalizedFrozenDetailedToolTailLimit(for: previousFinal, excludingQuiet: excludingQuiet)
-              == normalizedFrozenDetailedToolTailLimit(for: currentFinal, excludingQuiet: excludingQuiet)
+        guard standaloneToolBlockCount(for: previousFinal)
+            == standaloneToolBlockCount(for: currentFinal),
+            normalizedFrozenDetailedToolTailLimit(for: previousFinal)
+            == normalizedFrozenDetailedToolTailLimit(for: currentFinal)
         else {
             return nil
         }
 
         let buildContext = AgentTranscriptProjectionBuildContext(
             processingContext: context ?? AgentToolResultProcessingContext(),
-            excludingQuiet: excludingQuiet,
             replyPresentation: replyPresentation
         )
-        let tailLimits = detailedToolTailLimits(for: transcript, excludingQuiet: excludingQuiet)
+        let tailLimits = detailedToolTailLimits(for: transcript)
         let finalTailLimit = tailLimits[currentFinal.id] ?? 0
         let newFinalBlocks = blocksForTurn(
             currentFinal,
@@ -760,7 +746,6 @@ package enum AgentTranscriptProjectionBuilder {
                 for: currentFinal,
                 token: validationToken(
                     for: currentFinal,
-                    excludingQuiet: excludingQuiet,
                     replyPresentation: replyPresentation,
                     effectiveTailLimit: finalTailLimit
                 ),
@@ -786,19 +771,16 @@ package enum AgentTranscriptProjectionBuilder {
         previousTranscript: AgentTranscript,
         previousProjection: AgentTranscriptProjection,
         previousProtection: AgentTranscriptProjectionProtection,
-        previousExcludingQuiet: Bool = false,
         previousReplyPresentation: Bool = false,
         protection: AgentTranscriptProjectionProtection = .none,
         reusableFrozenPrefixTurnCount: Int,
         validatedEqualPrefixTurnCount: Int = 0,
         turnCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
         context: AgentToolResultProcessingContext? = nil,
-        excludingQuiet: Bool = false,
         replyPresentation: Bool = false
     ) -> AgentTranscriptProjectionBuildResult? {
         guard reusableFrozenPrefixTurnCount > 0,
               protection == previousProtection,
-              excludingQuiet == previousExcludingQuiet,
               replyPresentation == previousReplyPresentation,
               AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: transcript) == reusableFrozenPrefixTurnCount,
               previousTranscript.turns.count >= reusableFrozenPrefixTurnCount,
@@ -817,7 +799,6 @@ package enum AgentTranscriptProjectionBuilder {
                 from: previousProjection,
                 suffixTurns: previousSuffixTurns,
                 turnCount: reusableFrozenPrefixTurnCount,
-                excludingQuiet: previousExcludingQuiet,
                 replyPresentation: previousReplyPresentation
             )
         } else {
@@ -836,7 +817,6 @@ package enum AgentTranscriptProjectionBuilder {
             // retain its previous suffix-rebuild behavior rather than reusing them.
             turnCaches: replyPresentation ? turnCaches : [:],
             processingContext: context,
-            excludingQuiet: excludingQuiet,
             replyPresentation: replyPresentation
         )
     }
@@ -847,15 +827,14 @@ package enum AgentTranscriptProjectionBuilder {
         reusablePrefix: ReusableProjectionPrefix?,
         turnCaches: [UUID: AgentTranscriptTurnProjectionCache],
         processingContext: AgentToolResultProcessingContext? = nil,
-        excludingQuiet: Bool = false,
         replyPresentation: Bool = false,
         onReplyClassification: ((UUID) -> Void)? = nil
     ) -> AgentTranscriptProjectionBuildResult {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
         #endif
-        let context = AgentTranscriptProjectionBuildContext(processingContext: processingContext ?? AgentToolResultProcessingContext(), excludingQuiet: excludingQuiet, replyPresentation: replyPresentation)
-        let detailedToolTailLimits = detailedToolTailLimits(for: transcript, excludingQuiet: excludingQuiet)
+        let context = AgentTranscriptProjectionBuildContext(processingContext: processingContext ?? AgentToolResultProcessingContext(), replyPresentation: replyPresentation)
+        let detailedToolTailLimits = detailedToolTailLimits(for: transcript)
         var workingBlocks: [AgentTranscriptRenderBlock] = reusablePrefix?.workingBlocks ?? []
         var archivedBlocks: [AgentTranscriptRenderBlock] = reusablePrefix?.archivedBlocks ?? []
         var workingRows: [AgentChatItem] = reusablePrefix?.workingRows ?? []
@@ -873,13 +852,11 @@ package enum AgentTranscriptProjectionBuilder {
         }
         var cacheHitCount = 0
 
-        for canonicalTurn in transcript.turns.dropFirst(reusablePrefix?.turnCount ?? 0) {
-            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
+        for turn in transcript.turns.dropFirst(reusablePrefix?.turnCount ?? 0) {
             if let cachedProjection = cachedProjection(
                 for: turn,
                 protectedTurnID: protectedTurnID,
                 turnCaches: updatedTurnCaches,
-                excludingQuiet: excludingQuiet,
                 replyPresentation: replyPresentation,
                 effectiveTailLimit: detailedToolTailLimits[turn.id] ?? 0
             ) {
@@ -912,7 +889,7 @@ package enum AgentTranscriptProjectionBuilder {
             if turn.isCompleted, turn.id != protectedTurnID {
                 updatedTurnCaches[turn.id] = projectionCache(
                     for: turn,
-                    token: validationToken(for: turn, excludingQuiet: excludingQuiet, replyPresentation: replyPresentation, effectiveTailLimit: detailedToolTailLimits[turn.id] ?? 0),
+                    token: validationToken(for: turn, replyPresentation: replyPresentation, effectiveTailLimit: detailedToolTailLimits[turn.id] ?? 0),
                     workingBlocks: appendedState.workingBlocks,
                     archivedBlocks: appendedState.archivedBlocks,
                     workingRows: appendedState.workingRows,
@@ -971,12 +948,11 @@ package enum AgentTranscriptProjectionBuilder {
         projection: AgentTranscriptProjection,
         protection: AgentTranscriptProjectionProtection = .none,
         existingTurnCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
-        excludingQuiet: Bool = false,
         replyPresentation: Bool = false
     ) -> [UUID: AgentTranscriptTurnProjectionCache] {
         let transcriptTurnIDs = Set(transcript.turns.map(\.id))
         let protectedTurnID = protection.protectedTurnID
-        let tailLimits = detailedToolTailLimits(for: transcript, excludingQuiet: excludingQuiet)
+        let tailLimits = detailedToolTailLimits(for: transcript)
         var updatedTurnCaches = existingTurnCaches.filter { transcriptTurnIDs.contains($0.key) }
         // Group the whole-projection collections once; per-turn filters would make this O(turns × blocks).
         let workingBlocksByTurn = Dictionary(grouping: projection.workingBlocks, by: \.turnID)
@@ -999,7 +975,7 @@ package enum AgentTranscriptProjectionBuilder {
             let turnArchivedBlocks = archivedBlocksByTurn[turn.id] ?? []
             updatedTurnCaches[turn.id] = projectionCache(
                 for: turn,
-                token: validationToken(for: turn, excludingQuiet: excludingQuiet, replyPresentation: replyPresentation, effectiveTailLimit: tailLimits[turn.id] ?? 0),
+                token: validationToken(for: turn, replyPresentation: replyPresentation, effectiveTailLimit: tailLimits[turn.id] ?? 0),
                 workingBlocks: turnWorkingBlocks,
                 archivedBlocks: turnArchivedBlocks,
                 workingRows: projectionRows(for: turnWorkingBlocks),
@@ -1279,7 +1255,6 @@ package enum AgentTranscriptProjectionBuilder {
         from projection: AgentTranscriptProjection,
         suffixTurns: ArraySlice<AgentTranscriptTurn>,
         turnCount: Int,
-        excludingQuiet: Bool,
         replyPresentation: Bool
     ) -> ReusableProjectionPrefix {
         let suffixTurnIDs = Set(suffixTurns.map(\.id))
@@ -1302,8 +1277,7 @@ package enum AgentTranscriptProjectionBuilder {
             : projection.workingRows.filter { !removedWorkingRowIDs.contains($0.id) }
         var rowAnchorIndex = projection.rowAnchorIndex
         var anchorBlockIndex = projection.anchorBlockIndex
-        for canonicalTurn in suffixTurns {
-            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
+        for turn in suffixTurns {
             let blocks = removedWorkingBlocksByTurn[turn.id] ?? []
             var turnRowAnchors: [UUID: AgentTranscriptAnchor] = [:]
             registerAnchors(for: turn, blocks: blocks, into: &turnRowAnchors)
@@ -1388,9 +1362,8 @@ package enum AgentTranscriptProjectionBuilder {
         )
     }
 
-    package static func validationToken(for turn: AgentTranscriptTurn, excludingQuiet: Bool = false, replyPresentation: Bool = false, effectiveTailLimit: Int? = nil) -> AgentTranscriptTurnProjectionCache.ValidationToken {
-        let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(turn) : turn
-        return .init(
+    package static func validationToken(for turn: AgentTranscriptTurn, replyPresentation: Bool = false, effectiveTailLimit: Int? = nil) -> AgentTranscriptTurnProjectionCache.ValidationToken {
+        .init(
             turnID: turn.id,
             request: turn.request,
             retentionTier: turn.retentionTier,
@@ -1399,8 +1372,6 @@ package enum AgentTranscriptProjectionBuilder {
             activityCount: turn.responseSpans.reduce(0) { $0 + $1.activities.count },
             conclusionActivityID: turn.conclusionActivityID,
             frozenDetailedToolTailLimit: turn.frozenDetailedToolTailLimit,
-            quietLocal: turn.quietLocal,
-            excludingQuiet: excludingQuiet,
             replyPresentation: replyPresentation,
             activityRevisions: replyPresentation ? turn.responseSpans.map(\.activityRevision) : [],
             effectiveTailLimit: replyPresentation ? effectiveTailLimit : nil,
@@ -1408,9 +1379,7 @@ package enum AgentTranscriptProjectionBuilder {
             presentationCompletedAt: replyPresentation ? turn.completedAt : nil,
             presentationLastActivityAt: replyPresentation ? turn.lastActivityAt : nil,
             presentationStartedAt: replyPresentation ? turn.startedAt : nil,
-            presentationSpanSummaries: replyPresentation ? turn.responseSpans.map { span in
-                excludingQuiet && turn.quietLocal != nil ? span.quietLocal?.collapsedSummary : span.collapsedSummary
-            } : []
+            presentationSpanSummaries: replyPresentation ? turn.responseSpans.map(\.collapsedSummary) : []
         )
     }
 
@@ -1418,14 +1387,13 @@ package enum AgentTranscriptProjectionBuilder {
         for turn: AgentTranscriptTurn,
         protectedTurnID: UUID?,
         turnCaches: [UUID: AgentTranscriptTurnProjectionCache],
-        excludingQuiet: Bool = false,
         replyPresentation: Bool = false,
         effectiveTailLimit: Int? = nil
     ) -> AgentTranscriptTurnProjectionCache? {
         guard turn.isCompleted,
               turn.id != protectedTurnID,
               let cachedProjection = turnCaches[turn.id],
-              cachedProjection.token == validationToken(for: turn, excludingQuiet: excludingQuiet, replyPresentation: replyPresentation, effectiveTailLimit: effectiveTailLimit)
+              cachedProjection.token == validationToken(for: turn, replyPresentation: replyPresentation, effectiveTailLimit: effectiveTailLimit)
         else {
             return nil
         }
@@ -1566,7 +1534,7 @@ package enum AgentTranscriptProjectionBuilder {
         return state.slot
     }
 
-    static func replyPresentationInfo(in turn: AgentTranscriptTurn, excludingQuiet: Bool, detailedToolTailLimit: Int) -> (ids: [UUID: Set<UUID>], buckets: [UUID: Int], toolSlots: [UUID: Int], ordinals: [UUID: Int], orderedBySpan: [UUID: [AgentTranscriptActivity]]) {
+    static func replyPresentationInfo(in turn: AgentTranscriptTurn, detailedToolTailLimit: Int) -> (ids: [UUID: Set<UUID>], buckets: [UUID: Int], toolSlots: [UUID: Int], ordinals: [UUID: Int], orderedBySpan: [UUID: [AgentTranscriptActivity]]) {
         var state: AgentTranscriptReplyClassifier.State = turn.request == nil ? .inactive : .awaitingReply
         var result: [UUID: Set<UUID>] = [:]
         var buckets: [UUID: Int] = [:]
@@ -1600,7 +1568,7 @@ package enum AgentTranscriptProjectionBuilder {
             for span in turn.responseSpans {
                 let activities = orderedBySpan[span.id] ?? []
                 var emitted = Set<UUID>()
-                let descriptors = fullSpanLeafDescriptors(for: span, in: turn, emittedConclusionActivityIDs: &emitted, excludingQuiet: excludingQuiet, preorderedActivities: activities)
+                let descriptors = fullSpanLeafDescriptors(for: span, in: turn, emittedConclusionActivityIDs: &emitted, preorderedActivities: activities)
                 let content = descriptors.filter { $0.kind != .conclusion }
                 let toolIndices = content.indices.filter { content[$0].kind == .standaloneTool || content[$0].kind == .activityCluster }
                 var end = 0
@@ -1625,7 +1593,6 @@ package enum AgentTranscriptProjectionBuilder {
         for (ordinal, entry) in ordered.enumerated() {
             let activity = entry.activity
             ordinals[activity.id] = ordinal
-            guard !(excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil) else { continue }
             if isSuppressedActivity(activity) {
                 if activity.itemKind == .toolCall || activity.itemKind == .toolResult { _ = state.consume(activity) }
                 continue
@@ -1650,17 +1617,15 @@ package enum AgentTranscriptProjectionBuilder {
     package static func groupedHistoryWouldCollapse(
         in turn: AgentTranscriptTurn,
         detailedToolTailLimit: Int,
-        excludingQuiet: Bool = false,
         replyPresentation: Bool = false
     ) -> Bool {
-        let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(turn) : turn
         guard turn.retentionTier == .full else { return false }
         var emittedConclusionActivityIDs = Set<UUID>()
         for span in turn.responseSpans {
             let leafDescriptors = fullSpanLeafDescriptors(
                 for: span,
                 in: turn,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs, excludingQuiet: excludingQuiet
+                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
             )
             if groupedHistoryDescriptorsWouldCollapse(
                 leafDescriptors,

@@ -10,17 +10,15 @@ package enum ACPToolObservationSource: Equatable {
 
 /// Runtime-owned per-tab cross-source ACP tool invocation correlation state machine and payload predicates.
 ///
-/// Tracks tracker vs. provider invocation IDs, tracker-to-provider aliases, sparse provider placeholders,
-/// and Antigravity `self_noop` qualification/accounting so duplicate tool cards are avoided without
-/// coupling correlation logic to `AgentModeViewModel` or UI presentation state.
+/// Tracks tracker vs. provider invocation IDs, tracker-to-provider aliases, and sparse provider
+/// placeholders so duplicate tool cards are avoided without coupling correlation logic to
+/// `AgentModeViewModel` or UI presentation state.
 package final class ACPToolCorrelationState: Sendable {
     private struct State {
         var trackerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
         var providerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
         var providerInvocationByTrackerInvocationIDByTabID: [UUID: [UUID: UUID]] = [:]
         var providerPlaceholderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
-        var qualifiedAntigravitySelfNoopIDsByTabID: [UUID: Set<UUID>] = [:]
-        var accountedAntigravitySelfNoopRowIDsByTabID: [UUID: Set<UUID>] = [:]
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -81,20 +79,6 @@ package final class ACPToolCorrelationState: Sendable {
         return state.withLock { $0.providerPlaceholderInvocationIDsByTabID[tabID]?.contains(invocationID) == true }
     }
 
-    package func qualifiedAntigravitySelfNoopIDs(for tabID: UUID) -> Set<UUID> {
-        state.withLock { $0.qualifiedAntigravitySelfNoopIDsByTabID[tabID] ?? [] }
-    }
-
-    package func recordQualifiedAntigravitySelfNoop(_ invocationID: UUID, tabID: UUID) {
-        state.withLock { _ = $0.qualifiedAntigravitySelfNoopIDsByTabID[tabID, default: []].insert(invocationID) }
-    }
-
-    /// Marks an Antigravity `self_noop` row as accounted for token usage, returning `true` only on the first call.
-    @discardableResult
-    package func claimAccountedAntigravitySelfNoopRow(_ rowID: UUID, tabID: UUID) -> Bool {
-        state.withLock { $0.accountedAntigravitySelfNoopRowIDsByTabID[tabID, default: []].insert(rowID).inserted }
-    }
-
     /// Signatures pair observations, not invocations: two identical calls from
     /// the same source must remain distinct. Aliases stay valid until run reset.
     package func canPairObservation(
@@ -122,8 +106,6 @@ package final class ACPToolCorrelationState: Sendable {
         state.withLock { state in
             state.providerInvocationByTrackerInvocationIDByTabID[tabID] = nil
             state.providerPlaceholderInvocationIDsByTabID[tabID] = nil
-            state.qualifiedAntigravitySelfNoopIDsByTabID[tabID] = nil
-            state.accountedAntigravitySelfNoopRowIDsByTabID[tabID] = nil
             state.trackerInvocationIDsByTabID[tabID] = nil
             state.providerInvocationIDsByTabID[tabID] = nil
         }
@@ -141,13 +123,10 @@ package final class ACPToolCorrelationState: Sendable {
 
     package nonisolated static func normalizedProviderToolName(
         _ name: String,
-        agent: AgentProviderKind,
-        serverName: String
+        agent _: AgentProviderKind,
+        serverName _: String
     ) -> String {
-        let tool = MCPWindowToolName.selfNoop
-        // Antigravity uses single underscores on the wire; keep the server qualification for pairing.
-        guard agent == .antigravity, name == "mcp_\(serverName)_\(tool)" else { return name }
-        return "mcp__\(serverName)__\(tool)"
+        name
     }
 
     package nonisolated static func isToolSummaryOnly(_ payload: String?) -> Bool {

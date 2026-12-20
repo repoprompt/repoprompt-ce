@@ -278,8 +278,6 @@ extension ACPAgentSessionController {
                 params: json["params"] as? [String: Any] ?? [:],
                 inboundSequence: messageSequence
             )
-        } else if provider.providerID == .antigravity {
-            emitQuietSemanticUncertaintyIfCurrent(params: [:])
         }
     }
 
@@ -288,9 +286,6 @@ extension ACPAgentSessionController {
         case "session/request_permission":
             handlePermissionRequest(id: id, params: params)
         default:
-            if provider.providerID == .antigravity {
-                emitQuietSemanticUncertaintyIfCurrent(params: params)
-            }
             do {
                 try sendJSONLine([
                     "jsonrpc": "2.0",
@@ -308,10 +303,7 @@ extension ACPAgentSessionController {
 
     func handleNotification(method: String, params: [String: Any], inboundSequence: UInt64) {
         guard antigravityHeadlessTools?.violation == nil else { return }
-        guard method == "session/update" else {
-            emitQuietSemanticUncertaintyIfCurrent(params: params)
-            return
-        }
+        guard method == "session/update" else { return }
         #if DEBUG
             captureRawACPEvent(
                 kind: "session.update.params",
@@ -321,15 +313,7 @@ extension ACPAgentSessionController {
                 ]
             )
         #endif
-        guard let update = params["update"] as? [String: Any] else {
-            if provider.providerID == .antigravity,
-               sessionID == nil || params["sessionId"] as? String == nil || params["sessionId"] as? String == sessionID
-            {
-                antigravityToolInventoryUncertain = true
-            }
-            emitQuietSemanticUncertaintyIfCurrent(params: params)
-            return
-        }
+        guard let update = params["update"] as? [String: Any] else { return }
         let sessionID = (params["sessionId"] as? String) ?? sessionID ?? ""
         #if DEBUG
             captureRawACPEvent(
@@ -357,22 +341,9 @@ extension ACPAgentSessionController {
             handleProtocolViolation(violation)
             return
         }
-        let neutralAntigravityUpdate = provider.providerID == .antigravity
-            && !antigravityToolUpdate && isAntigravityNeutralRawUpdate(update, incomingSessionID: params["sessionId"] as? String)
-        if provider.providerID == .antigravity, !antigravityToolUpdate, !neutralAntigravityUpdate {
-            emitQuietSemanticUncertaintyIfCurrent(params: params, rejectedUpdate: update["sessionUpdate"] as? String)
-        }
         if update["sessionUpdate"] as? String == "config_option_update",
            provider.providerID != .antigravity || update["toolCallId"] == nil
         {
-            if provider.providerID == .antigravity, !neutralAntigravityUpdate {
-                if antigravityToolUpdate || suppressSessionLoadReplayUpdates {
-                    antigravityToolInventoryUncertain = true
-                }
-                if antigravityToolUpdate {
-                    emitQuietSemanticUncertaintyIfCurrent(params: params)
-                }
-            }
             handleConfigOptionUpdateNotification(
                 paramsSessionID: params["sessionId"] as? String,
                 update: update,
@@ -381,27 +352,11 @@ extension ACPAgentSessionController {
             return
         }
 
-        // Administrative metadata has its own session/retirement fences and may arrive while
-        // bootstrap has not installed sessionID yet. Quiet semantic ingress must not discard it.
         if provider.providerID == .devin,
            let currentSession = self.sessionID,
            let incomingSession = params["sessionId"] as? String, incomingSession != currentSession { return }
 
-        if antigravityToolUpdate {
-            noteAntigravityToolInventory(update, incomingSessionID: params["sessionId"] as? String)
-        }
-        let suppressReplay = shouldSuppressSessionLoadReplayUpdate(update)
-            || (
-                provider.providerID == .antigravity && suppressSessionLoadReplayUpdates
-                    && update["sessionUpdate"] as? String == "current_mode_update"
-                    && neutralAntigravityUpdate
-            )
-        if provider.providerID == .antigravity, suppressSessionLoadReplayUpdates, !suppressReplay {
-            // Configuration updates were handled above. An unclassifiable replay may be an
-            // incomplete tool update, so dropping it cannot establish an empty inventory.
-            antigravityToolInventoryUncertain = true
-        }
-        if suppressReplay {
+        if shouldSuppressSessionLoadReplayUpdate(update) {
             #if DEBUG
                 captureRawACPEvent(
                     kind: "session.update.suppressed",
@@ -447,25 +402,7 @@ extension ACPAgentSessionController {
             if retiredOpenCodePromptKey != nil { return }
             updateOpenCodePromptLimit(from: update)
         }
-        var normalizedEvents = provider.normalizeSessionUpdate(update, sessionID: sessionID)
-        if antigravityToolUpdate, activePromptTurnID != nil,
-           !normalizedEvents.contains(where: { event in
-               guard case let .stream(result) = event else { return false }
-               return result.type == "tool_call" || result.type == "tool_result"
-           })
-        {
-            // Every raw tool update vetoes zero-tool qualification, even if normalization drops it.
-            normalizedEvents.insert(.stream(AIStreamResult(type: "event", text: nil)), at: 0)
-        }
-        // A title can be buffered after load or warm stream preparation, before prompt start.
-        // Require the same complete, session-attributed administrative update on both paths.
-        if neutralAntigravityUpdate, self.sessionID != nil,
-           update["sessionUpdate"] as? String == "session_info_update",
-           normalizedEvents.count == 1, case var .stream(result) = normalizedEvents[0], result.type == "status"
-        {
-            result.antigravityQuietEvidence = .sessionInfo
-            normalizedEvents[0] = .stream(result)
-        }
+        let normalizedEvents = provider.normalizeSessionUpdate(update, sessionID: sessionID)
         #if DEBUG
             captureNormalizedACPEvents(normalizedEvents, sessionID: sessionID, sourceUpdate: update)
         #endif
@@ -483,141 +420,6 @@ extension ACPAgentSessionController {
 
     private func hasAntigravityToolFields(_ update: [String: Any]) -> Bool {
         ["toolCallId", "toolCall", "toolName", "rawInput", "rawOutput", "args", "isError", "status"].contains { update[$0] != nil }
-    }
-
-    private func isAntigravityNeutralRawUpdate(_ update: [String: Any], incomingSessionID: String?) -> Bool {
-        let loadingSessionID: String? = if suppressSessionLoadReplayUpdates, case let .load(existingSessionID) = sessionConfiguration.mode {
-            existingSessionID
-        } else {
-            nil
-        }
-        guard let expectedSessionID = sessionID ?? loadingSessionID, incomingSessionID == expectedSessionID,
-              !hasAntigravityToolFields(update), let kind = update["sessionUpdate"] as? String else { return false }
-        switch kind {
-        case "agent_message_chunk", "agent_thought_chunk":
-            return update.keys.allSatisfy { ["sessionUpdate", "content", "messageId", "messageID"].contains($0) }
-                && ACPRuntimeEventParsing.isCompleteTextContent(update["content"])
-                && (update["messageId"] == nil || update["messageId"] is String)
-                && (update["messageID"] == nil || update["messageID"] is String)
-        case "current_mode_update":
-            return suppressSessionLoadReplayUpdates && update.keys.allSatisfy { ["sessionUpdate", "currentModeId"].contains($0) }
-                && (update["currentModeId"] as? String)?.isEmpty == false
-        case "session_info_update":
-            return update.keys.allSatisfy { ["sessionUpdate", "title", "updatedAt"].contains($0) }
-                && (update["title"] == nil || update["title"] is String)
-                && (update["updatedAt"] == nil || update["updatedAt"] is String)
-        case "available_commands_update":
-            return update.keys.allSatisfy { ["sessionUpdate", "availableCommands"].contains($0) }
-                && (update["availableCommands"] as? [[String: Any]])?.allSatisfy {
-                    $0["name"] is String && $0["description"] is String
-                } == true
-        case "usage_update":
-            if let metadata = update["_meta"] {
-                return update.count == 4 && isTokenCount(update["used"]) && isTokenCount(update["size"])
-                    && isAntigravityTurnUsage(metadata)
-            }
-            return update.keys.allSatisfy { ["sessionUpdate", "used", "size", "cost"].contains($0) }
-                && (update["used"] != nil || update["size"] != nil || update["cost"] != nil)
-                && (update["used"] == nil || isTokenCount(update["used"]))
-                && (update["size"] == nil || isTokenCount(update["size"]))
-                && (update["cost"] == nil || isAntigravityUsageCost(update["cost"]))
-        case "config_option_update":
-            guard update.keys.allSatisfy({ ["sessionUpdate", "configOptions"].contains($0) }),
-                  let options = update["configOptions"] as? [[String: Any]] else { return false }
-            if case .malformed = parseModernModeSnapshot(fromConfigOptions: options) {
-                return false
-            }
-            return true
-        default:
-            return false
-        }
-    }
-
-    /// agy 1.5.32 reports final usage separately from its prompt response. Only this
-    /// closed accounting shape may pass without a semantic activity event.
-    private func isAntigravityTurnUsage(_ value: Any) -> Bool {
-        guard let metadata = value as? [String: Any], metadata.count == 1,
-              let antigravity = metadata["antigravity"] as? [String: Any], antigravity.count == 1,
-              let usage = antigravity["turnUsage"] as? [String: Any] else { return false }
-        let counters = ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"]
-        return usage.count == counters.count && counters.allSatisfy { isTokenCount(usage[$0]) }
-    }
-
-    private func isAntigravityUsageCost(_ value: Any?) -> Bool {
-        guard let cost = value as? [String: Any], cost.count == 2,
-              let currency = cost["currency"] as? String, !currency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let amount = cost["amount"] as? NSNumber, CFGetTypeID(amount) != CFBooleanGetTypeID() else { return false }
-        return amount.doubleValue.isFinite && amount.doubleValue >= 0
-    }
-
-    private func isTokenCount(_ value: Any?) -> Bool {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-              let count = number as? Int, count >= 0 else { return false }
-        return ["i", "q", "s", "l"].contains(String(cString: number.objCType))
-    }
-
-    private func noteAntigravityToolInventory(_ update: [String: Any], incomingSessionID: String?) {
-        let status = update["status"] as? String
-        // session/load already names its target, even before bootstrap publishes the live ID.
-        // Preserve the live identity fence for configuration and other session-scoped events.
-        let loadingSessionID: String? = if suppressSessionLoadReplayUpdates, case let .load(existingSessionID) = sessionConfiguration.mode {
-            existingSessionID
-        } else {
-            nil
-        }
-        guard let inventorySessionID = sessionID ?? loadingSessionID else {
-            antigravityToolInventoryUncertain = true
-            return
-        }
-        if let incomingSessionID, incomingSessionID != inventorySessionID {
-            if loadingSessionID != nil {
-                antigravityToolInventoryUncertain = true
-            }
-            return
-        }
-        guard incomingSessionID != nil, let id = update["toolCallId"] as? String,
-              ["tool_call", "tool_call_update"].contains(update["sessionUpdate"] as? String ?? ""),
-              !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              update["status"] == nil || status != nil
-        else {
-            antigravityToolInventoryUncertain = true
-            return
-        }
-        let key = Data(id.utf8)
-        switch status {
-        case "completed", "failed", "cancelled": antigravityOpenToolIDs.remove(key)
-        default:
-            if status == nil || ACPDefaultSessionUpdateNormalizer.durableLifecycleStatus(from: status) != nil {
-                if antigravityOpenToolIDs.contains(key) || antigravityOpenToolIDs.count < 256 {
-                    antigravityOpenToolIDs.insert(key)
-                } else {
-                    antigravityToolInventoryUncertain = true
-                }
-            } else {
-                antigravityToolInventoryUncertain = true
-            }
-        }
-    }
-
-    private func emitQuietSemanticUncertaintyIfCurrent(params: [String: Any], rejectedUpdate: String? = nil) {
-        guard provider.providerID == .devin || provider.providerID == .antigravity,
-              activePromptTurnID != nil,
-              !suppressSessionLoadReplayUpdates else { return }
-        if provider.providerID == .devin, let incomingSession = params["sessionId"] as? String, incomingSession != sessionID {
-            return
-        }
-        var event = AIStreamResult(type: "event", text: nil)
-        event.antigravityQuietEvidence = switch rejectedUpdate {
-        case "usage_update": .rejectedUsage
-        case "agent_message_chunk": .rejectedMessage
-        case "agent_thought_chunk": .rejectedThought
-        case "session_info_update": .rejectedTitle
-        case "available_commands_update": .rejectedCommands
-        case "config_option_update": .rejectedConfig
-        case "current_mode_update": .rejectedMode
-        default: nil
-        }
-        emit(.stream(event))
     }
 
     /// Replaces the advertised command list for the notification's own session. An update without a
@@ -681,16 +483,6 @@ extension ACPAgentSessionController {
             return
         default:
             break
-        }
-        if provider.providerID == .antigravity {
-            // Permission handling can return before producing an approval event.
-            emitQuietSemanticUncertaintyIfCurrent(params: params)
-            if var toolCall = params["toolCall"] as? [String: Any] {
-                toolCall["sessionUpdate"] = "tool_call"
-                noteAntigravityToolInventory(toolCall, incomingSessionID: params["sessionId"] as? String)
-            } else {
-                antigravityToolInventoryUncertain = true
-            }
         }
         // A duplicate live wire ID is ambiguous even if it would be auto-approved.
         guard pendingPermissionRequests[id.storageKey] == nil else {
@@ -920,9 +712,6 @@ extension ACPAgentSessionController {
                 suppressSessionLoadReplayUpdates = false
                 log("ACP session/load failed for \(existingSessionID): \(error.localizedDescription)")
                 if shouldFallbackToNewSessionAfterLoadFailure(error, existingSessionID: existingSessionID) {
-                    // The failed load and fresh session are different inventory authorities.
-                    antigravityOpenToolIDs.removeAll()
-                    antigravityToolInventoryUncertain = false
                     fallbackResumeSessionIDForPromptClearing = existingSessionID
                     log("Falling back to ACP session/new after missing \(provider.providerID.rawValue) session \(existingSessionID)")
                     diagnose(.info("ACP session/load could not find \(provider.providerID.rawValue) session \(existingSessionID); opening a fresh session."))
