@@ -1164,6 +1164,7 @@ extension WorkspaceFileContextStore {
         var codemapCleanupIDs = Set<UUID>()
         var seededAuthorityFencesToRelease: [GitWorkspacePendingInitializationAuthorityFence] = []
         var seededAuthorityClaimsToRelease: [WorkspaceRootSeedServingAuthorityClaim] = []
+        var repositoryExcludeObservationsToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
         var ownershipResourcesReleasedByUnload = SessionWorktreeOwnershipRemoval()
         var invalidatedOwnershipTokens = Set<WorkspaceSessionWorktreeOwnershipToken>()
         for rootID in orderedRootIDs {
@@ -1175,8 +1176,7 @@ extension WorkspaceFileContextStore {
                 if repositoryExcludeRootsByRepository[observation.repositoryKey]?.isEmpty == true {
                     repositoryExcludeRootsByRepository.removeValue(forKey: observation.repositoryKey)
                 }
-                let authority = workspaceStateAuthority
-                Task { await authority.releaseMetadataObservation(observation.token) }
+                repositoryExcludeObservationsToRelease.append(observation.token)
             }
             if let claim = publishedSeededAuthorityClaimsByRootID.removeValue(forKey: rootID) {
                 seededAuthorityClaimsToRelease.append(claim)
@@ -1299,6 +1299,9 @@ extension WorkspaceFileContextStore {
         }
         for fence in seededAuthorityFencesToRelease {
             await worktreeSeedGitService.releasePendingInitializationAuthorityFence(fence)
+        }
+        for token in repositoryExcludeObservationsToRelease {
+            await workspaceStateAuthority.releaseMetadataObservation(token)
         }
         guard !statesToUnload.isEmpty else { return }
         invalidatePathMatchSnapshot(

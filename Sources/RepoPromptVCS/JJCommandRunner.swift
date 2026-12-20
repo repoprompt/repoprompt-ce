@@ -223,161 +223,65 @@ public actor JJCommandRunner {
 
     /// Run a process with async stream pipe handling.
     /// This mirrors the pattern in GitService.runGit for reliable output collection.
-    private func runProcess(
+    func runProcess(
         executable: String,
         args: [String],
         at repoURL: URL,
         environment: [String: String],
-        stdin: Data?
+        stdin: Data?,
+        onSpawnedOutputHandles: (@Sendable (FileHandle, FileHandle) -> Void)? = nil
     ) async throws -> (stdout: String, stderr: String, exitCode: Int32) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = args
-        process.currentDirectoryURL = repoURL
-        process.environment = environment
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
-        var inPipe: Pipe?
-        if stdin != nil {
-            let p = Pipe()
-            process.standardInput = p
-            inPipe = p
-            // Suppress SIGPIPE
-            let fd = p.fileHandleForWriting.fileDescriptor
-            _ = fcntl(fd, F_SETNOSIGPIPE, 1)
-        } else {
-            // Set stdin to null device to prevent blocked subprocess
-            process.standardInput = FileHandle.nullDevice
+        try Task.checkCancellation()
+        let process = try ProcessLauncher.spawn(
+            command: executable, arguments: args, environment: environment,
+            workingDirectory: repoURL.path, purpose: .tool
+        )
+        onSpawnedOutputHandles?(process.stdout, process.stderr)
+        var partialOutDrain: GitProcessPipeDrain?
+        let stdout: (stream: AsyncStream<Data>, drain: GitProcessPipeDrain)
+        let stderr: (stream: AsyncStream<Data>, drain: GitProcessPipeDrain)
+        do {
+            stdout = try GitProcessPipeDrain.makeStream(readingFrom: process.stdout)
+            partialOutDrain = stdout.drain
+            stderr = try GitProcessPipeDrain.makeStream(readingFrom: process.stderr)
+        } catch {
+            partialOutDrain?.cancel()
+            try? process.stdin?.close()
+            try? process.stdout.close()
+            try? process.stderr.close()
+            _ = await ProcessTermination.terminateAndReap(pid: process.pid, processGroupID: process.processGroupID)
+            throw error
         }
 
-        // Build async streams for stdout/stderr
-        final class SendableContinuation: @unchecked Sendable {
-            private let _cont: AsyncStream<Data>.Continuation
-            package init(_ c: AsyncStream<Data>.Continuation) {
-                _cont = c
-            }
-
-            package func yield(_ d: Data) {
-                _cont.yield(d)
-            }
-
-            package func finish() {
-                _cont.finish()
-            }
+        let outSource = GitProcessPipeDrain.monitor(process.stdout) { stdout.drain.consumeAvailableData() }
+        let errSource = GitProcessPipeDrain.monitor(process.stderr) { stderr.drain.consumeAvailableData() }
+        let input = process.stdin.map { ProcessInputWriter(fileHandle: $0, data: stdin) }
+        async let output = stdout.stream.reduce(into: Data()) { $0.append($1) }
+        async let diagnostic = stderr.stream.reduce(into: Data()) { $0.append($1) }
+        defer {
+            input?.stop()
+            outSource.cancel()
+            errSource.cancel()
+            stdout.drain.cancel()
+            stderr.drain.cancel()
         }
 
-        var outBox: SendableContinuation!
-        let outStream = AsyncStream<Data>(bufferingPolicy: .unbounded) { cont in
-            outBox = SendableContinuation(cont)
-        }
-        var errBox: SendableContinuation!
-        let errStream = AsyncStream<Data>(bufferingPolicy: .unbounded) { cont in
-            errBox = SendableContinuation(cont)
-        }
-
-        let outC = outBox!
-        let errC = errBox!
-
-        let outCollector = Task(priority: .userInitiated) { () -> Data in
-            var buf = Data()
-            for await chunk in outStream {
-                if !chunk.isEmpty {
-                    buf.append(chunk)
-                }
-            }
-            return buf
-        }
-        let errCollector = Task(priority: .userInitiated) { () -> Data in
-            var buf = Data()
-            for await chunk in errStream {
-                if !chunk.isEmpty {
-                    buf.append(chunk)
-                }
-            }
-            return buf
-        }
-
-        return try await withTaskCancellationHandler(operation: {
-            try await withCheckedThrowingContinuation { continuation in
-                // Drain stdout
-                outPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if !chunk.isEmpty {
-                        outC.yield(chunk)
-                    }
-                }
-                // Drain stderr
-                errPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if !chunk.isEmpty {
-                        errC.yield(chunk)
-                    }
-                }
-
-                process.terminationHandler = { proc in
-                    // Stop handlers
-                    outPipe.fileHandleForReading.readabilityHandler = nil
-                    errPipe.fileHandleForReading.readabilityHandler = nil
-
-                    // Read any remaining bytes
-                    let outTail = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errTail = errPipe.fileHandleForReading.readDataToEndOfFile()
-
-                    if !outTail.isEmpty {
-                        outC.yield(outTail)
-                    }
-                    if !errTail.isEmpty {
-                        errC.yield(errTail)
-                    }
-                    outC.finish()
-                    errC.finish()
-
-                    Task {
-                        let stdoutData = await outCollector.value
-                        let stderrData = await errCollector.value
-
-                        let stdout = String(data: stdoutData, encoding: .utf8) ?? ""
-                        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
-
-                        continuation.resume(returning: (stdout, stderr, proc.terminationStatus))
-                    }
-                }
-
-                do {
-                    try process.run()
-
-                    // Write stdin if provided.
-                    // Use raw FD writes via FDWriteSupport instead of FileHandle.write()
-                    // because FileHandle.write() throws ObjC NSFileHandleOperationException
-                    // on broken pipe, which Swift do/catch cannot intercept.
-                    if let stdin, let inPipe {
-                        let fd = inPipe.fileHandleForWriting.fileDescriptor
-                        do {
-                            try FDWriteSupport.writeAll(stdin, to: fd)
-                        } catch {
-                            // Broken pipe / bad fd — child exited or was terminated.
-                            // Swallow; termination handler collects output.
-                        }
-                        inPipe.fileHandleForWriting.closeFile()
-                    }
-                } catch {
-                    outPipe.fileHandleForReading.readabilityHandler = nil
-                    errPipe.fileHandleForReading.readabilityHandler = nil
-                    continuation.resume(throwing: error)
-                }
-            }
-        }, onCancel: {
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            outC.finish()
-            errC.finish()
-            if process.isRunning {
-                process.terminate()
-            }
-        })
+        // The sole waiter also terminates the process group on cancellation.
+        let result = try await ProcessTermination.waitForTerminationStatus(
+            pid: process.pid, processGroupID: process.processGroupID, timeout: nil
+        )
+        try Task.checkCancellation()
+        // Read through EAGAIN after root exit, even if a descendant kept a writer.
+        outSource.cancel()
+        errSource.cancel()
+        stdout.drain.finishReading()
+        stderr.drain.finishReading()
+        let (outData, errData) = await (output, diagnostic)
+        try Task.checkCancellation()
+        return (
+            String(data: outData, encoding: .utf8) ?? "",
+            String(data: errData, encoding: .utf8) ?? "",
+            result.status.terminationStatus
+        )
     }
 }

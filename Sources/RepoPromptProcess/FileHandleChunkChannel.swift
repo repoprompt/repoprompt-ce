@@ -1,46 +1,35 @@
 import Foundation
 
-// SEARCH-HELPER: FileHandleChunkChannel, AsyncStream, chunk ordering, readabilityHandler, backpressure
-/// Provides an ordered, single-consumer async stream of `Data` chunks from a `FileHandle`.
-///
-/// The `readabilityHandler` on `FileHandle` fires on an arbitrary dispatch queue. Wrapping
-/// each callback in a standalone `Task` can reorder chunks because actor task scheduling is
-/// not guaranteed FIFO. This channel instead feeds chunks into an `AsyncStream.Continuation`
-/// protected by `os_unfair_lock`, preserving the order in which the OS delivers data.
-///
-/// A single consumer task iterates `stream` to process chunks in the exact order they arrived.
-///
-/// Related:
-/// - Producer:  ClaudeNativeProcessSessionController.startStdoutReader / startStderrReader
-/// - Consumer:  ClaudeNativeProcessSessionController.handleStdoutChunk / handleStderrChunk
-/// - Tests:     RepoPromptTests/Process/ProcessCoreTests.swift
+/// One serial producer per pipe. Only DispatchIO's cleanup handler closes the
+/// adopted handle, after the last read callback, even if a descendant keeps writing.
 package final class FileHandleChunkChannel: @unchecked Sendable {
     package let stream: AsyncStream<Data>
-    private let continuation: AsyncStream<Data>.Continuation
-    private var lock = os_unfair_lock()
+    private let channel: DispatchIO
 
-    package init(bufferingPolicy: AsyncStream<Data>.Continuation.BufferingPolicy = .unbounded) {
-        var captured: AsyncStream<Data>.Continuation?
-        stream = AsyncStream<Data>(bufferingPolicy: bufferingPolicy) { continuation in
-            captured = continuation
+    package init(adopting handle: FileHandle, label: String) {
+        let (stream, continuation) = AsyncStream<Data>.makeStream()
+        self.stream = stream
+        let queue = DispatchQueue(label: label, qos: .userInitiated)
+        channel = DispatchIO(type: .stream, fileDescriptor: handle.fileDescriptor, queue: queue) { _ in
+            try? handle.close()
+            continuation.finish()
         }
-        guard let captured else {
-            fatalError("FileHandleChunkChannel: failed to capture AsyncStream continuation")
+        // Deliver short protocol messages immediately while the process stays alive.
+        channel.setLimit(lowWater: 1)
+        channel.setLimit(highWater: 64 * 1024)
+        channel.read(offset: 0, length: Int.max, queue: queue) { [weak self] done, bytes, _ in
+            if let bytes, !bytes.isEmpty {
+                continuation.yield(Data(bytes))
+            }
+            if done { self?.channel.close() }
         }
-        continuation = captured
     }
 
-    /// Enqueue a data chunk. Safe to call from any thread (including `readabilityHandler` dispatch queues).
-    package func yield(_ data: Data) {
-        os_unfair_lock_lock(&lock)
-        _ = continuation.yield(data)
-        os_unfair_lock_unlock(&lock)
+    package func close() {
+        channel.close(flags: .stop)
     }
 
-    /// Signal that no more chunks will be produced (e.g. EOF or shutdown).
-    package func finish() {
-        os_unfair_lock_lock(&lock)
-        continuation.finish()
-        os_unfair_lock_unlock(&lock)
+    deinit {
+        close()
     }
 }

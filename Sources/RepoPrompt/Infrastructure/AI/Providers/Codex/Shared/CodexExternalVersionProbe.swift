@@ -86,6 +86,8 @@ enum CodexExternalVersionProbe {
             mergeStandardError: true
         ) else { return nil }
         try? child.stdin?.close()
+        try? child.stderr.close() // stderr is merged into stdout.
+        let processGroupID = child.processGroupID
         let completed = DispatchSemaphore(value: 0)
         let succeeded = OSAllocatedUnfairLock(initialState: false)
         // Publish directly from the reaper's dispatch callback. A synchronous caller
@@ -95,19 +97,20 @@ enum CodexExternalVersionProbe {
             completed.signal()
         }
         defer {
+            try? child.stdout.close()
             // The observer owns all signaling and the sole reap. Descendant cleanup
             // can continue independently after the caller has its result.
             Task.detached(priority: .utility) {
                 await ProcessTermination.terminateObservedProcessFamily(
-                    observer: observer, processGroupID: child.processGroupID,
+                    observer: observer, processGroupID: processGroupID,
                     sigtermGrace: 0.25, sigkillGrace: 0.5
                 )
             }
         }
         guard completed.wait(timeout: .now() + timeout) == .success else {
-            _ = observer.signalRootProcessFamilyIfUnreaped(processGroupID: child.processGroupID, signal: SIGTERM)
+            _ = observer.signalRootProcessFamilyIfUnreaped(processGroupID: processGroupID, signal: SIGTERM)
             if completed.wait(timeout: .now() + 0.25) == .timedOut {
-                _ = observer.signalRootProcessFamilyIfUnreaped(processGroupID: child.processGroupID, signal: SIGKILL)
+                _ = observer.signalRootProcessFamilyIfUnreaped(processGroupID: processGroupID, signal: SIGKILL)
                 _ = completed.wait(timeout: .now() + 1)
             }
             return nil

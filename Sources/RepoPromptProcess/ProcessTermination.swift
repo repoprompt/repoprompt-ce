@@ -748,7 +748,7 @@ package enum ProcessTermination {
     /// semantics. Identical waiting, cancellation, timeout, and escalation
     /// behavior; only the result representation differs. ECHILD without a status
     /// reaped by this owner is reported as ownership loss rather than decoded.
-    static func waitForTerminationStatus(
+    package static func waitForTerminationStatus(
         pid: pid_t,
         processGroupID: pid_t?,
         timeout: TimeInterval?,

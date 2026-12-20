@@ -63,6 +63,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     private var hasWrittenRawEventLogHeader = false
 
     private var process: SpawnedProcess?
+    private var processExitObserver: ChildProcessExitObserver?
     /// Captured for one process launch; cleanup never asks for a run's latest registrar.
     package struct ExpectedAgentPIDRegistrar {
         package let register: @Sendable (pid_t, String, UUID) async -> Void
@@ -222,33 +223,15 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     ///
     /// Normal owners must call async `shutdown()`, which can reap the process and
     /// clear expected PID registrations. `deinit` cannot await that path, so this
-    /// method releases file-handle callbacks, closes stdin, sends SIGTERM to the
-    /// child process family, schedules group-aware termination/reaping, and schedules
-    /// expected-PID cleanup on the MCP actor.
-    ///
-    /// The non-blocking `waitpid(WNOHANG)` here will usually return before the
-    /// child exits, leaving a zombie. A detached `Task` is scheduled to reap the
-    /// process asynchronously via `ProcessTermination.terminateAndReap`, which
-    /// sends a follow-up SIGTERM (harmless if the child already exited) and
-    /// waits for exit so the zombie is collected.
+    /// method closes the pipes and transfers cleanup to the original exit observer.
     private func performSynchronousDeinitCleanup() {
+        finishEventsStreamIfNeeded()
         closeOutputChannelsAndInput()
 
-        if let process {
-            let pid = process.pid
-            let processGroupID = process.processGroupID
-            ProcessTermination.signalProcessGroupOrPID(
-                pid: pid,
-                processGroupID: processGroupID,
-                signal: SIGTERM
-            )
-            var status: Int32 = 0
-            _ = Darwin.waitpid(pid, &status, WNOHANG)
-            // Schedule an async reap so the child is collected even if the
-            // non-blocking waitpid above did not reap it. The detached task is
-            // cancellation-shielded by design — the actor is already gone.
+        if let process, let observer = processExitObserver {
+            let group = process.processGroupID
             Task.detached(priority: .utility) {
-                _ = await ProcessTermination.terminateAndReap(pid: pid, processGroupID: processGroupID)
+                await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group)
             }
         }
 
@@ -259,21 +242,17 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         #if DEBUG
             configurationTestInputClosed = true
         #endif
-        stdoutChunkChannel?.finish()
-        stderrChunkChannel?.finish()
         stdoutConsumerTask?.cancel()
         stderrConsumerTask?.cancel()
+        stdoutChunkChannel?.close()
+        stderrChunkChannel?.close()
 
         stdoutChunkChannel = nil
         stderrChunkChannel = nil
         stdoutConsumerTask = nil
         stderrConsumerTask = nil
 
-        if let process {
-            process.stdout.readabilityHandler = nil
-            process.stderr.readabilityHandler = nil
-            process.stdin?.closeFile()
-        }
+        process?.stdin?.closeFile()
     }
 
     /// Clears MCP expected-agent PID registration when async `shutdown()` did not run.
@@ -882,18 +861,20 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
         closeOutputChannelsAndInput()
 
-        let process = process
-        let task = Task { await self.finishShutdown(process: process) }
+        let group = process?.processGroupID
+        let observer = processExitObserver
+        process = nil
+        processExitObserver = nil
+        let task = Task { await self.finishShutdown(observer: observer, group: group) }
         shutdownTask = task
         await task.value
     }
 
-    private func finishShutdown(process: SpawnedProcess?) async {
-        if let process {
-            let pid = process.pid
-            _ = await ProcessTermination.terminateAndReap(
-                pid: pid,
-                processGroupID: process.processGroupID,
+    private func finishShutdown(observer: ChildProcessExitObserver?, group: pid_t?) async {
+        if let observer {
+            await ProcessTermination.terminateObservedProcessFamily(
+                observer: observer,
+                processGroupID: group,
                 logger: config.enableDebugLogging ? { print("[ClaudeNativeSession] \($0)") } : { _ in }
             )
         }
@@ -903,7 +884,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         await clearExpectedAgentPIDIfNeeded()
         pendingPermissionRequests.removeAll()
         permissionReceiptByNativeID.removeAll()
-        self.process = nil
         activeLaunchEnvironmentSignature = nil
         isInitialized = false
         hasCompletedInitialFlagSettings = false
@@ -1024,15 +1004,13 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         latestRuntimeInitTools = []
         latestRuntimeInitMcpServerStatuses = [:]
         lastEmittedRuntimeInitStatus = nil
-        process = spawned
         do {
-            try startStdoutReader(handle: spawned.stdout)
-            try startStderrReader(handle: spawned.stderr)
+            try host.validateReadSourceFD(spawned.stdout.fileDescriptor, label: "Claude stdout")
+            try host.validateReadSourceFD(spawned.stderr.fileDescriptor, label: "Claude stderr")
         } catch {
-            spawned.stdout.readabilityHandler = nil
-            spawned.stderr.readabilityHandler = nil
+            try? spawned.stdout.close()
+            try? spawned.stderr.close()
             spawned.stdin?.closeFile()
-            process = nil
             _ = await ProcessTermination.terminateAndReap(
                 pid: spawned.pid,
                 processGroupID: spawned.processGroupID,
@@ -1040,6 +1018,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             )
             throw ControllerError.initializationFailed("Failed to start Claude process readers: \(error.localizedDescription)")
         }
+        process = spawned
+        startReaders(for: spawned)
         await registerExpectedAgentPIDIfNeeded(spawned.pid, registrar: expectedAgentPIDRegistrar)
     }
 
@@ -1338,52 +1318,39 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         try FDWriteSupport.writeAll(frame, to: fd)
     }
 
-    private func startStdoutReader(handle: FileHandle) throws {
-        try host.validateReadSourceFD(handle.fileDescriptor, label: "Claude stdout")
-        let channel = FileHandleChunkChannel()
-        stdoutChunkChannel = channel
-        handle.readabilityHandler = { readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                channel.finish()
-                readable.readabilityHandler = nil
-            } else {
-                channel.yield(data)
+    private func startReaders(for process: SpawnedProcess) {
+        let lifetime = configurationLifetime
+        let stdout = FileHandleChunkChannel(adopting: process.stdout, label: "RepoPrompt.Claude.stdout")
+        let stderr = FileHandleChunkChannel(adopting: process.stderr, label: "RepoPrompt.Claude.stderr")
+        stdoutChunkChannel = stdout
+        stderrChunkChannel = stderr
+        // A descendant can inherit both pipes and prevent EOF after the direct
+        // child exits. Bound the drain on this launch's channels only. The single
+        // stdout consumer still processes buffered frames and owns EOF handling.
+        processExitObserver = ChildProcessExitObserver.observe(pid: process.pid) { _ in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(500)) { [weak stdout, weak stderr] in
+                stdout?.close()
+                stderr?.close()
             }
         }
         stdoutConsumerTask = Task { [weak self] in
-            for await chunk in channel.stream {
-                guard let self else { break }
-                await handleStdoutChunk(chunk)
+            for await chunk in stdout.stream {
+                guard let self, !Task.isCancelled else { return }
+                await handleStdoutChunk(chunk, lifetime: lifetime)
             }
-            // Stream ended (EOF or finish() called)
-            guard let self else { return }
-            await handleStdoutEOF()
-        }
-    }
-
-    private func startStderrReader(handle: FileHandle) throws {
-        try host.validateReadSourceFD(handle.fileDescriptor, label: "Claude stderr")
-        let channel = FileHandleChunkChannel()
-        stderrChunkChannel = channel
-        handle.readabilityHandler = { readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                channel.finish()
-                readable.readabilityHandler = nil
-            } else {
-                channel.yield(data)
-            }
+            guard !Task.isCancelled else { return }
+            await self?.handleStdoutEOF(lifetime: lifetime)
         }
         stderrConsumerTask = Task { [weak self] in
-            for await chunk in channel.stream {
-                guard let self else { break }
-                await handleStderrChunk(chunk)
+            for await chunk in stderr.stream {
+                guard let self, !Task.isCancelled else { return }
+                await handleStderrChunk(chunk, lifetime: lifetime)
             }
         }
     }
 
-    private func handleStderrChunk(_ data: Data) {
+    private func handleStderrChunk(_ data: Data, lifetime: UUID) {
+        guard lifetime == configurationLifetime else { return }
         appendTail(&stderrTail, chunk: data, limit: 256 * 1024)
         writeRawEventLogRecord(kind: "process.stderr", payload: lineRecordPayload(from: data))
         if config.enableDebugLogging,
@@ -1399,7 +1366,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         case diagnostic(LineFramer.Diagnostic)
     }
 
-    private func handleStdoutChunk(_ data: Data) async {
+    private func handleStdoutChunk(_ data: Data, lifetime: UUID) async {
+        guard lifetime == configurationLifetime else { return }
         var events: [StdoutChunkEvent] = []
         stdoutFramer.feed(data, onDiagnostic: { diagnostic in
             events.append(.diagnostic(diagnostic))
@@ -1407,6 +1375,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             events.append(.line(line))
         }
         for event in events {
+            guard lifetime == configurationLifetime else { return }
             switch event {
             case let .line(line):
                 await handleLine(line)
@@ -2450,11 +2419,11 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     #if DEBUG
         /// In-memory transport for deterministic control-ACK/write races; never starts a provider.
         package func test_handleConfigurationStdoutChunk(_ data: Data) async {
-            await handleStdoutChunk(data)
+            await handleStdoutChunk(data, lifetime: configurationLifetime)
         }
 
         package func test_handleStdoutEOF() async {
-            await handleStdoutEOF()
+            await handleStdoutEOF(lifetime: configurationLifetime)
         }
 
         /// Exercises the real interrupt body without claiming the fake owns an OS process.
@@ -2778,8 +2747,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         }
     }
 
-    private func handleStdoutEOF() async {
-        guard !isShuttingDown else { return }
+    private func handleStdoutEOF(lifetime: UUID) async {
+        guard lifetime == configurationLifetime, !isShuttingDown else { return }
         pendingPermissionRequests.removeAll()
         permissionReceiptByNativeID.removeAll()
         writeRawEventLogRecord(kind: "process.stdoutEOF")
@@ -2789,10 +2758,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         }
         for line in remainingLines {
             await handleLine(line)
+            guard lifetime == configurationLifetime, !isShuttingDown else { return }
         }
         failPendingControlRequests(with: ControllerError.processNotRunning)
         cancelAuthoritativeLifecycleState()
-        process = nil
         isInitialized = false
         hasCompletedInitialFlagSettings = false
         let staleIDs = drainAllTurnIDs()
@@ -2802,7 +2771,13 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                 emit(.turnCompleted(turnID: id, status: .failed))
             }
         }
-        finishEventsStreamIfNeeded()
+        // A closed stdout is not proof of process exit. Keep the process until
+        // shutdown joins its observer and retires the pipes and PID registration.
+        if process != nil {
+            await shutdown()
+        } else {
+            finishEventsStreamIfNeeded()
+        }
     }
 
     private func failPendingControlRequests(with error: Error) {

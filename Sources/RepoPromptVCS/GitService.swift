@@ -345,6 +345,16 @@ package actor GitService {
             trackedCheckoutCloneSyscallForTesting = clone
         }
 
+        static func defaultProcessSpawnerCapturingOutputHandles(
+            _ onSpawn: @escaping @Sendable (_ stdout: FileHandle, _ stderr: FileHandle) -> Void
+        ) -> ProcessSpawner {
+            { executablePath, arguments, environment, workingDirectoryPath in
+                let spawned = try defaultProcessSpawner(executablePath, arguments, environment, workingDirectoryPath)
+                onSpawn(spawned.stdout, spawned.stderr)
+                return spawned
+            }
+        }
+
         package func setTargetEvidenceDidSealBeforeCommandHandlerForTesting(
             _ handler: (@Sendable () async throws -> Void)?
         ) {

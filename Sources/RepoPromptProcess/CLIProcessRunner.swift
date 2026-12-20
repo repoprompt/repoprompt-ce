@@ -98,11 +98,11 @@ private final class ProcessDescriptorCleanup: @unchecked Sendable {
 
 /// Owns stdin until DispatchIO closes it, including after a bounded caller return.
 /// DispatchIO serializes channel operations; its cleanup callback alone closes the handle.
-private final class ProcessInputWriter: @unchecked Sendable {
+package final class ProcessInputWriter: @unchecked Sendable {
     private let channel: DispatchIO
     private let queue = DispatchQueue(label: "RepoPromptProcess.bufferedInput")
 
-    init(fileHandle: FileHandle, data: Data?) {
+    package init(fileHandle: FileHandle, data: Data?) {
         channel = DispatchIO(type: .stream, fileDescriptor: fileHandle.fileDescriptor, queue: queue) { _ in
             try? fileHandle.close()
         }
@@ -117,7 +117,7 @@ private final class ProcessInputWriter: @unchecked Sendable {
         }
     }
 
-    func stop() {
+    package func stop() {
         channel.close(flags: .stop)
     }
 }

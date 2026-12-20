@@ -40,6 +40,61 @@ final class CodexGlobalInstructionsProjectionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: managed("AGENTS.md")), Data("fallback".utf8))
     }
 
+    func testUnchangedManifestSurvivesResumeAndMissingDestinationRepair() throws {
+        let data = Data("instructions".utf8)
+        try write(data, to: ordinary("AGENTS.md"))
+        try project()
+        let original = try FileHandle(forReadingFrom: manifestURL)
+        defer { try? original.close() }
+        var initial = Darwin.stat()
+        XCTAssertEqual(fstat(original.fileDescriptor, &initial), 0)
+
+        // Keep the old inode live so even an atomic rewrite with identical bytes is observable.
+        for removeDestination in [false, true] {
+            if removeDestination { try FileManager.default.removeItem(at: managed("AGENTS.md")) }
+            try project()
+            var current = Darwin.stat()
+            XCTAssertEqual(lstat(manifestURL.path, &current), 0)
+            XCTAssertEqual(current.st_ino, initial.st_ino)
+            XCTAssertEqual(try Data(contentsOf: managed("AGENTS.md")), data)
+        }
+    }
+
+    func testManifestFailurePreservesNestedDescriptorExhaustion() {
+        let cause = NSError(domain: NSPOSIXErrorDomain, code: Int(EMFILE))
+        let writeError = NSError(
+            domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+            userInfo: [NSUnderlyingErrorKey: cause]
+        )
+        let failure = CodexGlobalInstructionsProjection.Failure.manifestMutationFailed(manifestURL, writeError) as NSError
+        XCTAssertTrue(failure.localizedDescription.contains("POSIX errno \(EMFILE)"))
+        XCTAssertTrue(failure.localizedDescription.contains(String(cString: strerror(EMFILE))))
+        XCTAssertTrue(failure.userInfo[NSUnderlyingErrorKey] as? NSError === writeError)
+    }
+
+    func testInterruptedUpdateReportsRealManifestWriteFailureAndReconcilesOnRetry() throws {
+        try XCTSkipIf(geteuid() == 0, "Root bypasses directory write restrictions")
+        try write(Data("old".utf8), to: ordinary("AGENTS.md"))
+        try project()
+        let updated = Data("updated".utf8)
+        try write(updated, to: ordinary("AGENTS.md"))
+        try write(updated, to: managed("AGENTS.md"))
+        // Only the manifest needs an atomic replacement. Leave both destinations readable.
+        do {
+            XCTAssertEqual(chmod(managedHome.path, 0o555), 0)
+            defer { XCTAssertEqual(chmod(managedHome.path, 0o755), 0) }
+            XCTAssertThrowsError(try project()) { error in
+                guard case let CodexGlobalInstructionsProjection.Failure.manifestMutationFailed(url, _) = error else {
+                    return XCTFail("Expected a manifest write failure, got \(error)")
+                }
+                XCTAssertEqual(url, self.manifestURL)
+                XCTAssertTrue(error.localizedDescription.contains("POSIX errno \(EACCES)"), error.localizedDescription)
+            }
+        }
+        try project()
+        XCTAssertEqual(try manifestHashes()["AGENTS.md"], hash(updated))
+    }
+
     func testPrepareRefreshesOwnedFilesAndRemovesOwnedMissingSources() throws {
         try write(Data("first override".utf8), to: ordinary("AGENTS.override.md"))
         try write(Data("fallback".utf8), to: ordinary("AGENTS.md"))

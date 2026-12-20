@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import RepoPromptCodexProvider
@@ -152,8 +153,13 @@ final class CodexAppServerTransportOwnerTests: XCTestCase {
         let registered = root.appendingPathComponent("registered")
         let cleared = root.appendingPathComponent("cleared")
         let runID = UUID()
+        let retainedOutputs = OSAllocatedUnfairLock(initialState: [FileHandle]())
         let client = CodexAppServerClient(
             launchHost: host,
+            livenessProbe: { process in
+                retainedOutputs.withLock { $0 = [process.stdout, process.stderr] }
+                return CodexAppServerClient.debugDefaultProcessAppearsAlive(process)
+            },
             processSpawnPreparation: {
                 entered.continuation.yield(())
                 for await _ in released.stream {
@@ -192,7 +198,24 @@ final class CodexAppServerTransportOwnerTests: XCTestCase {
                 await client.stop()
                 throw error
             }
+            _ = await client.healthyTransportGeneration()
+            let handles = retainedOutputs.withLock { $0 }
+            XCTAssertEqual(handles.count, 2)
+            let endpoints = handles.map { handle in
+                var info = Darwin.stat()
+                XCTAssertEqual(fstat(handle.fileDescriptor, &info), 0)
+                return (fd: handle.fileDescriptor, inode: info.st_ino)
+            }
             await client.stop()
+            let deadline = ContinuousClock.now + .seconds(2)
+            for endpoint in endpoints {
+                var info = Darwin.stat()
+                while fstat(endpoint.fd, &info) == 0, info.st_ino == endpoint.inode, ContinuousClock.now < deadline {
+                    await Task.yield()
+                }
+                XCTAssertFalse(fstat(endpoint.fd, &info) == 0 && info.st_ino == endpoint.inode)
+            }
+            withExtendedLifetime(handles) {}
         }
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: observations)) as? [String: Any])
         XCTAssertEqual(object["args"] as? [String], ["base-computer-use=false", "fresh=after", "app-server"])

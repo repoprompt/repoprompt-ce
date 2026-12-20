@@ -1093,6 +1093,159 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         XCTAssertFalse(results.compactMap(\.text).joined().contains(warning))
     }
 
+    func testDroppingIdleControllerFinishesStreamAndClearsExpectedPID() async throws {
+        let directory = try makeStderrFixtureDirectory()
+        let cleared = expectation(description: "retired the dropped controller's PID")
+        let host = RecordingHost(clearedExpectation: cleared, allowsDiagnostics: true)
+        func openStream() async throws -> AsyncStream<NormalizedAgentRuntimeEvent> {
+            let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+                "reply['result'] = {'sessionId': 'fixture'}"
+            ], host: host)
+            _ = try await controller.bootstrap()
+            return await controller.events
+        }
+        let events = try await openStream()
+        let finished = expectation(description: "stream finished without an explicit shutdown")
+        let reader = Task {
+            for await _ in events {}
+            finished.fulfill()
+        }
+        defer { reader.cancel() }
+        await fulfillment(of: [finished, cleared], timeout: 5)
+        XCTAssertEqual(host.events().filter { $0 == "register" || $0 == "clear" }, ["register", "clear"])
+    }
+
+    func testMalformedLineAfterPromptReplyCannotResurrectTransport() async throws {
+        let directory = try makeStderrFixtureDirectory()
+        let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+            "reply['result'] = {'sessionId': 'fixture'}",
+            "print(json.dumps(reply), flush=True)",
+            "sys.stdin.readline()",
+            "sys.stdin.readline()",
+            "os._exit(0)"
+        ])
+        _ = try await controller.bootstrap()
+        let id = await controller.nextRequestID
+        let written = expectation(description: "prompt written")
+        let receipt = ACPAgentSessionController.PromptWriteReceipt { written.fulfill() }
+        let prompt = Task {
+            try await controller.prompt(AgentMessage(userMessage: "Start"), writeReceipt: receipt)
+        }
+        guard await XCTWaiter.fulfillment(of: [written], timeout: 5) == .completed else {
+            return XCTFail("Fixture did not receive prompt")
+        }
+        let events = await controller.events
+        let finished = expectation(description: "one failed terminal and end of stream")
+        let reader = Task {
+            var states: [AgentSessionRunState] = []
+            for await event in events {
+                if case let .terminal(state, _) = event { states.append(state) }
+            }
+            finished.fulfill()
+            return states
+        }
+        let chunk = """
+        {"jsonrpc":"2.0","id":\(id),"result":{"stopReason":"end_turn"}}
+        not-json
+        also-invalid
+
+        """
+        await controller.handleStdoutChunk(Data(chunk.utf8))
+        try await prompt.value
+        await fulfillment(of: [finished], timeout: 5)
+        reader.cancel()
+        let terminals = await reader.value
+        XCTAssertEqual(terminals, [.failed])
+        let state = await controller.state
+        XCTAssertEqual(state, .failed)
+        let invalidLines = await controller.invalidACPLineCount
+        XCTAssertEqual(invalidLines, 1)
+    }
+
+    func testIdleProtocolViolationFinishesEventsAndClearsPIDBeforeShutdown() async throws {
+        let directory = try makeStderrFixtureDirectory()
+        let host = RecordingHost(allowsDiagnostics: true)
+        let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+            "reply['result'] = {'sessionId': 'fixture'}",
+            "print(json.dumps(reply), flush=True)",
+            "sys.stdin.readline()",
+            "print('not-json', flush=True)",
+            "sys.stdin.readline()",
+            "os._exit(0)"
+        ], host: host)
+        _ = try await controller.bootstrap()
+        XCTAssertEqual(host.events().count(where: { $0 == "register" }), 1)
+        let events = await controller.events
+        let finished = expectation(description: "protocol failure finalized the idle transport")
+        let collect = Task {
+            var terminals: [AgentSessionRunState] = []
+            for await event in events {
+                if case let .terminal(state, _) = event { terminals.append(state) }
+            }
+            finished.fulfill()
+            return terminals
+        }
+        try await controller.sendJSONLine(["method": "fixture/invalid"])
+        await fulfillment(of: [finished], timeout: 5)
+        collect.cancel()
+        let terminals = await collect.value
+        XCTAssertEqual(terminals, [.failed])
+        XCTAssertEqual(host.events().count(where: { $0 == "clear" }), 1)
+        let process = await controller.process
+        XCTAssertNil(process)
+        await controller.shutdown()
+        XCTAssertEqual(host.events().count(where: { $0 == "clear" }), 1)
+        XCTAssertEqual(host.events().count(where: { $0 == "finish" }), 1)
+    }
+
+    func testProcessExitAndShutdownReleaseAllThreePipesWhileHandlesAreRetained() async throws {
+        for unexpectedExit in [true, false] {
+            let directory = try makeStderrFixtureDirectory()
+            let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+                "reply['result'] = {'sessionId': 'fixture'}",
+                "print(json.dumps(reply), flush=True)",
+                "sys.stdin.readline()",
+                "os._exit(7)"
+            ])
+            _ = try await controller.bootstrap()
+            let installed = await controller.process
+            let process = try XCTUnwrap(installed)
+            let descriptors = try [XCTUnwrap(process.stdin), process.stdout, process.stderr].map { handle in
+                var info = Darwin.stat()
+                XCTAssertEqual(fstat(handle.fileDescriptor, &info), 0)
+                return (fd: handle.fileDescriptor, inode: info.st_ino)
+            }
+            if unexpectedExit {
+                let events = await controller.events
+                let finished = expectation(description: "unexpected exit retired the transport")
+                let collect = Task {
+                    for await _ in events {}
+                    finished.fulfill()
+                }
+                defer { collect.cancel() }
+                try await controller.sendJSONLine(["method": "fixture/exit"])
+                await fulfillment(of: [finished], timeout: 5)
+            } else {
+                await controller.shutdown()
+            }
+            func remaining() -> Int {
+                // The numeric fd can already have been reused by another test.
+                descriptors.count(where: { endpoint in
+                    var info = Darwin.stat()
+                    return fstat(endpoint.fd, &info) == 0 && info.st_ino == endpoint.inode
+                })
+            }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while remaining() > 0, ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            withExtendedLifetime(process) { XCTAssertEqual(remaining(), 0, "unexpectedExit=\(unexpectedExit)") }
+            let current = await controller.process
+            XCTAssertNil(current)
+            await controller.shutdown()
+        }
+    }
+
     func testDevinProcessFailureKeepsTheFinalUnterminatedStderrLine() async throws {
         let directory = try makeStderrFixtureDirectory()
         let controller = try makeDevinStderrController(
@@ -1154,7 +1307,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
     private func makeDevinStderrController(
         directory: URL,
         sessionNew: [String],
-        diagnostics: StderrDiagnosticRecorder? = nil
+        diagnostics: StderrDiagnosticRecorder? = nil,
+        host: RecordingHost = RecordingHost(allowsDiagnostics: true)
     ) throws -> ACPAgentSessionController {
         let script = directory.appendingPathComponent("server.py")
         let body = sessionNew.map { "        \($0)" }.joined(separator: "\n")
@@ -1183,13 +1337,13 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         let controller = try ACPAgentSessionController(
             provider: provider,
             runRequest: makeDevinStderrRequest(directory),
-            host: RecordingHost(allowsDiagnostics: true),
+            host: host,
             diagnosticSink: { event in
                 if case let .stderrLine(line) = event { diagnostics?.append(line) }
             },
             allowsProviderProcessLaunchForTesting: true
         )
-        addTeardownBlock { await controller.shutdown() }
+        addTeardownBlock { [weak controller] in await controller?.shutdown() }
         return controller
     }
 
@@ -1459,6 +1613,10 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     func registerExpectedAgentPID(_: pid_t, clientName: String, runID _: UUID?) async {
         XCTAssertEqual(clientName, "fixture-client")
         record("register")
+    }
+
+    func finishControllerResources() async {
+        record("finish")
     }
 
     func clearExpectedAgentPID(_: pid_t, clientName: String, runID _: UUID?) async {

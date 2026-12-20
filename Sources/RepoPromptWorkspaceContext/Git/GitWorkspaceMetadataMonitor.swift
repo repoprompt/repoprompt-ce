@@ -46,7 +46,7 @@ package actor GitWorkspaceMetadataMonitor {
 
     package struct RetainToken: Hashable {
         fileprivate let id: UUID
-        fileprivate let repositoryKey: GitWorkspaceAuthorityRepositoryKey
+        let repositoryKey: GitWorkspaceAuthorityRepositoryKey
         fileprivate let coveredTargetKeys: Set<String>
     }
 
@@ -196,6 +196,11 @@ package actor GitWorkspaceMetadataMonitor {
     private let maximumRepositoryCount: Int
     private let maximumPathsPerRepository: Int
     private let maximumRetainsPerRepository: Int
+    #if DEBUG
+        private var beforeReleaseWaitForTesting: (
+            @Sendable (GitWorkspaceAuthorityRepositoryKey) async -> Void
+        )?
+    #endif
 
     init(
         maximumRepositoryCount: Int = defaultMaximumRepositoryCount,
@@ -418,12 +423,14 @@ package actor GitWorkspaceMetadataMonitor {
         return true
     }
 
-    func release(_ token: RetainToken) {
+    func release(_ token: RetainToken) async {
         guard var record = records[token.repositoryKey],
               record.targetKeysByTokenID.removeValue(forKey: token.id) != nil
         else { return }
+        var cancelledSources: [GitMetadataFSEventSource] = []
         if record.targetKeysByTokenID.isEmpty {
-            record.sourcesByTargetKey.values.forEach { $0.cancel() }
+            cancelledSources = Array(record.sourcesByTargetKey.values)
+            cancelledSources.forEach { $0.cancel() }
             for value in record.sourceIDsByTargetKey.values {
                 acceptedWatermarks.remove(token.repositoryKey, sourceID: value)
             }
@@ -434,12 +441,23 @@ package actor GitWorkspaceMetadataMonitor {
             }
             let obsoleteKeys = Set(record.sourcesByTargetKey.keys).subtracting(retainedTargetKeys)
             for key in obsoleteKeys {
-                record.sourcesByTargetKey.removeValue(forKey: key)?.cancel()
+                if let source = record.sourcesByTargetKey.removeValue(forKey: key) {
+                    source.cancel()
+                    cancelledSources.append(source)
+                }
                 if let sourceID = record.sourceIDsByTargetKey.removeValue(forKey: key) {
                     acceptedWatermarks.remove(token.repositoryKey, sourceID: sourceID)
                 }
             }
             records[token.repositoryKey] = record
+        }
+        #if DEBUG
+            if let hook = beforeReleaseWaitForTesting {
+                await hook(token.repositoryKey)
+            }
+        #endif
+        for source in cancelledSources {
+            await source.waitForDirectoryClose()
         }
     }
 
@@ -549,6 +567,12 @@ package actor GitWorkspaceMetadataMonitor {
             for source in sources {
                 _ = await source.flush()
             }
+        }
+
+        func setBeforeReleaseWaitForTesting(
+            _ handler: (@Sendable (GitWorkspaceAuthorityRepositoryKey) async -> Void)?
+        ) {
+            beforeReleaseWaitForTesting = handler
         }
 
         func snapshotForTesting() -> Snapshot {
@@ -687,10 +711,13 @@ private final class GitMetadataAcceptedWatermarks: @unchecked Sendable {
     ) {
         lock.lock()
         defer { lock.unlock() }
+        let hadActiveSources = activeSourceIDs[key]?.isEmpty == false
         activeSourceIDs[key]?.remove(sourceID)
-        if activeSourceIDs[key]?.isEmpty == true {
+        if hadActiveSources, activeSourceIDs[key]?.isEmpty == true {
             activeSourceIDs.removeValue(forKey: key)
             invalidatedKeys.remove(key)
+            // A lapse in coverage invalidates pre-lapse watermarks even after reopen.
+            values[key, default: 0] &+= 1
         }
     }
 
@@ -787,6 +814,8 @@ private final class GitMetadataFSEventSource: @unchecked Sendable {
     private var selfPointer: UnsafeMutableRawPointer?
     private var isCancelled = false
     private var requiresRecovery = false
+    private var directoryCloseCompleted = true
+    private var directoryCloseWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         target: GitWorkspaceMetadataMonitor.WatchTarget,
@@ -817,8 +846,10 @@ private final class GitMetadataFSEventSource: @unchecked Sendable {
                 }
                 self.onEvent(kinds, false)
             }
-            source.setCancelHandler {
+            directoryCloseCompleted = false
+            source.setCancelHandler { [weak self] in
                 close(descriptor)
+                self?.finishDirectoryClose()
             }
             directorySource = source
             source.resume()
@@ -906,7 +937,18 @@ private final class GitMetadataFSEventSource: @unchecked Sendable {
         self.stream = nil
         let directorySource = directorySource
         self.directorySource = nil
+        let waitersToResume: [CheckedContinuation<Void, Never>]
+        if directorySource == nil {
+            directoryCloseCompleted = true
+            waitersToResume = directoryCloseWaiters
+            directoryCloseWaiters.removeAll(keepingCapacity: false)
+        } else {
+            waitersToResume = []
+        }
         lock.unlock()
+        for waiter in waitersToResume {
+            waiter.resume()
+        }
         directorySource?.cancel()
         if let stream {
             FSEventStreamStop(stream)
@@ -914,6 +956,32 @@ private final class GitMetadataFSEventSource: @unchecked Sendable {
             FSEventStreamRelease(stream)
         }
         releaseSelfPointer()
+    }
+
+    func waitForDirectoryClose() async {
+        if lock.withLock({ directoryCloseCompleted }) { return }
+        await withCheckedContinuation { continuation in
+            let alreadyCompleted: Bool = lock.withLock {
+                if directoryCloseCompleted { return true }
+                directoryCloseWaiters.append(continuation)
+                return false
+            }
+            if alreadyCompleted {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func finishDirectoryClose() {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            directoryCloseCompleted = true
+            let pending = directoryCloseWaiters
+            directoryCloseWaiters.removeAll(keepingCapacity: false)
+            return pending
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 
     deinit {

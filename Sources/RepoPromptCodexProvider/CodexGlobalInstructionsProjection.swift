@@ -3,20 +3,32 @@ import Darwin
 import Foundation
 
 package enum CodexGlobalInstructionsProjection {
-    package enum Failure: Error, LocalizedError {
-        case sourceUnreadable(URL, String)
+    package enum Failure: LocalizedError, CustomNSError {
+        case sourceUnreadable(URL, any Error)
         case manifestInvalid(URL, String)
         case unownedDestination(URL)
         case modifiedDestination(URL)
         case unsupportedDestination(URL, String)
-        case inspectionFailed(URL, String)
-        case destinationMutationFailed(URL, String)
-        case manifestMutationFailed(URL, String)
+        case inspectionFailed(URL, any Error)
+        case destinationMutationFailed(URL, any Error)
+        case manifestMutationFailed(URL, any Error)
+
+        package var errorUserInfo: [String: Any] {
+            var info: [String: Any] = [NSLocalizedDescriptionKey: errorDescription ?? ""]
+            switch self {
+            case let .sourceUnreadable(_, error), let .inspectionFailed(_, error),
+                 let .destinationMutationFailed(_, error), let .manifestMutationFailed(_, error):
+                info[NSUnderlyingErrorKey] = error as NSError
+            default:
+                break
+            }
+            return info
+        }
 
         package var errorDescription: String? {
             switch self {
             case let .sourceUnreadable(url, detail):
-                "RepoPrompt could not read the global Codex instruction file at `\(url.path)` (\(detail)). Neither managed instruction file was changed."
+                "RepoPrompt could not read the global Codex instruction file at `\(url.path)` (\(fileErrorDescription(detail))). Neither managed instruction file was changed."
             case let .manifestInvalid(url, detail):
                 "RepoPrompt could not use its Codex instruction projection manifest at `\(url.path)` (\(detail)). Neither managed instruction file was changed. Preserve anything needed, move or remove the manifest, and try again."
             case let .unownedDestination(url):
@@ -26,11 +38,11 @@ package enum CodexGlobalInstructionsProjection {
             case let .unsupportedDestination(url, kind):
                 "RepoPrompt found a \(kind) at managed Codex instruction path `\(url.path)`. It was preserved and neither managed instruction file was changed. Preserve anything needed, move or remove the entry, and try again."
             case let .inspectionFailed(url, detail):
-                "RepoPrompt could not inspect Codex instruction state at `\(url.path)` (\(detail)). Neither managed instruction file was changed."
+                "RepoPrompt could not inspect Codex instruction state at `\(url.path)` (\(fileErrorDescription(detail))). Neither managed instruction file was changed."
             case let .destinationMutationFailed(url, detail):
-                "RepoPrompt could not update the managed Codex instruction file at `\(url.path)` (\(detail)). Try again so RepoPrompt can reconcile the managed projection."
+                "RepoPrompt could not update the managed Codex instruction file at `\(url.path)` (\(fileErrorDescription(detail))). Try again so RepoPrompt can reconcile the managed projection."
             case let .manifestMutationFailed(url, detail):
-                "RepoPrompt could not update its Codex instruction projection manifest at `\(url.path)` (\(detail)). Try again so RepoPrompt can reconcile the managed projection."
+                "RepoPrompt could not update its Codex instruction projection manifest at `\(url.path)` (\(fileErrorDescription(detail))). Try again so RepoPrompt can reconcile the managed projection."
             }
         }
     }
@@ -46,7 +58,7 @@ package enum CodexGlobalInstructionsProjection {
 
     private enum DestinationSnapshot {
         case missing
-        case regular(hash: String)
+        case regular(Data)
         case symbolicLink
         case unsupported(String)
     }
@@ -110,18 +122,19 @@ package enum CodexGlobalInstructionsProjection {
         let projectedFileHashes = Dictionary(uniqueKeysWithValues: actions.compactMap { action in
             action.desiredHash.map { (action.file.name, $0) }
         })
+        if !projectedFileHashes.isEmpty, projectedFileHashes == previousManifest?.projectedFileHashes { return }
         try commitManifest(projectedFileHashes, at: manifestURL, fileManager: fileManager)
     }
 
     private static func sourceSnapshot(at url: URL) throws -> SourceSnapshot? {
         var metadata = Darwin.stat()
-        let result = url.withUnsafeFileSystemRepresentation { path in
-            guard let path else { return Int32(-1) }
-            return stat(path, &metadata)
+        let code = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return EINVAL }
+            return stat(path, &metadata) == 0 ? 0 : errno
         }
-        guard result == 0 else {
-            if errno == ENOENT || errno == ENOTDIR { return nil }
-            throw Failure.inspectionFailed(url, posixErrorDescription())
+        guard code == 0 else {
+            if code == ENOENT || code == ENOTDIR { return nil }
+            throw Failure.inspectionFailed(url, NSError(domain: NSPOSIXErrorDomain, code: Int(code)))
         }
         guard metadata.st_mode & S_IFMT == S_IFREG else { return nil }
 
@@ -129,23 +142,24 @@ package enum CodexGlobalInstructionsProjection {
             let data = try Data(contentsOf: url)
             return SourceSnapshot(data: data, hash: hash(data))
         } catch {
-            throw Failure.sourceUnreadable(url, error.localizedDescription)
+            throw Failure.sourceUnreadable(url, error)
         }
     }
 
     private static func destinationSnapshot(at url: URL) throws -> DestinationSnapshot {
         var metadata = Darwin.stat()
         guard lstat(url.path, &metadata) == 0 else {
-            if errno == ENOENT || errno == ENOTDIR { return .missing }
-            throw Failure.inspectionFailed(url, posixErrorDescription())
+            let code = errno
+            if code == ENOENT || code == ENOTDIR { return .missing }
+            throw Failure.inspectionFailed(url, NSError(domain: NSPOSIXErrorDomain, code: Int(code)))
         }
 
         switch metadata.st_mode & S_IFMT {
         case S_IFREG:
             do {
-                return try .regular(hash: hash(Data(contentsOf: url)))
+                return try .regular(Data(contentsOf: url))
             } catch {
-                throw Failure.inspectionFailed(url, error.localizedDescription)
+                throw Failure.inspectionFailed(url, error)
             }
         case S_IFLNK:
             return .symbolicLink
@@ -157,6 +171,7 @@ package enum CodexGlobalInstructionsProjection {
     }
 
     private static func loadManifest(at url: URL) throws -> Manifest? {
+        let data: Data
         switch try destinationSnapshot(at: url) {
         case .missing:
             return nil
@@ -164,13 +179,13 @@ package enum CodexGlobalInstructionsProjection {
             throw Failure.manifestInvalid(url, "the manifest is a symbolic link")
         case let .unsupported(kind):
             throw Failure.manifestInvalid(url, "the manifest is a \(kind)")
-        case .regular:
-            break
+        case let .regular(contents):
+            data = contents
         }
 
         let manifest: Manifest
         do {
-            manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
+            manifest = try JSONDecoder().decode(Manifest.self, from: data)
         } catch {
             throw Failure.manifestInvalid(url, error.localizedDescription)
         }
@@ -205,7 +220,8 @@ package enum CodexGlobalInstructionsProjection {
             throw Failure.unsupportedDestination(destination, "symbolic link")
         case let .unsupported(kind):
             throw Failure.unsupportedDestination(destination, kind)
-        case let .regular(destinationHash):
+        case let .regular(data):
+            let destinationHash = hash(data)
             guard let manifestHash else {
                 throw Failure.unownedDestination(destination)
             }
@@ -234,7 +250,7 @@ package enum CodexGlobalInstructionsProjection {
                 try fileManager.removeItem(at: projection.destination)
             }
         } catch {
-            throw Failure.destinationMutationFailed(projection.destination, error.localizedDescription)
+            throw Failure.destinationMutationFailed(projection.destination, error)
         }
     }
 
@@ -257,7 +273,7 @@ package enum CodexGlobalInstructionsProjection {
         } catch let failure as Failure {
             throw failure
         } catch {
-            throw Failure.manifestMutationFailed(url, error.localizedDescription)
+            throw Failure.manifestMutationFailed(url, error)
         }
     }
 
@@ -272,7 +288,16 @@ package enum CodexGlobalInstructionsProjection {
         }
     }
 
-    private static func posixErrorDescription() -> String {
-        String(cString: strerror(errno))
+    private static func fileErrorDescription(_ error: Error) -> String {
+        var cause = error as NSError
+        var visited = Set<ObjectIdentifier>()
+        while visited.insert(ObjectIdentifier(cause)).inserted {
+            if cause.domain == NSPOSIXErrorDomain, let code = Int32(exactly: cause.code) {
+                return "\(error.localizedDescription) (POSIX errno \(code), \(String(cString: strerror(code))))"
+            }
+            guard let next = cause.userInfo[NSUnderlyingErrorKey] as? NSError else { break }
+            cause = next
+        }
+        return error.localizedDescription
     }
 }

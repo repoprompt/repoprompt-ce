@@ -488,15 +488,19 @@ package actor CLIEnvironmentCache {
         process.arguments = ["-s"]
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
+        defer {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+        }
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return nil
         }
-        guard process.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let data = try? pipe.fileHandleForReading.readToEnd()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, let data else { return nil }
         guard let output = String(data: data, encoding: .utf8) else { return nil }
         if let range = output.range(of: "PATH=\"") {
             let substring = output[range.upperBound...]
