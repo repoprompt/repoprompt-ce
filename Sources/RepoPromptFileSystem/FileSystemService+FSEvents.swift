@@ -1,4 +1,3 @@
-import Combine
 import CoreFoundation
 import CoreServices
 import Dispatch
@@ -73,11 +72,6 @@ extension FileSystemService {
     }
 
     // MARK: - Public watchers API
-
-    /// Returns ordered publications whenever changes or watcher progress are detected.
-    package func publisherForChanges() -> AnyPublisher<FileSystemDeltaPublication, Never> {
-        changePublisher.eraseToAnyPublisher()
-    }
 
     /// Request to stop watching for changes. This tears down the FSEvent stream.
     public func stopWatchingForChanges() {

@@ -1,4 +1,3 @@
-import Combine
 import CoreServices
 import Darwin
 import Foundation
@@ -110,7 +109,7 @@ final class DirectoryScanFailClosedTests: XCTestCase {
         })
 
         let publishedPublications = OSAllocatedUnfairLock(initialState: [FileSystemDeltaPublication]())
-        let cancellable = await service.changePublisher.sink { publication in
+        let cancellable = service.subscribeToChanges { publication in
             publishedPublications.withLock { $0.append(publication) }
         }
         defer { cancellable.cancel() }
@@ -326,7 +325,7 @@ final class DirectoryScanFailClosedTests: XCTestCase {
         })
 
         let publishedPublications = OSAllocatedUnfairLock(initialState: [FileSystemDeltaPublication]())
-        let cancellable = await service.changePublisher.sink { publication in
+        let cancellable = service.subscribeToChanges { publication in
             publishedPublications.withLock { $0.append(publication) }
         }
         defer { cancellable.cancel() }

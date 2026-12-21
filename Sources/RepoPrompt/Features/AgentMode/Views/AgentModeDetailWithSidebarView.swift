@@ -94,7 +94,7 @@ struct AgentModeDetailWithSidebarView: View {
         .onReceive(promptManager.fileManager.$selectionStateRevision.removeDuplicates()) { _ in
             syncRuntimeMetricsSelectionCountFromActiveUIIfCurrent()
         }
-        .onReceive(selectionCoordinator.changes) { change in
+        .onReceive(promptManager.fileManager.selectionChanges.publisher(for: selectionCoordinator)) { change in
             syncRuntimeMetricsSelectionCount(from: change)
         }
         .onChange(of: currentTabID) { _, tabID in

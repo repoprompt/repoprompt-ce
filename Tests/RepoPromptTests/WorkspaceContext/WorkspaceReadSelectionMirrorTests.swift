@@ -27,6 +27,48 @@ import XCTest
             }
         }
 
+        func testDrawerReceivesCurrentTabChangesInsideTheSelectionMirror() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let original = try XCTUnwrap(manager.activeWorkspace?.activeComposeTabID)
+                let created = await manager.promptViewModel.createBackgroundComposeTab(strategy: .blank, name: "Other")
+                let other = try XCTUnwrap(created)
+                try await fixture.settle()
+                let coordinator = WorkspaceSelectionCoordinator(
+                    workspaceManager: manager,
+                    store: fixture.files.workspaceFileContextStore,
+                    onChange: fixture.files.selectionChanges.receive
+                )
+                manager.attachSelectionCoordinator(coordinator)
+
+                var delivered: [UUID] = []
+                for (index, tabID) in [original, other.id].enumerated() {
+                    let position = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                    manager.workspaces[position].activeComposeTabID = tabID
+                    let drawer = AgentContextExportViewContext(
+                        promptManager: manager.promptViewModel,
+                        selectionCoordinator: coordinator,
+                        currentTabID: tabID,
+                        activeAgentSessionID: nil,
+                        worktreeBindingsProvider: nil
+                    )
+                    let subscription = drawer.selectionChangesPublisher.sink { change in
+                        guard change.source == .runtimeMutation else { return }
+                        XCTAssertTrue(drawer.tabMatchesSelectionChange(change))
+                        XCTAssertTrue(coordinator.isApplyingSelectionMirror)
+                        delivered.append(tabID)
+                    }
+                    let path = fixture.rootPaths[index] + "/README.md"
+                    await coordinator.persistActiveSelection(StoredSelection(selectedPaths: [path]))
+                    XCTAssertEqual(delivered.last, tabID)
+                    await fixture.files.waitForPendingPresentationTasks()
+                    XCTAssertEqual(fixture.files.selectedFiles.map(\.fullPath), [path])
+                    subscription.cancel()
+                }
+                XCTAssertEqual(delivered, [original, other.id])
+            }
+        }
+
         func testSelectionMirrorAllowsSavingThePresentedPromptWithTheCanonicalSelection() async throws {
             try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
                 let manager = try XCTUnwrap(fixture.manager)

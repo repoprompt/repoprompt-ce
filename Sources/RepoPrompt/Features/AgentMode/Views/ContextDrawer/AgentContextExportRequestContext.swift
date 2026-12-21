@@ -70,8 +70,7 @@ struct AgentContextExportViewContext {
     }
 
     var selectionChangesPublisher: AnyPublisher<WorkspaceSelectionCoordinator.Change, Never> {
-        selectionCoordinator?.changes
-            ?? Empty<WorkspaceSelectionCoordinator.Change, Never>(completeImmediately: false).eraseToAnyPublisher()
+        promptManager.fileManager.selectionChanges.publisher(for: selectionCoordinator)
     }
 
     var modelRequestIdentity: AgentSelectedFilesModelIdentity {

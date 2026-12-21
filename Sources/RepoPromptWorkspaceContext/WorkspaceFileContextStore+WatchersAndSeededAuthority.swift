@@ -1,4 +1,3 @@
-import Combine
 import CoreServices
 import Dispatch
 import Foundation
@@ -497,14 +496,13 @@ extension WorkspaceFileContextStore {
                 await watcherPublisherIngressDidOpenHandler(key.rootID, key.lifetimeID)
             }
         #endif
-        let publisher = await state.service.publisherForChanges()
         guard isRootLifetimeCurrent(rootID: key.rootID, expectedLifetimeID: key.lifetimeID),
               publisherIngressCoordinator.isPublisherIngressOpen(subscription)
         else {
             publisherIngressCoordinator.closePublisherIngress(subscription)
             return nil
         }
-        let cancellable = publisher.sink { publication in
+        let changeSubscription = state.service.subscribeToChanges { publication in
             #if DEBUG || EDIT_FLOW_PERF
                 let publicationCorrelation = EditFlowPerf.currentFileSystemPublicationCorrelation
             #else
@@ -529,13 +527,13 @@ extension WorkspaceFileContextStore {
         guard isRootLifetimeCurrent(rootID: key.rootID, expectedLifetimeID: key.lifetimeID),
               publisherIngressCoordinator.isPublisherIngressOpen(subscription)
         else {
-            cancellable.cancel()
+            changeSubscription.cancel()
             publisherIngressCoordinator.closePublisherIngress(subscription)
             return nil
         }
         watcherPublisherAttachmentsByKey[key] = WatcherPublisherAttachment(
             subscription: subscription,
-            cancellable: cancellable
+            changeSubscription: changeSubscription
         )
         let service = state.service
         service.fseventRecoverySignal.install { [weak self, weak service] in
@@ -571,7 +569,6 @@ extension WorkspaceFileContextStore {
                 expectedLifetimeID: lifetimeID
             )
         }
-        let publisher = await pending.state.service.publisherForChanges()
         guard let current = pendingSeededRootsByID[pendingID],
               current.state.root.id == rootID,
               current.state.lifetimeID == lifetimeID,
@@ -580,7 +577,7 @@ extension WorkspaceFileContextStore {
             coordinator.closePublisherIngress(subscription)
             throw WorkspaceSessionWorktreeOwnershipError.staleUpdate
         }
-        let cancellable = publisher.sink { publication in
+        let changeSubscription = pending.state.service.subscribeToChanges { publication in
             coordinator.accept(
                 subscription,
                 publication: publication,
@@ -592,7 +589,7 @@ extension WorkspaceFileContextStore {
               current.state.lifetimeID == lifetimeID,
               coordinator.isPublisherIngressOpen(subscription)
         else {
-            cancellable.cancel()
+            changeSubscription.cancel()
             coordinator.closePublisherIngress(subscription)
             throw WorkspaceSessionWorktreeOwnershipError.staleUpdate
         }
@@ -608,7 +605,7 @@ extension WorkspaceFileContextStore {
                 )
             }
         }
-        return WatcherPublisherAttachment(subscription: subscription, cancellable: cancellable)
+        return WatcherPublisherAttachment(subscription: subscription, changeSubscription: changeSubscription)
     }
 
     func handlePendingSeededRootPublication(

@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import OSLog
 
@@ -220,7 +219,7 @@ package final class WorkspaceSelectionCoordinator {
         mutationService = WorkspaceSelectionMutationService(store: store)
     }
 
-    private let changeSubject = PassthroughSubject<Change, Never>()
+    private let onChange: ((WorkspaceSelectionCoordinator, Change) -> Void)?
     private var applyingSelectionMirrorDepth = 0
     package enum SelectionMirrorOutcome: Equatable {
         case converged
@@ -299,8 +298,9 @@ package final class WorkspaceSelectionCoordinator {
 
     static let defaultMCPSelectionMirrorTimeout: Duration = .seconds(10)
 
-    package var changes: AnyPublisher<Change, Never> {
-        changeSubject.eraseToAnyPublisher()
+    /// Notify synchronously so the host registers presentation work inside the mirror boundary.
+    private func emitChange(_ change: Change) {
+        onChange?(self, change)
     }
 
     package var isApplyingSelectionMirror: Bool {
@@ -311,6 +311,7 @@ package final class WorkspaceSelectionCoordinator {
         workspaceManager: (any WorkspaceSelectionHost)? = nil,
         store: WorkspaceFileContextStore,
         mutationService: WorkspaceSelectionMutationService? = nil,
+        onChange: ((WorkspaceSelectionCoordinator, Change) -> Void)? = nil,
         mcpSelectionMirrorTimeout: Duration = WorkspaceSelectionCoordinator.defaultMCPSelectionMirrorTimeout,
         waitForMCPSelectionMirrorDeadline: @escaping MCPSelectionMirrorDeadlineWait = { timeout in
             try await Task.sleep(for: timeout)
@@ -319,6 +320,7 @@ package final class WorkspaceSelectionCoordinator {
         self.workspaceManager = workspaceManager
         self.store = store
         self.mutationService = mutationService ?? WorkspaceSelectionMutationService(store: store)
+        self.onChange = onChange
         self.mcpSelectionMirrorTimeout = mcpSelectionMirrorTimeout
         self.waitForMCPSelectionMirrorDeadline = waitForMCPSelectionMirrorDeadline
     }
@@ -440,7 +442,7 @@ package final class WorkspaceSelectionCoordinator {
         if let identity = activeSelectionIdentity() {
             recordSelectionRevision(for: identity)
         }
-        changeSubject.send(Change(tabID: snapshot.tabID, selection: snapshot.selection, source: .uiFlush))
+        emitChange(Change(tabID: snapshot.tabID, selection: snapshot.selection, source: .uiFlush))
     }
 
     @discardableResult
@@ -593,7 +595,7 @@ package final class WorkspaceSelectionCoordinator {
         }
         let change = Change(tabID: identity.tabID, selection: selection, source: source)
         if mirrorToUI, source.isMCPSelectionSource {
-            changeSubject.send(change)
+            emitChange(change)
             await enqueueMCPSelectionMirror(
                 selection,
                 for: identity,
@@ -602,10 +604,10 @@ package final class WorkspaceSelectionCoordinator {
             )
         } else if mirrorToUI {
             await applySelectionMirror {
-                changeSubject.send(change)
+                emitChange(change)
             }
         } else {
-            changeSubject.send(change)
+            emitChange(change)
         }
         if let propagationRegistration {
             await workspaceManager.propagateMCPSelectionToPeerHosts(
@@ -657,7 +659,7 @@ package final class WorkspaceSelectionCoordinator {
             updateSelectionPresentation(after, for: identity, workspaceManager: workspaceManager)
         }
         if after != before, !mirrorToUI || source.isMCPSelectionSource {
-            changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
+            emitChange(Change(tabID: identity.tabID, selection: after, source: source))
         }
 
         if mirrorToUI, source.isMCPSelectionSource {
@@ -669,7 +671,7 @@ package final class WorkspaceSelectionCoordinator {
             )
         } else if mirrorToUI, after != before {
             await applySelectionMirror {
-                changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
+                emitChange(Change(tabID: identity.tabID, selection: after, source: source))
             }
         }
 
