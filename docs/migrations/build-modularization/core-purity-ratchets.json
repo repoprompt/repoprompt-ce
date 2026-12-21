@@ -15,7 +15,7 @@
   "closure_bag_max_properties": 8,
   "ceilings": {
     "RepoPromptAgentRuntime": {
-      "main_actor": 196
+      "main_actor": 195
     },
     "RepoPromptDomainRuntime": {
       "import_core_graphics": 2,
@@ -163,7 +163,7 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift": {
-      "main_actor": 7
+      "main_actor": 6
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkDeliveryReadiness+Session.swift": {
       "main_actor": 2

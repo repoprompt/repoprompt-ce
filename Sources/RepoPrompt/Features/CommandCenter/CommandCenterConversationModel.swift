@@ -22,7 +22,7 @@ final class CommandCenterConversationModel: ObservableObject {
     struct Source {
         let isCurrent: @MainActor () -> Bool
         let snapshot: @MainActor (Int) -> Snapshot?
-        let observeChanges: (@escaping () -> Void) -> AgentRuntimeSubscription
+        let observeChanges: @MainActor (@escaping AgentTabSession.SessionAction) -> AgentRuntimeSubscription
     }
 
     enum LoadResult {

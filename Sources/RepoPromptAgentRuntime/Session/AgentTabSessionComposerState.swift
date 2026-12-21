@@ -1,9 +1,8 @@
 import Foundation
 import RepoPromptDomainRuntime
 
-/// Owned composer draft, workflow, and pending-attachment state for an `AgentTabSession`.
-/// Kept explicitly separate from authoritative run/persistence/oversight state, and intentionally
-/// NOT `@Published` as a whole so `draftText` keystrokes do not emit `session.objectWillChange`.
+/// Draft edits stay local to the composer. The session tracks attachment changes separately
+/// so typing does not invalidate observers of the transcript or attachment list.
 package struct AgentTabSessionComposerState {
     var hasDraft: Bool {
         !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty || !recoveredQueue.isEmpty

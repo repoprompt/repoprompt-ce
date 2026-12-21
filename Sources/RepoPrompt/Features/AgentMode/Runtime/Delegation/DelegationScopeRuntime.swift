@@ -1392,9 +1392,8 @@ final class DelegationScopeRuntime: ObservableObject {
             decisions.removeValue(forKey: sessionID)
         }
         if decisions[sessionID] == nil {
-            // Runtime settlement (terminal barrier, composer claim, hydration and queued
-            // follow-up) is not an @Published UI edit. Observe its existing readiness channel
-            // as well, or a notice refused during publication can remain parked forever.
+            // Terminal publication, composer claims, hydration and queued follow-ups can
+            // unblock a notice without changing visible state. Observe readiness as well.
             let observation = session.observeStateAndMonitorReadinessChanges(deliverOnMainAsync: true) { [weak self, weak session] in
                 guard let self else { return }
                 guard session?.activeAgentSessionID == sessionID else {

@@ -15,6 +15,8 @@ import RepoPromptSettingsCore
 @MainActor
 @Observable
 package final class AgentTabSession: ClaudeCoordinatorSession {
+    package typealias SessionAction = @MainActor () -> Void
+
     package let tabID: UUID
     @ObservationIgnored package let perfRecorder: any AgentModePerfRecording
     @ObservationIgnored package var suppressSourceItemsChanged = false
@@ -24,15 +26,12 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// history lives in `transcript` and should not be rehydrated back into this array.
     package var items: [AgentChatItem] = [] {
         didSet {
-            if !suppressSourceItemsChanged {
-                repairStoredSourceItemsIfNeeded(diagnosticContext: "items.didSet")
-                rebuildSourceItemDerivedState()
-                invalidateLocalInputStructure()
-                onSourceItemsChanged?(self, .structural)
-            }
-            monitorReadinessBroadcaster.send(())
-            mcpStateBroadcaster.send(())
-            stateChangeBroadcaster.send(())
+            guard !suppressSourceItemsChanged else { return }
+            repairStoredSourceItemsIfNeeded(diagnosticContext: "items.didSet")
+            rebuildSourceItemDerivedState()
+            invalidateLocalInputStructure()
+            onSourceItemsChanged?(self, .structural)
+            notifySourceItemsCommitted()
         }
     }
 
@@ -267,20 +266,16 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var runState: AgentSessionRunState = .idle {
         didSet {
             guard runState != oldValue else { return }
-            noteMonitorObservationInputsChanged()
             invalidateWriterState()
             onRunStateChanged?(self)
-            mcpStateBroadcaster.send(())
-            attentionStateBroadcaster.send(())
-            stateChangeBroadcaster.send(())
+            notifyInteractionStateChanged()
         }
     }
 
     package var runningStatusText: String? {
         didSet {
             guard runningStatusText != oldValue else { return }
-            mcpStateBroadcaster.send(())
-            stateChangeBroadcaster.send(())
+            sessionChanges.send([.presentation, .mcp])
         }
     }
 
@@ -615,8 +610,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var codexHookGateInventoryFingerprint: String?
     package var codexHookGateAudit: AgentCodexHookGateAudit? {
         didSet {
-            mcpStateBroadcaster.send(())
-            stateChangeBroadcaster.send(())
+            sessionChanges.send([.presentation, .mcp])
         }
     }
 
@@ -639,18 +633,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     private var attachmentStateRevision: UInt64 = 0
-    @ObservationIgnored private let stateChangeBroadcaster = AgentRuntimeEventBroadcaster<Void>()
-    @ObservationIgnored private let monitorObservationBroadcaster = AgentRuntimeEventBroadcaster<Void>()
-    @ObservationIgnored private let monitorReadinessBroadcaster = AgentRuntimeEventBroadcaster<Void>()
-    @ObservationIgnored private let mcpStateBroadcaster = AgentRuntimeEventBroadcaster<Void>()
-    @ObservationIgnored private let attentionStateBroadcaster = AgentRuntimeEventBroadcaster<Void>()
-
-    private func notifyInteractionStateChanged() {
-        noteMonitorObservationInputsChanged()
-        mcpStateBroadcaster.send(())
-        attentionStateBroadcaster.send(())
-        stateChangeBroadcaster.send(())
-    }
+    let sessionChanges = AgentRuntimeEventBroadcaster<SessionChange>()
 
     func trackAttachmentStateAccess() {
         _ = attachmentStateRevision
@@ -658,72 +641,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     func notifyAttachmentStateChanged() {
         attachmentStateRevision &+= 1
-        stateChangeBroadcaster.send(())
-    }
-
-    package func notifyStateChanged() {
-        stateChangeBroadcaster.send(())
-    }
-
-    package func emitMonitorObservationSignal() {
-        monitorObservationBroadcaster.send(())
-        monitorReadinessBroadcaster.send(())
-    }
-
-    package func observeMonitorObservationSignal(_ handler: @escaping () -> Void) -> AgentRuntimeSubscription {
-        monitorObservationBroadcaster.observe { _ in handler() }
-    }
-
-    package func observeStateChanges(
-        deliverOnMainAsync: Bool = false,
-        _ handler: @escaping () -> Void
-    ) -> AgentRuntimeSubscription {
-        stateChangeBroadcaster.observe(deliverOnMainAsync: deliverOnMainAsync) { _ in handler() }
-    }
-
-    package func observeMonitorReadinessChanges(
-        emitInitial: Bool = false,
-        deliverOnMainAsync: Bool = false,
-        _ handler: @escaping () -> Void
-    ) -> AgentRuntimeSubscription {
-        monitorReadinessBroadcaster.observe(
-            emitInitial: emitInitial,
-            deliverOnMainAsync: deliverOnMainAsync
-        ) { _ in handler() }
-    }
-
-    package func monitorReadinessChangesStream() -> AsyncStream<Void> {
-        monitorReadinessBroadcaster.stream()
-    }
-
-    package func observeStateAndMonitorReadinessChanges(
-        deliverOnMainAsync: Bool = false,
-        _ handler: @escaping () -> Void
-    ) -> AgentRuntimeSubscription {
-        let stateSub = stateChangeBroadcaster.observe(deliverOnMainAsync: deliverOnMainAsync) { _ in handler() }
-        let readinessSub = monitorObservationBroadcaster.observe(deliverOnMainAsync: deliverOnMainAsync) { _ in handler() }
-        return AgentRuntimeSubscription {
-            stateSub.cancel()
-            readinessSub.cancel()
-        }
-    }
-
-    package func observeMCPStateChanges(
-        emitInitial: Bool = false,
-        _ handler: @escaping () -> Void
-    ) -> AgentRuntimeSubscription {
-        let subscription = mcpStateBroadcaster.observe { _ in handler() }
-        if emitInitial {
-            handler()
-        }
-        return subscription
-    }
-
-    package func observeAttentionStateChanges(
-        deliverOnMainAsync: Bool = false,
-        _ handler: @escaping () -> Void
-    ) -> AgentRuntimeSubscription {
-        attentionStateBroadcaster.observe(deliverOnMainAsync: deliverOnMainAsync) { _ in handler() }
+        notifyStateChanged()
     }
 
     /// Every oversight-subsystem value this exact incarnation owns: durable Auto-wake selection, the
@@ -760,12 +678,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     // actor-bound observation state. Only oversight.didSet updates them.
     @ObservationIgnored private var oversightSnoozeDeadlineTask: Task<Void, Never>?
     @ObservationIgnored private var oversightPeriodicDeadlineTask: Task<Void, Never>?
-
-    package func noteMonitorObservationInputsChanged() {
-        invalidatePeriodicIdleSpanIfLocallyBlocked()
-        emitMonitorObservationSignal()
-        scheduleDirectSendIfReady()
-    }
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
         guard oversight.periodicIdleSince != nil,
@@ -810,7 +722,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     /// The domain registration can change before MCP control or its next epoch becomes visible.
     /// Keep that preparation busy for cleanup only while this exact binding owns it.
-    package func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> @MainActor () -> Void {
+    package func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> SessionAction {
         let token = UUID()
         mcpControlPreparationHolds[token] = binding
         return { [weak self] in self?.mcpControlPreparationHolds.removeValue(forKey: token) }
@@ -818,7 +730,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     /// A scoped eligibility fence, not link authority. Independent ownership transitions cannot
     /// release each other's hold, and a rebound endpoint still releases its captured session.
-    package func holdCodexComputerUseAdmission() -> @MainActor () -> Void {
+    package func holdCodexComputerUseAdmission() -> SessionAction {
         let token = UUID()
         codexComputerUseOwnershipTransitionHolds.insert(token)
         return { [weak self] in self?.codexComputerUseOwnershipTransitionHolds.remove(token) }
@@ -1476,7 +1388,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var codexModel: String?
     package var codexReasoningEffort: String?
     package var codexContextUsage: AgentContextUsage? {
-        didSet { stateChangeBroadcaster.send(()) }
+        didSet { notifyStateChanged() }
     }
 
     package var contextUsageSnapshot: ContextUsageSnapshot? {
@@ -1490,7 +1402,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
                 // No stored count is left for a vouch to describe.
                 vouchedContextCount = nil
             }
-            stateChangeBroadcaster.send(())
+            notifyStateChanged()
         }
     }
 
@@ -1783,8 +1695,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
                 || oldValue.sourceItemID != pendingHandoff.sourceItemID
                 || oldValue.isStagedForSend != pendingHandoff.isStagedForSend
             {
-                noteMonitorObservationInputsChanged()
-                stateChangeBroadcaster.send(())
+                noteMonitorObservationInputsChanged(also: .presentation)
             }
         }
     }
@@ -2096,7 +2007,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var unboundConversationOrigin: LocalConversationOrigin?
 
     package var activeCreationSaveOwnerID: UUID? {
-        didSet { stateChangeBroadcaster.send(()) }
+        didSet { notifyStateChanged() }
     }
 
     /// The fresh writer owns an unbound tab until the first acknowledged transcript.

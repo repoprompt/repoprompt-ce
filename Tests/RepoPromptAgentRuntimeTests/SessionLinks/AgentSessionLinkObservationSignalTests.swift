@@ -196,6 +196,14 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
 
     func testObservableSessionIsolatesDraftKeystrokesAndTracksAttachmentAndRunStateChanges() {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let draftInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.draftText
+            _ = session.draftMutationGeneration
+        } onChange: {
+            draftInvalidations.withLock { $0 += 1 }
+        }
+
         let runStateInvalidations = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = session.runState
@@ -209,6 +217,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
 
         // Draft keystrokes must emit neither Observation invalidations nor session state broadcasts.
         session.draftText = "typing a prompt"
+        XCTAssertEqual(draftInvalidations.withLock { $0 }, 0)
         XCTAssertEqual(runStateInvalidations.withLock { $0 }, 0)
         XCTAssertEqual(stateChanges, 0)
 

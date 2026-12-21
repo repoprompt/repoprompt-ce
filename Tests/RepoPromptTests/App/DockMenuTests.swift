@@ -58,17 +58,27 @@ final class CommandCenterConversationTests: XCTestCase {
 
     func testSelectedConversationAndDraftsAreIndependentOfSourceSelectionChanges() async throws {
         let first = row(), second = row()
-        var currentText = "first frame"
+        let firstSession = try AgentTabSession(tabID: XCTUnwrap(first.tabID), reconcileContextWindow: { _ in })
+        let secondSession = try AgentTabSession(tabID: XCTUnwrap(second.tabID), reconcileContextWindow: { _ in })
+        firstSession.appendItem(.user("first frame"))
         let model = CommandCenterConversationModel(isEnabled: { true }, load: { [self] selected in
-            .ready(.init(isCurrent: { true }, snapshot: { [self] _ in frame(selected, text: currentText) }, observeChanges: { _ in AgentRuntimeSubscription {} }))
+            let session = selected.id == first.id ? firstSession : secondSession
+            return .ready(.init(
+                isCurrent: { true },
+                snapshot: { [self] _ in frame(selected, text: session.items.last?.text ?? "") },
+                observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }
+            ))
         })
         defer { model.stop() }
         model.draft = "new session draft"
         model.select(first)
         try await AsyncTestWait.waitUntil("first independent presentation", timeout: 3) { model.snapshot != nil }
         model.draft = "reply to first"
-        currentText = "background update"
-        model.refresh()
+        XCTAssertEqual(model.snapshot?.rows.first?.text, "first frame")
+        firstSession.appendItem(.user("background update"))
+        try await AsyncTestWait.waitUntil("session change reached Command Center", timeout: 2) {
+            model.snapshot?.rows.first?.text == "background update"
+        }
         XCTAssertEqual(model.selectedID, first.id)
         XCTAssertEqual(model.snapshot?.rows.first?.text, "background update")
         model.select(second)
