@@ -387,11 +387,85 @@ final class BootstrapSocketOwnershipTests: XCTestCase {
             Darwin.close(peer)
         }
 
+        private enum HandshakeIOLeaseShutdownRaceError: Error {
+            case socketPairCreationFailed(errno: Int32)
+            case timedOut(phase: String)
+        }
+
+        private static func waitForRaceSignal(_ semaphore: DispatchSemaphore, phase: String) throws {
+            guard semaphore.wait(timeout: .now() + 2) == .success else {
+                throw HandshakeIOLeaseShutdownRaceError.timedOut(phase: phase)
+            }
+        }
+
+        private static func peerObservedEOF(on fd: Int32) -> Bool {
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+            guard Darwin.poll(&descriptor, 1, 2000) > 0 else { return false }
+            var byte: UInt8 = 0
+            return Darwin.recv(fd, &byte, 1, Int32(MSG_PEEK | MSG_DONTWAIT)) == 0
+        }
+
         func testHandshakeLeaseCannotRecycleDescriptorBeforeInitiatingShutdown() throws {
-            let result = try BootstrapSocketServer.debugExerciseHandshakeIOLeaseReleaseRacingShutdown()
-            XCTAssertTrue(result.remainedOpenUntilInitiatingShutdown)
-            XCTAssertTrue(result.closedAfterShutdownFinished)
-            XCTAssertTrue(result.peerObservedEOF)
+            var descriptors = [Int32](repeating: -1, count: 2)
+            guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
+                throw HandshakeIOLeaseShutdownRaceError.socketPairCreationFailed(errno: errno)
+            }
+            let workerGroup = DispatchGroup()
+            let leaseStarted = DispatchSemaphore(value: 0)
+            let releaseLease = DispatchSemaphore(value: 0)
+            let leaseFinished = DispatchSemaphore(value: 0)
+            let initiatingShutdown = DispatchSemaphore(value: 0)
+            let continueShutdown = DispatchSemaphore(value: 0)
+            let shutdownFinished = DispatchSemaphore(value: 0)
+            defer {
+                releaseLease.signal()
+                continueShutdown.signal()
+                if workerGroup.wait(timeout: .now() + 2) == .success {
+                    if fcntl(descriptors[0], F_GETFD) >= 0 {
+                        Darwin.close(descriptors[0])
+                    }
+                    if fcntl(descriptors[1], F_GETFD) >= 0 {
+                        Darwin.close(descriptors[1])
+                    }
+                }
+            }
+
+            let handshakeSocket = BootstrapHandshakeSocket(
+                fd: descriptors[0],
+                debugBeforeInitiatingShutdown: {
+                    initiatingShutdown.signal()
+                    continueShutdown.wait()
+                }
+            )
+            workerGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { workerGroup.leave() }
+                _ = handshakeSocket.withServerOwnedIOLease { _ in
+                    leaseStarted.signal()
+                    releaseLease.wait()
+                }
+                leaseFinished.signal()
+            }
+            try Self.waitForRaceSignal(leaseStarted, phase: "lease start")
+
+            workerGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { workerGroup.leave() }
+                handshakeSocket.shutdownAndCloseIfServerOwned()
+                shutdownFinished.signal()
+            }
+            try Self.waitForRaceSignal(initiatingShutdown, phase: "shutdown initiation")
+
+            releaseLease.signal()
+            try Self.waitForRaceSignal(leaseFinished, phase: "lease release")
+            XCTAssertGreaterThanOrEqual(fcntl(descriptors[0], F_GETFD), 0)
+
+            continueShutdown.signal()
+            try Self.waitForRaceSignal(shutdownFinished, phase: "shutdown finish")
+            errno = 0
+            XCTAssertEqual(fcntl(descriptors[0], F_GETFD), -1)
+            XCTAssertEqual(errno, EBADF)
+            XCTAssertTrue(Self.peerObservedEOF(on: descriptors[1]))
         }
 
         private static func sendInteractiveBootstrapRequest(to fd: Int32) throws {

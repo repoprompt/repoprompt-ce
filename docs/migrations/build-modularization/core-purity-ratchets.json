@@ -22,9 +22,6 @@
       "import_core_graphics": 2,
       "import_uniform_type_identifiers": 6
     },
-    "RepoPromptMCPServer": {
-      "dispatch_semaphore": 7
-    },
     "RepoPromptSecureStorage": {
       "bundle_main": 3,
       "import_security": 3
@@ -208,9 +205,6 @@
     },
     "Sources/RepoPromptDomainRuntime/ProviderContent/AgentSessionAttachmentStore.swift": {
       "import_uniform_type_identifiers": 1
-    },
-    "Sources/RepoPromptMCPServer/Transport/BootstrapSocketServer.swift": {
-      "dispatch_semaphore": 7
     },
     "Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift": {
       "bundle_main": 1

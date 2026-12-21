@@ -34,7 +34,7 @@ import RepoPromptShared
 /// Lock-protected ownership wrapper for accepted sockets that are still in the
 /// bootstrap handshake. Blocking handshake reads run outside actor isolation,
 /// while stop() must be able to invalidate and close these sockets immediately.
-private final class BootstrapHandshakeSocket: @unchecked Sendable {
+final class BootstrapHandshakeSocket: @unchecked Sendable {
     private enum Ownership: Equatable {
         case serverOwnedOpen
         case serverOwnedClosing
@@ -429,102 +429,11 @@ package actor BootstrapSocketServer {
     }
 
     #if DEBUG
-        package struct DebugHandshakeIOLeaseShutdownRaceResult {
-            package let remainedOpenUntilInitiatingShutdown: Bool
-            package let closedAfterShutdownFinished: Bool
-            package let peerObservedEOF: Bool
-        }
-
-        package enum DebugHandshakeIOLeaseShutdownRaceError: Error {
-            case socketPairCreationFailed(errno: Int32)
-            case timedOut(phase: String)
-        }
-
         package func debugListenerHasCloseOnExec() -> Bool? {
             guard isRunning, listenFD >= 0 else { return nil }
             let flags = fcntl(listenFD, F_GETFD)
             guard flags >= 0 else { return false }
             return (flags & FD_CLOEXEC) != 0
-        }
-
-        nonisolated static func debugExerciseHandshakeIOLeaseReleaseRacingShutdown() throws -> DebugHandshakeIOLeaseShutdownRaceResult {
-            var descriptors = [Int32](repeating: -1, count: 2)
-            guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
-                throw DebugHandshakeIOLeaseShutdownRaceError.socketPairCreationFailed(errno: errno)
-            }
-            let workerGroup = DispatchGroup()
-            let leaseStarted = DispatchSemaphore(value: 0)
-            let releaseLease = DispatchSemaphore(value: 0)
-            let leaseFinished = DispatchSemaphore(value: 0)
-            let initiatingShutdown = DispatchSemaphore(value: 0)
-            let continueShutdown = DispatchSemaphore(value: 0)
-            let shutdownFinished = DispatchSemaphore(value: 0)
-            defer {
-                releaseLease.signal()
-                continueShutdown.signal()
-                if workerGroup.wait(timeout: .now() + 2) == .success {
-                    if fcntl(descriptors[0], F_GETFD) >= 0 {
-                        Darwin.close(descriptors[0])
-                    }
-                    if fcntl(descriptors[1], F_GETFD) >= 0 {
-                        Darwin.close(descriptors[1])
-                    }
-                }
-            }
-
-            let handshakeSocket = BootstrapHandshakeSocket(
-                fd: descriptors[0],
-                debugBeforeInitiatingShutdown: {
-                    initiatingShutdown.signal()
-                    continueShutdown.wait()
-                }
-            )
-            workerGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { workerGroup.leave() }
-                _ = handshakeSocket.withServerOwnedIOLease { _ in
-                    leaseStarted.signal()
-                    releaseLease.wait()
-                }
-                leaseFinished.signal()
-            }
-            try debugWait(leaseStarted, phase: "lease start")
-
-            workerGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { workerGroup.leave() }
-                handshakeSocket.shutdownAndCloseIfServerOwned()
-                shutdownFinished.signal()
-            }
-            try debugWait(initiatingShutdown, phase: "shutdown initiation")
-
-            releaseLease.signal()
-            try debugWait(leaseFinished, phase: "lease release")
-            let remainedOpenUntilInitiatingShutdown = fcntl(descriptors[0], F_GETFD) >= 0
-
-            continueShutdown.signal()
-            try debugWait(shutdownFinished, phase: "shutdown finish")
-            errno = 0
-            let closedAfterShutdownFinished = fcntl(descriptors[0], F_GETFD) == -1 && errno == EBADF
-            let peerObservedEOF = debugPeerObservedEOF(on: descriptors[1])
-            return .init(
-                remainedOpenUntilInitiatingShutdown: remainedOpenUntilInitiatingShutdown,
-                closedAfterShutdownFinished: closedAfterShutdownFinished,
-                peerObservedEOF: peerObservedEOF
-            )
-        }
-
-        private nonisolated static func debugWait(_ semaphore: DispatchSemaphore, phase: String) throws {
-            guard semaphore.wait(timeout: .now() + 2) == .success else {
-                throw DebugHandshakeIOLeaseShutdownRaceError.timedOut(phase: phase)
-            }
-        }
-
-        private nonisolated static func debugPeerObservedEOF(on fd: Int32) -> Bool {
-            var descriptor = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
-            guard Darwin.poll(&descriptor, 1, 2000) > 0 else { return false }
-            var byte: UInt8 = 0
-            return Darwin.recv(fd, &byte, 1, Int32(MSG_PEEK | MSG_DONTWAIT)) == 0
         }
     #endif
 
