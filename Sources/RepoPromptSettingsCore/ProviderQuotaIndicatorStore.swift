@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import RepoPromptProviderQuota
 
@@ -133,7 +132,8 @@ package struct ProviderQuotaIndicatorState: Equatable {
     }
 }
 
-/// The parent status row does not observe quota. Only its child pill observes this object.
+/// The pill tracks the underlying store's indicator property through the synchronous
+/// getter. The parent row and unrelated settings projections stay out of that observation.
 /// All surfaces reuse the provider UI store's single subscription/freshness task.
 ///
 /// Hide reasons — the pill renders nothing only when:
@@ -145,17 +145,15 @@ package struct ProviderQuotaIndicatorState: Equatable {
 /// Once shown, staleness, passed resets, in-flight refreshes, failed reads, and account
 /// changes only change `state`'s freshness/flags; they never make it nil.
 @MainActor
-package final class ProviderQuotaIndicatorStore: ObservableObject {
-    @Published package private(set) var state: ProviderQuotaIndicatorState?
+package final class ProviderQuotaIndicatorStore {
+    package var state: ProviderQuotaIndicatorState? {
+        store.indicatorState
+    }
+
     private let store: ProviderQuotaUIStore
-    private var observation: AnyCancellable?
+
     package init(store: ProviderQuotaUIStore) {
         self.store = store
-        state = store.indicatorState
-        observation = store.$indicatorState.removeDuplicates().sink { [weak self] value in
-            guard self?.state != value else { return }
-            self?.state = value
-        }
     }
 
     package func activate(surfaceID: UUID) {

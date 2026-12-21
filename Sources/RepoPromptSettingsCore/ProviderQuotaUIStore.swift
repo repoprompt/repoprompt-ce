@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptProviderQuota
 
 // SEARCH-HELPER: provider quota UI store, observable quota state, equality gated publication
@@ -13,7 +13,7 @@ import RepoPromptProviderQuota
 //
 // The equality gate is what keeps a chatty provider from invalidating the settings view on
 // every notification: identical projected state performs no assignment and therefore
-// publishes no `objectWillChange`.
+// triggers no Observation invalidation.
 //
 // Indicator stickiness: once `indicatorState` is non-nil it only becomes nil again through
 // `.disabled` (display off, or the usage source disabled / not set up). Aging, passed
@@ -30,10 +30,11 @@ import RepoPromptProviderQuota
 // and balancing policy never see it.
 
 @MainActor
-package final class ProviderQuotaUIStore: ObservableObject {
-    @Published package private(set) var state: ProviderQuotaViewState = .hidden
-    @Published package private(set) var isRefreshing = false
-    @Published package private(set) var indicatorState: ProviderQuotaIndicatorState?
+@Observable
+package final class ProviderQuotaUIStore {
+    package private(set) var state: ProviderQuotaViewState = .hidden
+    package private(set) var isRefreshing = false
+    package private(set) var indicatorState: ProviderQuotaIndicatorState?
 
     /// How often the surface re-projects existing data so relative wording can age, and checks
     /// whether the displayed reading has aged enough to request an automatic refresh (which
@@ -47,22 +48,22 @@ package final class ProviderQuotaUIStore: ObservableObject {
     private let presentationProvider: @MainActor () -> Bool
     /// Keep a details entry point for providers that cannot truthfully show an account-wide gauge.
     private let showsDetailsOnlyIndicator: Bool
-    private var presentationEnabled: Bool?
+    @ObservationIgnored private var presentationEnabled: Bool?
     private let now: @Sendable () -> Date
     private let freshnessInterval: TimeInterval
-    private var observationTask: Task<Void, Never>?
-    private var freshnessTask: Task<Void, Never>?
-    private var refreshTask: Task<Void, Never>?
-    private var automaticRefreshTask: Task<Void, Never>?
-    private var automaticRefreshID: UUID?
+    @ObservationIgnored private var observationTask: Task<Void, Never>?
+    @ObservationIgnored private var freshnessTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var automaticRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var automaticRefreshID: UUID?
     /// True only after the service admitted an automatic read (not for a rejected request).
-    private var automaticReadInFlight = false
-    private var latestStatus: ProviderQuotaStatus = .disabled
-    private var displayOverlay: ProviderQuotaSnapshot?
+    @ObservationIgnored private var automaticReadInFlight = false
+    @ObservationIgnored private var latestStatus: ProviderQuotaStatus = .disabled
+    @ObservationIgnored private var displayOverlay: ProviderQuotaSnapshot?
     /// Surface lifetime is distinct from the persisted opt-in. MCP may enable the feature
     /// while Settings is closed; that must not create an observer or app-server process.
     private let defaultSurfaceID = UUID()
-    private var activeSurfaceIDs: Set<UUID> = []
+    @ObservationIgnored private var activeSurfaceIDs: Set<UUID> = []
     private var isActive: Bool {
         !activeSurfaceIDs.isEmpty
     }
@@ -126,7 +127,7 @@ package final class ProviderQuotaUIStore: ObservableObject {
         freshnessTask = nil
         refreshTask?.cancel()
         refreshTask = nil
-        isRefreshing = false
+        if isRefreshing { isRefreshing = false }
         automaticRefreshTask?.cancel()
         automaticRefreshTask = nil
         automaticRefreshID = nil
@@ -342,8 +343,7 @@ package final class ProviderQuotaUIStore: ObservableObject {
         if projected != indicatorState { indicatorState = projected }
     }
 
-    /// Equality gate: assigning an identical value would still emit `objectWillChange`,
-    /// so the comparison happens before the assignment.
+    /// Keep unrendered provider changes from triggering a write to the observed state.
     private func publish(_ newState: ProviderQuotaViewState) {
         guard newState != state else { return }
         state = newState

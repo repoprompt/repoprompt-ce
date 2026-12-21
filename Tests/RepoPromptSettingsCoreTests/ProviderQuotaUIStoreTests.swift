@@ -1,5 +1,6 @@
-import Combine
 import Foundation
+import Observation
+import os
 @testable import RepoPromptProviderQuota
 @testable import RepoPromptSettingsCore
 import XCTest
@@ -322,28 +323,36 @@ final class ProviderQuotaUIStoreTests: XCTestCase {
             enabled: true,
             clock: clock,
             flag: flag,
-            client: client,
-            freshnessInterval: 0.05
+            client: client
         )
 
         store.activate()
+        defer { store.deactivate() }
         let loaded = await waitUntil {
             if case .loaded = store.state { true } else { false }
         }
         XCTAssertTrue(loaded)
 
-        var publications = 0
-        let cancellable = store.$state.sink { _ in publications += 1 }
-        defer { cancellable.cancel() }
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.state
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
 
         // The clock does not move, so every revalidation projects an identical value.
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        store.revalidateFreshness()
+        store.revalidateFreshness()
 
-        XCTAssertLessThanOrEqual(
-            publications,
-            1,
+        XCTAssertEqual(
+            invalidations.withLock { $0 },
+            0,
             "an unchanged projection must not republish and invalidate the view"
         )
+
+        clock.advance(by: 3 * 3600)
+        store.revalidateFreshness()
+        XCTAssertEqual(invalidations.withLock { $0 }, 1, "a change in freshness must invalidate the settings view")
     }
 
     func testFreshnessRevalidationStopsOnDeactivate() async {

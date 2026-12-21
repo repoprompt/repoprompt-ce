@@ -115,7 +115,7 @@ struct AgentUsageLimitsPill: View {
 private struct AgentUsageLimitsPillContent: View {
     let target: ProviderQuotaSettingsTarget
     let windowID: Int
-    @ObservedObject var indicator: ProviderQuotaIndicatorStore
+    let indicator: ProviderQuotaIndicatorStore
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var surfaceID = UUID()
     @State private var isPopoverPresented = false
