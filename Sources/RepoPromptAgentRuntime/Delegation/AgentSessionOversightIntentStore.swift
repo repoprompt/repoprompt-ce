@@ -536,7 +536,9 @@ package actor AgentSessionOversightIntentStore {
     package static let continuityDidChangeNotificationName = Notification.Name("RepoPrompt.agentOverseerContinuityDidChange")
 
     private func postContinuityChange() {
-        Task { @MainActor in NotificationCenter.default.post(name: Self.continuityDidChangeNotificationName, object: nil) }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.continuityDidChangeNotificationName, object: nil)
+        }
     }
 
     private func drain() async {

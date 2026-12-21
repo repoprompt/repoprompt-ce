@@ -385,7 +385,7 @@ package final class AgentSessionHostDrainRuntime {
         let tasks = participants.filter {
             !releasedParticipants.contains(ObjectIdentifier($0.session)) && (onlyDeletedSessionID == nil || $0.sessionID == onlyDeletedSessionID)
         }.map { participant in
-            Task { @MainActor [self] in
+            Task { [self] in
                 let result: Outcome
                 if let removal = participant.overlappingRemoval {
                     // An overlapping Quit joins the original single-session acknowledgement.

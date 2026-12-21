@@ -908,12 +908,11 @@ package struct AgentSessionLinkDecoratedProviderText {
 /// rule an observer that never completes a turn could retain one rendered fragment per attempt.
 ///
 /// Nothing here is persisted: links do not survive a restart, so neither may an owed supplement.
-@MainActor
-package final class AgentSessionLinkOutboundPromptClaimStore {
+package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendable {
     /// Hard per-observer ceiling on unaccepted claims. Eviction is oldest-first: a claim that has sat
     /// unaccepted through this many later dispatches is not coming back, and the current dispatch's
     /// claim is always the one worth keeping.
-    package nonisolated static let pendingClaimsPerObserverLimit = 16
+    package static let pendingClaimsPerObserverLimit = 16
 
     private struct ObserverState {
         var pending: [AgentSessionLinkPromptDispatchID: AgentSessionLinkOutboundPromptClaim] = [:]
@@ -1147,6 +1146,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         }
     }
 
+    private let lock = NSLock()
     private var states: [UUID: ObserverState] = [:]
 
     package init() {}
@@ -1205,6 +1205,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         // Fail closed on a mismatched pairing rather than filing one incarnation's claim under
         // another session's state.
         guard epoch.endpoint.sessionID == observerSessionID else { return refused }
+        lock.lock()
+        defer { lock.unlock() }
         var state = states[observerSessionID] ?? ObserverState()
         defer { states[observerSessionID] = state }
 
@@ -1386,13 +1388,17 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     }
 
     package func isPending(_ claim: AgentSessionLinkOutboundPromptClaim) -> Bool {
-        states[claim.observerSessionID]?.pending[claim.dispatchID] == claim
+        lock.lock()
+        defer { lock.unlock() }
+        return states[claim.observerSessionID]?.pending[claim.dispatchID] == claim
     }
 
     /// A refused write has no acceptance revision. Only its original pending baseline is eligible.
     package func canRetryPendingClaim(_ claim: AgentSessionLinkOutboundPromptClaim, context: AgentSessionLinkPromptContext) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         guard let state = states[claim.observerSessionID], state.epochIdentity == context.epoch,
-              state.epochToken == claim.epochToken, isPending(claim),
+              state.epochToken == claim.epochToken, state.pending[claim.dispatchID] == claim,
               context.inventory.observerSessionID == claim.observerSessionID else { return false }
         if let membership = claim.membership,
            membership.linkSetRevision != context.inventory.linkSetRevision || membership.hasLinks != !context.inventory.isEmpty
@@ -1449,6 +1455,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     ) -> Bool {
         let observerSessionID = inventory.observerSessionID
         let hasLinks = !inventory.isEmpty
+        lock.lock()
+        defer { lock.unlock() }
         guard epoch.endpoint.sessionID == observerSessionID,
               claim.observerSessionID == observerSessionID,
               claim.dispatchID == dispatchID,
@@ -1564,6 +1572,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// incarnation's pending claim under the same ID — silently re-rendering a fragment that was
     /// already reserved, or dropping one that a retry was about to reuse.
     package func abandon(_ claim: AgentSessionLinkOutboundPromptClaim) {
+        lock.lock()
+        defer { lock.unlock() }
         guard var state = states[claim.observerSessionID] else { return }
         guard state.epochToken == claim.epochToken else { return }
         state.removePending(claim.dispatchID)
@@ -1586,6 +1596,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// is what bounds the table: a dispatch that failed, was superseded, or was requeued under a
     /// different logical ID leaves a claim behind, and nothing else would ever collect it.
     package func accept(_ claim: AgentSessionLinkOutboundPromptClaim) {
+        lock.lock()
+        defer { lock.unlock() }
         guard var state = states[claim.observerSessionID] else { return }
         guard state.epochToken == claim.epochToken else { return }
         state.removePending(claim.dispatchID)
@@ -1678,6 +1690,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// Pending claims are deliberately left alone. They belong to dispatches that are still live and
     /// will be acknowledged or abandoned on their own terms.
     package func invalidateAcknowledgedContext(observerSessionID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
         guard var state = states[observerSessionID] else { return }
         guard state.lastAcceptedRevision != nil
             || state.possiblyDeliveredLinkRevision != nil
@@ -1701,10 +1715,14 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// still in flight for the forgotten incarnation can never match the state a later incarnation
     /// of the same session UUID creates.
     package func forget(observerSessionID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
         states.removeValue(forKey: observerSessionID)
     }
 
     package func retainOnly(observerSessionIDs: Set<UUID>) {
+        lock.lock()
+        defer { lock.unlock() }
         for sessionID in states.keys where !observerSessionIDs.contains(sessionID) {
             states.removeValue(forKey: sessionID)
         }
@@ -1719,7 +1737,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         dispatchID: AgentSessionLinkPromptDispatchID,
         observerSessionID: UUID
     ) -> AgentSessionLinkOutboundPromptClaim? {
-        states[observerSessionID]?.pending[dispatchID]
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID]?.pending[dispatchID]
     }
 
     // MARK: Test support
@@ -1732,35 +1752,51 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     }
 
     package func test_lastAcceptedLaneGuidanceRevision(observerSessionID: UUID) -> UInt64? {
-        states[observerSessionID]?.lastAcceptedLaneGuidanceRevision
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID]?.lastAcceptedLaneGuidanceRevision
     }
 
     package func test_lastAcceptedRevision(observerSessionID: UUID) -> UInt64? {
-        states[observerSessionID]?.lastAcceptedRevision
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID]?.lastAcceptedRevision
     }
 
     package func test_lastAcceptedInventoryGuidanceRevision(observerSessionID: UUID) -> UInt64? {
-        states[observerSessionID]?.lastAcceptedInventoryGuidanceRevision
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID]?.lastAcceptedInventoryGuidanceRevision
     }
 
     package func test_lastAcceptedHadLinks(observerSessionID: UUID) -> Bool? {
-        states[observerSessionID]?.lastAcceptedHadLinks
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID]?.lastAcceptedHadLinks
     }
 
     package func test_possiblyDeliveredLinkRevision(observerSessionID: UUID) -> UInt64? {
-        states[observerSessionID]?.possiblyDeliveredLinkRevision
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID]?.possiblyDeliveredLinkRevision
     }
 
     package func test_pendingClaimCount(observerSessionID: UUID) -> Int {
-        states[observerSessionID]?.pending.count ?? 0
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID]?.pending.count ?? 0
     }
 
     package func test_epochToken(observerSessionID: UUID) -> AgentSessionLinkPromptEpochToken? {
-        states[observerSessionID]?.epochToken
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID]?.epochToken
     }
 
     package func test_hasState(observerSessionID: UUID) -> Bool {
-        states[observerSessionID] != nil
+        lock.lock()
+        defer { lock.unlock() }
+        return states[observerSessionID] != nil
     }
 }
 
