@@ -283,6 +283,35 @@ final class SettingsCoreContractTests: XCTestCase {
         }
     }
 
+    func testObserveChangesEmitsPostMutationAndTracksExternalDefaultsObservation() throws {
+        try withStore { store, _ in
+            var observedTooltips: [Bool] = []
+            let subscription = store.observeChanges {
+                observedTooltips.append(store.showTooltips())
+            }
+            store.setShowTooltips(false, commit: false)
+            XCTAssertEqual(observedTooltips, [false])
+
+            // No-op scalar write must not emit a redundant change notification.
+            store.setShowTooltips(false, commit: false)
+            XCTAssertEqual(observedTooltips, [false])
+
+            let externalInvalidations = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                store.trackExternalDefaultsAccess()
+            } onChange: {
+                externalInvalidations.withLock { $0 += 1 }
+            }
+            store.notifyExternalSettingDidChange()
+            XCTAssertEqual(externalInvalidations.withLock { $0 }, 1)
+            XCTAssertEqual(observedTooltips.count, 2)
+
+            subscription.cancel()
+            store.setShowTooltips(true, commit: false)
+            XCTAssertEqual(observedTooltips.count, 2)
+        }
+    }
+
     private func withStore(_ body: (GlobalSettingsStore, ContractFileStore) throws -> Void) throws {
         let suite = "SettingsCoreContractTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -108,6 +108,7 @@ extension GlobalSettingsStore {
     }
 
     func historyIdleThresholdMinutes() -> Int {
+        trackExternalDefaultsAccess()
         let raw = (defaults.object(forKey: HistoryMCPToolService.idleThresholdSettingsKey) as? Int)
             ?? AgentSessionMetadataRecord.defaultIdleThresholdMinutes
         // Defense for out-of-band writes; the UI slider caps 0...60 but `defaults write`
@@ -118,7 +119,7 @@ extension GlobalSettingsStore {
     func setHistoryIdleThresholdMinutes(_ minutes: Int) {
         let clamped = min(max(0, minutes), 1440)
         defaults.set(clamped, forKey: HistoryMCPToolService.idleThresholdSettingsKey)
-        objectWillChange.send()
+        notifyExternalSettingDidChange()
     }
 
     func postFileSystemPreferencesDidChange(

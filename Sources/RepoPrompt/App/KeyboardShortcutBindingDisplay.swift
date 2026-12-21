@@ -12,16 +12,18 @@ final class KeyboardShortcutBindingDisplay: ObservableObject {
     /// Mirrors the master switch so in-content hints for local bindings disappear when it is off.
     @Published private(set) var shortcutsEnabled = true
     private var observations: Set<AnyCancellable> = []
+    private var settingsObservation: SettingsSubscription?
 
     init() {
         refresh()
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .merge(with: NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification))
-            .map { _ in () }
-            .merge(with: GlobalSettingsStore.shared.objectWillChange.map { _ in () })
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &observations)
+        settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] in
+            RunLoop.main.perform { MainActor.assumeIsolated { self?.refresh() } }
+        }
     }
 
     func refresh() {

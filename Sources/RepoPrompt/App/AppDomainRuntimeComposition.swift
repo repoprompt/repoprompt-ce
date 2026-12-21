@@ -71,7 +71,7 @@ final class AppDomainRuntimeComposition: Sendable {
     /// Process-owned active workspace runtime registries keyed by `MCPDomainRuntime.identity.runtimeID`.
     /// All windows and headless/agent hosts bound to the same runtime share one `WorkspaceRuntimeRegistry`.
     @MainActor private var workspaceRuntimeRegistriesByRuntimeID: [UUID: WorkspaceRuntimeRegistry] = [:]
-    @MainActor private var codeMapSubscriptions: [UUID: AnyCancellable] = [:]
+    @MainActor private var codeMapSubscriptions: [UUID: SettingsSubscription] = [:]
     @MainActor private var workspaceRuntimeRegistryShutdownHookIDsByRuntimeID: [UUID: UUID] = [:]
 
     @MainActor
@@ -112,13 +112,10 @@ final class AppDomainRuntimeComposition: Sendable {
             }
         )
         workspaceRuntimeRegistriesByRuntimeID[runtimeID] = registry
-        codeMapSubscriptions[runtimeID] = resolvedSettings.$codeMapsGloballyDisabled
-            .combineLatest(resolvedSettings.$nonGitCodeMapsEnabled)
-            .dropFirst()
-            .sink { [weak registry, weak resolvedSettings] _ in
-                guard let registry, let snapshot = resolvedSettings?.codeMapSettingsSnapshot() else { return }
-                Task { await registry.applyCodeMapSettings(snapshot) }
-            }
+        codeMapSubscriptions[runtimeID] = resolvedSettings.observeCodeMapSettingsChanges { [weak registry] snapshot in
+            guard let registry else { return }
+            Task { await registry.applyCodeMapSettings(snapshot) }
+        }
         let hookID = resolvedRuntime.registerShutdownHook { @MainActor [weak self, weak registry] in
             guard let self, let registry, workspaceRuntimeRegistriesByRuntimeID[runtimeID] === registry else { return }
             workspaceRuntimeRegistryShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID)

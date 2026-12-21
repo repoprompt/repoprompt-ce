@@ -13,7 +13,7 @@ import SwiftUI
 package struct GlobalSettingsPersistenceBlockBanner: View {
     package let allowsSessionDismissal: Bool
 
-    @ObservedObject private var store = GlobalSettingsStore.shared
+    private let store = GlobalSettingsStore.shared
     @State private var isPresentingImportConfirmation = false
     @State private var isPresentingResetConfirmation = false
     @State private var isPresentingReloadConfirmation = false

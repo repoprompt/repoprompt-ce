@@ -544,7 +544,7 @@ final class CommandCenterTests: XCTestCase {
 
     func testDisablingOpenLookoutCancelsObservationsAndRefusesFurtherReads() async {
         var enabled = true
-        let changes = PassthroughSubject<Void, Never>()
+        let changes = SettingsEventBroadcaster<Void>()
         let initial = catalog()
         let events = AsyncStream<DomainWorkspaceEvent>.makeStream()
         let liveSample = sample()
@@ -564,7 +564,9 @@ final class CommandCenterTests: XCTestCase {
             readCatalog: { catalogReads += 1
                 return initial
             }, census: census,
-            isEnabled: { enabled }, enabledChanges: changes.eraseToAnyPublisher()
+            isEnabled: { enabled }, observeEnabledChanges: { receive in
+                changes.observe { _ in receive() }
+            }
         )
         let opened = expectation(description: "enabled Lookout has an observed row")
         let disabled = expectation(description: "disabling clears the observed projection")

@@ -456,8 +456,8 @@ class WorkspaceFilesViewModel: ObservableObject {
     var rootShellPersistenceKeysByRootKey: [RootKey: WorkspaceRootShellPersistenceKey] = [:]
     var partitionStoreSaveCancellable: AnyCancellable?
     var fileSystemSettingsCancellable: AnyCancellable?
-    var nonGitCodeMapsSettingCancellable: AnyCancellable?
-    var globalCodeMapsSettingCancellable: AnyCancellable?
+    var nonGitCodeMapsSettingCancellable: SettingsSubscription?
+    var globalCodeMapsSettingCancellable: SettingsSubscription?
     var forceReloadOnNextFileSystemSettingsRefresh = false
 
     let selectionSliceCoordinator = SelectionSliceCoordinator()

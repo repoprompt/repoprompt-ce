@@ -201,7 +201,7 @@ struct MCPServerPopoverContent: View {
     @State private var didCancelTool = false
     @State private var showErrorPopover = false
 
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     private var autoStartServerBinding: Binding<Bool> {
         Binding(

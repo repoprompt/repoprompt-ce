@@ -43,10 +43,16 @@ struct CommandCenterRootView: View {
                 composer: sceneModels.composer
             )
         )
-        .onReceive(GlobalSettingsStore.shared.objectWillChange) { _ in
-            let next = GlobalSettingsStore.shared.experimentalCommandCenter()
-            if isCommandCenterEnabled != next {
-                isCommandCenterEnabled = next
+        .task {
+            let current = GlobalSettingsStore.shared.experimentalCommandCenter()
+            if isCommandCenterEnabled != current {
+                isCommandCenterEnabled = current
+            }
+            for await _ in GlobalSettingsStore.shared.changesStream() {
+                let next = GlobalSettingsStore.shared.experimentalCommandCenter()
+                if isCommandCenterEnabled != next {
+                    isCommandCenterEnabled = next
+                }
             }
         }
         .onAppear {

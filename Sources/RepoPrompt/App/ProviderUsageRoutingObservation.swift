@@ -17,7 +17,7 @@ final class ProviderUsageRoutingObservation {
     private let accountID: @Sendable () async -> String?
     private let profileProvider: () -> String
     private let isAppActive: () -> Bool
-    private var observation: AnyCancellable?
+    private var observation: SettingsSubscription?
     private var inactivityObservation: AnyCancellable?
     private var refreshGrant: ClaudeCLIUsageGrant?
     private var codexLease: Task<Void, Never>?
@@ -49,7 +49,9 @@ final class ProviderUsageRoutingObservation {
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("RepoPrompt CE/UsageRefreshBudget", isDirectory: true)
         budget = ProviderUsageRefreshBudget(url: budgetURL ?? directory.appendingPathComponent("claude.json"))
-        observation = settings.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.reconcile() }
+        observation = settings.observeChanges { [weak self] in
+            RunLoop.main.perform { MainActor.assumeIsolated { self?.reconcile() } }
+        }
         advisor.onRoutingActivity = { [weak self] in self?.routingActivity() }
         inactivityObservation = NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.stopRefresh() }

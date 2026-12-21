@@ -90,7 +90,12 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
                 modelCoordinator.cancelLoading(keepLoadedModel: true)
             }
         }
-        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
+        .task {
+            updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons)
+            for await shown in GlobalSettingsStore.shared.optionalToolbarButtonChangesStream() {
+                updateCodeMapButtonVisibility(shown)
+            }
+        }
         .onReceive(exportContext.selectionChangesPublisher) { change in
             guard !isSwitchBlankingSelectedFiles else { return }
             guard !exportContext.promptManager.isSwitchingComposeTab else { return }

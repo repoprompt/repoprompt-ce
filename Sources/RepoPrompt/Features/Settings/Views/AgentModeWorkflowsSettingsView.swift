@@ -20,7 +20,7 @@ struct AgentModeWorkflowsSettingsView: View {
     @ObservedObject var workflowStore: AgentWorkflowStore
     var onNavigate: ((SettingsTab) -> Void)?
 
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     @State private var showNewWorkflowPrompt = false
     @State private var showCloneWorkflowPrompt = false

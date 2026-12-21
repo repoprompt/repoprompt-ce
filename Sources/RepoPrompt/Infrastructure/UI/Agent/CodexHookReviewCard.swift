@@ -28,8 +28,8 @@ struct CodexHookReviewCard: View {
     let isStrictModeEnabled: () -> Bool
     let onDecision: (AgentCodexHookReviewDecision) async throws -> Void
 
-    /// Observed only to invalidate the card when the effective settings value may have changed.
-    @ObservedObject private var settingsInvalidationSource: GlobalSettingsStore
+    /// Retained for callers that inject a store alongside `isStrictModeEnabled`.
+    private let settingsInvalidationSource: GlobalSettingsStore
     @State private var state: CodexHookReviewCardState
 
     init(
@@ -39,7 +39,7 @@ struct CodexHookReviewCard: View {
         onDecision: @escaping (AgentCodexHookReviewDecision) async throws -> Void
     ) {
         self.request = request
-        _settingsInvalidationSource = ObservedObject(wrappedValue: settingsInvalidationSource)
+        self.settingsInvalidationSource = settingsInvalidationSource
         self.isStrictModeEnabled = isStrictModeEnabled
         self.onDecision = onDecision
         _state = State(initialValue: CodexHookReviewCardState(interactionID: request.id))

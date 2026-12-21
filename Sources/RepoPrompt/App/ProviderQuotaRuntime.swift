@@ -25,7 +25,7 @@ final class ProviderQuotaRuntime {
     private let settingsStore: GlobalSettingsStore
     private var claudeConnectionGeneration: UInt64 = 0
     private var foregroundObservation: AnyCancellable?
-    private var consentObservation: AnyCancellable?
+    private var consentObservation: SettingsSubscription?
     private var consentTask: Task<Void, Never>?
     private var managedAuthTransitionTask: Task<Void, Never>?
     private var telemetryDisplayBridge: ClaudeRunTelemetryDisplayBridge?
@@ -98,7 +98,9 @@ final class ProviderQuotaRuntime {
             showsDetailsOnlyIndicator: true
         )
         antigravityIndicator = ProviderQuotaIndicatorStore(store: antigravityUI)
-        consentObservation = settingsStore.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.applyAcquisitionConsent() }
+        consentObservation = settingsStore.observeChanges { [weak self] in
+            RunLoop.main.perform { MainActor.assumeIsolated { self?.applyAcquisitionConsent() } }
+        }
         applyAcquisitionConsent()
         routingObservation = ProviderUsageRoutingObservation(settings: settingsStore, codex: codex, claude: claude, advisor: usageAdvisor, accountID: accountIDProvider)
         // The managed-auth authority, not each sign-in surface, reports credential transitions

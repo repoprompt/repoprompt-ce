@@ -115,9 +115,8 @@ private struct HoverTooltipModifier: ViewModifier {
             .onDisappear {
                 rt.cleanup(resetContext: true)
             }
-            .onReceive(GlobalSettingsStore.shared.objectWillChange) { _ in
-                // `objectWillChange` fires before the new value is stored; re-check next turn.
-                Task { @MainActor in
+            .task {
+                for await _ in GlobalSettingsStore.shared.changesStream() {
                     if !GlobalSettingsStore.shared.showTooltips() {
                         rt.cleanup()
                     }

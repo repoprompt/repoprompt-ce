@@ -14,15 +14,11 @@ import SwiftUI
 
 struct AppearanceSettingsView: View {
     // Appearance preferences are persisted in the JSON-backed GlobalSettingsStore.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Prompt view model for spell checking
     @ObservedObject var promptViewModel: PromptViewModel
-
-    init(promptViewModel: PromptViewModel) {
-        self.promptViewModel = promptViewModel
-    }
 
     private var appearanceModeBinding: Binding<AppearanceMode.RawValue> {
         Binding(

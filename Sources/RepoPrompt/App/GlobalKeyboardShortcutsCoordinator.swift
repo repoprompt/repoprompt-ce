@@ -1,6 +1,5 @@
 import AppKit
 import Carbon.HIToolbox
-import Combine
 import Foundation
 import KeyboardShortcuts
 import RepoPromptDesignSystem
@@ -16,11 +15,11 @@ final class GlobalKeyboardShortcutsCoordinator {
 
     private var didRegisterHandlers = false
     private var localBindingObserver: NSObjectProtocol?
-    private var commandCenterPreferenceObserver: AnyCancellable?
+    private var commandCenterPreferenceObserver: SettingsSubscription?
 
     private init() {
-        commandCenterPreferenceObserver = GlobalSettingsStore.shared.objectWillChange.sink { [weak self] _ in
-            MainActor.assumeIsolated { self?.reconcileCommandCenterShortcut() }
+        commandCenterPreferenceObserver = GlobalSettingsStore.shared.observeChanges { [weak self] in
+            self?.reconcileCommandCenterShortcut()
         }
         // The library registers a hot key whenever an assignment is saved (recorder, reset, or a
         // first-launch default). Drop local bindings synchronously, before AppKit can deliver another

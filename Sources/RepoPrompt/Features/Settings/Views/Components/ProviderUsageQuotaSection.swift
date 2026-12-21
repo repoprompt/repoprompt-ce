@@ -134,7 +134,7 @@ struct ProviderUsageQuotaSection: View {
     @State private var showsSetup = false
     @StateObject private var setup = ClaudeUsageSetupAction()
     private let store: ProviderQuotaUIStore
-    @ObservedObject private var settingsStore = GlobalSettingsStore.shared
+    private let settingsStore = GlobalSettingsStore.shared
 
     @MainActor
     init(

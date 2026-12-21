@@ -4,7 +4,7 @@ import SwiftUI
 
 /// UI-only opt-in writes through the existing raw-preserving global settings authority.
 struct ProviderEnvironmentFilteringSettingsView: View {
-    @ObservedObject var settings: GlobalSettingsStore
+    var settings: GlobalSettingsStore
     @State private var provider: AgentProviderKind = .claudeCode
     @State private var withheldDraft = ""
     @State private var passthroughDraft = ""

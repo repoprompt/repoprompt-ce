@@ -251,7 +251,12 @@ struct AgentWorkspaceRootsSectionView: View {
         .padding(.horizontal, panelHorizontalPadding)
         .padding(.bottom, panelBottomPadding)
         .onAppear { updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons) }
-        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
+        .task {
+            updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons)
+            for await shown in GlobalSettingsStore.shared.optionalToolbarButtonChangesStream() {
+                updateCodeMapButtonVisibility(shown)
+            }
+        }
         .alert("Error Adding Folder", isPresented: Binding(
             get: { addFolderError != nil },
             set: { if !$0 { addFolderError = nil } }

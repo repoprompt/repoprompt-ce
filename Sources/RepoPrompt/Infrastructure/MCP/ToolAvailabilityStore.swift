@@ -121,15 +121,14 @@ final class ToolAvailabilityStore: ObservableObject {
             save()
         }
 
-        GlobalSettingsStore.shared.$codeMapsGloballyDisabled
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] disabled in
+        let codeMapsObservation = GlobalSettingsStore.shared.observeCodeMapsGloballyDisabledChanges(emitInitial: true) { [weak self] disabled in
+            DispatchQueue.main.async { [weak self] in
                 Task { @MainActor in
                     self?.setGloballySuppressedTools(Self.suppressedToolNames(codeMapsGloballyDisabled: disabled))
                 }
             }
-            .store(in: &cancellables)
+        }
+        AnyCancellable { codeMapsObservation.cancel() }.store(in: &cancellables)
     }
 
     // MARK: - Broadcast Debounce

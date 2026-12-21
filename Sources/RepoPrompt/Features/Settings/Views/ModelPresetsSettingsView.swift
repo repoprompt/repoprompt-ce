@@ -11,7 +11,7 @@ struct ModelPresetsSettingsView: View {
     @State private var editingPreset: ModelPreset?
 
     /// "Presets hidden" flag is owned by GlobalSettingsStore.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     private var presetsTemporarilyDisabled: Bool {
         globalSettings.mcpTemporarilyDisablePresets()

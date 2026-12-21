@@ -533,8 +533,8 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
         )
 
         var storeEmissions = 0
-        let cancellable = store.objectWillChange.sink { storeEmissions += 1 }
-        defer { cancellable.cancel() }
+        let subscription = store.observeChanges { storeEmissions += 1 }
+        defer { subscription.cancel() }
 
         await composition.promptManager.switchComposeTab(firstTab.id)
         let viewModel = composition.contextBuilderAgentViewModel

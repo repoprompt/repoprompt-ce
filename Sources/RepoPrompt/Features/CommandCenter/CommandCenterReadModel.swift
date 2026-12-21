@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import Observation
 import RepoPromptDomainRuntime
@@ -14,7 +13,7 @@ final class CommandCenterReadModel {
     @ObservationIgnored private let readCatalog: () async -> DomainWorkspaceCatalogSnapshot
     @ObservationIgnored private let census: AgentSessionStatusCensus
     @ObservationIgnored private let isEnabled: @MainActor () -> Bool
-    @ObservationIgnored private var featureObservation: AnyCancellable?
+    @ObservationIgnored private var featureObservation: SettingsSubscription?
     private var mayObserve: Bool {
         isActive && isEnabled()
     }
@@ -42,7 +41,7 @@ final class CommandCenterReadModel {
         census: AgentSessionStatusCensus,
         loadInventory: (@Sendable (UUID, URL, Int) async -> CommandCenterProjection.SavedInventory)? = nil,
         isEnabled: @escaping @MainActor () -> Bool = { GlobalSettingsStore.shared.experimentalCommandCenter() },
-        enabledChanges: AnyPublisher<Void, Never>? = nil
+        observeEnabledChanges: ((@escaping () -> Void) -> SettingsSubscription)? = nil
     ) {
         self.subscribe = subscribe
         self.readCatalog = readCatalog
@@ -54,7 +53,7 @@ final class CommandCenterReadModel {
         }
         // Typed scalar writes notify after storage. This preference observation owns no catalog or
         // session subscription; read admission also guards against off-state/in-flight callbacks.
-        featureObservation = enabledChanges?.sink { [weak self] _ in
+        featureObservation = observeEnabledChanges? { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.isActive, !self.isEnabled() else { return }
                 self.stop()
@@ -67,7 +66,7 @@ final class CommandCenterReadModel {
         let settings = GlobalSettingsStore.shared
         return CommandCenterReadModel(
             subscribe: { await store.subscribe() }, readCatalog: { await store.snapshot() }, census: .appCensus(),
-            isEnabled: { settings.experimentalCommandCenter() }, enabledChanges: settings.objectWillChange.eraseToAnyPublisher()
+            isEnabled: { settings.experimentalCommandCenter() }, observeEnabledChanges: { settings.observeChanges($0) }
         )
     }
 

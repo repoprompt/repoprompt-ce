@@ -196,7 +196,7 @@ struct KeyboardShortcutCatalogBinding: Identifiable {
 
 struct KeyboardShortcutsSettingsView: View {
     /// Canonical storage lives in GlobalSettingsStore.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     private var enableKeyboardShortcuts: Bool {
         globalSettings.enableKeyboardShortcuts()

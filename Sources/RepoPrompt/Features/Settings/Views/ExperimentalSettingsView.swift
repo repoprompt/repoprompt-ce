@@ -4,7 +4,7 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct ExperimentalSettingsView: View {
-    @ObservedObject private var settings = GlobalSettingsStore.shared
+    private let settings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {

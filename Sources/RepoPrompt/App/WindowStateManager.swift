@@ -361,13 +361,15 @@ class WindowStatesManager: ObservableObject {
         configureRestoreCoordinator()
 
         if touchesProcessWideState {
-            GlobalSettingsStore.shared.objectWillChange
-                .receive(on: RunLoop.main)
-                .sink { [weak self] _ in
-                    guard let self, !self.isTerminating else { return }
-                    updateKeyboardShortcutsState()
+            let settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] in
+                RunLoop.main.perform {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.isTerminating else { return }
+                        self.updateKeyboardShortcutsState()
+                    }
                 }
-                .store(in: &focusCancellables)
+            }
+            AnyCancellable { settingsObservation.cancel() }.store(in: &focusCancellables)
             for name in [
                 NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
                 NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,

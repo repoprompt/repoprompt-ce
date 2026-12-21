@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import Observation
 import os
@@ -45,15 +44,16 @@ private final class ObservedScalarPreferences {
 /// `~/Library/Application Support/RepoPrompt CE/Settings/globalSettings.json`.
 /// Windows use WindowSettingsManager to maintain local overlays.
 @MainActor
-package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding {
+@Observable
+package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     package nonisolated static let sharedModelOverrides = ModelOverrideReader()
     package static let shared = GlobalSettingsStore(modelOverrideReader: sharedModelOverrides)
-    package nonisolated let modelOverrideReader: ModelOverrideReader
+    @ObservationIgnored package nonisolated let modelOverrideReader: ModelOverrideReader
 
     /// App composition installs a synchronous adapter before settings-driven feature work.
     /// Events are emitted at the original memory/write boundary, including commit=false.
     package static var applicationEventHandler: (@MainActor (GlobalSettingsEvent, GlobalSettingsStore) -> Void)?
-    package var eventHandler: (@MainActor (GlobalSettingsEvent, GlobalSettingsStore) -> Void)?
+    @ObservationIgnored package var eventHandler: (@MainActor (GlobalSettingsEvent, GlobalSettingsStore) -> Void)?
 
     private func emit(_ event: GlobalSettingsEvent) {
         (eventHandler ?? Self.applicationEventHandler)?(event, self)
@@ -66,15 +66,32 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return .standard
     }()
 
-    package let defaults: UserDefaults
-    private let persistence: GlobalSettingsPersistence
-    private var pendingProfileSave: (id: UUID, hasPendingStartupMigration: Bool)?
-    private var acceptsDeferredProfileSaves = true
-    private let invalidAgentModelsProfileAssertion: (String) -> Void
+    @ObservationIgnored package let defaults: UserDefaults
+    @ObservationIgnored private let persistence: GlobalSettingsPersistence
+    @ObservationIgnored private var pendingProfileSave: (id: UUID, hasPendingStartupMigration: Bool)?
+    @ObservationIgnored private var acceptsDeferredProfileSaves = true
+    @ObservationIgnored private let invalidAgentModelsProfileAssertion: (String) -> Void
 
-    @Published package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:]
-    @Published package private(set) var chatSettings: [UUID: ChatGlobalSettings] = [:]
-    @Published package private(set) var agentModelsSettingsByWorkspaceID: [UUID: WorkspaceAgentModelsSettings] = [:]
+    package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:] {
+        didSet { notifySettingsDidChange() }
+    }
+
+    package private(set) var chatSettings: [UUID: ChatGlobalSettings] = [:] {
+        didSet {
+            if chatSettings != oldValue {
+                notifySettingsDidChange()
+            }
+        }
+    }
+
+    package private(set) var agentModelsSettingsByWorkspaceID: [UUID: WorkspaceAgentModelsSettings] = [:] {
+        didSet {
+            if agentModelsSettingsByWorkspaceID != oldValue {
+                notifySettingsDidChange()
+            }
+        }
+    }
+
     package struct CodeMapSettingsSnapshot: Equatable {
         package let nonGitCodeMapsEnabled: Bool
         package let codeMapsGloballyDisabled: Bool
@@ -94,7 +111,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    private let codeMapSettingsLock = OSAllocatedUnfairLock(
+    @ObservationIgnored private let codeMapSettingsLock = OSAllocatedUnfairLock(
         initialState: CodeMapSettingsSnapshot(
             nonGitCodeMapsEnabled: false,
             codeMapsGloballyDisabled: false,
@@ -131,16 +148,60 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         nonGitCodeMapsEnabled = enabled
     }
 
-    @Published package private(set) var codeMapsGloballyDisabled: Bool = false
-    @Published package private(set) var nonGitCodeMapsEnabled: Bool = false
-    @Published package private(set) var modelRouterSettingsRevision: UInt64 = 0
-    @Published package private(set) var autoEffortSettingsRevision: UInt64 = 0
-    @Published package private(set) var autoWorkflowSettingsRevision: UInt64 = 0
-    private var routerDemandObservers: [UUID: AsyncStream<RoutingSettingsSnapshot>.Continuation] = [:]
+    package private(set) var codeMapsGloballyDisabled: Bool = false {
+        didSet {
+            if codeMapsGloballyDisabled != oldValue {
+                codeMapsGloballyDisabledBroadcaster.send(codeMapsGloballyDisabled)
+                codeMapSettingsBroadcaster.send(codeMapSettingsSnapshot())
+                notifySettingsDidChange()
+            }
+        }
+    }
+
+    package private(set) var nonGitCodeMapsEnabled: Bool = false {
+        didSet {
+            if nonGitCodeMapsEnabled != oldValue {
+                nonGitCodeMapsEnabledBroadcaster.send(nonGitCodeMapsEnabled)
+                codeMapSettingsBroadcaster.send(codeMapSettingsSnapshot())
+                notifySettingsDidChange()
+            }
+        }
+    }
+
+    package private(set) var modelRouterSettingsRevision: UInt64 = 0 {
+        didSet {
+            if modelRouterSettingsRevision != oldValue {
+                notifySettingsDidChange()
+            }
+        }
+    }
+
+    package private(set) var autoEffortSettingsRevision: UInt64 = 0 {
+        didSet {
+            if autoEffortSettingsRevision != oldValue {
+                notifySettingsDidChange()
+            }
+        }
+    }
+
+    package private(set) var autoWorkflowSettingsRevision: UInt64 = 0 {
+        didSet {
+            if autoWorkflowSettingsRevision != oldValue {
+                notifySettingsDidChange()
+            }
+        }
+    }
+
+    @ObservationIgnored private var routerDemandObservers: [UUID: AsyncStream<RoutingSettingsSnapshot>.Continuation] = [:]
     /// Non-nil when the on-disk settings file is blocked (unreadable or a newer schema).
     /// UI surfaces this when the store cannot safely repair the document automatically.
-    @Published package private(set) var persistenceBlockReason: GlobalSettingsPersistenceBlockReason? {
-        didSet { reconcilePersistenceBlockDismissal() }
+    package private(set) var persistenceBlockReason: GlobalSettingsPersistenceBlockReason? {
+        didSet {
+            reconcilePersistenceBlockDismissal()
+            if persistenceBlockReason != oldValue {
+                notifySettingsDidChange()
+            }
+        }
     }
 
     /// True when a failed startup migration must be retried through the raw-preserving
@@ -149,18 +210,105 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         pendingProfileSave?.hasPendingStartupMigration ?? persistence.fileStore.hasPendingStartupMigration
     }
 
-    @Published package private(set) var sessionDismissedPersistenceBlockReason: GlobalSettingsPersistenceBlockReason?
-
-    package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil)
-    private let automaticWakePauseSubject = PassthroughSubject<Bool, Never>()
-    package var automaticWakePauseChanges: AnyPublisher<Bool, Never> {
-        automaticWakePauseSubject.eraseToAnyPublisher()
+    package private(set) var sessionDismissedPersistenceBlockReason: GlobalSettingsPersistenceBlockReason? {
+        didSet {
+            if sessionDismissedPersistenceBlockReason != oldValue {
+                notifySettingsDidChange()
+            }
+        }
     }
 
-    private let observedScalarPreferences = ObservedScalarPreferences()
+    package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil)
+    private var externalDefaultsRevision: UInt64 = 0
+    @ObservationIgnored private let changesBroadcaster = SettingsEventBroadcaster<Void>()
+    @ObservationIgnored private let automaticWakePauseBroadcaster = SettingsEventBroadcaster<Bool>()
+    @ObservationIgnored private let optionalToolbarButtonsBroadcaster = SettingsEventBroadcaster<Set<OptionalToolbarButton>>()
+    @ObservationIgnored private let codeMapsGloballyDisabledBroadcaster = SettingsEventBroadcaster<Bool>()
+    @ObservationIgnored private let nonGitCodeMapsEnabledBroadcaster = SettingsEventBroadcaster<Bool>()
+    @ObservationIgnored private let codeMapSettingsBroadcaster = SettingsEventBroadcaster<CodeMapSettingsSnapshot>()
+    @ObservationIgnored private var isInitialized = false
+    @ObservationIgnored private var changeNotificationSuppressionDepth = 0
+    @ObservationIgnored private var hasDeferredChangeNotification = false
 
-    private let optionalToolbarButtonsSubject = PassthroughSubject<Set<OptionalToolbarButton>, Never>()
-    package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
+    @ObservationIgnored private let observedScalarPreferences = ObservedScalarPreferences()
+
+    package func observeChanges(_ receive: @escaping () -> Void) -> SettingsSubscription {
+        changesBroadcaster.observe { _ in
+            receive()
+        }
+    }
+
+    package func changesStream() -> AsyncStream<Void> {
+        changesBroadcaster.stream()
+    }
+
+    package func observeAutomaticWakePauseChanges(
+        _ receive: @escaping (Bool) -> Void
+    ) -> SettingsSubscription {
+        automaticWakePauseBroadcaster.observe(receive)
+    }
+
+    package func optionalToolbarButtonChangesStream() -> AsyncStream<Set<OptionalToolbarButton>> {
+        optionalToolbarButtonsBroadcaster.stream()
+    }
+
+    package func observeCodeMapsGloballyDisabledChanges(
+        emitInitial: Bool = false,
+        _ receive: @escaping (Bool) -> Void
+    ) -> SettingsSubscription {
+        let subscription = codeMapsGloballyDisabledBroadcaster.observe(receive)
+        if emitInitial {
+            receive(codeMapsGloballyDisabled)
+        }
+        return subscription
+    }
+
+    package func observeNonGitCodeMapsEnabledChanges(
+        emitInitial: Bool = false,
+        _ receive: @escaping (Bool) -> Void
+    ) -> SettingsSubscription {
+        let subscription = nonGitCodeMapsEnabledBroadcaster.observe(receive)
+        if emitInitial {
+            receive(nonGitCodeMapsEnabled)
+        }
+        return subscription
+    }
+
+    package func observeCodeMapSettingsChanges(
+        _ receive: @escaping (CodeMapSettingsSnapshot) -> Void
+    ) -> SettingsSubscription {
+        codeMapSettingsBroadcaster.observe(receive)
+    }
+
+    package func trackExternalDefaultsAccess() {
+        _ = externalDefaultsRevision
+    }
+
+    package func notifyExternalSettingDidChange() {
+        externalDefaultsRevision &+= 1
+        notifySettingsDidChange()
+    }
+
+    private func notifySettingsDidChange() {
+        guard isInitialized else { return }
+        if changeNotificationSuppressionDepth > 0 {
+            hasDeferredChangeNotification = true
+            return
+        }
+        changesBroadcaster.send(())
+    }
+
+    private func withCoalescedChangeNotification<T>(_ body: () throws -> T) rethrows -> T {
+        changeNotificationSuppressionDepth += 1
+        defer {
+            changeNotificationSuppressionDepth -= 1
+            if changeNotificationSuppressionDepth == 0, hasDeferredChangeNotification {
+                hasDeferredChangeNotification = false
+                notifySettingsDidChange()
+            }
+        }
+        return try body()
+    }
 
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
@@ -190,12 +338,12 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
                 observedScalarPreferences.autoWorkflowEnabled = autoWorkflow
             }
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
-                automaticWakePauseSubject.send(paused)
+                automaticWakePauseBroadcaster.send(paused)
             }
             guard scalarPreferences.ui != oldValue.ui else { return }
             let shown = shownOptionalToolbarButtons
             if shown != Self.shownOptionalToolbarButtons(in: oldValue) {
-                optionalToolbarButtonsSubject.send(shown)
+                optionalToolbarButtonsBroadcaster.send(shown)
             }
         }
     }
@@ -208,7 +356,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package static let telemetryEnabledDefaultsKey = "telemetry.enabled"
     private static let settingsWriteDiagnosticsLimit = 80
 
-    private var settingsWriteDiagnostics: [GlobalSettingsWriteDiagnostic] = []
+    @ObservationIgnored private var settingsWriteDiagnostics: [GlobalSettingsWriteDiagnostic] = []
 
     package init(
         defaults: UserDefaults? = nil,
@@ -222,6 +370,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         self.invalidAgentModelsProfileAssertion = invalidAgentModelsProfileAssertion
         load()
         reconcilePersistenceBlockDismissal()
+        isInitialized = true
     }
 
     package func reloadFontScaleBodySizeFromDisk(normalize: (Double) -> Double) -> Double? {
@@ -240,8 +389,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
                 return normalized
             }
 
-            objectWillChange.send()
             scalarPreferences = preferences
+            notifySettingsDidChange()
             return normalized
         } catch {
             print("⚠️ Failed to reload font scale from global settings JSON at \(fileStore.fileURL.path): \(error)")
@@ -387,7 +536,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         contextBuilderWriteIntent: ContextBuilderSettingsWriteIntent
     ) {
         updateGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: contextBuilderWriteIntent)
-        objectWillChange.send()
+        notifySettingsDidChange()
         save()
         postAgentModelsSettingsDidChange(scope: .global)
     }
@@ -406,7 +555,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         persistence.enqueueSave(makeDocument()) { [weak self] blockReason in
             self?.completeProfileSave(id: id, blockReason: blockReason)
         }
-        objectWillChange.send()
+        notifySettingsDidChange()
         postAgentModelsSettingsDidChange(scope: .global)
         return true
     }
@@ -611,7 +760,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
 
         guard globalChanged || !changedWorkspaceIDs.isEmpty else { return }
-        objectWillChange.send()
+        notifySettingsDidChange()
         save()
         if globalChanged {
             postAgentModelsSettingsDidChange(scope: .global)
@@ -1866,16 +2015,11 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     package func updateScalarPreferences(commit: Bool, _ mutation: (inout GlobalScalarPreferences) -> Void) {
-        let before = scalarPreferences
-        mutation(&scalarPreferences)
-        // Notify SwiftUI observers (e.g. settings views that bind directly to the
-        // typed scalar accessors) whenever a scalar preference changes. The
-        // @Published `codeMapsGloballyDisabled` / copy/chat collections already
-        // cover other edit paths; scalar preferences are private so we fire
-        // objectWillChange manually to keep views in sync during the migration
-        // window.
-        if before != scalarPreferences {
-            objectWillChange.send()
+        var updated = scalarPreferences
+        mutation(&updated)
+        if updated != scalarPreferences {
+            scalarPreferences = updated
+            notifySettingsDidChange()
         }
         if commit {
             save()
@@ -1912,8 +2056,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         guard persist({ try $0.save(document) }) else {
             throw SubscriptionCatalogPersistenceError.writeFailed
         }
-        objectWillChange.send()
         scalarPreferences = preferences
+        notifySettingsDidChange()
         return result
     }
 
@@ -2046,7 +2190,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         bucket.identitiesByWorktreeID[worktreeID] = identity
         repositories[repositoryID] = bucket
         globalDefaults.worktreeVisualIdentitiesByRepositoryID = repositories
-        objectWillChange.send()
+        notifySettingsDidChange()
         if commit {
             save()
         }
@@ -2133,7 +2277,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    /// Publishes `objectWillChange` when `globalDefaults` changed and persists if `commit`.
+    /// Notifies settings observers when `globalDefaults` changed and persists if `commit`.
     /// Centralizes the publish-on-mutate contract for the global-defaults surface (Context
     /// Builder agent, MCP role overrides, recommendation provider filter) so any change
     /// propagates to every observing window; route all `globalDefaults` mutations through here.
@@ -2148,7 +2292,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         globalDefaults.mcpAgentRoleModelParameters = coherent.mcpAgentRoleModelParameters
         globalDefaults.contextBuilderModelParametersByAgent = coherent.contextBuilderModelParametersByAgent
         if before != globalDefaults {
-            objectWillChange.send()
+            notifySettingsDidChange()
         }
         if commit {
             save()
@@ -2469,15 +2613,17 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
         let recovered = fileStore.performUserInitiatedRecovery(replacementDocument: makeDocument())
         let blockReason = fileStore.blockReason
-        objectWillChange.send()
-        if recovered {
-            load(notifyAgentModelsChanges: true)
-        } else {
-            // Recovery may have moved the original file before its replacement write failed.
-            // Do not reload a missing primary file: that would install and persist defaults.
-            // Keep the live document intact and surface the store's actionable blocked state so
-            // the user can retry the intended settings after fixing the underlying failure.
-            persistenceBlockReason = blockReason
+        withCoalescedChangeNotification {
+            if recovered {
+                load(notifyAgentModelsChanges: true)
+            } else {
+                // Recovery may have moved the original file before its replacement write failed.
+                // Do not reload a missing primary file: that would install and persist defaults.
+                // Keep the live document intact and surface the store's actionable blocked state so
+                // the user can retry the intended settings after fixing the underlying failure.
+                persistenceBlockReason = blockReason
+            }
+            notifySettingsDidChange()
         }
         return recovered
     }
@@ -2490,11 +2636,13 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         let fileStore = beginSynchronousPersistence()
         let imported = fileStore.performUserInitiatedCompatibleImport()
         let blockReason = fileStore.blockReason
-        objectWillChange.send()
-        if imported {
-            load(notifyAgentModelsChanges: true)
-        } else {
-            persistenceBlockReason = blockReason
+        withCoalescedChangeNotification {
+            if imported {
+                load(notifyAgentModelsChanges: true)
+            } else {
+                persistenceBlockReason = blockReason
+            }
+            notifySettingsDidChange()
         }
         return imported
     }
@@ -2524,65 +2672,67 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     @discardableResult
     package func reloadFromDisk() -> Bool {
-        let oldRouterSettings = scalarPreferences.modelRouter
-        let oldAutoWorkflowEnabled = autoWorkflowEnabled()
-        let oldEnabled = autoEffortEnabled()
-        let oldBackend = scalarPreferences.agentMode?.autoEffortBackendRawValue
-        defer {
-            if oldAutoWorkflowEnabled != autoWorkflowEnabled()
-                || oldRouterSettings?.selectedBackendRawValue != scalarPreferences.modelRouter?.selectedBackendRawValue
-            {
-                autoWorkflowSettingsRevision &+= 1
+        withCoalescedChangeNotification {
+            let oldRouterSettings = scalarPreferences.modelRouter
+            let oldAutoWorkflowEnabled = autoWorkflowEnabled()
+            let oldEnabled = autoEffortEnabled()
+            let oldBackend = scalarPreferences.agentMode?.autoEffortBackendRawValue
+            defer {
+                if oldAutoWorkflowEnabled != autoWorkflowEnabled()
+                    || oldRouterSettings?.selectedBackendRawValue != scalarPreferences.modelRouter?.selectedBackendRawValue
+                {
+                    autoWorkflowSettingsRevision &+= 1
+                }
+                if oldRouterSettings != scalarPreferences.modelRouter { modelRouterSettingsRevision &+= 1 }
+                if oldEnabled != autoEffortEnabled() || oldBackend != scalarPreferences.agentMode?.autoEffortBackendRawValue {
+                    autoEffortSettingsRevision &+= 1
+                }
+                publishRouterDemand()
             }
-            if oldRouterSettings != scalarPreferences.modelRouter { modelRouterSettingsRevision &+= 1 }
-            if oldEnabled != autoEffortEnabled() || oldBackend != scalarPreferences.agentMode?.autoEffortBackendRawValue {
-                autoEffortSettingsRevision &+= 1
-            }
-            publishRouterDemand()
-        }
 
-        let fileStore = beginSynchronousPersistence()
-        do {
-            let oldGlobalProfile = globalAgentModelsProfile()
-            let oldWorkspaceSettings = agentModelsSettingsByWorkspaceID
-            let document = try fileStore.load()
-            let blockReason = fileStore.blockReason
-            let needsSchemaVersionUpgrade = document.requiredSchemaVersion > document.schemaVersion
-            objectWillChange.send()
-            copySettings = document.copySettings
-            let migratedContextBuilderState = Self.migratingLegacyContextBuilderState(
-                chatSettings: document.chatSettings,
-                globalDefaults: document.globalDefaults,
-                scalarPreferences: document.scalarPreferences ?? GlobalScalarPreferences()
-            )
-            chatSettings = migratedContextBuilderState.chatSettings
-            agentModelsSettingsByWorkspaceID = document.agentModelsSettings
-            globalDefaults = migratedContextBuilderState.globalDefaults
-            scalarPreferences = migratedContextBuilderState.scalarPreferences
-            let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
-            let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
-            syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
-            setCodeMapsGloballyDisabledValue(globalDefaults.codeMapsGloballyDisabled ?? false)
-            setNonGitCodeMapsEnabledValue(globalDefaults.nonGitCodeMapsEnabled ?? false)
-            persistenceBlockReason = blockReason
-            if persistenceBlockReason == nil,
-               migratedContextBuilderState.didChange
-               || seededFileSystemDefaults
-               || disabledInvalidSync
-               || needsSchemaVersionUpgrade
-            {
-                saveStartupMigration(includeModelSelectionRepair: disabledInvalidSync)
+            let fileStore = beginSynchronousPersistence()
+            do {
+                let oldGlobalProfile = globalAgentModelsProfile()
+                let oldWorkspaceSettings = agentModelsSettingsByWorkspaceID
+                let document = try fileStore.load()
+                let blockReason = fileStore.blockReason
+                let needsSchemaVersionUpgrade = document.requiredSchemaVersion > document.schemaVersion
+                copySettings = document.copySettings
+                let migratedContextBuilderState = Self.migratingLegacyContextBuilderState(
+                    chatSettings: document.chatSettings,
+                    globalDefaults: document.globalDefaults,
+                    scalarPreferences: document.scalarPreferences ?? GlobalScalarPreferences()
+                )
+                chatSettings = migratedContextBuilderState.chatSettings
+                agentModelsSettingsByWorkspaceID = document.agentModelsSettings
+                globalDefaults = migratedContextBuilderState.globalDefaults
+                scalarPreferences = migratedContextBuilderState.scalarPreferences
+                let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
+                let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
+                syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
+                setCodeMapsGloballyDisabledValue(globalDefaults.codeMapsGloballyDisabled ?? false)
+                setNonGitCodeMapsEnabledValue(globalDefaults.nonGitCodeMapsEnabled ?? false)
+                persistenceBlockReason = blockReason
+                if persistenceBlockReason == nil,
+                   migratedContextBuilderState.didChange
+                   || seededFileSystemDefaults
+                   || disabledInvalidSync
+                   || needsSchemaVersionUpgrade
+                {
+                    saveStartupMigration(includeModelSelectionRepair: disabledInvalidSync)
+                }
+                postInstalledAgentModelsChanges(
+                    oldGlobalProfile: oldGlobalProfile,
+                    oldWorkspaceSettings: oldWorkspaceSettings
+                )
+                notifySettingsDidChange()
+                emit(.settingsInstalled)
+                return true
+            } catch {
+                print("⚠️ Failed to reload global settings JSON at \(fileStore.fileURL.path): \(error)")
+                persistenceBlockReason = fileStore.blockReason
+                return false
             }
-            postInstalledAgentModelsChanges(
-                oldGlobalProfile: oldGlobalProfile,
-                oldWorkspaceSettings: oldWorkspaceSettings
-            )
-            emit(.settingsInstalled)
-            return true
-        } catch {
-            print("⚠️ Failed to reload global settings JSON at \(fileStore.fileURL.path): \(error)")
-            persistenceBlockReason = fileStore.blockReason
-            return false
         }
     }
 

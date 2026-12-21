@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Displays preferences only. There is intentionally no selection binding or write action yet.
 package struct SubscriptionAccountsReadOnlySection: View {
-    @ObservedObject private var store = GlobalSettingsStore.shared
+    private let store = GlobalSettingsStore.shared
 
     package init() {}
 

@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import os
 @testable import RepoPromptSettingsCore
@@ -55,8 +54,8 @@ final class DeferredAgentModelsProfileSaveTests: XCTestCase {
         let initialBytes = try Data(contentsOf: url)
         rejectWrites.withLock { $0 = true }
         let failed = expectation(description: "deferred failure reached the main actor")
-        let observation = store.$persistenceBlockReason.sink { reason in
-            if reason == .saveFailed {
+        let observation = store.observeChanges {
+            if store.persistenceBlockReason == .saveFailed {
                 failed.fulfill()
             }
         }

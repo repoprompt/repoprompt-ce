@@ -12,7 +12,7 @@ struct MCPSettingsView: View {
 
     /// Scalar MCP preferences flow through GlobalSettingsStore so the JSON
     /// document stays authoritative.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     /// `showModelPresets` and `mcpTemporarilyDisablePresets` back read sites
     /// (onChange, if-checks) in addition to their Toggle bindings below.

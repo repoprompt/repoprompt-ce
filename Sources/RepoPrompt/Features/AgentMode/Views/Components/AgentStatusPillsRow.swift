@@ -81,7 +81,12 @@ struct AgentStatusPillsRow: View {
         }
         .animation(.easeInOut(duration: 0.18), value: snapshot.selectedWorkflow?.id)
         .onAppear { shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons }
-        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges) { shownButtons = $0 }
+        .task {
+            shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons
+            for await shown in GlobalSettingsStore.shared.optionalToolbarButtonChangesStream() {
+                shownButtons = shown
+            }
+        }
     }
 
     private var leadingPills: some View {
