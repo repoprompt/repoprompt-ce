@@ -5,9 +5,68 @@
 //  Created by Eric Provencher on 2025-03-24.
 //
 
+import Observation
 import RepoPromptDesignSystem
 import RepoPromptSettingsUI
 import SwiftUI
+
+/// Narrow `@Observable` presentation state owned by `WindowState`. Leaf modifiers observe only
+/// the exact property they read, so focus, occlusion, and title updates never rebuild the
+/// `WindowContentView` root.
+@MainActor
+@Observable
+final class WindowChromePresentation {
+    var displayedWindowTitle: String = WindowTitleFormatter.defaultTitle {
+        didSet {
+            guard !displayedWindowTitleObservers.isEmpty else { return }
+            let title = displayedWindowTitle
+            for entry in displayedWindowTitleObservers {
+                entry.action(title)
+            }
+        }
+    }
+
+    var isPresentationVisible: Bool = true
+    var isCurrentlyFocused: Bool = false
+
+    @ObservationIgnored private var displayedWindowTitleObservers: [(id: UUID, action: (String) -> Void)] = []
+
+    @discardableResult
+    func observeDisplayedWindowTitle(_ action: @escaping (String) -> Void) -> AppActivationSubscription {
+        let id = UUID()
+        displayedWindowTitleObservers.append((id: id, action: action))
+        action(displayedWindowTitle)
+        return AppActivationSubscription { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.displayedWindowTitleObservers.removeAll { $0.id == id }
+            }
+        }
+    }
+}
+
+/// Non-publishing lifetime container so `WindowContentView` owns its `WindowState` across scene
+/// updates without subscribing `WindowContentView.body` to `WindowState.objectWillChange`.
+@MainActor
+private final class WindowStateLifetimeOwner: ObservableObject {
+    let windowState: WindowState
+
+    init(windowState: WindowState) {
+        self.windowState = windowState
+    }
+}
+
+private struct WindowChromePresentationModifier: ViewModifier {
+    let chrome: WindowChromePresentation
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.windowIsPresentationVisible, chrome.isPresentationVisible)
+            // Let SwiftUI own the window title. Without this, the scene re-applies the
+            // default app-name title over the workspace name whenever it refreshes the
+            // window chrome (visible in both window titles and native tab names).
+            .navigationTitle(chrome.displayedWindowTitle)
+    }
+}
 
 struct MainWindowRoot: View {
     let content: WindowContentView
@@ -42,24 +101,32 @@ struct WindowContentView: View {
         WindowStatesManager.shared
     }
 
-    @EnvironmentObject var sparkleManager: SparkleUpdaterManager
+    /// Passed directly (not `@EnvironmentObject`) so passive Sparkle update checks on app
+    /// activation never invalidate `WindowContentView` or rebuild `ContentView`.
+    private let sparkleManager: SparkleUpdaterManager
 
-    /// The WindowState itself (your big manager of fileManager, promptManager, etc.)
-    @StateObject private var windowState: WindowState
+    /// Non-publishing lifetime owner for the window's `WindowState`.
+    @StateObject private var owner: WindowStateLifetimeOwner
+
+    private var windowState: WindowState {
+        owner.windowState
+    }
 
     private let hostedByAppKit: Bool
 
-    init(restoredState: WindowState) {
+    init(restoredState: WindowState, sparkleManager: SparkleUpdaterManager? = nil) {
         hostedByAppKit = true
-        _windowState = StateObject(wrappedValue: restoredState)
+        self.sparkleManager = sparkleManager ?? SparkleUpdaterManager.shared
+        _owner = StateObject(wrappedValue: WindowStateLifetimeOwner(windowState: restoredState))
     }
 
-    init(openRequestID: UUID? = nil) {
+    init(openRequestID: UUID? = nil, sparkleManager: SparkleUpdaterManager? = nil) {
         hostedByAppKit = false
-        _windowState = StateObject(wrappedValue: WindowState(
+        self.sparkleManager = sparkleManager ?? SparkleUpdaterManager.shared
+        _owner = StateObject(wrappedValue: WindowStateLifetimeOwner(windowState: WindowState(
             domainRuntime: AppDomainRuntimeComposition.shared.runtime,
             openRequestID: openRequestID
-        ))
+        )))
     }
 
     var body: some View {
@@ -68,14 +135,10 @@ struct WindowContentView: View {
             .safeAreaInset(edge: .top) { WorkspaceRecoveryBackupBlockBanner(workspaceManager: windowState.workspaceManager) }
             .debugBuildWindowEdge()
             .environmentObject(windowState) // If your subviews need it
-            .environment(\.windowIsPresentationVisible, windowState.isPresentationVisible)
+            .modifier(WindowChromePresentationModifier(chrome: windowState.chromePresentation))
             .environment(\.agentModePerfRecorder, windowState.agentModeViewModel.perfRecorder)
             .environmentObject(sparkleManager)
             .environmentObject(versionManager) // Pass versionManager to ContentView
-            // Let SwiftUI own the window title. Without this, the scene re-applies the
-            // default app-name title over the workspace name whenever it refreshes the
-            // window chrome (visible in both window titles and native tab names).
-            .navigationTitle(windowState.displayedWindowTitle)
             .removingSystemToolbarTitle()
             .background {
                 if !hostedByAppKit {

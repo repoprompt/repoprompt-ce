@@ -13,32 +13,119 @@ final class GlobalKeyboardShortcutsCoordinator {
     lazy var bindingDisplay = KeyboardShortcutBindingDisplay()
     let closeMenuShortcut = ManagedCloseMenuShortcut()
 
+    struct RegistrationContext: Equatable {
+        let isEnabled: Bool
+        let hasEligibleMainWindow: Bool
+        let commandCenterEnabled: Bool
+    }
+
+    struct RegistrationPlan: Equatable {
+        let disableLocal: Bool
+        let updateWindowBindings: Bool
+        let enableWindowBindings: Bool
+        let enableApplicationBindings: Bool
+        let updateCommandCenter: Bool
+        let enableCommandCenter: Bool
+
+        static let noOp = RegistrationPlan(
+            disableLocal: false,
+            updateWindowBindings: false,
+            enableWindowBindings: false,
+            enableApplicationBindings: false,
+            updateCommandCenter: false,
+            enableCommandCenter: false
+        )
+    }
+
+    /// Pure diff of Carbon hotkey mutations required when moving from `previous` to `desired`.
+    /// When shortcuts are globally suspended (`desired.isEnabled == false`), `KeyboardShortcuts.isEnabled`
+    /// already soft-unregisters all Carbon hotkeys without destroying registered entries, so we do NOT
+    /// hard-disable ~50 window bindings on every app deactivation/reactivation cycle.
+    static func registrationPlan(
+        previous: RegistrationContext?,
+        desired: RegistrationContext,
+        bindingsDirty: Bool
+    ) -> RegistrationPlan {
+        guard desired.isEnabled else { return .noOp }
+        if !bindingsDirty, previous == desired {
+            return .noOp
+        }
+        let eligibilityChanged = previous == nil || previous?.hasEligibleMainWindow != desired.hasEligibleMainWindow
+        let commandCenterChanged = previous == nil || previous?.commandCenterEnabled != desired.commandCenterEnabled
+        return RegistrationPlan(
+            disableLocal: bindingsDirty || previous == nil,
+            updateWindowBindings: bindingsDirty || eligibilityChanged,
+            enableWindowBindings: desired.hasEligibleMainWindow,
+            enableApplicationBindings: bindingsDirty || eligibilityChanged,
+            updateCommandCenter: bindingsDirty || eligibilityChanged || commandCenterChanged,
+            enableCommandCenter: desired.commandCenterEnabled
+        )
+    }
+
     private var didRegisterHandlers = false
     private var localBindingObserver: NSObjectProtocol?
     private var commandCenterPreferenceObserver: SettingsSubscription?
+    private var appliedRegistrationContext: RegistrationContext?
+    private var shortcutBindingsDirty = true
+    private var cachedLocalRawValues: [KeyboardShortcuts.Name: String?] = [:]
+    private var cachedGlobalRawValues: [KeyboardShortcuts.Name: String?] = [:]
+
+    private static let catalogGlobalNames: [KeyboardShortcuts.Name] = KeyboardShortcutCatalog.sections
+        .flatMap(\.bindings)
+        .map(\.name)
+        .filter { !LocalKeyboardShortcut.names.contains($0) }
+
+    private static let applicationGlobalNameSet: Set<KeyboardShortcuts.Name> = Set(KeyboardShortcutCatalog.applicationNames)
+        .union([.closeComposeTab])
+
+    private static let windowOnlyGlobalNames: [KeyboardShortcuts.Name] = catalogGlobalNames
+        .filter { !applicationGlobalNameSet.contains($0) }
+
+    private static let applicationGlobalNames: [KeyboardShortcuts.Name] = catalogGlobalNames
+        .filter { applicationGlobalNameSet.contains($0) }
 
     private init() {
         commandCenterPreferenceObserver = GlobalSettingsStore.shared.observeChanges { [weak self] _ in
             self?.reconcileCommandCenterShortcut()
         }
-        // The library registers a hot key whenever an assignment is saved (recorder, reset, or a
-        // first-launch default). Drop local bindings synchronously, before AppKit can deliver another
-        // key event; the app-wide registration update arrives a run-loop turn later. Initializing the
-        // names here first keeps their default-writing static initializers out of the observer.
+        cachedLocalRawValues = Self.captureRawValues(for: LocalKeyboardShortcut.names)
+        cachedGlobalRawValues = Self.captureRawValues(for: Self.catalogGlobalNames)
         KeyboardShortcuts.disable(LocalKeyboardShortcut.names)
         localBindingObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: nil,
             queue: nil
-        ) { _ in
+        ) { [weak self] _ in
             guard Thread.isMainThread else { return }
-            MainActor.assumeIsolated { KeyboardShortcuts.disable(LocalKeyboardShortcut.names) }
+            MainActor.assumeIsolated { self?.handleUserDefaultsDidChange() }
+        }
+    }
+
+    private static func captureRawValues(for names: [KeyboardShortcuts.Name]) -> [KeyboardShortcuts.Name: String?] {
+        let defaults = UserDefaults.standard
+        return Dictionary(uniqueKeysWithValues: names.map { name in
+            (name, defaults.string(forKey: "KeyboardShortcuts_\(name.rawValue)"))
+        })
+    }
+
+    private func handleUserDefaultsDidChange() {
+        let latestLocal = Self.captureRawValues(for: LocalKeyboardShortcut.names)
+        if latestLocal != cachedLocalRawValues {
+            cachedLocalRawValues = latestLocal
+            KeyboardShortcuts.disable(LocalKeyboardShortcut.names)
+            shortcutBindingsDirty = true
+        }
+        let latestGlobal = Self.captureRawValues(for: Self.catalogGlobalNames)
+        if latestGlobal != cachedGlobalRawValues {
+            cachedGlobalRawValues = latestGlobal
+            shortcutBindingsDirty = true
         }
     }
 
     func ensureHandlersRegistered() {
         guard !didRegisterHandlers else { return }
         didRegisterHandlers = true
+        shortcutBindingsDirty = true
 
         registerApplicationShortcuts()
         registerPresetShortcuts()
@@ -52,37 +139,68 @@ final class GlobalKeyboardShortcutsCoordinator {
     /// Callback guards cannot yield an intercepted Carbon event back to AppKit.
     /// Unregister window-only bindings outside main windows so native dialog/editor keys work.
     func updateRegistrationContext(hasEligibleMainWindow: Bool) {
-        // The library registers a Carbon hot key whenever an assignment is saved, including first-launch
-        // defaults, even for names without handlers. Local bindings must never swallow their keys, so
-        // drop them first (before the handler guard), then restore any global binding sharing those keys.
-        KeyboardShortcuts.disable(LocalKeyboardShortcut.names)
         guard didRegisterHandlers else { return }
-        let catalog = KeyboardShortcutCatalog.sections.flatMap(\.bindings).map(\.name)
-            .filter { !LocalKeyboardShortcut.names.contains($0) }
-        let applicationNames = Set(KeyboardShortcutCatalog.applicationNames).union([.closeComposeTab])
-        let names = catalog.filter { !applicationNames.contains($0) }
-        if hasEligibleMainWindow {
-            KeyboardShortcuts.enable(names)
-        } else {
-            KeyboardShortcuts.disable(names)
+        handleUserDefaultsDidChange()
+        let commandCenterEnabled = NSApplication.shared.isActive
+            && KeyboardShortcuts.isEnabled
+            && GlobalSettingsStore.shared.enableKeyboardShortcuts()
+            && GlobalSettingsStore.shared.experimentalCommandCenter()
+        let desired = RegistrationContext(
+            isEnabled: KeyboardShortcuts.isEnabled,
+            hasEligibleMainWindow: hasEligibleMainWindow,
+            commandCenterEnabled: commandCenterEnabled
+        )
+        let plan = Self.registrationPlan(
+            previous: appliedRegistrationContext,
+            desired: desired,
+            bindingsDirty: shortcutBindingsDirty
+        )
+        guard plan != .noOp else { return }
+        if plan.disableLocal {
+            KeyboardShortcuts.disable(LocalKeyboardShortcut.names)
+        }
+        if plan.updateWindowBindings {
+            if plan.enableWindowBindings {
+                KeyboardShortcuts.enable(Self.windowOnlyGlobalNames)
+            } else {
+                KeyboardShortcuts.disable(Self.windowOnlyGlobalNames)
+            }
         }
         // Last, so application commands (and window close) survive any shared-key disable above.
         // `enable` registers system-wide Carbon hot keys immediately; never do so while inactive.
-        if KeyboardShortcuts.isEnabled {
-            KeyboardShortcuts.enable(catalog.filter { applicationNames.contains($0) })
+        if plan.enableApplicationBindings {
+            KeyboardShortcuts.enable(Self.applicationGlobalNames)
         }
-        reconcileCommandCenterShortcut()
+        if plan.updateCommandCenter {
+            if plan.enableCommandCenter {
+                KeyboardShortcuts.enable([.showCommandCenter])
+            } else {
+                KeyboardShortcuts.disable([.showCommandCenter])
+            }
+        }
+        appliedRegistrationContext = desired
+        shortcutBindingsDirty = false
     }
 
     private func reconcileCommandCenterShortcut() {
-        guard didRegisterHandlers else { return }
-        if NSApplication.shared.isActive, KeyboardShortcuts.isEnabled,
-           GlobalSettingsStore.shared.enableKeyboardShortcuts(),
-           GlobalSettingsStore.shared.experimentalCommandCenter()
-        {
+        guard didRegisterHandlers, KeyboardShortcuts.isEnabled else { return }
+        let enabled = NSApplication.shared.isActive
+            && GlobalSettingsStore.shared.enableKeyboardShortcuts()
+            && GlobalSettingsStore.shared.experimentalCommandCenter()
+        if let applied = appliedRegistrationContext, applied.commandCenterEnabled == enabled {
+            return
+        }
+        if enabled {
             KeyboardShortcuts.enable([.showCommandCenter])
         } else {
             KeyboardShortcuts.disable([.showCommandCenter])
+        }
+        if let applied = appliedRegistrationContext {
+            appliedRegistrationContext = RegistrationContext(
+                isEnabled: applied.isEnabled,
+                hasEligibleMainWindow: applied.hasEligibleMainWindow,
+                commandCenterEnabled: enabled
+            )
         }
     }
 

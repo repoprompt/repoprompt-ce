@@ -21,6 +21,7 @@ final class NotificationService: NSObject {
     private(set) var authorizationStatus: NotificationAuthorizationStatus = .notDetermined
     private var didInstallDelegate = false
     private var observers: [NSObjectProtocol] = []
+    private var postPresentationObservation: AppActivationSubscription?
 
     private(set) lazy var agentNotifications = AgentNotificationCoordinator(
         client: client,
@@ -66,11 +67,12 @@ final class NotificationService: NSObject {
             queue: .main
         ) { _ in
             MainActor.assumeIsolated {
-                let service = NotificationService.shared
-                service.agentNotifications.visibilityMayHaveChanged()
-                Task { await service.refreshAuthorizationStatus() }
+                NotificationService.shared.agentNotifications.visibilityMayHaveChanged()
             }
         })
+        postPresentationObservation = WindowStatesManager.shared.activationCoordinator.registerPostPresentationHandler {
+            Task { await NotificationService.shared.refreshAuthorizationStatus() }
+        }
         observers.append(center.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,

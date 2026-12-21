@@ -1387,7 +1387,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         )
         await resolveTitle(window)
         var published: [String] = []
-        let observation = window.$displayedWindowTitle.sink { published.append($0) }
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
         let gate = TitleGapGate()
         window.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { id in
@@ -1666,7 +1666,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             name: "Registered \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
         var published: [String] = []
-        let observation = window.$displayedWindowTitle.sink { published.append($0) }
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
         let gate = TitleGapGate()
         window.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { id in
@@ -1702,7 +1702,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         )
         let outgoingTitle = await resolveTitle(window)
         var publications: [(title: String, pending: Bool)] = []
-        let observation = window.$displayedWindowTitle.sink { title in
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { title in
             publications.append((title, viewModel.hasPendingOwnerAdoption(forWorkspaceID: target.id)))
         }
         defer { observation.cancel() }
@@ -1961,7 +1961,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         await resolveTitle(window)
         let coherentTitle = window.displayedWindowTitle
         var published: [String] = []
-        let observation = window.$displayedWindowTitle.sink { published.append($0) }
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
 
         let rootName = fixture.rootURL.lastPathComponent
@@ -2040,7 +2040,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let coherentTitle = window.displayedWindowTitle
         let coherentLabel = window.workspaceDisplayName
         var published: [String] = []
-        let observation = window.$displayedWindowTitle.sink { published.append($0) }
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
 
         let gate = TitleGapGate()

@@ -167,7 +167,10 @@ struct RepoPromptSwiftUIApp: App {
             // IMPORTANT: Each time a new SwiftUI window/scene is created,
             // we instantiate a fresh WindowContentView (and thus a new WindowState)
             MainWindowRoot(
-                content: WindowContentView(openRequestID: requestID.wrappedValue),
+                content: WindowContentView(
+                    openRequestID: requestID.wrappedValue,
+                    sparkleManager: appDelegate.sparkleManager
+                ),
                 versionManager: versionManager,
                 sparkleManager: appDelegate.sparkleManager,
                 fontScale: fontScale

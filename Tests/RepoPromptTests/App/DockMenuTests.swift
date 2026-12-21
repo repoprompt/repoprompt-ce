@@ -1831,3 +1831,181 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         XCTAssertEqual(CommandCenterConversationRows.buildSaved(value, limit: 1000).rows.count, 550)
     }
 }
+
+@MainActor
+final class AppActivationCoordinatorTests: XCTestCase {
+    func testDockReopenPolicyHandlesMinimizedBackgroundedEmptyAndVisibleStates() {
+        let windows = [
+            AppReopenWindowCandidate(windowID: 1, isClosing: false, isMiniaturized: true, isAttached: true),
+            AppReopenWindowCandidate(windowID: 2, isClosing: false, isMiniaturized: true, isAttached: true)
+        ]
+
+        // Visible windows delegate to AppKit's standard immediate reopen.
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: true,
+                isTerminating: false,
+                isMCPBackgrounded: false,
+                lastUserFocusedWindowID: 2,
+                windows: windows
+            ),
+            .allowDefaultAppKitReopen
+        )
+
+        // Minimized windows deminiaturize the last user-focused window instead of returning false.
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: false,
+                isTerminating: false,
+                isMCPBackgrounded: false,
+                lastUserFocusedWindowID: 2,
+                windows: windows
+            ),
+            .deminiaturize(windowID: 2)
+        )
+
+        // MCP background mode takes precedence when hidden.
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: false,
+                isTerminating: false,
+                isMCPBackgrounded: true,
+                lastUserFocusedWindowID: 2,
+                windows: windows
+            ),
+            .restoreMCPBackgrounded
+        )
+
+        // Zero live windows opens a fresh window (e.g. after last window closed while run settled).
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: false,
+                isTerminating: false,
+                isMCPBackgrounded: false,
+                lastUserFocusedWindowID: nil,
+                windows: [AppReopenWindowCandidate(windowID: 3, isClosing: true, isMiniaturized: false, isAttached: true)]
+            ),
+            .openNewWindow
+        )
+
+        // Termination suppresses all reopen actions.
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: false,
+                isTerminating: true,
+                isMCPBackgrounded: false,
+                lastUserFocusedWindowID: 2,
+                windows: windows
+            ),
+            .none
+        )
+    }
+
+    func testPostPresentationCoordinatorCancelsOnQuickDeactivationAndCoalescesBursts() async {
+        var isActive = true
+        let coordinator = AppActivationCoordinator(
+            postPresentationDelay: .zero,
+            isAppActive: { isActive }
+        )
+        var runs = 0
+        let ran = expectation(description: "coalesced post-presentation run completed")
+        let sub = coordinator.registerPostPresentationHandler {
+            runs += 1
+            ran.fulfill()
+        }
+        defer { sub.cancel() }
+
+        // Transient activation cancelled before presentation settles runs zero work.
+        coordinator.applicationDidBecomeActive()
+        isActive = false
+        coordinator.applicationDidResignActive()
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(runs, 0)
+
+        // Rapid activation burst while active coalesces into a single post-presentation pass.
+        isActive = true
+        coordinator.applicationDidBecomeActive()
+        coordinator.applicationDidBecomeActive()
+        await fulfillment(of: [ran], timeout: 2)
+        await Task.yield()
+        XCTAssertEqual(runs, 1)
+    }
+
+    func testShortcutRegistrationPlanAvoidsChurnAcrossAppDeactivationAndReactivation() {
+        let activeMain = GlobalKeyboardShortcutsCoordinator.RegistrationContext(
+            isEnabled: true,
+            hasEligibleMainWindow: true,
+            commandCenterEnabled: false
+        )
+        let initial = GlobalKeyboardShortcutsCoordinator.registrationPlan(
+            previous: nil,
+            desired: activeMain,
+            bindingsDirty: true
+        )
+        XCTAssertTrue(initial.disableLocal)
+        XCTAssertTrue(initial.updateWindowBindings)
+        XCTAssertTrue(initial.enableWindowBindings)
+        XCTAssertTrue(initial.enableApplicationBindings)
+
+        // Deactivating the app relies on `KeyboardShortcuts.isEnabled = false` soft-unregistration
+        // instead of hard-deleting 48 window shortcuts.
+        let inactive = GlobalKeyboardShortcutsCoordinator.RegistrationContext(
+            isEnabled: false,
+            hasEligibleMainWindow: false,
+            commandCenterEnabled: false
+        )
+        XCTAssertEqual(
+            GlobalKeyboardShortcutsCoordinator.registrationPlan(
+                previous: activeMain,
+                desired: inactive,
+                bindingsDirty: false
+            ),
+            .noOp
+        )
+
+        // Reactivating onto an eligible main window performs zero Carbon re-registrations.
+        XCTAssertEqual(
+            GlobalKeyboardShortcutsCoordinator.registrationPlan(
+                previous: activeMain,
+                desired: activeMain,
+                bindingsDirty: false
+            ),
+            .noOp
+        )
+
+        // Moving to a non-eligible window (e.g. Settings/sheet) while active disables window-only bindings.
+        let activeSettings = GlobalKeyboardShortcutsCoordinator.RegistrationContext(
+            isEnabled: true,
+            hasEligibleMainWindow: false,
+            commandCenterEnabled: false
+        )
+        let settingsPlan = GlobalKeyboardShortcutsCoordinator.registrationPlan(
+            previous: activeMain,
+            desired: activeSettings,
+            bindingsDirty: false
+        )
+        XCTAssertFalse(settingsPlan.disableLocal)
+        XCTAssertTrue(settingsPlan.updateWindowBindings)
+        XCTAssertFalse(settingsPlan.enableWindowBindings)
+        XCTAssertTrue(settingsPlan.enableApplicationBindings)
+    }
+
+    func testWindowChromePresentationTracksFieldsIndependentlyOfWindowStateObjectWillChange() {
+        let chrome = WindowChromePresentation()
+        let focusChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = chrome.isCurrentlyFocused
+        } onChange: {
+            focusChanges.withLock { $0 += 1 }
+        }
+
+        // Unrelated title and visibility updates do not invalidate focus observers.
+        chrome.displayedWindowTitle = "Workspace A"
+        chrome.isPresentationVisible = false
+        XCTAssertEqual(focusChanges.withLock { $0 }, 0)
+
+        chrome.isCurrentlyFocused = true
+        XCTAssertEqual(focusChanges.withLock { $0 }, 1)
+    }
+}

@@ -210,6 +210,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         signal(SIGPIPE, SIG_IGN)
 
         AppearanceController.shared.applyFromGlobalSettings()
+        (windowStatesManager ?? WindowStatesManager.shared).activationCoordinator.start()
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             tipHistoryNoticeController = TipHistoryDownloadNoticeController(store: tipHistoryStore)
             // Registry-only deferred cleanup. Never enumerate user destinations
@@ -290,11 +291,43 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag, MCPBackgroundModeCoordinator.shared.isBackgrounded {
-            MCPBackgroundModeCoordinator.shared.restore()
-            return true
+        let manager = windowStatesManager ?? WindowStatesManager.shared
+        let candidates = manager.allWindows.map { window in
+            AppReopenWindowCandidate(
+                windowID: window.windowID,
+                isClosing: window.isClosing,
+                isMiniaturized: window.nsWindow?.isMiniaturized == true,
+                isAttached: window.nsWindow != nil
+            )
         }
-        return false
+        let action = AppReopenPolicy.action(
+            hasVisibleWindows: flag,
+            isTerminating: manager.isTerminating,
+            isMCPBackgrounded: MCPBackgroundModeCoordinator.shared.isBackgrounded,
+            lastUserFocusedWindowID: manager.lastUserFocusedWindowID,
+            windows: candidates
+        )
+        switch action {
+        case .allowDefaultAppKitReopen:
+            return true
+        case .restoreMCPBackgrounded:
+            MCPBackgroundModeCoordinator.shared.restore()
+            return false
+        case let .deminiaturize(windowID):
+            if let window = manager.window(withID: windowID)?.nsWindow {
+                window.deminiaturize(nil)
+                window.makeKeyAndOrderFront(nil)
+            }
+            return false
+        case let .bringFront(windowID):
+            manager.window(withID: windowID)?.nsWindow?.makeKeyAndOrderFront(nil)
+            return false
+        case .openNewWindow:
+            AppWindowOpener.shared.requestMainWindowFromDock()
+            return false
+        case .none:
+            return false
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

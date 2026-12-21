@@ -772,6 +772,8 @@ extension WorkspaceFilesViewModel {
                 routingVersion: routingVersion
             )
             guard focused, let self else { return }
+            await AppActivationCoordinator.yieldForWindowPresentationIfInteractive(delay: .milliseconds(150))
+            guard !Task.isCancelled, isWindowFocused, deferredReplayRoutingVersion == routingVersion else { return }
             await flushPendingDeltas()
         }
     }

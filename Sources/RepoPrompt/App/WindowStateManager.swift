@@ -316,8 +316,12 @@ class WindowStatesManager: ObservableObject {
     /// App-global bundled router registry plus shared backend credential/readiness authorities.
     let modelRouterRuntime = AgentTaskRouterRuntime()
 
+    /// Coordinates post-presentation foreground housekeeping so Dock clicks and app switches
+    /// present windows immediately before update, quota, and notification probes run.
+    let activationCoordinator = AppActivationCoordinator()
+
     /// Default-off, app-scoped usage observers; construction starts no provider process.
-    let providerQuotaRuntime = ProviderQuotaRuntime()
+    let providerQuotaRuntime: ProviderQuotaRuntime
 
     /// Serializes workspace activation and deletion claims across every app window.
     let workspaceActivityCoordinator = WorkspaceActivityCoordinator()
@@ -343,6 +347,9 @@ class WindowStatesManager: ObservableObject {
     ) {
         self.agentRuntimeStore = agentRuntimeStore ?? .shared
         self.touchesProcessWideState = touchesProcessWideState
+        providerQuotaRuntime = ProviderQuotaRuntime(
+            activationCoordinator: touchesProcessWideState ? activationCoordinator : nil
+        )
         routingSnapshotStore = touchesProcessWideState ? .processWindows : WindowRoutingSnapshotStore()
         customOpenMainWindow = openMainWindow
         customDiscardPendingIntent = discardPendingIntent
@@ -365,7 +372,7 @@ class WindowStatesManager: ObservableObject {
                 RunLoop.main.perform {
                     MainActor.assumeIsolated {
                         guard let self, !self.isTerminating else { return }
-                        self.updateKeyboardShortcutsState()
+                        self.scheduleKeyboardShortcutsStateUpdate()
                     }
                 }
             }
@@ -378,7 +385,7 @@ class WindowStatesManager: ObservableObject {
             ] {
                 NotificationCenter.default.publisher(for: name)
                     .receive(on: RunLoop.main)
-                    .sink { [weak self] _ in self?.updateKeyboardShortcutsState() }
+                    .sink { [weak self] _ in self?.scheduleKeyboardShortcutsStateUpdate() }
                     .store(in: &focusCancellables)
             }
             for name in WindowPresentationVisibility.windowNotifications + WindowPresentationVisibility.applicationNotifications + [
@@ -641,8 +648,9 @@ class WindowStatesManager: ObservableObject {
     private let openMainWindowTimeout: Duration
     private var placementPlanner = WindowRestorePlacementPlanner()
     private var suppressSessionWritesForRun = false
-    private var lastUserFocusedWindowID: Int?
+    private(set) var lastUserFocusedWindowID: Int?
     private var lastUserFocusedAtByWindowID: [Int: Date] = [:]
+    private var keyboardShortcutsUpdateScheduled = false
     #if DEBUG
         private var legacyTestUnclaimedRestoreEntries: [WindowSessionEntry]?
     #endif
@@ -1145,7 +1153,7 @@ class WindowStatesManager: ObservableObject {
                 lastUserFocusedAtByWindowID[state.windowID] = Date()
             }
             if touchesProcessWideState {
-                updateKeyboardShortcutsState()
+                scheduleKeyboardShortcutsStateUpdate()
             }
             persistWindowSession(reason: "focusChanged:\(isFocused)")
         }
@@ -1394,6 +1402,20 @@ class WindowStatesManager: ObservableObject {
     }
 
     // MARK: - Keyboard Shortcuts Enabling/Disabling
+
+    /// Coalesces rapid bursts of activation, key-window, focus, and defaults notifications into
+    /// a single pass on the next main run-loop turn.
+    private func scheduleKeyboardShortcutsStateUpdate() {
+        guard !isTerminating, !keyboardShortcutsUpdateScheduled else { return }
+        keyboardShortcutsUpdateScheduled = true
+        RunLoop.main.perform { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.keyboardShortcutsUpdateScheduled = false
+                self.updateKeyboardShortcutsState()
+            }
+        }
+    }
 
     /// Application commands remain available in Settings and after the last main window closes.
     /// Individual workspace/session handlers additionally require a key main window.

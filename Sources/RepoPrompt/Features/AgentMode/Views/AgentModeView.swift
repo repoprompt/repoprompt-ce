@@ -1026,12 +1026,10 @@ private struct AgentWindowFocusEnvironmentModifier: ViewModifier {
     #if DEBUG
         @Environment(\.agentModePerfRecorder) private var perfRecorder
     #endif
-    let windowState: WindowState
-    @State private var isFocused: Bool
+    let chrome: WindowChromePresentation
 
     init(windowState: WindowState) {
-        self.windowState = windowState
-        _isFocused = State(initialValue: windowState.isCurrentlyFocused)
+        chrome = windowState.chromePresentation
     }
 
     func body(content: Content) -> some View {
@@ -1039,17 +1037,6 @@ private struct AgentWindowFocusEnvironmentModifier: ViewModifier {
             let _ = perfRecorder.increment("ui.body.agentWindowFocus")
         #endif
         content
-            .environment(\.agentWindowIsFocused, isFocused)
-            .onAppear {
-                let live = windowState.isCurrentlyFocused
-                if isFocused != live {
-                    isFocused = live
-                }
-            }
-            .onReceive(windowState.$isCurrentlyFocused.removeDuplicates()) { focused in
-                if isFocused != focused {
-                    isFocused = focused
-                }
-            }
+            .environment(\.agentWindowIsFocused, chrome.isCurrentlyFocused)
     }
 }
