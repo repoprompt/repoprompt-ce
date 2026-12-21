@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 @testable import RepoPromptProviderQuota
 @testable import RepoPromptSettingsCore
@@ -269,8 +268,8 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         XCTAssertTrue(shown)
 
         var publications: [ProviderQuotaIndicatorState?] = []
-        let recorder = store.$indicatorState.dropFirst().sink { publications.append($0) }
-        defer { recorder.cancel() }
+        store.test_onIndicatorStateDidChange = { publications.append($0) }
+        defer { store.test_onIndicatorStateDidChange = nil }
 
         await reader.setPercent(55)
         clock.advance(by: 2 * 3600)

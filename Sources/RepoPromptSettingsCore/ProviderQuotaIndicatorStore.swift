@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptProviderQuota
 
 /// Tiny equality-gated projection. Percent is rounded before publication; reset and
@@ -145,17 +145,16 @@ package struct ProviderQuotaIndicatorState: Equatable {
 /// Once shown, staleness, passed resets, in-flight refreshes, failed reads, and account
 /// changes only change `state`'s freshness/flags; they never make it nil.
 @MainActor
-package final class ProviderQuotaIndicatorStore: ObservableObject {
-    @Published package private(set) var state: ProviderQuotaIndicatorState?
-    private let store: ProviderQuotaUIStore
-    private var observation: AnyCancellable?
+@Observable
+package final class ProviderQuotaIndicatorStore {
+    package var state: ProviderQuotaIndicatorState? {
+        store.indicatorState
+    }
+
+    @ObservationIgnored private let store: ProviderQuotaUIStore
+
     package init(store: ProviderQuotaUIStore) {
         self.store = store
-        state = store.indicatorState
-        observation = store.$indicatorState.removeDuplicates().sink { [weak self] value in
-            guard self?.state != value else { return }
-            self?.state = value
-        }
     }
 
     package func activate(surfaceID: UUID) {

@@ -27,7 +27,7 @@
       "import_security": 3
     },
     "RepoPromptSettingsCore": {
-      "import_combine": 3,
+      "import_combine": 1,
       "main_actor": 18
     },
     "RepoPromptWorkspaceContext": {
@@ -229,11 +229,9 @@
       "main_actor": 9
     },
     "Sources/RepoPromptSettingsCore/ProviderQuotaIndicatorStore.swift": {
-      "import_combine": 1,
       "main_actor": 1
     },
     "Sources/RepoPromptSettingsCore/ProviderQuotaUIStore.swift": {
-      "import_combine": 1,
       "main_actor": 5
     },
     "Sources/RepoPromptSettingsCore/SettingsCoreContracts.swift": {

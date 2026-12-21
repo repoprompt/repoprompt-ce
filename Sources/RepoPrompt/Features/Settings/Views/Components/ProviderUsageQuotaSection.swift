@@ -133,7 +133,7 @@ struct ProviderUsageQuotaSection: View {
     @State private var showsDetails = false
     @State private var showsSetup = false
     @StateObject private var setup = ClaudeUsageSetupAction()
-    @ObservedObject private var store: ProviderQuotaUIStore
+    private let store: ProviderQuotaUIStore
     @ObservedObject private var settingsStore = GlobalSettingsStore.shared
 
     @MainActor
@@ -159,7 +159,7 @@ struct ProviderUsageQuotaSection: View {
             case .antigravity: runtime.antigravityQuotaUI
             }
         }
-        _store = ObservedObject(wrappedValue: resolvedStore)
+        self.store = resolvedStore
     }
 
     var body: some View {

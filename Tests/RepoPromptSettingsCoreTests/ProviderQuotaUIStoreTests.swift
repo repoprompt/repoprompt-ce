@@ -1,5 +1,6 @@
-import Combine
 import Foundation
+import Observation
+import os
 @testable import RepoPromptProviderQuota
 @testable import RepoPromptSettingsCore
 import XCTest
@@ -332,16 +333,19 @@ final class ProviderQuotaUIStoreTests: XCTestCase {
         }
         XCTAssertTrue(loaded)
 
-        var publications = 0
-        let cancellable = store.$state.sink { _ in publications += 1 }
-        defer { cancellable.cancel() }
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.state
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
 
         // The clock does not move, so every revalidation projects an identical value.
         try? await Task.sleep(nanoseconds: 300_000_000)
 
-        XCTAssertLessThanOrEqual(
-            publications,
-            1,
+        XCTAssertEqual(
+            invalidations.withLock { $0 },
+            0,
             "an unchanged projection must not republish and invalidate the view"
         )
     }
