@@ -49,7 +49,7 @@ final class BootstrapHandshakeSocket: @unchecked Sendable {
     private var activeIOLeases = 0
     private var shutdownInProgress = false
     #if DEBUG
-        private let debugBeforeInitiatingShutdown: (() -> Void)?
+        private let debugBeforeInitiatingShutdown: (@Sendable () -> Void)?
     #endif
 
     init(fd: Int32) {
@@ -60,7 +60,7 @@ final class BootstrapHandshakeSocket: @unchecked Sendable {
     }
 
     #if DEBUG
-        init(fd: Int32, debugBeforeInitiatingShutdown: @escaping () -> Void) {
+        init(fd: Int32, debugBeforeInitiatingShutdown: @escaping @Sendable () -> Void) {
             self.fd = fd
             self.debugBeforeInitiatingShutdown = debugBeforeInitiatingShutdown
         }

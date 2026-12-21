@@ -417,18 +417,6 @@ final class BootstrapSocketOwnershipTests: XCTestCase {
             let initiatingShutdown = DispatchSemaphore(value: 0)
             let continueShutdown = DispatchSemaphore(value: 0)
             let shutdownFinished = DispatchSemaphore(value: 0)
-            defer {
-                releaseLease.signal()
-                continueShutdown.signal()
-                if workerGroup.wait(timeout: .now() + 2) == .success {
-                    if fcntl(descriptors[0], F_GETFD) >= 0 {
-                        Darwin.close(descriptors[0])
-                    }
-                    if fcntl(descriptors[1], F_GETFD) >= 0 {
-                        Darwin.close(descriptors[1])
-                    }
-                }
-            }
 
             let handshakeSocket = BootstrapHandshakeSocket(
                 fd: descriptors[0],
@@ -437,6 +425,15 @@ final class BootstrapSocketOwnershipTests: XCTestCase {
                     continueShutdown.wait()
                 }
             )
+            defer {
+                releaseLease.signal()
+                continueShutdown.signal()
+                // Only the wrapper can tell whether the server descriptor still belongs to us.
+                handshakeSocket.shutdownAndCloseIfServerOwned()
+                XCTAssertEqual(workerGroup.wait(timeout: .now() + 2), .success)
+                XCTAssertEqual(Darwin.close(descriptors[1]), 0)
+            }
+
             workerGroup.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { workerGroup.leave() }
@@ -463,8 +460,10 @@ final class BootstrapSocketOwnershipTests: XCTestCase {
             continueShutdown.signal()
             try Self.waitForRaceSignal(shutdownFinished, phase: "shutdown finish")
             errno = 0
-            XCTAssertEqual(fcntl(descriptors[0], F_GETFD), -1)
-            XCTAssertEqual(errno, EBADF)
+            let flags = fcntl(descriptors[0], F_GETFD)
+            let descriptorError = errno
+            XCTAssertEqual(flags, -1)
+            XCTAssertEqual(descriptorError, EBADF)
             XCTAssertTrue(Self.peerObservedEOF(on: descriptors[1]))
         }
 
