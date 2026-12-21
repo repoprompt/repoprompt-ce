@@ -291,10 +291,10 @@ public enum MCPResponseDeliveryTracer {
     public static var successTracingEnabled: Bool {
         #if DEBUG
             ProcessInfo.processInfo.environment["REPOPROMPT_MCP_RESPONSE_TRACE"] == "1"
-                || UserDefaults.standard.bool(forKey: "enableMCPResponseDeliveryTrace")
-                || UserDefaults.standard.bool(forKey: "enableAgentModePerfDiagnostics")
+                || RuntimeDiagnosticFlag.responseDelivery.isEnabled
+                || RuntimeDiagnosticFlag.agentPerformance.isEnabled
         #else
-            UserDefaults.standard.bool(forKey: "enableMCPResponseDeliveryTrace")
+            RuntimeDiagnosticFlag.responseDelivery.isEnabled
         #endif
     }
 

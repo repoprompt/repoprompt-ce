@@ -83,11 +83,23 @@ extension GlobalSettingsStore: GlobalIgnoreSettingsProviding {
 package enum SettingsProcessEnvironment {
     package static var isUnitTestProcess: Bool {
         #if DEBUG
-            Bundle.main.bundleURL.pathExtension == "xctest"
+            NSClassFromString("XCTestCase") != nil
                 || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-                || NSClassFromString("XCTestCase") != nil
+                || isTestRunner(executablePath: ProcessInfo.processInfo.arguments.first)
         #else
             false
         #endif
     }
+
+    #if DEBUG
+        /// SwiftPM workers may omit XCTestConfigurationFilePath. Inspect only the
+        /// executable, since a regular app may be asked to open a test bundle.
+        static func isTestRunner(executablePath: String?) -> Bool {
+            guard let executablePath, !executablePath.isEmpty else { return false }
+            let url = URL(fileURLWithPath: executablePath)
+            if url.lastPathComponent == "xctest" || url.pathExtension == "xctest" { return true }
+            let bundle = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            return bundle.pathExtension == "xctest"
+        }
+    #endif
 }

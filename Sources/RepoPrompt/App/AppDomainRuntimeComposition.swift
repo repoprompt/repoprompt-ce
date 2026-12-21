@@ -37,6 +37,14 @@ private enum AppDomainRuntimeMetrics {
 final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
 
+    private static let diagnosticPreferences: Void = {
+        RuntimeDiagnosticFlag.installReader { UserDefaults.standard.bool(forKey: $0.rawValue) }
+    }()
+
+    static func installDiagnosticPreferences() {
+        _ = diagnosticPreferences
+    }
+
     @MainActor
     static func makeAgentsMapDirectSendService() -> AgentsMapDirectSendService {
         AgentsMapDirectSendService(resolve: AgentsMapDirectSendRouting.resolve, submit: AgentsMapDirectSendRouting.submit)
@@ -225,6 +233,7 @@ final class AppDomainRuntimeComposition: Sendable {
     }
 
     private init() {
+        Self.installDiagnosticPreferences()
         let locations = AppProfileLocations.current
         let root = locations.applicationSupportRoot
         let defaults = UserDefaults.standard

@@ -1271,7 +1271,7 @@ package enum EditFlowPerf {
         }()
 
         package static var isEnabled: Bool {
-            environmentEnabled || UserDefaults.standard.bool(forKey: "editFlowPerfEnabled")
+            environmentEnabled || RuntimeDiagnosticFlag.editFlow.isEnabled
         }
 
         private static var shouldCaptureIntervals: Bool {

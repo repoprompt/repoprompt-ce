@@ -21,14 +21,23 @@ enum DirectHeadlessRuntimeLocationError: Error, Equatable {
 }
 
 enum DirectHeadlessRuntimeLocationResolver {
+    /// The release CLI keeps its process domain. Debug shares the isolated app
+    /// profile so it can find the same custom root as the debug app.
+    static func workspaceStoragePath(
+        processDefaults: UserDefaults,
+        locations: AppProfileLocations = .current,
+        suite: (String) -> UserDefaults? = { UserDefaults(suiteName: $0) }
+    ) -> String? {
+        let defaults = locations.identity.buildFlavor == .debug ? suite(locations.preferencesDomain) : processDefaults
+        return defaults?.string(forKey: "GlobalCustomStorageURL")
+    }
+
     static func resolve(
         environment: [String: String],
         currentDirectory _: URL,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
-        customWorkspaceStoragePath: String? = MCPFilesystemIdentity.current.buildFlavor == .debug
-            ? UserDefaults(suiteName: AppProfileLocations.current.preferencesDomain)?.string(forKey: "GlobalCustomStorageURL")
-            : UserDefaults.standard.string(forKey: "GlobalCustomStorageURL"),
+        customWorkspaceStoragePath: String?,
         identity: MCPFilesystemIdentity = .current
     ) throws -> DirectHeadlessRuntimeLocations {
         let profile = sanitizedProfileIdentifier(environment["REPOPROMPT_MCP_HEADLESS_PROFILE"] ?? "default")

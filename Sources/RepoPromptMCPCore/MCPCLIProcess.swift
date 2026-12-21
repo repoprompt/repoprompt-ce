@@ -1,7 +1,9 @@
+import Darwin
 import Dispatch
 import Foundation
 import Logging
 import MCP
+import os
 import RepoPromptDomainRuntime
 import RepoPromptShared
 import ServiceLifecycle
@@ -15,8 +17,8 @@ let CLI_VERSION = "1.10.0"
 /// CLI verbose mode - controls debug output (enabled by --verbose flag)
 var cliVerboseMode = false
 
-package let log: Logger = {
-    var logger = Logger(label: "com.repoprompt.ce.mcp.cli") {
+package let log: Logging.Logger = {
+    var logger = Logging.Logger(label: "com.repoprompt.ce.mcp.cli") {
         StreamLogHandler.standardError(label: $0)
     }
     // Default to warning level - --verbose will enable more output
@@ -24,48 +26,60 @@ package let log: Logger = {
     return logger
 }()
 
-/// File-based debug logging for socket proxy debugging
-/// Enable via: defaults write com.repoprompt.ce.mcp enableSocketDebugLog -bool true
-private let enableSocketDebugLog: Bool = ProcessInfo.processInfo.environment["MCP_SOCKET_DEBUG"] == "1" ||
-    UserDefaults.standard.bool(forKey: "enableSocketDebugLog")
+/// The opt-in log stays open for the lifetime of the CLI. A path substitution
+/// after bootstrap cannot redirect subsequent writes into a different profile.
+private let socketDebugLog = OSAllocatedUnfairLock<FileHandle?>(initialState: nil)
 
-private let debugLogURL: URL = {
-    let url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/RepoPrompt CE/socket-proxy-debug.log")
-    guard enableSocketDebugLog else { return url }
-    // Create directory if needed
-    try? FileManager.default.createDirectory(
-        at: url.deletingLastPathComponent(),
-        withIntermediateDirectories: true
-    )
-    // Clear old log on startup
-    try? "".write(to: url, atomically: true, encoding: .utf8)
-    return url
-}()
+func openSocketDebugLog(
+    defaults: UserDefaults,
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    locations: AppProfileLocations = .current
+) throws -> FileHandle? {
+    guard environment["MCP_SOCKET_DEBUG"] == "1" || defaults.bool(forKey: "enableSocketDebugLog") else {
+        return nil
+    }
+    let root = locations.applicationSupportRoot
+    let url = root.appendingPathComponent("socket-proxy-debug.log")
+    try locations.validateMetadataFile(url)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try locations.validateMetadataFile(url)
+    // Keep the inode shared by concurrent helpers. Replacing the file would
+    // leave earlier writers appending to an unlinked log. Validate before truncating.
+    let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          info.st_nlink == 1, info.st_uid == getuid()
+    else { throw CocoaError(.fileWriteNoPermission) }
+    guard fchmod(fd, 0o600) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    try handle.truncate(atOffset: 0)
+    return handle
+}
 
-/// Initializes process globals eagerly, in the order the executable's top-level code used to.
-///
-/// These globals lived in `main.swift`, where top-level declarations initialize in source order at
-/// launch. As library globals they would initialize lazily on first use, which would move the
-/// socket debug log truncation from startup to the first log write. Call this first in the entry.
-package func bootstrapMCPCLIProcess() {
+/// Initialize process diagnostics before parsing arguments, including --version.
+package func bootstrapMCPCLIProcess(defaults: @escaping @Sendable () -> UserDefaults) {
     _ = log
-    _ = debugLogURL
+    RuntimeDiagnosticFlag.installReader { defaults().bool(forKey: $0.rawValue) }
+    do {
+        let handle = try openSocketDebugLog(defaults: defaults())
+        socketDebugLog.withLock { $0 = handle }
+    } catch {
+        log.warning("Socket debug log unavailable. Continuing without file diagnostics.")
+    }
 }
 
 func debugLog(_ message: @autoclosure () -> String) {
-    guard enableSocketDebugLog else { return }
+    guard let handle = socketDebugLog.withLock({ $0 }) else { return }
     let timestamp = ISO8601DateFormatter().string(from: Date())
     let line = "[\(timestamp)] \(message())\n"
-    if let data = line.data(using: .utf8),
-       let handle = try? FileHandle(forWritingTo: debugLogURL)
-    {
-        handle.seekToEndOfFile()
-        handle.write(data)
-        try? handle.close()
-    } else {
-        // First write or file doesn't exist
-        try? line.write(to: debugLogURL, atomically: false, encoding: .utf8)
+    do {
+        try handle.write(contentsOf: Data(line.utf8))
+    } catch {
+        socketDebugLog.withLock { current in
+            if current === handle { current = nil }
+        }
+        log.warning("Socket debug log write failed. Disabling file diagnostics.")
     }
 }
 

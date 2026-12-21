@@ -317,16 +317,16 @@ package struct WorkspaceSearchCatalogEntry: Identifiable, Equatable, Hashable {
 }
 
 /// Opaque ARC lease keeping immutable catalog generations alive for snapshot readers.
-package final class WorkspaceSearchCatalogGenerationLease: @unchecked Sendable {
-    private let retainedObjects: [AnyObject]
+package final class WorkspaceSearchCatalogGenerationLease: Sendable {
+    private let retainedGenerations: [WorkspaceFileContextStore.RootCatalogShard]
 
-    package init(retaining retainedObjects: [AnyObject]) {
-        self.retainedObjects = retainedObjects
+    init(retaining retainedGenerations: [WorkspaceFileContextStore.RootCatalogShard]) {
+        self.retainedGenerations = retainedGenerations
     }
 
     #if DEBUG
         fileprivate var retainedIdentitiesForTesting: [ObjectIdentifier] {
-            retainedObjects.map(ObjectIdentifier.init)
+            retainedGenerations.map(ObjectIdentifier.init)
         }
     #endif
 }
