@@ -56,6 +56,27 @@ final class ACPRuntimePoliciesTests: XCTestCase {
         }
     }
 
+    func testConfigurationChecksResumeOnCallingActor() async throws {
+        actor Owner {
+            private var checks = 0
+
+            func run() async throws -> Int {
+                let completed = try await ACPExecutionPolicy.performConfigurationSequenceIfCurrent(
+                    isCurrent: {
+                        self.preconditionIsolated()
+                        self.checks += 1
+                        return true
+                    },
+                    operations: [{ await Task.yield() }]
+                )
+                XCTAssertTrue(completed)
+                return checks
+            }
+        }
+        let checks = try await Owner().run()
+        XCTAssertEqual(checks, 2)
+    }
+
     @MainActor
     func testPerformConfigurationSequenceStopsOnStaleOrInterrupt() async throws {
         var current = true

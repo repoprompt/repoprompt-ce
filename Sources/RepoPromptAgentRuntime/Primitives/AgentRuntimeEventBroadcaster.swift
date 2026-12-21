@@ -1,19 +1,18 @@
 import Foundation
-import os
 
-/// RAII subscription handle that automatically cancels on `deinit`.
-package final class AgentRuntimeSubscription: @unchecked Sendable {
-    private let cancelAction: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+/// The owner may cancel explicitly or release its subscription. Run teardown at most once.
+package final class AgentRuntimeSubscription {
+    private let lock = NSLock()
+    private var cancelAction: (() -> Void)?
 
-    package init(_ cancel: @escaping @Sendable () -> Void) {
-        cancelAction = OSAllocatedUnfairLock(initialState: cancel)
+    init(_ cancel: @escaping () -> Void) {
+        cancelAction = cancel
     }
 
     package func cancel() {
-        let action = cancelAction.withLock { state -> (@Sendable () -> Void)? in
-            let current = state
-            state = nil
-            return current
+        let action = lock.withLock {
+            defer { cancelAction = nil }
+            return cancelAction
         }
         action?()
     }
@@ -23,32 +22,37 @@ package final class AgentRuntimeSubscription: @unchecked Sendable {
     }
 }
 
-/// Lock-backed synchronous event broadcaster preserving observer registration order.
-package final class AgentRuntimeEventBroadcaster<Value>: @unchecked Sendable {
-    private struct ObserverBox: @unchecked Sendable {
-        let id: UUID
-        let receive: (Value) -> Void
-    }
+/// The runtime owner emits synchronously on its own actor. Teardown can happen on
+/// release, so protect registration and removal without making callbacks Sendable.
+final class AgentRuntimeEventBroadcaster<Value> {
+    private let lock = NSLock()
+    private var order: [UUID] = []
+    private var observers: [UUID: (Value) -> Void] = [:]
 
-    private let observers = OSAllocatedUnfairLock<[ObserverBox]>(initialState: [])
-
-    package init() {}
-
-    package func observe(_ receive: @escaping (Value) -> Void) -> AgentRuntimeSubscription {
+    func observe(_ receive: @escaping (Value) -> Void) -> AgentRuntimeSubscription {
         let id = UUID()
-        let box = ObserverBox(id: id, receive: receive)
-        observers.withLock { $0.append(box) }
-        return AgentRuntimeSubscription { [weak self] in
-            self?.observers.withLock { list in
-                list.removeAll { $0.id == id }
-            }
+        lock.withLock {
+            order.append(id)
+            observers[id] = receive
         }
+        return AgentRuntimeSubscription { [weak self] in self?.remove(id) }
     }
 
-    package func send(_ value: Value) {
-        let snapshot = observers.withLock { $0 }
-        for observer in snapshot {
-            observer.receive(value)
+    private func remove(_ id: UUID) {
+        let removed = lock.withLock {
+            order.removeAll { $0 == id }
+            return observers.removeValue(forKey: id)
+        }
+        // A captured subscription can re-enter removal when this callback is released.
+        withExtendedLifetime(removed) {}
+    }
+
+    func send(_ value: Value) {
+        // Defer new observers to the next event and honor cancellation by earlier observers.
+        let ids = lock.withLock { order }
+        for id in ids {
+            let receive = lock.withLock { observers[id] }
+            receive?(value)
         }
     }
 }

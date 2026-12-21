@@ -155,8 +155,13 @@ public struct AppProfileLocations: Sendable {
 
     private static func releaseCustomRoots() -> [URL] {
         ["com.pvncher.repoprompt.ce", "com.repoprompt.ce"].compactMap { domain in
-            guard let path = CFPreferencesCopyAppValue("GlobalCustomStorageURL" as CFString, domain as CFString) as? String,
-                  !path.isEmpty else { return nil }
+            // Protect the persisted release domain itself. An effective preference
+            // lookup could substitute a global or managed value for its saved path.
+            let storedPath = CFPreferencesCopyValue(
+                "GlobalCustomStorageURL" as CFString, domain as CFString,
+                kCFPreferencesCurrentUser, kCFPreferencesAnyHost
+            )
+            guard let path = storedPath as? String, !path.isEmpty else { return nil }
             return URL(fileURLWithPath: path, isDirectory: true)
         }
     }

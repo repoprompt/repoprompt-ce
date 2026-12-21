@@ -73,13 +73,6 @@ extension FileSystemService {
 
     // MARK: - Public watchers API
 
-    /// Subscribes to ordered publications whenever changes or watcher progress are detected.
-    package nonisolated func subscribeToChanges(
-        _ handler: @escaping @Sendable (FileSystemDeltaPublication) -> Void
-    ) -> FileSystemChangeSubscription {
-        changeBroadcaster.subscribe(handler)
-    }
-
     /// Request to stop watching for changes. This tears down the FSEvent stream.
     public func stopWatchingForChanges() {
         stopFSEventStream()

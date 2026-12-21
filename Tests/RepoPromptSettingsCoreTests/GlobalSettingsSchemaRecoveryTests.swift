@@ -3,6 +3,16 @@ import Foundation
 import XCTest
 
 final class GlobalSettingsSchemaRecoveryTests: XCTestCase {
+    #if DEBUG
+        func testTestRunnerPathsWithoutXCTestEnvironmentRemainIsolated() {
+            XCTAssertTrue(SettingsProcessEnvironment.isTestRunner(executablePath: "/usr/bin/xctest"))
+            XCTAssertTrue(SettingsProcessEnvironment.isTestRunner(executablePath: "/tmp/Standalone.xctest"))
+            XCTAssertTrue(SettingsProcessEnvironment.isTestRunner(executablePath: "/tmp/Core.xctest/Contents/MacOS/Core"))
+            XCTAssertFalse(SettingsProcessEnvironment.isTestRunner(executablePath: "/tmp/RepoPrompt.app/Contents/MacOS/RepoPrompt"))
+            XCTAssertFalse(SettingsProcessEnvironment.isTestRunner(executablePath: nil))
+        }
+    #endif
+
     @MainActor
     func testDefaultSettingsStoreInUnitTestsUsesAnIsolatedDirectory() {
         XCTAssertTrue(SettingsProcessEnvironment.isUnitTestProcess)

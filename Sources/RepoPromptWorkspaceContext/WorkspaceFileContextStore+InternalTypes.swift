@@ -1312,7 +1312,7 @@ extension WorkspaceFileContextStore {
         let language: LanguageType
     }
 
-    final class RootCatalogShard: WorkspaceSearchCatalogRetainedGeneration, @unchecked Sendable {
+    final class RootCatalogShard: @unchecked Sendable {
         let key: RootCatalogShardKey
         let root: WorkspaceRootRecord
         let files: [WorkspaceFileRecord]

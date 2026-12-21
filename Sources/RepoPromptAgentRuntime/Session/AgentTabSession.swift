@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -674,11 +673,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         .eraseToAnyPublisher()
     }
 
-    private struct UncheckedCancellableBox: @unchecked Sendable {
-        var cancellable: AnyCancellable?
-    }
-
-    package func notifyObjectWillChange() {
+    func notifyObjectWillChange() {
         objectWillChange.send()
     }
 
@@ -694,15 +689,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             monitorReadinessChangePublisher
                 .sink { _ in handler() }
         }
-        let locked = OSAllocatedUnfairLock(initialState: UncheckedCancellableBox(cancellable: cancellable))
-        return AgentRuntimeSubscription {
-            let current = locked.withLock { state -> UncheckedCancellableBox in
-                let box = state
-                state.cancellable = nil
-                return box
-            }
-            current.cancellable?.cancel()
-        }
+        return AgentRuntimeSubscription { cancellable.cancel() }
     }
 
     /// Every oversight-subsystem value this exact incarnation owns: durable Auto-wake selection, the

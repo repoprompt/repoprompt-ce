@@ -908,13 +908,17 @@ package struct AgentSessionLinkDecoratedProviderText {
 /// rule an observer that never completes a turn could retain one rendered fragment per attempt.
 ///
 /// Nothing here is persisted: links do not survive a restart, so neither may an owed supplement.
-package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendable {
+/// The owning execution runtime confines this synchronous, non-Sendable store.
+/// Rendering and decoration may call back into the same runtime.
+package final class AgentSessionLinkOutboundPromptClaimStore {
     /// Hard per-observer ceiling on unaccepted claims. Eviction is oldest-first: a claim that has sat
     /// unaccepted through this many later dispatches is not coming back, and the current dispatch's
     /// claim is always the one worth keeping.
     package static let pendingClaimsPerObserverLimit = 16
 
     private struct ObserverState {
+        /// A nested write or a lost binding invalidates a partially rendered claim.
+        var activeComposition: UUID?
         var pending: [AgentSessionLinkPromptDispatchID: AgentSessionLinkOutboundPromptClaim] = [:]
         /// Insertion order of `pending`, oldest first, so the bound evicts deterministically.
         var pendingOrder: [AgentSessionLinkPromptDispatchID] = []
@@ -1146,7 +1150,6 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
         }
     }
 
-    private let lock = NSLock()
     private var states: [UUID: ObserverState] = [:]
 
     package init() {}
@@ -1205,10 +1208,16 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
         // Fail closed on a mismatched pairing rather than filing one incarnation's claim under
         // another session's state.
         guard epoch.endpoint.sessionID == observerSessionID else { return refused }
-        lock.lock()
-        defer { lock.unlock() }
+        let composition = UUID()
         var state = states[observerSessionID] ?? ObserverState()
-        defer { states[observerSessionID] = state }
+        state.activeComposition = composition
+        states[observerSessionID] = state
+        defer {
+            if states[observerSessionID]?.activeComposition == composition {
+                state.activeComposition = nil
+                states[observerSessionID] = state
+            }
+        }
 
         state.rebase(to: epoch)
         // Every pending claim rendered against a superseded revision is terminal by construction, so
@@ -1293,6 +1302,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
                 providerContext: epoch.providerContext,
                 requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
             ))
+            guard states[observerSessionID]?.activeComposition == composition else { return refused }
             state.renderedFingerprint = fingerprint
             state.renderedResult = rendered
         }
@@ -1380,6 +1390,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
             claim.managedMetadataRequirements = offered.filter { seen.insert($0).inserted }
         }
         claim.localInput = decorateLocalInputs(rendered)
+        guard states[observerSessionID]?.activeComposition == composition else { return refused }
         state.setPending(claim)
         // Recorded at hand-off, not at dispatch: the store never learns whether the caller's transport
         // succeeded, so this is the only point where the possibility is knowable at all.
@@ -1388,17 +1399,13 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
     }
 
     package func isPending(_ claim: AgentSessionLinkOutboundPromptClaim) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[claim.observerSessionID]?.pending[claim.dispatchID] == claim
+        states[claim.observerSessionID]?.pending[claim.dispatchID] == claim
     }
 
     /// A refused write has no acceptance revision. Only its original pending baseline is eligible.
     package func canRetryPendingClaim(_ claim: AgentSessionLinkOutboundPromptClaim, context: AgentSessionLinkPromptContext) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
         guard let state = states[claim.observerSessionID], state.epochIdentity == context.epoch,
-              state.epochToken == claim.epochToken, state.pending[claim.dispatchID] == claim,
+              state.epochToken == claim.epochToken, isPending(claim),
               context.inventory.observerSessionID == claim.observerSessionID else { return false }
         if let membership = claim.membership,
            membership.linkSetRevision != context.inventory.linkSetRevision || membership.hasLinks != !context.inventory.isEmpty
@@ -1455,8 +1462,6 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
     ) -> Bool {
         let observerSessionID = inventory.observerSessionID
         let hasLinks = !inventory.isEmpty
-        lock.lock()
-        defer { lock.unlock() }
         guard epoch.endpoint.sessionID == observerSessionID,
               claim.observerSessionID == observerSessionID,
               claim.dispatchID == dispatchID,
@@ -1572,10 +1577,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
     /// incarnation's pending claim under the same ID — silently re-rendering a fragment that was
     /// already reserved, or dropping one that a retry was about to reuse.
     package func abandon(_ claim: AgentSessionLinkOutboundPromptClaim) {
-        lock.lock()
-        defer { lock.unlock() }
         guard var state = states[claim.observerSessionID] else { return }
-        guard state.epochToken == claim.epochToken else { return }
+        guard state.pending[claim.dispatchID] == claim else { return }
+        state.activeComposition = nil
         state.removePending(claim.dispatchID)
         states[claim.observerSessionID] = state
     }
@@ -1596,11 +1600,14 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
     /// is what bounds the table: a dispatch that failed, was superseded, or was requeued under a
     /// different logical ID leaves a claim behind, and nothing else would ever collect it.
     package func accept(_ claim: AgentSessionLinkOutboundPromptClaim) {
-        lock.lock()
-        defer { lock.unlock() }
         guard var state = states[claim.observerSessionID] else { return }
         guard state.epochToken == claim.epochToken else { return }
-        state.removePending(claim.dispatchID)
+        state.activeComposition = nil
+        // A delayed provider receipt can settle an older revision while a replacement
+        // under the same dispatch ID is still owed.
+        if state.pending[claim.dispatchID] == claim {
+            state.removePending(claim.dispatchID)
+        }
         // The guidance the model was physically handed. Monotone, and advanced only for a batch that
         // actually reached the provider, so a failed or budget-omitted render leaves the full block
         // owed. Two claims rendered before the first acceptance may both carry it — harmless
@@ -1653,12 +1660,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
         }
         state.lastAcceptedRevision = membership.linkSetRevision
         state.lastAcceptedHadLinks = membership.hasLinks
-        // A confirmed inventory pins the exposure at its own revision. The closing-notice half of
-        // this rule ran above, before the gate, because it must also apply to an acknowledgement
-        // that moves nothing else.
-        if membership.hasLinks {
-            state.possiblyDeliveredLinkRevision = membership.linkSetRevision
-        }
+        // A late acknowledgement cannot erase a newer inventory handed to the provider.
+        state.recordPossibleDelivery(of: claim)
         // Retires every other pending claim at or below the acknowledged revision, including the
         // superseded inventory claims of a same-revision eligibility loss. Passive-only claims carry
         // no membership revision and are deliberately left alone: their dispatches are still live.
@@ -1690,16 +1693,16 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
     /// Pending claims are deliberately left alone. They belong to dispatches that are still live and
     /// will be acknowledged or abandoned on their own terms.
     package func invalidateAcknowledgedContext(observerSessionID: UUID) {
-        lock.lock()
-        defer { lock.unlock() }
         guard var state = states[observerSessionID] else { return }
-        guard state.lastAcceptedRevision != nil
+        guard state.activeComposition != nil
+            || state.lastAcceptedRevision != nil
             || state.possiblyDeliveredLinkRevision != nil
             || state.lastAcceptedInventoryGuidanceRevision != nil
             || state.lastAcceptedLaneGuidanceRevision != nil
         else {
             return
         }
+        state.activeComposition = nil
         state.lastAcceptedRevision = nil
         state.lastAcceptedHadLinks = false
         state.lastAcceptedInventoryGuidanceRevision = nil
@@ -1715,14 +1718,10 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
     /// still in flight for the forgotten incarnation can never match the state a later incarnation
     /// of the same session UUID creates.
     package func forget(observerSessionID: UUID) {
-        lock.lock()
-        defer { lock.unlock() }
         states.removeValue(forKey: observerSessionID)
     }
 
     package func retainOnly(observerSessionIDs: Set<UUID>) {
-        lock.lock()
-        defer { lock.unlock() }
         for sessionID in states.keys where !observerSessionIDs.contains(sessionID) {
             states.removeValue(forKey: sessionID)
         }
@@ -1737,9 +1736,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
         dispatchID: AgentSessionLinkPromptDispatchID,
         observerSessionID: UUID
     ) -> AgentSessionLinkOutboundPromptClaim? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID]?.pending[dispatchID]
+        states[observerSessionID]?.pending[dispatchID]
     }
 
     // MARK: Test support
@@ -1752,51 +1749,35 @@ package final class AgentSessionLinkOutboundPromptClaimStore: @unchecked Sendabl
     }
 
     package func test_lastAcceptedLaneGuidanceRevision(observerSessionID: UUID) -> UInt64? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID]?.lastAcceptedLaneGuidanceRevision
+        states[observerSessionID]?.lastAcceptedLaneGuidanceRevision
     }
 
     package func test_lastAcceptedRevision(observerSessionID: UUID) -> UInt64? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID]?.lastAcceptedRevision
+        states[observerSessionID]?.lastAcceptedRevision
     }
 
     package func test_lastAcceptedInventoryGuidanceRevision(observerSessionID: UUID) -> UInt64? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID]?.lastAcceptedInventoryGuidanceRevision
+        states[observerSessionID]?.lastAcceptedInventoryGuidanceRevision
     }
 
     package func test_lastAcceptedHadLinks(observerSessionID: UUID) -> Bool? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID]?.lastAcceptedHadLinks
+        states[observerSessionID]?.lastAcceptedHadLinks
     }
 
     package func test_possiblyDeliveredLinkRevision(observerSessionID: UUID) -> UInt64? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID]?.possiblyDeliveredLinkRevision
+        states[observerSessionID]?.possiblyDeliveredLinkRevision
     }
 
     package func test_pendingClaimCount(observerSessionID: UUID) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID]?.pending.count ?? 0
+        states[observerSessionID]?.pending.count ?? 0
     }
 
     package func test_epochToken(observerSessionID: UUID) -> AgentSessionLinkPromptEpochToken? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID]?.epochToken
+        states[observerSessionID]?.epochToken
     }
 
     package func test_hasState(observerSessionID: UUID) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[observerSessionID] != nil
+        states[observerSessionID] != nil
     }
 }
 

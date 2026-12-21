@@ -223,9 +223,8 @@ extension WorkspaceFileContextStore {
         }
         // An uncached fallback retains its returned records and path index by value.
         // Only published generations participate in the shard lease and retention cap.
-        let leasedShards: [any WorkspaceSearchCatalogRetainedGeneration] = shards.compactMap { shard in
-            guard publishedRootCatalogShardsByRootID[shard.key.rootID] === shard else { return nil }
-            return shard
+        let leasedShards = shards.filter { shard in
+            publishedRootCatalogShardsByRootID[shard.key.rootID] === shard
         }
         return WorkspaceSearchCatalogSnapshot(
             generation: generation,
