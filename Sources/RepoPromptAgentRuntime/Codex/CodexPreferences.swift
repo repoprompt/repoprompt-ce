@@ -65,6 +65,11 @@ package enum CodexDebugLogging {
     }
 
     package static func installProvider(_ provider: @escaping @Sendable () -> Bool) {
-        providerLock.withLock { $0 = provider }
+        let previous = providerLock.withLock { current in
+            defer { current = provider }
+            return current
+        }
+        // Release captures outside the lock in case their teardown reads this preference.
+        withExtendedLifetime(previous) {}
     }
 }

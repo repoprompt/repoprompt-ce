@@ -1026,10 +1026,8 @@ package extension HistoryMCPToolService {
         return max(1, min(intValue, maxValue))
     }
 
-    /// Resolve `idle_threshold_minutes` to a validated threshold. Omitted/null uses
-    /// `AgentSessionMetadataRecord.defaultIdleThresholdMinutes`; out-of-range or
-    /// non-integer values throw a validation error (no clamping). Callers map the thrown
-    /// error to an error reply.
+    /// An omitted `idle_threshold_minutes` uses the caller's configured default.
+    /// Reject malformed or out-of-range explicit arguments, including null.
     static func resolveIdleThreshold(
         _ value: HistoryToolArgumentValue?,
         defaultThreshold rawDefault: Int = AgentSessionMetadataRecord.defaultIdleThresholdMinutes

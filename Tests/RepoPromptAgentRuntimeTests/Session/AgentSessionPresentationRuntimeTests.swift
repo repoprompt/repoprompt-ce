@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 @testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -64,6 +63,53 @@ final class TestAgentSessionPresenter: AgentSessionPresenter {
 
 @MainActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
+    func testTranscriptDeliverySkipsCancelledReaderAndDefersNewReader() {
+        let presentation = AgentSessionPresentationRuntime()
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        var deliveries: [String] = []
+        var later: AgentRuntimeSubscription?
+        var replacement: AgentRuntimeSubscription?
+        let first = presentation.observeTranscriptChanges(for: session) {
+            deliveries.append("first")
+            later?.cancel()
+            if replacement == nil {
+                replacement = presentation.observeTranscriptChanges(for: session) {
+                    deliveries.append("replacement")
+                }
+            }
+        }
+        defer {
+            first.cancel()
+            later?.cancel()
+            replacement?.cancel()
+        }
+        later = presentation.observeTranscriptChanges(for: session) { deliveries.append("cancelled") }
+
+        presentation.transcriptSnapshotChanged(session)
+        XCTAssertEqual(deliveries, ["first"])
+        presentation.notifyTranscriptReaders()
+        XCTAssertEqual(deliveries, ["first", "first", "replacement"])
+        first.cancel()
+        presentation.transcriptSnapshotChanged(session)
+        XCTAssertEqual(deliveries, ["first", "first", "replacement", "replacement"])
+    }
+
+    func testCancellingObserverReleasesCapturedSubscriptionOutsideLock() {
+        let source = AgentRuntimeEventBroadcaster<Int>()
+        var deliveries: [Int] = []
+        func makeOuter() -> AgentRuntimeSubscription {
+            let inner = source.observe { deliveries.append($0) }
+            return source.observe { [inner] _ in withExtendedLifetime(inner) {} }
+        }
+
+        let outer = makeOuter()
+        source.send(1)
+        outer.cancel()
+        outer.cancel()
+        source.send(2)
+        XCTAssertEqual(deliveries, [1])
+    }
+
     func testDroppingPopulatedScopeInvalidatesWriterCensus() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         var scope: AgentSessionRuntimeStore.Scope? = store.makeScope()

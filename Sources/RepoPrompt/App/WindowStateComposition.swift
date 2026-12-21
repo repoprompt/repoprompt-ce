@@ -398,9 +398,9 @@ enum WindowStateCompositionFactory {
         domainWorkspacePresentationBridge?.start()
         let selectionCoordinator = WorkspaceSelectionCoordinator(
             workspaceManager: workspaceManager,
-            store: workspaceFileContextStore
+            store: workspaceFileContextStore,
+            onChange: workspaceFilesViewModel.selectionChanges.receive
         )
-        workspaceFilesViewModel.attachSelectionCoordinator(selectionCoordinator)
         workspaceManager.attachSelectionCoordinator(selectionCoordinator)
         promptManager.attachSelectionCoordinator(selectionCoordinator)
 

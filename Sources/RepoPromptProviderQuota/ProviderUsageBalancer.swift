@@ -23,35 +23,31 @@ package struct ProviderUsageModelOption: Equatable {
 
 /// Attributed memory cache over `ProviderUsageBalancePolicy`. No provider IO, timer, or external disclosure.
 package final class ProviderUsageBalancer: Sendable {
-    private struct State {
-        var snapshots: [String: ProviderQuotaSnapshot] = [:]
-        var onRoutingActivity: (@Sendable () -> Void)?
-    }
+    private let readings = OSAllocatedUnfairLock(initialState: [String: ProviderQuotaSnapshot]())
 
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    /// Invoked only when a balanceable peer exists, so callers can schedule a bounded refresh.
-    package var onRoutingActivity: (@Sendable () -> Void)? {
-        get { state.withLock(\.onRoutingActivity) }
-        set { state.withLock { $0.onRoutingActivity = newValue } }
+    /// The caller may synchronously discard readings for an old account. Reconcile outside
+    /// the lock, then take one consistent snapshot for the whole routing decision.
+    private func reconciledSnapshots(_ onRoutingActivity: () -> Void) -> [String: ProviderQuotaSnapshot] {
+        onRoutingActivity()
+        return readings.withLock { $0 }
     }
 
     package init() {}
 
     @discardableResult
     package func update(_ snapshot: ProviderQuotaSnapshot?, provider: String) -> Bool {
-        state.withLock { state in
-            guard state.snapshots[provider] != snapshot else { return false }
-            state.snapshots[provider] = snapshot
+        readings.withLock { snapshots in
+            guard snapshots[provider] != snapshot else { return false }
+            snapshots[provider] = snapshot
             return true
         }
     }
 
     @discardableResult
     package func clear() -> Bool {
-        state.withLock { state in
-            guard !state.snapshots.isEmpty else { return false }
-            state.snapshots.removeAll()
+        readings.withLock { snapshots in
+            guard !snapshots.isEmpty else { return false }
+            snapshots.removeAll()
             return true
         }
     }
@@ -62,15 +58,14 @@ package final class ProviderUsageBalancer: Sendable {
         selected: ProviderUsageModelOption,
         options: [ProviderUsageModelOption],
         strategy: ProviderUsageBalancePolicy.Strategy,
-        now: Date = Date()
+        now: Date = Date(),
+        onRoutingActivity: () -> Void = {}
     ) -> Int? {
         guard let peerClass = selected.peerClass,
               let index = options.firstIndex(where: {
                   $0.peerClass == peerClass && $0.provider != selected.provider && !$0.isPaidFast
               }) else { return nil }
-        let (snapshots, onActivity) = state.withLock { ($0.snapshots, $0.onRoutingActivity) }
-        // Only a balanceable decision justifies refreshing usage readings.
-        onActivity?()
+        let snapshots = reconciledSnapshots(onRoutingActivity)
         let preferPeer = ProviderUsageBalancePolicy.preferPeer(
             base: Self.reading(for: selected, snapshots: snapshots, now: now),
             peer: Self.reading(for: options[index], snapshots: snapshots, now: now),
@@ -85,15 +80,15 @@ package final class ProviderUsageBalancer: Sendable {
     package func usageOverride(
         options: [ProviderUsageModelOption],
         thresholds: ProviderUsageBalancePolicy.OverrideThresholds = .standard,
-        now: Date = Date()
+        now: Date = Date(),
+        onRoutingActivity: () -> Void = {}
     ) -> (provider: String, reason: ProviderUsageBalancePolicy.OverrideReason, indices: [Int])? {
         var providers: [String] = []
         for option in options where option.peerClass != nil && !providers.contains(option.provider) {
             providers.append(option.provider)
         }
         guard providers.count >= 2 else { return nil }
-        let (snapshots, onActivity) = state.withLock { ($0.snapshots, $0.onRoutingActivity) }
-        onActivity?()
+        let snapshots = reconciledSnapshots(onRoutingActivity)
         let readings = providers.map { ProviderUsageBalancePolicy.reading(snapshots[$0], now: now) }
         for (index, provider) in providers.enumerated() {
             // Dominance must hold against every other provider, not just one of them.

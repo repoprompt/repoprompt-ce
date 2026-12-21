@@ -884,7 +884,7 @@ final class ACPIntegratedAgentModeRunner {
                 oracle?.decorating(outbound) ?? outbound, request: runRequest,
                 writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes, steeringActivePrompt: steersWithoutCancel,
                 replacementToken: replacementToken,
-                acknowledgeBeforeTerminal: acknowledge.map { fn in { @MainActor in fn() } }
+                acknowledgeBeforeTerminal: acknowledge
             )
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)

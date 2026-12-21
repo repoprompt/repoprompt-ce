@@ -676,6 +676,42 @@ final class ACPPermissionIdentityTests: XCTestCase {
         }
     }
 
+    func testCancelledOverseerResponseLeavesApprovalPendingAfterAuthorization() async throws {
+        let fixture = try await makeFixture(scenario: "typed")
+        let gate = AuthorizationGate()
+        let watchdog = watchdog(for: fixture, gate: gate)
+        defer { watchdog.cancel() }
+        var events = await fixture.controller.events.makeAsyncIterator()
+        let prompt = Task { try await fixture.controller.prompt(AgentMessage(userMessage: "Run"), request: fixture.request) }
+        do {
+            let first = try await nextApproval(&events)
+            let second = try await nextApproval(&events)
+            let response = Task {
+                await fixture.controller.respondToPermissionRequestForOverseer(id: first.requestID.displayValue, decision: .accept) {
+                    await gate.hold()
+                }
+            }
+            await gate.waitForEntry()
+            response.cancel()
+            gate.release()
+            let result = await response.value
+            XCTAssertEqual(result, .notSubmitted)
+            let retry = await fixture.controller.respondToPermissionRequestForOverseer(
+                id: first.requestID.displayValue, decision: .cancel, authorize: { true }
+            )
+            XCTAssertEqual(retry, .submitted)
+            await fixture.controller.respondToPermissionRequest(id: second.requestID.displayValue, decision: .decline)
+            try await prompt.value
+            let responses = try fixture.responses()
+            XCTAssertEqual(responses.map { outcome($0) }, ["cancelled", "selected"])
+            await fixture.controller.shutdown()
+        } catch {
+            gate.release()
+            await fixture.controller.shutdown()
+            throw error
+        }
+    }
+
     func testDuplicateDuringAuthorizationInvalidatesPendingApproval() async throws {
         let fixture = try await makeFixture(scenario: "duplicate")
         var events = await fixture.controller.events.makeAsyncIterator()
