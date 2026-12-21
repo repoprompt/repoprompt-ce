@@ -361,7 +361,7 @@ class WindowStatesManager: ObservableObject {
         configureRestoreCoordinator()
 
         if touchesProcessWideState {
-            let settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] in
+            let settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] _ in
                 RunLoop.main.perform {
                     MainActor.assumeIsolated {
                         guard let self, !self.isTerminating else { return }

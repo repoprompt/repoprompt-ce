@@ -1420,10 +1420,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.handleModelRouterRuntimeChanged() }
             .store(in: &cancellables)
-        let routerSettingsObservation = modelRouterSettingsStore.observeChanges { [weak self] in
+        let routerSettingsObservation = modelRouterSettingsStore.observeChanges { [weak self] _ in
             Task { @MainActor [weak self] in
                 await Task.yield()
-                self?.syncAllActiveUIState()
+                guard let self, !hasPreparedForWindowClose, !hasDetachedClosingPresentation else { return }
+                syncAllActiveUIState()
             }
         }
         AnyCancellable { routerSettingsObservation.cancel() }.store(in: &cancellables)

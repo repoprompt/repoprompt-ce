@@ -53,7 +53,7 @@ final class CommandCenterMenuItem: ObservableObject {
             let updated = currentTitle()
             if self?.title != updated { self?.title = updated }
         }
-        settingsObservation = settings.observeChanges {
+        settingsObservation = settings.observeChanges { _ in
             RunLoop.main.perform { MainActor.assumeIsolated { refresh() } }
         }
         displayObservation = display.objectWillChange

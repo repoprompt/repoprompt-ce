@@ -427,10 +427,7 @@ extension GlobalSettingsStore {
     #endif
 
     func setTelemetryEnabled(_ enabled: Bool, commit: Bool = true) {
-        defaults.set(enabled, forKey: Self.telemetryEnabledDefaultsKey)
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.enabled = enabled
-        }
+        setTelemetryPreference(enabled, commit: commit)
         if enabled {
             SentryTelemetryBootstrap.start()
         } else {

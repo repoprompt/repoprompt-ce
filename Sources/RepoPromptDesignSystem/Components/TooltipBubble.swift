@@ -115,12 +115,8 @@ private struct HoverTooltipModifier: ViewModifier {
             .onDisappear {
                 rt.cleanup(resetContext: true)
             }
-            .task {
-                for await _ in GlobalSettingsStore.shared.changesStream() {
-                    if !GlobalSettingsStore.shared.showTooltips() {
-                        rt.cleanup()
-                    }
-                }
+            .onChange(of: showTooltips) { _, enabled in
+                if !enabled { rt.cleanup() }
             }
     }
 }

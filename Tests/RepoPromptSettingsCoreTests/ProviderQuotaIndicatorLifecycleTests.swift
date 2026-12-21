@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 @testable import RepoPromptProviderQuota
 @testable import RepoPromptSettingsCore
 import XCTest
@@ -12,6 +13,37 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_700_000_000)
 
     // MARK: - Sticky display
+
+    func testPillObservesRoundedChangesIndependentlyOfUsageDetails() async {
+        let clock = MutableClock(start)
+        let source = ScriptedSource()
+        let store = makeStore(source: source, clock: clock)
+        let indicator = ProviderQuotaIndicatorStore(store: store)
+        let changes = IndicatorChanges(indicator)
+        let surfaceID = UUID()
+        indicator.activate(surfaceID: surfaceID)
+        defer { indicator.deactivate(surfaceID: surfaceID) }
+
+        await source.emit(.loaded(fiveHourSnapshot(used: 42, observedAt: start, resetsAt: nil)))
+        let shown = await waitUntil { indicator.state?.usedPercent == 42 }
+        XCTAssertTrue(shown)
+        XCTAssertEqual(changes.previousStates, [nil])
+
+        // Wait for the detailed projection to consume 42.2 before checking the rounded pill.
+        let fractional = fiveHourSnapshot(used: 42.2, observedAt: start, resetsAt: nil)
+        let details = ProviderQuotaPresenter.viewState(for: .loaded(fractional), now: start)
+        XCTAssertNotEqual(store.state, details)
+        await source.emit(.loaded(fractional))
+        let updated = await waitUntil { store.state == details }
+        XCTAssertTrue(updated)
+        XCTAssertEqual(indicator.state?.usedPercent, 42)
+        XCTAssertEqual(changes.previousStates, [nil])
+
+        await source.emit(.loaded(fiveHourSnapshot(used: 55, observedAt: start, resetsAt: nil)))
+        let changed = await waitUntil { indicator.state?.usedPercent == 55 }
+        XCTAssertTrue(changed)
+        XCTAssertEqual(changes.previousStates.map { $0?.usedPercent }, [nil, 42])
+    }
 
     func testIndicatorStaysVisibleAndStaleMarkedPastTheStaleHorizon() async {
         let clock = MutableClock(start)
@@ -267,21 +299,18 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         let shown = await waitUntil { store.indicatorState != nil }
         XCTAssertTrue(shown)
 
-        var publications: [ProviderQuotaIndicatorState?] = []
-        store.test_onIndicatorStateDidChange = { publications.append($0) }
-        defer { store.test_onIndicatorStateDidChange = nil }
-
+        let changes = IndicatorChanges(ProviderQuotaIndicatorStore(store: store))
         await reader.setPercent(55)
         clock.advance(by: 2 * 3600)
         store.revalidateFreshness()
         let refreshed = await waitUntil {
-            store.indicatorState?.usedPercent == 55 && store.indicatorState?.isUpdating == false
+            !store.isAutomaticRefreshPending && store.indicatorState?.usedPercent == 55 && store.indicatorState?.isUpdating == false
         }
 
         XCTAssertTrue(refreshed, "the stale reading is replaced in place")
         XCTAssertEqual(store.indicatorState?.freshness, .fresh, "a successful refresh clears stale")
-        XCTAssertFalse(publications.contains { $0 == nil }, "the pill never disappears during a refresh cycle")
-        await settleAutomaticRefresh(store)
+        XCTAssertTrue(changes.previousStates.contains { $0?.isUpdating == true })
+        XCTAssertFalse(changes.previousStates.contains(nil), "the pill never disappears during a refresh cycle")
         store.deactivate()
         await service.shutdown()
     }
@@ -365,6 +394,33 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// Record the state before each mutation. A transient nil is visible on the next
+    /// change even if the entire refresh happens in a single turn of the main actor.
+    @MainActor
+    private final class IndicatorChanges {
+        private let indicator: ProviderQuotaIndicatorStore
+        private(set) var previousStates: [ProviderQuotaIndicatorState?] = []
+
+        init(_ indicator: ProviderQuotaIndicatorStore) {
+            self.indicator = indicator
+            observe()
+        }
+
+        private func observe() {
+            withObservationTracking {
+                _ = indicator.state
+            } onChange: { [weak self] in
+                // Observation calls willSet synchronously on the store's main actor.
+                // Re-arm here so a task hop cannot coalesce consecutive changes.
+                MainActor.assumeIsolated {
+                    guard let recorder = self else { return }
+                    recorder.previousStates.append(recorder.indicator.state)
+                    recorder.observe()
+                }
+            }
+        }
+    }
 
     private func sdkSnapshot(utilization: Double, observedAt: Date, profile: String) throws -> ProviderQuotaSnapshot {
         let delta = try XCTUnwrap(ClaudeProviderQuotaMapper.delta(

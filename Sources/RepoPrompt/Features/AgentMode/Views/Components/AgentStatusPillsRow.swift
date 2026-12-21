@@ -7,7 +7,10 @@ import SwiftUI
 
 struct AgentStatusPillsRow: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @State private var shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons
+    private var shownButtons: Set<OptionalToolbarButton> {
+        GlobalSettingsStore.shared.shownOptionalToolbarButtons
+    }
+
     let agentModeVM: AgentModeViewModel?
     let statusPillsUI: AgentStatusPillsUIStore
     let computerUse: AgentComputerUseComposerProps
@@ -80,13 +83,6 @@ struct AgentStatusPillsRow: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: snapshot.selectedWorkflow?.id)
-        .onAppear { shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons }
-        .task {
-            shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons
-            for await shown in GlobalSettingsStore.shared.optionalToolbarButtonChangesStream() {
-                shownButtons = shown
-            }
-        }
     }
 
     private var leadingPills: some View {

@@ -160,7 +160,7 @@ final class RouterSettingsViewModel: ObservableObject {
         lastObservedAutoEffortConfiguration = initialAutoEffortConfiguration
         lastObservedAutoWorkflowConfiguration = settingsStore.autoWorkflowConfiguration()
         lastForwardedReadinessByID = runtime.decisionServiceReadinessByID
-        let settingsObservation = settingsStore.observeChanges { [weak self] in
+        let settingsObservation = settingsStore.observeChanges { [weak self] _ in
             RunLoop.main.perform { MainActor.assumeIsolated { self?.settingsStoreDidChange() } }
         }
         AnyCancellable { settingsObservation.cancel() }.store(in: &cancellables)

@@ -54,7 +54,7 @@ final class DeferredAgentModelsProfileSaveTests: XCTestCase {
         let initialBytes = try Data(contentsOf: url)
         rejectWrites.withLock { $0 = true }
         let failed = expectation(description: "deferred failure reached the main actor")
-        let observation = store.observeChanges {
+        let observation = store.observeChanges { _ in
             if store.persistenceBlockReason == .saveFailed {
                 failed.fulfill()
             }

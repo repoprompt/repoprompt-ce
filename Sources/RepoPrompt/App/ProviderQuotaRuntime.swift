@@ -98,7 +98,7 @@ final class ProviderQuotaRuntime {
             showsDetailsOnlyIndicator: true
         )
         antigravityIndicator = ProviderQuotaIndicatorStore(store: antigravityUI)
-        consentObservation = settingsStore.observeChanges { [weak self] in
+        consentObservation = settingsStore.observeChanges { [weak self] _ in
             RunLoop.main.perform { MainActor.assumeIsolated { self?.applyAcquisitionConsent() } }
         }
         applyAcquisitionConsent()

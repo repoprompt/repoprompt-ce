@@ -533,7 +533,7 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
         )
 
         var storeEmissions = 0
-        let subscription = store.observeChanges { storeEmissions += 1 }
+        let subscription = store.observeChanges { _ in storeEmissions += 1 }
         defer { subscription.cancel() }
 
         await composition.promptManager.switchComposeTab(firstTab.id)

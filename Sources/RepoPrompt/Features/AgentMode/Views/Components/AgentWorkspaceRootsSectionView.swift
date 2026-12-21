@@ -38,7 +38,6 @@ struct AgentWorkspaceRootsSectionView: View {
     @State private var showModelsPopover = false
     @State private var showPermissionsPopover = false
     @State private var showCodemapPopover = false
-    @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     @State private var isAddFolderHovered = false
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
@@ -250,12 +249,8 @@ struct AgentWorkspaceRootsSectionView: View {
         .shadow(color: .black.opacity(0.15), radius: 8, x: 0, y: -2)
         .padding(.horizontal, panelHorizontalPadding)
         .padding(.bottom, panelBottomPadding)
-        .onAppear { updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons) }
-        .task {
-            updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons)
-            for await shown in GlobalSettingsStore.shared.optionalToolbarButtonChangesStream() {
-                updateCodeMapButtonVisibility(shown)
-            }
+        .onChange(of: showCodeMapButtons, initial: true) { _, shown in
+            if !shown { showCodemapPopover = false }
         }
         .alert("Error Adding Folder", isPresented: Binding(
             get: { addFolderError != nil },
@@ -269,13 +264,8 @@ struct AgentWorkspaceRootsSectionView: View {
         }
     }
 
-    private func updateCodeMapButtonVisibility(_ buttons: Set<OptionalToolbarButton>) {
-        let shown = OptionalToolbarButton.codeMaps.isVisible(in: buttons)
-        guard showCodeMapButtons != shown else { return }
-        showCodeMapButtons = shown
-        if !shown {
-            showCodemapPopover = false
-        }
+    private var showCodeMapButtons: Bool {
+        OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     }
 
     // MARK: - Panel Background

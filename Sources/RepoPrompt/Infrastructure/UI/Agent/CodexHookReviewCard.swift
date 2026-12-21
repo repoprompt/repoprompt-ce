@@ -1,4 +1,3 @@
-import RepoPromptSettingsCore
 import SwiftUI
 
 struct CodexHookReviewCardState: Equatable {
@@ -28,18 +27,14 @@ struct CodexHookReviewCard: View {
     let isStrictModeEnabled: () -> Bool
     let onDecision: (AgentCodexHookReviewDecision) async throws -> Void
 
-    /// Retained for callers that inject a store alongside `isStrictModeEnabled`.
-    private let settingsInvalidationSource: GlobalSettingsStore
     @State private var state: CodexHookReviewCardState
 
     init(
         request: AgentCodexHookReviewRequest,
-        settingsInvalidationSource: GlobalSettingsStore = .shared,
         isStrictModeEnabled: @escaping () -> Bool,
         onDecision: @escaping (AgentCodexHookReviewDecision) async throws -> Void
     ) {
         self.request = request
-        self.settingsInvalidationSource = settingsInvalidationSource
         self.isStrictModeEnabled = isStrictModeEnabled
         self.onDecision = onDecision
         _state = State(initialValue: CodexHookReviewCardState(interactionID: request.id))

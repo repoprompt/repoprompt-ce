@@ -21,7 +21,7 @@ final class KeyboardShortcutBindingDisplay: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &observations)
-        settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] in
+        settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] _ in
             RunLoop.main.perform { MainActor.assumeIsolated { self?.refresh() } }
         }
     }

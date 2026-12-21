@@ -1249,7 +1249,7 @@ class PromptViewModel: ObservableObject {
         // (Oracle model, Context Builder agent, role defaults, …), re-seed this window's
         // global-derived cache. Dispatched to the main queue to avoid synchronous re-entry
         // during our own write-back, and guarded by `isSyncingSettings` to prevent loops.
-        let settingsObservation = settingsManager.globalSettingsStore.observeChanges { [weak self] in
+        let settingsObservation = settingsManager.globalSettingsStore.observeChanges { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !self.isSyncingSettings else { return }

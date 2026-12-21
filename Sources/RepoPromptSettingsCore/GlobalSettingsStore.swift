@@ -29,10 +29,15 @@ package final class ModelOverrideReader: Sendable {
 
 // MARK: - Global Settings Store (Persistent)
 
+package typealias SettingsObserver<Value> = @MainActor @Sendable (Value) -> Void
+
 /// The store keeps this private so views observe only the exact scalar preference they read.
 @Observable
 private final class ObservedScalarPreferences {
     var showDates = false
+    var showTooltips = true
+    var commandCenterEnabled = false
+    var toolbarButtons = Set(OptionalToolbarButton.allCases)
     var automaticWakesPaused = false
     var claudeWakeCompactionThresholdPercent = 80
     var fileMentionPickerStyleRaw: String?
@@ -48,12 +53,14 @@ private final class ObservedScalarPreferences {
 package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     package nonisolated static let sharedModelOverrides = ModelOverrideReader()
     package static let shared = GlobalSettingsStore(modelOverrideReader: sharedModelOverrides)
-    @ObservationIgnored package nonisolated let modelOverrideReader: ModelOverrideReader
+    package nonisolated let modelOverrideReader: ModelOverrideReader
+
+    package typealias EventHandler = @MainActor (GlobalSettingsEvent, GlobalSettingsStore) -> Void
 
     /// App composition installs a synchronous adapter before settings-driven feature work.
     /// Events are emitted at the original memory/write boundary, including commit=false.
-    package static var applicationEventHandler: (@MainActor (GlobalSettingsEvent, GlobalSettingsStore) -> Void)?
-    @ObservationIgnored package var eventHandler: (@MainActor (GlobalSettingsEvent, GlobalSettingsStore) -> Void)?
+    package static var applicationEventHandler: EventHandler?
+    @ObservationIgnored package var eventHandler: EventHandler?
 
     private func emit(_ event: GlobalSettingsEvent) {
         (eventHandler ?? Self.applicationEventHandler)?(event, self)
@@ -66,11 +73,11 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         return .standard
     }()
 
-    @ObservationIgnored package let defaults: UserDefaults
-    @ObservationIgnored private let persistence: GlobalSettingsPersistence
+    package let defaults: UserDefaults
+    private let persistence: GlobalSettingsPersistence
     @ObservationIgnored private var pendingProfileSave: (id: UUID, hasPendingStartupMigration: Bool)?
     @ObservationIgnored private var acceptsDeferredProfileSaves = true
-    @ObservationIgnored private let invalidAgentModelsProfileAssertion: (String) -> Void
+    private let invalidAgentModelsProfileAssertion: (String) -> Void
 
     package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:] {
         didSet { notifySettingsDidChange() }
@@ -111,7 +118,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         }
     }
 
-    @ObservationIgnored private let codeMapSettingsLock = OSAllocatedUnfairLock(
+    private let codeMapSettingsLock = OSAllocatedUnfairLock(
         initialState: CodeMapSettingsSnapshot(
             nonGitCodeMapsEnabled: false,
             codeMapsGloballyDisabled: false,
@@ -123,49 +130,32 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         codeMapSettingsLock.withLock { $0 }
     }
 
-    private func setCodeMapsGloballyDisabledValue(_ disabled: Bool) {
-        let changed = codeMapsGloballyDisabled != disabled
-        codeMapSettingsLock.withLock { state in
-            state = CodeMapSettingsSnapshot(
-                nonGitCodeMapsEnabled: state.nonGitCodeMapsEnabled,
-                codeMapsGloballyDisabled: disabled,
-                globalSettingRevision: changed ? state.globalSettingRevision &+ 1 : state.globalSettingRevision,
-                nonGitSettingRevision: state.nonGitSettingRevision
-            )
-        }
-        codeMapsGloballyDisabled = disabled
-    }
+    package private(set) var codeMapsGloballyDisabled = false
+    package private(set) var nonGitCodeMapsEnabled = false
 
-    private func setNonGitCodeMapsEnabledValue(_ enabled: Bool) {
+    /// The runtime reads both flags together, including off the main actor.
+    /// Install the whole pair before sending even a single-flag notification.
+    private func installCodeMapSettings() {
+        let disabled = globalDefaults.codeMapsGloballyDisabled ?? false
+        let enabled = globalDefaults.nonGitCodeMapsEnabled ?? false
+        let globalChanged = codeMapsGloballyDisabled != disabled
+        let nonGitChanged = nonGitCodeMapsEnabled != enabled
+        guard globalChanged || nonGitChanged else { return }
+
         codeMapSettingsLock.withLock { state in
             state = CodeMapSettingsSnapshot(
                 nonGitCodeMapsEnabled: enabled,
-                codeMapsGloballyDisabled: state.codeMapsGloballyDisabled,
-                globalSettingRevision: state.globalSettingRevision,
-                nonGitSettingRevision: state.nonGitCodeMapsEnabled == enabled ? state.nonGitSettingRevision : state.nonGitSettingRevision &+ 1
+                codeMapsGloballyDisabled: disabled,
+                globalSettingRevision: globalChanged ? state.globalSettingRevision &+ 1 : state.globalSettingRevision,
+                nonGitSettingRevision: nonGitChanged ? state.nonGitSettingRevision &+ 1 : state.nonGitSettingRevision
             )
         }
-        nonGitCodeMapsEnabled = enabled
-    }
-
-    package private(set) var codeMapsGloballyDisabled: Bool = false {
-        didSet {
-            if codeMapsGloballyDisabled != oldValue {
-                codeMapsGloballyDisabledBroadcaster.send(codeMapsGloballyDisabled)
-                codeMapSettingsBroadcaster.send(codeMapSettingsSnapshot())
-                notifySettingsDidChange()
-            }
-        }
-    }
-
-    package private(set) var nonGitCodeMapsEnabled: Bool = false {
-        didSet {
-            if nonGitCodeMapsEnabled != oldValue {
-                nonGitCodeMapsEnabledBroadcaster.send(nonGitCodeMapsEnabled)
-                codeMapSettingsBroadcaster.send(codeMapSettingsSnapshot())
-                notifySettingsDidChange()
-            }
-        }
+        if globalChanged { codeMapsGloballyDisabled = disabled }
+        if nonGitChanged { nonGitCodeMapsEnabled = enabled }
+        if globalChanged { codeMapsGloballyDisabledObservers.forEach { $0(codeMapsGloballyDisabled) } }
+        if nonGitChanged { nonGitCodeMapsEnabledObservers.forEach { $0(nonGitCodeMapsEnabled) } }
+        codeMapSettingsObservers.forEach { $0(codeMapSettingsSnapshot()) }
+        notifySettingsDidChange()
     }
 
     package private(set) var modelRouterSettingsRevision: UInt64 = 0 {
@@ -220,43 +210,32 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
 
     package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil)
     private var externalDefaultsRevision: UInt64 = 0
-    @ObservationIgnored private let changesBroadcaster = SettingsEventBroadcaster<Void>()
-    @ObservationIgnored private let automaticWakePauseBroadcaster = SettingsEventBroadcaster<Bool>()
-    @ObservationIgnored private let optionalToolbarButtonsBroadcaster = SettingsEventBroadcaster<Set<OptionalToolbarButton>>()
-    @ObservationIgnored private let codeMapsGloballyDisabledBroadcaster = SettingsEventBroadcaster<Bool>()
-    @ObservationIgnored private let nonGitCodeMapsEnabledBroadcaster = SettingsEventBroadcaster<Bool>()
-    @ObservationIgnored private let codeMapSettingsBroadcaster = SettingsEventBroadcaster<CodeMapSettingsSnapshot>()
+    private let changeObservers = SettingsObservers<Void>()
+    private let automaticWakePauseObservers = SettingsObservers<Bool>()
+    private let codeMapsGloballyDisabledObservers = SettingsObservers<Bool>()
+    private let nonGitCodeMapsEnabledObservers = SettingsObservers<Bool>()
+    private let codeMapSettingsObservers = SettingsObservers<CodeMapSettingsSnapshot>()
     @ObservationIgnored private var isInitialized = false
     @ObservationIgnored private var changeNotificationSuppressionDepth = 0
     @ObservationIgnored private var hasDeferredChangeNotification = false
 
-    @ObservationIgnored private let observedScalarPreferences = ObservedScalarPreferences()
+    private let observedScalarPreferences = ObservedScalarPreferences()
 
-    package func observeChanges(_ receive: @escaping () -> Void) -> SettingsSubscription {
-        changesBroadcaster.observe { _ in
-            receive()
-        }
-    }
-
-    package func changesStream() -> AsyncStream<Void> {
-        changesBroadcaster.stream()
+    package func observeChanges(_ receive: @escaping SettingsObserver<Void>) -> SettingsSubscription {
+        changeObservers.observe(receive)
     }
 
     package func observeAutomaticWakePauseChanges(
-        _ receive: @escaping (Bool) -> Void
+        _ receive: @escaping SettingsObserver<Bool>
     ) -> SettingsSubscription {
-        automaticWakePauseBroadcaster.observe(receive)
-    }
-
-    package func optionalToolbarButtonChangesStream() -> AsyncStream<Set<OptionalToolbarButton>> {
-        optionalToolbarButtonsBroadcaster.stream()
+        automaticWakePauseObservers.observe(receive)
     }
 
     package func observeCodeMapsGloballyDisabledChanges(
         emitInitial: Bool = false,
-        _ receive: @escaping (Bool) -> Void
+        _ receive: @escaping SettingsObserver<Bool>
     ) -> SettingsSubscription {
-        let subscription = codeMapsGloballyDisabledBroadcaster.observe(receive)
+        let subscription = codeMapsGloballyDisabledObservers.observe(receive)
         if emitInitial {
             receive(codeMapsGloballyDisabled)
         }
@@ -265,9 +244,9 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
 
     package func observeNonGitCodeMapsEnabledChanges(
         emitInitial: Bool = false,
-        _ receive: @escaping (Bool) -> Void
+        _ receive: @escaping SettingsObserver<Bool>
     ) -> SettingsSubscription {
-        let subscription = nonGitCodeMapsEnabledBroadcaster.observe(receive)
+        let subscription = nonGitCodeMapsEnabledObservers.observe(receive)
         if emitInitial {
             receive(nonGitCodeMapsEnabled)
         }
@@ -275,9 +254,9 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     }
 
     package func observeCodeMapSettingsChanges(
-        _ receive: @escaping (CodeMapSettingsSnapshot) -> Void
+        _ receive: @escaping SettingsObserver<CodeMapSettingsSnapshot>
     ) -> SettingsSubscription {
-        codeMapSettingsBroadcaster.observe(receive)
+        codeMapSettingsObservers.observe(receive)
     }
 
     package func trackExternalDefaultsAccess() {
@@ -295,7 +274,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             hasDeferredChangeNotification = true
             return
         }
-        changesBroadcaster.send(())
+        changeObservers.forEach { $0(()) }
     }
 
     private func withCoalescedChangeNotification<T>(_ body: () throws -> T) rethrows -> T {
@@ -337,13 +316,22 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             if observedScalarPreferences.autoWorkflowEnabled != autoWorkflow {
                 observedScalarPreferences.autoWorkflowEnabled = autoWorkflow
             }
-            if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
-                automaticWakePauseBroadcaster.send(paused)
+            if scalarPreferences.ui != oldValue.ui {
+                let tooltips = scalarPreferences.ui?.showTooltips ?? true
+                if observedScalarPreferences.showTooltips != tooltips {
+                    observedScalarPreferences.showTooltips = tooltips
+                }
+                let center = scalarPreferences.ui?.experimentalCommandCenter ?? false
+                if observedScalarPreferences.commandCenterEnabled != center {
+                    observedScalarPreferences.commandCenterEnabled = center
+                }
+                let buttons = Self.shownOptionalToolbarButtons(in: scalarPreferences)
+                if observedScalarPreferences.toolbarButtons != buttons {
+                    observedScalarPreferences.toolbarButtons = buttons
+                }
             }
-            guard scalarPreferences.ui != oldValue.ui else { return }
-            let shown = shownOptionalToolbarButtons
-            if shown != Self.shownOptionalToolbarButtons(in: oldValue) {
-                optionalToolbarButtonsBroadcaster.send(shown)
+            if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
+                automaticWakePauseObservers.forEach { $0(paused) }
             }
         }
     }
@@ -891,7 +879,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     }
 
     package func showTooltips() -> Bool {
-        scalarPreferences.ui?.showTooltips ?? true
+        observedScalarPreferences.showTooltips
     }
 
     package func setShowTooltips(_ enabled: Bool, commit: Bool = true) {
@@ -915,7 +903,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     }
 
     package var shownOptionalToolbarButtons: Set<OptionalToolbarButton> {
-        Self.shownOptionalToolbarButtons(in: scalarPreferences)
+        observedScalarPreferences.toolbarButtons
     }
 
     private static func shownOptionalToolbarButtons(in preferences: GlobalScalarPreferences) -> Set<OptionalToolbarButton> {
@@ -935,7 +923,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
 
     /// Opt-in presentation experiment. Missing preferences always leave Lookout disabled.
     package func experimentalCommandCenter() -> Bool {
-        scalarPreferences.ui?.experimentalCommandCenter ?? false
+        observedScalarPreferences.commandCenterEnabled
     }
 
     package func setExperimentalCommandCenter(_ enabled: Bool, commit: Bool = true) {
@@ -1856,10 +1844,18 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     }
 
     package func telemetryEnabled() -> Bool {
+        trackExternalDefaultsAccess()
         if let mirrored = defaults.object(forKey: Self.telemetryEnabledDefaultsKey) as? Bool {
             return mirrored
         }
         return scalarPreferences.telemetry?.enabled ?? Self.defaultTelemetryEnabled
+    }
+
+    package func setTelemetryPreference(_ enabled: Bool, commit: Bool) {
+        withCoalescedChangeNotification {
+            setTelemetryMirror(enabled)
+            updateTelemetryScalar(commit: commit) { $0.enabled = enabled }
+        }
     }
 
     package func telemetryAppHangReportsEnabled() -> Bool {
@@ -2260,7 +2256,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             return
         }
         globalDefaults.codeMapsGloballyDisabled = disabled
-        setCodeMapsGloballyDisabledValue(disabled)
+        installCodeMapSettings()
         if commit {
             save()
         }
@@ -2271,7 +2267,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             return
         }
         globalDefaults.nonGitCodeMapsEnabled = enabled
-        setNonGitCodeMapsEnabledValue(enabled)
+        installCodeMapSettings()
         if commit {
             save()
         }
@@ -2543,7 +2539,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         var loadedExistingDocument: GlobalSettingsDocument?
         var shouldSyncTelemetryMirror = false
         if !fileExists {
-            defaults.removeObject(forKey: Self.telemetryEnabledDefaultsKey)
+            setTelemetryMirror(nil)
         } else {
             do {
                 loadedExistingDocument = try fileStore.load()
@@ -2552,10 +2548,10 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
                 GlobalSettingsFileStore.GlobalSettingsFileStoreError.incompatibleSchema
             {
                 if defaults.object(forKey: Self.telemetryEnabledDefaultsKey) == nil {
-                    defaults.set(false, forKey: Self.telemetryEnabledDefaultsKey)
+                    setTelemetryMirror(false)
                 }
             } catch {
-                defaults.set(false, forKey: Self.telemetryEnabledDefaultsKey)
+                setTelemetryMirror(false)
             }
         }
         let document = loadedExistingDocument ?? fileStore.loadOrCreateDefault()
@@ -2574,10 +2570,9 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
         let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
         if shouldSyncTelemetryMirror {
-            syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
+            setTelemetryMirror(scalarPreferences.telemetry?.enabled)
         }
-        setCodeMapsGloballyDisabledValue(globalDefaults.codeMapsGloballyDisabled ?? false)
-        setNonGitCodeMapsEnabledValue(globalDefaults.nonGitCodeMapsEnabled ?? false)
+        installCodeMapSettings()
         persistenceBlockReason = blockReason
         if persistenceBlockReason == nil,
            migratedContextBuilderState.didChange
@@ -2709,9 +2704,8 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
                 scalarPreferences = migratedContextBuilderState.scalarPreferences
                 let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
                 let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
-                syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
-                setCodeMapsGloballyDisabledValue(globalDefaults.codeMapsGloballyDisabled ?? false)
-                setNonGitCodeMapsEnabledValue(globalDefaults.nonGitCodeMapsEnabled ?? false)
+                setTelemetryMirror(scalarPreferences.telemetry?.enabled)
+                installCodeMapSettings()
                 persistenceBlockReason = blockReason
                 if persistenceBlockReason == nil,
                    migratedContextBuilderState.didChange
@@ -3005,12 +2999,15 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         return "\(trimmed).snap_to_planning"
     }
 
-    private func syncTelemetryMirrorFromLoadedSettings(_ preferences: GlobalScalarPreferences) {
-        if let enabled = preferences.telemetry?.enabled {
-            defaults.set(enabled, forKey: Self.telemetryEnabledDefaultsKey)
+    private func setTelemetryMirror(_ enabled: Bool?) {
+        let key = Self.telemetryEnabledDefaultsKey
+        let previous = defaults.object(forKey: key) as? Bool
+        if let enabled {
+            defaults.set(enabled, forKey: key)
         } else {
-            defaults.removeObject(forKey: Self.telemetryEnabledDefaultsKey)
+            defaults.removeObject(forKey: key)
         }
+        if previous != enabled { notifyExternalSettingDidChange() }
     }
 
     private static var defaultTelemetryEnabled: Bool {

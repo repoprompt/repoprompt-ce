@@ -33,6 +33,8 @@ final class CommandCenterReadModel {
     @ObservationIgnored private var subscriptionEnded = false
     @ObservationIgnored private var catalogNeedsRefetch = false
     @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var isMounted = false
+    @ObservationIgnored private var activationChanged: ((Bool) -> Void)?
     @ObservationIgnored private(set) var isActive = false
 
     init(
@@ -41,7 +43,7 @@ final class CommandCenterReadModel {
         census: AgentSessionStatusCensus,
         loadInventory: (@Sendable (UUID, URL, Int) async -> CommandCenterProjection.SavedInventory)? = nil,
         isEnabled: @escaping @MainActor () -> Bool = { GlobalSettingsStore.shared.experimentalCommandCenter() },
-        observeEnabledChanges: ((@escaping () -> Void) -> SettingsSubscription)? = nil
+        observeEnabledChanges: ((@escaping SettingsObserver<Void>) -> SettingsSubscription)? = nil
     ) {
         self.subscribe = subscribe
         self.readCatalog = readCatalog
@@ -51,13 +53,10 @@ final class CommandCenterReadModel {
         self.loadInventory = loadInventory ?? { id, directory, limit in
             await inventoryReader.load(workspaceID: id, directory: directory, limit: limit)
         }
-        // Typed scalar writes notify after storage. This preference observation owns no catalog or
-        // session subscription; read admission also guards against off-state/in-flight callbacks.
-        featureObservation = observeEnabledChanges? { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.isActive, !self.isEnabled() else { return }
-                self.stop()
-            }
+        // SwiftUI may coalesce a disable and re-enable into a single render.
+        // Reconcile both transitions while mounted, even when the final flag is unchanged.
+        featureObservation = observeEnabledChanges? { [weak self] _ in
+            self?.reconcileActivation()
         }
     }
 
@@ -70,8 +69,26 @@ final class CommandCenterReadModel {
         )
     }
 
-    func start() {
-        guard isEnabled(), !isActive else { return }
+    func start(onActivationChanged: ((Bool) -> Void)? = nil) {
+        activationChanged = onActivationChanged
+        isMounted = true
+        reconcileActivation()
+    }
+
+    func stop() {
+        isMounted = false
+        reconcileActivation()
+        activationChanged = nil
+    }
+
+    private func reconcileActivation() {
+        let shouldObserve = isMounted && isEnabled()
+        guard shouldObserve != isActive else { return }
+        guard shouldObserve else {
+            stopObserving()
+            activationChanged?(false)
+            return
+        }
         isActive = true
         generation = UUID()
         let expected = generation
@@ -79,6 +96,7 @@ final class CommandCenterReadModel {
             self?.installLive(rows)
         }
         beginCatalogSubscription(expected: expected)
+        activationChanged?(true)
     }
 
     private func installLive(_ rows: [AgentSessionStatusCensus.Row]) {
@@ -140,7 +158,7 @@ final class CommandCenterReadModel {
         }
     }
 
-    func stop() {
+    private func stopObserving() {
         isActive = false
         generation = UUID()
         catalogTask?.cancel()

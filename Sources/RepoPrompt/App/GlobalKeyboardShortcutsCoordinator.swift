@@ -18,7 +18,7 @@ final class GlobalKeyboardShortcutsCoordinator {
     private var commandCenterPreferenceObserver: SettingsSubscription?
 
     private init() {
-        commandCenterPreferenceObserver = GlobalSettingsStore.shared.observeChanges { [weak self] in
+        commandCenterPreferenceObserver = GlobalSettingsStore.shared.observeChanges { [weak self] _ in
             self?.reconcileCommandCenterShortcut()
         }
         // The library registers a hot key whenever an assignment is saved (recorder, reset, or a

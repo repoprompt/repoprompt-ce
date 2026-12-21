@@ -323,11 +323,11 @@ final class ProviderQuotaUIStoreTests: XCTestCase {
             enabled: true,
             clock: clock,
             flag: flag,
-            client: client,
-            freshnessInterval: 0.05
+            client: client
         )
 
         store.activate()
+        defer { store.deactivate() }
         let loaded = await waitUntil {
             if case .loaded = store.state { true } else { false }
         }
@@ -341,13 +341,18 @@ final class ProviderQuotaUIStoreTests: XCTestCase {
         }
 
         // The clock does not move, so every revalidation projects an identical value.
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        store.revalidateFreshness()
+        store.revalidateFreshness()
 
         XCTAssertEqual(
             invalidations.withLock { $0 },
             0,
             "an unchanged projection must not republish and invalidate the view"
         )
+
+        clock.advance(by: 3 * 3600)
+        store.revalidateFreshness()
+        XCTAssertEqual(invalidations.withLock { $0 }, 1, "a change in freshness must invalidate the settings view")
     }
 
     func testFreshnessRevalidationStopsOnDeactivate() async {

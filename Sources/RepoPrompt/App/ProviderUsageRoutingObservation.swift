@@ -49,7 +49,7 @@ final class ProviderUsageRoutingObservation {
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("RepoPrompt CE/UsageRefreshBudget", isDirectory: true)
         budget = ProviderUsageRefreshBudget(url: budgetURL ?? directory.appendingPathComponent("claude.json"))
-        observation = settings.observeChanges { [weak self] in
+        observation = settings.observeChanges { [weak self] _ in
             RunLoop.main.perform { MainActor.assumeIsolated { self?.reconcile() } }
         }
         advisor.onRoutingActivity = { [weak self] in self?.routingActivity() }
