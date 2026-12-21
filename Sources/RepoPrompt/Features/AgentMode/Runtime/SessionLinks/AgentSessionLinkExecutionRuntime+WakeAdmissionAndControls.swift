@@ -111,7 +111,7 @@ extension AgentSessionLinkExecutionRuntime {
             endpoint: endpoint,
             session: session
         )
-        session.monitorObservationSignal.send(())
+        session.emitMonitorObservationSignal()
         requestUIRefresh(tabID: endpoint.tabID)
         return .scheduled
     }

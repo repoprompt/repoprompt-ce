@@ -1010,7 +1010,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
@@ -1044,7 +1044,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.contextUsageSnapshot = usage(40000, nil, confidence: .bestEffort)
         session.noteLiveContextUsageReport(contextUsedTokens: nil, promptTokens: 40000, modelContextWindow: nil)
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         session.noteLiveContextUsageReport(contextUsedTokens: 40000, promptTokens: nil, modelContextWindow: nil)
@@ -1065,7 +1065,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.contextUsageSnapshot = usage(400_000, 1_000_000, source: .codexNativeUsage)
         XCTAssertNil(session.vouchedContextCount)
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         session.noteLiveContextUsageReport(contextUsedTokens: 400_000, promptTokens: nil, modelContextWindow: 1_000_000)
@@ -1081,7 +1081,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.contextUsageSnapshot = usage(90000, 200_000)
         session.noteLiveContextUsageReport(contextUsedTokens: 90000, promptTokens: nil, modelContextWindow: 200_000)
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         session.contextUsageSnapshot = nil
@@ -1132,7 +1132,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         }
         session.selectedAgent = .grokBuild
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         viewModel.usageRuntime.acpContextUsageEstimator.beginTurn(session: session, initialMessage: "one")

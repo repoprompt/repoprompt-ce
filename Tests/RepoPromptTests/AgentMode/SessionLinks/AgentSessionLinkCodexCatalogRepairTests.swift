@@ -74,7 +74,7 @@ final class AgentSessionLinkCodexCatalogRepairTests: XCTestCase {
         let runtime = session.codexTurnState
         let entry = Self.fallbackQueueEntry(controller: fixture.controller, session: session)
         var observations = 0
-        let observation = session.monitorObservationSignal.sink { observations += 1 }
+        let observation = session.observeMonitorObservationSignal { observations += 1 }
         defer { observation.cancel() }
 
         runtime.fallbackQueue = [entry]

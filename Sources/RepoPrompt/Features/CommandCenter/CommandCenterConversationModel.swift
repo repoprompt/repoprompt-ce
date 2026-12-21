@@ -22,7 +22,7 @@ final class CommandCenterConversationModel: ObservableObject {
     struct Source {
         let isCurrent: @MainActor () -> Bool
         let snapshot: @MainActor (Int) -> Snapshot?
-        let changes: AnyPublisher<Void, Never>
+        let observeChanges: (@escaping () -> Void) -> AgentRuntimeSubscription
     }
 
     enum LoadResult {
@@ -116,7 +116,10 @@ final class CommandCenterConversationModel: ObservableObject {
 
     private func install(_ source: Source) {
         self.source = source
-        observation = source.changes
+        let subject = PassthroughSubject<Void, Never>()
+        let subscription = source.observeChanges { subject.send(()) }
+        observation = subject
+            .handleEvents(receiveCancel: { subscription.cancel() })
             .throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] in self?.refresh() }
         // Check the captured incarnation; never follow a replacement owner.

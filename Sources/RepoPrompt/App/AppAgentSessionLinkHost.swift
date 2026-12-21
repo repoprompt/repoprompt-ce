@@ -865,7 +865,7 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
             let session = command.writer.session
             if session.oversight.waitingOn != waitingOn {
                 session.oversight.waitingOn = waitingOn
-                session.monitorObservationSignal.send(())
+                session.emitMonitorObservationSignal()
             }
             return true
         }
@@ -962,15 +962,16 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
         census: AnyPublisher<Void, Never>? = nil,
         onChange: @escaping @MainActor () -> Void
     ) -> AgentSessionLinkObservationToken {
-        let publishers = [
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$items.map { _ in () }.eraseToAnyPublisher(),
-            session.monitorObservationSignal.eraseToAnyPublisher()
-        ] + session.interactionStatePublishers(includeHookGate: false) + (census.map { [$0] } ?? [])
-        let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in
-            MainActor.assumeIsolated { onChange() }
+        let sessionSub = session.observeMonitorReadinessChanges(emitInitial: true, deliverOnMainAsync: true) {
+            onChange()
         }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
+        let censusCancellable = census?
+            .receive(on: DispatchQueue.main)
+            .sink { _ in MainActor.assumeIsolated { onChange() } }
+        return AgentSessionLinkObservationToken {
+            sessionSub.cancel()
+            censusCancellable?.cancel()
+        }
     }
 
     private func resolvedLinkRuntime(

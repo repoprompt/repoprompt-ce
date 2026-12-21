@@ -15,7 +15,6 @@
   "closure_bag_max_properties": 8,
   "ceilings": {
     "RepoPromptAgentRuntime": {
-      "import_combine": 1,
       "main_actor": 196
     },
     "RepoPromptDomainRuntime": {
@@ -164,7 +163,6 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift": {
-      "import_combine": 1,
       "main_actor": 7
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkDeliveryReadiness+Session.swift": {

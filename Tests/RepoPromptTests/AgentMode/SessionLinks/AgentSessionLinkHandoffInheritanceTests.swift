@@ -429,7 +429,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
 
         private struct PickerStablePresentationControl: View {
             @ObservedObject var viewModel: AgentModeViewModel
-            @ObservedObject var session: AgentTabSession
+            var session: AgentTabSession
 
             var body: some View {
                 Color.clear.sheet(isPresented: Binding(
@@ -2108,7 +2108,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         var rows = session.items.map(\.id)
                         var settlements = 0
                         var sawAttempt = false
-                        let observation = session.monitorReadinessChangePublisher.sink { _ in
+                        let observation = session.observeMonitorReadinessChanges {
                             MainActor.assumeIsolated {
                                 if session.oversight.pendingAutoWake != nil {
                                     sawAttempt = true

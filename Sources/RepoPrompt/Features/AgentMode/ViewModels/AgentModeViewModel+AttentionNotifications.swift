@@ -1,11 +1,12 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Per-window observation state for attention notifications. Held by `AgentModeViewModel` because
 /// extensions cannot add stored properties.
 @MainActor
 final class AgentModeNotificationAttentionTracker {
-    fileprivate var observers: [UUID: AnyCancellable] = [:]
+    fileprivate var observers: [UUID: AgentRuntimeSubscription] = [:]
     fileprivate var observedSessionIdentities: [UUID: ObjectIdentifier] = [:]
     fileprivate var activeTabObserver: AnyCancellable?
     fileprivate var publishScheduled = false
@@ -26,13 +27,10 @@ extension AgentModeViewModel {
             tracker.observedSessionIdentities.removeValue(forKey: tabID)
         }
         for (tabID, session) in sessions where tracker.observers[tabID] == nil {
-            tracker.observers[tabID] = Self.attentionChangePublisher(for: session)
-                // `@Published` fires in `willSet`; read settled state on a later main-queue turn.
-                // Main queue (not RunLoop.main) so menus, drags, and sheets do not stall delivery.
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    MainActor.assumeIsolated { self?.scheduleAttentionNotificationPublish() }
-                }
+            // Main queue (not RunLoop.main) so menus, drags, and sheets do not stall delivery.
+            tracker.observers[tabID] = session.observeAttentionStateChanges(deliverOnMainAsync: true) { [weak self] in
+                self?.scheduleAttentionNotificationPublish()
+            }
             tracker.observedSessionIdentities[tabID] = ObjectIdentifier(session)
         }
         if tracker.activeTabObserver == nil, let promptManager {
@@ -92,21 +90,5 @@ extension AgentModeViewModel {
         guard let projection = ui.sharedSession.current else { return false }
         return projection.tabID == tabID && projection.sessionID == sessionID
             && projection.transcript.snapshot != nil && projection.isCurrent()
-    }
-
-    private static func attentionChangePublisher(for session: TabSession) -> AnyPublisher<Void, Never> {
-        Publishers.MergeMany([
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$waitingPrompt.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingAskUser.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingUserInputRequest.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingApproval.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingCodexHookReview.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingPermissionsRequest.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingMCPElicitationRequest.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingApplyEditsReview.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingWorktreeMergeReview.map { _ in () }.eraseToAnyPublisher()
-        ])
-        .eraseToAnyPublisher()
     }
 }

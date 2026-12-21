@@ -180,7 +180,7 @@ final class DelegationScopeRuntime: ObservableObject {
         let tabID: UUID
         let stopFence: AgentRunStartStopFence
         var messages: [AgentDelegationDecisionBatch.Decision]
-        var observation: AnyCancellable?
+        var observation: AgentRuntimeSubscription?
         var isDelivering = false
         var pendingStart: (batch: AgentDelegationDecisionBatch, delivery: AgentSessionLinkSendDelivery)?
         var retryScheduled = false
@@ -1395,18 +1395,14 @@ final class DelegationScopeRuntime: ObservableObject {
             // Runtime settlement (terminal barrier, composer claim, hydration and queued
             // follow-up) is not an @Published UI edit. Observe its existing readiness channel
             // as well, or a notice refused during publication can remain parked forever.
-            let observation = session.objectWillChange.map { _ in () }
-                .merge(with: session.monitorReadinessChangePublisher)
-                .receive(on: DispatchQueue.main).sink { [weak self, weak session] _ in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        guard session?.activeAgentSessionID == sessionID else {
-                            self.decisions.removeValue(forKey: sessionID)
-                            return
-                        }
-                        self.drainDecisions(sessionID: sessionID)
-                    }
+            let observation = session.observeStateAndMonitorReadinessChanges(deliverOnMainAsync: true) { [weak self, weak session] in
+                guard let self else { return }
+                guard session?.activeAgentSessionID == sessionID else {
+                    decisions.removeValue(forKey: sessionID)
+                    return
                 }
+                drainDecisions(sessionID: sessionID)
+            }
             decisions[sessionID] = DecisionDelivery(tabID: tabID, stopFence: AgentRunStartStopFence(session: session), messages: [], observation: observation)
         }
         decisions[sessionID]?.messages.append(.init(outcome: outcome ?? result, targetSessionID: targetSessionID, text: text))
