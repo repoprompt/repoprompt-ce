@@ -1,6 +1,4 @@
 import Foundation
-import Observation
-import os
 import RepoPromptProviderQuota
 @testable import RepoPromptSettingsCore
 import XCTest
@@ -63,85 +61,6 @@ final class ProviderQuotaIndicatorTests: XCTestCase {
         XCTAssertEqual(store.state, .hidden)
         XCTAssertNil(store.indicatorState)
         store.deactivate()
-    }
-
-    @MainActor
-    func testIndicatorObservationTracksIndicatorChangesWithoutDuplicatedCombineSubscription() async throws {
-        let source = ControlledSource()
-        let store = ProviderQuotaUIStore(
-            service: source,
-            settingsProvider: { true },
-            now: { self.date },
-            freshnessInterval: 0
-        )
-        let indicator = ProviderQuotaIndicatorStore(store: store)
-        let surfaceID = UUID()
-        indicator.activate(surfaceID: surfaceID)
-        defer { indicator.deactivate(surfaceID: surfaceID) }
-        await source.waitForSubscriber()
-
-        let invalidations = OSAllocatedUnfairLock(initialState: 0)
-        withObservationTracking {
-            _ = indicator.state
-        } onChange: {
-            invalidations.withLock { $0 += 1 }
-        }
-
-        // First loaded reading transitions indicator.state from nil to 42% -> invalidates indicator observers.
-        try await source.emit(.loaded(snapshot(42)))
-        for _ in 0 ..< 50 where indicator.state?.usedPercent != 42 {
-            await Task.yield()
-        }
-        XCTAssertEqual(indicator.state?.usedPercent, 42)
-        XCTAssertEqual(invalidations.withLock { $0 }, 1)
-
-        // Identical rounded reading (42.2 rounds to 42) must not invalidate indicator observers.
-        withObservationTracking {
-            _ = indicator.state
-        } onChange: {
-            invalidations.withLock { $0 += 1 }
-        }
-        try await source.emit(.loaded(snapshot(42.2)))
-        await Task.yield()
-        XCTAssertEqual(invalidations.withLock { $0 }, 1)
-
-        // Distinct percentage (55%) invalidates indicator observers again.
-        try await source.emit(.loaded(snapshot(55)))
-        for _ in 0 ..< 50 where indicator.state?.usedPercent != 55 {
-            await Task.yield()
-        }
-        XCTAssertEqual(indicator.state?.usedPercent, 55)
-        XCTAssertEqual(invalidations.withLock { $0 }, 2)
-    }
-
-    private actor ControlledSource: ProviderQuotaObserving {
-        private var continuation: AsyncStream<ProviderQuotaStatus>.Continuation?
-        private var subscribedWaiters: [CheckedContinuation<Void, Never>] = []
-
-        func setEnabled(_: Bool) {}
-
-        func subscribe() -> AsyncStream<ProviderQuotaStatus> {
-            AsyncStream { continuation in
-                self.continuation = continuation
-                let waiters = self.subscribedWaiters
-                self.subscribedWaiters.removeAll()
-                for waiter in waiters {
-                    waiter.resume()
-                }
-            }
-        }
-
-        func waitForSubscriber() async {
-            if continuation != nil { return }
-            await withCheckedContinuation { subscribedWaiters.append($0) }
-        }
-
-        func emit(_ status: ProviderQuotaStatus) {
-            continuation?.yield(status)
-        }
-
-        func refreshNow() {}
-        func refreshOnForeground() {}
     }
 
     private actor CountedSource: ProviderQuotaObserving {

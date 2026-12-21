@@ -43,14 +43,14 @@ package final class ProviderQuotaUIStore {
     /// `nonisolated` so it can be read from the nonisolated default argument below.
     package nonisolated static let freshnessRevalidationInterval: TimeInterval = 60
 
-    @ObservationIgnored private let service: any ProviderQuotaObserving
-    @ObservationIgnored private let settingsProvider: @MainActor () -> Bool
-    @ObservationIgnored private let presentationProvider: @MainActor () -> Bool
+    private let service: any ProviderQuotaObserving
+    private let settingsProvider: @MainActor () -> Bool
+    private let presentationProvider: @MainActor () -> Bool
     /// Keep a details entry point for providers that cannot truthfully show an account-wide gauge.
-    @ObservationIgnored private let showsDetailsOnlyIndicator: Bool
+    private let showsDetailsOnlyIndicator: Bool
     @ObservationIgnored private var presentationEnabled: Bool?
-    @ObservationIgnored private let now: @Sendable () -> Date
-    @ObservationIgnored private let freshnessInterval: TimeInterval
+    private let now: @Sendable () -> Date
+    private let freshnessInterval: TimeInterval
     @ObservationIgnored private var observationTask: Task<Void, Never>?
     @ObservationIgnored private var freshnessTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
@@ -62,11 +62,8 @@ package final class ProviderQuotaUIStore {
     @ObservationIgnored private var displayOverlay: ProviderQuotaSnapshot?
     /// Surface lifetime is distinct from the persisted opt-in. MCP may enable the feature
     /// while Settings is closed; that must not create an observer or app-server process.
-    @ObservationIgnored private let defaultSurfaceID = UUID()
+    private let defaultSurfaceID = UUID()
     @ObservationIgnored private var activeSurfaceIDs: Set<UUID> = []
-    #if DEBUG
-        @ObservationIgnored package var test_onIndicatorStateDidChange: ((ProviderQuotaIndicatorState?) -> Void)?
-    #endif
     private var isActive: Bool {
         !activeSurfaceIDs.isEmpty
     }
@@ -343,16 +340,10 @@ package final class ProviderQuotaUIStore {
             projected = wasShown ? .unavailable : nil
         }
         projected?.isUpdating = isRefreshing || automaticReadInFlight || status == .loading
-        if projected != indicatorState {
-            indicatorState = projected
-            #if DEBUG
-                test_onIndicatorStateDidChange?(projected)
-            #endif
-        }
+        if projected != indicatorState { indicatorState = projected }
     }
 
-    /// Equality gate: assigning an identical value would still trigger Observation mutation,
-    /// so the comparison happens before the assignment.
+    /// Keep unrendered provider changes from triggering a write to the observed state.
     private func publish(_ newState: ProviderQuotaViewState) {
         guard newState != state else { return }
         state = newState
