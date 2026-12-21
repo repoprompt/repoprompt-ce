@@ -27,7 +27,7 @@ package let log: Logger = {
 /// File-based debug logging for socket proxy debugging
 /// Enable via: defaults write com.repoprompt.ce.mcp enableSocketDebugLog -bool true
 private let enableSocketDebugLog: Bool = ProcessInfo.processInfo.environment["MCP_SOCKET_DEBUG"] == "1" ||
-    UserDefaults.standard.bool(forKey: "enableSocketDebugLog")
+    UserDefaults(suiteName: "com.repoprompt.ce.mcp")?.bool(forKey: "enableSocketDebugLog") == true
 
 private let debugLogURL: URL = {
     let url = FileManager.default.homeDirectoryForCurrentUser
@@ -51,6 +51,9 @@ private let debugLogURL: URL = {
 package func bootstrapMCPCLIProcess() {
     _ = log
     _ = debugLogURL
+    MCPResponseDeliveryTracer.installDefaultsFlagProvider { key in
+        UserDefaults(suiteName: AppProfileLocations.current.preferencesDomain)?.bool(forKey: key) == true
+    }
 }
 
 func debugLog(_ message: @autoclosure () -> String) {

@@ -1270,8 +1270,17 @@ package enum EditFlowPerf {
             return ["1", "true", "yes", "y", "on"].contains(value)
         }()
 
+        private static let defaultsEnabledProvider = OSAllocatedUnfairLock<@Sendable () -> Bool>(
+            initialState: { false }
+        )
+
+        package static func installDefaultsEnabledProvider(_ provider: @escaping @Sendable () -> Bool) {
+            defaultsEnabledProvider.withLock { $0 = provider }
+        }
+
         package static var isEnabled: Bool {
-            environmentEnabled || UserDefaults.standard.bool(forKey: "editFlowPerfEnabled")
+            let provider = defaultsEnabledProvider.withLock { $0 }
+            return environmentEnabled || provider()
         }
 
         private static var shouldCaptureIntervals: Bool {

@@ -26,9 +26,9 @@ enum DirectHeadlessRuntimeLocationResolver {
         currentDirectory _: URL,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
-        customWorkspaceStoragePath: String? = MCPFilesystemIdentity.current.buildFlavor == .debug
-            ? UserDefaults(suiteName: AppProfileLocations.current.preferencesDomain)?.string(forKey: "GlobalCustomStorageURL")
-            : UserDefaults.standard.string(forKey: "GlobalCustomStorageURL"),
+        customWorkspaceStoragePath: String? = UserDefaults(
+            suiteName: AppProfileLocations.current.preferencesDomain
+        )?.string(forKey: "GlobalCustomStorageURL"),
         identity: MCPFilesystemIdentity = .current
     ) throws -> DirectHeadlessRuntimeLocations {
         let profile = sanitizedProfileIdentifier(environment["REPOPROMPT_MCP_HEADLESS_PROFILE"] ?? "default")

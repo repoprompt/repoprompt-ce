@@ -20,11 +20,7 @@
     },
     "RepoPromptDomainRuntime": {
       "import_core_graphics": 2,
-      "import_uniform_type_identifiers": 6,
-      "userdefaults_standard": 1
-    },
-    "RepoPromptMCPCore": {
-      "userdefaults_standard": 2
+      "import_uniform_type_identifiers": 6
     },
     "RepoPromptMCPServer": {
       "dispatch_semaphore": 7
@@ -34,16 +30,11 @@
       "import_security": 3
     },
     "RepoPromptSettingsCore": {
-      "bundle_main": 1,
-      "import_combine": 4,
+      "import_combine": 3,
       "main_actor": 18
     },
-    "RepoPromptShared": {
-      "userdefaults_standard": 4
-    },
     "RepoPromptWorkspaceContext": {
-      "main_actor": 8,
-      "type_erased_storage": 1
+      "main_actor": 8
     }
   },
   "file_ceilings": {
@@ -221,9 +212,6 @@
       "import_core_graphics": 1,
       "import_uniform_type_identifiers": 1
     },
-    "Sources/RepoPromptDomainRuntime/Diffing/EditFlowPerf.swift": {
-      "userdefaults_standard": 1
-    },
     "Sources/RepoPromptDomainRuntime/ProviderContent/ACPPromptContentBuilder.swift": {
       "import_uniform_type_identifiers": 1
     },
@@ -232,12 +220,6 @@
     },
     "Sources/RepoPromptDomainRuntime/ProviderContent/AgentSessionAttachmentStore.swift": {
       "import_uniform_type_identifiers": 1
-    },
-    "Sources/RepoPromptMCPCore/DirectHeadlessRuntimeConfiguration.swift": {
-      "userdefaults_standard": 1
-    },
-    "Sources/RepoPromptMCPCore/MCPCLIProcess.swift": {
-      "userdefaults_standard": 1
     },
     "Sources/RepoPromptMCPServer/Transport/BootstrapSocketServer.swift": {
       "dispatch_semaphore": 7
@@ -264,9 +246,6 @@
       "import_combine": 1,
       "main_actor": 9
     },
-    "Sources/RepoPromptSettingsCore/GlobalSettingsValues.swift": {
-      "import_combine": 1
-    },
     "Sources/RepoPromptSettingsCore/ProviderQuotaIndicatorStore.swift": {
       "import_combine": 1,
       "main_actor": 1
@@ -276,17 +255,7 @@
       "main_actor": 5
     },
     "Sources/RepoPromptSettingsCore/SettingsCoreContracts.swift": {
-      "bundle_main": 1,
       "main_actor": 1
-    },
-    "Sources/RepoPromptShared/AppProfileLocations.swift": {
-      "userdefaults_standard": 1
-    },
-    "Sources/RepoPromptShared/MCP/JSONRPCBridgeLedger.swift": {
-      "userdefaults_standard": 3
-    },
-    "Sources/RepoPromptWorkspaceContext/Models/WorkspaceFileContextModels.swift": {
-      "type_erased_storage": 1
     },
     "Sources/RepoPromptWorkspaceContext/Selection/WorkspaceSelectionCoordinator.swift": {
       "main_actor": 8

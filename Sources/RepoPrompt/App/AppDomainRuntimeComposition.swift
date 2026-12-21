@@ -225,6 +225,7 @@ final class AppDomainRuntimeComposition: Sendable {
     }
 
     private init() {
+        FileSystemAppIntegration.installHooks()
         let locations = AppProfileLocations.current
         let root = locations.applicationSupportRoot
         let defaults = UserDefaults.standard
