@@ -4,7 +4,7 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct ModelOverridesSettingsView: View {
-    @ObservedObject var overrides = GlobalSettingsStore.shared
+    var overrides = GlobalSettingsStore.shared
     @ObservedObject var apiSettingsViewModel: APISettingsViewModel
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
@@ -161,7 +161,7 @@ private struct ModelOverrideDisclosureGroup: View {
     let isExpanded: Bool
     let hasOverride: Bool
     let fontPreset: FontScalePreset
-    @ObservedObject var overrides: GlobalSettingsStore
+    var overrides: GlobalSettingsStore
     let onToggle: () -> Void
 
     var body: some View {
@@ -209,7 +209,7 @@ private struct ModelOverrideDisclosureGroup: View {
 
 private struct ModelOverrideRow: View {
     let model: AIModel
-    @ObservedObject var overrides: GlobalSettingsStore
+    var overrides: GlobalSettingsStore
     let fontPreset: FontScalePreset
 
     /// Convenience value that already respects model-specific defaults.

@@ -107,7 +107,7 @@ final class AgentSessionLinkExecutionRuntime {
     /// Required host-owned drain probe. Absence blocks terminal dispatch.
     var activeMCPToolProbe: (@MainActor (UUID) -> Bool)?
 
-    private var automaticWakePauseObservation: AnyCancellable?
+    private var automaticWakePauseObservation: SettingsSubscription?
 
     init(
         scope: AgentSessionRuntimeStore.Scope,
@@ -119,8 +119,8 @@ final class AgentSessionLinkExecutionRuntime {
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
-        automaticWakePauseObservation = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
-            MainActor.assumeIsolated { self?.agentSessionLinkAutomaticWakePauseDidChange(paused) }
+        automaticWakePauseObservation = GlobalSettingsStore.shared.observeAutomaticWakePauseChanges { [weak self] paused in
+            self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
         }
     }
 

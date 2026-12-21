@@ -751,15 +751,14 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             .store(in: &cancellables)
 
         // Live cross-window sync for computed global settings and persisted model selection
-        settingsManager.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
+        let settingsObservation = settingsManager.observeChanges { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !hasPreparedForWindowClose else { return }
                 objectWillChange.send()
-                guard !isRestoringState else { return }
-                applyEffectiveAgentModel()
+                if !hasPreparedForWindowClose, !isRestoringState { applyEffectiveAgentModel() }
             }
-            .store(in: &cancellables)
+        }
+        AnyCancellable { settingsObservation.cancel() }.store(in: &cancellables)
 
         if let apiSettingsViewModel = promptManager.apiSettingsViewModel {
             // Level-triggered: `agentAvailability` replays the current provider

@@ -1249,13 +1249,15 @@ class PromptViewModel: ObservableObject {
         // (Oracle model, Context Builder agent, role defaults, …), re-seed this window's
         // global-derived cache. Dispatched to the main queue to avoid synchronous re-entry
         // during our own write-back, and guarded by `isSyncingSettings` to prevent loops.
-        settingsManager.globalSettingsStore.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, !self.isSyncingSettings else { return }
-                syncGlobalDerivedSettingsFromStore()
+        let settingsObservation = settingsManager.globalSettingsStore.observeChanges { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isSyncingSettings else { return }
+                    self.syncGlobalDerivedSettingsFromStore()
+                }
             }
-            .store(in: &cancellables)
+        }
+        AnyCancellable { settingsObservation.cancel() }.store(in: &cancellables)
 
         // Sync prompt text with workspace manager after debounce
         $promptText
@@ -1322,14 +1324,12 @@ class PromptViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        GlobalSettingsStore.shared.$codeMapsGloballyDisabled
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] disabled in
-                self?.handleCodeMapsGloballyDisabledChanged(disabled)
+        let codeMapsObservation = GlobalSettingsStore.shared.observeCodeMapsGloballyDisabledChanges { [weak self] disabled in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.handleCodeMapsGloballyDisabledChanged(disabled) }
             }
-            .store(in: &cancellables)
+        }
+        AnyCancellable { codeMapsObservation.cancel() }.store(in: &cancellables)
 
         fileManager.$selectionSlicesByFileID
             .dropFirst()

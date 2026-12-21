@@ -7,17 +7,46 @@ import SwiftUI
 /// Non-publishing lifetime container so `CommandCenterRootView` owns its scene models without
 /// subscribing the entire `NavigationSplitView` tree to sidebar, conversation, or composer ticks.
 @MainActor
-private final class CommandCenterSceneModels: ObservableObject {
-    let model = CommandCenterReadModel.appModel()
+final class CommandCenterSceneModels: ObservableObject {
+    let model: CommandCenterReadModel
     let conversation = CommandCenterConversationModel.appModel()
     let composer = CommandCenterComposerModel()
+
+    init(model: CommandCenterReadModel) {
+        self.model = model
+    }
+
+    func start(select: @escaping (CommandCenterSessionRow.ID) -> Void, cancelNavigation: @escaping () -> Void) {
+        model.start { [weak self] active in
+            guard let self else { return }
+            if active {
+                installCreationCallback(select: select)
+                composer.start()
+            } else {
+                cancelNavigation()
+                conversation.stop()
+                composer.stop()
+            }
+        }
+    }
+
+    private func installCreationCallback(select: @escaping (CommandCenterSessionRow.ID) -> Void) {
+        composer.openInWorkspace = { [weak composer, weak model] in
+            guard let composer, let project = composer.projectID else { return }
+            let row = model?.snapshot.sessions.first { .session($0.id) == composer.target }
+            composer.openProject(workspaceID: project, row: row)
+        }
+        composer.onCreatedSession = { [weak conversation] id, source in
+            select(id)
+            conversation?.presentCreatedSession(id, source: source)
+        }
+    }
 }
 
 /// Additive scene: no regular workspace sidebar, selection, or bottom panels are mounted here.
 struct CommandCenterRootView: View {
     @Environment(\.openWindow) private var openWindow
-    @StateObject private var sceneModels = CommandCenterSceneModels()
-    @State private var isCommandCenterEnabled = GlobalSettingsStore.shared.experimentalCommandCenter()
+    @StateObject private var sceneModels = CommandCenterSceneModels(model: .appModel())
     @SceneStorage("commandCenterSidebarTab") private var sidebarTab = AgentSidebarTab.all.rawValue
     @State private var search = ""
     @State private var selected: CommandCenterSessionRow.ID?
@@ -25,6 +54,7 @@ struct CommandCenterRootView: View {
     @State private var navigationTask: Task<Void, Never>?
 
     var body: some View {
+        let isCommandCenterEnabled = GlobalSettingsStore.shared.experimentalCommandCenter()
         Group {
             if isCommandCenterEnabled {
                 browser
@@ -43,39 +73,17 @@ struct CommandCenterRootView: View {
                 composer: sceneModels.composer
             )
         )
-        .onReceive(GlobalSettingsStore.shared.objectWillChange) { _ in
-            let next = GlobalSettingsStore.shared.experimentalCommandCenter()
-            if isCommandCenterEnabled != next {
-                isCommandCenterEnabled = next
-            }
-        }
         .onAppear {
             AppWindowOpener.shared.install { openWindow(id: "main", value: $0) }
             AppWindowOpener.shared.commandCenter.install { openWindow(id: "command-center") }
-            installCreationCallback()
-            if isCommandCenterEnabled {
-                sceneModels.model.start()
-                sceneModels.composer.start()
-            }
-        }
-        .onChange(of: isCommandCenterEnabled) { _, enabled in
-            navigationTask?.cancel()
-            navigationTask = nil
-            sceneModels.conversation.stop()
-            sceneModels.composer.stop()
-            if enabled {
-                installCreationCallback()
-                sceneModels.model.start()
-                sceneModels.composer.start()
-            } else {
-                sceneModels.model.stop()
-            }
+            let selection = $selected
+            let navigation = $navigationTask
+            sceneModels.start(select: { selection.wrappedValue = $0 }, cancelNavigation: {
+                navigation.wrappedValue?.cancel()
+                navigation.wrappedValue = nil
+            })
         }
         .onDisappear {
-            navigationTask?.cancel()
-            navigationTask = nil
-            sceneModels.conversation.stop()
-            sceneModels.composer.stop()
             sceneModels.model.stop()
         }
     }
@@ -140,22 +148,6 @@ struct CommandCenterRootView: View {
                     }
                 )
             }
-        }
-    }
-
-    private func installCreationCallback() {
-        let selection = $selected
-        let conversation = sceneModels.conversation
-        let readModel = sceneModels.model
-        let composer = sceneModels.composer
-        composer.openInWorkspace = { [weak composer, weak readModel] in
-            guard let composer, let project = composer.projectID else { return }
-            let row = readModel?.snapshot.sessions.first { .session($0.id) == composer.target }
-            composer.openProject(workspaceID: project, row: row)
-        }
-        composer.onCreatedSession = { [weak conversation] id, source in
-            selection.wrappedValue = id
-            conversation?.presentCreatedSession(id, source: source)
         }
     }
 

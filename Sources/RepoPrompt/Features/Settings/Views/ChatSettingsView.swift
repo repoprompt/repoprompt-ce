@@ -19,7 +19,7 @@ struct ChatSettingsView: View {
     @State private var isAdvancedExpanded: Bool = false
 
     // MCP Model Presets — canonical storage lives in GlobalSettingsStore.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
     @StateObject private var presetsManager = ModelPresetsManager.shared
 
     private var showModelPresets: Bool {

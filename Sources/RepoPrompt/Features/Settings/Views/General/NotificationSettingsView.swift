@@ -7,7 +7,7 @@ import SwiftUI
 /// Settings → General → Notifications. Every toggle is driven by `NotificationSettingDescriptor`, the
 /// same table that backs the `app_settings` `notifications` group.
 struct NotificationSettingsView: View {
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var authorizationStatus: NotificationAuthorizationStatus = .notDetermined
 

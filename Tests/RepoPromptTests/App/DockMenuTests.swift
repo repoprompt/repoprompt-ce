@@ -542,9 +542,104 @@ final class CommandCenterTests: XCTestCase {
         events.continuation.finish()
     }
 
-    func testDisablingOpenLookoutCancelsObservationsAndRefusesFurtherReads() async {
-        var enabled = true
-        let changes = PassthroughSubject<Void, Never>()
+    private func commandCenterSettings() throws -> GlobalSettingsStore {
+        let name = "CommandCenterTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: name)
+            try FileManager.default.removeItem(at: directory)
+        }
+        let file = GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: file)
+        settings.setExperimentalCommandCenter(true, commit: false)
+        return settings
+    }
+
+    func testRapidCommandCenterToggleRestartsOnlyWhileMounted() async throws {
+        // The composer also checks the app store before starting its presentation.
+        let settings = GlobalSettingsStore.shared
+        let previousUI = settings.scalarPreferences.ui
+        defer { settings.updateScalarPreferences(commit: false) { $0.ui = previousUI } }
+        settings.setExperimentalCommandCenter(true, commit: false)
+        let initial = catalog()
+        let first = expectation(description: "initial catalog subscription")
+        let resumed = expectation(description: "replacement catalog subscription")
+        let events = AsyncStream<DomainWorkspaceEvent>.makeStream()
+        let replacement = AsyncStream<DomainWorkspaceEvent>.makeStream()
+        var subscriptions = 0
+        let model = CommandCenterReadModel(
+            subscribe: {
+                subscriptions += 1
+                if subscriptions == 1 {
+                    first.fulfill()
+                    return .init(snapshot: initial, events: events.stream)
+                }
+                resumed.fulfill()
+                return .init(snapshot: initial, events: replacement.stream)
+            },
+            readCatalog: { initial },
+            census: AgentSessionStatusCensus(capture: { [] }, observe: { _, _ in nil }, isEnabled: { settings.experimentalCommandCenter() }),
+            loadInventory: { _, _, _ in .init(entries: [], totalCount: 0, coverage: nil) },
+            isEnabled: { settings.experimentalCommandCenter() },
+            observeEnabledChanges: { settings.observeChanges($0) }
+        )
+        defer {
+            model.stop()
+            events.continuation.finish()
+            replacement.continuation.finish()
+        }
+        let scene = CommandCenterSceneModels(model: model)
+        var cancellations = 0
+        scene.start(select: { _ in XCTFail("Unexpected selection") }, cancelNavigation: { cancellations += 1 })
+        await fulfillment(of: [first], timeout: 3)
+        let draftID = try XCTUnwrap(scene.composer.presentationID)
+        let picking = expectation(description: "folder panel open")
+        let dismissed = expectation(description: "stale folder panel returned")
+        var release: CheckedContinuation<Void, Never>?
+        scene.composer.storeLocalDraftText("keep this draft")
+        scene.composer.openFolder(pick: {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                picking.fulfill()
+            }
+            XCTAssertTrue(Task.isCancelled)
+            dismissed.fulfill()
+            return URL(fileURLWithPath: "/tmp/stale")
+        }, resolve: { _ in
+            XCTFail("Disabled scenes must discard stale picker results")
+            return WorkspaceModel(name: "Unexpected", repoPaths: [])
+        })
+        await fulfillment(of: [picking], timeout: 3)
+
+        settings.setExperimentalCommandCenter(false, commit: false)
+        XCTAssertFalse(model.isActive)
+        XCTAssertFalse(scene.composer.isOpeningFolder)
+        XCTAssertNil(scene.composer.presentationID)
+        XCTAssertNil(scene.composer.onCreatedSession)
+        XCTAssertEqual(cancellations, 1)
+        settings.setExperimentalCommandCenter(true, commit: false)
+        XCTAssertTrue(model.isActive)
+        XCTAssertNotNil(scene.composer.onCreatedSession)
+        release?.resume()
+        await fulfillment(of: [resumed, dismissed], timeout: 3)
+        XCTAssertEqual(subscriptions, 2)
+        XCTAssertNil(scene.composer.projectID)
+        XCTAssertEqual(scene.composer.presentationID, draftID)
+        XCTAssertEqual(scene.composer.composerUI.props.draftText, "keep this draft")
+
+        model.stop()
+        settings.setExperimentalCommandCenter(false, commit: false)
+        settings.setExperimentalCommandCenter(true, commit: false)
+        XCTAssertFalse(model.isActive)
+        XCTAssertEqual(cancellations, 2)
+        XCTAssertNil(scene.composer.presentationID)
+        XCTAssertNil(scene.composer.onCreatedSession)
+    }
+
+    func testDisablingOpenLookoutCancelsObservationsAndRefusesFurtherReads() async throws {
+        let settings = try commandCenterSettings()
         let initial = catalog()
         let events = AsyncStream<DomainWorkspaceEvent>.makeStream()
         let liveSample = sample()
@@ -556,7 +651,7 @@ final class CommandCenterTests: XCTestCase {
             return [liveSample]
         }, observe: { _, _ in
             AgentSessionLinkObservationToken { cancellations += 1 }
-        }, isEnabled: { enabled })
+        }, isEnabled: { settings.experimentalCommandCenter() })
         let model = CommandCenterReadModel(
             subscribe: { subscriptions += 1
                 return .init(snapshot: initial, events: events.stream)
@@ -564,7 +659,9 @@ final class CommandCenterTests: XCTestCase {
             readCatalog: { catalogReads += 1
                 return initial
             }, census: census,
-            isEnabled: { enabled }, enabledChanges: changes.eraseToAnyPublisher()
+            loadInventory: { _, _, _ in .init(entries: [], totalCount: 0, coverage: nil) },
+            isEnabled: { settings.experimentalCommandCenter() },
+            observeEnabledChanges: { settings.observeChanges($0) }
         )
         let opened = expectation(description: "enabled Lookout has an observed row")
         let disabled = expectation(description: "disabling clears the observed projection")
@@ -587,8 +684,7 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertTrue(model.isActive)
         XCTAssertEqual(subscriptions, 1)
         let capturesBefore = captures
-        enabled = false
-        changes.send(())
+        settings.setExperimentalCommandCenter(false, commit: false)
         // Explicit refresh/lazy work is refused too, independently of UI presentation.
         await model.refresh()
         model.loadSaved(workspaceID: workspaceID)

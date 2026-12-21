@@ -35,14 +35,12 @@ extension CodeMapArtifactRuntime {
 @MainActor
 final class CodeMapGlobalDisableObservation {
     static var processWide: CodeMapGlobalDisableObservation?
-    private var subscription: AnyCancellable?
+    private var subscription: SettingsSubscription?
 
     init(engine: WorkspaceCodemapBindingEngine) {
-        subscription = GlobalSettingsStore.shared.$codeMapsGloballyDisabled
-            .removeDuplicates()
-            .sink { [weak engine] _ in
-                Task { await engine?.refreshGlobalCodeMapsDisabled() }
-            }
+        subscription = GlobalSettingsStore.shared.observeCodeMapsGloballyDisabledChanges(emitInitial: true) { [weak engine] _ in
+            Task { await engine?.refreshGlobalCodeMapsDisabled() }
+        }
     }
 }
 

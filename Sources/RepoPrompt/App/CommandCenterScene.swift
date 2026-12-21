@@ -41,20 +41,24 @@ final class CommandCenterWindowOpener {
 final class CommandCenterMenuItem: ObservableObject {
     static let shared = CommandCenterMenuItem(settings: .shared, display: GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay)
     @Published private(set) var title: String?
-    private var observation: AnyCancellable?
+    private var settingsObservation: SettingsSubscription?
+    private var displayObservation: AnyCancellable?
 
     init(settings: GlobalSettingsStore, display: KeyboardShortcutBindingDisplay) {
         func currentTitle() -> String? {
             settings.experimentalCommandCenter() ? display.title("Command Center", for: .showCommandCenter) : nil
         }
         title = currentTitle()
-        observation = settings.objectWillChange
-            .merge(with: display.objectWillChange)
+        let refresh: @MainActor () -> Void = { [weak self] in
+            let updated = currentTitle()
+            if self?.title != updated { self?.title = updated }
+        }
+        settingsObservation = settings.observeChanges { _ in
+            RunLoop.main.perform { MainActor.assumeIsolated { refresh() } }
+        }
+        displayObservation = display.objectWillChange
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                let updated = currentTitle()
-                if self?.title != updated { self?.title = updated }
-            }
+            .sink { _ in refresh() }
     }
 }
 

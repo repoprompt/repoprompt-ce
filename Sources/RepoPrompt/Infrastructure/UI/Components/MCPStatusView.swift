@@ -378,7 +378,7 @@ struct MCPStatusView: View {
 
     // MARK: - Auto-Approve Section
 
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     private var approvalModeDescription: String {
         if globalSettings.mcpStrictConnectionApproval() {

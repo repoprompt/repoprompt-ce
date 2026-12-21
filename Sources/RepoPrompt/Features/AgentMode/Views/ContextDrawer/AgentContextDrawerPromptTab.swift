@@ -19,7 +19,6 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
     @State private var showCopyPresetPopover = false
     @State private var showFileTreePopover = false
     @State private var showCodeMapPopover = false
-    @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     @State private var showGitPopover = false
     @State private var showPromptsPopover = false
     @State private var storedPromptEditorMode: AgentContextStoredPromptEditorMode?
@@ -81,16 +80,15 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onAppear {
-            updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons)
-            refreshIfNeeded()
-        }
+        .onAppear { refreshIfNeeded() }
         .onDisappear {
             if !isSwitchBlankingSelectedFiles {
                 modelCoordinator.cancelLoading(keepLoadedModel: true)
             }
         }
-        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
+        .onChange(of: showCodeMapButtons, initial: true) { _, shown in
+            if !shown { showCodeMapPopover = false }
+        }
         .onReceive(exportContext.selectionChangesPublisher) { change in
             guard !isSwitchBlankingSelectedFiles else { return }
             guard !exportContext.promptManager.isSwitchingComposeTab else { return }
@@ -135,13 +133,8 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
         }
     }
 
-    private func updateCodeMapButtonVisibility(_ buttons: Set<OptionalToolbarButton>) {
-        let shown = OptionalToolbarButton.codeMaps.isVisible(in: buttons)
-        guard showCodeMapButtons != shown else { return }
-        showCodeMapButtons = shown
-        if !shown {
-            showCodeMapPopover = false
-        }
+    private var showCodeMapButtons: Bool {
+        OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     }
 
     var isContextModelRefreshBlanked: Bool {

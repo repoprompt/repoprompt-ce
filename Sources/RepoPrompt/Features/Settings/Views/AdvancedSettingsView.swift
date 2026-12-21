@@ -28,7 +28,7 @@ struct AdvancedSettingsView: View {
 
     @ObservedObject var fileManager: WorkspaceFilesViewModel
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
     let windowID: Int
 
     private var historyIdleThresholdDoubleBinding: Binding<Double> {
@@ -98,16 +98,6 @@ struct AdvancedSettingsView: View {
     ) {
         store(value)
         globalSettings.postFileSystemPreferencesDidChange(key: key)
-    }
-
-    init(
-        fileManager: WorkspaceFilesViewModel,
-        promptViewModel: PromptViewModel,
-        windowID: Int
-    ) {
-        self.fileManager = fileManager
-        self.promptViewModel = promptViewModel
-        self.windowID = windowID
     }
 
     var body: some View {

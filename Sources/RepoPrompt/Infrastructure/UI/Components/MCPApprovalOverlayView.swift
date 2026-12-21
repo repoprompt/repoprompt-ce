@@ -12,7 +12,7 @@ import SwiftUI
 /// Presents a modern, polished UI that blocks interaction until the user responds.
 struct MCPApprovalOverlayView: View {
     @EnvironmentObject private var server: MCPServerViewModel
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
     @State private var isAnimating = false
     @State private var isResolving = false
     @State private var pulseScale: CGFloat = 1.0

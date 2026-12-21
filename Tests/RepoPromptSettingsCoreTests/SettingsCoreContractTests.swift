@@ -283,6 +283,160 @@ final class SettingsCoreContractTests: XCTestCase {
         }
     }
 
+    func testObserveChangesEmitsPostMutationAndTracksExternalDefaultsObservation() throws {
+        try withStore { store, _ in
+            var observedTooltips: [Bool] = []
+            let subscription = store.observeChanges { _ in
+                observedTooltips.append(store.showTooltips())
+            }
+            store.setShowTooltips(false, commit: false)
+            XCTAssertEqual(observedTooltips, [false])
+
+            // No-op scalar write must not emit a redundant change notification.
+            store.setShowTooltips(false, commit: false)
+            XCTAssertEqual(observedTooltips, [false])
+
+            let externalInvalidations = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                store.trackExternalDefaultsAccess()
+            } onChange: {
+                externalInvalidations.withLock { $0 += 1 }
+            }
+            store.notifyExternalSettingDidChange()
+            XCTAssertEqual(externalInvalidations.withLock { $0 }, 1)
+            XCTAssertEqual(observedTooltips.count, 2)
+
+            subscription.cancel()
+            store.setShowTooltips(true, commit: false)
+            XCTAssertEqual(observedTooltips.count, 2)
+        }
+    }
+
+    func testTooltipToolbarAndCommandCenterTrackOnlyTheirOwnPreference() throws {
+        try withStore { store, _ in
+            let changes = OSAllocatedUnfairLock(initialState: [String]())
+            func track(_ name: String, _ read: () -> Void) {
+                withObservationTracking(read) {
+                    changes.withLock { $0.append(name) }
+                }
+            }
+
+            track("tooltip") { _ = store.showTooltips() }
+            track("toolbar") { _ = store.shownOptionalToolbarButtons }
+            track("center") { _ = store.experimentalCommandCenter() }
+
+            store.setShowDatesInMessageTimestamps(true, commit: false)
+            XCTAssertTrue(changes.withLock { $0.isEmpty })
+            store.setShowTooltips(false, commit: false)
+            XCTAssertEqual(changes.withLock { $0 }, ["tooltip"])
+            XCTAssertFalse(store.showTooltips())
+            store.setOptionalToolbarButton(.interview, shown: false)
+            XCTAssertEqual(changes.withLock { $0 }, ["tooltip", "toolbar"])
+            XCTAssertFalse(store.shownOptionalToolbarButtons.contains(.interview))
+            store.setExperimentalCommandCenter(true, commit: false)
+            XCTAssertEqual(changes.withLock { $0 }, ["tooltip", "toolbar", "center"])
+            XCTAssertTrue(store.experimentalCommandCenter())
+        }
+    }
+
+    func testTelemetryObservationFollowsTheDefaultsMirrorAcrossReloads() throws {
+        try withStore { store, fileStore in
+            let changes = OSAllocatedUnfairLock(initialState: 0)
+            store.defaults.set(true, forKey: GlobalSettingsStore.telemetryEnabledDefaultsKey)
+            for (index, enabled) in [false, true].enumerated() {
+                withObservationTracking {
+                    XCTAssertEqual(store.telemetryEnabled(), !enabled)
+                } onChange: {
+                    changes.withLock { $0 += 1 }
+                }
+                fileStore.document.scalarPreferences?.telemetry = .init(enabled: enabled)
+                XCTAssertTrue(store.reloadFromDisk())
+                XCTAssertEqual(store.telemetryEnabled(), enabled)
+                XCTAssertEqual(changes.withLock { $0 }, index + 1)
+            }
+        }
+    }
+
+    func testTelemetryToggleNotifiesOnceEvenWhenOnlyTheMirrorChanges() throws {
+        try withStore { store, _ in
+            store.setTelemetryPreference(true, commit: false)
+            store.defaults.set(false, forKey: GlobalSettingsStore.telemetryEnabledDefaultsKey)
+            XCTAssertFalse(store.telemetryEnabled())
+            var consent: [Bool] = []
+            let token = store.observeChanges { _ in consent.append(store.telemetryEnabled()) }
+            defer { token.cancel() }
+            store.setTelemetryPreference(true, commit: false)
+            store.setTelemetryPreference(true, commit: false)
+            store.setTelemetryPreference(false, commit: false)
+            XCTAssertEqual(consent, [true, false])
+        }
+    }
+
+    func testObserversCanCancelAndSubscribeDuringDelivery() throws {
+        try withStore { store, _ in
+            var calls: [String] = []
+            var next: SettingsSubscription?
+            var cancelled: SettingsSubscription?
+            let first = store.observeChanges { _ in
+                calls.append("first")
+                cancelled?.cancel()
+                if next == nil {
+                    next = store.observeChanges { _ in calls.append("new") }
+                }
+            }
+            cancelled = store.observeChanges { _ in calls.append("cancelled") }
+            store.setShowTooltips(false, commit: false)
+            XCTAssertEqual(calls, ["first"])
+            first.cancel()
+            first.cancel()
+            store.setShowTooltips(true, commit: false)
+            XCTAssertEqual(calls, ["first", "new"])
+            next = nil
+            store.setShowTooltips(false, commit: false)
+            XCTAssertEqual(calls, ["first", "new"])
+        }
+    }
+
+    func testSettingsReloadDeliversOneCoherentChange() throws {
+        try withStore { store, fileStore in
+            var snapshots: [GlobalSettingsStore.CodeMapSettingsSnapshot] = []
+            var runtimeSnapshots: [GlobalSettingsStore.CodeMapSettingsSnapshot] = []
+            var scalarSnapshots: [GlobalSettingsStore.CodeMapSettingsSnapshot] = []
+            let original = store.codeMapSettingsSnapshot()
+            let subscription = store.observeChanges { _ in snapshots.append(store.codeMapSettingsSnapshot()) }
+            let runtime = store.observeCodeMapSettingsChanges { runtimeSnapshots.append($0) }
+            let scalar = store.observeCodeMapsGloballyDisabledChanges { _ in
+                scalarSnapshots.append(store.codeMapSettingsSnapshot())
+            }
+            defer {
+                subscription.cancel()
+                runtime.cancel()
+                scalar.cancel()
+            }
+            fileStore.document.globalDefaults.codeMapsGloballyDisabled = true
+            fileStore.document.globalDefaults.nonGitCodeMapsEnabled = true
+            XCTAssertTrue(store.reloadFromDisk())
+            XCTAssertEqual(snapshots, [store.codeMapSettingsSnapshot()])
+            XCTAssertTrue(snapshots.first?.codeMapsGloballyDisabled == true)
+            XCTAssertTrue(snapshots.first?.nonGitCodeMapsEnabled == true)
+            XCTAssertEqual(runtimeSnapshots, snapshots)
+            XCTAssertEqual(scalarSnapshots, snapshots)
+            let installed = store.codeMapSettingsSnapshot()
+            XCTAssertEqual(installed.globalSettingRevision, original.globalSettingRevision + 1)
+            XCTAssertEqual(installed.nonGitSettingRevision, original.nonGitSettingRevision + 1)
+
+            XCTAssertTrue(store.reloadFromDisk())
+            XCTAssertEqual(runtimeSnapshots, [installed])
+            store.setNonGitCodeMapsEnabled(false, commit: false)
+            let updated = store.codeMapSettingsSnapshot()
+            XCTAssertFalse(updated.nonGitCodeMapsEnabled)
+            XCTAssertEqual(updated.globalSettingRevision, installed.globalSettingRevision)
+            XCTAssertEqual(updated.nonGitSettingRevision, installed.nonGitSettingRevision + 1)
+            XCTAssertEqual(runtimeSnapshots, [installed, updated])
+            XCTAssertEqual(scalarSnapshots, [installed])
+        }
+    }
+
     private func withStore(_ body: (GlobalSettingsStore, ContractFileStore) throws -> Void) throws {
         let suite = "SettingsCoreContractTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
