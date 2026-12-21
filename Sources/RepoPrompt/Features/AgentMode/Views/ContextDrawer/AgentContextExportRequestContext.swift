@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
@@ -68,12 +69,8 @@ struct AgentContextExportViewContext {
         makeRenderSnapshot().selectionSummary
     }
 
-    var selectionCoordinatorID: ObjectIdentifier? {
-        selectionCoordinator.map(ObjectIdentifier.init)
-    }
-
-    func selectionChangesStream() -> AsyncStream<WorkspaceSelectionCoordinator.Change> {
-        selectionCoordinator?.changesStream() ?? AsyncStream { $0.finish() }
+    var selectionChangesPublisher: AnyPublisher<WorkspaceSelectionCoordinator.Change, Never> {
+        promptManager.fileManager.selectionChanges.publisher(for: selectionCoordinator)
     }
 
     var modelRequestIdentity: AgentSelectedFilesModelIdentity {

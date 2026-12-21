@@ -57,17 +57,22 @@ package actor DirectHeadlessMCPService {
     private let logger: Logger
     private let environment: [String: String]
     private let currentDirectory: URL
+    private let customWorkspaceStoragePath: String?
     private let allowsProviderProcessLaunchForTesting: Bool
 
     package init(
         logger: Logger = Logger(label: "com.repoprompt.ce.mcp.headless"),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         currentDirectory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
+        processDefaults: (@Sendable () -> UserDefaults)? = nil,
         allowsProviderProcessLaunchForTesting: Bool = false
     ) {
         self.logger = logger
         self.environment = environment
         self.currentDirectory = currentDirectory
+        customWorkspaceStoragePath = processDefaults.flatMap {
+            DirectHeadlessRuntimeLocationResolver.workspaceStoragePath(processDefaults: $0())
+        }
         self.allowsProviderProcessLaunchForTesting = allowsProviderProcessLaunchForTesting
     }
 
@@ -134,7 +139,8 @@ package actor DirectHeadlessMCPService {
     func prepareRuntime() async throws -> PreparedRuntime {
         let locations = try DirectHeadlessRuntimeLocationResolver.resolve(
             environment: environment,
-            currentDirectory: currentDirectory
+            currentDirectory: currentDirectory,
+            customWorkspaceStoragePath: customWorkspaceStoragePath
         )
         let profile = AppProfileLocations(identity: .current, profileName: locations.profileIdentifier)
         let pathPolicy = profile.identity.buildFlavor == .debug

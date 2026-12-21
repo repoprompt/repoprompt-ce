@@ -117,7 +117,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
         var yoloEnabled = true
         let bootstrap = Task {
-            try await controller.bootstrap(permitsLaunch: { yoloEnabled == request.autoApproveAllToolPermissions })
+            try await controller.bootstrap(permitsLaunch: { @MainActor in yoloEnabled == request.autoApproveAllToolPermissions })
         }
         await fulfillment(of: [entered], timeout: 5)
         if shutdown {

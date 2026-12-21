@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import os
 
 public enum JSONRPCBridgeDirection: String, Codable, Sendable {
     case clientToServer = "client_to_server"
@@ -289,22 +288,13 @@ public enum MCPResponseDeliveryTracer {
         private static let maximumDebugEvents = 20000
     #endif
 
-    private static let defaultsFlagProvider = OSAllocatedUnfairLock<@Sendable (String) -> Bool>(
-        initialState: { _ in false }
-    )
-
-    public static func installDefaultsFlagProvider(_ provider: @escaping @Sendable (String) -> Bool) {
-        defaultsFlagProvider.withLock { $0 = provider }
-    }
-
     public static var successTracingEnabled: Bool {
-        let provider = defaultsFlagProvider.withLock { $0 }
         #if DEBUG
-            return ProcessInfo.processInfo.environment["REPOPROMPT_MCP_RESPONSE_TRACE"] == "1"
-                || provider("enableMCPResponseDeliveryTrace")
-                || provider("enableAgentModePerfDiagnostics")
+            ProcessInfo.processInfo.environment["REPOPROMPT_MCP_RESPONSE_TRACE"] == "1"
+                || RuntimeDiagnosticFlag.responseDelivery.isEnabled
+                || RuntimeDiagnosticFlag.agentPerformance.isEnabled
         #else
-            return provider("enableMCPResponseDeliveryTrace")
+            RuntimeDiagnosticFlag.responseDelivery.isEnabled
         #endif
     }
 

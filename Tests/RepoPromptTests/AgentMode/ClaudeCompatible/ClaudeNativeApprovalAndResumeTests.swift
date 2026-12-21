@@ -1011,6 +1011,54 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
     }
 
     @MainActor
+    func testProductionAdapterForwardsPermissionAdmissionThroughRuntimeProtocol() async throws {
+        let runtime = ClaudeAgentModeCoordinator.test_makeDefaultController(
+            runID: UUID(), tabID: UUID(), windowID: 1,
+            launchSettings: .init(
+                runtimeVariant: .standard, workspacePath: nil, permissionMode: "bypassPermissions",
+                allowNativeBashTool: true, mcpStrictMode: nil
+            )
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let adapter = try XCTUnwrap(runtime as? ClaudeCompatibleNativeSessionAdapter)
+        let underlying = await adapter.test_processController()
+        let controller = try XCTUnwrap(underlying)
+        let writes = WrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        let received = expectation(description: "Production adapter forwards the tool approval")
+        let reader = Task { () -> String? in
+            for await event in await runtime.events {
+                if case let .approvalRequest(request) = event {
+                    received.fulfill()
+                    return request.requestID.displayValue
+                }
+            }
+            return nil
+        }
+        await controller.test_handleControlRequest(
+            requestID: "tool-1", subtype: "can_use_tool",
+            request: ["subtype": "can_use_tool", "tool_name": "Bash", "input": ["command": "echo fixture"]]
+        )
+        await fulfillment(of: [received], timeout: 5)
+        reader.cancel()
+        let receipt = await reader.value
+        let id = try XCTUnwrap(receipt)
+        let manual = await runtime.autoApproveAdmittedPermissionRequest(id: id) { _ in .manual }
+        XCTAssertFalse(manual)
+        XCTAssertEqual(writes.count, 0)
+        let admitted = await runtime.autoApproveAdmittedPermissionRequest(id: id) { @MainActor mode in
+            XCTAssertEqual(mode, "bypassPermissions")
+            return .automatic
+        }
+        XCTAssertTrue(admitted)
+        XCTAssertEqual(writes.count, 1)
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        XCTAssertEqual(envelope["request_id"] as? String, "tool-1")
+        XCTAssertEqual((envelope["response"] as? [String: Any])?["behavior"] as? String, "allow")
+    }
+
+    @MainActor
     func testProductionFactoryAdapterAndControlResponseGateConfigurationProof() async throws {
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
         let runID = UUID(), tabID = UUID()

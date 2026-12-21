@@ -10,7 +10,8 @@ import SystemPackage
 
 // MARK: - Entry Point
 
-bootstrapMCPCLIProcess()
+let processDefaults: @Sendable () -> UserDefaults = { UserDefaults.standard }
+bootstrapMCPCLIProcess(defaults: processDefaults)
 
 // Ignore SIGPIPE to prevent crashes when stdout pipe breaks.
 // We detect broken pipes via write() errors instead.
@@ -114,7 +115,7 @@ if case let .exec(options) = mode {
 
 if resolvedBackend == .headless {
     do {
-        try await DirectHeadlessMCPService(logger: log).run()
+        try await DirectHeadlessMCPService(logger: log, processDefaults: processDefaults).run()
         exit(MCPCLIExitCode.ok.rawValue)
     } catch {
         fputs("RepoPrompt MCP headless: \(error)\n", stderr)

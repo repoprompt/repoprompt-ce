@@ -1,5 +1,4 @@
 import Foundation
-import os
 import OSLog
 
 package struct WorkspaceSelectionIdentity: Hashable {
@@ -220,7 +219,7 @@ package final class WorkspaceSelectionCoordinator {
         mutationService = WorkspaceSelectionMutationService(store: store)
     }
 
-    private let changeContinuations = OSAllocatedUnfairLock(initialState: [UUID: AsyncStream<Change>.Continuation]())
+    private let onChange: ((WorkspaceSelectionCoordinator, Change) -> Void)?
     private var applyingSelectionMirrorDepth = 0
     package enum SelectionMirrorOutcome: Equatable {
         case converged
@@ -299,32 +298,9 @@ package final class WorkspaceSelectionCoordinator {
 
     static let defaultMCPSelectionMirrorTimeout: Duration = .seconds(10)
 
-    package func changesStream() -> AsyncStream<Change> {
-        let id = UUID()
-        return AsyncStream { continuation in
-            changeContinuations.withLock { $0[id] = continuation }
-            continuation.onTermination = { [changeContinuations] _ in
-                _ = changeContinuations.withLock { $0.removeValue(forKey: id) }
-            }
-        }
-    }
-
+    /// Notify synchronously so the host registers presentation work inside the mirror boundary.
     private func emitChange(_ change: Change) {
-        let continuations = changeContinuations.withLock { Array($0.values) }
-        for continuation in continuations {
-            continuation.yield(change)
-        }
-    }
-
-    deinit {
-        let continuations = changeContinuations.withLock { continuations -> [AsyncStream<Change>.Continuation] in
-            let current = Array(continuations.values)
-            continuations.removeAll()
-            return current
-        }
-        for continuation in continuations {
-            continuation.finish()
-        }
+        onChange?(self, change)
     }
 
     package var isApplyingSelectionMirror: Bool {
@@ -335,6 +311,7 @@ package final class WorkspaceSelectionCoordinator {
         workspaceManager: (any WorkspaceSelectionHost)? = nil,
         store: WorkspaceFileContextStore,
         mutationService: WorkspaceSelectionMutationService? = nil,
+        onChange: ((WorkspaceSelectionCoordinator, Change) -> Void)? = nil,
         mcpSelectionMirrorTimeout: Duration = WorkspaceSelectionCoordinator.defaultMCPSelectionMirrorTimeout,
         waitForMCPSelectionMirrorDeadline: @escaping MCPSelectionMirrorDeadlineWait = { timeout in
             try await Task.sleep(for: timeout)
@@ -343,6 +320,7 @@ package final class WorkspaceSelectionCoordinator {
         self.workspaceManager = workspaceManager
         self.store = store
         self.mutationService = mutationService ?? WorkspaceSelectionMutationService(store: store)
+        self.onChange = onChange
         self.mcpSelectionMirrorTimeout = mcpSelectionMirrorTimeout
         self.waitForMCPSelectionMirrorDeadline = waitForMCPSelectionMirrorDeadline
     }

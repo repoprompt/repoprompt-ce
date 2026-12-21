@@ -316,14 +316,11 @@ package struct WorkspaceSearchCatalogEntry: Identifiable, Equatable, Hashable {
     }
 }
 
-/// Typed marker for immutable catalog generations retained by snapshot leases.
-package protocol WorkspaceSearchCatalogRetainedGeneration: AnyObject, Sendable {}
-
 /// Opaque ARC lease keeping immutable catalog generations alive for snapshot readers.
-package final class WorkspaceSearchCatalogGenerationLease: @unchecked Sendable {
-    private let retainedGenerations: [any WorkspaceSearchCatalogRetainedGeneration]
+package final class WorkspaceSearchCatalogGenerationLease: Sendable {
+    private let retainedGenerations: [WorkspaceFileContextStore.RootCatalogShard]
 
-    package init(retaining retainedGenerations: [any WorkspaceSearchCatalogRetainedGeneration]) {
+    init(retaining retainedGenerations: [WorkspaceFileContextStore.RootCatalogShard]) {
         self.retainedGenerations = retainedGenerations
     }
 

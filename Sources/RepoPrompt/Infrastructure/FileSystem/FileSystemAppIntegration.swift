@@ -1,8 +1,6 @@
 import Foundation
-import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
-import RepoPromptShared
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
 
@@ -90,14 +88,6 @@ enum FileSystemAppIntegration {
                 #endif
             }
         ))
-        #if DEBUG || EDIT_FLOW_PERF
-            EditFlowPerf.installDefaultsEnabledProvider {
-                UserDefaults.standard.bool(forKey: "editFlowPerfEnabled")
-            }
-        #endif
-        MCPResponseDeliveryTracer.installDefaultsFlagProvider {
-            UserDefaults.standard.bool(forKey: $0)
-        }
     }()
 
     static func installHooks() {

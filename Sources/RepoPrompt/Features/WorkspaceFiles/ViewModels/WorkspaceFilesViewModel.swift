@@ -449,8 +449,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    private weak var selectionCoordinator: WorkspaceSelectionCoordinator?
-    private var selectionCoordinatorTask: Task<Void, Never>?
+    private(set) lazy var selectionChanges = WorkspaceSelectionChangeRelay(files: self)
     private var pendingPresentationTasks: [UUID: Task<Void, Never>] = [:]
     var workspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
     var preloadedWorkspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
@@ -980,7 +979,6 @@ class WorkspaceFilesViewModel: ObservableObject {
             task.cancel()
         }
         pendingPresentationTasks.removeAll()
-        selectionCoordinatorTask?.cancel()
         partitionStoreSaveCancellable?.cancel()
         fileSystemSettingsCancellable?.cancel()
     }
@@ -1007,30 +1005,24 @@ class WorkspaceFilesViewModel: ObservableObject {
         sessionWorktreeBindingStatesProvider?([sessionID])[sessionID] ?? .unavailable
     }
 
-    func attachSelectionCoordinator(_ coordinator: WorkspaceSelectionCoordinator) {
-        selectionCoordinator = coordinator
-        selectionCoordinatorTask?.cancel()
-        let changesStream = coordinator.changesStream()
-        selectionCoordinatorTask = Task { @MainActor [weak self, weak coordinator] in
-            for await change in changesStream {
-                guard let self, let coordinator else { break }
-                guard change.source != .uiFlush, !change.source.isMCPSelectionSource else { continue }
-                launchPresentationTask { [weak self, weak coordinator] in
-                    guard let self, let coordinator else { return }
-                    if let changeTabID = change.tabID {
-                        guard let activeIdentity = coordinator.activeSelectionIdentity(),
-                              activeIdentity.tabID == changeTabID,
-                              coordinator.selectionSnapshot(
-                                  for: activeIdentity,
-                                  flushPendingUIIfActive: false
-                              )?.selection == change.selection
-                        else { return }
-                    }
-                    guard snapshotSelection() != change.selection else { return }
-                    await coordinator.withApplyingSelectionMirror {
-                        await self.applyStoredSelection(change.selection)
-                    }
-                }
+    func scheduleSelectionMirror(
+        _ change: WorkspaceSelectionCoordinator.Change,
+        from coordinator: WorkspaceSelectionCoordinator
+    ) {
+        launchPresentationTask { [weak self, weak coordinator] in
+            guard let self, let coordinator, workspaceManager?.selectionCoordinator === coordinator else { return }
+            if let changeTabID = change.tabID {
+                guard let activeIdentity = coordinator.activeSelectionIdentity(),
+                      activeIdentity.tabID == changeTabID,
+                      coordinator.selectionSnapshot(
+                          for: activeIdentity,
+                          flushPendingUIIfActive: false
+                      )?.selection == change.selection
+                else { return }
+            }
+            guard snapshotSelection() != change.selection else { return }
+            await coordinator.withApplyingSelectionMirror {
+                await self.applyStoredSelection(change.selection)
             }
         }
     }

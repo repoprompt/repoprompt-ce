@@ -94,6 +94,7 @@ struct RepoPromptSwiftUIApp: App {
 
         SentryTelemetryBootstrap.start()
 
+        AppDomainRuntimeComposition.installDiagnosticPreferences()
         AgentSessionDataServiceAppIntegration.installHooks()
         AgentSessionDataService.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
         AgentSessionDataService.shared.installPerfRecorder(AppAgentModePerfRecorder())

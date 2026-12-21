@@ -158,6 +158,56 @@ final class HistorySessionAuthorityTests: XCTestCase {
         XCTAssertEqual(decodeCount, decodesAfter + 1)
     }
 
+    func testHistoryUsesConfiguredIdleThresholdUnlessCallerOverridesIt() async throws {
+        let workspace = tempRoot.appendingPathComponent("Workspaces/IdleGap", isDirectory: true)
+        let folder = workspace.appendingPathComponent("AgentSessions", isDirectory: true)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        let turns = [start, start.addingTimeInterval(1260)].map { began in
+            let end = began.addingTimeInterval(60)
+            return AgentTranscriptTurn(
+                responseSpans: [.init(lifecycle: .completed, startedAt: began, lastActivityAt: end, completedAt: end)],
+                terminalState: .completed,
+                startedAt: began,
+                lastActivityAt: end,
+                completedAt: end
+            )
+        }
+        let session = AgentSession(id: UUID(), name: "Idle gap", transcript: AgentTranscript(turns: turns))
+        try JSONEncoder().encode(session).write(to: sessionFileURL(session.id, in: workspace))
+        let record = makeStubRecord(id: session.id, name: session.name).enrichingTranscriptDerivedFields(from: turns)
+        try JSONEncoder().encode(AgentSessionMetadataIndex(entries: [record]))
+            .write(to: folder.appendingPathComponent("AgentSessionIndex.json"))
+        let scanner = makeScanner(applicationSupportRoot: tempRoot)
+
+        // Two one-minute turns separated by a twenty-minute gap.
+        for (overrideMinutes, seconds) in [(nil, 1320), (0, 120)] as [(Int?, Int)] {
+            var args: [String: HistoryToolArgumentValue] = ["op": .string("list_sessions")]
+            if let overrideMinutes { args["idle_threshold_minutes"] = .int(overrideMinutes) }
+            let listReply = try await HistoryMCPToolService.execute(
+                args: args, scanner: scanner, defaultIdleThresholdMinutes: 20
+            )
+            guard case let .listSessions(list) = listReply else { return XCTFail("Expected list, got \(listReply)") }
+            XCTAssertEqual(list.sessions.map(\.activeDurationSeconds), [seconds])
+
+            args["op"] = .string("time")
+            args["group_by"] = .string("workspace")
+            let timeReply = try await HistoryMCPToolService.execute(
+                args: args, scanner: scanner, defaultIdleThresholdMinutes: 20
+            )
+            guard case let .time(time) = timeReply else { return XCTFail("Expected time, got \(timeReply)") }
+            XCTAssertEqual(time.totalActiveDurationSeconds, seconds)
+        }
+    }
+
+    func testHistoryClampsOnlyConfiguredDefaults() throws {
+        XCTAssertEqual(try HistoryMCPToolService.resolveIdleThreshold(nil, defaultThreshold: -1), 0)
+        XCTAssertEqual(try HistoryMCPToolService.resolveIdleThreshold(nil, defaultThreshold: 1441), 1440)
+        for invalid in [HistoryToolArgumentValue.int(-1), .int(1441), .invalid] {
+            XCTAssertThrowsError(try HistoryMCPToolService.resolveIdleThreshold(invalid, defaultThreshold: 20))
+        }
+    }
+
     func testCalendarTimeUsesSameLocalDayForBoundsAndGroupKeys() async throws {
         let workspace = tempRoot.appendingPathComponent("Workspaces/DateBoundary", isDirectory: true)
         let sessionID = UUID()

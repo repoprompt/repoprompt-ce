@@ -79,6 +79,157 @@ final class AppProfileLocationsTests: XCTestCase {
         }
     }
 
+    func testHeadlessCustomStorageRespectsProcessAndProfileDomains() throws {
+        let processName = "rp-test-process-\(UUID())"
+        let profileName = "rp-test-profile-\(UUID())"
+        let process = try XCTUnwrap(UserDefaults(suiteName: processName))
+        let profile = try XCTUnwrap(UserDefaults(suiteName: profileName))
+        defer {
+            process.removePersistentDomain(forName: processName)
+            profile.removePersistentDomain(forName: profileName)
+        }
+        process.set("/cli", forKey: "GlobalCustomStorageURL")
+        profile.set("/app", forKey: "GlobalCustomStorageURL")
+        let release = AppProfileLocations(identity: .repoPromptCE(.release))
+        let debug = AppProfileLocations(identity: .repoPromptCE(.debug), releaseCustomStorageRoots: [])
+        let releasePath = DirectHeadlessRuntimeLocationResolver.workspaceStoragePath(
+            processDefaults: process, locations: release, suite: { _ in
+                XCTFail("Release CLI must not read the GUI profile")
+                return profile
+            }
+        )
+        XCTAssertEqual(releasePath, "/cli")
+        let debugPath = DirectHeadlessRuntimeLocationResolver.workspaceStoragePath(
+            processDefaults: process, locations: debug, suite: { domain in
+                XCTAssertEqual(domain, debug.preferencesDomain)
+                return profile
+            }
+        )
+        XCTAssertEqual(debugPath, "/app")
+        XCTAssertNil(DirectHeadlessRuntimeLocationResolver.workspaceStoragePath(
+            processDefaults: process, locations: debug, suite: { _ in nil }
+        ))
+    }
+
+    func testSocketDebugLogHonorsOptInAndProtectsReleaseLog() throws {
+        let suite = "rp-test-socket-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try withFixture { _, debug in
+            let release = AppProfileLocations(identity: .repoPromptCE(.release), homeDirectory: debug.homeDirectory)
+            let releaseLog = release.applicationSupportRoot.appendingPathComponent("socket-proxy-debug.log")
+            let debugLog = debug.applicationSupportRoot.appendingPathComponent("socket-proxy-debug.log")
+            let sentinel = Data("keep release".utf8)
+            try FileManager.default.createDirectory(at: release.applicationSupportRoot, withIntermediateDirectories: true)
+            try sentinel.write(to: releaseLog)
+            defaults.set(false, forKey: "enableSocketDebugLog")
+            XCTAssertNil(try openSocketDebugLog(defaults: defaults, environment: [:], locations: debug))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: debugLog.path))
+
+            defaults.set(true, forKey: "enableSocketDebugLog")
+            let handle = try XCTUnwrap(openSocketDebugLog(defaults: defaults, environment: [:], locations: debug))
+            let content = Data("debug only".utf8)
+            try handle.write(contentsOf: content)
+            try handle.close()
+            XCTAssertEqual(try Data(contentsOf: debugLog), content)
+            XCTAssertEqual(try Data(contentsOf: releaseLog), sentinel)
+
+            try FileManager.default.removeItem(at: debugLog)
+            try FileManager.default.createSymbolicLink(at: debugLog, withDestinationURL: releaseLog)
+            XCTAssertThrowsError(try openSocketDebugLog(defaults: defaults, environment: [:], locations: debug))
+            XCTAssertEqual(try Data(contentsOf: releaseLog), sentinel)
+
+            defaults.set(false, forKey: "enableSocketDebugLog")
+            let fresh = try XCTUnwrap(openSocketDebugLog(
+                defaults: defaults, environment: ["MCP_SOCKET_DEBUG": "1"], locations: release
+            ))
+            try fresh.close()
+            XCTAssertEqual(try Data(contentsOf: releaseLog), Data())
+        }
+    }
+
+    func testConcurrentSocketLogWritersStayVisibleAndRejectLinkedFiles() throws {
+        let name = "rp-test-helpers-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        try withFixture { _, debug in
+            let release = AppProfileLocations(identity: .repoPromptCE(.release), homeDirectory: debug.homeDirectory)
+            let releaseLog = release.applicationSupportRoot.appendingPathComponent("socket-proxy-debug.log")
+            let debugLog = debug.applicationSupportRoot.appendingPathComponent("socket-proxy-debug.log")
+            let sentinel = Data("keep release".utf8)
+            try FileManager.default.createDirectory(at: release.applicationSupportRoot, withIntermediateDirectories: true)
+            try sentinel.write(to: releaseLog)
+            func openWriter() throws -> FileHandle {
+                try XCTUnwrap(openSocketDebugLog(
+                    defaults: defaults, environment: ["MCP_SOCKET_DEBUG": "1"], locations: debug
+                ))
+            }
+
+            let first = try openWriter()
+            try first.write(contentsOf: Data("old".utf8))
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: debugLog.path)
+            let second = try openWriter()
+            let attributes = try FileManager.default.attributesOfItem(atPath: debugLog.path)
+            XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+            try second.write(contentsOf: Data("second".utf8))
+            try first.write(contentsOf: Data(" first".utf8))
+            XCTAssertEqual(try Data(contentsOf: debugLog), Data("second first".utf8))
+            try second.close()
+
+            try FileManager.default.removeItem(at: debugLog)
+            try FileManager.default.createSymbolicLink(at: debugLog, withDestinationURL: releaseLog)
+            try first.write(contentsOf: Data("late write".utf8))
+            try first.close()
+            XCTAssertEqual(try Data(contentsOf: releaseLog), sentinel)
+
+            try FileManager.default.removeItem(at: debugLog)
+            try FileManager.default.linkItem(at: releaseLog, to: debugLog)
+            XCTAssertThrowsError(try openSocketDebugLog(
+                defaults: defaults, environment: ["MCP_SOCKET_DEBUG": "1"], locations: debug
+            ))
+            XCTAssertEqual(try Data(contentsOf: releaseLog), sentinel)
+        }
+    }
+
+    func testDiagnosticFlagsUseLiveProcessSettings() async throws {
+        let name = "rp-test-diagnostics-\(UUID())"
+        let suite = try XCTUnwrap(UserDefaults(suiteName: name))
+        let previous = RuntimeDiagnosticFlag.installReader { flag in
+            UserDefaults(suiteName: name)?.bool(forKey: flag.rawValue) == true
+        }
+        defer {
+            RuntimeDiagnosticFlag.installReader(previous)
+            suite.removePersistentDomain(forName: name)
+        }
+        suite.set(false, forKey: "enableMCPResponseDeliveryTrace")
+        suite.set(false, forKey: "enableAgentModePerfDiagnostics")
+        suite.set(false, forKey: "editFlowPerfEnabled")
+        XCTAssertFalse(RuntimeDiagnosticFlag.responseDelivery.isEnabled)
+        XCTAssertFalse(RuntimeDiagnosticFlag.editFlow.isEnabled)
+        suite.set(true, forKey: "enableMCPResponseDeliveryTrace")
+        XCTAssertTrue(RuntimeDiagnosticFlag.responseDelivery.isEnabled)
+        XCTAssertTrue(MCPResponseDeliveryTracer.successTracingEnabled)
+        XCTAssertFalse(RuntimeDiagnosticFlag.editFlow.isEnabled)
+        suite.set(true, forKey: "editFlowPerfEnabled")
+        XCTAssertTrue(RuntimeDiagnosticFlag.editFlow.isEnabled)
+        #if DEBUG || EDIT_FLOW_PERF
+            XCTAssertTrue(EditFlowPerf.isEnabled)
+        #else
+            XCTAssertFalse(EditFlowPerf.isEnabled)
+        #endif
+        suite.set(false, forKey: "enableMCPResponseDeliveryTrace")
+        XCTAssertFalse(RuntimeDiagnosticFlag.responseDelivery.isEnabled)
+        suite.set(true, forKey: "enableAgentModePerfDiagnostics")
+        XCTAssertTrue(RuntimeDiagnosticFlag.agentPerformance.isEnabled)
+
+        RuntimeDiagnosticFlag.installReader { $0 == .responseDelivery }
+        let stayedEnabled = await Task.detached {
+            (0 ..< 8192).allSatisfy { _ in RuntimeDiagnosticFlag.responseDelivery.isEnabled }
+        }.value
+        XCTAssertTrue(stayedEnabled)
+        XCTAssertFalse(RuntimeDiagnosticFlag.agentPerformance.isEnabled)
+    }
+
     func testHeadlessRootUsesIdentityAndRefusesProductionOverride() throws {
         try withFixture { directory, locations in
             let headless = try DirectHeadlessRuntimeLocationResolver.resolve(
