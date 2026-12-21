@@ -278,7 +278,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         guard !isFrozen else { return }
         isDirty = true
         guard drainTask == nil else { return }
-        drainTask = Task { @MainActor [weak self] in
+        drainTask = Task { [weak self] in
             while let self, isDirty, !isFrozen {
                 isDirty = false
                 await performPass()
@@ -1202,7 +1202,7 @@ package final class AgentSessionOversightLaunchCoordinator {
               settled.state == entry.state, settled.closedReferences == entry.closedReferences,
               settled.parkedReference == nil
         else { return }
-        @MainActor func recordTerminalSettlement() {
+        func recordTerminalSettlement() {
             settled.state = .terminal(reason)
             settled.token = nil
             settled.reference = nil

@@ -200,7 +200,7 @@ package final class ClaudeControllerLifecycleState {
         operation: @escaping @MainActor () async -> NativeAgentRuntimeSessionRef
     ) -> Task<NativeAgentRuntimeSessionRef, Never> {
         guard pendingResumeTransferTasksByTabID[tabID] == nil else {
-            let task = Task { @MainActor in
+            let task = Task {
                 await operation()
             }
             retiredResumeTransferTasksByTabID[tabID, default: []].append(task)
@@ -209,7 +209,7 @@ package final class ClaudeControllerLifecycleState {
         let generation = UUID()
         pendingResumeTransferGenerationByTabID[tabID] = generation
         pendingResumeTransferEpochByTabID[tabID] = captureProviderSessionID ? contextEpoch : nil
-        let task = Task { @MainActor in
+        let task = Task {
             await operation()
         }
         pendingResumeTransferTasksByTabID[tabID] = task
@@ -267,7 +267,7 @@ package final class ClaudeControllerLifecycleState {
         tabID: UUID
     ) {
         withdrawnProviderRetirementsByTabID[tabID, default: []].append(retirement)
-        Task { @MainActor [weak self] in
+        Task { [weak self] in
             _ = await retirement.value
             guard let self else { return }
             withdrawnProviderRetirementsByTabID[tabID]?.removeAll { $0 == retirement }

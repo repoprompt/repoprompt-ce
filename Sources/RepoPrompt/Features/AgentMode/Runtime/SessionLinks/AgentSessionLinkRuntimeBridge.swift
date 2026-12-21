@@ -692,7 +692,7 @@ final class AgentSessionLinkRuntimeBridge {
         self.now = now
         self.monotonicNow = monotonicNow
         continuityChangeCancellable = NotificationCenter.default.publisher(for: .agentOverseerContinuityDidChange)
-            .sink { [weak self] _ in
+            .sink { @Sendable [weak self] _ in
                 Task { @MainActor [weak self] in await self?.refreshContinuityDiagnostics() }
             }
     }

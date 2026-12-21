@@ -226,7 +226,7 @@ package final class AgentSessionObservationRuntime {
     }
 
     private func scheduleOversightPresentation(for session: AgentTabSession) {
-        Task { @MainActor [weak self, weak session] in
+        Task { [weak self, weak session] in
             guard let self, let session, let scope, scope.sessions[session.tabID] === session else { return }
             scope.presentation.oversightBindingChanged(session)
         }
@@ -321,7 +321,7 @@ package final class AgentSessionObservationRuntime {
         let scheduledGeneration = session.derivedTranscriptRefreshGeneration
         session.derivedTranscriptRefreshTask?.cancel()
         session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = delaysForBackground
-        session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session] in
+        session.derivedTranscriptRefreshTask = Task { [self, owner, session] in
             defer {
                 if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
                     session.derivedTranscriptRefreshTask = nil

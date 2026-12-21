@@ -93,7 +93,7 @@ package final class AgentSessionMessageDelivery {
         operation: @escaping @MainActor () async -> Outcome
     ) -> Task<Outcome, Never> {
         let id = UUID()
-        let task = Task { @MainActor in
+        let task = Task {
             defer {
                 effects.removeValue(forKey: id)
                 onSettled()

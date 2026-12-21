@@ -908,14 +908,17 @@ package struct AgentSessionLinkDecoratedProviderText {
 /// rule an observer that never completes a turn could retain one rendered fragment per attempt.
 ///
 /// Nothing here is persisted: links do not survive a restart, so neither may an owed supplement.
-@MainActor
+/// The owning execution runtime confines this synchronous, non-Sendable store.
+/// Rendering and decoration may call back into the same runtime.
 package final class AgentSessionLinkOutboundPromptClaimStore {
     /// Hard per-observer ceiling on unaccepted claims. Eviction is oldest-first: a claim that has sat
     /// unaccepted through this many later dispatches is not coming back, and the current dispatch's
     /// claim is always the one worth keeping.
-    package nonisolated static let pendingClaimsPerObserverLimit = 16
+    package static let pendingClaimsPerObserverLimit = 16
 
     private struct ObserverState {
+        /// A nested write or a lost binding invalidates a partially rendered claim.
+        var activeComposition: UUID?
         var pending: [AgentSessionLinkPromptDispatchID: AgentSessionLinkOutboundPromptClaim] = [:]
         /// Insertion order of `pending`, oldest first, so the bound evicts deterministically.
         var pendingOrder: [AgentSessionLinkPromptDispatchID] = []
@@ -1205,8 +1208,16 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         // Fail closed on a mismatched pairing rather than filing one incarnation's claim under
         // another session's state.
         guard epoch.endpoint.sessionID == observerSessionID else { return refused }
+        let composition = UUID()
         var state = states[observerSessionID] ?? ObserverState()
-        defer { states[observerSessionID] = state }
+        state.activeComposition = composition
+        states[observerSessionID] = state
+        defer {
+            if states[observerSessionID]?.activeComposition == composition {
+                state.activeComposition = nil
+                states[observerSessionID] = state
+            }
+        }
 
         state.rebase(to: epoch)
         // Every pending claim rendered against a superseded revision is terminal by construction, so
@@ -1291,6 +1302,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                 providerContext: epoch.providerContext,
                 requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
             ))
+            guard states[observerSessionID]?.activeComposition == composition else { return refused }
             state.renderedFingerprint = fingerprint
             state.renderedResult = rendered
         }
@@ -1378,6 +1390,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             claim.managedMetadataRequirements = offered.filter { seen.insert($0).inserted }
         }
         claim.localInput = decorateLocalInputs(rendered)
+        guard states[observerSessionID]?.activeComposition == composition else { return refused }
         state.setPending(claim)
         // Recorded at hand-off, not at dispatch: the store never learns whether the caller's transport
         // succeeded, so this is the only point where the possibility is knowable at all.
@@ -1565,7 +1578,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// already reserved, or dropping one that a retry was about to reuse.
     package func abandon(_ claim: AgentSessionLinkOutboundPromptClaim) {
         guard var state = states[claim.observerSessionID] else { return }
-        guard state.epochToken == claim.epochToken else { return }
+        guard state.pending[claim.dispatchID] == claim else { return }
+        state.activeComposition = nil
         state.removePending(claim.dispatchID)
         states[claim.observerSessionID] = state
     }
@@ -1588,7 +1602,12 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     package func accept(_ claim: AgentSessionLinkOutboundPromptClaim) {
         guard var state = states[claim.observerSessionID] else { return }
         guard state.epochToken == claim.epochToken else { return }
-        state.removePending(claim.dispatchID)
+        state.activeComposition = nil
+        // A delayed provider receipt can settle an older revision while a replacement
+        // under the same dispatch ID is still owed.
+        if state.pending[claim.dispatchID] == claim {
+            state.removePending(claim.dispatchID)
+        }
         // The guidance the model was physically handed. Monotone, and advanced only for a batch that
         // actually reached the provider, so a failed or budget-omitted render leaves the full block
         // owed. Two claims rendered before the first acceptance may both carry it — harmless
@@ -1641,12 +1660,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         }
         state.lastAcceptedRevision = membership.linkSetRevision
         state.lastAcceptedHadLinks = membership.hasLinks
-        // A confirmed inventory pins the exposure at its own revision. The closing-notice half of
-        // this rule ran above, before the gate, because it must also apply to an acknowledgement
-        // that moves nothing else.
-        if membership.hasLinks {
-            state.possiblyDeliveredLinkRevision = membership.linkSetRevision
-        }
+        // A late acknowledgement cannot erase a newer inventory handed to the provider.
+        state.recordPossibleDelivery(of: claim)
         // Retires every other pending claim at or below the acknowledged revision, including the
         // superseded inventory claims of a same-revision eligibility loss. Passive-only claims carry
         // no membership revision and are deliberately left alone: their dispatches are still live.
@@ -1679,13 +1694,15 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// will be acknowledged or abandoned on their own terms.
     package func invalidateAcknowledgedContext(observerSessionID: UUID) {
         guard var state = states[observerSessionID] else { return }
-        guard state.lastAcceptedRevision != nil
+        guard state.activeComposition != nil
+            || state.lastAcceptedRevision != nil
             || state.possiblyDeliveredLinkRevision != nil
             || state.lastAcceptedInventoryGuidanceRevision != nil
             || state.lastAcceptedLaneGuidanceRevision != nil
         else {
             return
         }
+        state.activeComposition = nil
         state.lastAcceptedRevision = nil
         state.lastAcceptedHadLinks = false
         state.lastAcceptedInventoryGuidanceRevision = nil

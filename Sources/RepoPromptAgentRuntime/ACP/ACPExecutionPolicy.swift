@@ -157,14 +157,15 @@ package enum ACPExecutionPolicy {
         return String(describing: error)
     }
 
-    @MainActor
     package static func executeTransientOperation(
+        isolation: isolated (any Actor)? = #isolation,
         _ operation: () async throws -> ACPTransientOperationResult
     ) async -> ACPTransientExecutionClassification {
         var explicitFailureText: String??
         var attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles
         var retainsController = false
         let report = await DomainAgentRunExecutionCore.execute(
+            isolation: isolation,
             failureText: { error in
                 if let failure = error as? ExplicitTerminalFailure {
                     return failure.errorText ?? ""
@@ -218,8 +219,8 @@ package enum ACPExecutionPolicy {
 
     /// Configuration calls can suspend on provider RPCs. Re-check ownership before and after
     /// every step so an attempt superseded during one response cannot continue with later writes.
-    @MainActor
     package static func performConfigurationSequenceIfCurrent(
+        isolation _: isolated (any Actor)? = #isolation,
         isCurrent: () -> Bool,
         operations: [() async throws -> Void]
     ) async throws -> Bool {

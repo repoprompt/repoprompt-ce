@@ -1718,6 +1718,90 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
         )
     }
 
+    func testClaimCallbacksCanReadPendingStateAndForgetDuringDecoration() throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let previous = try XCTUnwrap(claim(store, dispatchID: .codexNativeSend(UUID()), inventory: inventory(revision: 1, targetCount: 1)))
+        var phases: [String] = []
+        let outcome = store.claimOutcome(
+            dispatchID: .codexNativeSend(UUID()),
+            epoch: epoch,
+            inventory: inventory(revision: 2, targetCount: 2),
+            decorateLocalInputs: { _ in
+                phases.append("decorate")
+                store.forget(observerSessionID: self.observerSessionID)
+                return nil
+            },
+            render: { request in
+                phases.append("render")
+                XCTAssertTrue(store.isPending(previous))
+                return self.render(request)
+            }
+        )
+        guard case .nothingOwed = outcome else { return XCTFail("An unbound observer cannot receive this supplement") }
+        XCTAssertEqual(phases, ["render", "decorate"])
+        XCTAssertFalse(store.test_hasState(observerSessionID: observerSessionID))
+    }
+
+    func testNestedWriterWinsOverOuterRenderAndDoesNotRunStaleDecoration() throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let dispatchID = AgentSessionLinkPromptDispatchID.codexFallback(queueID: UUID())
+        var replacement: AgentSessionLinkOutboundPromptClaim?
+        let outcome = store.claimOutcome(
+            dispatchID: dispatchID,
+            epoch: epoch,
+            inventory: inventory(revision: 1, targetCount: 1),
+            decorateLocalInputs: { _ in
+                XCTFail("The outer render is stale")
+                return nil
+            },
+            render: { request in
+                replacement = self.claim(store, dispatchID: dispatchID, inventory: self.inventory(revision: 2, targetCount: 2))
+                return self.render(request)
+            }
+        )
+        guard case .nothingOwed = outcome else { return XCTFail("A superseded render cannot publish") }
+        let current = try XCTUnwrap(replacement)
+        XCTAssertTrue(store.isPending(current))
+        XCTAssertEqual(store.test_pendingClaimCount(observerSessionID: observerSessionID), 1)
+    }
+
+    func testLateReceiptAndAbandonmentDoNotDropSameEpochReplacement() throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let dispatchID = AgentSessionLinkPromptDispatchID.codexFallback(queueID: UUID())
+        let older = try XCTUnwrap(claim(store, dispatchID: dispatchID, inventory: inventory(revision: 1, targetCount: 1)))
+        let newer = try XCTUnwrap(claim(store, dispatchID: dispatchID, inventory: inventory(revision: 2, targetCount: 2)))
+        XCTAssertEqual(older.epochToken, newer.epochToken)
+
+        store.abandon(older)
+        XCTAssertTrue(store.isPending(newer))
+        store.accept(older)
+        XCTAssertTrue(store.isPending(newer))
+        XCTAssertEqual(store.test_lastAcceptedRevision(observerSessionID: observerSessionID), 1)
+        store.accept(newer)
+        XCTAssertFalse(store.isPending(newer))
+        XCTAssertEqual(store.test_lastAcceptedRevision(observerSessionID: observerSessionID), 2)
+    }
+
+    func testLateAcknowledgementsCannotSilenceRevocationOfANewerInventory() throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        func dispatch(_ revision: UInt64, _ count: Int) throws -> AgentSessionLinkOutboundPromptClaim {
+            try XCTUnwrap(claim(store, dispatchID: .codexNativeSend(UUID()), inventory: inventory(revision: revision, targetCount: count)))
+        }
+
+        let older = try dispatch(1, 1)
+        let closed = try dispatch(2, 0)
+        let newer = try dispatch(3, 1)
+        store.accept(older)
+        store.accept(closed)
+        XCTAssertTrue(store.isPending(newer))
+        XCTAssertEqual(store.test_possiblyDeliveredLinkRevision(observerSessionID: observerSessionID), 3)
+
+        let latest = try dispatch(4, 0)
+        XCTAssertEqual(latest.kind, .revocation)
+        store.accept(latest)
+        XCTAssertNil(claim(store, dispatchID: .codexNativeSend(UUID()), inventory: inventory(revision: 4, targetCount: 0)))
+    }
+
     func testRevisionStableRetryReusesAByteEquivalentFragment() {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let dispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())

@@ -16,7 +16,7 @@
   "ceilings": {
     "RepoPromptAgentRuntime": {
       "import_combine": 1,
-      "main_actor": 214
+      "main_actor": 196
     },
     "RepoPromptDomainRuntime": {
       "import_core_graphics": 2,
@@ -38,9 +38,6 @@
     }
   },
   "file_ceilings": {
-    "Sources/RepoPromptAgentRuntime/ACP/ACPExecutionPolicy.swift": {
-      "main_actor": 2
-    },
     "Sources/RepoPromptAgentRuntime/ACP/AgentACPSteeringAttemptLedger.swift": {
       "main_actor": 3
     },
@@ -54,19 +51,19 @@
       "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/AgentRunTerminalCommitBarrier.swift": {
-      "main_actor": 4
+      "main_actor": 3
     },
     "Sources/RepoPromptAgentRuntime/AgentRunTerminalSessionBinding.swift": {
       "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/AgentSessionMessageDelivery.swift": {
-      "main_actor": 6
+      "main_actor": 5
     },
     "Sources/RepoPromptAgentRuntime/Claude/ClaudeControllerEventListener.swift": {
       "main_actor": 3
     },
     "Sources/RepoPromptAgentRuntime/Claude/ClaudeCoordinatorSession.swift": {
-      "main_actor": 7
+      "main_actor": 4
     },
     "Sources/RepoPromptAgentRuntime/Codex/CodexPreferences.swift": {
       "main_actor": 1
@@ -74,14 +71,11 @@
     "Sources/RepoPromptAgentRuntime/Codex/CodexTurnRuntimeState.swift": {
       "main_actor": 1
     },
-    "Sources/RepoPromptAgentRuntime/Delegation/AgentSessionOversightIntentStore.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptAgentRuntime/Delegation/BatchConfirmationCoordinator.swift": {
       "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/Delegation/WorktreeOwnershipStore.swift": {
-      "main_actor": 3
+      "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentModeProcessRunIdentity.swift": {
       "main_actor": 1
@@ -96,7 +90,7 @@
       "main_actor": 3
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentSessionHostDrainRuntime.swift": {
-      "main_actor": 37
+      "main_actor": 36
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentSessionRunContinuationRuntime.swift": {
       "main_actor": 4
@@ -135,7 +129,7 @@
       "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionObservationRuntime.swift": {
-      "main_actor": 3
+      "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionPayloadBuilder.swift": {
       "main_actor": 1
@@ -170,21 +164,15 @@
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionTurnTimingRuntime.swift": {
       "main_actor": 1
     },
-    "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+ContextUsage.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+RestorationAndCreation.swift": {
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift": {
       "import_combine": 1,
-      "main_actor": 8
+      "main_actor": 7
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkDeliveryReadiness+Session.swift": {
       "main_actor": 2
-    },
-    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkPromptContext.swift": {
-      "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkProviderInputRelease.swift": {
       "main_actor": 1
@@ -196,7 +184,7 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionOversightLaunchCoordinator.swift": {
-      "main_actor": 6
+      "main_actor": 4
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionOversightLaunchHost.swift": {
       "main_actor": 2

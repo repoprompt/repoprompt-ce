@@ -232,7 +232,7 @@ package final class WorktreeOwnershipStore {
 
     private func persist() {
         guard persistChain == nil, loadState != .unloaded, let repository, !pending.isEmpty else { return }
-        persistChain = Task { @MainActor [weak self] in
+        persistChain = Task { [weak self] in
             guard let self else { return }
             while !pending.isEmpty {
                 do {
@@ -292,7 +292,7 @@ package final class WorktreeOwnershipStore {
         guard retryTask == nil else { return }
         let delay = retryDelay
         retryDelay = min(30, delay * 2)
-        retryTask = Task { @MainActor [weak self] in
+        retryTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
             guard let self else { return }
             retryTask = nil

@@ -575,7 +575,7 @@ package final class AgentRunTerminalCommitBarrier {
         tabID: UUID
     ) -> Task<Void, Never>? {
         guard let teardown else { return nil }
-        let task = Task { @MainActor [weak self] in
+        let task = Task { [weak self] in
             #if DEBUG
                 self?.perfRecorder.increment("run.terminal.teardown.started", tabID: tabID)
             #endif

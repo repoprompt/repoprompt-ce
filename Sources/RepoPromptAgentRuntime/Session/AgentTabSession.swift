@@ -1782,7 +1782,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Notes need the same ownership proof, but not the expired compact-start deadline.
     package var selfCompactNoteOwnerIsCurrent: AgentDispatchCondition?
 
-    @MainActor
     package func selfCompactNoteDispatchIsCurrent(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
         guard (selfCompactNoteOwnerIsCurrent ?? selfCompactDispatchIsCurrent)?() != false else {
             selfCompactNativeCompletion?.cancelUnattemptedNoteIfOwnerLost(dispatchID)
