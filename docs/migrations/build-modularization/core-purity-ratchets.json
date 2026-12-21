@@ -15,9 +15,8 @@
   "closure_bag_max_properties": 8,
   "ceilings": {
     "RepoPromptAgentRuntime": {
-      "import_combine": 5,
-      "main_actor": 214,
-      "userdefaults_standard": 3
+      "import_combine": 1,
+      "main_actor": 214
     },
     "RepoPromptDomainRuntime": {
       "import_core_graphics": 2,
@@ -106,7 +105,6 @@
       "main_actor": 3
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentSessionHostDrainRuntime.swift": {
-      "import_combine": 1,
       "main_actor": 37
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentSessionRunContinuationRuntime.swift": {
@@ -114,9 +112,6 @@
     },
     "Sources/RepoPromptAgentRuntime/Execution/ClaudeWakeContextPressure.swift": {
       "main_actor": 5
-    },
-    "Sources/RepoPromptAgentRuntime/History/HistoryMCPToolService+GroupingAndRendering.swift": {
-      "userdefaults_standard": 1
     },
     "Sources/RepoPromptAgentRuntime/Primitives/ListenerRegistry.swift": {
       "main_actor": 5
@@ -161,7 +156,6 @@
       "main_actor": 4
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionPresentationRuntime.swift": {
-      "import_combine": 1,
       "main_actor": 3
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionRuntimeStore+Settlement.swift": {
@@ -177,8 +171,7 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionTranscriptRefreshRuntime.swift": {
-      "main_actor": 1,
-      "userdefaults_standard": 1
+      "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionTranscriptRuntime.swift": {
       "main_actor": 1
@@ -190,7 +183,6 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+RestorationAndCreation.swift": {
-      "import_combine": 1,
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift": {
@@ -217,12 +209,6 @@
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionOversightLaunchHost.swift": {
       "main_actor": 2
-    },
-    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionOversightState.swift": {
-      "import_combine": 1
-    },
-    "Sources/RepoPromptAgentRuntime/Transcript/AgentTranscriptProjectionBuilder.swift": {
-      "userdefaults_standard": 1
     },
     "Sources/RepoPromptDomainRuntime/Attachments/AttachmentImageNormalizer.swift": {
       "import_core_graphics": 1,

@@ -243,7 +243,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
 
         var publishedText: String?
-        let observation = fixture.scope.presentation.transcriptChanges(for: session).sink {
+        let observation = fixture.scope.presentation.observeTranscriptChanges(for: session) {
             publishedText = session.workingTranscriptProjection.workingRows.last?.text
         }
         defer { observation.cancel() }

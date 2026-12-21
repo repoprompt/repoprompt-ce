@@ -5,6 +5,24 @@ import RepoPromptShared
 import XCTest
 
 final class CodexRuntimePoliciesTests: XCTestCase {
+    func testDebugLoggingSurvivesRepeatedTranscriptReadsAndProviderReplacement() async {
+        let previous = CodexDebugLogging.installProvider { true }
+        defer { CodexDebugLogging.installProvider(previous) }
+
+        // Saving several hundred sessions repeatedly consults the live flag on a worker.
+        let stayedEnabled = await Task.detached {
+            (0 ..< 8192).allSatisfy { _ in CodexDebugLogging.isEnabled }
+        }.value
+        XCTAssertTrue(stayedEnabled)
+
+        CodexDebugLogging.installProvider {
+            CodexDebugLogging.installProvider { false }
+            return true
+        }
+        XCTAssertTrue(CodexDebugLogging.isEnabled)
+        XCTAssertFalse(CodexDebugLogging.isEnabled)
+    }
+
     func testComposeGoalObjectiveWithoutAndWithWorkflow() {
         let plain = CodexGoalSlashPolicy.composeGoalObjective(
             rawObjective: "  ship release  ",

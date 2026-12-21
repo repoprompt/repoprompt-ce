@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 @testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -64,6 +63,53 @@ final class TestAgentSessionPresenter: AgentSessionPresenter {
 
 @MainActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
+    func testTranscriptDeliverySkipsCancelledReaderAndDefersNewReader() {
+        let presentation = AgentSessionPresentationRuntime()
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        var deliveries: [String] = []
+        var later: AgentRuntimeSubscription?
+        var replacement: AgentRuntimeSubscription?
+        let first = presentation.observeTranscriptChanges(for: session) {
+            deliveries.append("first")
+            later?.cancel()
+            if replacement == nil {
+                replacement = presentation.observeTranscriptChanges(for: session) {
+                    deliveries.append("replacement")
+                }
+            }
+        }
+        defer {
+            first.cancel()
+            later?.cancel()
+            replacement?.cancel()
+        }
+        later = presentation.observeTranscriptChanges(for: session) { deliveries.append("cancelled") }
+
+        presentation.transcriptSnapshotChanged(session)
+        XCTAssertEqual(deliveries, ["first"])
+        presentation.notifyTranscriptReaders()
+        XCTAssertEqual(deliveries, ["first", "first", "replacement"])
+        first.cancel()
+        presentation.transcriptSnapshotChanged(session)
+        XCTAssertEqual(deliveries, ["first", "first", "replacement", "replacement"])
+    }
+
+    func testCancellingObserverReleasesCapturedSubscriptionOutsideLock() {
+        let source = AgentRuntimeEventBroadcaster<Int>()
+        var deliveries: [Int] = []
+        func makeOuter() -> AgentRuntimeSubscription {
+            let inner = source.observe { deliveries.append($0) }
+            return source.observe { [inner] _ in withExtendedLifetime(inner) {} }
+        }
+
+        let outer = makeOuter()
+        source.send(1)
+        outer.cancel()
+        outer.cancel()
+        source.send(2)
+        XCTAssertEqual(deliveries, [1])
+    }
+
     func testDroppingPopulatedScopeInvalidatesWriterCensus() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         var scope: AgentSessionRuntimeStore.Scope? = store.makeScope()
@@ -72,8 +118,12 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let sessionID = UUID()
         child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: sessionID, workspaceID: workspaceID))
         let installed = expectation(description: "initial writer delivered")
-        let changes = store.writerRunStateChanges.filter { $0.contains(sessionID) }
-        let initial = changes.prefix(1).sink { _ in installed.fulfill() }
+        var didFulfillInstalled = false
+        let initial = store.observeWriterRunStateChanges { ids in
+            guard !didFulfillInstalled, ids.contains(sessionID) else { return }
+            didFulfillInstalled = true
+            installed.fulfill()
+        }
         defer { initial.cancel() }
         scope?.installSession(child)
         await fulfillment(of: [installed], timeout: 5)
@@ -81,7 +131,12 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
         // Only a separate invalidation after release can satisfy the second expectation.
         let released = expectation(description: "writer no longer present")
-        let observer = changes.prefix(1).sink { _ in released.fulfill() }
+        var didFulfillReleased = false
+        let observer = store.observeWriterRunStateChanges { ids in
+            guard !didFulfillReleased, ids.contains(sessionID) else { return }
+            didFulfillReleased = true
+            released.fulfill()
+        }
         defer { observer.cancel() }
         scope = nil
         await fulfillment(of: [released], timeout: 5)

@@ -1008,7 +1008,8 @@ import XCTest
                     let writer = try await manager.sessionLinkHost.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
                     try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
                     let viewModel = window.agentModeViewModel
-                    _ = await viewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                    let adopted = await viewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                    XCTAssertTrue(adopted)
                     fixture.ownAgentHostForCleanup(viewModel.runtimeHost)
                     viewModel.setAgentModeActive(true)
                     let store = viewModel.ui.runningSessionTranscript
@@ -1023,7 +1024,7 @@ import XCTest
                     viewModel.syncSidebarUIState(refresh: true)
                     sidebarUI.setSidebarTab(.active)
                     XCTAssertFalse(projection().filteredSessions.contains { $0.tabID == lane.id })
-                    let beforeRun = sidebarUI.snapshot.revision
+                    let beforeRun = sidebarUI.snapshot.rowContentRevision
                     writer.session.isPreparingInitialWorktree = true
                     XCTAssertFalse(viewModel.presentRunningSessionTranscript(tabID: lane.id, expectedSessionID: sessionID, in: active))
                     writer.session.isPreparingInitialWorktree = false
@@ -1042,8 +1043,14 @@ import XCTest
                             writer.session.runState = .completed
                         }
                     }
-                    try await AsyncTestWait.waitUntil("the retained writer invalidates the sidebar") {
-                        sidebarUI.snapshot.revision > beforeRun
+                    // A projection can read live state before the sidebar has observed the writer.
+                    // The first observation seeds the baseline and cannot itself raise a badge.
+                    try await AsyncTestWait.waitUntil("the sidebar observes the exact running background writer") {
+                        guard let observed = viewModel.sidebarWriters.observed[lane.id] else { return false }
+                        return sidebarUI.snapshot.rowContentRevision > beforeRun
+                            && viewModel.currentTabID == foreground.id
+                            && observed.identity == writer.identity
+                            && observed.state == .running
                     }
                     let running = projection()
                     let row = try XCTUnwrap(running.filteredSessions.first { $0.tabID == lane.id })
@@ -1157,7 +1164,7 @@ import XCTest
 
                     XCTAssertTrue(writer.session.runLifecycle.beginTerminalCommit())
                     var publishedAfterBarrier = false
-                    let barrierObservation = writer.scope.presentation.transcriptChanges(for: writer.session).sink {
+                    let barrierObservation = writer.scope.presentation.observeTranscriptChanges(for: writer.session) {
                         if !writer.session.terminalCommitInProgress { publishedAfterBarrier = true }
                     }
                     defer { barrierObservation.cancel() }

@@ -673,6 +673,25 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         .eraseToAnyPublisher()
     }
 
+    func notifyObjectWillChange() {
+        objectWillChange.send()
+    }
+
+    package func observeMonitorReadinessChanges(
+        deliverOnMainAsync: Bool = false,
+        _ handler: @escaping () -> Void
+    ) -> AgentRuntimeSubscription {
+        let cancellable: AnyCancellable = if deliverOnMainAsync {
+            monitorReadinessChangePublisher
+                .receive(on: DispatchQueue.main)
+                .sink { _ in handler() }
+        } else {
+            monitorReadinessChangePublisher
+                .sink { _ in handler() }
+        }
+        return AgentRuntimeSubscription { cancellable.cancel() }
+    }
+
     /// Every oversight-subsystem value this exact incarnation owns: durable Auto-wake selection, the
     /// one reserved automatic follow-up, failure suppression, per-lane snooze policy, and the
     /// target-declared waiting context. `AgentSessionOversightState` documents each field's

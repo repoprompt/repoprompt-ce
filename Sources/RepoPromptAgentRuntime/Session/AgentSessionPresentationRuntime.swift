@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import RepoPromptDomainRuntime
 
@@ -104,12 +103,12 @@ package extension AgentSessionPresenter {
 package extension AgentSessionRuntimeStore {
     /// Store-wide invalidation for readers that have no presentation attachment to the writer.
     internal struct WriterChanges {
-        fileprivate let subject = PassthroughSubject<Set<UUID>, Never>()
+        fileprivate let broadcaster = AgentRuntimeEventBroadcaster<Set<UUID>>()
         fileprivate var pending: Set<UUID> = []
     }
 
-    var writerRunStateChanges: AnyPublisher<Set<UUID>, Never> {
-        writerChanges.subject.eraseToAnyPublisher()
+    func observeWriterRunStateChanges(_ receive: @escaping (Set<UUID>) -> Void) -> AgentRuntimeSubscription {
+        writerChanges.broadcaster.observe(receive)
     }
 
     /// Deliver after synchronous replacement/rebinding has finished, including both sides of a conflict.
@@ -121,7 +120,7 @@ package extension AgentSessionRuntimeStore {
             guard let self else { return }
             let changed = writerChanges.pending
             writerChanges.pending = []
-            writerChanges.subject.send(changed)
+            writerChanges.broadcaster.send(changed)
         }
     }
 }
@@ -153,12 +152,18 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package var detachedSink: DetachedSink?
-    private let transcriptChanges = PassthroughSubject<ObjectIdentifier?, Never>()
+    private let transcriptChanges = AgentRuntimeEventBroadcaster<ObjectIdentifier?>()
 
     /// A transcript reader observes values without becoming an interactive presenter.
-    package func transcriptChanges(for session: AgentTabSession) -> AnyPublisher<Void, Never> {
+    package func observeTranscriptChanges(
+        for session: AgentTabSession,
+        _ receive: @escaping () -> Void
+    ) -> AgentRuntimeSubscription {
         let identity = ObjectIdentifier(session)
-        return transcriptChanges.filter { $0 == nil || $0 == identity }.map { _ in () }.eraseToAnyPublisher()
+        return transcriptChanges.observe { changedIdentity in
+            guard changedIdentity == nil || changedIdentity == identity else { return }
+            receive()
+        }
     }
 
     package func transcriptSnapshotChanged(_ session: AgentTabSession) {
@@ -469,7 +474,7 @@ package final class AgentSessionPresentationRuntime {
 }
 
 package extension AgentSessionRuntimeStore {
-    internal typealias IndexCommits = PassthroughSubject<(WriterIdentity, AgentSessionIndexEntry), Never>
+    internal typealias IndexCommits = AgentRuntimeEventBroadcaster<(WriterIdentity, AgentSessionIndexEntry)>
 
     internal func publishIndexCommit(_ receipt: AgentSessionSaveRuntime.Receipt, writer: Writer, count: Int) {
         let payload = receipt.payload
@@ -483,8 +488,8 @@ package extension AgentSessionRuntimeStore {
         )))
     }
 
-    func observeIndexCommits(_ receive: @escaping (WriterIdentity, AgentSessionIndexEntry) -> Void) -> AnyCancellable {
-        indexCommits.sink { [weak self] identity, entry in
+    func observeIndexCommits(_ receive: @escaping (WriterIdentity, AgentSessionIndexEntry) -> Void) -> AgentRuntimeSubscription {
+        indexCommits.observe { [weak self] identity, entry in
             // A previous subscriber can synchronously replace the binding.
             guard self?.indexedRetainedChild(workspaceID: identity.workspaceID, sessionID: entry.id)?.identity == identity else { return }
             receive(identity, entry)

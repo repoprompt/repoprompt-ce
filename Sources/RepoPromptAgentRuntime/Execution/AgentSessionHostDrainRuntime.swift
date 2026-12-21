@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import RepoPromptDomainRuntime
 
@@ -125,7 +124,7 @@ package final class AgentSessionHostDrainRuntime {
     private var task: Task<Void, Never>?
     private var shutdownPreparation: Task<Void, Never>?
     private var shutdownPreparationFinished = false
-    private var observations: Set<AnyCancellable> = []
+    private var observations: [AgentRuntimeSubscription] = []
     private var waiters: [UUID: CheckedContinuation<Outcome, Never>] = [:]
     private var deferredVisits: [UUID: @MainActor () -> Void] = [:]
     private var dispatchingDeferredVisits = false
@@ -186,9 +185,9 @@ package final class AgentSessionHostDrainRuntime {
             scope.retainDrain(self)
         }
         for session in sessions {
-            session.monitorReadinessChangePublisher.sink { [weak scope] _ in
+            observations.append(session.observeMonitorReadinessChanges { [weak scope] in
                 Task { @MainActor [weak scope] in scope?.noteSettlementChanged() }
-            }.store(in: &observations)
+            })
         }
     }
 
