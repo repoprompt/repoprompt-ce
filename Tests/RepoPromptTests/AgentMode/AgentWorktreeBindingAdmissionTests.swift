@@ -2053,7 +2053,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         XCTAssertNil(session.pendingWorktreeMergeReview)
         let ready = XCTestExpectation(description: "Review published or request finished")
         var published = false
-        let observation = session.$pendingWorktreeMergeReview.first { $0 != nil }.sink { _ in
+        let observation = session.observeStateChanges {
+            guard !published, session.pendingWorktreeMergeReview != nil else { return }
             published = true
             ready.fulfill()
         }

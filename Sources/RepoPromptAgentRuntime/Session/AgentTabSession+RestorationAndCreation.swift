@@ -39,13 +39,10 @@ package extension AgentTabSession {
         get { bindingRestoration.restorationReadiness }
         set {
             let oldValue = restorationReadiness
-            if newValue != oldValue {
-                notifyObjectWillChange()
-            }
             bindingRestoration.restorationReadiness = newValue
             if oldValue != restorationReadiness {
                 invalidateWriterState()
-                noteMonitorObservationInputsChanged()
+                noteMonitorObservationInputsChanged(also: .presentation)
                 AgentSessionLinkCandidateReadinessSignal.didChange()
             }
         }
@@ -92,7 +89,10 @@ package extension AgentTabSession {
             editor.draftText = ""
             editor.pendingTaggedFileAttachments.removeAll()
             editor.selectedWorkflow = nil
+            let attachmentsChanged = composerState.pendingFileAttachments != editor.pendingFileAttachments
+                || composerState.pendingTaggedFileAttachments != editor.pendingTaggedFileAttachments
             composerState = editor
+            if attachmentsChanged { notifyAttachmentStateChanged() }
         }
         persistentSessionBindingDidChange?(discardedRecovery)
         bindingTransitionInProgress = false

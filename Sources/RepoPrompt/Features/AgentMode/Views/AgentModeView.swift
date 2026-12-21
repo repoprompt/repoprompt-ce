@@ -897,7 +897,7 @@ struct AgentModeChatDetailView: View {
 
 /// A failed restore must remain visible and recoverable without overwriting its original identity.
 private struct AgentSessionRestorationRecoveryView: View {
-    @ObservedObject var session: AgentTabSession
+    var session: AgentTabSession
     let viewModel: AgentModeViewModel
     let onRemove: () -> Void
 

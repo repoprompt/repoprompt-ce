@@ -527,8 +527,8 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         let successor = Self.successor(of: context)
         let first = fixture.installACPApproval(title: "original")
         let second = fixture.installACPApproval(title: "successor")
-        let change = session.$pendingApproval.dropFirst().sink { approval in
-            if approval?.id == second { session.mcpControlContext = successor }
+        let change = session.observeStateChanges {
+            if session.pendingApproval?.id == second { session.mcpControlContext = successor }
         }
         defer {
             change.cancel()

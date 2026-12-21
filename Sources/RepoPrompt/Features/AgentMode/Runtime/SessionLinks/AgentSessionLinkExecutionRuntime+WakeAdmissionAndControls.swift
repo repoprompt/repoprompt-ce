@@ -111,7 +111,6 @@ extension AgentSessionLinkExecutionRuntime {
             endpoint: endpoint,
             session: session
         )
-        session.monitorObservationSignal.send(())
         requestUIRefresh(tabID: endpoint.tabID)
         return .scheduled
     }
@@ -545,7 +544,6 @@ extension AgentSessionLinkExecutionRuntime {
         // This is the reservation coordinator, not the producer. Do not cancel periodicProducerTask.
         attempt.task?.cancel()
         session.oversight.pendingAutoWake = nil
-        session.noteMonitorObservationInputsChanged()
         agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
     }
 

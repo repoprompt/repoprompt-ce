@@ -1184,7 +1184,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         let session = idleSession()
         var transitions: [Bool] = []
         let lifted = expectation(description: "the expiry publishes a readiness change")
-        let subscription = session.monitorReadinessChangePublisher.sink { [weak session] in
+        let subscription = session.observeMonitorReadinessChanges { [weak session] in
             guard let session else { return }
             transitions.append(session.isSettlingACPBackgroundCompaction)
             if session.acpBackgroundCompactionSettlesAt == nil { lifted.fulfill() }
@@ -1208,7 +1208,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         XCTAssertTrue(session.isSettlingACPBackgroundCompaction, "The superseded short hold must not lift the newer one")
 
         var signals = 0
-        let subscription = session.monitorReadinessChangePublisher.sink { signals += 1 }
+        let subscription = session.observeMonitorReadinessChanges { signals += 1 }
         defer { subscription.cancel() }
         session.endACPBackgroundCompactionSettle()
         session.endACPBackgroundCompactionSettle()

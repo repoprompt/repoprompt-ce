@@ -546,7 +546,7 @@ extension AgentModeViewModel {
         else { return false }
         guard session.oversight.waitingOn != waitingOn else { return true }
         session.oversight.waitingOn = waitingOn
-        session.monitorObservationSignal.send(())
+        session.emitMonitorObservationSignal()
         return true
     }
 
@@ -573,28 +573,19 @@ extension AgentModeViewModel {
             return nil
         }
 
-        let publishers: [AnyPublisher<Void, Never>] = [
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$items.map { _ in () }.eraseToAnyPublisher()
-        ] + session.interactionStatePublishers(includeHookGate: false) + [
-            session.monitorObservationSignal.eraseToAnyPublisher(),
-            agentSessionLinkSubagentCensusChanged
-                .filter { $0.contains(candidate.sessionID) }
-                .map { _ in () }
-                .eraseToAnyPublisher()
-        ]
-
-        let cancellable = Publishers.MergeMany(publishers)
-            // `@Published` fires in `willSet`, so the snapshot must be built on a later turn to read
-            // settled state. `DispatchQueue.main` rather than `RunLoop.main`: a run-loop scheduler
-            // only runs in `.default` mode, so target publications would stall for the whole duration
-            // of a menu tracking session, a scroll/drag, or a modal sheet in the target window. Main
-            // queue blocks are serviced in every run-loop mode.
+        // Main queue (not RunLoop.main): a run-loop scheduler only runs in `.default` mode,
+        // so target publications would stall during menu tracking, scrolls/drags, or modal sheets.
+        let sessionSub = session.observeMonitorReadinessChanges(emitInitial: true, deliverOnMainAsync: true) {
+            onChange()
+        }
+        let censusCancellable = agentSessionLinkSubagentCensusChanged
+            .filter { $0.contains(candidate.sessionID) }
             .receive(on: DispatchQueue.main)
-            .sink { _ in
-                MainActor.assumeIsolated { onChange() }
-            }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
+            .sink { _ in MainActor.assumeIsolated { onChange() } }
+        return AgentSessionLinkObservationToken {
+            sessionSub.cancel()
+            censusCancellable.cancel()
+        }
     }
 
     /// Stores an Oversee projection for one **exact incarnation** and republishes the status-pill

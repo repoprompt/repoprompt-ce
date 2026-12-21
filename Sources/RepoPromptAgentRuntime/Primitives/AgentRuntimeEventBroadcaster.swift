@@ -5,7 +5,7 @@ package final class AgentRuntimeSubscription {
     private let lock = NSLock()
     private var cancelAction: (() -> Void)?
 
-    init(_ cancel: @escaping () -> Void) {
+    package init(_ cancel: @escaping () -> Void) {
         cancelAction = cancel
     }
 

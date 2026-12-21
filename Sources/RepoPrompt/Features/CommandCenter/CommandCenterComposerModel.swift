@@ -301,11 +301,13 @@ final class CommandCenterComposerModel: ObservableObject {
         guard case let .session(id) = target, let owner = CommandCenterSubmissionHost.owner(id) else { return }
         runtimeOwner = owner
         let vm = owner.location.window.agentModeViewModel
-        let sessionChanges = owner.session.objectWillChange.map { _ in () }
+        let sessionSubject = PassthroughSubject<Void, Never>()
+        let sessionSubscription = owner.session.observeStateChanges { sessionSubject.send(()) }
         let oversightChanges = NotificationCenter.default
             .publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: vm)
             .map { _ in () }
-        changes = Publishers.Merge(sessionChanges, oversightChanges)
+        changes = Publishers.Merge(sessionSubject, oversightChanges)
+            .handleEvents(receiveCancel: { sessionSubscription.cancel() })
             .throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in self?.refresh() }
     }

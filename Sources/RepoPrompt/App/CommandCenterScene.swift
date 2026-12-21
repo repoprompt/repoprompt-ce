@@ -223,8 +223,7 @@ enum CommandCenterConversationHost {
                         || session.pendingWorktreeMergeReview != nil || session.pendingCodexHookReview != nil
                 )
             },
-            changes: session.objectWillChange.map { _ in () }
-                .merge(with: session.monitorReadinessChangePublisher).eraseToAnyPublisher()
+            observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }
         )
     }
 
@@ -297,8 +296,7 @@ enum CommandCenterConversationHost {
                         || session.pendingWorktreeMergeReview != nil || session.pendingCodexHookReview != nil
                 )
             },
-            changes: session.objectWillChange.map { _ in () }
-                .merge(with: session.monitorReadinessChangePublisher).eraseToAnyPublisher()
+            observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }
         )
     }
 }

@@ -81,7 +81,7 @@ extension AgentSessionLinkExecutionRuntime {
         case .periodicIdle:
             agentSessionLinkReconcilePeriodicWake(for: endpoint)
         }
-        session.monitorObservationSignal.send(())
+        session.emitMonitorObservationSignal()
         owner.presentation.oversightPolicyChanged(session)
         return true
     }
@@ -138,7 +138,7 @@ extension AgentSessionLinkExecutionRuntime {
         if changed["keep_alive_enabled"] != nil || changed["keep_alive_interval_seconds"] != nil {
             agentSessionLinkReconcilePeriodicWake(for: endpoint)
         }
-        session.monitorObservationSignal.send(())
+        session.emitMonitorObservationSignal()
         owner.presentation.oversightPolicyChanged(session)
     }
 

@@ -1,6 +1,7 @@
 import Cocoa
 import Combine
 import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -57,18 +58,27 @@ final class CommandCenterConversationTests: XCTestCase {
 
     func testSelectedConversationAndDraftsAreIndependentOfSourceSelectionChanges() async throws {
         let first = row(), second = row()
-        let signal = PassthroughSubject<Void, Never>()
-        var currentText = "first frame"
+        let firstSession = try AgentTabSession(tabID: XCTUnwrap(first.tabID), reconcileContextWindow: { _ in })
+        let secondSession = try AgentTabSession(tabID: XCTUnwrap(second.tabID), reconcileContextWindow: { _ in })
+        firstSession.appendItem(.user("first frame"))
         let model = CommandCenterConversationModel(isEnabled: { true }, load: { [self] selected in
-            .ready(.init(isCurrent: { true }, snapshot: { [self] _ in frame(selected, text: currentText) }, changes: signal.eraseToAnyPublisher()))
+            let session = selected.id == first.id ? firstSession : secondSession
+            return .ready(.init(
+                isCurrent: { true },
+                snapshot: { [self] _ in frame(selected, text: session.items.last?.text ?? "") },
+                observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }
+            ))
         })
         defer { model.stop() }
         model.draft = "new session draft"
         model.select(first)
         try await AsyncTestWait.waitUntil("first independent presentation", timeout: 3) { model.snapshot != nil }
         model.draft = "reply to first"
-        currentText = "background update"
-        model.refresh()
+        XCTAssertEqual(model.snapshot?.rows.first?.text, "first frame")
+        firstSession.appendItem(.user("background update"))
+        try await AsyncTestWait.waitUntil("session change reached Command Center", timeout: 2) {
+            model.snapshot?.rows.first?.text == "background update"
+        }
         XCTAssertEqual(model.selectedID, first.id)
         XCTAssertEqual(model.snapshot?.rows.first?.text, "background update")
         model.select(second)
@@ -102,12 +112,13 @@ final class CommandCenterConversationTests: XCTestCase {
     }
 
     func testOwnerRetirementAndDisableReleaseObservationWithoutDroppingDraft() async throws {
-        var enabled = true, current = true, cancellations = 0
+        var enabled = true, current = true
+        let cancellations = OSAllocatedUnfairLock(initialState: 0)
         let selected = row()
-        let signal = PassthroughSubject<Void, Never>()
-        let changes = signal.handleEvents(receiveCancel: { cancellations += 1 }).eraseToAnyPublisher()
         let model = CommandCenterConversationModel(isEnabled: { enabled }, load: { [self] _ in
-            .ready(.init(isCurrent: { current }, snapshot: { [self] _ in frame(selected, text: "retained") }, changes: changes))
+            .ready(.init(isCurrent: { current }, snapshot: { [self] _ in frame(selected, text: "retained") }, observeChanges: { _ in
+                AgentRuntimeSubscription { cancellations.withLock { $0 += 1 } }
+            }))
         })
         model.select(selected)
         try await AsyncTestWait.waitUntil("selected source installed", timeout: 3) { model.snapshot != nil }
@@ -115,7 +126,7 @@ final class CommandCenterConversationTests: XCTestCase {
         current = false
         model.refresh()
         XCTAssertNil(model.snapshot)
-        XCTAssertEqual(cancellations, 1)
+        XCTAssertEqual(cancellations.withLock { $0 }, 1)
         XCTAssertEqual(model.draft, "keep this")
         XCTAssertNotNil(model.message)
         current = true
@@ -123,7 +134,7 @@ final class CommandCenterConversationTests: XCTestCase {
         try await AsyncTestWait.waitUntil("source reselected explicitly", timeout: 3) { model.snapshot != nil }
         enabled = false
         model.refresh()
-        XCTAssertEqual(cancellations, 2)
+        XCTAssertEqual(cancellations.withLock { $0 }, 2)
         XCTAssertNil(model.snapshot)
         XCTAssertEqual(model.draft, "keep this")
         model.stop()
@@ -1417,7 +1428,7 @@ final class CommandCenterSidebarProjectionTests: XCTestCase {
         let tab = UUID()
         let source = CommandCenterConversationModel.Source(isCurrent: { current }, snapshot: { _ in
             .init(windowID: 7, workspaceID: id.workspaceID, tabID: tab, title: "Created", provider: "Claude", runState: "idle", rows: [], hasEarlierRows: false, hasPendingInteraction: false)
-        }, changes: Empty().eraseToAnyPublisher())
+        }, observeChanges: { _ in AgentRuntimeSubscription {} })
         model.presentCreatedSession(id, source: source)
         XCTAssertEqual(model.snapshot?.tabID, tab)
         XCTAssertEqual(loads, 0)
@@ -1789,7 +1800,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
                     hasEarlierRows: false,
                     hasPendingInteraction: false
                 )
-            }, changes: Empty<Void, Never>().eraseToAnyPublisher()))
+            }, observeChanges: { _ in AgentRuntimeSubscription {} }))
         })
         defer { model.stop() }
         model.select(row)

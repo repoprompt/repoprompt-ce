@@ -191,8 +191,9 @@ extension AgentModeViewModel {
             }
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
-        let check: () -> Void = { [weak operation] in operation?.scheduleValidation() }
-        session.objectWillChange.sink { _ in check() }.store(in: &operation.observations)
+        let check: AgentTabSession.SessionAction = { [weak operation] in operation?.scheduleValidation() }
+        let sessionObservation = session.observeStateChanges(check)
+        AnyCancellable { sessionObservation.cancel() }.store(in: &operation.observations)
         objectWillChange.sink { _ in check() }.store(in: &operation.observations)
         let settingsObservation = modelRouterSettingsStore.observeChanges { [weak operation] _ in operation?.scheduleValidation() }
         AnyCancellable { settingsObservation.cancel() }.store(in: &operation.observations)

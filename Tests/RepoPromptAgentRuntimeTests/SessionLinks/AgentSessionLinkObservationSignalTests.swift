@@ -1,5 +1,6 @@
-import Combine
 import Foundation
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -11,11 +12,11 @@ import XCTest
 /// turn, draining a steering queue, mid-submission, rebinding, or not yet hydrated.
 @MainActor
 final class AgentSessionLinkObservationSignalTests: XCTestCase {
-    private func makeSession() -> (AgentTabSession, () -> Int, AnyCancellable) {
+    private func makeSession() -> (AgentTabSession, () -> Int, AgentRuntimeSubscription) {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let counter = Counter()
-        let cancellable = session.monitorObservationSignal.sink { _ in counter.value += 1 }
-        return (session, { counter.value }, cancellable)
+        let subscription = session.observeMonitorObservationSignal { counter.value += 1 }
+        return (session, { counter.value }, subscription)
     }
 
     private final class Counter {
@@ -50,11 +51,11 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
 
-        // A `PassthroughSubject` was chosen over an `@Published` counter precisely so a late
-        // subscriber does not immediately receive a stale value and rebuild a snapshot for nothing.
+        // A non-replaying broadcaster is used precisely so a late subscriber does not
+        // immediately receive a stale value and rebuild a snapshot for nothing.
         var received = 0
-        let cancellable = session.monitorObservationSignal.sink { _ in received += 1 }
-        defer { cancellable.cancel() }
+        let subscription = session.observeMonitorObservationSignal { received += 1 }
+        defer { subscription.cancel() }
         XCTAssertEqual(received, 0)
 
         session.runLifecycle.completeTerminalCommit()
@@ -168,7 +169,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
 
         var installationReadiness: [AgentSessionRestorationReadiness] = []
         var installationTransitions: [Bool] = []
-        let installationObserver = session.monitorObservationSignal.sink { _ in
+        let installationObserver = session.observeMonitorObservationSignal {
             installationReadiness.append(session.restorationReadiness)
             installationTransitions.append(session.bindingTransitionInProgress)
         }
@@ -191,5 +192,62 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         XCTAssertEqual(count(), 5)
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         XCTAssertEqual(count(), 5, "An unchanged restoration proof must not publish another wake")
+    }
+
+    func testObservableSessionIsolatesDraftKeystrokesAndTracksAttachmentAndRunStateChanges() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let draftInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.draftText
+            _ = session.draftMutationGeneration
+        } onChange: {
+            draftInvalidations.withLock { $0 += 1 }
+        }
+
+        let runStateInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.runState
+        } onChange: {
+            runStateInvalidations.withLock { $0 += 1 }
+        }
+
+        var stateChanges = 0
+        let stateSub = session.observeStateChanges { stateChanges += 1 }
+        defer { stateSub.cancel() }
+
+        // Draft keystrokes must emit neither Observation invalidations nor session state broadcasts.
+        session.draftText = "typing a prompt"
+        XCTAssertEqual(draftInvalidations.withLock { $0 }, 0)
+        XCTAssertEqual(runStateInvalidations.withLock { $0 }, 0)
+        XCTAssertEqual(stateChanges, 0)
+
+        // Lifecycle-only monitor signal must not emit presentation state changes.
+        session.emitMonitorObservationSignal()
+        XCTAssertEqual(stateChanges, 0)
+
+        // Attachment notice updates trigger tracked attachment observation + state broadcasts.
+        let attachmentInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.attachmentNotice
+        } onChange: {
+            attachmentInvalidations.withLock { $0 += 1 }
+        }
+        session.attachmentNotice = (UUID(), "Attachment too large")
+        XCTAssertEqual(attachmentInvalidations.withLock { $0 }, 1)
+        XCTAssertEqual(stateChanges, 1)
+
+        session.runState = .running
+        XCTAssertEqual(runStateInvalidations.withLock { $0 }, 1)
+        XCTAssertEqual(stateChanges, 2)
+
+        // Initial readiness emission must notify only the newly added subscriber.
+        var existingCount = 0
+        let existingSub = session.observeMonitorReadinessChanges { existingCount += 1 }
+        defer { existingSub.cancel() }
+        var newcomerCount = 0
+        let newcomerSub = session.observeMonitorReadinessChanges(emitInitial: true) { newcomerCount += 1 }
+        defer { newcomerSub.cancel() }
+        XCTAssertEqual(existingCount, 0)
+        XCTAssertEqual(newcomerCount, 1)
     }
 }

@@ -6398,7 +6398,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 .init(requestID: noteID.requestID, stage: .compact), runID: compactRunID, runAttemptID: compactAttemptID
             ))
             var publishedParked = false
-            let observation = session.monitorReadinessChangePublisher.sink { _ in
+            let observation = session.observeMonitorReadinessChanges {
                 MainActor.assumeIsolated {
                     if session.selfCompactState.active?.phase == .parked { publishedParked = true }
                 }

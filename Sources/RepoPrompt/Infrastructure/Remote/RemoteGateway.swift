@@ -91,7 +91,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private var isStarting = false
     private var eventPollTask: Task<Void, Never>?
     private var detachedObservationPublishTask: Task<Void, Never>?
-    private var detachedSessionObservations: [ObjectIdentifier: AnyCancellable] = [:]
+    private var detachedSessionObservations: [ObjectIdentifier: AgentRuntimeSubscription] = [:]
     private var liveStatePublisherGeneration: UInt64?
     private var baselineReaders: [CheckedContinuation<Void, Never>] = []
     private var needsLiveStateRepublish = false
@@ -1002,12 +1002,9 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             let session = resolved.session
             let key = ObjectIdentifier(session)
             guard detachedSessionObservations[key] == nil else { continue }
-            detachedSessionObservations[key] = session.objectWillChange
-                .map { _ in () }
-                .merge(with: session.monitorReadinessChangePublisher)
-                .sink { [weak self] _ in
-                    self?.scheduleDetachedObservationPublish()
-                }
+            detachedSessionObservations[key] = session.observeStateAndMonitorReadinessChanges { [weak self] in
+                self?.scheduleDetachedObservationPublish()
+            }
         }
     }
 

@@ -550,17 +550,10 @@ final class AgentSessionMCPRuntime {
 
     func installStateObservation(for session: AgentTabSession) {
         session.mcpStateObservationCancellable?.cancel()
-        let publishers: [AnyPublisher<Void, Never>] = [
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$runningStatusText.map { _ in () }.eraseToAnyPublisher()
-        ] + session.interactionStatePublishers(includeHookGate: true) + [
-            session.$items.map { _ in () }.eraseToAnyPublisher()
-        ]
-        session.mcpStateObservationCancellable = Publishers.MergeMany(publishers)
-            .sink { [weak self, weak session] _ in
-                guard let self, let session else { return }
-                handleObservedMCPStateChange(for: session)
-            }
+        session.mcpStateObservationCancellable = session.observeMCPStateChanges(emitInitial: true) { [weak self, weak session] in
+            guard let self, let session else { return }
+            handleObservedMCPStateChange(for: session)
+        }
     }
 
     func makeBindingObservationHooks(

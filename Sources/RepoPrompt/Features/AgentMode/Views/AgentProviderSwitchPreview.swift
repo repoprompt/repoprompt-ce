@@ -85,7 +85,7 @@ private extension View {
 
 private struct ClaudeOverflowRecoveryBanner: View {
     let viewModel: AgentModeViewModel
-    @ObservedObject var session: AgentTabSession
+    var session: AgentTabSession
     @State private var preparing = false
     @State private var refused = false
 
@@ -121,7 +121,7 @@ private struct ClaudeOverflowRecoveryBanner: View {
 
 private struct AgentProviderSwitchBanner: View {
     @ObservedObject var viewModel: AgentModeViewModel
-    @ObservedObject var session: AgentTabSession
+    var session: AgentTabSession
 
     var body: some View {
         if viewModel.providerSwitchIsCompletingInBackground(session) {

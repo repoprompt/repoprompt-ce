@@ -642,7 +642,7 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
                 XCTAssertFalse(session.selfCompactState.releaseForRuntimeTeardown(), "An attempted note remains ambiguous until its sender returns")
             }
             var finalWake = false
-            let observation = session.monitorObservationSignal.sink {
+            let observation = session.observeMonitorObservationSignal {
                 if !links.hasPendingSelfCompactEffects(for: session, requestID: requestID) { finalWake = true }
             }
             defer { observation.cancel() }
@@ -926,7 +926,7 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         await gate.waitUntilEntered()
         XCTAssertNotNil(fixture.session.selfCompactAdmissionPendingID)
         var observedClearedAdmission = false
-        let observation = fixture.session.monitorObservationSignal.sink {
+        let observation = fixture.session.observeMonitorObservationSignal {
             if fixture.session.selfCompactAdmissionPendingID == nil { observedClearedAdmission = true }
         }
         defer { observation.cancel() }
@@ -979,7 +979,7 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         // finalizer must neither clear that producer nor publish a false cleared-blocker event.
         fixture.session.selfCompactAdmissionPendingID = successorID
         var observedFalseClear = false
-        let observation = fixture.session.monitorObservationSignal.sink {
+        let observation = fixture.session.observeMonitorObservationSignal {
             if fixture.session.selfCompactAdmissionPendingID == nil { observedFalseClear = true }
         }
         defer {

@@ -401,9 +401,7 @@ extension AgentSessionLinkExecutionRuntime {
                 agentSessionLinkSetAutoWakePhase(.awaitingSettlement, wakeID: wakeID, endpoint: endpoint)
                 // One owned task subscribes to the next readiness event and is cancelled with the
                 // attempt. There is no yield loop, timer, or second queue authority.
-                for await _ in session.monitorReadinessChangePublisher.values {
-                    break
-                }
+                await session.waitForMonitorReadinessChange()
                 continue
             }
 
@@ -823,7 +821,7 @@ extension AgentSessionLinkExecutionRuntime {
                 endpoint: attempt.observerEndpoint,
                 session: session
             )
-            session.monitorObservationSignal.send(())
+            session.emitMonitorObservationSignal()
             requestUIRefresh(tabID: session.tabID)
             agentSessionLinkLogAutoWakeGate(
                 attempt.observerEndpoint,
@@ -1245,7 +1243,6 @@ extension AgentSessionLinkExecutionRuntime {
         if attempt.isPeriodic, attempt.periodicProducerDispatchID != dispatchID { return }
         attempt.task?.cancel()
         session.oversight.pendingAutoWake = nil
-        session.monitorObservationSignal.send(())
         requestUIRefresh(tabID: session.tabID)
         agentSessionLinkLogAutoWakeGate(
             attempt.observerEndpoint,
@@ -1328,13 +1325,10 @@ extension AgentSessionLinkExecutionRuntime {
                           agentSessionLinkPeriodicProducerHasSettled(session) else { continue }
                     attempt.task?.cancel()
                     session.oversight.pendingAutoWake = nil
-                    session.noteMonitorObservationInputsChanged()
                     agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
                     return
                 }
-                for await _ in session.monitorReadinessChangePublisher.values {
-                    break
-                }
+                await session.waitForMonitorReadinessChange()
                 continue
             }
             if attempt.phase == .cancelledBeforeDispatch {
@@ -1355,9 +1349,7 @@ extension AgentSessionLinkExecutionRuntime {
             case .notAttempted, .ambiguous:
                 // The run still owns preparation/call settlement. Await the next readiness or
                 // physical-boundary publication; cancellation tears down this exact subscription.
-                for await _ in session.monitorReadinessChangePublisher.values {
-                    break
-                }
+                await session.waitForMonitorReadinessChange()
             }
         }
     }

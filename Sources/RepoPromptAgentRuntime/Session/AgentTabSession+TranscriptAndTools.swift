@@ -108,6 +108,7 @@ package extension AgentTabSession {
         if case let .notify(mutation) = dispatch {
             onSourceItemsChanged?(self, mutation)
         }
+        notifySourceItemsCommitted()
     }
 
     private func repairedSourceItems(
@@ -234,6 +235,7 @@ package extension AgentTabSession {
         sourceItemsRevision &+= 1
         derivedTranscriptSyncState = nil
         onSourceItemsChanged?(self, mutation)
+        notifySourceItemsCommitted()
     }
 
     #if DEBUG
@@ -393,6 +395,7 @@ package extension AgentTabSession {
             test_incrementalRetentionCompactionCount += 1
         #endif
         assertSourceItemDerivedStateIsConsistent()
+        notifySourceItemsCommitted()
         return true
     }
 
@@ -469,6 +472,7 @@ package extension AgentTabSession {
         }
         replaceEphemeralToolResultPayloadMap(alignedMap, liveItemIDs: liveItemIDs)
         assertSourceItemDerivedStateIsConsistent()
+        if itemsDidMutate { notifySourceItemsCommitted() }
     }
 
     func clearDerivedTranscriptCaches() {

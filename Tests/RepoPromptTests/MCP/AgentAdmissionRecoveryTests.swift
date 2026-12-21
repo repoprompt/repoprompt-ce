@@ -4589,9 +4589,14 @@ import XCTest
                 return XCTFail("Expected accepted epoch for live test registration, got \(liveBeginResult)")
             }
             liveSession.mcpControlContext?.currentEpoch = liveEpoch
-            liveSession.runState = .waitingForUser
+            // Publish the unmasked state. After the failed switch, a registered read
+            // may use the domain snapshot instead of the window's live writer.
             liveSession.mcpFollowUpRunPending = false
+            liveSession.runState = .waitingForUser
             XCTAssertEqual(agent.mcpSnapshot(registration: liveContext.registration)?.status, .waitingForInput)
+            try await AsyncTestWait.waitUntil("publish waiting status for the registered live session") {
+                await AgentRunSessionStore.snapshot(for: liveContext.registration)?.status == .waitingForInput
+            }
 
             let terminalSession = await agent.ensureSessionReady(tabID: terminalTab.id)
             terminalSession.isMCPOriginated = true
@@ -4615,8 +4620,7 @@ import XCTest
                 return XCTFail("Expected accepted epoch for terminal test registration, got \(beginResult)")
             }
             terminalSession.mcpControlContext?.currentEpoch = terminalEpoch
-            // Transition runState while mcpFollowUpRunPending is still true so Combine's willSet
-            // observer never publishes a spurious .completed snapshot for the prior .idle state.
+            // The terminal publication below owns completion for this epoch.
             terminalSession.runState = .running
             let terminalSnapshot = AgentRunMCPSnapshot(
                 sessionID: terminalSessionID,
