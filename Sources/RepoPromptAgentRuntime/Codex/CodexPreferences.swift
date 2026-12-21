@@ -57,19 +57,27 @@ package enum CodexMemories {
 
 package enum CodexDebugLogging {
     package static let defaultsKey = "enableCodexDebugLogging"
-    private static let providerLock = OSAllocatedUnfairLock<@Sendable () -> Bool>(initialState: { false })
+
+    /// A closure stored directly in the generic lock is reabstracted on each inout
+    /// writeback, even when only reading it. Snapshot a concrete value instead.
+    private struct Provider {
+        let read: @Sendable () -> Bool
+    }
+
+    private static let providerLock = OSAllocatedUnfairLock(initialState: Provider(read: { false }))
 
     package static var isEnabled: Bool {
         let provider = providerLock.withLock { $0 }
-        return provider()
+        return provider.read()
     }
 
-    package static func installProvider(_ provider: @escaping @Sendable () -> Bool) {
+    @discardableResult
+    package static func installProvider(_ provider: @escaping @Sendable () -> Bool) -> @Sendable () -> Bool {
         let previous = providerLock.withLock { current in
-            defer { current = provider }
+            defer { current = Provider(read: provider) }
             return current
         }
         // Release captures outside the lock in case their teardown reads this preference.
-        withExtendedLifetime(previous) {}
+        return previous.read
     }
 }
