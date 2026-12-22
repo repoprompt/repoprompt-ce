@@ -2,12 +2,12 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct LicenseUpdatesSettingsView: View {
-    @ObservedObject private var sparkleManager: SparkleUpdaterManager
+    private let sparkleManager: SparkleUpdaterManager
 
     var closeAction: (() -> Void)?
 
     init(closeAction: (() -> Void)? = nil) {
-        _sparkleManager = ObservedObject(wrappedValue: SparkleUpdaterManager.shared)
+        sparkleManager = SparkleUpdaterManager.shared
         self.closeAction = closeAction
     }
 

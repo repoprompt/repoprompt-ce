@@ -23,10 +23,7 @@ struct AgentContextPill: View {
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     private let settings = GlobalSettingsStore.shared
-    @State private var contextComposerShortcutLabel =
-        GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay.labels[.toggleContextComposer]
-            ?? KeyboardShortcuts.getShortcut(for: .toggleContextComposer)?.description
-            ?? ""
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     private var estimatedUsedTokens: Int? {
         runtimeVM.snapshot.displayUsedTokens
@@ -73,8 +70,9 @@ struct AgentContextPill: View {
     }
 
     private var contextComposerActionText: String {
-        guard !contextComposerShortcutLabel.isEmpty else { return "Click to review and edit" }
-        return "Click to review and edit · \(contextComposerShortcutLabel)"
+        let label = shortcutDisplay.labels[.toggleContextComposer] ?? ""
+        guard !label.isEmpty else { return "Click to review and edit" }
+        return "Click to review and edit · \(label)"
     }
 
     private var claudePressureNotice: String? {
@@ -166,14 +164,5 @@ struct AgentContextPill: View {
         .hoverTooltip(contextUsageTooltip(detailedFileSummaryText: detailedFileSummaryText), .top)
         .accessibilityLabel("Agent context: \(detailedFileSummaryText)")
         .accessibilityHint(claudePressureNotice ?? "Review and edit selected context")
-        .onReceive(
-            GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay.$labels
-                .map { $0[.toggleContextComposer] ?? "" }
-                .removeDuplicates()
-        ) { nextLabel in
-            if contextComposerShortcutLabel != nextLabel {
-                contextComposerShortcutLabel = nextLabel
-            }
-        }
     }
 }

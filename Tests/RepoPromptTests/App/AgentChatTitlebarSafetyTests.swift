@@ -2386,7 +2386,12 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
         let shortcut = KeyboardShortcuts.Shortcut(.n, modifiers: [.command, .control, .shift])
         let changed = expectation(description: "Binding display refreshed from defaults notification")
-        let observation = display.$labels.dropFirst().first { $0[name] == shortcut.description }.sink { _ in changed.fulfill() }
+        var fulfilled = false
+        let observation = display.observeChanges {
+            guard !fulfilled, display.labels[name] == shortcut.description else { return }
+            fulfilled = true
+            changed.fulfill()
+        }
         defer {
             observation.cancel()
             KeyboardShortcuts.setShortcut(original, for: name)

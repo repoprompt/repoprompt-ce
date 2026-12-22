@@ -202,13 +202,14 @@ final class TipHistoryStore: ObservableObject {
             latestNoticeProvider: { manager.availableUpdate },
             automaticChecksProvider: { manager.automaticallyChecksForUpdates }
         )
-        manager.$updateChannel.dropFirst().sink { [weak self] channel in
-            self?.channelDidChange(channel)
-        }.store(in: &subscriptions)
-        // @Published emits before assignment. Schedule observation on MainActor
-        // after the manager's mutation, then rederive against the actual authority.
-        manager.objectWillChange.sink { [weak self] in
-            Task { @MainActor [weak self] in self?.contextDidChange() }
+        var lastChannel = manager.updateChannel
+        manager.observeStateChanges { [weak self] channel in
+            guard let self else { return }
+            if channel != lastChannel {
+                lastChannel = channel
+                channelDidChange(channel)
+            }
+            contextDidChange()
         }.store(in: &subscriptions)
     }
 

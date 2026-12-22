@@ -1,19 +1,22 @@
 import AppKit
 import Combine
 import KeyboardShortcuts
+import Observation
 import RepoPromptSettingsCore
 
 /// Display only: assignments and dispatch remain owned by KeyboardShortcuts.
 /// Managed menu items deliberately have no native key equivalent. A second menu binding
 /// would reserve the old keys and make the library's recorder reject remapping on macOS 15.
 @MainActor
-final class KeyboardShortcutBindingDisplay: ObservableObject {
-    @Published private(set) var labels: [KeyboardShortcuts.Name: String] = [:]
+@Observable
+final class KeyboardShortcutBindingDisplay {
+    private(set) var labels: [KeyboardShortcuts.Name: String] = [:]
     /// Mirrors the master switch so in-content hints for local bindings disappear when it is off.
-    @Published private(set) var shortcutsEnabled = true
-    private var observations: Set<AnyCancellable> = []
-    private var settingsObservation: SettingsSubscription?
-    private var cachedRawValues: [KeyboardShortcuts.Name: String] = [:]
+    private(set) var shortcutsEnabled = true
+    @ObservationIgnored private var observations: Set<AnyCancellable> = []
+    @ObservationIgnored private var settingsObservation: SettingsSubscription?
+    @ObservationIgnored private var cachedRawValues: [KeyboardShortcuts.Name: String] = [:]
+    @ObservationIgnored private let changes = PassthroughSubject<Void, Never>()
     private static let catalogNames: [KeyboardShortcuts.Name] = KeyboardShortcutCatalog.sections
         .flatMap(\.bindings)
         .map(\.name)
@@ -34,9 +37,18 @@ final class KeyboardShortcutBindingDisplay: ObservableObject {
         }
     }
 
+    func observeChanges(_ action: @escaping @MainActor () -> Void) -> AnyCancellable {
+        changes.sink { _ in
+            MainActor.assumeIsolated { action() }
+        }
+    }
+
     private func refreshEnabledState() {
         let enabled = GlobalSettingsStore.shared.enableKeyboardShortcuts()
-        if shortcutsEnabled != enabled { shortcutsEnabled = enabled }
+        if shortcutsEnabled != enabled {
+            shortcutsEnabled = enabled
+            changes.send(())
+        }
     }
 
     private func refreshIfShortcutDefaultsChanged() {
@@ -62,8 +74,19 @@ final class KeyboardShortcutBindingDisplay: ObservableObject {
             return (name, KeyboardShortcuts.getShortcut(for: name)?.description ?? "")
         })
         cachedRawValues = updatedRaw
-        if labels != updated { labels = updated }
-        refreshEnabledState()
+        var didChange = false
+        if labels != updated {
+            labels = updated
+            didChange = true
+        }
+        let enabled = GlobalSettingsStore.shared.enableKeyboardShortcuts()
+        if shortcutsEnabled != enabled {
+            shortcutsEnabled = enabled
+            didChange = true
+        }
+        if didChange {
+            changes.send(())
+        }
     }
 
     /// Hint text for a view-dispatched binding: empty when cleared or when shortcuts are off.

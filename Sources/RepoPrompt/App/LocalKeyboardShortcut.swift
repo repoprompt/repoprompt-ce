@@ -58,7 +58,7 @@ enum LocalKeyboardShortcut {
 private struct LocalShortcutTooltip: ViewModifier {
     let title: String
     let name: KeyboardShortcuts.Name
-    @ObservedObject var display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     func body(content: Content) -> some View {
         let key = display.localLabel(for: name)

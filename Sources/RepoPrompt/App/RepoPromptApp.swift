@@ -197,7 +197,6 @@ struct RepoPromptSwiftUIApp: App {
 
             CommandGroup(replacing: .help) {
                 HelpMenu()
-                    .environmentObject(versionManager)
             }
         }
 
@@ -212,7 +211,7 @@ struct RepoPromptSwiftUIApp: App {
 }
 
 private struct AppSettingsCommands: Commands {
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
@@ -224,7 +223,7 @@ private struct AppSettingsCommands: Commands {
 }
 
 private struct CloseWindowCommands: Commands {
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
         CommandGroup(before: .saveItem) {

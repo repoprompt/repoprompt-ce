@@ -7,6 +7,7 @@
 
 import AppKit
 import Combine
+import Observation
 import RepoPromptFoundation
 import RepoPromptSecureStorage
 import Sparkle
@@ -43,12 +44,13 @@ enum SparkleUpdaterStartDecision: Equatable {
 
 /// Class to monitor updates and provide UI notifications
 @MainActor
-final class SparkleUpdaterManager: ObservableObject {
+@Observable
+final class SparkleUpdaterManager {
     /// Singleton instance - set by AppDelegate on launch
     static var shared: SparkleUpdaterManager!
     /// AppDelegate owns history; consumers borrow its composed store without
     /// making the updater retain a store whose context closures reference it.
-    weak var tipHistoryStore: TipHistoryStore?
+    @ObservationIgnored weak var tipHistoryStore: TipHistoryStore?
     private nonisolated static let stableFeedURL = SecurityObfuscation.decode(SecurityObfuscation.stableFeedURLEncoded)
     private nonisolated static let tipFeedURL = SecurityObfuscation.decode(SecurityObfuscation.tipFeedURLEncoded)
     private nonisolated static let expectedPublicEdKey = SecurityObfuscation.decode(SecurityObfuscation.expectedPublicEdKeyEncoded)
@@ -122,16 +124,17 @@ final class SparkleUpdaterManager: ObservableObject {
         }
     }
 
-    private let updaterController: SPUStandardUpdaterController
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private let updaterController: SPUStandardUpdaterController
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     private var updaterStarted = false
     private var discoveryEnabled = false
-    private var periodicCheckTimer: Timer?
-    private var appcastCheckTask: Task<AppcastUpdateInfo?, Never>?
-    private var activeAppcastCheckRequest: AppcastCheckRequestIdentity?
-    private var userInitiatedObserverState = SparkleUserInitiatedObserverState()
-    private var userCheckResetWorkItem: DispatchWorkItem?
-    private let httpClient: HTTPClient = DefaultHTTPClient.uiCriticalClient
+    @ObservationIgnored private var periodicCheckTimer: Timer?
+    @ObservationIgnored private var appcastCheckTask: Task<AppcastUpdateInfo?, Never>?
+    @ObservationIgnored private var activeAppcastCheckRequest: AppcastCheckRequestIdentity?
+    @ObservationIgnored private var userInitiatedObserverState = SparkleUserInitiatedObserverState()
+    @ObservationIgnored private var userCheckResetWorkItem: DispatchWorkItem?
+    @ObservationIgnored private let httpClient: HTTPClient = DefaultHTTPClient.uiCriticalClient
+    @ObservationIgnored private let stateChanges = PassthroughSubject<UpdateChannel, Never>()
 
     /// How often to check for updates (12 hours in seconds)
     private nonisolated static let updateCheckInterval: TimeInterval = 12 * 60 * 60
@@ -144,14 +147,14 @@ final class SparkleUpdaterManager: ObservableObject {
 
     /// Owns the shared passive-attempt throttle anchor and reserves activation admission
     /// synchronously, before the check task is enqueued.
-    private lazy var activationCheckCoordinator = SparkleActivationCheckCoordinator { [weak self] in
+    @ObservationIgnored private lazy var activationCheckCoordinator = SparkleActivationCheckCoordinator { [weak self] in
         Task { [weak self] in
             await self?.performPassiveAppcastCheck()
         }
     }
 
-    private var activationCheckObserverInstalled = false
-    private var activationCheckObservation: AnyCancellable?
+    @ObservationIgnored private var activationCheckObserverInstalled = false
+    @ObservationIgnored private var activationCheckObservation: AnyCancellable?
 
     /// UserDefaults key for last passive appcast check timestamp
     private nonisolated static let lastCheckKey = "SparkleLastUpdateCheck"
@@ -164,13 +167,39 @@ final class SparkleUpdaterManager: ObservableObject {
         updaterController.updater
     }
 
-    @Published var canCheckForUpdates = false
-    @Published private(set) var availableUpdate: AvailableUpdateNotice?
-    @Published private(set) var sparkleConfigurationValid = true
-    @Published private(set) var updatesDisabledMessage: String? = nil
-    @Published private(set) var updateInstallationBlockedMessage: String? = nil
-    @Published private(set) var appcastCheckState = SparkleAppcastCheckState.notChecked
-    @Published private(set) var updateChannel: UpdateChannel
+    func observeStateChanges(_ handler: @escaping @MainActor (UpdateChannel) -> Void) -> AnyCancellable {
+        stateChanges.sink { channel in
+            MainActor.assumeIsolated { handler(channel) }
+        }
+    }
+
+    var canCheckForUpdates = false {
+        didSet { stateChanges.send(updateChannel) }
+    }
+
+    private(set) var availableUpdate: AvailableUpdateNotice? {
+        didSet { stateChanges.send(updateChannel) }
+    }
+
+    private(set) var sparkleConfigurationValid = true {
+        didSet { stateChanges.send(updateChannel) }
+    }
+
+    private(set) var updatesDisabledMessage: String? {
+        didSet { stateChanges.send(updateChannel) }
+    }
+
+    private(set) var updateInstallationBlockedMessage: String? {
+        didSet { stateChanges.send(updateChannel) }
+    }
+
+    private(set) var appcastCheckState = SparkleAppcastCheckState.notChecked {
+        didSet { stateChanges.send(updateChannel) }
+    }
+
+    private(set) var updateChannel: UpdateChannel {
+        didSet { stateChanges.send(updateChannel) }
+    }
 
     /// Compatibility projections for diagnostics and callers. The notice
     /// remains the sole authority for update identity and presentation.
@@ -298,7 +327,7 @@ final class SparkleUpdaterManager: ObservableObject {
         }
     }
 
-    @Published var automaticallyChecksForUpdates: Bool {
+    var automaticallyChecksForUpdates: Bool {
         didSet {
             UserDefaults.standard.set(automaticallyChecksForUpdates, forKey: Self.passiveAppcastChecksKey)
             forceSparkleAutomaticChecksOff()
@@ -309,6 +338,7 @@ final class SparkleUpdaterManager: ObservableObject {
                 periodicCheckTimer = nil
                 invalidateActiveAppcastCheck()
             }
+            stateChanges.send(updateChannel)
         }
     }
 

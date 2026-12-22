@@ -256,7 +256,7 @@ extension WindowState {
             if notification.name == NSWindow.didBecomeKeyNotification || notification.name == NSApplication.didBecomeActiveNotification,
                NSApplication.shared.isActive, window.isKeyWindow
             {
-                workspaceManager.refreshWorkspaceOpeningAvailability()
+                (windowStatesManager ?? WindowStatesManager.shared).activationCoordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: self)
             }
         }
         .store(in: &focusCancellables)

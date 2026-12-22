@@ -133,6 +133,8 @@ final class AppActivationCoordinator {
         activationGeneration &+= 1
         postPresentationTask?.cancel()
         postPresentationTask = nil
+        deferredWindowFocusTasks.values.forEach { $0.cancel() }
+        deferredWindowFocusTasks.removeAll()
     }
 
     func stop() {
@@ -142,6 +144,30 @@ final class AppActivationCoordinator {
         }
         observers.removeAll()
         notificationCenter = nil
+    }
+
+    private var deferredWindowFocusTasks: [Int: Task<Void, Never>] = [:]
+
+    /// Coalesces and defers per-window workspace opening availability checks past AppKit window
+    /// presentation; cancels immediately if the app resigns active or the window closes.
+    func scheduleWorkspaceOpeningAvailabilityRefresh(for windowState: WindowState) {
+        let windowID = windowState.windowID
+        let delay = postPresentationDelay
+        deferredWindowFocusTasks[windowID]?.cancel()
+        deferredWindowFocusTasks[windowID] = Task { @MainActor [weak self, weak windowState] in
+            if delay > .zero, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                try? await Task.sleep(for: delay)
+            }
+            guard let self else { return }
+            deferredWindowFocusTasks.removeValue(forKey: windowID)
+            guard !Task.isCancelled,
+                  let windowState,
+                  !windowState.isClosing,
+                  NSApplication.shared.isActive,
+                  windowState.nsWindow?.isKeyWindow == true
+            else { return }
+            windowState.workspaceManager.refreshWorkspaceOpeningAvailability()
+        }
     }
 }
 

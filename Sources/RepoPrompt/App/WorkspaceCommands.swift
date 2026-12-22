@@ -6,7 +6,7 @@ struct WorkspaceCommands: Commands {
     /// Shared window tracker injected from the app. Not observed: `focusedWindow` is resolved when
     /// an action runs, so the menu does not need to rebuild on every window open/close.
     let windowStatesManager: WindowStatesManager
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     /// The window currently in focus, or (as a fallback) the most-recently created one.
     private var focusedWindow: WindowState? {

@@ -14,7 +14,7 @@ struct AgentRepromptComposerStrip: View {
     @State private var confirmingReplacement = false
     @State private var confirmingOriginal = false
     /// Live assignments: both commands are user-configurable composer-local bindings.
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     private var sendOriginalKey: String {
         shortcutDisplay.localLabel(for: .repromptSendOriginal)
