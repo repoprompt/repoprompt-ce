@@ -13,8 +13,8 @@ import SwiftUI
 
 /// Main Commands implementation – now identical in behaviour to the Settings UI
 struct UpdateMenu: Commands {
-    @ObservedObject var sparkleManager: SparkleUpdaterManager
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    let sparkleManager: SparkleUpdaterManager
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
         CommandGroup(after: .appInfo) {

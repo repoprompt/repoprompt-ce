@@ -68,6 +68,7 @@ final class AppActivationCoordinator {
     private let postPresentation = PassthroughSubject<Void, Never>()
     private(set) var postPresentationTask: Task<Void, Never>?
     private var activationGeneration: UInt64 = 0
+    private var deferredWindowFocusTasks: [Int: Task<Void, Never>] = [:]
     private var notificationCenter: NotificationCenter?
 
     init(
@@ -133,6 +134,8 @@ final class AppActivationCoordinator {
         activationGeneration &+= 1
         postPresentationTask?.cancel()
         postPresentationTask = nil
+        deferredWindowFocusTasks.values.forEach { $0.cancel() }
+        deferredWindowFocusTasks.removeAll()
     }
 
     func stop() {
@@ -142,6 +145,47 @@ final class AppActivationCoordinator {
         }
         observers.removeAll()
         notificationCenter = nil
+    }
+
+    func handleWorkspaceFocusChange(_ name: Notification.Name, for state: WindowState, window: NSWindow) {
+        guard isAppActive(), window.isKeyWindow else {
+            cancelWorkspaceOpeningAvailabilityRefresh(for: state.windowID)
+            return
+        }
+        guard name == NSWindow.didBecomeKeyNotification || name == NSApplication.didBecomeActiveNotification else { return }
+        scheduleWorkspaceOpeningAvailabilityRefresh(for: state.windowID) { [weak state, weak window] in
+            guard let state, let window, state.nsWindow === window, !state.isClosing, window.isKeyWindow else { return }
+            state.workspaceManager.refreshWorkspaceOpeningAvailability()
+        }
+    }
+
+    /// Focus can change without a new app activation. Keep one pending check per window.
+    @discardableResult
+    func scheduleWorkspaceOpeningAvailabilityRefresh(
+        for windowID: Int,
+        refresh: @escaping @MainActor () -> Void
+    ) -> Task<Void, Never> {
+        cancelWorkspaceOpeningAvailabilityRefresh(for: windowID)
+        let delay = postPresentationDelay
+        let task = Task { @MainActor [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            } else {
+                await Task.yield()
+            }
+            // Cancellation and replacement are serialized here. An older task must
+            // never remove the new task's handle when it resumes from sleep.
+            guard let self, !Task.isCancelled else { return }
+            deferredWindowFocusTasks.removeValue(forKey: windowID)
+            guard isAppActive() else { return }
+            refresh()
+        }
+        deferredWindowFocusTasks[windowID] = task
+        return task
+    }
+
+    func cancelWorkspaceOpeningAvailabilityRefresh(for windowID: Int) {
+        deferredWindowFocusTasks.removeValue(forKey: windowID)?.cancel()
     }
 }
 

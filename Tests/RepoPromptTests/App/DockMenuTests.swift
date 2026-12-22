@@ -1986,6 +1986,47 @@ final class AppActivationCoordinatorTests: XCTestCase {
         XCTAssertEqual(runs, 1)
     }
 
+    func testReplacedWindowCheckRemainsCancellableThroughBlurAndResign() async {
+        // The delay is never awaited to completion. Join the cancelled predecessor
+        // before resigning so a stale cleanup would orphan its replacement.
+        let coordinator = AppActivationCoordinator(postPresentationDelay: .seconds(60), isAppActive: { true })
+        defer { coordinator.stop() }
+        let obsolete = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { XCTFail("Superseded check ran") }
+        let latest = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { XCTFail("Resigned check ran") }
+        let detached = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 2) { XCTFail("Detached check ran") }
+        defer {
+            latest.cancel()
+            detached.cancel()
+        }
+        guard obsolete.isCancelled else {
+            obsolete.cancel()
+            return XCTFail("New focus did not cancel its predecessor")
+        }
+        await obsolete.value
+        coordinator.cancelWorkspaceOpeningAvailabilityRefresh(for: 2)
+        XCTAssertTrue(detached.isCancelled)
+        XCTAssertFalse(latest.isCancelled)
+        coordinator.applicationDidResignActive()
+        XCTAssertTrue(latest.isCancelled)
+    }
+
+    func testDeferredWindowChecksRunOnlyForActiveAppAndLatestRequestPerWindow() async {
+        let coordinator = AppActivationCoordinator(postPresentationDelay: .zero, isAppActive: { true })
+        var refreshed: [Int] = []
+        let first = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { XCTFail("Old request ran") }
+        let next = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { refreshed.append(1) }
+        let other = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 2) { refreshed.append(2) }
+        XCTAssertTrue(refreshed.isEmpty)
+        await first.value
+        await next.value
+        await other.value
+        XCTAssertEqual(refreshed.sorted(), [1, 2])
+
+        let inactive = AppActivationCoordinator(postPresentationDelay: .zero, isAppActive: { false })
+        let skipped = inactive.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { XCTFail("Inactive check ran") }
+        await skipped.value
+    }
+
     func testProviderRefreshRunsUncancelledAndBlurDoesNotConsumeFirstFocus() async {
         let scheduler = DirectCLIFocusRefreshScheduler(cooldown: .zero, postPresentationDelay: .zero)
         var forced: [Bool] = []

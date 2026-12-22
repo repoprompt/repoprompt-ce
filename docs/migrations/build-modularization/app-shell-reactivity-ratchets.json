@@ -11,7 +11,7 @@
   ],
   "file_ceilings": {
     "Sources/RepoPrompt/App/AppActivationCoordinator.swift": {
-      "did_become_active_observer": 1
+      "did_become_active_observer": 2
     },
     "Sources/RepoPrompt/App/AppDelegate.swift": {
       "app_observable_object": 1
@@ -19,17 +19,8 @@
     "Sources/RepoPrompt/App/AppWindowOpener.swift": {
       "app_observable_object": 1
     },
-    "Sources/RepoPrompt/App/Changelog.swift": {
-      "app_observable_object": 1
-    },
-    "Sources/RepoPrompt/App/KeyboardShortcutBindingDisplay.swift": {
-      "app_observable_object": 1
-    },
     "Sources/RepoPrompt/App/Notifications/NotificationService.swift": {
       "did_become_active_observer": 1
-    },
-    "Sources/RepoPrompt/App/Sparkle/SparkleUpdateManager.swift": {
-      "app_observable_object": 1
     },
     "Sources/RepoPrompt/App/Views/ContentView.swift": {
       "app_observable_object": 1
@@ -41,7 +32,7 @@
       "app_observable_object": 1
     },
     "Sources/RepoPrompt/App/WindowState+WindowAndTitlebar.swift": {
-      "did_become_active_observer": 2
+      "did_become_active_observer": 1
     },
     "Sources/RepoPrompt/App/WindowState.swift": {
       "app_observable_object": 1

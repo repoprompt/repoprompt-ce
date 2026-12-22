@@ -252,7 +252,7 @@ struct MainWindowCommands: Commands {
     let versionManager: VersionManager
     let sparkleManager: SparkleUpdaterManager
     @Environment(\.openWindow) private var openWindow
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
