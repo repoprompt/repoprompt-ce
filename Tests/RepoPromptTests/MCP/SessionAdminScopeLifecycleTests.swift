@@ -3523,6 +3523,72 @@ final class SessionAdminStructureTests: XCTestCase {
         XCTAssertEqual(fixture.runtime.usageIncludingReservations(usage).worktreeCount, 1)
     }
 
+    func testBindingRejectsOwnershipPublishedBetweenCreatorLookupAndUsageProof() throws {
+        let fixture = Fixture()
+        let original = UUID(), caller = UUID(), target = UUID()
+        fixture.provenance.add(original, parent: nil)
+        fixture.provenance.add(caller, parent: nil)
+        fixture.provenance.add(target, parent: caller)
+        let creatorScope = try fixture.grant(original, guardrails: .init(maxWorktrees: 0))
+        let targetScope = try fixture.grant(caller, guardrails: .init(maxWorktrees: 1))
+        let ownership = fixture.ownership
+        var projector = fixture.projector
+        // Publish the previously unknown release at the exact point where the target's
+        // worktree usage is read, after the lookup of reactivated creators.
+        projector.ownedUnreleasedWorktreeIDs = { members in
+            if ownership.record(worktreeID: "released") == nil {
+                ownership.record(WorktreeOwnershipRecord(
+                    worktreeID: "released", path: "/managed/released", createdBySessionID: original,
+                    delegationScopeID: creatorScope.id, createdAt: Date(), releasedAt: Date()
+                ))
+            }
+            return ownership.ownedUnreleasedWorktreeIDs(createdBy: members)
+        }
+        func admit() throws -> [DelegationScopeReservation] {
+            try fixture.runtime.authorization.admitWorktreeBinding(
+                ["released"], target: target, scope: targetScope,
+                census: .init(bound: [:], retainedTargetIDs: [], ownership: ownership), projector: projector
+            )
+        }
+        XCTAssertThrowsError(try admit()) { error in
+            guard case SessionAdminHostError.usageEvidenceUnavailable = error else { return XCTFail("Unexpected refusal: \(error)") }
+        }
+        XCTAssertNotNil(ownership.record(worktreeID: "released")?.releasedAt)
+        let usage = fixture.projector.usage(of: targetScope.grant, spawnParentSessionID: nil)
+        XCTAssertEqual(fixture.runtime.usageIncludingReservations(usage).worktreeCount, 0)
+        XCTAssertThrowsError(try admit()) { error in
+            guard case SessionAdminHostError.guardrailExceeded(limit: 0, current: 0) = error else {
+                return XCTFail("Fresh accounting must enforce the original creator's quota: \(error)")
+            }
+        }
+    }
+
+    func testBindingCannotExcludeALimitedCreatorBeforeOwnershipIsReady() async throws {
+        let fixture = Fixture(useProductionProjector: true)
+        let original = UUID(), caller = UUID(), target = UUID()
+        fixture.provenance.add(original, parent: nil)
+        fixture.provenance.add(caller, parent: nil)
+        fixture.provenance.add(target, parent: caller)
+        let scope = try fixture.grant(caller)
+        func admit(_ id: String = "unknown") throws -> [DelegationScopeReservation] {
+            try fixture.runtime.authorization.admitWorktreeBinding(
+                [id], target: target, scope: scope,
+                census: .init(bound: [:], retainedTargetIDs: [], ownership: fixture.ownership), projector: fixture.projector
+            )
+        }
+        XCTAssertTrue(try admit().isEmpty, "No quota anywhere requires no ownership proof")
+        try fixture.grant(original, guardrails: .init(maxWorktrees: 0))
+        XCTAssertThrowsError(try admit()) { error in
+            guard case SessionAdminHostError.usageEvidenceUnavailable = error else { return XCTFail("Unexpected refusal: \(error)") }
+        }
+        fixture.ownership.record(WorktreeOwnershipRecord(
+            worktreeID: "new", path: "/new", createdBySessionID: caller, delegationScopeID: scope.id, createdAt: Date()
+        ))
+        XCTAssertTrue(try admit("new").isEmpty, "A creation with a known creator is independent of the other tree")
+        await fixture.ownership.bootstrapProduction(mode: .suppressed)
+        XCTAssertTrue(try admit().isEmpty, "Ready ownership excludes a released creator in the other tree")
+    }
+
     func testBindReactivationCannotExceedTheOriginalCreatorsScopeLimit() async throws {
         let fixture = Fixture()
         let original = UUID(), caller = UUID(), target = UUID()
@@ -4901,7 +4967,7 @@ final class SessionAdminStructureTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: backups.path))
         let database = OverseerContinuityStore(databaseURL: directory.appendingPathComponent("Overseer/continuity.sqlite"), profile: "temporary-overseer")
         XCTAssertEqual(try database.legacySources().count, 2)
-        XCTAssertEqual(future.saveState, "saved")
+        XCTAssertEqual(future.continuityStatus.saveState, "saved")
     }
 
     func testWorktreeContinuityFailureKeepsLiveCreationAndReleaseAndRetries() async {
@@ -4920,14 +4986,14 @@ final class SessionAdminStructureTests: XCTestCase {
             at: Date(timeIntervalSince1970: 100)
         )
         await ownership.flushPersistence()
-        XCTAssertEqual(ownership.saveState, "failed")
+        XCTAssertEqual(ownership.continuityStatus.saveState, "failed")
         XCTAssertEqual(ownership.record(worktreeID: "w")?.createdBySessionID, creator)
         ownership.markReleased([WorktreeHost.summary("w")], bySessionID: creator, at: Date(timeIntervalSince1970: 200))
         XCTAssertTrue(ownership.ownedUnreleasedWorktreeIDs(createdBy: [creator]).isEmpty)
         await ownership.flushPersistence()
         gate.setFailing(false)
         await ownership.flushPersistence()
-        XCTAssertEqual(ownership.saveState, "saved")
+        XCTAssertEqual(ownership.continuityStatus.saveState, "saved")
         let restored = WorktreeOwnershipStore()
         await restored.bootstrap(fileURL: file, backupsDirectoryURL: nil)
         XCTAssertEqual(restored.record(worktreeID: "w")?.createdBySessionID, creator)
@@ -5231,7 +5297,7 @@ final class SessionAdminStructureTests: XCTestCase {
         gate.setRejection(nil)
         store.markReleased([WorktreeHost.summary("saved")], bySessionID: creator, at: Date(timeIntervalSince1970: 2))
         await store.flushPersistence()
-        XCTAssertEqual(store.saveState, "failed", "Retain the rejected operation diagnostic while later rows progress")
+        XCTAssertEqual(store.continuityStatus.saveState, "failed", "Retain the rejected operation diagnostic while later rows progress")
         let restart = WorktreeOwnershipStore()
         await restart.bootstrap(fileURL: file, backupsDirectoryURL: nil)
         XCTAssertEqual(restart.record(worktreeID: "saved")?.releasedAt, Date(timeIntervalSince1970: 2))

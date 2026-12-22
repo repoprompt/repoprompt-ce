@@ -77,7 +77,7 @@ package struct WorktreeOwnershipDocument: Codable, Equatable {
 /// Live delegation provenance with asynchronous per-row, revision-checked continuity saving.
 /// Legacy ownership sources are read-only. Saving can fail without invalidating current provenance;
 /// no whole-file replacement, clean-shutdown marker, or arbitrary release-history pruning exists.
-package final class WorktreeOwnershipStore: @unchecked Sendable {
+package final class WorktreeOwnershipStore: Sendable {
     package static let filename = "delegationWorktreeOwnership.json"
     package enum LoadState: Equatable { case unloaded, ready, blocked(String) }
 
@@ -85,17 +85,23 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
         let id: UUID
         var row: WorktreeOwnershipRecord
         var mutation: OverseerContinuityMutation?
-        var needsBaseline = false
     }
 
     private struct State {
         var records: [String: WorktreeOwnershipRecord] = [:]
-        var loadState: LoadState = .unloaded
+        var accountingRevision: UInt64 = 0
+        var loadState: LoadState = .unloaded {
+            didSet { accountingRevision &+= 1 }
+        }
+
+        var recovery: Task<Void, Never>?
         var saveState = "not_persisted"
         var persistenceDiagnostic: String?
         var repository: OverseerContinuityRepository?
         var savedRevisions: [String: Int64] = [:]
         var pending: [Pending] = []
+        // A rebind can arrive before any local row exists. Only a recovered release needs a write.
+        var pendingRebindings: Set<String> = []
         var rejectedOperations: [UUID: String] = [:]
         var recoveryWarning: String?
         var persistChain: Task<Void, Never>?
@@ -114,12 +120,13 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
         state.withLock(\.loadState)
     }
 
-    package var saveState: String {
-        state.withLock(\.saveState)
+    /// Changes only with live ownership or readiness, never a background save acknowledgement.
+    package var accountingRevision: UInt64 {
+        state.withLock(\.accountingRevision)
     }
 
-    package var persistenceDiagnostic: String? {
-        state.withLock(\.persistenceDiagnostic)
+    package var continuityStatus: (saveState: String, diagnostic: String?) {
+        state.withLock { ($0.saveState, $0.persistenceDiagnostic) }
     }
 
     package init(beforeCommit: @escaping @Sendable () throws -> Void = {}) {
@@ -140,7 +147,10 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
             // Suppressed launches explicitly use only current-process ownership. Do not let a
             // later suppressed call turn an already-open, blocked durable source into readiness.
             state.withLock { state in
-                if state.repository == nil { state.loadState = .ready }
+                if state.repository == nil, state.loadState != .ready {
+                    state.pendingRebindings.removeAll()
+                    state.loadState = .ready
+                }
             }
             return
         }
@@ -161,9 +171,9 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
         profile: String = "temporary-overseer",
         legacyPolicy: OverseerLegacyPolicy = .sameProfile
     ) async {
-        let didInstall = state.withLock { state -> Bool in
-            guard state.repository == nil else { return false }
-            state.repository = OverseerContinuityRepository(
+        let recovery = state.withLock { state -> Task<Void, Never>? in
+            guard state.repository == nil else { return state.recovery }
+            let repository = OverseerContinuityRepository(
                 databaseURL: databaseURL ?? fileURL.deletingLastPathComponent().appendingPathComponent("Overseer/continuity.sqlite"),
                 profile: profile,
                 legacyURL: fileURL,
@@ -171,74 +181,83 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
                 mode: .enabled,
                 legacyPolicy: legacyPolicy
             )
-            return true
+            state.repository = repository
+            return startRecoveryLocked(repository, in: &state)
         }
-        guard didInstall else { return }
-        await recover()
+        await recovery?.value
     }
 
-    private func recover() async {
-        guard let repository = state.withLock({ state -> OverseerContinuityRepository? in
-            guard let repository = state.repository else { return nil }
-            state.loadState = .unloaded
-            return repository
-        }) else { return }
+    /// Installing a durable source invalidates any prior memory-only readiness in the same
+    /// critical section. Concurrent bootstrap and flush callers join this one recovery.
+    private func startRecoveryLocked(_ repository: OverseerContinuityRepository, in state: inout State) -> Task<Void, Never> {
+        state.loadState = .unloaded
+        let task = Task.detached { self.recover(from: repository) }
+        state.recovery = task
+        return task
+    }
+
+    private func recover(from repository: OverseerContinuityRepository) {
         do {
-            let (validated, invalidIDs) = try await Task.detached { () throws -> ([(OverseerContinuityRow, WorktreeOwnershipRecord)], [String]) in
-                let loaded = try repository.load()
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                var invalidIDs: [String] = []
-                let validated = loaded.compactMap { saved -> (OverseerContinuityRow, WorktreeOwnershipRecord)? in
-                    do {
-                        let row = try decoder.decode(WorktreeOwnershipRecord.self, from: saved.payload)
-                        guard row.worktreeID == saved.id, row.createdBySessionID?.uuidString == saved.ownerID else {
-                            throw OverseerContinuityError.invalidRecord
-                        }
-                        return (saved, row)
-                    } catch {
-                        invalidIDs.append(saved.id)
-                        return nil
-                    }
+            let loaded = try repository.load()
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            var invalidIDs: [String] = []
+            var recovered: [String: WorktreeOwnershipRecord] = [:]
+            var revisions: [String: Int64] = [:]
+            for saved in loaded {
+                guard let row = try? decoder.decode(WorktreeOwnershipRecord.self, from: saved.payload),
+                      row.worktreeID == saved.id, row.createdBySessionID?.uuidString == saved.ownerID
+                else {
+                    invalidIDs.append(saved.id)
+                    continue
                 }
-                return (validated, invalidIDs)
-            }.value
+                recovered[saved.id] = row
+                revisions[saved.id] = saved.revision
+            }
             let recoveryWarning = invalidIDs.isEmpty
                 ? nil
                 : "Invalid ownership entries remain preserved for recovery: \(invalidIDs.joined(separator: ", ")). Other valid ownership rows restore normally."
             let repositoryDiagnostic = repository.diagnostic
-            state.withLock { state in
+            state.withLock { [recovered, revisions] state in
+                state.recovery = nil
                 state.recoveryWarning = recoveryWarning
-                for (saved, row) in validated {
-                    state.savedRevisions[row.worktreeID] = max(state.savedRevisions[row.worktreeID] ?? 0, saved.revision)
-                    // Existing current-process creation/release decisions always win over continuity.
-                    if state.records[row.worktreeID] == nil {
-                        state.records[row.worktreeID] = row
-                    } else if let live = state.records[row.worktreeID], live.createdBySessionID == nil, live.releasedAt != nil {
-                        // A pre-load release knew the binding, not its creator. Preserve saved creator
-                        // provenance while keeping the newer live release decision and current path.
-                        var merged = row
-                        merged.path = live.path
-                        merged.releasedAt = live.releasedAt
-                        merged.releasedBySessionID = live.releasedBySessionID
-                        state.records[row.worktreeID] = merged
-                        for index in state.pending.indices where state.pending[index].row.worktreeID == row.worktreeID && state.pending[index].row.createdBySessionID == nil {
-                            state.pending[index].row = merged
-                        }
+                // Nothing drains before the first successful open. Replay each live decision
+                // in order so a release and a later rebind retain distinct transitions and
+                // inherit the saved creator, even if the final live row is no longer released.
+                state.savedRevisions = revisions
+                state.records = recovered
+                // Each missing-row rebind necessarily preceded this ID's first live record.
+                // Do not invent ownership for a worktree that was never tracked.
+                let rebindings = state.pendingRebindings.compactMap { id -> Pending? in
+                    guard var row = recovered[id], row.releasedAt != nil else { return nil }
+                    row.releasedAt = nil
+                    row.releasedBySessionID = nil
+                    return Pending(id: UUID(), row: row)
+                }
+                state.pendingRebindings.removeAll()
+                state.pending.insert(contentsOf: rebindings, at: 0)
+                for index in state.pending.indices {
+                    let live = state.pending[index].row
+                    if live.createdBySessionID == nil, var prior = state.records[live.worktreeID] {
+                        prior.path = live.path
+                        prior.releasedAt = live.releasedAt
+                        prior.releasedBySessionID = live.releasedBySessionID
+                        state.pending[index].row = prior
                     }
+                    state.records[live.worktreeID] = state.pending[index].row
                 }
                 state.loadState = .ready
-                state.persistenceDiagnostic = state.rejectedOperations.values.sorted().first ?? state.recoveryWarning ?? repositoryDiagnostic
-                if state.pending.isEmpty {
-                    state.saveState = state.rejectedOperations.isEmpty ? "saved" : "failed"
-                }
+                state.persistenceDiagnostic = state.recoveryWarning ?? repositoryDiagnostic
+                state.saveState = state.pending.isEmpty ? "saved" : "pending"
                 startPersistLocked(&state)
             }
         } catch {
+            let detail = String(describing: error)
             state.withLock { state in
-                state.loadState = .blocked("Continuity open failed: \(error)")
+                state.recovery = nil
+                state.loadState = .blocked("Continuity open failed: \(detail)")
                 state.saveState = "failed"
-                state.persistenceDiagnostic = "Worktree ownership saving is unavailable; current live provenance remains local and unsaved. Saving will retry: \(error)"
+                state.persistenceDiagnostic = "Worktree ownership saving is unavailable; current live provenance remains local and unsaved. Saving will retry: \(detail)"
                 scheduleRetryLocked(&state)
             }
         }
@@ -249,21 +268,16 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
     }
 
     package func records(createdBy sessionIDs: Set<UUID>) -> [WorktreeOwnershipRecord] {
-        state.withLock { state in
-            state.records.values
-                .filter { $0.createdBySessionID.map(sessionIDs.contains) ?? false }
-                .sorted { $0.createdAt < $1.createdAt }
-        }
+        records.values
+            .filter { $0.createdBySessionID.map(sessionIDs.contains) ?? false }
+            .sorted { $0.createdAt < $1.createdAt }
     }
 
     package func ownedUnreleasedWorktreeIDs(createdBy sessionIDs: Set<UUID>) -> Set<String> {
-        state.withLock { state in
-            Set(
-                state.records.values
-                    .filter { ($0.createdBySessionID.map(sessionIDs.contains) ?? false) && $0.releasedAt == nil }
-                    .map(\.worktreeID)
-            )
-        }
+        Set(records.values.compactMap { row in
+            guard row.releasedAt == nil, let creator = row.createdBySessionID, sessionIDs.contains(creator) else { return nil }
+            return row.worktreeID
+        })
     }
 
     package func markReleased(_ worktrees: [AgentSessionWorktreeBindingSummary], bySessionID releasedBy: UUID, at date: Date) {
@@ -286,7 +300,13 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
 
     package func clearReleased(worktreeID: String) {
         state.withLock { state in
-            guard var row = state.records[worktreeID], row.releasedAt != nil else { return }
+            guard var row = state.records[worktreeID] else {
+                if state.loadState != .ready {
+                    state.pendingRebindings.insert(worktreeID)
+                }
+                return
+            }
+            guard row.releasedAt != nil else { return }
             row.releasedAt = nil
             row.releasedBySessionID = nil
             recordLocked(row, in: &state) // Keep history/identity; never arbitrarily prune terminal ownership records.
@@ -300,106 +320,75 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
     }
 
     private func recordLocked(_ row: WorktreeOwnershipRecord, in state: inout State) {
+        state.accountingRevision &+= 1
         state.records[row.worktreeID] = row
         state.pending.append(.init(id: UUID(), row: row))
-        state.saveState = state.repository == nil ? "not_persisted" : "pending"
+        if state.saveState != "failed" {
+            state.saveState = state.repository == nil ? "not_persisted" : "pending"
+        }
         startPersistLocked(&state)
     }
 
     private func startPersistLocked(_ state: inout State) {
-        guard state.persistChain == nil, state.loadState != .unloaded, state.repository != nil, !state.pending.isEmpty else { return }
-        state.persistChain = Task.detached { [weak self] in
-            await self?.runPersistLoop()
-        }
+        // A failed open is not an empty database. Never commit a release with an unknown
+        // creator or revision before recovery has merged the pending row with its baseline.
+        guard state.persistChain == nil, state.loadState == .ready, let repository = state.repository, !state.pending.isEmpty else { return }
+        state.persistChain = Task.detached { self.runPersistLoop(repository) }
     }
 
-    private func runPersistLoop() async {
+    private func runPersistLoop(_ repository: OverseerContinuityRepository) {
         while true {
-            enum NextAction {
-                case done
-                case checkBaseline(operation: UUID, database: OverseerContinuityStore)
-                case commit(operation: UUID, worktreeID: String, row: WorktreeOwnershipRecord, mutation: OverseerContinuityMutation?, expectedRevision: Int64?, isReady: Bool, repository: OverseerContinuityRepository)
-            }
-
-            let action: NextAction = state.withLock { state in
-                guard let head = state.pending.first, let repository = state.repository else {
+            // Only this writer removes the head. Once ready, live edits append new operations.
+            let next = state.withLock { state -> (Pending, Int64?)? in
+                guard let head = state.pending.first else {
                     state.persistChain = nil
-                    return .done
+                    return nil
                 }
-                if head.needsBaseline, state.loadState == .ready {
-                    return .checkBaseline(operation: head.id, database: repository.database)
-                }
-                return .commit(
-                    operation: head.id,
-                    worktreeID: head.row.worktreeID,
-                    row: head.row,
-                    mutation: head.mutation,
-                    expectedRevision: state.savedRevisions[head.row.worktreeID],
-                    isReady: state.loadState == .ready,
-                    repository: repository
-                )
+                return (head, state.savedRevisions[head.row.worktreeID])
             }
-
+            guard let (head, expectedRevision) = next else { return }
+            let row = head.row
             do {
-                switch action {
-                case .done:
-                    return
-                case let .checkBaseline(operation, database):
-                    let prior = try database.receipt(operationID: operation)
-                    state.withLock { state in
-                        guard state.pending.first?.id == operation else { return }
-                        if prior == nil { state.pending[0].mutation = nil }
-                        state.pending[0].needsBaseline = false
-                    }
-                case let .commit(operation, worktreeID, row, capturedMutation, expectedRevision, isReady, repository):
-                    let mutation: OverseerContinuityMutation
-                    if let capturedMutation {
-                        mutation = capturedMutation
-                    } else {
-                        let encoder = JSONEncoder()
-                        encoder.outputFormatting = [.sortedKeys]
-                        encoder.dateEncodingStrategy = .iso8601
-                        let encoded = try OverseerContinuityMutation.put(.init(
-                            kind: .worktree,
-                            id: row.worktreeID,
-                            ownerID: row.createdBySessionID?.uuidString,
-                            payload: encoder.encode(row),
-                            terminal: row.releasedAt != nil
-                        ), expectedRevision: expectedRevision)
-                        let accepted = state.withLock { state -> Bool in
-                            guard state.pending.first?.id == operation, state.pending[0].row == row else { return false }
-                            state.pending[0].mutation = encoded
-                            state.pending[0].needsBaseline = !isReady
-                            return true
-                        }
-                        guard accepted else { continue }
-                        mutation = encoded
-                    }
-                    try beforeCommit()
-                    let receipt = try repository.commit(operationID: operation, mutations: [mutation], origin: "live-worktree-owner")
-                    state.withLock { state in
-                        state.savedRevisions[worktreeID] = receipt.revision
-                        if state.pending.first?.id == operation {
-                            state.pending.removeFirst()
-                        }
-                        state.saveState = state.rejectedOperations.isEmpty ? (state.pending.isEmpty ? "saved" : "pending") : "failed"
-                        state.persistenceDiagnostic = state.rejectedOperations.values.sorted().first ?? state.recoveryWarning
-                        state.retryDelay = 1
-                    }
+                let mutation: OverseerContinuityMutation
+                if let captured = head.mutation {
+                    mutation = captured
+                } else {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.sortedKeys]
+                    encoder.dateEncodingStrategy = .iso8601
+                    mutation = try OverseerContinuityMutation.put(.init(
+                        kind: .worktree,
+                        id: row.worktreeID,
+                        ownerID: row.createdBySessionID?.uuidString,
+                        payload: encoder.encode(row),
+                        terminal: row.releasedAt != nil
+                    ), expectedRevision: expectedRevision)
+                    state.withLock { $0.pending[0].mutation = mutation }
+                }
+                try beforeCommit()
+                let receipt = try repository.commit(operationID: head.id, mutations: [mutation], origin: "live-worktree-owner")
+                state.withLock { state in
+                    state.savedRevisions[row.worktreeID] = receipt.revision
+                    state.pending.removeFirst()
+                    state.saveState = state.rejectedOperations.isEmpty ? (state.pending.isEmpty ? "saved" : "pending") : "failed"
+                    state.persistenceDiagnostic = state.rejectedOperations.values.min() ?? state.recoveryWarning
+                    state.retryDelay = 1
                 }
             } catch {
+                // An injected writer error can consult this store from its description.
+                let failure = String(describing: error)
+                let permanent = (error as? OverseerContinuityError)?.isPermanentTransitionFailure == true
                 let shouldContinue = state.withLock { state -> Bool in
-                    if (error as? OverseerContinuityError)?.isPermanentTransitionFailure == true {
-                        guard !state.pending.isEmpty else { return true }
+                    if permanent {
                         let rejected = state.pending.removeFirst()
-                        let detail = "Worktree continuity operation \(rejected.id) was rejected and is not durable: \(error). Inspect the conflicting saved identity before a fresh decision; other saves continue."
+                        let detail = "Worktree continuity operation \(rejected.id) was rejected and is not durable: \(failure). Inspect the conflicting saved identity before a fresh decision; other saves continue."
                         state.rejectedOperations[rejected.id] = detail
                         state.saveState = "failed"
                         state.persistenceDiagnostic = detail
                         return true
                     }
                     state.saveState = "failed"
-                    state.persistenceDiagnostic = "Worktree ownership continuity is not saved or shared; current live provenance remains. Saving will retry: \(error)"
+                    state.persistenceDiagnostic = "Worktree ownership continuity is not saved or shared; current live provenance remains. Saving will retry: \(failure)"
                     scheduleRetryLocked(&state)
                     state.persistChain = nil
                     return false
@@ -416,19 +405,19 @@ package final class WorktreeOwnershipStore: @unchecked Sendable {
         lockedState.retryTask = Task.detached { [weak self] in
             do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
             guard let self else { return }
-            let shouldRecover = state.withLock { state -> Bool in
-                state.retryTask = nil
-                if case .blocked = state.loadState { return true }
-                return false
-            }
-            if shouldRecover { await recover() }
-            state.withLock { state in
-                startPersistLocked(&state)
-            }
+            state.withLock { $0.retryTask = nil }
+            await flushPersistence()
         }
     }
 
     package func flushPersistence() async {
+        let recovery = state.withLock { state -> Task<Void, Never>? in
+            if case .blocked = state.loadState, let repository = state.repository {
+                return startRecoveryLocked(repository, in: &state)
+            }
+            return state.recovery
+        }
+        await recovery?.value
         let task = state.withLock { state -> Task<Void, Never>? in
             startPersistLocked(&state)
             return state.persistChain

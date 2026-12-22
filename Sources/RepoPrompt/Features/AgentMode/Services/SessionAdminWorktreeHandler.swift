@@ -180,8 +180,9 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
         default: throw SessionAdminMCPToolService.notImplemented(batch.request.operation.rawValue)
         }
         guard case var .object(reply) = value else { return value }
-        reply["ownership_continuity_save_state"] = .string(ownership.saveState)
-        if let detail = ownership.persistenceDiagnostic { reply["ownership_continuity_detail"] = .string(detail) }
+        let continuity = ownership.continuityStatus
+        reply["ownership_continuity_save_state"] = .string(continuity.saveState)
+        if let detail = continuity.diagnostic { reply["ownership_continuity_detail"] = .string(detail) }
         return .object(reply)
     }
 
