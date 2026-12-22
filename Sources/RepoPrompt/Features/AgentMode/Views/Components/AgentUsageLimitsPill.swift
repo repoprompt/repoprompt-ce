@@ -1,7 +1,6 @@
 import Foundation
 import RepoPromptDesignSystem
 import RepoPromptProviderQuota
-import RepoPromptSettingsCore
 import RepoPromptSettingsUI
 import SwiftUI
 
