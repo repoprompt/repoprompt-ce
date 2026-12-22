@@ -40,6 +40,45 @@ final class CodeMapArtifactContainerTests: XCTestCase {
         }
     }
 
+    /// Only Swift's cache identity changed when extensions got their own flag. The decoder rejects any
+    /// payload that does not re-encode to the same bytes, so a field written for every class would
+    /// have thrown away every other language's stored artifacts.
+    func testContainerStoredBeforeExtensionFlagStillDecodes() throws {
+        let stored = try XCTUnwrap(Data(
+            base64Encoded: typeScriptContainerStoredBeforeExtensionFlag,
+            options: .ignoreUnknownCharacters
+        ))
+        let keyLength = Int(readUInt32(stored, at: 24))
+        let key = try CodeMapArtifactKey(canonicalBytes: Data(stored[28 ..< 28 + keyLength]))
+        let decoded = try CodeMapArtifactContainer.decode(
+            stored,
+            expectedKey: key,
+            filenameDigest: key.storageDigestHex
+        )
+        guard case let .ready(artifact) = decoded.outcome else {
+            return XCTFail("Expected a ready artifact, got \(decoded.outcome)")
+        }
+        XCTAssertEqual(artifact.definedTypeNames, ["Greeter"])
+        XCTAssertEqual(artifact.referencedTypes, ["Person"])
+        XCTAssertEqual(try CodeMapArtifactContainer.encode(key: key, outcome: decoded.outcome), stored)
+
+        // The flag itself has to survive storage for the language that uses it.
+        let swiftKey = try makeKey(sourceText: "extension Foo {}")
+        let flagged = CodeMapSyntaxArtifactOutcome.ready(CodeMapSyntaxArtifact(
+            imports: [],
+            classes: [ClassInfo(name: "Foo", methods: [], properties: [], isExtension: true)],
+            functions: [], enums: [], globalVars: [], macros: [], referencedTypes: ["Foo"]
+        ))
+        XCTAssertEqual(
+            try CodeMapArtifactContainer.decode(
+                CodeMapArtifactContainer.encode(key: swiftKey, outcome: flagged),
+                expectedKey: swiftKey,
+                filenameDigest: swiftKey.storageDigestHex
+            ).outcome,
+            flagged
+        )
+    }
+
     func testStrictFramingRejectsKeySchemaKindLengthChecksumSummaryAndPayloadFaults() throws {
         let key = try makeKey(sourceText: "strict framing")
         let otherKey = try makeKey(sourceText: "other key")

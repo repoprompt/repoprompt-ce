@@ -28,11 +28,39 @@ package struct ClassInfo: Codable, Equatable, Sendable {
     package let name: String
     package var methods: [FunctionInfo]
     package var properties: [PropertyInfo]
+    /// True when this adds members to `name` instead of declaring it (Swift only).
+    package let isExtension: Bool
 
-    package init(name: String, methods: [FunctionInfo], properties: [PropertyInfo]) {
+    private enum CodingKeys: String, CodingKey { case name, methods, properties, isExtension }
+
+    package init(
+        name: String,
+        methods: [FunctionInfo],
+        properties: [PropertyInfo],
+        isExtension: Bool = false
+    ) {
         self.name = name
         self.methods = methods
         self.properties = properties
+        self.isExtension = isExtension
+    }
+
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        methods = try container.decode([FunctionInfo].self, forKey: .methods)
+        properties = try container.decode([PropertyInfo].self, forKey: .properties)
+        isExtension = try container.decodeIfPresent(Bool.self, forKey: .isExtension) ?? false
+    }
+
+    /// Written only when true. Stored artifacts must re-encode to the same bytes to be accepted, so
+    /// a key that is always present would reject every artifact cached before it existed.
+    package func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        try container.encode(methods, forKey: .methods)
+        try container.encode(properties, forKey: .properties)
+        if isExtension { try container.encode(true, forKey: .isExtension) }
     }
 }
 
@@ -136,8 +164,8 @@ package enum CodeMapAPIContentFormatter {
             return "\(name): \(typeName)"
         }
 
-        if !classes.isEmpty {
-            lines.append("Classes:")
+        func appendClasses(_ title: String, _ classes: [ClassInfo]) {
+            lines.append(title)
             for classInfo in classes {
                 lines.append("  - \(classInfo.name)")
                 if !classInfo.methods.isEmpty {
@@ -153,6 +181,13 @@ package enum CodeMapAPIContentFormatter {
                     }
                 }
             }
+        }
+        let declarations = classes.filter { !$0.isExtension }
+        let extensions = classes.filter(\.isExtension)
+        if !declarations.isEmpty { appendClasses("Classes:", declarations) }
+        if !extensions.isEmpty {
+            if !declarations.isEmpty { lines.append("") }
+            appendClasses("Extensions:", extensions)
         }
         if !interfaces.isEmpty {
             lines.append("")
@@ -225,7 +260,7 @@ package enum CodeMapAPIContentFormatter {
         lines.append("---")
 
         let apiDescription = "\n" + lines.joined(separator: "\n") + "\n"
-        let definedTypeNames = Set(classes.map(\.name))
+        let definedTypeNames = Set(declarations.map(\.name))
             .union(interfaces.map(\.name))
             .union(aliases.map(\.name))
             .union(enums.map(\.name))

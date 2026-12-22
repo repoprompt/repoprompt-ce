@@ -80,6 +80,12 @@ struct ReferencedTypesAccumulator {
         }
     }
 
+    /// Records the type an extension extends. The name comes from the grammar, so it needs no
+    /// cleaning, and standard-library names are kept: they are what the file is about.
+    mutating func insertExtendedType(_ name: String) {
+        types.insert(name)
+    }
+
     private static func shouldSkipTypeCleaner(raw: String, language: LanguageType) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }

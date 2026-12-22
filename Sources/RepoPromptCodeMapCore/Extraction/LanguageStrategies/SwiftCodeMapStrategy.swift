@@ -28,6 +28,19 @@ enum SwiftCodeMapStrategy {
             isProtocol = (kind == .protocol)
             self.startLine = startLine
         }
+
+        var emptyClassInfo: ClassInfo {
+            ClassInfo(name: name, methods: [], properties: [], isExtension: kind == .extension)
+        }
+
+        /// Whether this declares a nominal type that no other collection records. Enums have their
+        /// own list, protocols are interfaces, and an extension declares nothing.
+        var declaresClassLikeType: Bool {
+            switch kind {
+            case .class, .struct, .actor: true
+            case .enum, .extension, .protocol: false
+            }
+        }
     }
 
     // MARK: - Context
@@ -164,27 +177,13 @@ enum SwiftCodeMapStrategy {
 
         // Second pass: build boundaries with full ranges
         let typeBoundaryStart = performanceCollector.map { _ in CFAbsoluteTimeGetCurrent() }
+        let kindsByRange = mapNamesToSmallestContainingDecl(
+            nameCaps: index.captures(named: "swift.type.kind"),
+            declCaps: typeDeclCaps
+        )
         for cap in typeDeclCaps {
             if let name = ctx.typeNamesByRange[cap.range] {
-                let declText = nsContent.substring(with: cap.range)
-                let kind: TypeBoundary.Kind
-
-                    // Determine kind by checking declaration text
-                    = if declText.hasPrefix("enum ") || declText.contains(" enum ")
-                {
-                    .enum
-                } else if declText.hasPrefix("struct ") || declText.contains(" struct ") {
-                    .struct
-                } else if declText.hasPrefix("actor ") || declText.contains(" actor ") {
-                    .actor
-                } else if declText.hasPrefix("extension ") || declText.contains(" extension ") {
-                    .extension
-                } else if declText.hasPrefix("protocol ") || declText.contains(" protocol ") {
-                    .protocol
-                } else {
-                    .class
-                }
-
+                let kind = kindsByRange[cap.range].flatMap(TypeBoundary.Kind.init(rawValue:)) ?? .class
                 let lineNo = lineNumber(for: cap.range.location, using: boundaries)
                 ctx.typeBoundaries.append(TypeBoundary(kind: kind, name: name, range: cap.range, startLine: lineNo))
             }
@@ -535,7 +534,7 @@ enum SwiftCodeMapStrategy {
             if let enclosingType = resolvedEnclosingType {
                 let lineNo = enclosingType.startLine
                 if classesByLine[lineNo] == nil {
-                    classesByLine[lineNo] = ClassInfo(name: enclosingType.name, methods: [], properties: [])
+					classesByLine[lineNo] = enclosingType.emptyClassInfo
                 }
                 if !containsFunction(
                     in: classesByLine[lineNo]!.methods,
@@ -718,7 +717,7 @@ enum SwiftCodeMapStrategy {
             if let enclosingType = resolvedEnclosingType {
                 let lineNo = enclosingType.startLine
                 if classesByLine[lineNo] == nil {
-                    classesByLine[lineNo] = ClassInfo(name: enclosingType.name, methods: [], properties: [])
+					classesByLine[lineNo] = enclosingType.emptyClassInfo
                 }
                 let propInfo = PropertyInfo(name: fullDecl, typeName: propType)
                 if !containsProperty(
@@ -798,7 +797,7 @@ enum SwiftCodeMapStrategy {
 
 		// MARK: Swift Type Declarations (skip - handled in buildContext)
 
-        case "swift.type.decl", "swift.type.name", "swift.protocol.decl", "swift.protocol.name",
+        case "swift.type.decl", "swift.type.kind", "swift.type.name", "swift.protocol.decl", "swift.protocol.name",
              "swift.function.name", "swift.param.node", "swift.param.external", "swift.param.local", "swift.param.type":
             // These are handled during context building or parameter extraction
             let contextOnlyStart = perfEnabled ? CFAbsoluteTimeGetCurrent() : 0

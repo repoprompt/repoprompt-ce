@@ -11,6 +11,11 @@ let swiftCodeMapQuery = #"""
 ; with declaration_kind: "extension", so this single pattern captures all of them
 (class_declaration) @swift.type.decl
 
+; Capture the keyword, because nothing else tells an extension from the type it extends:
+; the declaration's text also contains its body, which may mention any of these words.
+(class_declaration
+  declaration_kind: ["class" "struct" "actor" "enum" "extension"] @swift.type.kind)
+
 ; Capture the type name separately - handles simple type identifiers
 (class_declaration
   name: (type_identifier) @swift.type.name)

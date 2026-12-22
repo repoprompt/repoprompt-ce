@@ -146,6 +146,16 @@ package struct CodeMapSyntaxEngine: CodeMapSyntaxPerformanceQuerying, Sendable {
         )
     }
 
+    /// Bump only the language whose extraction changed: the version is part of the cache identity, so
+    /// a shared bump would make every language's stored artifacts be extracted again.
+    private static func extractorVersion(for language: LanguageType) -> CodeMapSemanticVersion {
+        switch language {
+        // 1.1: extensions reference their type instead of defining it; memberless types are kept.
+        case .swift: CodeMapSemanticVersion(major: 1, minor: 1, patch: 0)
+        default: CodeMapSemanticVersion(major: 1, minor: 0, patch: 0)
+        }
+    }
+
     package func pipelineIdentity(
         for languageType: LanguageType,
         decoderPolicy: CodeMapSourceDecoderPolicy
@@ -159,7 +169,7 @@ package struct CodeMapSyntaxEngine: CodeMapSyntaxPerformanceQuerying, Sendable {
             codeMapQuerySHA256: CodeMapSHA256Digest(
                 bytes: Data(SHA256.hash(data: descriptor.queryBytes))
             ),
-            extractorVersion: CodeMapSemanticVersion(major: 1, minor: 0, patch: 0),
+            extractorVersion: Self.extractorVersion(for: languageType),
             generatorVersion: CodeMapSemanticVersion(major: 1, minor: 0, patch: 0),
             artifactSchemaVersion: 1,
             oversizeParsePolicyVersion: 1,

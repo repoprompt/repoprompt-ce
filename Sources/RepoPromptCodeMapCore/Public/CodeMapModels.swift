@@ -186,6 +186,8 @@ public struct CodeMapFileSummary: Codable, Equatable, Hashable, Sendable {
     public let globalVariables: [CodeMapVariable]
     public let macros: [String]
     public let referencedTypes: [String]
+    /// Types this source declares. A Swift extension does not define the type it extends; that name is
+    /// in ``referencedTypes`` instead.
     public let definedTypeNames: Set<String>
     /// Canonical path-free textual CodeMap description (`""` when ``hasSymbols`` is `false`).
     public let apiDescription: String

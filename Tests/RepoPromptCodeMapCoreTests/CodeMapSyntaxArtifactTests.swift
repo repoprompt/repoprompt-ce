@@ -188,6 +188,59 @@ final class CodeMapSyntaxArtifactTests: XCTestCase {
         XCTAssertTrue(javaArtifact.classes.isEmpty)
     }
 
+    /// An extension uses its type; only the declaration defines it. Counting both made every
+    /// reference to a widely extended type ambiguous.
+    func testSwiftExtensionReferencesItsTypeInsteadOfDefiningIt() throws {
+        let cases: [(source: String, defines: Set<String>, references: Set<String>)] = [
+            // The body mentions other keywords, which must not decide what the declaration is.
+            ("extension Foo {\n    enum X { case a }\n    func run() {}\n}\n", ["X"], ["Foo"]),
+            ("@MainActor\npublic extension Foo where T: Sendable {\n    struct Y { let a: Int }\n}\n", ["Y"], ["Foo"]),
+            ("extension Outer.Inner {\n    func run() {}\n}\n", [], ["Inner"]),
+            // The type lives outside the repository, and its name is one the type cleaner drops.
+            ("extension String {\n    func shout() {}\n}\n", [], ["String"]),
+            ("struct Foo { let a: Int }\nextension Foo {\n    func run() {}\n}\n", ["Foo"], ["Foo"]),
+            ("final class Host {\n    let note = \"an extension or enum or protocol here\"\n}\n", ["Host"], []),
+            // Everything these types do lives in extensions, so nothing else can define them.
+            ("struct Bare {}\nfinal class Empty: Base {}\nactor Quiet {}\nprotocol Marker {}\nenum Space {}\n",
+             ["Bare", "Empty", "Quiet", "Marker", "Space"], [])
+        ]
+        for (source, defines, references) in cases {
+            let artifact = try requireArtifact(source)
+            XCTAssertEqual(artifact.definedTypeNames, defines, source)
+            XCTAssertEqual(Set(artifact.referencedTypes), references, source)
+        }
+    }
+
+    func testSwiftExtensionsAreListedApartFromDeclarations() throws {
+        let artifact = try requireArtifact(
+            "struct Foo {\n    let id: Int\n}\n\nextension Foo {\n    func run() {}\n}\n"
+        )
+        XCTAssertEqual(artifact.apiDescription, """
+
+        ---
+        Classes:
+          - Foo
+            Properties:
+              - let id: Int
+
+        Extensions:
+          - Foo
+            Methods:
+              - L6: func run()
+        ---
+
+        """)
+    }
+
+    private func requireArtifact(_ source: String) throws -> CodeMapSyntaxArtifact {
+        let outcome = try CodeMapSyntaxArtifactBuilder.build(source: makeSource(text: source), language: .swift)
+        guard case let .ready(artifact) = outcome else {
+            XCTFail("No artifact for: \(source)")
+            throw CancellationError()
+        }
+        return artifact
+    }
+
     func testUnsupportedExtensionsRemainOutsideArtifactOutcomes() {
         XCTAssertNil(CodeMapSyntaxEngine.shared.language(forFileExtension: "unsupported"))
         XCTAssertFalse(CodeMapSyntaxEngine.supportsCodeMap(fileExtension: "unsupported"))
