@@ -1517,6 +1517,11 @@ class WindowStatesManager: ObservableObject {
             captureCurrentSession()
         }
 
+        func setMCPApprovalHostForTesting(_ windowID: Int?) {
+            precondition(!touchesProcessWideState)
+            mcpApprovalHostWindowID = windowID
+        }
+
         func recordUserFocusForTesting(windowID: Int, at date: Date = Date()) {
             lastUserFocusedWindowID = windowID
             lastUserFocusedAtByWindowID[windowID] = date

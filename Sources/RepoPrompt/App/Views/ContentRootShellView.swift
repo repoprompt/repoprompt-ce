@@ -53,14 +53,11 @@ struct ContentRootShellView: View {
             }
 
             // MCP Client Approval Overlay
-            if viewModel.isMCPApprovalPresentedHere,
-               let clientID = viewModel.state.mcpServer.pendingClientID,
-               let generation = viewModel.state.mcpServer.pendingApprovalGeneration
-            {
+            if let request = viewModel.mcpApproval, let generation = request.generation {
                 MCPApprovalOverlayView(
-                    clientID: clientID,
+                    clientID: request.id,
                     generation: generation,
-                    executablePath: viewModel.state.mcpServer.pendingApprovalExecutablePath,
+                    executablePath: request.executablePath,
                     windowStatesManager: viewModel.windowStatesManager
                 )
                 .id(generation)

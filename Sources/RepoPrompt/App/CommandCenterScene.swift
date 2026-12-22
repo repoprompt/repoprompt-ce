@@ -42,25 +42,10 @@ final class CommandCenterWindowOpener {
 @Observable
 final class CommandCenterMenuItem {
     static let shared = CommandCenterMenuItem(settings: .shared, display: GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay)
-    private(set) var title: String? {
-        didSet {
-            #if DEBUG
-                titleChangeHandlerForTesting?(title)
-            #endif
-        }
-    }
+    private(set) var title: String?
 
     @ObservationIgnored private var settingsObservation: SettingsSubscription?
     @ObservationIgnored private var displayObservation: AnyCancellable?
-
-    #if DEBUG
-        @ObservationIgnored private var titleChangeHandlerForTesting: ((String?) -> Void)?
-
-        func setTitleChangeHandlerForTesting(_ handler: ((String?) -> Void)?) {
-            titleChangeHandlerForTesting = handler
-            handler?(title)
-        }
-    #endif
 
     init(settings: GlobalSettingsStore, display: KeyboardShortcutBindingDisplay) {
         func currentTitle() -> String? {

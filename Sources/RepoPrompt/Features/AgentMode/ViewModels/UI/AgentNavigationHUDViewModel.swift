@@ -35,7 +35,7 @@ final class AgentNavigationHUDViewModel {
     @ObservationIgnored private var snapshotTask: Task<Void, Never>?
     @ObservationIgnored private var snapshotTaskID: UUID?
     @ObservationIgnored private var hasLoadedSnapshot = false
-    @ObservationIgnored private var parsedQuery = AgentSessionSearchQuery.parse("")
+    private var parsedQuery = AgentSessionSearchQuery.parse("")
     private enum SelectionIntent {
         case highlighted
         case displayIndex(Int)

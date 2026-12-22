@@ -53,20 +53,31 @@ final class WindowStateTabbingTests: XCTestCase {
         settings.setExperimentalCommandCenter(false, commit: false)
         let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
         let item = CommandCenterMenuItem(settings: settings, display: display)
-        var changes: [String?] = []
-        item.setTitleChangeHandlerForTesting { changes.append($0) }
-        defer { item.setTitleChangeHandlerForTesting(nil) }
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        func trackTitle() {
+            withObservationTracking {
+                _ = item.title
+            } onChange: {
+                changes.withLock { $0 += 1 }
+            }
+        }
+        XCTAssertNil(item.title)
+        trackTitle()
         settings.setMCPAutoStart(!settings.mcpAutoStart(), commit: false)
         await nextMenuTurn()
-        XCTAssertEqual(changes, [nil])
+        XCTAssertEqual(changes.withLock { $0 }, 0)
         settings.setExperimentalCommandCenter(true, commit: false)
         await nextMenuTurn()
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertEqual(item.title, display.title("Command Center", for: .showCommandCenter))
+        trackTitle()
         settings.setExperimentalCommandCenter(false, commit: false)
         await nextMenuTurn()
-        XCTAssertEqual(changes, [nil, display.title("Command Center", for: .showCommandCenter), nil])
+        XCTAssertEqual(changes.withLock { $0 }, 2)
+        XCTAssertNil(item.title)
     }
 
-    func testContentViewModelAndNavigationHUDTrackPropertiesIndependently() {
+    func testNavigationHUDTracksQueryFlagsWithoutInvalidatingPresentation() {
         let hud = AgentNavigationHUDViewModel()
         let presentedInvalidations = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
@@ -76,11 +87,55 @@ final class WindowStateTabbingTests: XCTestCase {
         }
         // Typing a query or filtering inside the HUD must not invalidate a shell
         // observer that only reads `isPresented`.
+        let emptyChanges = OSAllocatedUnfairLock(initialState: 0)
+        let termChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = hud.queryIsEmpty
+        } onChange: {
+            emptyChanges.withLock { $0 += 1 }
+        }
+        hud.query = "\"\""
+        XCTAssertFalse(hud.queryIsEmpty)
+        XCTAssertFalse(hud.hasSearchTerms)
+        XCTAssertEqual(emptyChanges.withLock { $0 }, 1)
+        withObservationTracking {
+            _ = hud.hasSearchTerms
+        } onChange: {
+            termChanges.withLock { $0 += 1 }
+        }
         hud.query = "overseer"
+        XCTAssertTrue(hud.hasSearchTerms)
+        XCTAssertTrue(hud.filteredItems.isEmpty)
+        XCTAssertEqual(termChanges.withLock { $0 }, 1)
         hud.setRoleFilter(.overseers)
         XCTAssertEqual(presentedInvalidations.withLock { $0 }, 0)
+        hud.present(mode: .currentWindow) { mode, _ in
+            AgentNavigationHUDSnapshot(mode: mode, title: mode.title, items: [])
+        }
+        XCTAssertEqual(presentedInvalidations.withLock { $0 }, 1)
+        hud.dismiss()
+    }
 
-        let window = WindowState()
+    func testMCPApprovalTracksReplacementInSameWindowIndependentlyOfRoutes() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Approval-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+        let window = WindowState(
+            windowStatesManager: manager,
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        let server = window.mcpServer
+        server.stopServiceObservation()
+        manager.setMCPApprovalHostForTesting(window.windowID)
+        var snapshot = MCPService.Snapshot(
+            isRunning: true,
+            pendingClientID: "client",
+            pendingApprovalGeneration: 1,
+            pendingApprovalExecutablePath: "/first",
+            diagnostics: server.diagnostics
+        )
+        await server.apply(snapshot)
         let contentVM = ContentViewModel(state: window)
         let approvalInvalidations = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
@@ -91,6 +146,32 @@ final class WindowStateTabbingTests: XCTestCase {
         contentVM.workspaceEntryTab = .setupGuide
         contentVM.rootRoute = .workspaceEntry
         XCTAssertEqual(approvalInvalidations.withLock { $0 }, 0)
+        XCTAssertTrue(contentVM.isMCPApprovalPresentedHere)
+        XCTAssertEqual(contentVM.mcpApproval?.generation, 1)
+
+        // A queued client can reuse the same name without a rendered idle frame.
+        snapshot.pendingApprovalGeneration = 2
+        snapshot.pendingApprovalExecutablePath = "/second"
+        await server.apply(snapshot)
+        XCTAssertEqual(approvalInvalidations.withLock { $0 }, 1)
+        XCTAssertEqual(contentVM.mcpApproval?.generation, 2)
+        XCTAssertEqual(contentVM.mcpApproval?.executablePath, "/second")
+
+        snapshot.pendingClientID = nil
+        await server.apply(snapshot)
+        XCTAssertFalse(contentVM.isMCPApprovalPresentedHere)
+        snapshot.pendingClientID = "next"
+        snapshot.pendingApprovalGeneration = 3
+        await server.apply(snapshot)
+        XCTAssertEqual(contentVM.mcpApproval?.id, "next")
+        XCTAssertEqual(contentVM.mcpApproval?.generation, 3)
+        manager.setMCPApprovalHostForTesting(nil)
+        XCTAssertFalse(contentVM.isMCPApprovalPresentedHere)
+        manager.setMCPApprovalHostForTesting(window.windowID)
+        XCTAssertTrue(contentVM.isMCPApprovalPresentedHere)
+        window.beginClose()
+        XCTAssertFalse(contentVM.isMCPApprovalPresentedHere)
+        await window.tearDown()
     }
 
     private func nextMenuTurn() async {

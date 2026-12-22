@@ -100,6 +100,20 @@ struct WindowMCPCloseSafetyState: Equatable {
     )
 }
 
+/// A successor can have the same name. Publish the entire approval in a single change.
+struct PendingMCPClient: Equatable {
+    let id: String
+    let generation: UInt64?
+    let executablePath: String?
+
+    init?(_ snapshot: MCPService.Snapshot) {
+        guard let id = snapshot.pendingClientID else { return nil }
+        self.id = id
+        generation = snapshot.pendingApprovalGeneration
+        executablePath = snapshot.pendingApprovalExecutablePath
+    }
+}
+
 /// Manages the lifetime of the embedded MCP server and bridges
 /// the app’s state (file tree, selections, code-map, prompts …)
 /// to external Model-Context-Protocol clients.
@@ -489,9 +503,15 @@ final class MCPServerViewModel: ObservableObject {
     #endif
 
     @Published private(set) var isRunning = false // overall status
-    @Published private(set) var pendingClientID: String? // approval state
-    @Published private(set) var pendingApprovalGeneration: UInt64?
-    @Published private(set) var pendingApprovalExecutablePath: String?
+    @Published private(set) var pendingClient: PendingMCPClient?
+    var pendingClientID: String? {
+        pendingClient?.id
+    }
+
+    var isApprovalOverlayVisible: Bool {
+        pendingClient != nil
+    }
+
     @Published private(set) var diagnostics: MCPDiagnostics = .init(
         issue: .none,
         lastEventAt: nil,
@@ -674,8 +694,6 @@ final class MCPServerViewModel: ObservableObject {
         var windowToolRegistrationFailureForTesting: (any Error)?
     #endif
 
-    /// Controls whether the approval overlay is visible
-    @Published var isApprovalOverlayVisible: Bool = false
     @MainActor
     private lazy var windowToolRuntime = makeWindowToolRuntime(route: routeResources)
     @MainActor
@@ -988,14 +1006,10 @@ final class MCPServerViewModel: ObservableObject {
     @MainActor
     func apply(_ snap: MCPService.Snapshot) async {
         isRunning = snap.isRunning
-        pendingClientID = snap.pendingClientID
-        pendingApprovalGeneration = snap.pendingApprovalGeneration
-        pendingApprovalExecutablePath = snap.pendingApprovalExecutablePath
+        let client = PendingMCPClient(snap)
+        if pendingClient != client { pendingClient = client }
         diagnostics = snap.diagnostics
         lastErrorMessage = humanReadableError(from: snap.diagnostics.issue)
-
-        // Show the approval overlay when a client is waiting
-        isApprovalOverlayVisible = (snap.pendingClientID != nil)
 
         if shouldObserveDashboardUpdates {
             let latestDashboard = await service.dashboardSnapshot()
