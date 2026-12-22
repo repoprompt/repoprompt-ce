@@ -159,12 +159,14 @@ extension WorkspaceCodemapBindingEngine {
                 outcome: .terminalExcluded(exclusion)
             ), manifestRecord: nil)
         case .unavailable:
-            return .transient(.sourceUnavailable)
+            return await graphIndexFileFailure(candidate, otherwise: .sourceUnavailable)
         case .oidEligible, .requiresValidatedWorktreeBytes:
             break
         }
 
-        guard let sourceAuthority else { return .transient(.sourceAuthorityUnavailable) }
+        guard let sourceAuthority else {
+            return await graphIndexFileFailure(candidate, otherwise: .sourceAuthorityUnavailable)
+        }
         guard !Task.isCancelled,
               sourceAuthority.isFactoryValidated,
               sourceAuthority.rootEpoch == rootEpoch,
@@ -336,7 +338,7 @@ extension WorkspaceCodemapBindingEngine {
                     manifestRecord: nil
                 )
             } catch {
-                return .transient(.sourceReadFailed)
+                return await graphIndexFileFailure(candidate, otherwise: .sourceReadFailed)
             }
             guard !Task.isCancelled,
                   graphIndexCandidateIsCurrent(
@@ -382,6 +384,84 @@ extension WorkspaceCodemapBindingEngine {
 
         case .unavailable, .securityExcluded, .unsupported:
             return .transient(.rootStateChanged)
+        }
+    }
+
+    /// Attributes a failure to the file only when the file itself still shows the fault.
+    private func graphIndexFileFailure(
+        _ candidate: WorkspaceCodemapGraphIndexCatalogCandidate,
+        otherwise cause: WorkspaceCodemapGraphIndexFailureCause
+    ) async -> GraphIndexCandidateResolution {
+        guard !Task.isCancelled else { return .transient(cause) }
+        let identity = candidate.identity
+        // Off the actor: opening a file on a slow volume must not stall unrelated roots.
+        let fault = await Task.detached(priority: .utility) {
+            WorkspaceCodemapGraphIndexFileFault.observed(
+                rootPath: identity.standardizedRootPath,
+                fullPath: identity.standardizedFullPath
+            )
+        }.value
+        return fault.map { .fileFault($0) } ?? .transient(cause)
+    }
+
+    /// Counts one more failure against `candidate` and returns whether it is now left out.
+    func recordGraphIndexFileFault(
+        _ fault: WorkspaceCodemapGraphIndexFileFault,
+        candidate: WorkspaceCodemapGraphIndexCatalogCandidate,
+        jobID: UUID,
+        rootEpoch: WorkspaceCodemapRootEpoch
+    ) -> Bool {
+        let fileID = candidate.identity.fileID
+        let previous = graphIndexFileFaults[rootEpoch]?[fileID].flatMap {
+            $0.candidate.pathGeneration == candidate.pathGeneration ? $0 : nil
+        }
+        let record = GraphIndexFileFaultRecord(
+            candidate: candidate,
+            jobID: jobID,
+            fault: fault,
+            consecutiveCount: min(
+                (previous?.consecutiveCount ?? 0) + 1,
+                GraphIndexFileFaultRecord.exclusionThreshold
+            )
+        )
+        graphIndexFileFaults[rootEpoch, default: [:]][fileID] = record
+        guard record.isExcluded else { return false }
+        if previous?.isExcluded != true {
+            Self.graphIndexLogger.error(
+                """
+                graph index excluded a file: fault=\(fault.rawValue, privacy: .public) \
+                root=\(rootEpoch.rootID.uuidString, privacy: .public) \
+                file=\(candidate.identity.standardizedRelativePath, privacy: .private)
+                """
+            )
+        }
+        if previous?.isExcluded != true || previous?.fault != fault {
+            publishGraphIndexExecutionState(rootEpoch: rootEpoch)
+        }
+        return true
+    }
+
+    func clearGraphIndexFileFault(fileID: UUID, rootEpoch: WorkspaceCodemapRootEpoch) {
+        guard let removed = graphIndexFileFaults[rootEpoch]?.removeValue(forKey: fileID) else { return }
+        if removed.isExcluded { publishGraphIndexExecutionState(rootEpoch: rootEpoch) }
+    }
+
+    /// A finished enumeration saw every file, so faults it did not observe belong to files that left.
+    func dropGraphIndexFileFaultsNotObserved(by jobID: UUID, rootEpoch: WorkspaceCodemapRootEpoch) {
+        guard let faults = graphIndexFileFaults[rootEpoch] else { return }
+        let observed = faults.filter { $0.value.jobID == jobID }
+        guard observed.count != faults.count else { return }
+        graphIndexFileFaults[rootEpoch] = observed
+        publishGraphIndexExecutionState(rootEpoch: rootEpoch)
+    }
+
+    func graphIndexExclusions(
+        rootEpoch: WorkspaceCodemapRootEpoch
+    ) -> [WorkspaceCodemapGraphIndexExclusion] {
+        let excluded = (graphIndexFileFaults[rootEpoch] ?? [:]).values.filter(\.isExcluded)
+        return WorkspaceCodemapGraphIndexFileFault.allCases.compactMap { fault in
+            let count = excluded.count { $0.fault == fault }
+            return count == 0 ? nil : .init(fault: fault, count: count)
         }
     }
 

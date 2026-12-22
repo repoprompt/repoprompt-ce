@@ -57,6 +57,8 @@ package actor WorkspaceCodemapBindingEngine {
     var graphIndexAdmissionQueue: [GraphIndexAdmissionWaiter] = []
     var activeGraphIndexJobIDs: Set<UUID> = []
     var graphIndexWatchdogTasks: [UUID: Task<Void, Never>] = [:]
+    /// File faults outlive one job, so an unrelated edit does not make a bad file cost its retries again.
+    var graphIndexFileFaults: [WorkspaceCodemapRootEpoch: [UUID: GraphIndexFileFaultRecord]] = [:]
     var graphIndexExecutionContinuations: [
         UUID: (
             rootEpoch: WorkspaceCodemapRootEpoch,
@@ -845,6 +847,8 @@ package actor WorkspaceCodemapBindingEngine {
         case .complete:
             return .alreadyComplete
         case .cancelled, .superseded, .retryExhausted:
+            // The whole root is indexed again, so every excluded file gets a fresh start with it.
+            graphIndexFileFaults.removeValue(forKey: rootEpoch)
             _ = cancelGraphIndexJob(rootEpoch: rootEpoch, terminalPhase: job.phase)
             return scheduleGraphIndex(rootEpoch: rootEpoch) == .handedOff ? .scheduled : .unavailable
         case .budgetLimited:
@@ -1164,6 +1168,7 @@ package actor WorkspaceCodemapBindingEngine {
         let graphIndexTasks = drainingGraphIndexTasks.compactMap { jobID, task in
             drainingGraphIndexRootEpochs[jobID] == rootEpoch ? task : nil
         }
+        graphIndexFileFaults.removeValue(forKey: rootEpoch)
         roots.removeValue(forKey: rootEpoch)
         detachManifestWriters(rootEpoch: rootEpoch)
         detachManifestAdoptionOperations(rootEpoch: rootEpoch)
@@ -1215,6 +1220,7 @@ package actor WorkspaceCodemapBindingEngine {
             return session.manifest.writerSession
         }
         let requestIDs = Array(queuedRequests.keys) + Array(activeRequests.keys)
+        graphIndexFileFaults.removeAll()
         roots.removeAll()
         let writerTasks = cancelAllManifestWriters()
         let cancellationBatch = synchronouslyCancelRequests(requestIDs)
@@ -1386,7 +1392,8 @@ package actor WorkspaceCodemapBindingEngine {
         let state = graphIndexExecutionState(rootEpoch: rootEpoch)
         return WorkspaceCodemapGraphIndexExecutionReport(
             state: state,
-            failure: state == .retryExhausted ? graphIndexJobs[rootEpoch]?.lastFailure : nil
+            failure: state == .retryExhausted ? graphIndexJobs[rootEpoch]?.lastFailure : nil,
+            exclusions: graphIndexExclusions(rootEpoch: rootEpoch)
         )
     }
 

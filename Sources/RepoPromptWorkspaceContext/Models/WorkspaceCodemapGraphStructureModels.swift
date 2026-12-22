@@ -150,6 +150,7 @@ package struct WorkspaceCodemapStructureRootResult: Hashable {
     package let issues: [WorkspaceCodemapStructureIssueRecord]
     let receipt: WorkspaceCodemapGraphSnapshotReceipt?
     package var executionStop: WorkspaceCodemapStructureExecutionStop?
+    package var exclusions: [WorkspaceCodemapGraphIndexExclusion] = []
 
     package var hasUsefulData: Bool {
         !nodes.isEmpty || !edges.isEmpty || !unresolved.isEmpty

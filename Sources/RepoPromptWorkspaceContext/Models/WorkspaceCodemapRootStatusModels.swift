@@ -75,6 +75,8 @@ package struct WorkspaceCodemapRootStatusSnapshot: Hashable {
     package var graphIndexBudget: WorkspaceCodemapGraphIndexBudget?
     /// Why indexing stopped, when it stopped after retries.
     package var graphIndexFailure: WorkspaceCodemapGraphIndexFailure?
+    /// Files left out of the graph because of their own faults. A root with any is not fully indexed.
+    package var graphIndexExclusions: [WorkspaceCodemapGraphIndexExclusion] = []
 }
 
 package struct WorkspaceCodemapRootStatusUpdate: Hashable {

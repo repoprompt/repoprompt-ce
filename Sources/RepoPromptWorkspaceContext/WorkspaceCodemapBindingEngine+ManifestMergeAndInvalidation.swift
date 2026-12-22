@@ -558,6 +558,7 @@ extension WorkspaceCodemapBindingEngine {
         // later epoch lookup could act on that replacement instead of the session being revoked.
         // After this point only captured resources and authority-fenced calls are used.
         _ = cancelGraphIndexJob(rootEpoch: rootEpoch, terminalPhase: .cancelled)
+        graphIndexFileFaults.removeValue(forKey: rootEpoch)
         let requestIDs = activeRequests.values.filter { $0.rootEpoch == rootEpoch }.map(\.id)
         let queuedIDs = queuedRequests.values.filter { $0.rootEpoch == rootEpoch }.map(\.id)
         roots[rootEpoch] = .unavailable(UnavailableRoot(

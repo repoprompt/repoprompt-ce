@@ -251,6 +251,86 @@ final class WorkspaceCodemapRootCapabilityServiceTests: XCTestCase {
         XCTAssertNil(authority)
     }
 
+    /// Git places no limit on `packed-refs`; a repository with many refs must still be indexable.
+    func testRepositoryWithPackedRefsLargerThanOneMebibyteIsEligible() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        addTeardownBlock { repository.cleanup() }
+        let rootURL = try repository.makeRepository(named: "root", files: ["A.swift": "struct A {}\n"])
+        let head = try repository.runGit(["rev-parse", "HEAD"], at: rootURL)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let refs = (100_000 ..< 120_000).map { "\(head) refs/tags/tag-\($0)\n" }.joined()
+        try ("# pack-refs with: peeled fully-peeled sorted \n" + refs).write(
+            to: rootURL.appendingPathComponent(".git/packed-refs"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertGreaterThan(refs.utf8.count, 1024 * 1024)
+
+        let (before, after) = try await repositoryAuthorities(for: rootURL) {
+            // Same length and the same refs, so only the file's metadata can reveal the rewrite.
+            let url = rootURL.appendingPathComponent(".git/packed-refs")
+            try Data(contentsOf: url).write(to: url, options: .atomic)
+        }
+        XCTAssertNotEqual(before.metadataGeneration, after.metadataGeneration)
+    }
+
+    /// Dotfile managers commonly symlink the user's global attributes file.
+    func testRepositoryWithSymlinkedAttributesFileIsEligible() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        addTeardownBlock { repository.cleanup() }
+        let rootURL = try repository.makeRepository(named: "root", files: ["A.swift": "struct A {}\n"])
+        let target = repository.sandbox.appendingPathComponent("dotfiles-attributes")
+        let link = repository.sandbox.appendingPathComponent("attributes-link")
+        try "*.bin -text\n".write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        _ = try repository.runGit(["config", "core.attributesFile", link.path], at: rootURL)
+
+        let (beforeEdit, afterEdit) = try await repositoryAuthorities(for: rootURL) {
+            try "*.bin text\n".write(to: target, atomically: true, encoding: .utf8)
+        }
+        XCTAssertNotEqual(beforeEdit.attributeGeneration, afterEdit.attributeGeneration)
+
+        // A second target with identical bytes: only the link itself changes.
+        let otherTarget = repository.sandbox.appendingPathComponent("other-attributes")
+        try FileManager.default.copyItem(at: target, to: otherTarget)
+        let (beforeRetarget, afterRetarget) = try await repositoryAuthorities(for: rootURL) {
+            try FileManager.default.removeItem(at: link)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: otherTarget)
+        }
+        XCTAssertNotEqual(beforeRetarget.attributeGeneration, afterRetarget.attributeGeneration)
+    }
+
+    /// Resolves one Git root before and after `change`.
+    private func repositoryAuthorities(
+        for rootURL: URL,
+        changing change: () throws -> Void
+    ) async throws -> (
+        before: WorkspaceCodemapRepositoryAuthorityToken,
+        after: WorkspaceCodemapRepositoryAuthorityToken
+    ) {
+        let service = WorkspaceCodemapRootCapabilityService(
+            namespaceSalt: Data(repeating: 0x6C, count: GitBlobRepositoryNamespace.saltByteCount)
+        )
+        let request = WorkspaceCodemapRootCapabilityRequest(
+            rootID: UUID(),
+            rootLifetimeID: UUID(),
+            loadedRootURL: rootURL
+        )
+        addTeardownBlock { await service.release(rootEpoch: request.rootEpoch) }
+        func authority(
+            _ state: WorkspaceCodemapRootCapabilityState
+        ) throws -> WorkspaceCodemapRepositoryAuthorityToken {
+            guard case let .eligible(.git(capability)) = state else {
+                XCTFail("Expected an eligible Git Code Map capability, got \(state)")
+                throw CancellationError()
+            }
+            return capability.repositoryAuthority
+        }
+        let before = try await authority(service.resolve(root: request))
+        try change()
+        return try await (before, authority(service.reload(root: request)))
+    }
+
     func testSourceAuthorityToleratesConcurrentSiblingChurnInSharedAncestorDirectory() async throws {
         let repository = try ReviewGitRepositoryFixture(name: #function)
         addTeardownBlock { repository.cleanup() }

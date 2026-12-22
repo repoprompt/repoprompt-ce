@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Why Code Map indexing could not make progress.
@@ -93,10 +94,81 @@ extension WorkspaceCodemapGraphIndexFailureCause {
     }
 }
 
+/// A fault that belongs to one file, so it may cost that file its place in the graph but must never
+/// stop the rest of the root.
+package enum WorkspaceCodemapGraphIndexFileFault: String, Hashable, CaseIterable {
+    case missing = "file_missing"
+    case unreadable = "file_unreadable"
+
+    package var explanation: String {
+        switch self {
+        case .missing: "missing from disk"
+        case .unreadable: "unreadable"
+        }
+    }
+
+    /// Independently attributes a failed read to the file itself, or returns nil.
+    ///
+    /// The failing operation cannot be trusted to say so: path classification reports `missing` for
+    /// any failed open, including descriptor exhaustion or an unmounted root. Only errors that
+    /// describe this path while its root is healthy count; everything else stays root-wide.
+    static func observed(rootPath: String, fullPath: String) -> Self? {
+        let rootDescriptor = open(rootPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard rootDescriptor >= 0 else { return nil }
+        close(rootDescriptor)
+
+        var value = stat()
+        guard lstat(fullPath, &value) == 0 else {
+            return switch errno {
+            case ENOENT, ENOTDIR: .missing
+            case EACCES, EPERM: .unreadable
+            default: nil
+            }
+        }
+        guard (value.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let descriptor = open(fullPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            return switch errno {
+            case ENOENT: .missing
+            case EACCES, EPERM, EIO: .unreadable
+            default: nil
+            }
+        }
+        defer { close(descriptor) }
+        var byte: UInt8 = 0
+        return pread(descriptor, &byte, 1, 0) < 0 && errno == EIO ? .unreadable : nil
+    }
+}
+
+/// How many files a root's graph is missing because of one kind of file fault.
+package struct WorkspaceCodemapGraphIndexExclusion: Hashable {
+    package let fault: WorkspaceCodemapGraphIndexFileFault
+    package let count: Int
+
+    package init(fault: WorkspaceCodemapGraphIndexFileFault, count: Int) {
+        self.fault = fault
+        self.count = count
+    }
+}
+
+package extension [WorkspaceCodemapGraphIndexExclusion] {
+    var excludedFileCount: Int {
+        reduce(0) { $0 + $1.count }
+    }
+
+    /// For example "3 files could not be indexed: 2 unreadable, 1 missing from disk".
+    var summary: String {
+        let total = excludedFileCount
+        let reasons = map { "\($0.count) \($0.fault.explanation)" }.joined(separator: ", ")
+        return "\(total) \(total == 1 ? "file" : "files") could not be indexed: \(reasons)"
+    }
+}
+
 /// What the engine tells the store about one root's index execution, independent of coverage.
 struct WorkspaceCodemapGraphIndexExecutionReport: Hashable {
     static let available = Self(state: .available)
 
     let state: WorkspaceCodemapGraphIndexExecutionState
     var failure: WorkspaceCodemapGraphIndexFailure?
+    var exclusions: [WorkspaceCodemapGraphIndexExclusion] = []
 }

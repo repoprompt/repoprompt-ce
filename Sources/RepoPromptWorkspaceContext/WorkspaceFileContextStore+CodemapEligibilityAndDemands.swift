@@ -1315,6 +1315,7 @@ extension WorkspaceFileContextStore {
         _ mapped: WorkspaceCodemapStructureRootResult
     ) -> WorkspaceCodemapStructureRootResult {
         let snapshot = makeCodemapRootStatusSnapshot(rootEpoch: mapped.rootEpoch)
+        let mapped = codemapStructureRoot(mapped, reporting: snapshot.graphIndexExclusions)
         guard snapshot.availability == .unavailable else { return mapped }
         let reason: WorkspaceCodemapStructureStopReason
         let message: String
@@ -1367,7 +1368,41 @@ extension WorkspaceFileContextStore {
                 reason: reason,
                 budget: snapshot.graphIndexBudget,
                 failure: snapshot.graphIndexFailure
-            )
+            ),
+            exclusions: mapped.exclusions
+        )
+    }
+
+    /// A graph that is missing files must say so, even when every other file is indexed.
+    private func codemapStructureRoot(
+        _ mapped: WorkspaceCodemapStructureRootResult,
+        reporting exclusions: [WorkspaceCodemapGraphIndexExclusion]
+    ) -> WorkspaceCodemapStructureRootResult {
+        guard !exclusions.isEmpty else { return mapped }
+        return WorkspaceCodemapStructureRootResult(
+            rootEpoch: mapped.rootEpoch,
+            rootDisplayName: mapped.rootDisplayName,
+            status: mapped.status == .ok ? .partial : mapped.status,
+            coverage: mapped.coverage,
+            updatesPending: mapped.updatesPending,
+            seeds: mapped.seeds,
+            nodes: mapped.nodes,
+            edges: mapped.edges,
+            unresolved: mapped.unresolved,
+            truncation: mapped.truncation,
+            issues: mapped.issues + [WorkspaceCodemapStructureIssueRecord(
+                code: "files_excluded",
+                phase: "graph_index",
+                path: nil,
+                retryable: false,
+                retryAfterMilliseconds: nil,
+                attempted: exclusions.excludedFileCount,
+                limit: nil,
+                message: "\(exclusions.summary). Their relationships are missing from this graph."
+            )],
+            receipt: mapped.receipt,
+            executionStop: mapped.executionStop,
+            exclusions: exclusions
         )
     }
 

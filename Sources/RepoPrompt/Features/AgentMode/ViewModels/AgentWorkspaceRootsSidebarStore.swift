@@ -35,6 +35,7 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
     let graphRevision: UInt64?
     var graphIndexBudget: WorkspaceCodemapGraphIndexBudget?
     var graphIndexFailure: WorkspaceCodemapGraphIndexFailure?
+    var graphIndexExclusions: [WorkspaceCodemapGraphIndexExclusion] = []
 
     static let pending = Self(
         state: .notInitialized,
@@ -50,7 +51,7 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
         switch state {
         case .notInitialized, .indexing, .updating: .accent
         case .reconciling, .recoveryExhausted: .warning
-        case .ready: .success
+        case .ready: graphIndexExclusions.isEmpty ? .success : .warning
         case .paused, .unavailable, .revoked: .secondary
         }
     }
@@ -92,7 +93,7 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
         progressFraction.map { progress in
             if state != .ready, progress > 0, progress < 0.01 { return "<1%" }
             let percentage = Int((progress * 100).rounded(.down))
-            return "\(state == .ready ? 100 : min(99, percentage))%"
+            return "\(state == .ready && graphIndexExclusions.isEmpty ? 100 : min(99, percentage))%"
         }
     }
 
@@ -106,7 +107,10 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
             percentageText.map { "Indexing \($0)" }
                 ?? countText.map { "Indexing \($0)…" }
                 ?? "Indexing — discovering files…"
-        case .ready: "Mapped"
+        case .ready:
+            graphIndexExclusions.isEmpty
+                ? "Mapped"
+                : "Mapped, \(graphIndexExclusions.excludedFileCount) skipped"
         case .updating:
             percentageText.map { "Updating \($0)" }
                 ?? countText.map { "Updating \($0)…" }
@@ -132,7 +136,9 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
                 "Code Map indexing is in progress."
             }
         case .ready:
-            "Code Map graph is ready with \(classifiedCount) indexed files."
+            graphIndexExclusions.isEmpty
+                ? "Code Map graph is ready with \(classifiedCount) indexed files."
+                : "Code Map graph is ready with \(classifiedCount) indexed files. \(graphIndexExclusions.summary)."
         case .updating:
             "Code Map graph is usable and applying pending updates."
         case .reconciling:
@@ -177,16 +183,19 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
         let coverage = snapshot.coverage
         let isCatalogSealed = coverage?.isCatalogSealed == true
         let stableSupportedCount = isCatalogSealed ? coverage?.supportedCount : nil
+        let classifiedCount = coverage?.classifiedCount ?? 0
+        let excludedCount = UInt64(snapshot.graphIndexExclusions.excludedFileCount)
         return Self(
             state: state,
             isCatalogSealed: isCatalogSealed,
-            classifiedCount: coverage?.classifiedCount ?? 0,
+            classifiedCount: classifiedCount - min(classifiedCount, excludedCount),
             supportedCount: stableSupportedCount,
             pendingCount: coverage?.pendingCount ?? 0,
             updatesPending: snapshot.updatesPending,
             graphRevision: snapshot.graphRevision,
             graphIndexBudget: snapshot.isNonGitCodeMapsPolicyDisabled ? nil : snapshot.graphIndexBudget,
-            graphIndexFailure: snapshot.graphIndexFailure
+            graphIndexFailure: snapshot.graphIndexFailure,
+            graphIndexExclusions: snapshot.graphIndexExclusions
         )
     }
 }
@@ -211,6 +220,7 @@ struct AgentWorkspaceCodemapSummary: Equatable {
     let pausedRootCount: Int
     let preSealHeaderText: String
     var stoppedRootCount: Int = 0
+    var skippedFileCount: Int = 0
 
     var progressPercentage: Int? {
         guard state == .indexing || state == .reconciling, let progressFraction else { return nil }
@@ -255,7 +265,9 @@ struct AgentWorkspaceCodemapSummary: Equatable {
             if stoppedRootCount > 0 { details.append("\(stoppedRootCount) stopped at indexing limit") }
             return details.joined(separator: " • ")
         case .ready:
-            return "All available roots mapped"
+            return skippedFileCount == 0
+                ? "All available roots mapped"
+                : "Roots mapped • \(skippedFileCount) \(skippedFileCount == 1 ? "file" : "files") skipped"
         case .paused:
             return "Indexing paused"
         case .recoveryExhausted:
@@ -357,7 +369,8 @@ struct AgentWorkspaceCodemapSummary: Equatable {
             reconcilingRootCount: reconcilingRoots.count,
             pausedRootCount: pausedRoots.count,
             preSealHeaderText: preSealHeaderText,
-            stoppedRootCount: stoppedRoots.count
+            stoppedRootCount: stoppedRoots.count,
+            skippedFileCount: presentations.reduce(0) { $0 + $1.graphIndexExclusions.excludedFileCount }
         )
     }
 

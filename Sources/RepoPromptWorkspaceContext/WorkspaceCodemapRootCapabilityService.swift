@@ -1876,13 +1876,15 @@ package actor WorkspaceCodemapRootCapabilityService {
             repositoryLayout: currentLayout,
             salt: namespaceSalt
         )
+        let configuredAttributes = try configuredAttributesEvidence(
+            layout: currentLayout,
+            configuredAttributesFile: configuration.attributesFilePath
+        )
         let sourceClassificationEvidence = try SourceClassificationEvidence(
             globalAttributeGeneration: digestEvidence(
-                urls: Self.globalAttributeURLs(
-                    layout: currentLayout,
-                    configuredAttributesFile: configuration.attributesFilePath
-                ),
-                includeBoundedContents: true
+                urls: Self.globalAttributeURLs(layout: currentLayout),
+                includeBoundedContents: true,
+                additionalEvidence: configuredAttributes
             ),
             checkoutConfigurationValuesGeneration: Self.checkoutConfigurationValuesDigest(configuration)
         )
@@ -1903,7 +1905,8 @@ package actor WorkspaceCodemapRootCapabilityService {
         )
         let metadataGeneration = try digestEvidence(
             urls: Self.metadataURLs(layout: currentLayout),
-            includeBoundedContents: true
+            includeBoundedContents: true,
+            metadataOnlyWhenOversizedName: "packed-refs"
         )
         let checkoutConfigurationGeneration = try Self.checkoutConfigurationDigest(
             configuration,
@@ -1918,12 +1921,9 @@ package actor WorkspaceCodemapRootCapabilityService {
             )
         )
         let attributeGeneration = try digestEvidence(
-            urls: Self.attributeURLs(
-                layout: currentLayout,
-                loadedRoot: loadedRoot,
-                configuredAttributesFile: configuration.attributesFilePath
-            ),
-            includeBoundedContents: true
+            urls: Self.attributeURLs(layout: currentLayout, loadedRoot: loadedRoot),
+            includeBoundedContents: true,
+            additionalEvidence: configuredAttributes
         )
         let sparseGeneration = try Self.sparseDigest(
             configuration,
@@ -2073,34 +2073,90 @@ package actor WorkspaceCodemapRootCapabilityService {
         return urls
     }
 
-    private static func globalAttributeURLs(
-        layout: GitRepositoryLayout,
-        configuredAttributesFile: String?
-    ) -> [URL] {
-        var urls = [
+    private static func globalAttributeURLs(layout: GitRepositoryLayout) -> [URL] {
+        [
             layout.gitDir.appendingPathComponent("info/attributes"),
             layout.commonDir.appendingPathComponent("info/attributes")
         ]
-        if let configuredAttributesFile {
-            // `git config --path --get core.attributesFile` expands `~` to an absolute path, while
-            // relative values remain relative and `git check-attr` resolves them from the worktree root.
-            let configuredURL = configuredAttributesFile.hasPrefix("/")
-                ? URL(fileURLWithPath: configuredAttributesFile)
-                : layout.workTreeRoot.appendingPathComponent(configuredAttributesFile)
-            urls.append(configuredURL.standardizedFileURL)
-        }
-        return urls
     }
 
-    private static func attributeURLs(
+    /// Evidence for the user's own `core.attributesFile`, which Git reads through symlinks.
+    ///
+    /// This is the only authority file allowed to be a symlink. Every link on the way is recorded
+    /// alongside the target, so retargeting a link and editing the target both change the evidence.
+    /// The target itself is still opened without following links, and the chain is walked again
+    /// afterwards so a link swapped during the read cannot pair one target with another's links.
+    private func configuredAttributesEvidence(
         layout: GitRepositoryLayout,
-        loadedRoot: URL,
         configuredAttributesFile: String?
-    ) -> [URL] {
-        var urls = globalAttributeURLs(
-            layout: layout,
-            configuredAttributesFile: configuredAttributesFile
+    ) throws -> Data {
+        guard let configuredAttributesFile else { return Data() }
+        // `git config --path --get core.attributesFile` expands `~` to an absolute path, while
+        // relative values remain relative and `git check-attr` resolves them from the worktree root.
+        let configuredURL = configuredAttributesFile.hasPrefix("/")
+            ? URL(fileURLWithPath: configuredAttributesFile)
+            : layout.workTreeRoot.appendingPathComponent(configuredAttributesFile)
+        let path = Self.normalizedSystemAliasPath(configuredURL.standardizedFileURL.path)
+        let chain = try symlinkChain(from: path)
+        let target = try digestEvidence(
+            urls: [URL(fileURLWithPath: chain.resolvedPath)],
+            includeBoundedContents: true
         )
+        guard try symlinkChain(from: path) == chain else { throw CapabilityCaptureError.layoutChanged }
+        return chain.evidence + Data(target.utf8)
+    }
+
+    private struct SymlinkChain: Equatable {
+        let resolvedPath: String
+        let evidence: Data
+    }
+
+    /// Resolves `path` one link at a time, recording each link's own stat and destination.
+    private func symlinkChain(from path: String) throws -> SymlinkChain {
+        var evidence = Data()
+        var remaining = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var resolved = ""
+        var linkCount = 0
+        while !remaining.isEmpty {
+            let component = remaining.removeFirst()
+            if component == "." { continue }
+            if component == ".." {
+                resolved = (resolved as NSString).deletingLastPathComponent
+                if resolved == "/" { resolved = "" }
+                continue
+            }
+            let candidate = resolved + "/" + component
+            var value = stat()
+            guard lstat(candidate, &value) == 0 else {
+                guard errno == ENOENT || errno == ENOTDIR else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                // Git treats a missing attributes file as empty; record where the walk ended.
+                resolved = ([candidate] + remaining).joined(separator: "/")
+                break
+            }
+            guard (value.st_mode & S_IFMT) == S_IFLNK else {
+                resolved = candidate
+                continue
+            }
+            linkCount += 1
+            // The kernel's own MAXSYMLINKS bound, so a loop Git would reject is rejected here too.
+            guard linkCount <= 32 else { throw POSIXError(.ELOOP) }
+            let destination = try FileManager.default.destinationOfSymbolicLink(atPath: candidate)
+            evidence.append(Data(candidate.utf8))
+            evidence.append(0)
+            appendStatEvidence(value, to: &evidence)
+            evidence.append(Data(destination.utf8))
+            evidence.append(0)
+            if destination.hasPrefix("/") { resolved = "" }
+            remaining = destination.split(separator: "/", omittingEmptySubsequences: true)
+                .map(String.init) + remaining
+        }
+        return SymlinkChain(resolvedPath: resolved.isEmpty ? "/" : resolved, evidence: evidence)
+    }
+
+    private static func attributeURLs(layout: GitRepositoryLayout, loadedRoot: URL) -> [URL] {
+        var urls = globalAttributeURLs(layout: layout)
         var directory = layout.workTreeRoot.resolvingSymlinksInPath().standardizedFileURL
         let target = loadedRoot.resolvingSymlinksInPath().standardizedFileURL
         while true {
@@ -2155,8 +2211,16 @@ package actor WorkspaceCodemapRootCapabilityService {
         let childStat: stat
     }
 
-    private func digestEvidence(urls: [URL], includeBoundedContents: Bool) throws -> String {
-        var data = Data()
+    /// - Parameter metadataOnlyWhenOversizedName: a file Git may legitimately grow past the content
+    ///   bound. Its device, inode, mode, size and nanosecond mtime and ctime still stand for it, and
+    ///   hashing it in full would repeat a read of any size on every capture.
+    private func digestEvidence(
+        urls: [URL],
+        includeBoundedContents: Bool,
+        metadataOnlyWhenOversizedName: String? = nil,
+        additionalEvidence: Data = Data()
+    ) throws -> String {
+        var data = additionalEvidence
         for path in Dictionary(grouping: urls, by: { $0.standardizedFileURL.path }).keys.sorted() {
             data.append(Data(path.utf8))
             data.append(0)
@@ -2164,6 +2228,7 @@ package actor WorkspaceCodemapRootCapabilityService {
                 at: URL(fileURLWithPath: path),
                 includeContents: includeBoundedContents,
                 maximumContentByteCount: 1024 * 1024,
+                omitsOversizedContents: (path as NSString).lastPathComponent == metadataOnlyWhenOversizedName,
                 missingAllowed: true
             ) else {
                 data.append(0)
@@ -2210,6 +2275,7 @@ package actor WorkspaceCodemapRootCapabilityService {
         at url: URL,
         includeContents: Bool,
         maximumContentByteCount: Int64,
+        omitsOversizedContents: Bool = false,
         missingAllowed: Bool
     ) throws -> DescriptorEvidence? {
         let path = Self.normalizedSystemAliasPath(url.standardizedFileURL.path)
@@ -2284,7 +2350,9 @@ package actor WorkspaceCodemapRootCapabilityService {
         let preStat = links[links.count - 1].childStat
         hooks.afterAuthorityEvidenceOpen(url)
         var contents: Data?
-        if includeContents, (preStat.st_mode & S_IFMT) == S_IFREG {
+        if includeContents, (preStat.st_mode & S_IFMT) == S_IFREG,
+           !(omitsOversizedContents && preStat.st_size > maximumContentByteCount)
+        {
             guard preStat.st_size >= 0, preStat.st_size <= maximumContentByteCount else {
                 throw CapabilityCaptureError.authorityFileTooLarge
             }

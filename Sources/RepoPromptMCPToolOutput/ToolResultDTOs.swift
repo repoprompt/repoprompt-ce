@@ -389,6 +389,8 @@ package enum ToolResultDTOs {
 
         package enum IndexState: String, Codable {
             case complete
+            /// Enumeration finished, but some files could not be indexed; see `excluded`.
+            case incomplete
             case indexing
             case stopped
         }
@@ -429,6 +431,16 @@ package enum ToolResultDTOs {
             }
         }
 
+        package struct ExcludedFilesDTO: Codable, Equatable {
+            package let reason: String
+            package let count: Int
+
+            package init(reason: String, count: Int) {
+                self.reason = reason
+                self.count = count
+            }
+        }
+
         package struct IndexDTO: Codable, Equatable {
             package let state: IndexState
             package let indexed: UInt64
@@ -438,6 +450,7 @@ package enum ToolResultDTOs {
             package var cause: String?
             package var attempted: Int?
             package var limit: Int?
+            package var excluded: [ExcludedFilesDTO]?
 
             package init(
                 state: IndexState,
@@ -446,8 +459,10 @@ package enum ToolResultDTOs {
                 reason: String? = nil,
                 cause: String? = nil,
                 attempted: Int? = nil,
-                limit: Int? = nil
+                limit: Int? = nil,
+                excluded: [ExcludedFilesDTO]? = nil
             ) {
+                self.excluded = excluded
                 self.state = state
                 self.indexed = indexed
                 self.total = total

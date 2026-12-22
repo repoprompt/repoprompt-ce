@@ -686,6 +686,60 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         }.joined(separator: "\n")
     }
 
+    /// Every file but two is indexed, yet neither the reply nor the sidebar may call that complete.
+    @MainActor
+    func testExcludedFilesKeepReplyAndSidebarFromLookingFullyIndexed() throws {
+        let epoch = WorkspaceCodemapRootEpoch(rootID: UUID(), rootLifetimeID: UUID())
+        let token = WorkspaceCodemapGraphIndexCatalogToken(
+            rootEpoch: epoch, topologyGeneration: 1, appliedIndexGeneration: 1,
+            catalogGeneration: 1, ingressGeneration: 1, graphIndexInvalidationGeneration: 1
+        )
+        let coverage = try WorkspaceCodemapGraphCatalogCoverage.validated(
+            rootEpoch: epoch, catalogWatermark: token, enumerationState: .complete, isCatalogSealed: true,
+            supportedCount: 10, classifiedCount: 10, pendingCount: 0, contributedCount: 8, emptyCount: 0,
+            terminalArtifactCount: 0, terminalExcludedCount: 2
+        ).get()
+        let exclusions = [
+            WorkspaceCodemapGraphIndexExclusion(fault: .missing, count: 1),
+            WorkspaceCodemapGraphIndexExclusion(fault: .unreadable, count: 1)
+        ]
+        let root = WorkspaceCodemapStructureRootResult(
+            rootEpoch: epoch, rootDisplayName: "root", status: .partial, coverage: coverage,
+            updatesPending: false, seeds: [],
+            nodes: [.init(fileID: UUID(), path: "root/A.swift", depth: 0, isSeed: true, reachedBy: [])],
+            edges: [], unresolved: [], truncation: nil,
+            issues: [.init(
+                code: "files_excluded", phase: "graph_index", path: nil, retryable: false,
+                retryAfterMilliseconds: nil, attempted: 2, limit: nil, message: "\(exclusions.summary)."
+            )],
+            receipt: nil, exclusions: exclusions
+        )
+        let dto = Self.structureDTO(.init(status: .partial, roots: [root], issues: []))
+        let index = try XCTUnwrap(dto.roots.first?.index)
+        XCTAssertEqual(index.state, .incomplete)
+        XCTAssertEqual(index.indexed, 8)
+        XCTAssertEqual(index.total, 10)
+        XCTAssertEqual(index.excluded, [
+            .init(reason: "file_missing", count: 1), .init(reason: "file_unreadable", count: 1)
+        ])
+        let text = try Self.formattedStructure(dto)
+        XCTAssertTrue(text.contains("some files could not be indexed"), text)
+        XCTAssertTrue(text.contains("2 files could not be indexed: 1 missing from disk, 1 unreadable"), text)
+        XCTAssertFalse(text.contains("a retry may return more relationships"), text)
+
+        let presentation = AgentWorkspaceCodemapPresentation(
+            state: .ready, isCatalogSealed: true, classifiedCount: 8, supportedCount: 10, pendingCount: 0,
+            updatesPending: false, graphRevision: 1, graphIndexExclusions: exclusions
+        )
+        XCTAssertEqual(presentation.statusText, "Mapped, 2 skipped")
+        XCTAssertEqual(presentation.tone, .warning)
+        XCTAssertEqual(presentation.percentageText, "80%")
+        XCTAssertEqual(
+            AgentWorkspaceCodemapSummary.make([presentation]).detailText,
+            "Roots mapped • 2 files skipped"
+        )
+    }
+
     @MainActor
     func testTerminalMCPDTOAndFormatterPreserveReasonsAndDoNotPromoteSeedsToRetryable() throws {
         let cases: [(WorkspaceCodemapStructureStopReason, UInt64)] = [

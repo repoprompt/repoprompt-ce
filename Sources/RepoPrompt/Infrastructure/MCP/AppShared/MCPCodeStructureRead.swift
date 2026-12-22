@@ -322,13 +322,19 @@ enum MCPCodeStructureRead {
                 status: status,
                 index: DTO.IndexDTO(
                     state: root.executionStop != nil || root.status == .unavailable || graphInvalid
-                        ? .stopped : coverage?.isComplete == true ? .complete : .indexing,
-                    indexed: coverage?.classifiedCount ?? 0,
+                        ? .stopped : coverage?.isComplete != true ? .indexing
+                        : root.exclusions.isEmpty ? .complete : .incomplete,
+                    indexed: (coverage?.classifiedCount).map { classified in
+                        classified - min(classified, UInt64(root.exclusions.excludedFileCount))
+                    } ?? 0,
                     total: coverage?.supportedCount ?? 0,
                     reason: indexStopReason,
                     cause: root.executionStop?.failure?.cause.rawValue,
                     attempted: root.executionStop?.budget.map { Int(clamping: $0.attempted) },
-                    limit: root.executionStop?.budget.map { Int(clamping: $0.limit) }
+                    limit: root.executionStop?.budget.map { Int(clamping: $0.limit) },
+                    excluded: root.exclusions.isEmpty ? nil : root.exclusions.map {
+                        DTO.ExcludedFilesDTO(reason: $0.fault.rawValue, count: $0.count)
+                    }
                 ),
                 updatesPending: indexStopReason == nil && (root.updatesPending || revalidationUpdatesPending) ? true : nil,
                 seeds: root.seeds.map {

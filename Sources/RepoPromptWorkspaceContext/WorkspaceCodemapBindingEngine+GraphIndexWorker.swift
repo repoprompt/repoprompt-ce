@@ -762,21 +762,48 @@ extension WorkspaceCodemapBindingEngine {
             guard currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil else {
                 return .cancelled
             }
+            var pageFailure: WorkspaceCodemapGraphIndexFailure?
             for result in indexedResolutions {
+                let candidate = misses[result.index]
+                let path = candidate.identity.standardizedRelativePath
                 switch result.resolution {
                 case let .entry(entry, manifestRecord):
+                    clearGraphIndexFileFault(fileID: result.fileID, rootEpoch: rootEpoch)
                     resolvedByFileID[result.fileID] = .entry(
                         entry,
                         manifestRecord: manifestRecord
                     )
                 case let .transient(cause):
-                    let path = misses[result.index].identity.standardizedRelativePath
-                    return .retry(.init(cause, path: path))
+                    // Never counted against the file: the host, Git or the root is at fault.
+                    pageFailure = pageFailure ?? .init(cause, path: path)
+                case let .fileFault(fault):
+                    guard let pipelineIdentity = pipelineByFileID[result.fileID],
+                          recordGraphIndexFileFault(
+                              fault,
+                              candidate: candidate,
+                              jobID: jobID,
+                              rootEpoch: rootEpoch
+                          )
+                    else {
+                        pageFailure = pageFailure ?? .init(.sourceUnavailable, path: path)
+                        continue
+                    }
+                    resolvedByFileID[result.fileID] = .entry(
+                        WorkspaceCodemapGraphIndexEntry(
+                            identity: candidate.identity,
+                            requestGeneration: candidate.requestGeneration,
+                            pathGeneration: candidate.pathGeneration,
+                            pipelineIdentity: pipelineIdentity,
+                            outcome: .terminalExcluded(.fileFault(fault))
+                        ),
+                        manifestRecord: nil
+                    )
                 case let .budget(budget):
                     finishGraphIndexForBudget(jobID: jobID, rootEpoch: rootEpoch, budget: budget)
                     return .budgetLimited
                 }
             }
+            if let pageFailure { return .retry(pageFailure) }
         }
 
         let orderedResolutions = page.entries.compactMap { candidate in
@@ -1124,6 +1151,7 @@ extension WorkspaceCodemapBindingEngine {
             completedJob.retry = nil
             completedJob.checkpoint = makeGraphIndexCheckpoint(completedJob)
             graphIndexJobs[rootEpoch] = completedJob
+            dropGraphIndexFileFaultsNotObserved(by: jobID, rootEpoch: rootEpoch)
             incrementCounter(\.graphIndexCoveragesCompleted)
             emit(.graphIndexCoverageComplete, rootEpoch: rootEpoch, graphIndexPhase: .complete)
             return .complete

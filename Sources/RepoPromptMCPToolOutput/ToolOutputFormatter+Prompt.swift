@@ -245,9 +245,16 @@ package extension ToolOutputFormatter {
             let suffix = hasUsefulResult ? " — \(resultSummary)" : ""
             out = ["## Code Structure ✅\(suffix)"]
         case .partial, .pending:
-            var title = stoppedRoots.isEmpty
-                ? "## Code Structure ⚠️ partial — a retry may return more relationships"
-                : "## Code Structure ⚠️ partial — indexing stopped; committed relationships remain available"
+            let incompleteOnly = dto.issues.isEmpty && dto.roots.allSatisfy { root in
+                root.status == .ok || root.index.state == .incomplete && !root.issues.contains(where: \.retryable)
+            }
+            var title = if incompleteOnly {
+                "## Code Structure ⚠️ partial — some files could not be indexed"
+            } else if stoppedRoots.isEmpty {
+                "## Code Structure ⚠️ partial — a retry may return more relationships"
+            } else {
+                "## Code Structure ⚠️ partial — indexing stopped; committed relationships remain available"
+            }
             if graphTruncated {
                 title += "; \(codeStructureSizeAction(size: dto.size))"
             }

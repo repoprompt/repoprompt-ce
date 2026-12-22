@@ -917,7 +917,8 @@ extension WorkspaceFileContextStore {
             ),
             unavailableReason: unavailableReason,
             graphIndexBudget: executionState?.budget,
-            graphIndexFailure: unavailableReason == .retryExhausted ? stopFailure : nil
+            graphIndexFailure: unavailableReason == .retryExhausted ? stopFailure : nil,
+            graphIndexExclusions: executionReport?.exclusions ?? []
         )
     }
 

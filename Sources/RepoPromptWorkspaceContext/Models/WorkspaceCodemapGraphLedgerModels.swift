@@ -14,6 +14,8 @@ enum WorkspaceCodemapGraphTerminalExclusionReason: Hashable {
     case nonRegular
     case gitlink
     case repositoryBoundary
+    /// The file itself could not be indexed after repeated attempts; it is rechecked later.
+    case fileFault(WorkspaceCodemapGraphIndexFileFault)
 }
 
 enum WorkspaceCodemapGraphSlotState: Hashable {

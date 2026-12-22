@@ -583,7 +583,24 @@ extension WorkspaceCodemapBindingEngine {
     enum GraphIndexCandidateResolution {
         case entry(WorkspaceCodemapGraphIndexEntry, manifestRecord: CodeMapRootManifestRecord?)
         case transient(WorkspaceCodemapGraphIndexFailureCause)
+        case fileFault(WorkspaceCodemapGraphIndexFileFault)
         case budget(WorkspaceCodemapGraphIndexBudget)
+    }
+
+    /// Consecutive failures attributed to one file. A new path generation starts a new count.
+    struct GraphIndexFileFaultRecord {
+        /// A file is left out of the graph once this many attempts in a row fail because of it.
+        static let exclusionThreshold = 3
+
+        let candidate: WorkspaceCodemapGraphIndexCatalogCandidate
+        /// The job that last observed the fault; a completed job drops records it never touched.
+        var jobID: UUID
+        var fault: WorkspaceCodemapGraphIndexFileFault
+        var consecutiveCount: Int
+
+        var isExcluded: Bool {
+            consecutiveCount >= Self.exclusionThreshold
+        }
     }
 
     struct IndexedGraphIndexCandidateResolution: @unchecked Sendable {
