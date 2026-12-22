@@ -1436,7 +1436,11 @@ package actor WorkspaceCodemapSelectionGraph {
                 visits &+= UInt64(candidates.count)
                 for target in candidates {
                     namesByTarget[target, default: []].insert(name)
-                    candidateCountByTarget[target] = UInt64(candidates.count)
+                    // The most specific name decides: one that only this file defines proves the edge.
+                    candidateCountByTarget[target] = min(
+                        candidateCountByTarget[target] ?? .max,
+                        UInt64(candidates.count)
+                    )
                 }
             }
             var sourceEvidence: [WorkspaceCodemapGraphEdgeEvidence] = []

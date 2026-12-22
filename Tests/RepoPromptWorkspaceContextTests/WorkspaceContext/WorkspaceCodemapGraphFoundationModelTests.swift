@@ -913,6 +913,42 @@ final class WorkspaceCodemapGraphIncrementalIndexOwningTests: XCTestCase {
 
     // MARK: - Consumers, fences, cancellation, roots
 
+    /// One name that only the target defines proves the link, whatever its other names match and
+    /// whichever name happens to sort last.
+    func testEdgeIsAmbiguousOnlyWhenEveryMatchedNameIs() async throws {
+        let harness = try await CodemapGraphIndexHarness(seed: 0xA5)
+        let target = harness.fileID(0), other = harness.fileID(1), source = harness.fileID(2)
+        let slots = try [
+            harness.makeSlot(
+                fileID: target, path: "Target.swift",
+                definitions: ["AlphaUnique", "MiddleShared", "ZuluUnique"], references: []
+            ),
+            harness.makeSlot(fileID: other, path: "Other.swift", definitions: ["MiddleShared"], references: []),
+            harness.makeSlot(
+                fileID: source, path: "SortsLastShared.swift",
+                definitions: [], references: ["AlphaUnique", "MiddleShared"]
+            ),
+            harness.makeSlot(
+                fileID: harness.fileID(3), path: "SortsLastUnique.swift",
+                definitions: [], references: ["MiddleShared", "ZuluUnique"]
+            )
+        ]
+        let published = await harness.publish(slots, projectedTotal: 4, enumerationFinished: true)
+        XCTAssertTrue(published)
+        await harness.pull()
+        let snapshot = try await harness.latestSnapshot()
+
+        for sourceID in [source, harness.fileID(3)] {
+            let edges = try XCTUnwrap(snapshot.outgoingEdgesBySource[sourceID])
+            let proven = try XCTUnwrap(edges.first { $0.targetFileID == target })
+            XCTAssertFalse(proven.ambiguous, "\(proven.matchedNames)")
+            XCTAssertEqual(proven.candidateCount, 1)
+            let guessed = try XCTUnwrap(edges.first { $0.targetFileID == other })
+            XCTAssertTrue(guessed.ambiguous)
+            XCTAssertEqual(guessed.candidateCount, 2)
+        }
+    }
+
     func testLateConsumersAcrossPruneBoundaryConverge() async throws {
         let policy = try XCTUnwrap(WorkspaceCodemapGraphPolicy(maximumChangedSetFileIDCount: 64))
         let harness = try await CodemapGraphIndexHarness(seed: 0x41, graphPolicy: policy)
