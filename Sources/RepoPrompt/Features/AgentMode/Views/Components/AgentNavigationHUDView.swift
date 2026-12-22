@@ -2,7 +2,7 @@ import RepoPromptDesignSystem
 import SwiftUI
 
 struct AgentNavigationHUDView: View {
-    @ObservedObject var viewModel: AgentNavigationHUDViewModel
+    @Bindable var viewModel: AgentNavigationHUDViewModel
     let windowState: WindowState
     @FocusState private var queryFocused: Bool
     @State private var suppressHoverSelectionUntil = Date.distantPast

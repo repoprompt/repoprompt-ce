@@ -8066,15 +8066,15 @@ import XCTest
         private(set) var consumedIDs: [UUID?] = []
         private var consumptionWaiters: [(target: Int, signal: Signal)] = []
         private var cancellables: Set<AnyCancellable> = []
+        private weak var observedRoute: ContentViewModel?
 
         init(manager: WorkspaceManagerViewModel, route: ContentViewModel?) {
             manager.$activeWorkspaceID
                 .sink { [weak self] in self?.emittedIDs.append($0) }
                 .store(in: &cancellables)
             guard let route else { return }
-            route.$rootRoute
-                .sink { [weak self] in self?.routes.append($0) }
-                .store(in: &cancellables)
+            observedRoute = route
+            route.setRootRouteChangeHandlerForTesting { [weak self] in self?.routes.append($0) }
             route.setWorkspaceRouteConsumptionHandlerForTesting { [weak self] id in
                 guard let self else { return }
                 XCTAssertLessThan(consumedIDs.count, emittedIDs.count, "Route consumed without a matching active-ID emission")
@@ -8094,6 +8094,8 @@ import XCTest
         }
 
         func detach() {
+            observedRoute?.setRootRouteChangeHandlerForTesting(nil)
+            observedRoute = nil
             cancellables.removeAll()
             consumptionWaiters.removeAll()
         }

@@ -4,10 +4,10 @@ import SwiftUI
 // MARK: - Content Root Shell
 
 struct ContentRootShellView: View {
-    @ObservedObject var viewModel: ContentViewModel
+    @Bindable var viewModel: ContentViewModel
     @Binding var showWorkspaceSwitchOverlay: Bool
     let onWorkspaceApproval: () -> Void
-    @StateObject private var agentNavigationHUD = AgentNavigationHUDViewModel()
+    @State private var agentNavigationHUD = AgentNavigationHUDViewModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var agentNavigationHUDCommands = AgentNavigationHUDCommandDeduplicator()
 
@@ -53,14 +53,11 @@ struct ContentRootShellView: View {
             }
 
             // MCP Client Approval Overlay
-            if viewModel.isMCPApprovalPresentedHere,
-               let clientID = viewModel.state.mcpServer.pendingClientID,
-               let generation = viewModel.state.mcpServer.pendingApprovalGeneration
-            {
+            if let request = viewModel.mcpApproval, let generation = request.generation {
                 MCPApprovalOverlayView(
-                    clientID: clientID,
+                    clientID: request.id,
                     generation: generation,
-                    executablePath: viewModel.state.mcpServer.pendingApprovalExecutablePath,
+                    executablePath: request.executablePath,
                     windowStatesManager: viewModel.windowStatesManager
                 )
                 .id(generation)

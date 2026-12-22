@@ -4,7 +4,7 @@ import RepoPromptSettingsCore
 import RepoPromptSettingsUI
 
 @MainActor
-final class AppearanceController: ObservableObject {
+final class AppearanceController {
     static let shared = AppearanceController()
 
     private var lastAppliedMode: AppearanceMode?

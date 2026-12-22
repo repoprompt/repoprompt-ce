@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -21,17 +22,35 @@ enum WorkspaceEntryTab: Equatable {
 // MARK: - ContentViewModel
 
 @MainActor
-class ContentViewModel: ObservableObject {
-    // App-level routing
-    @Published var rootRoute: AppRootRoute = .main
-    @Published var workspaceEntryTab: WorkspaceEntryTab = .workspaces
-    @Published var onboardingViewModel: AgentOnboardingWizardViewModel?
+@Observable
+class ContentViewModel {
+    /// App-level routing
+    var rootRoute: AppRootRoute = .main {
+        didSet {
+            #if DEBUG
+                rootRouteChangeHandlerForTesting?(rootRoute)
+            #endif
+        }
+    }
+
+    var workspaceEntryTab: WorkspaceEntryTab = .workspaces
+    var onboardingViewModel: AgentOnboardingWizardViewModel?
+    private var hostedClient: PendingMCPClient?
+
+    var mcpApproval: PendingMCPClient? {
+        state.isClosing ? nil : hostedClient
+    }
+
+    var isMCPApprovalPresentedHere: Bool {
+        mcpApproval != nil
+    }
 
     /// Using Combine for notification handling
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     #if DEBUG
-        private var workspaceRouteConsumptionHandlerForTesting: ((UUID?) -> Void)?
+        @ObservationIgnored private var workspaceRouteConsumptionHandlerForTesting: ((UUID?) -> Void)?
+        @ObservationIgnored private var rootRouteChangeHandlerForTesting: ((AppRootRoute) -> Void)?
 
         func setWorkspaceRouteConsumptionHandlerForTesting(_ handler: ((UUID?) -> Void)?) {
             precondition(
@@ -39,6 +58,15 @@ class ContentViewModel: ObservableObject {
                 "Workspace route consumption supports only one test recorder"
             )
             workspaceRouteConsumptionHandlerForTesting = handler
+        }
+
+        func setRootRouteChangeHandlerForTesting(_ handler: ((AppRootRoute) -> Void)?) {
+            precondition(
+                rootRouteChangeHandlerForTesting == nil || handler == nil,
+                "Root route observation supports only one test recorder"
+            )
+            rootRouteChangeHandlerForTesting = handler
+            handler?(rootRoute)
         }
     #endif
 
@@ -60,14 +88,6 @@ class ContentViewModel: ObservableObject {
 
     let windowStatesManager: WindowStatesManager
 
-    var isMCPApprovalPresentedHere: Bool {
-        windowStatesManager.mcpApprovalHostWindowID == state.windowID
-            && !state.isClosing
-            && state.mcpServer.pendingClientID != nil
-            && state.mcpServer.pendingApprovalGeneration != nil
-            && state.mcpServer.isApprovalOverlayVisible
-    }
-
     init(state: WindowState) {
         self.state = state
         windowStatesManager = state.windowStatesManager ?? .shared
@@ -87,22 +107,15 @@ class ContentViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // The root shell reads approval state through this model. Forward only
-        // presentation changes so a request can appear without unrelated root
-        // navigation, without invalidating the root for every MCP dashboard update.
-        state.mcpServer.$pendingClientID
-            .combineLatest(
-                state.mcpServer.$pendingApprovalGeneration,
-                state.mcpServer.$pendingApprovalExecutablePath,
-                state.mcpServer.$isApprovalOverlayVisible
-            )
-            .removeDuplicates { $0 == $1 }
-            .combineLatest(windowStatesManager.$mcpApprovalHostWindowID.map { $0 == state.windowID }.removeDuplicates())
-            .dropFirst()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
+        // Both inputs publish on the main actor. Use the emitted values synchronously so a
+        // shortcut cannot slip past a new request while the view waits for its next render.
+        state.mcpServer.$pendingClient
+            .combineLatest(windowStatesManager.$mcpApprovalHostWindowID)
+            .map { [windowID = state.windowID] client, host in
+                host == windowID && client?.generation != nil ? client : nil
             }
+            .removeDuplicates()
+            .sink { [weak self] in self?.hostedClient = $0 }
             .store(in: &cancellables)
     }
 

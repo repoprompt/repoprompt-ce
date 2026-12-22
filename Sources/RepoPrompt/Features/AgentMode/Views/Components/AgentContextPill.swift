@@ -23,7 +23,10 @@ struct AgentContextPill: View {
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     private let settings = GlobalSettingsStore.shared
-    @State private var contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
+    @State private var contextComposerShortcutLabel =
+        GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay.labels[.toggleContextComposer]
+            ?? KeyboardShortcuts.getShortcut(for: .toggleContextComposer)?.description
+            ?? ""
 
     private var estimatedUsedTokens: Int? {
         runtimeVM.snapshot.displayUsedTokens
@@ -70,8 +73,8 @@ struct AgentContextPill: View {
     }
 
     private var contextComposerActionText: String {
-        guard let contextComposerShortcut else { return "Click to review and edit" }
-        return "Click to review and edit · \(contextComposerShortcut)"
+        guard !contextComposerShortcutLabel.isEmpty else { return "Click to review and edit" }
+        return "Click to review and edit · \(contextComposerShortcutLabel)"
     }
 
     private var claudePressureNotice: String? {
@@ -163,10 +166,13 @@ struct AgentContextPill: View {
         .hoverTooltip(contextUsageTooltip(detailedFileSummaryText: detailedFileSummaryText), .top)
         .accessibilityLabel("Agent context: \(detailedFileSummaryText)")
         .accessibilityHint(claudePressureNotice ?? "Review and edit selected context")
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            let nextShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
-            if contextComposerShortcut != nextShortcut {
-                contextComposerShortcut = nextShortcut
+        .onReceive(
+            GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay.$labels
+                .map { $0[.toggleContextComposer] ?? "" }
+                .removeDuplicates()
+        ) { nextLabel in
+            if contextComposerShortcutLabel != nextLabel {
+                contextComposerShortcutLabel = nextLabel
             }
         }
     }
