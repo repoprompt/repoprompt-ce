@@ -1,0 +1,45 @@
+{
+  "description": "Per-file App-shell reactivity ceilings for Sources/RepoPrompt/. Unlisted and new files have an implicit ceiling of 0 so new foreground hooks must register with AppActivationCoordinator and new App-shell coordinators must use @Observable. SwiftUI .onReceive(UserDefaults.didChangeNotification), .onReceive(activation), and .common-mode Timer.publish are unconditionally banned. Tighten after cleanup with `python3 Scripts/app_shell_reactivity_guardrails.py update`.",
+  "hard_bans": [
+    "view_on_receive_userdefaults_did_change",
+    "view_on_receive_activation_notification",
+    "timer_publish_common_mode"
+  ],
+  "ratchet_rules": [
+    "did_become_active_observer",
+    "app_observable_object"
+  ],
+  "file_ceilings": {
+    "Sources/RepoPrompt/App/AppActivationCoordinator.swift": {
+      "did_become_active_observer": 2
+    },
+    "Sources/RepoPrompt/App/AppDelegate.swift": {
+      "app_observable_object": 1
+    },
+    "Sources/RepoPrompt/App/AppWindowOpener.swift": {
+      "app_observable_object": 1
+    },
+    "Sources/RepoPrompt/App/Notifications/NotificationService.swift": {
+      "did_become_active_observer": 1
+    },
+    "Sources/RepoPrompt/App/Views/ContentView.swift": {
+      "app_observable_object": 1
+    },
+    "Sources/RepoPrompt/App/Views/ContentViewNotificationHandler.swift": {
+      "app_observable_object": 1
+    },
+    "Sources/RepoPrompt/App/WindowContentView.swift": {
+      "app_observable_object": 1
+    },
+    "Sources/RepoPrompt/App/WindowState+WindowAndTitlebar.swift": {
+      "did_become_active_observer": 1
+    },
+    "Sources/RepoPrompt/App/WindowState.swift": {
+      "app_observable_object": 1
+    },
+    "Sources/RepoPrompt/App/WindowStateManager.swift": {
+      "app_observable_object": 1,
+      "did_become_active_observer": 2
+    }
+  }
+}

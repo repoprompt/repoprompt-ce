@@ -15,4 +15,6 @@ python3 Scripts/modularization_metrics.py check
 python3 Scripts/test_modularization_metrics.py
 python3 Scripts/core_module_purity_guardrails.py check
 python3 Scripts/test_core_module_purity_guardrails.py
+python3 Scripts/app_shell_reactivity_guardrails.py check
+python3 Scripts/test_app_shell_reactivity_guardrails.py
 python3 Scripts/modularization_modules.py
