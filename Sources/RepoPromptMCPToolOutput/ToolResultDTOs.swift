@@ -434,6 +434,8 @@ package enum ToolResultDTOs {
             package let indexed: UInt64
             package let total: UInt64
             package var reason: String?
+            /// The specific fault behind `reason`, when indexing stopped after retries.
+            package var cause: String?
             package var attempted: Int?
             package var limit: Int?
 
@@ -442,6 +444,7 @@ package enum ToolResultDTOs {
                 indexed: UInt64,
                 total: UInt64,
                 reason: String? = nil,
+                cause: String? = nil,
                 attempted: Int? = nil,
                 limit: Int? = nil
             ) {
@@ -449,6 +452,7 @@ package enum ToolResultDTOs {
                 self.indexed = indexed
                 self.total = total
                 self.reason = reason
+                self.cause = cause
                 self.attempted = attempted
                 self.limit = limit
             }

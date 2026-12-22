@@ -71,7 +71,7 @@ extension WorkspaceCodemapBindingEngine {
                     completionReason = .generationResetRejected
                     return
                 }
-            case .restartPage:
+            case let .restartPage(failure):
                 guard resetGraphIndexForLatestGeneration(
                     jobID: jobID,
                     rootEpoch: rootEpoch,
@@ -80,7 +80,11 @@ extension WorkspaceCodemapBindingEngine {
                     completionReason = .generationResetRejected
                     return
                 }
-                guard await waitForGraphIndexRetry(jobID: jobID, rootEpoch: rootEpoch) else {
+                guard await waitForGraphIndexRetry(
+                    jobID: jobID,
+                    rootEpoch: rootEpoch,
+                    failure: failure
+                ) else {
                     completionReason = Task.isCancelled ? .cancelled : (
                         graphIndexJobs[rootEpoch]?.phase == .retryExhausted ? .retryExhausted : .retryCancelled
                     )
@@ -108,8 +112,12 @@ extension WorkspaceCodemapBindingEngine {
             case .superseded:
                 completionReason = .superseded
                 return
-            case .retry:
-                guard await waitForGraphIndexRetry(jobID: jobID, rootEpoch: rootEpoch) else {
+            case let .retry(failure):
+                guard await waitForGraphIndexRetry(
+                    jobID: jobID,
+                    rootEpoch: rootEpoch,
+                    failure: failure
+                ) else {
                     completionReason = Task.isCancelled ? .cancelled : (
                         graphIndexJobs[rootEpoch]?.phase == .retryExhausted ? .retryExhausted : .retryCancelled
                     )
@@ -158,6 +166,19 @@ extension WorkspaceCodemapBindingEngine {
             batch_last_ms=\(timing.lastBatchDurationNanoseconds / 1_000_000, privacy: .public) \
             publish_total_ms=\(timing.totalPublishDurationNanoseconds / 1_000_000, privacy: .public) \
             elapsed_ms=\(elapsedMilliseconds, privacy: .public)
+            """
+        )
+    }
+
+    /// Logged above info level so the reason outlives the in-memory log buffer.
+    func logGraphIndexStop(_ job: GraphIndexJob, failure: WorkspaceCodemapGraphIndexFailure) {
+        Self.graphIndexLogger.error(
+            """
+            graph index stopped: cause=\(failure.cause.rawValue, privacy: .public) \
+            retries=\(job.retryAttempt, privacy: .public) \
+            processed=\(job.progress.counts.processedCandidateCount, privacy: .public) \
+            root=\(job.rootEpoch.rootID.uuidString, privacy: .public) \
+            file=\(failure.standardizedRelativePath ?? "", privacy: .private)
             """
         )
     }
@@ -408,7 +429,7 @@ extension WorkspaceCodemapBindingEngine {
                 supersedeGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch)
                 return .superseded
             }
-            return .retry
+            return .retry(.init(.init(reason)))
         }
         guard page.token.rootEpoch == rootEpoch,
               page.token.catalogGeneration == afterPageRead.catalogGeneration,
@@ -429,8 +450,8 @@ extension WorkspaceCodemapBindingEngine {
         ) {
         case .reserved:
             break
-        case .retry:
-            return .retry
+        case let .retry(cause):
+            return .retry(.init(cause))
         case let .budget(budget):
             finishGraphIndexForBudget(jobID: jobID, rootEpoch: rootEpoch, budget: budget)
             return .budgetLimited
@@ -443,7 +464,7 @@ extension WorkspaceCodemapBindingEngine {
                   graphIndexJobIsCurrent(job),
                   overlaySnapshot.catalogGeneration == job.catalogGeneration,
                   overlaySnapshot.rootAuthority == job.rootAuthority
-            else { return .retry }
+            else { return .retry(.init(.rootStateChanged)) }
             // Re-entering the same page/generation is not durable progress.
             if let previous = job.retryCatalogToken, previous != page.token {
                 job.retryAttempt = 0
@@ -509,7 +530,7 @@ extension WorkspaceCodemapBindingEngine {
                 candidatesByPipeline[pipelineIdentity, default: []].append(candidate)
             }
         } catch {
-            return .retry
+            return .retry(.init(.languageUnavailable))
         }
         guard currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil else {
             return .cancelled
@@ -601,7 +622,7 @@ extension WorkspaceCodemapBindingEngine {
             else { return .cancelled }
             guard classifications.failure == nil,
                   classifications.classifications.count == misses.count
-            else { return .retry }
+            else { return .retry(.init(.gitClassificationFailed)) }
             let classificationsByPath = Dictionary(
                 uniqueKeysWithValues: classifications.classifications.map { ($0.relativePath, $0) }
             )
@@ -683,7 +704,7 @@ extension WorkspaceCodemapBindingEngine {
                             return IndexedGraphIndexCandidateResolution(
                                 index: index,
                                 fileID: candidate.identity.fileID,
-                                resolution: .transient
+                                resolution: .transient(.gitClassificationFailed)
                             )
                         }
                         let resolution = await self.resolveGraphIndexCandidate(
@@ -718,7 +739,7 @@ extension WorkspaceCodemapBindingEngine {
                             return IndexedGraphIndexCandidateResolution(
                                 index: index,
                                 fileID: candidate.identity.fileID,
-                                resolution: .transient
+                                resolution: .transient(.gitClassificationFailed)
                             )
                         }
                         let resolution = await self.resolveGraphIndexCandidate(
@@ -748,8 +769,9 @@ extension WorkspaceCodemapBindingEngine {
                         entry,
                         manifestRecord: manifestRecord
                     )
-                case .transient:
-                    return .retry
+                case let .transient(cause):
+                    let path = misses[result.index].identity.standardizedRelativePath
+                    return .retry(.init(cause, path: path))
                 case let .budget(budget):
                     finishGraphIndexForBudget(jobID: jobID, rootEpoch: rootEpoch, budget: budget)
                     return .budgetLimited
@@ -760,12 +782,14 @@ extension WorkspaceCodemapBindingEngine {
         let orderedResolutions = page.entries.compactMap { candidate in
             resolvedByFileID[candidate.identity.fileID]
         }
-        guard orderedResolutions.count == page.entries.count else { return .retry }
+        guard orderedResolutions.count == page.entries.count else {
+            return .retry(.init(.accountingMismatch))
+        }
         let entries = orderedResolutions.compactMap { resolution -> WorkspaceCodemapGraphIndexEntry? in
             guard case let .entry(entry, _) = resolution else { return nil }
             return entry
         }
-        guard entries.count == page.entries.count else { return .retry }
+        guard entries.count == page.entries.count else { return .retry(.init(.accountingMismatch)) }
 
         if page.isEnd {
             let tokenDisposition = await catalogClient.revalidateGraphIndexCatalogToken(
@@ -781,8 +805,8 @@ extension WorkspaceCodemapBindingEngine {
             case .stale:
                 supersedeGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch)
                 return .superseded
-            case .unavailable:
-                return .retry
+            case let .unavailable(reason):
+                return .retry(.init(.init(reason)))
             }
         }
 
@@ -826,8 +850,8 @@ extension WorkspaceCodemapBindingEngine {
         ) {
         case .reserved:
             break
-        case .retry:
-            return .retry
+        case let .retry(cause):
+            return .retry(.init(cause))
         case let .budget(budget):
             finishGraphIndexForBudget(jobID: jobID, rootEpoch: rootEpoch, budget: budget)
             return .budgetLimited
@@ -892,7 +916,7 @@ extension WorkspaceCodemapBindingEngine {
                     by: delta,
                     catalogCompletion: isLast ? catalogCompletion : nil
                 ) else {
-                    return publishedChangeThisPage ? .restartPage : .retry
+                    return pageRetry(.accountingMismatch, publishedChangeThisPage)
                 }
                 switch reserveGraphIndexResources(
                     jobID: jobID,
@@ -901,8 +925,8 @@ extension WorkspaceCodemapBindingEngine {
                 ) {
                 case .reserved:
                     break
-                case .retry:
-                    return publishedChangeThisPage ? .restartPage : .retry
+                case let .retry(cause):
+                    return pageRetry(cause, publishedChangeThisPage)
                 case let .budget(budget):
                     finishGraphIndexForBudget(
                         jobID: jobID,
@@ -960,8 +984,8 @@ extension WorkspaceCodemapBindingEngine {
                     ) {
                     case .restartGeneration:
                         return .restartGeneration
-                    case .retry:
-                        return publishedChangeThisPage ? .restartPage : .retry
+                    case let .retry(cause):
+                        return pageRetry(cause, publishedChangeThisPage)
                     case .terminal:
                         supersedeGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch)
                         return .superseded
@@ -978,9 +1002,9 @@ extension WorkspaceCodemapBindingEngine {
                     )
                     return .budgetLimited
                 case .unavailable:
-                    return publishedChangeThisPage ? .restartPage : .retry
+                    return pageRetry(.publicationUnavailable, publishedChangeThisPage)
                 case .busy:
-                    return .retry
+                    return .retry(.init(.hostBusy))
                 }
             }
         }
@@ -1025,6 +1049,7 @@ extension WorkspaceCodemapBindingEngine {
         // Replaying a checkpoint (including the final page) is not new durable progress.
         if page.supportedCandidateCountThroughPage > job.retryCheckpointCandidateCount {
             job.retryAttempt = 0
+            job.lastFailure = nil
             job.retryCheckpointCandidateCount = page.supportedCandidateCountThroughPage
         }
         job.retry = nil
@@ -1046,7 +1071,7 @@ extension WorkspaceCodemapBindingEngine {
         guard page.isEnd else { return .checkpointed }
         guard let completion = catalogCompletion,
               progress.catalogCompletion == completion
-        else { return .retry }
+        else { return .retry(.init(.accountingMismatch)) }
         // Final publication also validates root currentness: a completed coverage must describe the
         // root that is bound now, not the one bound when enumeration began.
         guard await rootAuthorityIsCurrent(rootEpoch: rootEpoch),
@@ -1095,6 +1120,7 @@ extension WorkspaceCodemapBindingEngine {
             completedJob.inBatchProgress = nil
             completedJob.pageStartProcessedCandidateBaseline = nil
             completedJob.retryAttempt = 0
+            completedJob.lastFailure = nil
             completedJob.retry = nil
             completedJob.checkpoint = makeGraphIndexCheckpoint(completedJob)
             graphIndexJobs[rootEpoch] = completedJob
@@ -1108,8 +1134,8 @@ extension WorkspaceCodemapBindingEngine {
             ) {
             case .restartGeneration:
                 return .restartGeneration
-            case .retry:
-                return .restartPage
+            case let .retry(cause):
+                return .restartPage(.init(cause))
             case .terminal:
                 supersedeGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch)
                 return .superseded
@@ -1126,10 +1152,18 @@ extension WorkspaceCodemapBindingEngine {
             )
             return .budgetLimited
         case .unavailable:
-            return .retry
+            return .retry(.init(.publicationUnavailable))
         case .busy:
-            return .retry
+            return .retry(.init(.hostBusy))
         }
+    }
+
+    /// Retrying a page that already published part of itself has to replay the whole page.
+    private func pageRetry(
+        _ cause: WorkspaceCodemapGraphIndexFailureCause,
+        _ publishedChangeThisPage: Bool
+    ) -> GraphIndexBatchResult {
+        publishedChangeThisPage ? .restartPage(.init(cause)) : .retry(.init(cause))
     }
 
     func persistGraphIndexManifestSeal(

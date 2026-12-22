@@ -133,6 +133,7 @@ package enum WorkspaceCodemapStructureStopReason: String, Hashable {
 package struct WorkspaceCodemapStructureExecutionStop: Hashable {
     package let reason: WorkspaceCodemapStructureStopReason
     package let budget: WorkspaceCodemapGraphIndexBudget?
+    package var failure: WorkspaceCodemapGraphIndexFailure?
 }
 
 package struct WorkspaceCodemapStructureRootResult: Hashable {

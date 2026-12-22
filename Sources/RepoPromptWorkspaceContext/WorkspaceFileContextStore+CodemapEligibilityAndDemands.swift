@@ -328,6 +328,11 @@ extension WorkspaceFileContextStore {
                 // A superseded scan must not mark its replacement as exhausted.
                 if codemapRootAuthorityRecoveryFlightsByRootEpoch[rootEpoch]?.id == flightID {
                     codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted = true
+                    logCodemapSetupStop(
+                        rootEpoch: rootEpoch,
+                        failure: .init(.catalogReconciliationFailed),
+                        attempts: attempt
+                    )
                 }
                 finishCodemapRootAuthorityRecovery(
                     rootEpoch: rootEpoch,
@@ -517,9 +522,20 @@ extension WorkspaceFileContextStore {
         return !codemapUnavailableIsStable(reason)
     }
 
+    /// The reason a setup failure may be retried, or nil when the disposition is not retryable.
+    func codemapRetryableSetupFailure(
+        _ disposition: CodemapSetupDisposition
+    ) -> WorkspaceCodemapGraphIndexFailure? {
+        guard case let .unavailable(reason) = disposition,
+              codemapSetupDispositionIsRetryable(disposition)
+        else { return nil }
+        return .init(.init(reason))
+    }
+
     func scheduleCodemapGraphIndexBuildRetry(
         launchID: UUID,
-        authority: CodemapRootAuthority
+        authority: CodemapRootAuthority,
+        failure: WorkspaceCodemapGraphIndexFailure
     ) {
         guard !codemapGenerationIsSuspended(rootEpoch: authority.rootEpoch),
               let launch = codemapGraphIndexBuildLaunchesByRootEpoch[authority.rootEpoch],
@@ -534,9 +550,11 @@ extension WorkspaceFileContextStore {
             let exhaustionUptimeNanoseconds = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
             let exhausted = CodemapGraphIndexRetryExhaustion(
                 attempt: attempt,
-                uptimeNanoseconds: exhaustionUptimeNanoseconds
+                uptimeNanoseconds: exhaustionUptimeNanoseconds,
+                failure: failure
             )
             codemapGraphIndexRetryExhaustionByRootEpoch[authority.rootEpoch] = exhausted
+            logCodemapSetupStop(rootEpoch: authority.rootEpoch, failure: failure, attempts: attempt)
             updateCodemapGraphIndexBuildLaunchPhase(
                 .retryExhausted,
                 launchID: launchID,
@@ -1309,7 +1327,8 @@ extension WorkspaceFileContextStore {
             message = "Code Map indexing stopped after repeated worker recovery attempts. Use Code Map Retry to restart; polling cannot restart it."
         case .retryExhausted:
             reason = .retryExhausted
-            message = "Code Map indexing stopped after repeated retries. Use Code Map Retry to restart; polling cannot restart it."
+            let explanation = snapshot.graphIndexFailure.map { ": \($0.cause.explanation)" } ?? ""
+            message = "Code Map indexing stopped after repeated retries\(explanation). Use Code Map Retry to restart; polling cannot restart it."
         default:
             return mapped
         }
@@ -1344,7 +1363,11 @@ extension WorkspaceFileContextStore {
                 !["graph_indexing", "seed_pending", "updates_pending", "watcher_gap_reconciling"].contains($0.code)
             } + [issue],
             receipt: mapped.receipt,
-            executionStop: WorkspaceCodemapStructureExecutionStop(reason: reason, budget: snapshot.graphIndexBudget)
+            executionStop: WorkspaceCodemapStructureExecutionStop(
+                reason: reason,
+                budget: snapshot.graphIndexBudget,
+                failure: snapshot.graphIndexFailure
+            )
         )
     }
 

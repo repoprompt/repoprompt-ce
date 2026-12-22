@@ -182,12 +182,17 @@ final class CodemapStoreFixture: @unchecked Sendable {
 
     /// Store that forces Code Map eligibility. Retained for the existing Git scenarios, whose
     /// contracts are about serving and not about admission.
-    func makeStore(codeMapsGloballyDisabled: Bool = false) -> WorkspaceFileContextStore {
+    func makeStore(
+        codeMapsGloballyDisabled: Bool = false,
+        gitEligibilityProbe: WorkspaceCodemapGitEligibilityProbe = .init { _ in .eligible },
+        buildRetryPolicy: WorkspaceFileContextStore.CodemapGraphIndexBuildRetryPolicy = .production
+    ) -> WorkspaceFileContextStore {
         let runtimeProvider = runtimeProvider
         return WorkspaceFileContextStore(
             codemapRuntimeProvider: { try runtimeProvider.runtime() },
             codemapLocalGitClassificationProbe: .init { _ in .requiresGitPreflight },
-            codemapGitEligibilityProbe: .init { _ in .eligible },
+            codemapGitEligibilityProbe: gitEligibilityProbe,
+            codemapGraphIndexBuildRetryPolicy: buildRetryPolicy,
             codeMapsGloballyDisabled: codeMapsGloballyDisabled,
             codemapRootPausePolicy: pausePolicy
         )

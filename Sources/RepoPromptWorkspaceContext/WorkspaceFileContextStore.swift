@@ -376,7 +376,7 @@ package actor WorkspaceFileContextStore {
         WorkspaceCodemapRootEpoch: WorkspaceCodemapGraphIncrementalAccounting
     ] = [:]
     var codemapGraphIndexExecutionStatesByRootEpoch: [
-        WorkspaceCodemapRootEpoch: WorkspaceCodemapGraphIndexExecutionState
+        WorkspaceCodemapRootEpoch: WorkspaceCodemapGraphIndexExecutionReport
     ] = [:]
     var codemapRootStatusCoverageBaselinesByRootEpoch: [
         WorkspaceCodemapRootEpoch: CodemapRootStatusCoverageBaseline

@@ -127,7 +127,12 @@ extension WorkspaceCodemapBindingEngine {
                   session: session,
                   expectedRelativePath: candidate.identity.standardizedRelativePath
               )
-        else { return .transient }
+        else {
+            // A Git failure classifies every path as unsupported without repository coordinates, so
+            // it surfaces here as a binding mismatch rather than as its own outcome below.
+            let isGitWide = Self.isGitWideFailure(classification.outcome)
+            return .transient(isGitWide ? .gitClassificationFailed : .rootStateChanged)
+        }
 
         switch classification.outcome {
         case .securityExcluded:
@@ -144,7 +149,7 @@ extension WorkspaceCodemapBindingEngine {
             case .gitlink: exclusion = .gitlink
             case .nonRegularFile: exclusion = .nonRegular
             case .unsupportedGit, .invalidObjectFormat, .invalidPath, .unknownIndexMode:
-                return .transient
+                return .transient(.gitClassificationFailed)
             }
             return .entry(WorkspaceCodemapGraphIndexEntry(
                 identity: candidate.identity,
@@ -154,13 +159,13 @@ extension WorkspaceCodemapBindingEngine {
                 outcome: .terminalExcluded(exclusion)
             ), manifestRecord: nil)
         case .unavailable:
-            return .transient
+            return .transient(.sourceUnavailable)
         case .oidEligible, .requiresValidatedWorktreeBytes:
             break
         }
 
+        guard let sourceAuthority else { return .transient(.sourceAuthorityUnavailable) }
         guard !Task.isCancelled,
-              let sourceAuthority,
               sourceAuthority.isFactoryValidated,
               sourceAuthority.rootEpoch == rootEpoch,
               sourceAuthority.rootAuthority == job.rootAuthority,
@@ -174,13 +179,13 @@ extension WorkspaceCodemapBindingEngine {
                   candidate: candidate,
                   pipelineIdentity: pipelineIdentity
               )
-        else { return .transient }
+        else { return .transient(.rootStateChanged) }
 
         switch classification.outcome {
         case let .oidEligible(blobOID):
             guard let gitCapability = session.capability.gitCapability,
                   let repositoryRelativePath = binding.repositoryRelativePath
-            else { return .transient }
+            else { return .transient(.rootStateChanged) }
             incrementCounter(\.cleanClassifications)
             let locator = GitBlobCodeMapLocatorIdentity(
                 repositoryNamespace: gitCapability.repositoryNamespace,
@@ -219,8 +224,8 @@ extension WorkspaceCodemapBindingEngine {
                     ) {
                     case .reserved:
                         break
-                    case .retry:
-                        return .transient
+                    case let .retry(cause):
+                        return .transient(cause)
                     case let .budget(budget):
                         return .budget(budget)
                     }
@@ -243,7 +248,7 @@ extension WorkspaceCodemapBindingEngine {
                           candidate: candidate,
                           pipelineIdentity: pipelineIdentity
                       )
-                else { return .transient }
+                else { return .transient(.sourceChanged) }
                 return .entry(
                     terminalOversizeGraphIndexEntry(
                         candidate: candidate,
@@ -252,7 +257,7 @@ extension WorkspaceCodemapBindingEngine {
                     manifestRecord: nil
                 )
             } catch {
-                return .transient
+                return .transient(.artifactBuildFailed)
             }
             guard !Task.isCancelled,
                   graphIndexCandidateIsCurrent(
@@ -262,7 +267,7 @@ extension WorkspaceCodemapBindingEngine {
                       pipelineIdentity: pipelineIdentity
                   ), let association = resolved.association,
                   let mode = gitMode(classification)
-            else { return .transient }
+            else { return .transient(.sourceChanged) }
             recordGraphIndexResolutionTelemetry(
                 resolved,
                 rootEpoch: rootEpoch,
@@ -280,7 +285,7 @@ extension WorkspaceCodemapBindingEngine {
                 gitMode: mode,
                 association: association,
                 bindingGeneration: candidate.requestGeneration
-            ) else { return .transient }
+            ) else { return .transient(.artifactBuildFailed) }
             return .entry(entry, manifestRecord: record)
 
         case let .requiresValidatedWorktreeBytes(reason):
@@ -294,8 +299,8 @@ extension WorkspaceCodemapBindingEngine {
             ) {
             case .reserved:
                 break
-            case .retry:
-                return .transient
+            case let .retry(cause):
+                return .transient(cause)
             case let .budget(budget):
                 return .budget(budget)
             }
@@ -322,7 +327,7 @@ extension WorkspaceCodemapBindingEngine {
                           candidate: candidate,
                           pipelineIdentity: pipelineIdentity
                       )
-                else { return .transient }
+                else { return .transient(.sourceChanged) }
                 return .entry(
                     terminalOversizeGraphIndexEntry(
                         candidate: candidate,
@@ -331,7 +336,7 @@ extension WorkspaceCodemapBindingEngine {
                     manifestRecord: nil
                 )
             } catch {
-                return .transient
+                return .transient(.sourceReadFailed)
             }
             guard !Task.isCancelled,
                   graphIndexCandidateIsCurrent(
@@ -340,12 +345,12 @@ extension WorkspaceCodemapBindingEngine {
                       candidate: candidate,
                       pipelineIdentity: pipelineIdentity
                   )
-            else { return .transient }
+            else { return .transient(.sourceChanged) }
             incrementCounter(\.validatedWorktreeReads)
             addToCounter(\.validatedWorktreeBytes, UInt64(validated.data.count))
             let source = CodeMapSourceSnapshot(validatedContent: validated)
             guard let input = try? CodeMapArtifactBuildInput(source: source, language: candidate.language) else {
-                return .transient
+                return .transient(.languageUnavailable)
             }
             let result: CodeMapArtifactBuildCoordinatorResult
             do {
@@ -355,7 +360,7 @@ extension WorkspaceCodemapBindingEngine {
                     target: .source(input)
                 ))
             } catch {
-                return .transient
+                return .transient(.artifactBuildFailed)
             }
             guard !Task.isCancelled,
                   graphIndexCandidateIsCurrent(
@@ -370,13 +375,21 @@ extension WorkspaceCodemapBindingEngine {
                       artifactKey: resolution.handle.key,
                       outcome: resolution.handle.outcome
                   )
-            else { return .transient }
+            else { return .transient(.artifactBuildFailed) }
             recordGraphIndexBuildTelemetry(resolution, rootEpoch: rootEpoch)
             _ = reason
             return .entry(entry, manifestRecord: nil)
 
         case .unavailable, .securityExcluded, .unsupported:
-            return .transient
+            return .transient(.rootStateChanged)
+        }
+    }
+
+    /// Whether Git itself failed, as opposed to reporting something about this one path.
+    static func isGitWideFailure(_ outcome: GitBlobIdentityOutcome) -> Bool {
+        switch outcome {
+        case .unsupported(.unsupportedGit), .unsupported(.invalidObjectFormat): true
+        default: false
         }
     }
 
@@ -734,11 +747,12 @@ extension WorkspaceCodemapBindingEngine {
     func waitForGraphIndexRetry(
         jobID: UUID,
         rootEpoch: WorkspaceCodemapRootEpoch,
-        overrideMilliseconds: UInt64? = nil
+        failure: WorkspaceCodemapGraphIndexFailure
     ) async -> Bool {
         guard var job = graphIndexJobs[rootEpoch], job.id == jobID, graphIndexJobIsCurrent(job) else {
             return false
         }
+        job.lastFailure = failure
         guard job.retryAttempt < policy.maximumGraphIndexConsecutiveRetryCount else {
             job.phase = .retryExhausted
             job.phaseEnteredUptimeNanoseconds = uptimeNanoseconds()
@@ -750,6 +764,7 @@ extension WorkspaceCodemapBindingEngine {
             job.checkpoint = makeGraphIndexCheckpoint(job)
             graphIndexJobs[rootEpoch] = job
             publishGraphIndexExecutionState(rootEpoch: rootEpoch)
+            logGraphIndexStop(job, failure: failure)
             emit(
                 .graphIndexRetry,
                 rootEpoch: rootEpoch,
@@ -763,7 +778,7 @@ extension WorkspaceCodemapBindingEngine {
         let multiplier = UInt64(1) << shift
         let (scaled, scaledOverflow) = policy.graphIndexRetryInitialMilliseconds
             .multipliedReportingOverflow(by: multiplier)
-        let base = overrideMilliseconds ?? min(
+        let base = min(
             policy.graphIndexRetryMaximumMilliseconds,
             scaledOverflow ? .max : scaled
         )
@@ -834,15 +849,17 @@ extension WorkspaceCodemapBindingEngine {
         switch tokenDisposition {
         case .current:
             break
-        case .unavailable:
-            return .retry
+        case let .unavailable(reason):
+            return .retry(.init(reason))
         case .stale:
             return .terminal
         }
         guard let afterToken = currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch),
               afterToken.generation == generation
         else { return .terminal }
-        guard let overlaySnapshot = await overlay.snapshot(rootEpoch: rootEpoch) else { return .retry }
+        guard let overlaySnapshot = await overlay.snapshot(rootEpoch: rootEpoch) else {
+            return .retry(.rootStateChanged)
+        }
         guard let current = currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch),
               current.generation == generation,
               overlaySnapshot.catalogGeneration == current.catalogGeneration,
@@ -1090,7 +1107,7 @@ extension WorkspaceCodemapBindingEngine {
         queuedManifestMutationBytes: UInt64 = 0,
         preserveForegroundSourceAllowance: Bool = false
     ) -> GraphIndexResourceReservationResult {
-        guard var job = graphIndexJobs[rootEpoch], job.id == jobID else { return .retry }
+        guard var job = graphIndexJobs[rootEpoch], job.id == jobID else { return .retry(.rootStateChanged) }
         let addition = WorkspaceCodemapGraphIndexResourceAccounting(
             retainedPathBytes: retainedPathBytes,
             retainedSourceBytes: retainedSourceBytes,
@@ -1167,7 +1184,7 @@ extension WorkspaceCodemapBindingEngine {
            ) >
            policy.maximumConcurrentMaterializationCount
         {
-            return .retry
+            return .retry(.hostBusy)
         }
         if startsMaterialization,
            addingSaturating(
@@ -1175,7 +1192,7 @@ extension WorkspaceCodemapBindingEngine {
                addingSaturating(graphIndexUsage.rootMaterializationCount, 1)
            ) > policy.maximumConcurrentMaterializationCountPerRoot
         {
-            return .retry
+            return .retry(.hostBusy)
         }
         guard rootResources.retainedGraphIndexBytes <= policy.maximumRetainedGraphIndexByteCountPerRoot,
               globalResources.retainedGraphIndexBytes <= policy.maximumRetainedGraphIndexByteCount,
@@ -1191,7 +1208,7 @@ extension WorkspaceCodemapBindingEngine {
                   addingSaturating(globalResources.retainedSourceBytes, activeDemandSourceBytes),
                   foregroundAllowance
               ) <= policy.maximumRetainedSourceByteCount
-        else { return .retry }
+        else { return .retry(.hostBusy) }
         job.resources = jobResources
         job.checkpoint = makeGraphIndexCheckpoint(job)
         graphIndexJobs[rootEpoch] = job

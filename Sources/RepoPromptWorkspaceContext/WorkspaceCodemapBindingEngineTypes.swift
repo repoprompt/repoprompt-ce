@@ -522,6 +522,8 @@ extension WorkspaceCodemapBindingEngine {
         var retryCatalogToken: WorkspaceCodemapGraphIndexCatalogToken?
         var retryCheckpointCandidateCount: UInt64
         var retry: WorkspaceCodemapGraphIndexRetry?
+        /// Why the most recent page attempt had to be retried; cleared by durable progress.
+        var lastFailure: WorkspaceCodemapGraphIndexFailure?
         var budget: WorkspaceCodemapGraphIndexBudget?
         var checkpoint: WorkspaceCodemapGraphIndexCheckpoint?
         var workerID: UUID?
@@ -580,7 +582,7 @@ extension WorkspaceCodemapBindingEngine {
 
     enum GraphIndexCandidateResolution {
         case entry(WorkspaceCodemapGraphIndexEntry, manifestRecord: CodeMapRootManifestRecord?)
-        case transient
+        case transient(WorkspaceCodemapGraphIndexFailureCause)
         case budget(WorkspaceCodemapGraphIndexBudget)
     }
 
@@ -593,9 +595,9 @@ extension WorkspaceCodemapBindingEngine {
     enum GraphIndexBatchResult {
         case checkpointed
         case complete
-        case retry
+        case retry(WorkspaceCodemapGraphIndexFailure)
         case restartGeneration
-        case restartPage
+        case restartPage(WorkspaceCodemapGraphIndexFailure)
         case budgetLimited
         case cancelled
         case superseded
@@ -603,13 +605,13 @@ extension WorkspaceCodemapBindingEngine {
 
     enum GraphIndexResourceReservationResult {
         case reserved
-        case retry
+        case retry(WorkspaceCodemapGraphIndexFailureCause)
         case budget(WorkspaceCodemapGraphIndexBudget)
     }
 
     enum GraphIndexPublicationStalenessResult {
         case restartGeneration
-        case retry
+        case retry(WorkspaceCodemapGraphIndexFailureCause)
         case terminal
     }
 

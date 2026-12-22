@@ -419,6 +419,9 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
             )
             let dto = await Self.structureDTO(result)
             XCTAssertEqual(dto.roots.first?.index.reason, "graph_retry_exhausted")
+            XCTAssertEqual(status?.graphIndexFailure?.cause, .catalogUnavailable)
+            XCTAssertEqual(dto.roots.first?.index.cause, "catalog_unavailable")
+            XCTAssertTrue(try Self.formattedStructure(dto).contains("the root's file list was unavailable"))
             XCTAssertNil(dto.retry)
             recover.append(true)
             _ = await engine.scheduleGraphIndex(rootEpoch: root.rootEpoch)
@@ -518,7 +521,7 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         let stream = await engine.graphIndexExecutionUpdates(rootEpoch: rootEpoch)
         var iterator = stream.makeAsyncIterator()
         let replayed = await iterator.next()
-        XCTAssertEqual(replayed, .budgetLimited(budget))
+        XCTAssertEqual(replayed?.state, .budgetLimited(budget))
         let retry = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
         XCTAssertEqual(retry, .unavailable)
         let presentation = AgentWorkspaceCodemapPresentation.make(snapshot)
@@ -588,8 +591,8 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         let budgets = CodemapLockedValues<WorkspaceCodemapGraphIndexBudget>()
         let observer = Task {
             let stream = await engine.graphIndexExecutionUpdates(rootEpoch: rootEpoch)
-            for await state in stream {
-                if case let .budgetLimited(budget) = state {
+            for await report in stream {
+                if case let .budgetLimited(budget) = report.state {
                     budgets.append(budget)
                     stopped.fulfill()
                     return

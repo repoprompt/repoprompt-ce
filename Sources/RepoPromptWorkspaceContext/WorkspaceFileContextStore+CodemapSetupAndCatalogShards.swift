@@ -804,10 +804,10 @@ extension WorkspaceFileContextStore {
         session.graphStatusTask = task
         session.graphExecutionStatusTask = Task(priority: .utility) { [weak self] in
             let stream = await engine.graphIndexExecutionUpdates(rootEpoch: authority.rootEpoch)
-            for await state in stream {
+            for await report in stream {
                 guard !Task.isCancelled else { return }
-                await self?.acceptCodemapGraphIndexExecutionState(
-                    state,
+                await self?.acceptCodemapGraphIndexExecutionReport(
+                    report,
                     authority: authority,
                     engine: engine
                 )
@@ -832,8 +832,8 @@ extension WorkspaceFileContextStore {
         publishCodemapRootStatusesIfChanged()
     }
 
-    func acceptCodemapGraphIndexExecutionState(
-        _ state: WorkspaceCodemapGraphIndexExecutionState,
+    func acceptCodemapGraphIndexExecutionReport(
+        _ report: WorkspaceCodemapGraphIndexExecutionReport,
         authority: CodemapRootAuthority,
         engine: WorkspaceCodemapBindingEngine
     ) {
@@ -842,8 +842,8 @@ extension WorkspaceFileContextStore {
               session.engine === engine,
               codemapAuthorityIsCurrent(authority)
         else { return }
-        let previous = codemapGraphIndexExecutionStatesByRootEpoch.updateValue(state, forKey: authority.rootEpoch)
-        if previous != state {
+        let previous = codemapGraphIndexExecutionStatesByRootEpoch.updateValue(report, forKey: authority.rootEpoch)
+        if previous != report {
             publishCodemapRootStatusesIfChanged()
         }
     }

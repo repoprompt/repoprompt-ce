@@ -34,6 +34,7 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
     let updatesPending: Bool
     let graphRevision: UInt64?
     var graphIndexBudget: WorkspaceCodemapGraphIndexBudget?
+    var graphIndexFailure: WorkspaceCodemapGraphIndexFailure?
 
     static let pending = Self(
         state: .notInitialized,
@@ -139,7 +140,11 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
         case .paused:
             "Paused for this loaded root. Resume to allow Code Map indexing."
         case .recoveryExhausted:
-            "Code Map indexing stopped after repeated recovery attempts. Retry to resume indexing."
+            if let graphIndexFailure {
+                "Code Map indexing stopped after repeated retries: \(graphIndexFailure.cause.explanation). Retry to resume indexing."
+            } else {
+                "Code Map indexing stopped after repeated recovery attempts. Retry to resume indexing."
+            }
         case .unavailable:
             graphIndexBudget?.terminalMessage ?? "Code Maps are unavailable for this root."
         case .revoked:
@@ -180,7 +185,8 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
             pendingCount: coverage?.pendingCount ?? 0,
             updatesPending: snapshot.updatesPending,
             graphRevision: snapshot.graphRevision,
-            graphIndexBudget: snapshot.isNonGitCodeMapsPolicyDisabled ? nil : snapshot.graphIndexBudget
+            graphIndexBudget: snapshot.isNonGitCodeMapsPolicyDisabled ? nil : snapshot.graphIndexBudget,
+            graphIndexFailure: snapshot.graphIndexFailure
         )
     }
 }

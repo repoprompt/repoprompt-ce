@@ -308,6 +308,7 @@ extension WorkspaceFileContextStore {
     struct CodemapGraphIndexRetryExhaustion {
         let attempt: Int
         let uptimeNanoseconds: UInt64
+        let failure: WorkspaceCodemapGraphIndexFailure
     }
 
     struct CodemapGraphIndexBuildRetry {

@@ -632,7 +632,7 @@ extension WorkspaceFileContextStore {
         ) -> Bool {
             guard let root = rootStatesByID[rootID] else { return false }
             let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: root.lifetimeID)
-            codemapGraphIndexExecutionStatesByRootEpoch[rootEpoch] = state
+            codemapGraphIndexExecutionStatesByRootEpoch[rootEpoch] = .init(state: state)
             publishCodemapRootStatusesIfChanged()
             return true
         }

@@ -1,6 +1,7 @@
 import CoreServices
 import Dispatch
 import Foundation
+import OSLog
 import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
@@ -825,7 +826,8 @@ extension WorkspaceFileContextStore {
         let suspended = codemapGenerationIsSuspended(rootEpoch: rootEpoch)
         let accounting = codemapGraphAccountingByRootEpoch[rootEpoch]
         let launchPhase = codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase
-        let executionState = codemapGraphIndexExecutionStatesByRootEpoch[rootEpoch]
+        let executionReport = codemapGraphIndexExecutionStatesByRootEpoch[rootEpoch]
+        let executionState = executionReport?.state
         let unavailableReason: WorkspaceCodemapRootStatusUnavailableReason? = if codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted == true {
             .retryExhausted
         } else if executionState == .retryExhausted {
@@ -863,6 +865,9 @@ extension WorkspaceFileContextStore {
         } else {
             .ready
         }
+        let stopFailure = codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted == true
+            ? WorkspaceCodemapGraphIndexFailure(.catalogReconciliationFailed)
+            : executionReport?.failure ?? codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch]?.failure
         let zeroGeneration = WorkspaceCodemapSelectionGraphContributionGeneration(rawValue: 0)
         return WorkspaceCodemapRootStatusSnapshot(
             rootEpoch: rootEpoch,
@@ -911,7 +916,23 @@ extension WorkspaceFileContextStore {
                 observedToAppliedGenerationLag: accounting?.observedToAppliedGenerationLag ?? 0
             ),
             unavailableReason: unavailableReason,
-            graphIndexBudget: executionState?.budget
+            graphIndexBudget: executionState?.budget,
+            graphIndexFailure: unavailableReason == .retryExhausted ? stopFailure : nil
+        )
+    }
+
+    /// Logged above info level so the reason outlives the in-memory log buffer.
+    func logCodemapSetupStop(
+        rootEpoch: WorkspaceCodemapRootEpoch,
+        failure: WorkspaceCodemapGraphIndexFailure,
+        attempts: Int
+    ) {
+        WorkspaceCodemapBindingEngine.graphIndexLogger.error(
+            """
+            graph index setup stopped: cause=\(failure.cause.rawValue, privacy: .public) \
+            attempts=\(attempts, privacy: .public) \
+            root=\(rootEpoch.rootID.uuidString, privacy: .public)
+            """
         )
     }
 

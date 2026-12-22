@@ -1399,7 +1399,7 @@ package extension WorkspaceFileContextStore {
                 phase: phase
             )
             return
-        case .transient:
+        case let .transient(reason):
             recordCodemapGraphIndexBuildStoreEvent(
                 .eligibilityTransient,
                 rootEpoch: authority.rootEpoch,
@@ -1412,7 +1412,8 @@ package extension WorkspaceFileContextStore {
             )
             scheduleCodemapGraphIndexBuildRetry(
                 launchID: launchID,
-                authority: authority
+                authority: authority,
+                failure: .init(.init(reason))
             )
             return
         case .stale:
@@ -1464,19 +1465,20 @@ package extension WorkspaceFileContextStore {
             return
         }
         guard case .ready = setupDisposition else {
-            let retryable = codemapSetupDispositionIsRetryable(setupDisposition)
-            let phase: WorkspaceCodemapGraphIndexLaunchPhase = retryable
-                ? .transientRetry
-                : .superseded
+            let retryableFailure = codemapRetryableSetupFailure(setupDisposition)
+            let phase: WorkspaceCodemapGraphIndexLaunchPhase = retryableFailure == nil
+                ? .superseded
+                : .transientRetry
             finishCodemapGraphIndexBuildLaunch(
                 launchID: launchID,
                 authority: authority,
                 phase: phase
             )
-            if retryable {
+            if let retryableFailure {
                 scheduleCodemapGraphIndexBuildRetry(
                     launchID: launchID,
-                    authority: authority
+                    authority: authority,
+                    failure: retryableFailure
                 )
             }
             return

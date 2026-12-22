@@ -60,7 +60,7 @@ package actor WorkspaceCodemapBindingEngine {
     var graphIndexExecutionContinuations: [
         UUID: (
             rootEpoch: WorkspaceCodemapRootEpoch,
-            continuation: AsyncStream<WorkspaceCodemapGraphIndexExecutionState>.Continuation
+            continuation: AsyncStream<WorkspaceCodemapGraphIndexExecutionReport>.Continuation
         )
     ] = [:]
     var prioritizedGraphIndexRootEpoch: WorkspaceCodemapRootEpoch?
@@ -753,6 +753,7 @@ package actor WorkspaceCodemapBindingEngine {
             retryCatalogToken: nil,
             retryCheckpointCandidateCount: 0,
             retry: nil,
+            lastFailure: nil,
             budget: nil,
             checkpoint: nil,
             workerID: nil,
@@ -867,6 +868,7 @@ package actor WorkspaceCodemapBindingEngine {
         job.isPriorityPromoted = true
         job.retryAttempt = 0
         job.retry = nil
+        job.lastFailure = nil
         graphIndexJobs[rootEpoch] = job
         publishGraphIndexExecutionState(rootEpoch: rootEpoch)
         #if DEBUG
@@ -1356,11 +1358,11 @@ package actor WorkspaceCodemapBindingEngine {
 
     func graphIndexExecutionUpdates(
         rootEpoch: WorkspaceCodemapRootEpoch
-    ) -> AsyncStream<WorkspaceCodemapGraphIndexExecutionState> {
+    ) -> AsyncStream<WorkspaceCodemapGraphIndexExecutionReport> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             graphIndexExecutionContinuations[id] = (rootEpoch, continuation)
-            continuation.yield(graphIndexExecutionState(rootEpoch: rootEpoch))
+            continuation.yield(graphIndexExecutionReport(rootEpoch: rootEpoch))
             continuation.onTermination = { _ in
                 Task { await self.removeGraphIndexExecutionContinuation(id) }
             }
@@ -1378,10 +1380,20 @@ package actor WorkspaceCodemapBindingEngine {
         return job.workerRecoveryExhausted ? .exhausted : .available
     }
 
-    func publishGraphIndexExecutionState(rootEpoch: WorkspaceCodemapRootEpoch) {
+    func graphIndexExecutionReport(
+        rootEpoch: WorkspaceCodemapRootEpoch
+    ) -> WorkspaceCodemapGraphIndexExecutionReport {
         let state = graphIndexExecutionState(rootEpoch: rootEpoch)
+        return WorkspaceCodemapGraphIndexExecutionReport(
+            state: state,
+            failure: state == .retryExhausted ? graphIndexJobs[rootEpoch]?.lastFailure : nil
+        )
+    }
+
+    func publishGraphIndexExecutionState(rootEpoch: WorkspaceCodemapRootEpoch) {
+        let report = graphIndexExecutionReport(rootEpoch: rootEpoch)
         for entry in graphIndexExecutionContinuations.values where entry.rootEpoch == rootEpoch {
-            entry.continuation.yield(state)
+            entry.continuation.yield(report)
         }
     }
 

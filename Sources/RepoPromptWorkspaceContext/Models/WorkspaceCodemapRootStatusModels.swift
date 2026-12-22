@@ -73,6 +73,8 @@ package struct WorkspaceCodemapRootStatusSnapshot: Hashable {
     let diagnostics: WorkspaceCodemapGraphRootDiagnostics
     package let unavailableReason: WorkspaceCodemapRootStatusUnavailableReason?
     package var graphIndexBudget: WorkspaceCodemapGraphIndexBudget?
+    /// Why indexing stopped, when it stopped after retries.
+    package var graphIndexFailure: WorkspaceCodemapGraphIndexFailure?
 }
 
 package struct WorkspaceCodemapRootStatusUpdate: Hashable {
