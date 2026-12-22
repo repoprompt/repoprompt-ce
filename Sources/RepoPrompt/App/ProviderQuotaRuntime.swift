@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptCodexProvider
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 /// One app-owned composition root. Construction performs no provider IO. Sources retain the
 /// sole account caches; Settings, the small status pill, and future advisory consumers share them.

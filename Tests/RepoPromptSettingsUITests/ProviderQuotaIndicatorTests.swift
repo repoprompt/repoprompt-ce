@@ -1,6 +1,6 @@
 import Foundation
 import RepoPromptProviderQuota
-@testable import RepoPromptSettingsCore
+@testable import RepoPromptSettingsUI
 import XCTest
 
 final class ProviderQuotaIndicatorTests: XCTestCase {

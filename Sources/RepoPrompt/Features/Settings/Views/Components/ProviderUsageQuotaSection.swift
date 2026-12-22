@@ -4,6 +4,7 @@ import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 // SEARCH-HELPER: provider usage limits settings UI, account quota section, observe-only,

@@ -1,6 +1,6 @@
 import Foundation
 @testable import RepoPromptProviderQuota
-@testable import RepoPromptSettingsCore
+@testable import RepoPromptSettingsUI
 import XCTest
 
 /// Credential transitions for the Codex usage transport.

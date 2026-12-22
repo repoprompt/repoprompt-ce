@@ -1,6 +1,7 @@
 import Foundation
 @testable import RepoPromptProviderQuota
 @testable import RepoPromptSettingsCore
+@testable import RepoPromptSettingsUI
 import XCTest
 
 /// Run telemetry reaches the Claude usage pill by default once Claude usage display is

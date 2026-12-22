@@ -7,6 +7,7 @@ import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import XCTest
 
 final class ClaudeNativeApprovalAndResumeTests: XCTestCase {

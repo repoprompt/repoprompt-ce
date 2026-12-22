@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptSettingsCore
+@testable import RepoPromptSettingsUI
 import XCTest
 
 /// Pure primitives behind the unified usage section and the Agent Mode usage pill.

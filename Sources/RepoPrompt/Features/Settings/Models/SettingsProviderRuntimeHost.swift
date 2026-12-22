@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptCodexProvider
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 /// Provider quota UI stores and display/consent runtime hooks consumed by `Features/Settings`.
 @MainActor

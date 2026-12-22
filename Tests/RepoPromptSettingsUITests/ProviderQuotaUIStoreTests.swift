@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import os
 @testable import RepoPromptProviderQuota
-@testable import RepoPromptSettingsCore
+@testable import RepoPromptSettingsUI
 import XCTest
 
 /// View-lifetime behaviour of the MainActor quota store.

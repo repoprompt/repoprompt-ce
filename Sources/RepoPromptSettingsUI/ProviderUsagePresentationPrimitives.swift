@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptProviderQuota
+import RepoPromptSettingsCore
 
 /// UI value semantics belong to the reusable Settings owner, not the app composition target.
 package enum ProviderUsageSourceState: Equatable {

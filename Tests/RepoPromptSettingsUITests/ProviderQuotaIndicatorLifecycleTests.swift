@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 @testable import RepoPromptProviderQuota
-@testable import RepoPromptSettingsCore
+@testable import RepoPromptSettingsUI
 import XCTest
 
 /// Sticky usage indicator and stale-triggered refresh, end to end through the MainActor store.
