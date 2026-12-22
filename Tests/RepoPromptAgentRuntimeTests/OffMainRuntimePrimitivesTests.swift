@@ -296,4 +296,84 @@ final class OffMainRuntimePrimitivesTests: XCTestCase {
         }.value
         XCTAssertFalse(digest.isEmpty)
     }
+
+    func testWorktreeOwnershipStorePersistsAndRecoversOffMainActor() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WorktreeOwnershipOffMain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let fileURL = directory.appendingPathComponent(WorktreeOwnershipStore.filename)
+        let creatorID = UUID()
+        let releaserID = UUID()
+        let createdAt = Date(timeIntervalSince1970: 1_750_000_000)
+        let releasedAt = Date(timeIntervalSince1970: 1_750_000_060)
+
+        let commitOffMainTracker = OSAllocatedUnfairLock(initialState: (commits: 0, allOffMain: true))
+
+        let result = await Task.detached { () -> (WorktreeOwnershipStore.LoadState, String, Set<String>, WorktreeOwnershipRecord?, WorktreeOwnershipRecord?) in
+            let store = WorktreeOwnershipStore(beforeCommit: {
+                let offMain = !Thread.isMainThread
+                commitOffMainTracker.withLock { state in
+                    state.commits += 1
+                    state.allOffMain = state.allOffMain && offMain
+                }
+            })
+            await store.bootstrap(fileURL: fileURL, backupsDirectoryURL: nil)
+
+            await withTaskGroup(of: Void.self) { group in
+                for index in 0 ..< 8 {
+                    group.addTask {
+                        let worktreeID = "wt-\(index)"
+                        store.record(WorktreeOwnershipRecord(
+                            worktreeID: worktreeID,
+                            path: "/tmp/\(worktreeID)",
+                            createdBySessionID: creatorID,
+                            createdAt: createdAt.addingTimeInterval(TimeInterval(index))
+                        ))
+                        _ = store.ownedUnreleasedWorktreeIDs(createdBy: [creatorID])
+                    }
+                }
+            }
+
+            store.markReleased(
+                [AgentSessionWorktreeBindingSummary(
+                    id: "wt-0",
+                    repositoryID: "repo-1",
+                    repoKey: "repo-1",
+                    logicalRootPath: "/tmp/repo",
+                    worktreeID: "wt-0",
+                    worktreeRootPath: "/tmp/wt-0",
+                    branch: "feature/wt-0",
+                    boundAt: createdAt
+                )],
+                bySessionID: releaserID,
+                at: releasedAt
+            )
+            await store.flushPersistence()
+
+            let reloaded = WorktreeOwnershipStore()
+            await reloaded.bootstrap(fileURL: fileURL, backupsDirectoryURL: nil)
+            let unreleased = reloaded.ownedUnreleasedWorktreeIDs(createdBy: [creatorID])
+            return (
+                reloaded.loadState,
+                reloaded.saveState,
+                unreleased,
+                reloaded.record(worktreeID: "wt-0"),
+                reloaded.record(worktreeID: "wt-7")
+            )
+        }.value
+
+        let commitStats = commitOffMainTracker.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(commitStats.commits, 9)
+        XCTAssertTrue(commitStats.allOffMain)
+        XCTAssertEqual(result.0, .ready)
+        XCTAssertEqual(result.1, "saved")
+        XCTAssertEqual(result.2, Set((1 ..< 8).map { "wt-\($0)" }))
+        XCTAssertEqual(result.3?.createdBySessionID, creatorID)
+        XCTAssertEqual(result.3?.releasedBySessionID, releaserID)
+        XCTAssertEqual(result.3?.releasedAt, releasedAt)
+        XCTAssertEqual(result.4?.createdBySessionID, creatorID)
+        XCTAssertNil(result.4?.releasedAt)
+    }
 }

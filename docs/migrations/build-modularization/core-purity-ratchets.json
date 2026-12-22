@@ -15,7 +15,7 @@
   "closure_bag_max_properties": 8,
   "ceilings": {
     "RepoPromptAgentRuntime": {
-      "main_actor": 195
+      "main_actor": 193
     },
     "RepoPromptDomainRuntime": {
       "import_core_graphics": 2,
@@ -60,17 +60,11 @@
     "Sources/RepoPromptAgentRuntime/Claude/ClaudeCoordinatorSession.swift": {
       "main_actor": 4
     },
-    "Sources/RepoPromptAgentRuntime/Codex/CodexPreferences.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptAgentRuntime/Codex/CodexTurnRuntimeState.swift": {
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Delegation/BatchConfirmationCoordinator.swift": {
       "main_actor": 2
-    },
-    "Sources/RepoPromptAgentRuntime/Delegation/WorktreeOwnershipStore.swift": {
-      "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentModeProcessRunIdentity.swift": {
       "main_actor": 1

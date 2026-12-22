@@ -1,6 +1,5 @@
 import Foundation
 import os
-import RepoPromptSettingsCore
 
 package enum CodexCapabilityPreference: CaseIterable {
     case apps
@@ -36,11 +35,6 @@ package enum CodexCapabilityPreference: CaseIterable {
 
 package enum CodexMemories {
     package static let defaultsKey = "enableCodexMemories"
-
-    @MainActor
-    package static var isEnabled: Bool {
-        isEnabled(persistedValue: GlobalSettingsStore.shared.scalarPreferences.agentMode?.codexMemoriesEnabled)
-    }
 
     package static func isEnabled(defaults: UserDefaults) -> Bool {
         isEnabled(persistedValue: defaults.object(forKey: defaultsKey) as? Bool)
