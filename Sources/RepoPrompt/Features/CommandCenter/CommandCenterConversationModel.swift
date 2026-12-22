@@ -1,12 +1,14 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 
 /// A secondary presentation, never a session runtime or persistence owner. Selection and drafts
 /// belong to this window; the source reads only the exact canonical session the user selected.
 @MainActor
-final class CommandCenterConversationModel: ObservableObject {
+@Observable
+final class CommandCenterConversationModel {
     struct Snapshot: Equatable {
         let windowID: Int?
         let workspaceID: UUID
@@ -37,24 +39,24 @@ final class CommandCenterConversationModel: ObservableObject {
     }
 
     typealias Loader = @MainActor (CommandCenterSessionRow) async -> LoadResult
-    @Published private(set) var selectedID: CommandCenterSessionRow.ID?
-    @Published private(set) var projectID: UUID?
-    @Published private(set) var snapshot: Snapshot?
-    @Published private(set) var message: String?
-    @Published private(set) var isLoading = false
-    @Published var draft = ""
-    private let load: Loader
-    private let isEnabled: @MainActor () -> Bool
-    private var destination = Destination.newSession(nil)
-    private var drafts: [Destination: String] = [:]
-    private var generation = UUID()
-    private var source: Source?
-    private var savedSession: AgentSession?
-    private var savedIsCurrent: (@MainActor () -> Bool)?
-    private var selectedRow: CommandCenterSessionRow?
-    private var loading: Task<Void, Never>?
-    private var observation: AnyCancellable?
-    private var timer: AnyCancellable?
+    private(set) var selectedID: CommandCenterSessionRow.ID?
+    private(set) var projectID: UUID?
+    private(set) var snapshot: Snapshot?
+    private(set) var message: String?
+    private(set) var isLoading = false
+    var draft = ""
+    @ObservationIgnored private let load: Loader
+    @ObservationIgnored private let isEnabled: @MainActor () -> Bool
+    @ObservationIgnored private var destination = Destination.newSession(nil)
+    @ObservationIgnored private var drafts: [Destination: String] = [:]
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var source: Source?
+    @ObservationIgnored private var savedSession: AgentSession?
+    @ObservationIgnored private var savedIsCurrent: (@MainActor () -> Bool)?
+    @ObservationIgnored private var selectedRow: CommandCenterSessionRow?
+    @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored private var observation: AnyCancellable?
+    @ObservationIgnored private var timer: AnyCancellable?
     private(set) var rowLimit = 500
 
     init(
@@ -92,7 +94,7 @@ final class CommandCenterConversationModel: ObservableObject {
             case let .saved(session, isCurrent):
                 savedSession = session
                 savedIsCurrent = isCurrent
-                timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+                timer = Timer.publish(every: 3, tolerance: 0.75, on: .main, in: .default).autoconnect()
                     .sink { [weak self] _ in self?.refresh() }
                 refresh()
             }
@@ -123,7 +125,7 @@ final class CommandCenterConversationModel: ObservableObject {
             .throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] in self?.refresh() }
         // Check the captured incarnation; never follow a replacement owner.
-        timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+        timer = Timer.publish(every: 3, tolerance: 0.75, on: .main, in: .default).autoconnect()
             .sink { [weak self] _ in self?.refresh() }
         refresh()
     }

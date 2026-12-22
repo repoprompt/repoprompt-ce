@@ -140,6 +140,20 @@ final class CommandCenterConversationTests: XCTestCase {
         model.stop()
     }
 
+    func testDraftEditsDoNotInvalidateConversationSnapshotObservers() {
+        let model = CommandCenterConversationModel(isEnabled: { true }, load: { _ in .unavailable("unused") })
+        let snapshotInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.snapshot
+            _ = model.isLoading
+            _ = model.message
+        } onChange: {
+            snapshotInvalidations.withLock { $0 += 1 }
+        }
+        model.draft = "typing in draft"
+        XCTAssertEqual(snapshotInvalidations.withLock { $0 }, 0)
+    }
+
     func testRecentSessionsSortAcrossProjectsAndKeepCompositeIdentities() {
         let workspaceA = UUID(), workspaceB = UUID(), sameSession = UUID()
         let older = row(workspaceA, session: sameSession, date: 1)
@@ -1347,12 +1361,15 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         session.finishPersistentBindingTransition(generation: generation)
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         session.markCurrentBindingHydrated()
-        var invalidations = 0
-        let observation = model.objectWillChange.sink { _ in invalidations += 1 }
-        defer { observation.cancel() }
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.actions()
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
         model.selectSession(destination)
         let current = model.actions()
-        XCTAssertGreaterThan(invalidations, 0)
+        XCTAssertGreaterThan(invalidations.withLock { $0 }, 0)
         XCTAssertEqual(model.presentationID, tab)
         XCTAssertFalse(model.isUnavailableSession)
         XCTAssertFalse(AgentComposerView.hasEquivalentActionIdentity(old, current))
@@ -1375,26 +1392,42 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         model.chooseProject(projectA)
         model.start()
 
-        var invalidations = 0
-        let cancellable = model.objectWillChange.sink { _ in
-            invalidations += 1
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        let sendingInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.target
+            _ = model.actions()
+            _ = model.destinations
+            _ = model.notice
+            _ = model.isSending
+            _ = model.isConfiguring
+            _ = model.isOpeningFolder
+            _ = model.openedProject
+            _ = model.recoveredDraft
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
         }
-        defer { cancellable.cancel() }
+        withObservationTracking {
+            _ = model.isSending
+        } onChange: {
+            sendingInvalidations.withLock { $0 += 1 }
+        }
 
         for _ in 0 ..< 10 {
             model.refresh()
         }
-        XCTAssertEqual(invalidations, 0, "Idle Command Center safety refreshes must not invalidate the composer model")
+        XCTAssertEqual(invalidations.withLock { $0 }, 0, "Idle Command Center safety refreshes must not invalidate the composer model")
 
         for i in 0 ..< 20 {
             model.storeLocalDraftText("draft \(i)")
         }
-        XCTAssertEqual(invalidations, 0, "Typing into the Command Center draft must route through composerUI without invalidating CommandCenterComposerModel")
+        XCTAssertEqual(invalidations.withLock { $0 }, 0, "Typing into the Command Center draft must route through composerUI without invalidating CommandCenterComposerModel")
         XCTAssertEqual(model.draftText, "draft 19")
         XCTAssertEqual(model.composerUI.props.draftText, "draft 19")
 
         model.chooseProject(projectB)
-        XCTAssertGreaterThan(invalidations, 0, "Structural target changes must still notify observers")
+        XCTAssertGreaterThan(invalidations.withLock { $0 }, 0, "Structural target changes must still notify observers")
+        XCTAssertEqual(sendingInvalidations.withLock { $0 }, 0, "Changing target project must not invalidate isSending-only observers")
     }
 }
 

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
@@ -8,7 +9,8 @@ import RepoPromptSettingsCore
 
 /// CC owns presentation/drafts only. The selected canonical runtime remains the sole writer.
 @MainActor
-final class CommandCenterComposerModel: ObservableObject {
+@Observable
+final class CommandCenterComposerModel {
     struct Draft {
         let id: UUID
         let projectID: UUID?
@@ -35,7 +37,7 @@ final class CommandCenterComposerModel: ObservableObject {
     private var actionIdentity: ActionIdentity {
         ActionIdentity(
             target: target,
-            chosenWindowID: chosenWindowID,
+            chosenWindowID: liveChosenWindowID(),
             destination: window.map(ObjectIdentifier.init),
             catalog: catalogDonor.map(ObjectIdentifier.init),
             session: runtimeOwner.map { ObjectIdentifier($0.session) },
@@ -51,36 +53,37 @@ final class CommandCenterComposerModel: ObservableObject {
         var actions: ActionIdentity?
     }
 
-    @Published private(set) var target: CommandCenterTarget
-    private(set) var props = AgentComposerProps.empty
+    private(set) var target: CommandCenterTarget
+    @ObservationIgnored private(set) var props = AgentComposerProps.empty
     var presentationID: UUID? {
-        props.currentTabID
+        _ = chromeState
+        return props.currentTabID
     }
 
-    @Published private(set) var notice: String?
-    private(set) var draftText = ""
-    @Published private(set) var destinations: [Int] = []
-    @Published private(set) var isSending = false
-    @Published private(set) var isConfiguring = false
-    @Published private(set) var recoveredDraft: Draft?
-    @Published private var chromeState = ChromeState()
-    private(set) var window: WindowState?
-    private var runtimeOwner: AgentSessionCarrierResolver.RuntimeOwner?
-    private var drafts: [UUID: Draft] = [:]
-    private var unassignedDraftID: UUID?
-    let composerUI = AgentComposerUIStore()
-    let statusPillsUI = AgentStatusPillsUIStore()
-    var openInWorkspace: (() -> Void)?
-    @Published private(set) var isOpeningFolder = false
-    @Published private(set) var openedProject: WorkspaceModel?
-    private var folderTask: Task<Void, Never>?
-    private var folderGeneration = UUID()
-    private var navigationTask: Task<Void, Never>?
-    private let coordinator: CommandCenterSendCoordinator
-    private var changes: AnyCancellable?
-    private var safetyTimer: AnyCancellable?
-    private var isActive = false
-    var onCreatedSession: ((CommandCenterSessionRow.ID, CommandCenterConversationModel.Source?) -> Void)?
+    private(set) var notice: String?
+    @ObservationIgnored private(set) var draftText = ""
+    private(set) var destinations: [Int] = []
+    private(set) var isSending = false
+    private(set) var isConfiguring = false
+    private(set) var recoveredDraft: Draft?
+    private var chromeState = ChromeState()
+    @ObservationIgnored private(set) var window: WindowState?
+    @ObservationIgnored private var runtimeOwner: AgentSessionCarrierResolver.RuntimeOwner?
+    @ObservationIgnored private var drafts: [UUID: Draft] = [:]
+    @ObservationIgnored private var unassignedDraftID: UUID?
+    @ObservationIgnored let composerUI = AgentComposerUIStore()
+    @ObservationIgnored let statusPillsUI = AgentStatusPillsUIStore()
+    @ObservationIgnored var openInWorkspace: (() -> Void)?
+    private(set) var isOpeningFolder = false
+    private(set) var openedProject: WorkspaceModel?
+    @ObservationIgnored private var folderTask: Task<Void, Never>?
+    @ObservationIgnored private var folderGeneration = UUID()
+    @ObservationIgnored private var navigationTask: Task<Void, Never>?
+    @ObservationIgnored private let coordinator: CommandCenterSendCoordinator
+    @ObservationIgnored private var changes: AnyCancellable?
+    @ObservationIgnored private var safetyTimer: AnyCancellable?
+    @ObservationIgnored private var isActive = false
+    @ObservationIgnored var onCreatedSession: ((CommandCenterSessionRow.ID, CommandCenterConversationModel.Source?) -> Void)?
 
     init(coordinator: CommandCenterSendCoordinator? = nil) {
         let id = UUID()
@@ -90,10 +93,15 @@ final class CommandCenterComposerModel: ObservableObject {
         self.coordinator = coordinator ?? CommandCenterSubmissionHost.coordinator()
     }
 
-    var isUnavailableSession: Bool {
+    private func liveIsUnavailableSession() -> Bool {
         guard case .session = target else { return false }
         guard let runtimeOwner else { return true }
         return !CommandCenterConversationHost.source(for: runtimeOwner).isCurrent()
+    }
+
+    var isUnavailableSession: Bool {
+        _ = chromeState
+        return liveIsUnavailableSession()
     }
 
     var projectID: UUID? {
@@ -103,16 +111,21 @@ final class CommandCenterComposerModel: ObservableObject {
         }
     }
 
-    var chosenWindowID: Int? {
+    private func liveChosenWindowID() -> Int? {
         guard case let .draft(_, id) = target else { return nil }
         return drafts[id]?.windowID
     }
 
+    var chosenWindowID: Int? {
+        _ = chromeState
+        return liveChosenWindowID()
+    }
+
     private func syncPublishedPresentationState() {
         let nextChromeState = ChromeState(
-            hasWorkspaceResources: hasWorkspaceResources,
-            isUnavailableSession: isUnavailableSession,
-            presentationID: presentationID,
+            hasWorkspaceResources: liveHasWorkspaceResources(),
+            isUnavailableSession: liveIsUnavailableSession(),
+            presentationID: props.currentTabID,
             actions: actionIdentity
         )
         if chromeState != nextChromeState {
@@ -137,7 +150,7 @@ final class CommandCenterComposerModel: ObservableObject {
         isActive = true
         // Re-enabling is an explicit user action. Ordinary refresh never follows a new incarnation.
         bindOwner()
-        safetyTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.refresh() }
+        safetyTimer = Timer.publish(every: 3, tolerance: 0.75, on: .main, in: .default).autoconnect().sink { [weak self] _ in self?.refresh() }
         refresh()
     }
 
@@ -245,10 +258,15 @@ final class CommandCenterComposerModel: ObservableObject {
         return presentationID.map(AgentComposerSubject.tab) ?? .draft(UUID())
     }
 
+    private func liveHasWorkspaceResources() -> Bool {
+        guard case let .session(id) = target, let window else { return false }
+        return window.workspaceManager.activeWorkspaceID == id.workspaceID && !liveIsUnavailableSession()
+    }
+
     /// File search and selection resources belong to the presented workspace, not its catalog donor.
     var hasWorkspaceResources: Bool {
-        guard case let .session(id) = target, let window else { return false }
-        return window.workspaceManager.activeWorkspaceID == id.workspaceID && !isUnavailableSession
+        _ = chromeState
+        return liveHasWorkspaceResources()
     }
 
     /// This is only a read-only catalog donor, never a session owner or Send destination.
@@ -481,6 +499,7 @@ final class CommandCenterComposerModel: ObservableObject {
     }
 
     func actions() -> AgentComposerActions {
+        _ = chromeState
         let captured = target
         let identity = actionIdentity
         let localCurrent: () -> Bool = { [weak self] in
