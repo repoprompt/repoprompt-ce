@@ -167,7 +167,7 @@ struct CommandCenterRootView: View {
 }
 
 private struct CommandCenterConversationLoadedBridge: View {
-    @ObservedObject var conversation: CommandCenterConversationModel
+    let conversation: CommandCenterConversationModel
     let composer: CommandCenterComposerModel
 
     var body: some View {
@@ -188,7 +188,7 @@ private struct CommandCenterConversationLoadedBridge: View {
 }
 
 private struct CommandCenterSendingDisabledModifier: ViewModifier {
-    @ObservedObject var composer: CommandCenterComposerModel
+    let composer: CommandCenterComposerModel
 
     func body(content: Content) -> some View {
         content.disabled(composer.isSending)
@@ -197,8 +197,8 @@ private struct CommandCenterSendingDisabledModifier: ViewModifier {
 
 private struct CommandCenterNavigationTitleModifier: ViewModifier {
     let model: CommandCenterReadModel
-    @ObservedObject var conversation: CommandCenterConversationModel
-    @ObservedObject var composer: CommandCenterComposerModel
+    let conversation: CommandCenterConversationModel
+    let composer: CommandCenterComposerModel
     let selected: CommandCenterSessionRow.ID?
 
     private var windowTitle: String {
@@ -216,7 +216,7 @@ private struct CommandCenterNavigationTitleModifier: ViewModifier {
 }
 
 private struct CommandCenterNewSessionToolbarButton: View {
-    @ObservedObject var composer: CommandCenterComposerModel
+    let composer: CommandCenterComposerModel
     let action: () -> Void
 
     var body: some View {
@@ -226,7 +226,7 @@ private struct CommandCenterNewSessionToolbarButton: View {
 }
 
 private struct CommandCenterOpenInWorkspaceToolbarButton: View {
-    @ObservedObject var composer: CommandCenterComposerModel
+    let composer: CommandCenterComposerModel
     let isNavigating: Bool
     let onOpen: (UUID) -> Void
 
@@ -344,7 +344,7 @@ private struct CommandCenterSidebarColumn: View {
 }
 
 private struct CommandCenterDetailNoticesView: View {
-    @ObservedObject var composer: CommandCenterComposerModel
+    let composer: CommandCenterComposerModel
 
     var body: some View {
         Group {
@@ -372,7 +372,7 @@ private struct CommandCenterDetailNoticesView: View {
 }
 
 private struct CommandCenterConversationPane: View {
-    @ObservedObject var conversation: CommandCenterConversationModel
+    let conversation: CommandCenterConversationModel
     let hasSelection: Bool
     let onOpenInWorkspace: (UUID) -> Void
 
@@ -445,7 +445,7 @@ private struct CommandCenterConversationBubbleRow: View, Equatable {
 
 private struct CommandCenterComposerPane: View {
     let model: CommandCenterReadModel
-    @ObservedObject var composer: CommandCenterComposerModel
+    let composer: CommandCenterComposerModel
     let onOpenInWorkspace: (UUID) -> Void
     @State private var editorReset = false
     @State private var composerInset: CGFloat = 0
@@ -494,7 +494,7 @@ private struct CommandCenterComposerPane: View {
 private struct CommandCenterProjectChipView: View {
     @Environment(\.repoPromptFontScalePreset) private var fontScalePreset
     let model: CommandCenterReadModel
-    @ObservedObject var composer: CommandCenterComposerModel
+    let composer: CommandCenterComposerModel
     let onOpenInWorkspace: (UUID) -> Void
 
     var body: some View {
