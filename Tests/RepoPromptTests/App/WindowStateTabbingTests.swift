@@ -1,5 +1,7 @@
 import AppKit
 import Combine
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
 import SwiftUI
@@ -52,8 +54,8 @@ final class WindowStateTabbingTests: XCTestCase {
         let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
         let item = CommandCenterMenuItem(settings: settings, display: display)
         var changes: [String?] = []
-        let observation = item.$title.sink { changes.append($0) }
-        defer { observation.cancel() }
+        item.setTitleChangeHandlerForTesting { changes.append($0) }
+        defer { item.setTitleChangeHandlerForTesting(nil) }
         settings.setMCPAutoStart(!settings.mcpAutoStart(), commit: false)
         await nextMenuTurn()
         XCTAssertEqual(changes, [nil])
@@ -62,6 +64,33 @@ final class WindowStateTabbingTests: XCTestCase {
         settings.setExperimentalCommandCenter(false, commit: false)
         await nextMenuTurn()
         XCTAssertEqual(changes, [nil, display.title("Command Center", for: .showCommandCenter), nil])
+    }
+
+    func testContentViewModelAndNavigationHUDTrackPropertiesIndependently() {
+        let hud = AgentNavigationHUDViewModel()
+        let presentedInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = hud.isPresented
+        } onChange: {
+            presentedInvalidations.withLock { $0 += 1 }
+        }
+        // Typing a query or filtering inside the HUD must not invalidate a shell
+        // observer that only reads `isPresented`.
+        hud.query = "overseer"
+        hud.setRoleFilter(.overseers)
+        XCTAssertEqual(presentedInvalidations.withLock { $0 }, 0)
+
+        let window = WindowState()
+        let contentVM = ContentViewModel(state: window)
+        let approvalInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = contentVM.isMCPApprovalPresentedHere
+        } onChange: {
+            approvalInvalidations.withLock { $0 += 1 }
+        }
+        contentVM.workspaceEntryTab = .setupGuide
+        contentVM.rootRoute = .workspaceEntry
+        XCTAssertEqual(approvalInvalidations.withLock { $0 }, 0)
     }
 
     private func nextMenuTurn() async {

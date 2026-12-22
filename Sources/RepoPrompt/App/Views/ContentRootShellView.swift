@@ -4,10 +4,10 @@ import SwiftUI
 // MARK: - Content Root Shell
 
 struct ContentRootShellView: View {
-    @ObservedObject var viewModel: ContentViewModel
+    @Bindable var viewModel: ContentViewModel
     @Binding var showWorkspaceSwitchOverlay: Bool
     let onWorkspaceApproval: () -> Void
-    @StateObject private var agentNavigationHUD = AgentNavigationHUDViewModel()
+    @State private var agentNavigationHUD = AgentNavigationHUDViewModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var agentNavigationHUDCommands = AgentNavigationHUDCommandDeduplicator()
 

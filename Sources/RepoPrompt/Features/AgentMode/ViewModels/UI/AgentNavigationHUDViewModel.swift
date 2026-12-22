@@ -1,15 +1,17 @@
 import Foundation
+import Observation
 import RepoPromptInstrumentation
 
 @MainActor
-final class AgentNavigationHUDViewModel: ObservableObject {
-    @Published private(set) var isPresented = false
-    @Published private(set) var snapshot = AgentNavigationHUDSnapshot(
+@Observable
+final class AgentNavigationHUDViewModel {
+    private(set) var isPresented = false
+    private(set) var snapshot = AgentNavigationHUDSnapshot(
         mode: .currentWindow,
         title: AgentNavigationHUDMode.currentWindow.title,
         items: []
     )
-    @Published var query = "" {
+    var query = "" {
         didSet {
             guard query != oldValue else { return }
             parsedQuery = AgentSessionSearchQuery.parse(query)
@@ -19,34 +21,34 @@ final class AgentNavigationHUDViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var filteredItems: [AgentNavigationHUDItem] = []
-    @Published private(set) var selectedItemID: String?
-    @Published private(set) var errorMessage: String?
-    @Published private(set) var isRouting = false
-    @Published private(set) var isShowingLimitedResults = false
-    @Published private(set) var showSubagents = false
-    @Published private(set) var roleFilter: AgentNavigationHUDRoleFilter = .all
-    @Published private(set) var isLoadingSnapshot = false
+    private(set) var filteredItems: [AgentNavigationHUDItem] = []
+    private(set) var selectedItemID: String?
+    private(set) var errorMessage: String?
+    private(set) var isRouting = false
+    private(set) var isShowingLimitedResults = false
+    private(set) var showSubagents = false
+    private(set) var roleFilter: AgentNavigationHUDRoleFilter = .all
+    private(set) var isLoadingSnapshot = false
 
     typealias SnapshotLoader = @MainActor (AgentNavigationHUDMode, Bool) -> AgentNavigationHUDSnapshot
-    private var snapshotLoader: SnapshotLoader?
-    private var snapshotTask: Task<Void, Never>?
-    private var snapshotTaskID: UUID?
-    private var hasLoadedSnapshot = false
-    private var parsedQuery = AgentSessionSearchQuery.parse("")
+    @ObservationIgnored private var snapshotLoader: SnapshotLoader?
+    @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+    @ObservationIgnored private var snapshotTaskID: UUID?
+    @ObservationIgnored private var hasLoadedSnapshot = false
+    @ObservationIgnored private var parsedQuery = AgentSessionSearchQuery.parse("")
     private enum SelectionIntent {
         case highlighted
         case displayIndex(Int)
     }
 
     typealias SelectionAction = @MainActor (AgentNavigationHUDItem) async -> Void
-    private var pendingSelection: (intent: SelectionIntent, action: SelectionAction)?
-    private var includesArchivedSearchRows = false
-    private var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    private var searchFieldsMemo: [String: (item: AgentNavigationHUDItem, fields: AgentSessionSearchFields)] = [:]
+    @ObservationIgnored private var pendingSelection: (intent: SelectionIntent, action: SelectionAction)?
+    @ObservationIgnored private var includesArchivedSearchRows = false
+    @ObservationIgnored private var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    @ObservationIgnored private var searchFieldsMemo: [String: (item: AgentNavigationHUDItem, fields: AgentSessionSearchFields)] = [:]
 
     #if DEBUG
-        private(set) var test_searchFieldsMaterializationCount = 0
+        @ObservationIgnored private(set) var test_searchFieldsMaterializationCount = 0
 
         func test_waitForSnapshot() async {
             await snapshotTask?.value

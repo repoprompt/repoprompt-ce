@@ -32,8 +32,19 @@ enum CodexDynamicModelStore {
             object: UserDefaults.standard,
             queue: nil
         ) { _ in
-            invalidateStandardCache()
+            handleStandardDefaultsDidChange()
         }
+    }
+
+    private static func handleStandardDefaultsDidChange() {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard standardCacheValid else { return }
+        let latestData = UserDefaults.standard.data(forKey: storageKey)
+        guard latestData != standardCachedData else { return }
+        standardCacheValid = false
+        standardCachedOptions = nil
+        standardCacheRevisionValue &+= 1
     }
 
     private static func invalidateStandardCache() {

@@ -172,6 +172,13 @@ final class AgentCodexModelRegistryCacheTests: XCTestCase {
         XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), ["cache-probe-one"])
         XCTAssertEqual(CodexDynamicModelStore.standardCacheRevision, revAfterSave)
 
+        // Writing an unrelated UserDefaults key must not invalidate the cached Codex catalog or bump its revision.
+        let unrelatedKey = "CodexDynamicModelStore.UnrelatedProbe.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: unrelatedKey) }
+        UserDefaults.standard.set("unrelated-value", forKey: unrelatedKey)
+        XCTAssertEqual(CodexDynamicModelStore.standardCacheRevision, revAfterSave)
+        XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), ["cache-probe-one"])
+
         let secondRecords = CodexDynamicModelStore.canonicalRecords(from: [
             remoteModel(id: "cache-probe-two", displayName: "Two", isDefault: true)
         ])

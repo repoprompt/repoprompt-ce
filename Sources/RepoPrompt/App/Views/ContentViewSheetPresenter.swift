@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - Content View Sheet Presenter
 
 struct ContentViewSheetPresenter: ViewModifier {
-    @ObservedObject var viewModel: ContentViewModel
+    let viewModel: ContentViewModel
     @Binding var showWorkspaceSetup: Bool
     @Binding var showCreatePresetSheet: Bool
     @Binding var showMCPStatusSheet: Bool

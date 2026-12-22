@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -38,11 +39,28 @@ final class CommandCenterWindowOpener {
 
 /// Keep unrelated settings and shortcut edits out of the Window command group.
 @MainActor
-final class CommandCenterMenuItem: ObservableObject {
+@Observable
+final class CommandCenterMenuItem {
     static let shared = CommandCenterMenuItem(settings: .shared, display: GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay)
-    @Published private(set) var title: String?
-    private var settingsObservation: SettingsSubscription?
-    private var displayObservation: AnyCancellable?
+    private(set) var title: String? {
+        didSet {
+            #if DEBUG
+                titleChangeHandlerForTesting?(title)
+            #endif
+        }
+    }
+
+    @ObservationIgnored private var settingsObservation: SettingsSubscription?
+    @ObservationIgnored private var displayObservation: AnyCancellable?
+
+    #if DEBUG
+        @ObservationIgnored private var titleChangeHandlerForTesting: ((String?) -> Void)?
+
+        func setTitleChangeHandlerForTesting(_ handler: ((String?) -> Void)?) {
+            titleChangeHandlerForTesting = handler
+            handler?(title)
+        }
+    #endif
 
     init(settings: GlobalSettingsStore, display: KeyboardShortcutBindingDisplay) {
         func currentTitle() -> String? {
@@ -64,7 +82,7 @@ final class CommandCenterMenuItem: ObservableObject {
 
 struct WindowMenuCommands: Commands {
     @Environment(\.openWindow) private var openWindow
-    @ObservedObject private var commandCenter = CommandCenterMenuItem.shared
+    private let commandCenter = CommandCenterMenuItem.shared
 
     var body: some Commands {
         CommandGroup(before: .windowList) {

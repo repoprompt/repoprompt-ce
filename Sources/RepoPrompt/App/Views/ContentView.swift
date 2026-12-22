@@ -3,8 +3,23 @@ import SwiftUI
 
 // MARK: - ContentView
 
+/// Non-publishing lifetime container so `ContentView` constructs `ContentViewModel`
+/// once per window identity while `@Observable` handles fine-grained property tracking.
+@MainActor
+private final class ContentViewModelLifetimeOwner: ObservableObject {
+    let viewModel: ContentViewModel
+
+    init(windowState: WindowState) {
+        viewModel = ContentViewModel(state: windowState)
+    }
+}
+
 struct ContentView: View {
-    @StateObject private var viewModel: ContentViewModel
+    @StateObject private var viewModelOwner: ContentViewModelLifetimeOwner
+
+    private var viewModel: ContentViewModel {
+        viewModelOwner.viewModel
+    }
 
     @State private var showWorkspaceSetup = false
 
@@ -23,7 +38,7 @@ struct ContentView: View {
     /// Initialize with a single WindowState,
     /// then build a ContentViewModel from it.
     init(windowState: WindowState) {
-        _viewModel = StateObject(wrappedValue: ContentViewModel(state: windowState))
+        _viewModelOwner = StateObject(wrappedValue: ContentViewModelLifetimeOwner(windowState: windowState))
     }
 
     var body: some View {
