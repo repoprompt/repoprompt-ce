@@ -1964,11 +1964,21 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
 
+        // The root can start before or after the saved tab is restored. Observe both
+        // milestones before switching so neither can be missed while waiting for the other.
+        let rootStarted = XCTestExpectation(description: "Target root started loading")
+        let hydrating = XCTestExpectation(description: "Switch reached the post-compose hydration phase")
+        let phaseObservation = window.workspaceManager.$activeWorkspaceSwitch
+            .first { $0?.targetWorkspaceID == target.id && $0?.phase == .hydratingRoots }
+            .sink { _ in hydrating.fulfill() }
+        defer { phaseObservation.cancel() }
+
         let rootName = fixture.rootURL.lastPathComponent
         let gate = TitleGapGate()
         let store = window.workspaceFileContextStore
         await store.setRootLoadWillStartHandler { path in
-            guard path.hasSuffix(rootName) else { return }
+            guard URL(fileURLWithPath: path).lastPathComponent == rootName else { return }
+            rootStarted.fulfill()
             await gate.hold()
         }
         addTeardownBlock { @MainActor in
@@ -1978,16 +1988,22 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             window.setAgentTitlebarAccessoryVisible(false)
         }
         let switchTask = Task { @MainActor in
-            _ = await window.workspaceManager.switchWorkspace(
+            await window.workspaceManager.switchWorkspace(
                 to: target, saveState: false, reason: "workspaceRestorationTitleTests"
             )
         }
-        await gate.waitUntilHeld()
-        for await activity in window.workspaceManager.$activeWorkspaceSwitch.values
-            where activity?.phase == .hydratingRoots
-        {
-            break
+        guard await XCTWaiter.fulfillment(of: [rootStarted, hydrating], timeout: 15) == .completed else {
+            let phase = window.workspaceManager.activeWorkspaceSwitch?.phase.rawValue ?? "none"
+            XCTFail("Missing target root or post-compose hydration checkpoint. Last switch phase was \(phase).")
+            switchTask.cancel()
+            await gate.release()
+            _ = await switchTask.value
+            return
         }
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceSwitch?.targetWorkspaceID, target.id)
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceSwitch?.phase, .hydratingRoots)
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceID, target.id)
+        XCTAssertNil(window.workspaceInstanceNumber)
         XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
         _ = window.agentModeViewModel.session(for: tab.id)
         window.agentModeViewModel.setAgentModeActive(true)
@@ -2011,7 +2027,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(clipboardWrites, 0)
 
         await gate.release()
-        await switchTask.value
+        let result = await switchTask.value
+        XCTAssertEqual(result, .switched)
         await resolveTitle(window)
         XCTAssertEqual(window.displayedWindowTitle, "\(target.name) — Saved chat")
         XCTAssertEqual(fixture.nsWindow.title, window.displayedWindowTitle)
