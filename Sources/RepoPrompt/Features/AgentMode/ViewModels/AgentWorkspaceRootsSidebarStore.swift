@@ -147,7 +147,7 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
             "Paused for this loaded root. Resume to allow Code Map indexing."
         case .recoveryExhausted:
             if let graphIndexFailure {
-                "Code Map indexing stopped after repeated retries: \(graphIndexFailure.cause.explanation). Retry to resume indexing."
+                "Code Map indexing stopped after repeated retries: \(graphIndexFailure.cause.explanation). It retries automatically; Retry starts it now."
             } else {
                 "Code Map indexing stopped after repeated recovery attempts. Retry to resume indexing."
             }

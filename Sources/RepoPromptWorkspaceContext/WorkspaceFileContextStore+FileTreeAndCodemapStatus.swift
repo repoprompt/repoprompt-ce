@@ -630,7 +630,7 @@ extension WorkspaceFileContextStore {
         guard let state = rootStatesByID[rootID] else { return .unavailable }
         let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
         guard !codemapGenerationIsSuspended(rootEpoch: rootEpoch) else { return .unavailable }
-        codemapGraphIndexRetryExhaustionByRootEpoch.removeValue(forKey: rootEpoch)
+        clearCodemapRetryExhaustion(rootEpoch: rootEpoch)
         codemapGraphIndexBuildRetriesByRootEpoch.removeValue(forKey: rootEpoch)?.task.cancel()
         recordCodemapGraphIndexBuildStoreEvent(
             .prioritizeNow,
@@ -639,7 +639,9 @@ extension WorkspaceFileContextStore {
         )
         if codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted == true {
             // Retry the catalog scan, not the graph: the retained requirement keeps every
-            // admission route fenced until reconciliation actually succeeds.
+            // admission route fenced until reconciliation actually succeeds. The flight waiting on
+            // its slow schedule is replaced, so the scan starts now with a fresh fast budget.
+            codemapRootAuthorityRecoveryFlightsByRootEpoch.removeValue(forKey: rootEpoch)?.task.cancel()
             restartCodemapCatalogRecoveryIfPending(rootEpoch: rootEpoch)
             return codemapRootAuthorityRecoveryFlightsByRootEpoch[rootEpoch] == nil
                 ? .unavailable : .scheduled
@@ -828,7 +830,11 @@ extension WorkspaceFileContextStore {
         let launchPhase = codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase
         let executionReport = codemapGraphIndexExecutionStatesByRootEpoch[rootEpoch]
         let executionState = executionReport?.state
-        let unavailableReason: WorkspaceCodemapRootStatusUnavailableReason? = if codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted == true {
+        let stoppedSetup = codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch]
+        let stoppedRecovery = codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch].flatMap {
+            $0.retryExhausted ? $0 : nil
+        }
+        let unavailableReason: WorkspaceCodemapRootStatusUnavailableReason? = if stoppedRecovery != nil {
             .retryExhausted
         } else if executionState == .retryExhausted {
             .retryExhausted
@@ -840,7 +846,8 @@ extension WorkspaceFileContextStore {
             switch launchPhase {
             case .terminalUnavailable: .sourceRootUnavailable
             case .retryExhausted: .retryExhausted
-            default: nil
+            // A demand can retire the failed launch while its stopped setup still waits to retry.
+            default: stoppedSetup == nil ? nil : .retryExhausted
             }
         }
         let availability: WorkspaceCodemapRootAvailability = if accounting?.revocationReason != nil {
@@ -865,9 +872,12 @@ extension WorkspaceFileContextStore {
         } else {
             .ready
         }
-        let stopFailure = codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted == true
-            ? WorkspaceCodemapGraphIndexFailure(.catalogReconciliationFailed)
-            : executionReport?.failure ?? codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch]?.failure
+        let stopFailure = stoppedRecovery == nil
+            ? executionReport?.failure ?? stoppedSetup?.failure
+            : WorkspaceCodemapGraphIndexFailure(.catalogReconciliationFailed)
+        let nextRetryUptimeNanoseconds = stoppedRecovery?.nextRetryUptimeNanoseconds
+            ?? executionReport?.nextRetryUptimeNanoseconds
+            ?? stoppedSetup?.nextRetryUptimeNanoseconds
         let zeroGeneration = WorkspaceCodemapSelectionGraphContributionGeneration(rawValue: 0)
         return WorkspaceCodemapRootStatusSnapshot(
             rootEpoch: rootEpoch,
@@ -918,7 +928,8 @@ extension WorkspaceFileContextStore {
             unavailableReason: unavailableReason,
             graphIndexBudget: executionState?.budget,
             graphIndexFailure: unavailableReason == .retryExhausted ? stopFailure : nil,
-            graphIndexExclusions: executionReport?.exclusions ?? []
+            graphIndexExclusions: executionReport?.exclusions ?? [],
+            graphIndexNextRetryUptimeNanoseconds: nextRetryUptimeNanoseconds
         )
     }
 

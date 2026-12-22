@@ -626,51 +626,16 @@ extension WorkspaceCodemapBindingEngine {
             let classificationsByPath = Dictionary(
                 uniqueKeysWithValues: classifications.classifications.map { ($0.relativePath, $0) }
             )
-            let authorityCandidates = misses.compactMap { candidate
-                -> (UUID, WorkspaceCodemapSourceAuthorityRequest)? in
-                guard let classification = classificationsByPath[
-                    candidate.identity.standardizedRelativePath
-                ], classificationBinding(
-                    classification,
-                    session: session,
-                    expectedRelativePath: candidate.identity.standardizedRelativePath
-                ) != nil else { return nil }
-                switch classification.outcome {
-                case .oidEligible, .requiresValidatedWorktreeBytes:
-                    break
-                case .securityExcluded, .unsupported, .unavailable:
-                    return nil
-                }
-                let currentPathGeneration = session.pathGenerations[
-                    candidate.identity.standardizedRelativePath
-                ] ?? afterPageRead.ingressGeneration
-                return (
-                    candidate.identity.fileID,
-                    WorkspaceCodemapSourceAuthorityRequest(
-                        candidateRootRelativePath: candidate.identity.standardizedRelativePath,
-                        observedPathGeneration: candidate.pathGeneration,
-                        currentPathGeneration: currentPathGeneration,
-                        observedIngressGeneration: afterPageRead.ingressGeneration,
-                        currentIngressGeneration: session.registration.ingressGeneration
-                    )
-                )
-            }
-            let issuedAuthorities = await capabilityService.makeSourceAuthorities(
-                capability: session.capability,
-                observedRootEpoch: rootEpoch,
-                observedRootAuthority: afterPageRead.rootAuthority,
-                candidates: authorityCandidates.map(\.1)
+            let sourceAuthorities = await graphIndexSourceAuthorities(
+                for: misses,
+                classificationsByPath: classificationsByPath,
+                session: session,
+                job: afterPageRead
             )
             guard !Task.isCancelled,
-                  issuedAuthorities.count == authorityCandidates.count,
+                  let sourceAuthorityByFileID = sourceAuthorities,
                   currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil
             else { return .cancelled }
-            let sourceAuthorityByFileID = Dictionary(uniqueKeysWithValues: zip(
-                authorityCandidates.map(\.0),
-                issuedAuthorities
-            ).compactMap { pair in
-                pair.1.map { (pair.0, $0) }
-            })
             guard updateGraphIndexPhase(jobID: jobID, rootEpoch: rootEpoch, phase: .resolvingArtifacts) else {
                 return .cancelled
             }
@@ -1077,14 +1042,18 @@ extension WorkspaceCodemapBindingEngine {
         if page.supportedCandidateCountThroughPage > job.retryCheckpointCandidateCount {
             job.retryAttempt = 0
             job.lastFailure = nil
+            job.slowRetryAttempt = 0
             job.retryCheckpointCandidateCount = page.supportedCandidateCountThroughPage
         }
+        let resumedAfterStop = job.isSlowRetrying
+        job.isSlowRetrying = false
         job.retry = nil
         if !job.workerRecoveryExhausted {
             job.workerRecoveryCount = 0
         }
         job.checkpoint = makeGraphIndexCheckpoint(job)
         graphIndexJobs[rootEpoch] = job
+        if resumedAfterStop { publishGraphIndexExecutionState(rootEpoch: rootEpoch) }
         #if DEBUG
             recordGraphIndexDebugEvent(
                 kind: .graphIndexCheckpointed,
@@ -1184,6 +1153,58 @@ extension WorkspaceCodemapBindingEngine {
         case .busy:
             return .retry(.init(.hostBusy))
         }
+    }
+
+    /// Issues source authorities for the candidates whose bytes may be read, keyed by file ID.
+    /// Returns nil when the capability service could not answer for the whole batch.
+    func graphIndexSourceAuthorities(
+        for candidates: [WorkspaceCodemapGraphIndexCatalogCandidate],
+        classificationsByPath: [String: GitBlobIdentityClassification],
+        session: Session,
+        job: GraphIndexJob
+    ) async -> [UUID: WorkspaceCodemapSourceAuthorityToken]? {
+        let authorityCandidates = candidates.compactMap { candidate
+            -> (UUID, WorkspaceCodemapSourceAuthorityRequest)? in
+            guard let classification = classificationsByPath[
+                candidate.identity.standardizedRelativePath
+            ], classificationBinding(
+                classification,
+                session: session,
+                expectedRelativePath: candidate.identity.standardizedRelativePath
+            ) != nil else { return nil }
+            switch classification.outcome {
+            case .oidEligible, .requiresValidatedWorktreeBytes:
+                break
+            case .securityExcluded, .unsupported, .unavailable:
+                return nil
+            }
+            let currentPathGeneration = session.pathGenerations[
+                candidate.identity.standardizedRelativePath
+            ] ?? job.ingressGeneration
+            return (
+                candidate.identity.fileID,
+                WorkspaceCodemapSourceAuthorityRequest(
+                    candidateRootRelativePath: candidate.identity.standardizedRelativePath,
+                    observedPathGeneration: candidate.pathGeneration,
+                    currentPathGeneration: currentPathGeneration,
+                    observedIngressGeneration: job.ingressGeneration,
+                    currentIngressGeneration: session.registration.ingressGeneration
+                )
+            )
+        }
+        let issuedAuthorities = await capabilityService.makeSourceAuthorities(
+            capability: session.capability,
+            observedRootEpoch: job.rootEpoch,
+            observedRootAuthority: job.rootAuthority,
+            candidates: authorityCandidates.map(\.1)
+        )
+        guard issuedAuthorities.count == authorityCandidates.count else { return nil }
+        return Dictionary(uniqueKeysWithValues: zip(
+            authorityCandidates.map(\.0),
+            issuedAuthorities
+        ).compactMap { pair in
+            pair.1.map { (pair.0, $0) }
+        })
     }
 
     /// Retrying a page that already published part of itself has to replay the whole page.

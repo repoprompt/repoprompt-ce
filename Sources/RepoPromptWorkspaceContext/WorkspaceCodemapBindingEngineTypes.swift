@@ -524,6 +524,10 @@ extension WorkspaceCodemapBindingEngine {
         var retry: WorkspaceCodemapGraphIndexRetry?
         /// Why the most recent page attempt had to be retried; cleared by durable progress.
         var lastFailure: WorkspaceCodemapGraphIndexFailure?
+        /// Slow retries already made since the last durable progress.
+        var slowRetryAttempt = 0
+        /// True while a slow retry has restarted this stopped job but no page has succeeded yet.
+        var isSlowRetrying = false
         var budget: WorkspaceCodemapGraphIndexBudget?
         var checkpoint: WorkspaceCodemapGraphIndexCheckpoint?
         var workerID: UUID?

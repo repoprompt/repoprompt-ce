@@ -330,6 +330,7 @@ enum MCPCodeStructureRead {
                     total: coverage?.supportedCount ?? 0,
                     reason: indexStopReason,
                     cause: root.executionStop?.failure?.cause.rawValue,
+                    nextRetryMilliseconds: root.executionStop?.nextRetryMilliseconds,
                     attempted: root.executionStop?.budget.map { Int(clamping: $0.attempted) },
                     limit: root.executionStop?.budget.map { Int(clamping: $0.limit) },
                     excluded: root.exclusions.isEmpty ? nil : root.exclusions.map {

@@ -320,26 +320,32 @@ extension WorkspaceFileContextStore {
                 return
             }
             attempt += 1
-            // Bounded retry through the existing graph-index retry policy. Exhaustion retires the
-            // task but not the requirement it ran for: that record is what keeps setup, demand and
-            // every build route from enumerating the retired inventory, and what a later resume
-            // restarts. Only a successful scan, or the unload that ends the epoch, discharges it.
+            // Fast retries first, then the slow schedule from this same flight. The requirement is
+            // reported as stopped meanwhile, but it stays registered: it is what keeps setup, demand
+            // and every build route from enumerating the retired inventory. Only a successful scan,
+            // or the unload that ends the epoch, discharges it.
             guard attempt <= codemapGraphIndexBuildRetryPolicy.maximumRetryCount else {
                 // A superseded scan must not mark its replacement as exhausted.
-                if codemapRootAuthorityRecoveryFlightsByRootEpoch[rootEpoch]?.id == flightID {
-                    codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted = true
-                    logCodemapSetupStop(
-                        rootEpoch: rootEpoch,
-                        failure: .init(.catalogReconciliationFailed),
-                        attempts: attempt
-                    )
+                guard codemapRootAuthorityRecoveryFlightsByRootEpoch[rootEpoch]?.id == flightID else {
+                    continue
                 }
-                finishCodemapRootAuthorityRecovery(
+                let slowAttempt = attempt - codemapGraphIndexBuildRetryPolicy.maximumRetryCount
+                let schedule = codemapGraphIndexBuildRetryPolicy.slowRetry
+                let delay = schedule.delayNanoseconds(forAttempt: slowAttempt)
+                let (deadline, overflow) = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
+                    .addingReportingOverflow(delay)
+                codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted = true
+                codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.nextRetryUptimeNanoseconds =
+                    overflow ? .max : deadline
+                logCodemapSetupStop(
                     rootEpoch: rootEpoch,
-                    flightID: flightID,
-                    didReconcile: false
+                    failure: .init(.catalogReconciliationFailed),
+                    attempts: attempt
                 )
-                return
+                publishCodemapRootStatusesIfChanged()
+                // Cancellation ends the sleep early; the checks at the top of the loop act on it.
+                try? await schedule.sleep(delay)
+                continue
             }
             try? await codemapGraphIndexBuildRetryPolicy.sleep(
                 codemapGraphIndexBuildRetryPolicy.backoffNanoseconds(forAttempt: attempt)
@@ -548,12 +554,12 @@ extension WorkspaceFileContextStore {
         let attempt = launch.retryAttempt + 1
         guard attempt <= codemapGraphIndexBuildRetryPolicy.maximumRetryCount else {
             let exhaustionUptimeNanoseconds = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
-            let exhausted = CodemapGraphIndexRetryExhaustion(
+            armCodemapSlowSetupRetry(
+                rootEpoch: authority.rootEpoch,
                 attempt: attempt,
-                uptimeNanoseconds: exhaustionUptimeNanoseconds,
+                slowRetryAttempt: launch.slowRetryAttempt + 1,
                 failure: failure
             )
-            codemapGraphIndexRetryExhaustionByRootEpoch[authority.rootEpoch] = exhausted
             logCodemapSetupStop(rootEpoch: authority.rootEpoch, failure: failure, attempts: attempt)
             updateCodemapGraphIndexBuildLaunchPhase(
                 .retryExhausted,
@@ -599,6 +605,71 @@ extension WorkspaceFileContextStore {
             .retryScheduled,
             rootEpoch: authority.rootEpoch,
             phase: .transientRetry
+        )
+    }
+
+    /// Records that setup stopped and starts the single timer that will try it again.
+    ///
+    /// - Parameter existingDeadline: the deadline to keep when an armed timer is only being carried
+    ///   over. Restarting its full delay would let frequent demands postpone the retry forever.
+    func armCodemapSlowSetupRetry(
+        rootEpoch: WorkspaceCodemapRootEpoch,
+        attempt: Int,
+        slowRetryAttempt: Int,
+        failure: WorkspaceCodemapGraphIndexFailure,
+        existingDeadline: UInt64? = nil
+    ) {
+        clearCodemapRetryExhaustion(rootEpoch: rootEpoch)
+        let schedule = codemapGraphIndexBuildRetryPolicy.slowRetry
+        let now = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
+        let delay = existingDeadline.map { $0 - min($0, now) }
+            ?? schedule.delayNanoseconds(forAttempt: slowRetryAttempt)
+        let (deadline, overflow) = now.addingReportingOverflow(delay)
+        let id = UUID()
+        let task = Task<Void, Never>(priority: .utility) { [weak self] in
+            do { try await schedule.sleep(delay) } catch { return }
+            await self?.performCodemapSlowSetupRetry(id: id, rootEpoch: rootEpoch)
+        }
+        codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch] = CodemapGraphIndexRetryExhaustion(
+            id: id,
+            attempt: attempt,
+            slowRetryAttempt: slowRetryAttempt,
+            uptimeNanoseconds: now,
+            nextRetryUptimeNanoseconds: overflow ? .max : deadline,
+            failure: failure,
+            slowRetryTask: task
+        )
+    }
+
+    /// Every route that replaces, detaches, pauses or unloads a stopped setup ends its timer here.
+    func clearCodemapRetryExhaustion(rootEpoch: WorkspaceCodemapRootEpoch) {
+        codemapGraphIndexRetryExhaustionByRootEpoch.removeValue(forKey: rootEpoch)?.slowRetryTask.cancel()
+    }
+
+    func performCodemapSlowSetupRetry(id: UUID, rootEpoch: WorkspaceCodemapRootEpoch) async {
+        guard !Task.isCancelled,
+              let stopped = codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch],
+              stopped.id == id,
+              rootStatesByID[rootEpoch.rootID]?.lifetimeID == rootEpoch.rootLifetimeID,
+              !codemapGenerationIsSuspended(rootEpoch: rootEpoch)
+        else { return }
+        // Not cancelled: this is the timer's own task. From here the ordinary launch owns the root.
+        codemapGraphIndexRetryExhaustionByRootEpoch.removeValue(forKey: rootEpoch)
+        if codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase == .retryExhausted {
+            codemapGraphIndexBuildLaunchesByRootEpoch.removeValue(forKey: rootEpoch)
+        }
+        if let setupDisposition = codemapSessionsByRootEpoch[rootEpoch]?.setupDisposition,
+           codemapSetupDispositionIsRetryable(setupDisposition)
+        {
+            _ = detachCodemapSession(rootEpoch: rootEpoch, invalidationCommands: [.catalogAdvanced])
+            await awaitCodemapCleanupFlights(rootIDs: [rootEpoch.rootID])
+        }
+        // Pause, unload or another launch may have won during the await; the schedule call
+        // re-checks all three. The fast budget stays spent, so one failure stops setup again.
+        scheduleCodemapGraphIndexBuildAfterRootReady(
+            rootEpoch: rootEpoch,
+            retryAttempt: codemapGraphIndexBuildRetryPolicy.maximumRetryCount,
+            slowRetryAttempt: stopped.slowRetryAttempt
         )
     }
 
@@ -790,7 +861,21 @@ extension WorkspaceFileContextStore {
                     ownership: .notAcquired
                 )
             }
+            // This demand retires the failed session so the next one can set up afresh, but it does
+            // not rebuild the graph. Keep the stopped root's own timer, or a root that is only ever
+            // read would lose its way back.
+            let stopped = codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch]
             _ = detachCodemapSession(rootEpoch: rootEpoch)
+            if let stopped {
+                armCodemapSlowSetupRetry(
+                    rootEpoch: rootEpoch,
+                    attempt: stopped.attempt,
+                    slowRetryAttempt: stopped.slowRetryAttempt,
+                    failure: stopped.failure,
+                    existingDeadline: stopped.nextRetryUptimeNanoseconds
+                )
+                publishCodemapRootStatusesIfChanged()
+            }
             return .init(result: .unavailable(.busy(retryAfterMilliseconds: nil)), ownership: .notAcquired)
         }
 
@@ -1317,6 +1402,10 @@ extension WorkspaceFileContextStore {
         let snapshot = makeCodemapRootStatusSnapshot(rootEpoch: mapped.rootEpoch)
         let mapped = codemapStructureRoot(mapped, reporting: snapshot.graphIndexExclusions)
         guard snapshot.availability == .unavailable else { return mapped }
+        let nextRetryMilliseconds = snapshot.graphIndexNextRetryUptimeNanoseconds.map { deadline in
+            let now = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
+            return Int(clamping: (deadline - min(deadline, now)) / 1_000_000)
+        }
         let reason: WorkspaceCodemapStructureStopReason
         let message: String
         switch snapshot.unavailableReason {
@@ -1329,7 +1418,10 @@ extension WorkspaceFileContextStore {
         case .retryExhausted:
             reason = .retryExhausted
             let explanation = snapshot.graphIndexFailure.map { ": \($0.cause.explanation)" } ?? ""
-            message = "Code Map indexing stopped after repeated retries\(explanation). Use Code Map Retry to restart; polling cannot restart it."
+            let automaticRetry = nextRetryMilliseconds.map {
+                " It retries automatically in about \(max(1, ($0 + 30000) / 60000)) min."
+            } ?? ""
+            message = "Code Map indexing stopped after repeated retries\(explanation).\(automaticRetry) Use Code Map Retry to restart now; polling cannot restart it."
         default:
             return mapped
         }
@@ -1367,7 +1459,8 @@ extension WorkspaceFileContextStore {
             executionStop: WorkspaceCodemapStructureExecutionStop(
                 reason: reason,
                 budget: snapshot.graphIndexBudget,
-                failure: snapshot.graphIndexFailure
+                failure: snapshot.graphIndexFailure,
+                nextRetryMilliseconds: reason == .retryExhausted ? nextRetryMilliseconds : nil
             ),
             exclusions: mapped.exclusions
         )
@@ -1398,7 +1491,7 @@ extension WorkspaceFileContextStore {
                 retryAfterMilliseconds: nil,
                 attempted: exclusions.excludedFileCount,
                 limit: nil,
-                message: "\(exclusions.summary). Their relationships are missing from this graph."
+                message: "\(exclusions.summary). Their relationships are missing from this graph; they are rechecked automatically."
             )],
             receipt: mapped.receipt,
             executionStop: mapped.executionStop,

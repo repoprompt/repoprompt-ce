@@ -356,7 +356,7 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         XCTAssertTrue(try Self.formattedStructure(dto).contains("does not support Code Maps"))
     }
 
-    func testGraphRetriesExhaustWithoutCheckpointAndOnlyExplicitRetryRestarts() async throws {
+    func testGraphRetriesExhaustWithoutCheckpointAndRoutineSchedulingDoesNotRestart() async throws {
         for failAfterPageAcceptance in [false, true] {
             let workspace = try PlainWorkspaceFixture(name: #function)
             try workspace.write("struct Feature {}\n", to: "Feature.swift")

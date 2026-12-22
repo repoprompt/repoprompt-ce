@@ -118,6 +118,312 @@ final class CodemapIndexStallRecoveryTests: XCTestCase {
         XCTAssertEqual(root.progress.counts.contributedCount, 1)
         XCTAssertEqual(root.progress.counts.terminalExcludedCount, 1)
     }
+
+    // MARK: - Slow retry
+
+    func testStoppedRootRetriesOnceAtEachSlowIntervalAndThenRecovers() async throws {
+        let workspace = try StallWorkspace(name: #function)
+        try workspace.write("struct A { let id: Int }\n", to: "A.swift")
+        let recovered = CodemapLockedValues<Bool>()
+        let harness = try StallHarness(
+            name: #function,
+            test: self,
+            workspace: workspace,
+            failsPages: { recovered.values.isEmpty }
+        )
+        let loaded = try await harness.store.loadRoot(path: workspace.rootURL.path)
+        try await harness.slowRetry.waitForPending(1)
+        let readsWhenStopped = harness.pageReadCount
+        try await harness.waitForStatus(rootID: loaded.id) { $0.graphIndexNextRetryUptimeNanoseconds != nil }
+
+        // Still broken: one page read, then stopped again until the next, longer interval.
+        harness.slowRetry.fire()
+        try await harness.slowRetry.waitForPending(1)
+        XCTAssertEqual(harness.pageReadCount, readsWhenStopped + 1)
+        XCTAssertEqual(harness.slowRetry.requestedMinutes, [1, 2])
+        let stopped = await harness.store.codemapRootStatusSnapshot(rootID: loaded.id)
+        XCTAssertEqual(stopped?.unavailableReason, .retryExhausted)
+
+        recovered.append(true)
+        harness.slowRetry.fire()
+        let root = try await harness.waitForPhase([.complete], rootID: loaded.id)
+        XCTAssertEqual(root.progress.counts.contributedCount, 1)
+        try await harness.waitForStatus(rootID: loaded.id) { $0.availability == .ready }
+        XCTAssertEqual(harness.slowRetry.pendingCount, 0)
+    }
+
+    func testPausingOrUnloadingAStoppedRootLeavesNoTimer() async throws {
+        for unloads in [false, true] {
+            let workspace = try StallWorkspace(name: #function)
+            try workspace.write("struct A { let id: Int }\n", to: "A.swift")
+            let harness = try StallHarness(
+                name: #function, test: self, workspace: workspace, failsPages: { true }
+            )
+            let loaded = try await harness.store.loadRoot(path: workspace.rootURL.path)
+            try await harness.slowRetry.waitForPending(1)
+            let reads = harness.pageReadCount
+
+            if unloads {
+                await harness.store.unloadRoot(id: loaded.id)
+            } else {
+                let result = await harness.store.setCodemapGenerationSuspended(rootID: loaded.id, suspended: true)
+                XCTAssertEqual(result, .changed)
+            }
+            try await harness.slowRetry.waitForPending(0)
+            let engine = try harness.fixture.runtime().bindingEngine()
+            let timers = await engine.graphIndexSlowRetries.count
+            XCTAssertEqual(timers, 0, "unloads=\(unloads)")
+            XCTAssertEqual(harness.pageReadCount, reads, "unloads=\(unloads)")
+        }
+    }
+
+    func testExcludedFileIsRecheckedOnTheSlowScheduleWithoutReindexingTheRoot() async throws {
+        try XCTSkipIf(getuid() == 0, "Permission denial cannot be observed while running as root")
+        let workspace = try StallWorkspace(name: #function)
+        try workspace.write("struct Good { let id: Int }\n", to: "Good.swift")
+        try workspace.write("struct Locked { let id: Int }\n", to: "Locked.swift")
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0), 0)
+        let harness = try StallHarness(name: #function, test: self, workspace: workspace)
+        let loaded = try await harness.store.loadRoot(path: workspace.rootURL.path)
+        try await harness.slowRetry.waitForPending(1)
+        let reads = harness.pageReadCount
+
+        // Still unreadable: it stays excluded and the next recheck is further away.
+        harness.slowRetry.fire()
+        try await harness.slowRetry.waitForPending(1)
+        XCTAssertEqual(harness.slowRetry.requestedMinutes, [1, 2])
+
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0o644), 0)
+        harness.slowRetry.fire()
+        try await harness.waitForStatus(rootID: loaded.id) { $0.graphIndexExclusions.isEmpty }
+        try await harness.waitForDefinition("Locked", rootID: loaded.id)
+        XCTAssertEqual(harness.pageReadCount, reads, "Only the excluded file may be read again")
+        XCTAssertEqual(harness.slowRetry.pendingCount, 0)
+    }
+
+    func testExplicitRetryRechecksExcludedFilesOnACompleteRoot() async throws {
+        try XCTSkipIf(getuid() == 0, "Permission denial cannot be observed while running as root")
+        let workspace = try StallWorkspace(name: #function)
+        try workspace.write("struct Locked { let id: Int }\n", to: "Locked.swift")
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0), 0)
+        let harness = try StallHarness(name: #function, test: self, workspace: workspace)
+        let loaded = try await harness.store.loadRoot(path: workspace.rootURL.path)
+        try await harness.slowRetry.waitForPending(1)
+
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0o644), 0)
+        let retried = await harness.store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+        XCTAssertEqual(retried, .scheduled)
+        try await harness.waitForStatus(rootID: loaded.id) { $0.graphIndexExclusions.isEmpty }
+        try await harness.waitForDefinition("Locked", rootID: loaded.id)
+        XCTAssertEqual(harness.slowRetry.pendingCount, 0, "The scheduled recheck is replaced, not kept")
+
+        let nothingToRetry = await harness.store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+        XCTAssertEqual(nothingToRetry, .alreadyComplete)
+    }
+
+    func testStoppedSetupRetriesOnTheSlowScheduleAndSurvivesAFileRequest() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        let rootURL = try repository.makeRepository(
+            named: "root", files: ["A.swift": "struct A { let id: Int }\n"]
+        )
+        // Git cannot run, so registration keeps failing after eligibility passed.
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let slowRetry = ManualSlowRetry()
+        let store = fixture.makeStore(buildRetryPolicy: .init(
+            maximumRetryCount: 1,
+            initialBackoffNanoseconds: 0,
+            maximumBackoffNanoseconds: 0,
+            nowNanoseconds: { 1 },
+            sleep: { _ in },
+            slowRetry: slowRetry.schedule
+        ))
+        let loaded = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            repository.cleanup()
+        }
+        try await slowRetry.waitForPending(1)
+        XCTAssertEqual(slowRetry.requestedMinutes, [1])
+
+        // Reading a file retires the failed session. The root must keep its way back.
+        let files = await store.files(inRoot: loaded.id)
+        _ = try await store.requestCodemapArtifact(forFileID: XCTUnwrap(files.first).id)
+        try await slowRetry.waitForPending(1)
+        let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        XCTAssertEqual(status?.unavailableReason, .retryExhausted)
+        XCTAssertNotNil(status?.graphIndexNextRetryUptimeNanoseconds)
+
+        // One attempt per interval, then the next interval.
+        slowRetry.fire()
+        try await slowRetry.waitForRequested(minutes: 2)
+        try await slowRetry.waitForPending(1)
+
+        await store.unloadRoot(id: loaded.id)
+        try await slowRetry.waitForPending(0)
+    }
+
+    /// A replaced root directory whose scan keeps failing heals itself once the scan can succeed.
+    func testStoppedCatalogRecoveryRetriesOnTheSlowSchedule() async throws {
+        let workspace = try StallWorkspace(name: #function)
+        try workspace.write("struct Before { let id: Int }\n", to: "A.swift")
+        let harness = try StallHarness(
+            name: #function,
+            test: self,
+            workspace: workspace,
+            makeStore: { fixture, slowRetry in
+                fixture.makeProductionStore(buildRetryPolicy: .init(
+                    maximumRetryCount: 1,
+                    initialBackoffNanoseconds: 0,
+                    maximumBackoffNanoseconds: 0,
+                    nowNanoseconds: { 1 },
+                    sleep: { _ in },
+                    slowRetry: slowRetry.schedule
+                ))
+            }
+        )
+        let store = harness.store
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        try await harness.waitForDefinition("Before", rootID: loaded.id)
+        let committed = try await harness.structure(rootID: loaded.id)
+
+        let maybeService = await store.fileSystemServiceForTesting(rootID: loaded.id)
+        let service = try XCTUnwrap(maybeService)
+        await service.setFolderScanFailureCountForTesting(1000, folder: "")
+        try workspace.replaceRoot(with: "struct After { let id: Int }\n", at: "B.swift")
+        // Revalidating against the replaced directory is what reports the lost authority.
+        _ = await store.revalidateCodemapStructureGraphs(committed)
+
+        try await harness.slowRetry.waitForPending(1)
+        let stopped = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        XCTAssertEqual(stopped?.unavailableReason, .retryExhausted)
+        XCTAssertEqual(stopped?.graphIndexFailure?.cause, .catalogReconciliationFailed)
+        XCTAssertEqual(stopped?.graphIndexNextRetryUptimeNanoseconds, 60_000_000_001)
+
+        await service.setFolderScanFailureCountForTesting(0, folder: "")
+        harness.slowRetry.fire()
+        try await harness.waitForDefinition("After", rootID: loaded.id)
+        try await harness.waitForStatus(rootID: loaded.id) { $0.unavailableReason == nil }
+        XCTAssertEqual(harness.slowRetry.pendingCount, 0)
+    }
+
+    /// A root that is read more often than its retry interval must still get its retry.
+    func testRepeatedFileRequestsDoNotPostponeAStoppedSetupsRetry() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        let rootURL = try repository.makeRepository(
+            named: "root", files: ["A.swift": "struct A { let id: Int }\n"]
+        )
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let slowRetry = ManualSlowRetry()
+        let elapsedSeconds = CodemapLockedValues<Bool>()
+        let store = fixture.makeStore(buildRetryPolicy: .init(
+            maximumRetryCount: 0,
+            initialBackoffNanoseconds: 0,
+            maximumBackoffNanoseconds: 0,
+            nowNanoseconds: { UInt64(elapsedSeconds.values.count) * 1_000_000_000 },
+            sleep: { _ in },
+            slowRetry: slowRetry.schedule
+        ))
+        let loaded = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            repository.cleanup()
+        }
+        try await slowRetry.waitForPending(1)
+        let deadline = await store.codemapRootStatusSnapshot(rootID: loaded.id)?.graphIndexNextRetryUptimeNanoseconds
+        XCTAssertEqual(deadline, 60_000_000_000)
+        let files = await store.files(inRoot: loaded.id)
+        let fileID = try XCTUnwrap(files.first).id
+
+        // Requests alternate between setting up afresh and retiring the failure, so keep asking,
+        // one second apart, until the timer has been carried over twice.
+        try await AsyncTestWait.waitUntil("timer carried over twice", timeout: 30) {
+            guard slowRetry.requestedSeconds.count < 3 else { return true }
+            elapsedSeconds.append(true)
+            _ = await store.requestCodemapArtifact(forFileID: fileID)
+            await store.awaitCodemapCleanupFlights(rootIDs: [loaded.id])
+            return false
+        }
+        let carriedOver = slowRetry.requestedSeconds
+        XCTAssertLessThan(carriedOver[1], 60)
+        XCTAssertLessThan(carriedOver[2], carriedOver[1])
+        let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        XCTAssertEqual(status?.graphIndexNextRetryUptimeNanoseconds, deadline)
+    }
+}
+
+/// A slow-retry schedule whose timers fire only when the test says so.
+final class ManualSlowRetry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [UUID: CheckedContinuation<Void, any Error>] = [:]
+    private var cancelledEarly: Set<UUID> = []
+    private var requested: [UInt64] = []
+
+    var schedule: WorkspaceCodemapSlowRetrySchedule {
+        let production = WorkspaceCodemapSlowRetrySchedule.production
+        return WorkspaceCodemapSlowRetrySchedule(
+            delaysNanoseconds: production.delaysNanoseconds,
+            jitter: { 0 },
+            sleep: { [self] in try await sleep($0) }
+        )
+    }
+
+    var pendingCount: Int {
+        lock.withLock { pending.count }
+    }
+
+    var requestedMinutes: [UInt64] {
+        lock.withLock { requested.map { $0 / 60_000_000_000 } }
+    }
+
+    var requestedSeconds: [UInt64] {
+        lock.withLock { requested.map { $0 / 1_000_000_000 } }
+    }
+
+    func fire() {
+        let continuations = lock.withLock {
+            defer { pending.removeAll() }
+            return Array(pending.values)
+        }
+        for continuation in continuations {
+            continuation.resume()
+        }
+    }
+
+    func waitForPending(_ count: Int) async throws {
+        try await AsyncTestWait.waitUntil("\(count) pending slow retries", timeout: 30) { [self] in
+            pendingCount == count
+        }
+    }
+
+    func waitForRequested(minutes: UInt64) async throws {
+        try await AsyncTestWait.waitUntil("a \(minutes) minute slow retry", timeout: 30) { [self] in
+            requestedMinutes.contains(minutes)
+        }
+    }
+
+    private func sleep(_ nanoseconds: UInt64) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let isCancelled = lock.withLock {
+                    requested.append(nanoseconds)
+                    if cancelledEarly.remove(id) != nil { return true }
+                    pending[id] = continuation
+                    return false
+                }
+                if isCancelled { continuation.resume(throwing: CancellationError()) }
+            }
+        } onCancel: {
+            let continuation = lock.withLock {
+                let continuation = pending.removeValue(forKey: id)
+                if continuation == nil { cancelledEarly.insert(id) }
+                return continuation
+            }
+            continuation?.resume(throwing: CancellationError())
+        }
+    }
 }
 
 /// One plain, non-Git root on disk.
@@ -141,6 +447,17 @@ final class StallWorkspace: Sendable {
         try contents.write(to: url(relativePath), atomically: true, encoding: .utf8)
     }
 
+    /// Puts a different physical directory at the loaded path, which is a real binding change.
+    func replaceRoot(with contents: String, at relativePath: String) throws {
+        let replacement = sandbox.appendingPathComponent("replacement", isDirectory: true)
+        try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: true)
+        try contents.write(
+            to: replacement.appendingPathComponent(relativePath), atomically: true, encoding: .utf8
+        )
+        try FileManager.default.moveItem(at: rootURL, to: sandbox.appendingPathComponent("retired"))
+        try FileManager.default.moveItem(at: replacement, to: rootURL)
+    }
+
     func cleanup() {
         try? FileManager.default.removeItem(at: sandbox)
     }
@@ -150,7 +467,13 @@ final class StallWorkspace: Sendable {
 final class StallHarness: Sendable {
     let fixture: CodemapStoreFixture
     let store: WorkspaceFileContextStore
+    let slowRetry = ManualSlowRetry()
     private let events: CodemapLockedValues<WorkspaceCodemapBindingEngineHookEvent>
+    private let pageReads: CodemapLockedValues<Bool>
+
+    var pageReadCount: Int {
+        pageReads.values.count
+    }
 
     var retryAttempts: [UInt64] {
         events.values.compactMap {
@@ -163,10 +486,16 @@ final class StallHarness: Sendable {
         test: XCTestCase,
         workspace: StallWorkspace,
         beforePageRead: @escaping @Sendable () -> Void = {},
-        afterSourceFingerprint: @escaping @Sendable () async -> Void = {}
+        failsPages: @escaping @Sendable () -> Bool = { false },
+        afterSourceFingerprint: @escaping @Sendable () async -> Void = {},
+        makeStore: (CodemapStoreFixture, ManualSlowRetry) -> WorkspaceFileContextStore = { fixture, _ in
+            fixture.makeProductionStore()
+        }
     ) throws {
         let events = CodemapLockedValues<WorkspaceCodemapBindingEngineHookEvent>()
         self.events = events
+        let pageReads = CodemapLockedValues<Bool>()
+        self.pageReads = pageReads
         let fixture = try CodemapStoreFixture(
             name: name,
             capabilityHooks: .init(afterSourcePathFingerprintCapture: afterSourceFingerprint),
@@ -180,6 +509,8 @@ final class StallHarness: Sendable {
                 WorkspaceCodemapBindingCatalogClient(
                     client.resolveManifestBinding,
                     readGraphIndexCatalogPage: { request in
+                        pageReads.append(true)
+                        if failsPages() { return .unavailable(.catalogUnavailable) }
                         let page = await client.readGraphIndexCatalogPage(request)
                         beforePageRead()
                         return page
@@ -189,10 +520,11 @@ final class StallHarness: Sendable {
                     reportRootAuthorityInvalidated: client.reportRootAuthorityInvalidated
                 )
             },
+            slowRetrySchedule: slowRetry.schedule,
             forbidCodeMapGitProcesses: true
         )
         self.fixture = fixture
-        let store = fixture.makeProductionStore()
+        let store = makeStore(fixture, slowRetry)
         self.store = store
         test.addTeardownBlock {
             for root in await store.codemapRootEpochs().keys {
@@ -200,6 +532,27 @@ final class StallHarness: Sendable {
             }
             await fixture.shutdown()
             workspace.cleanup()
+        }
+    }
+
+    func waitForStatus(
+        rootID: UUID,
+        _ matches: @escaping @Sendable (WorkspaceCodemapRootStatusSnapshot) -> Bool
+    ) async throws {
+        try await AsyncTestWait.waitUntil("root status matches", timeout: 30) { [store] in
+            await store.codemapRootStatusSnapshot(rootID: rootID).map(matches) ?? false
+        }
+    }
+
+    func waitForDefinition(_ name: String, rootID: UUID) async throws {
+        let engine = try fixture.runtime().bindingEngine()
+        let epochs = await store.codemapRootEpochs()
+        let rootEpoch = try XCTUnwrap(epochs[rootID])
+        try await AsyncTestWait.waitUntil("graph defines \(name)", timeout: 30) {
+            guard let graph = await engine.selectionGraph(rootEpoch: rootEpoch),
+                  case let .ready(snapshot) = await graph.latestSnapshot()
+            else { return false }
+            return snapshot.snapshot.definitionPostings[name]?.isEmpty == false
         }
     }
 

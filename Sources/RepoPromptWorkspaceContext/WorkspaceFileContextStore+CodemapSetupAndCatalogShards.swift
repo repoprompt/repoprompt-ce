@@ -774,6 +774,14 @@ extension WorkspaceFileContextStore {
                 codemapSessionsByRootEpoch[authority.rootEpoch] = session
             }
             startCodemapGraphStatusObserver(authority: authority, engine: engine)
+            // A demand can complete the setup that a stopped launch gave up on. Nothing else would
+            // rebuild the graph until the slow timer fired, so start it from the ready session now.
+            if codemapGraphIndexRetryExhaustionByRootEpoch[authority.rootEpoch] != nil {
+                if codemapGraphIndexBuildLaunchesByRootEpoch[authority.rootEpoch]?.phase == .retryExhausted {
+                    codemapGraphIndexBuildLaunchesByRootEpoch.removeValue(forKey: authority.rootEpoch)
+                }
+                scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: authority.rootEpoch)
+            }
         }
         return disposition
     }

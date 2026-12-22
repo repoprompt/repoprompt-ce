@@ -448,9 +448,16 @@ package enum ToolResultDTOs {
             package var reason: String?
             /// The specific fault behind `reason`, when indexing stopped after retries.
             package var cause: String?
+            /// When a stopped root is next tried automatically.
+            package var nextRetryMilliseconds: Int?
             package var attempted: Int?
             package var limit: Int?
             package var excluded: [ExcludedFilesDTO]?
+
+            private enum CodingKeys: String, CodingKey {
+                case state, indexed, total, reason, cause, attempted, limit, excluded
+                case nextRetryMilliseconds = "next_retry_ms"
+            }
 
             package init(
                 state: IndexState,
@@ -458,6 +465,7 @@ package enum ToolResultDTOs {
                 total: UInt64,
                 reason: String? = nil,
                 cause: String? = nil,
+                nextRetryMilliseconds: Int? = nil,
                 attempted: Int? = nil,
                 limit: Int? = nil,
                 excluded: [ExcludedFilesDTO]? = nil
@@ -468,6 +476,7 @@ package enum ToolResultDTOs {
                 self.total = total
                 self.reason = reason
                 self.cause = cause
+                self.nextRetryMilliseconds = nextRetryMilliseconds
                 self.attempted = attempted
                 self.limit = limit
             }

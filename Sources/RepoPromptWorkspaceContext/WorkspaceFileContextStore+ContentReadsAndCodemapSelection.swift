@@ -1276,7 +1276,8 @@ package extension WorkspaceFileContextStore {
     /// integration-route, manifest, CAS, source, and graph work all begin in the task body.
     internal func scheduleCodemapGraphIndexBuildAfterRootReady(
         rootEpoch: WorkspaceCodemapRootEpoch,
-        retryAttempt: Int = 0
+        retryAttempt: Int = 0,
+        slowRetryAttempt: Int = 0
     ) {
         #if DEBUG
             guard codemapGraphIndexBuildLaunchPolicyForTesting == .enabled else { return }
@@ -1302,11 +1303,12 @@ package extension WorkspaceFileContextStore {
 
         let launchID = UUID()
         let createdUptimeNanoseconds = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
-        codemapGraphIndexRetryExhaustionByRootEpoch.removeValue(forKey: rootEpoch)
+        clearCodemapRetryExhaustion(rootEpoch: rootEpoch)
         codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch] = CodemapGraphIndexBuildLaunch(
             id: launchID,
             authority: authority,
             retryAttempt: retryAttempt,
+            slowRetryAttempt: slowRetryAttempt,
             phase: .eligibilityQueued,
             task: nil,
             createdUptimeNanoseconds: createdUptimeNanoseconds,

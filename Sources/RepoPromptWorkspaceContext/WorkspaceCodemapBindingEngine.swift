@@ -59,6 +59,8 @@ package actor WorkspaceCodemapBindingEngine {
     var graphIndexWatchdogTasks: [UUID: Task<Void, Never>] = [:]
     /// File faults outlive one job, so an unrelated edit does not make a bad file cost its retries again.
     var graphIndexFileFaults: [WorkspaceCodemapRootEpoch: [UUID: GraphIndexFileFaultRecord]] = [:]
+    var graphIndexSlowRetries: [WorkspaceCodemapRootEpoch: GraphIndexSlowRetry] = [:]
+    let slowRetrySchedule: WorkspaceCodemapSlowRetrySchedule
     var graphIndexExecutionContinuations: [
         UUID: (
             rootEpoch: WorkspaceCodemapRootEpoch,
@@ -147,6 +149,7 @@ package actor WorkspaceCodemapBindingEngine {
         hooks: WorkspaceCodemapBindingEngineHooks = .none,
         graphPullPause: WorkspaceCodemapGraphPullPause = .production,
         manifestWriterRetryWaiter: WorkspaceCodemapManifestWriterRetryWaiter = .production,
+        slowRetrySchedule: WorkspaceCodemapSlowRetrySchedule = .production,
         globalCodeMapsDisabled: @escaping @Sendable () async -> Bool = { false },
         initialQueueOrdinal: UInt64 = 1,
         initialAdmissionOrdinal: UInt64 = 1,
@@ -170,6 +173,7 @@ package actor WorkspaceCodemapBindingEngine {
         self.hooks = hooks
         self.graphPullPause = graphPullPause
         self.manifestWriterRetryWaiter = manifestWriterRetryWaiter
+        self.slowRetrySchedule = slowRetrySchedule
         self.globalCodeMapsDisabled = globalCodeMapsDisabled
         nextQueueOrdinal = max(1, initialQueueOrdinal)
         nextAdmissionOrdinal = max(1, initialAdmissionOrdinal)
@@ -845,7 +849,9 @@ package actor WorkspaceCodemapBindingEngine {
         }
         switch job.phase {
         case .complete:
-            return .alreadyComplete
+            guard !graphIndexExclusions(rootEpoch: rootEpoch).isEmpty else { return .alreadyComplete }
+            recheckGraphIndexExclusionsNow(job)
+            return .scheduled
         case .cancelled, .superseded, .retryExhausted:
             // The whole root is indexed again, so every excluded file gets a fresh start with it.
             graphIndexFileFaults.removeValue(forKey: rootEpoch)
@@ -873,6 +879,8 @@ package actor WorkspaceCodemapBindingEngine {
         job.retryAttempt = 0
         job.retry = nil
         job.lastFailure = nil
+        job.isSlowRetrying = false
+        job.slowRetryAttempt = 0
         graphIndexJobs[rootEpoch] = job
         publishGraphIndexExecutionState(rootEpoch: rootEpoch)
         #if DEBUG
@@ -1379,10 +1387,10 @@ package actor WorkspaceCodemapBindingEngine {
         rootEpoch: WorkspaceCodemapRootEpoch
     ) -> WorkspaceCodemapGraphIndexExecutionState {
         guard let job = graphIndexJobs[rootEpoch] else { return .available }
-        if job.phase == .retryExhausted { return .retryExhausted }
         if job.phase == .budgetLimited, let budget = job.budget {
             return .budgetLimited(budget)
         }
+        if job.phase == .retryExhausted || job.isSlowRetrying { return .retryExhausted }
         return job.workerRecoveryExhausted ? .exhausted : .available
     }
 
@@ -1393,7 +1401,8 @@ package actor WorkspaceCodemapBindingEngine {
         return WorkspaceCodemapGraphIndexExecutionReport(
             state: state,
             failure: state == .retryExhausted ? graphIndexJobs[rootEpoch]?.lastFailure : nil,
-            exclusions: graphIndexExclusions(rootEpoch: rootEpoch)
+            exclusions: graphIndexExclusions(rootEpoch: rootEpoch),
+            nextRetryUptimeNanoseconds: graphIndexSlowRetries[rootEpoch]?.nextUptimeNanoseconds
         )
     }
 

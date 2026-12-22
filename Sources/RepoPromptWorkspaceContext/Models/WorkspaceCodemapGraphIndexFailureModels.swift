@@ -171,4 +171,6 @@ struct WorkspaceCodemapGraphIndexExecutionReport: Hashable {
     let state: WorkspaceCodemapGraphIndexExecutionState
     var failure: WorkspaceCodemapGraphIndexFailure?
     var exclusions: [WorkspaceCodemapGraphIndexExclusion] = []
+    /// When a stopped root, or its excluded files, will next be tried automatically.
+    var nextRetryUptimeNanoseconds: UInt64?
 }

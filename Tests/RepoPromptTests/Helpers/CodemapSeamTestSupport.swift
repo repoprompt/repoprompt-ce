@@ -73,6 +73,7 @@ final class CodemapStoreFixture: @unchecked Sendable {
         manifestStoreHooks: any CodeMapRootManifestStoreHooks = DefaultCodeMapRootManifestStoreHooks(),
         globalCodeMapsDisabled: @escaping @Sendable () async -> Bool = { false },
         graphPullPause: WorkspaceCodemapGraphPullPause = .production,
+        slowRetrySchedule: WorkspaceCodemapSlowRetrySchedule = .production,
         overlay: WorkspaceCodemapLiveOverlay = WorkspaceCodemapLiveOverlay(),
         forbidCodeMapGitProcesses: Bool = false,
         beforeArtifactBuild: @escaping @Sendable (String) async -> Void = { _ in }
@@ -157,6 +158,7 @@ final class CodemapStoreFixture: @unchecked Sendable {
                         policy: enginePolicy,
                         hooks: engineHooks,
                         graphPullPause: graphPullPause,
+                        slowRetrySchedule: slowRetrySchedule,
                         globalCodeMapsDisabled: globalCodeMapsDisabled
                     )
                 }
@@ -202,6 +204,7 @@ final class CodemapStoreFixture: @unchecked Sendable {
     /// fixture's instrumented Git service with the engine's Code Map collaborators.
     func makeProductionStore(
         nonGitCodeMapsEnabled: Bool = true,
+        buildRetryPolicy: WorkspaceFileContextStore.CodemapGraphIndexBuildRetryPolicy = .production,
         pausePolicy: WorkspaceCodemapRootPausePolicy? = nil
     ) -> WorkspaceFileContextStore {
         let runtimeProvider = runtimeProvider
@@ -209,6 +212,7 @@ final class CodemapStoreFixture: @unchecked Sendable {
             codemapRuntimeProvider: { try runtimeProvider.runtime() },
             codemapLocalGitClassificationProbe: .production,
             codemapGitEligibilityProbe: .production(gitService: codeMapGitService),
+            codemapGraphIndexBuildRetryPolicy: buildRetryPolicy,
             nonGitCodeMapsEnabled: nonGitCodeMapsEnabled,
             codemapRootPausePolicy: pausePolicy ?? self.pausePolicy
         )

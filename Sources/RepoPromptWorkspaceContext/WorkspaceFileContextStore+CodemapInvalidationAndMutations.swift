@@ -520,7 +520,7 @@ extension WorkspaceFileContextStore {
     func cancelCodemapGraphIndexBuildLaunchForInvalidation(
         rootEpoch: WorkspaceCodemapRootEpoch
     ) -> Task<Void, Never>? {
-        codemapGraphIndexRetryExhaustionByRootEpoch.removeValue(forKey: rootEpoch)
+        clearCodemapRetryExhaustion(rootEpoch: rootEpoch)
         codemapGraphIndexBuildRetriesByRootEpoch.removeValue(forKey: rootEpoch)?.task.cancel()
         guard let launch = codemapGraphIndexBuildLaunchesByRootEpoch.removeValue(
             forKey: rootEpoch
@@ -540,7 +540,7 @@ extension WorkspaceFileContextStore {
         graphInvalidationReason: WorkspaceCodemapGraphRevocationReason =
             .rootAuthorityChanged
     ) -> CodemapCleanupFlight? {
-        codemapGraphIndexRetryExhaustionByRootEpoch.removeValue(forKey: rootEpoch)
+        clearCodemapRetryExhaustion(rootEpoch: rootEpoch)
         let launch = codemapGraphIndexBuildLaunchesByRootEpoch.removeValue(forKey: rootEpoch)
         launch?.task?.cancel()
         if launch != nil {

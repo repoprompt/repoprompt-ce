@@ -134,6 +134,7 @@ package struct WorkspaceCodemapStructureExecutionStop: Hashable {
     package let reason: WorkspaceCodemapStructureStopReason
     package let budget: WorkspaceCodemapGraphIndexBudget?
     package var failure: WorkspaceCodemapGraphIndexFailure?
+    package var nextRetryMilliseconds: Int?
 }
 
 package struct WorkspaceCodemapStructureRootResult: Hashable {

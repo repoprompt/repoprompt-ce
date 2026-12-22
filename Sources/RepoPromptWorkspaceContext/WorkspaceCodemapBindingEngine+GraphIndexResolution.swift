@@ -794,8 +794,21 @@ extension WorkspaceCodemapBindingEngine {
             rootEpoch: rootEpoch
         )
 
+        await publishGraphIndexMarkerReadiness(
+            entries,
+            unavailableFileIDs: markerReadinessUnavailableFileIDs,
+            rootEpoch: rootEpoch
+        )
+        return .accepted(progress)
+    }
+
+    func publishGraphIndexMarkerReadiness(
+        _ entries: [WorkspaceCodemapGraphIndexEntry],
+        unavailableFileIDs: Set<UUID> = [],
+        rootEpoch: WorkspaceCodemapRootEpoch
+    ) async {
         let changes = entries.map { entry in
-            let state: WorkspaceCodemapMarkerReadinessState = if markerReadinessUnavailableFileIDs
+            let state: WorkspaceCodemapMarkerReadinessState = if unavailableFileIDs
                 .contains(entry.identity.fileID)
             {
                 .unavailable
@@ -819,7 +832,6 @@ extension WorkspaceCodemapBindingEngine {
                 WorkspaceCodemapMarkerReadinessUpdate(rootEpoch: rootEpoch, changes: changes)
             )
         }
-        return .accepted(progress)
     }
 
     /// Waits for bounded graph-index retry eligibility while preserving the overlay as the
@@ -835,6 +847,7 @@ extension WorkspaceCodemapBindingEngine {
         job.lastFailure = failure
         guard job.retryAttempt < policy.maximumGraphIndexConsecutiveRetryCount else {
             job.phase = .retryExhausted
+            job.isSlowRetrying = false
             job.phaseEnteredUptimeNanoseconds = uptimeNanoseconds()
             job.progress = graphIndexProgress(job.progress, phase: .retryExhausted)
             job.retry = nil
@@ -1442,6 +1455,9 @@ extension WorkspaceCodemapBindingEngine {
 
     func supersedeGraphIndexJob(jobID: UUID, rootEpoch: WorkspaceCodemapRootEpoch) {
         guard var job = graphIndexJobs[rootEpoch], job.id == jobID else { return }
+        let wasSlowRetrying = job.isSlowRetrying
+        job.isSlowRetrying = false
+        defer { if wasSlowRetrying { publishGraphIndexExecutionState(rootEpoch: rootEpoch) } }
         job.phase = .superseded
         job.phaseEnteredUptimeNanoseconds = uptimeNanoseconds()
         job.progress = graphIndexProgress(job.progress, phase: .superseded)
@@ -1672,6 +1688,7 @@ extension WorkspaceCodemapBindingEngine {
                 recoveryReason: watchdogRecoveryWasReserved ? nil : recoveryReason
             )
         }
+        armGraphIndexSlowRetryIfNeeded(jobID: jobID, rootEpoch: rootEpoch)
         scheduleQueuedRequests()
         scheduleGraphIndexAdmissions()
     }
@@ -1729,6 +1746,7 @@ extension WorkspaceCodemapBindingEngine {
         terminalPhase: WorkspaceCodemapGraphIndexPhase,
         cancelRunning: Bool = false
     ) -> Task<Void, Never>? {
+        cancelGraphIndexSlowRetry(rootEpoch: rootEpoch)
         guard var job = graphIndexJobs.removeValue(forKey: rootEpoch) else { return nil }
         publishGraphIndexExecutionState(rootEpoch: rootEpoch)
         discardGraphIndexManifestStages(&job)

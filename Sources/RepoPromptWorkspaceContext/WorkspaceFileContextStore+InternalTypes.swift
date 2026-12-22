@@ -168,6 +168,8 @@ extension WorkspaceFileContextStore {
         let maximumBackoffNanoseconds: UInt64
         let nowNanoseconds: @Sendable () -> UInt64
         let sleep: @Sendable (UInt64) async throws -> Void
+        /// Takes over once `maximumRetryCount` fast retries have failed.
+        var slowRetry: WorkspaceCodemapSlowRetrySchedule = .production
 
         package static let production = Self(
             maximumRetryCount: 3,
@@ -299,16 +301,26 @@ extension WorkspaceFileContextStore {
         let id: UUID
         let authority: CodemapRootAuthority
         let retryAttempt: Int
+        /// Slow retries already made for this setup; zero while fast retries are still running.
+        let slowRetryAttempt: Int
         var phase: WorkspaceCodemapGraphIndexLaunchPhase
         var task: Task<Void, Never>?
         let createdUptimeNanoseconds: UInt64
         var phaseEnteredUptimeNanoseconds: UInt64
     }
 
+    /// A setup that ran out of fast retries, together with the timer that will try it again.
+    ///
+    /// The timer is not kept with the fast retries: artifact demands answer "busy" while one of
+    /// those is pending, which is right for two seconds and wrong for half an hour.
     struct CodemapGraphIndexRetryExhaustion {
+        let id: UUID
         let attempt: Int
+        let slowRetryAttempt: Int
         let uptimeNanoseconds: UInt64
+        let nextRetryUptimeNanoseconds: UInt64
         let failure: WorkspaceCodemapGraphIndexFailure
+        let slowRetryTask: Task<Void, Never>
     }
 
     struct CodemapGraphIndexBuildRetry {
@@ -360,6 +372,7 @@ extension WorkspaceFileContextStore {
     struct CodemapCatalogRecoveryRequirement {
         let authority: CodemapRootAuthority
         var retryExhausted = false
+        var nextRetryUptimeNanoseconds: UInt64?
     }
 
     /// UI-status lower bound for coverage that remains valid while a path-level
