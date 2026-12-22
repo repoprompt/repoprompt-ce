@@ -43,12 +43,11 @@ final class KeyboardShortcutBindingDisplay {
         }
     }
 
-    private func refreshEnabledState() {
+    private func refreshEnabledState(labelsChanged: Bool = false) {
         let enabled = GlobalSettingsStore.shared.enableKeyboardShortcuts()
-        if shortcutsEnabled != enabled {
-            shortcutsEnabled = enabled
-            changes.send(())
-        }
+        let enabledChanged = shortcutsEnabled != enabled
+        if enabledChanged { shortcutsEnabled = enabled }
+        if labelsChanged || enabledChanged { changes.send(()) }
     }
 
     private func refreshIfShortcutDefaultsChanged() {
@@ -74,19 +73,9 @@ final class KeyboardShortcutBindingDisplay {
             return (name, KeyboardShortcuts.getShortcut(for: name)?.description ?? "")
         })
         cachedRawValues = updatedRaw
-        var didChange = false
-        if labels != updated {
-            labels = updated
-            didChange = true
-        }
-        let enabled = GlobalSettingsStore.shared.enableKeyboardShortcuts()
-        if shortcutsEnabled != enabled {
-            shortcutsEnabled = enabled
-            didChange = true
-        }
-        if didChange {
-            changes.send(())
-        }
+        let labelsChanged = labels != updated
+        if labelsChanged { labels = updated }
+        refreshEnabledState(labelsChanged: labelsChanged)
     }
 
     /// Hint text for a view-dispatched binding: empty when cleared or when shortcuts are off.

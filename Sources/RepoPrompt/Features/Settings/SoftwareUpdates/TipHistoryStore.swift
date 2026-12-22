@@ -129,7 +129,7 @@ final class TipHistoryStore: ObservableObject {
     private var ownedTasks: [UUID: Task<Void, Never>] = [:]
     private var attempt: Attempt?
     private var shuttingDown = false
-    private var subscriptions: Set<AnyCancellable> = []
+    private var availabilityRefresh: Task<Void, Never>?
 
     private struct Attempt {
         let id: UUID
@@ -202,15 +202,26 @@ final class TipHistoryStore: ObservableObject {
             latestNoticeProvider: { manager.availableUpdate },
             automaticChecksProvider: { manager.automaticallyChecksForUpdates }
         )
-        var lastChannel = manager.updateChannel
-        manager.observeStateChanges { [weak self] channel in
-            guard let self else { return }
-            if channel != lastChannel {
-                lastChannel = channel
-                channelDidChange(channel)
-            }
+    }
+
+    /// Only a change to the Tip notice or installation context affects existing rows.
+    /// Read the final values after Sparkle finishes applying a burst of changes.
+    @discardableResult
+    func scheduleAvailabilityRefresh() -> Task<Void, Never>? {
+        guard !shuttingDown, channelProvider() == .tip else { return nil }
+        if let availabilityRefresh { return availabilityRefresh }
+        let task = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            availabilityRefresh = nil
             contextDidChange()
-        }.store(in: &subscriptions)
+        }
+        availabilityRefresh = task
+        return task
+    }
+
+    private func cancelAvailabilityRefresh() {
+        availabilityRefresh?.cancel()
+        availabilityRefresh = nil
     }
 
     func loadIfNeeded() {
@@ -541,9 +552,12 @@ final class TipHistoryStore: ObservableObject {
         return build > head.build
     }
 
-    private func availability(_ entry: TipHistoryEntry) -> TipHistoryAvailability {
-        let covered = (entries.filter { knownBarriers[$0.tag] == nil } + Array(knownBarriers.values)).sorted { $0.build > $1.build }
-        var value = TipHistoryCompatibility.evaluate(entry, in: covered, context: context)
+    private var coveredEntries: [TipHistoryEntry] {
+        (entries.filter { knownBarriers[$0.tag] == nil } + Array(knownBarriers.values)).sorted { $0.build > $1.build }
+    }
+
+    private func availability(_ entry: TipHistoryEntry, covered: [TipHistoryEntry]? = nil) -> TipHistoryAvailability {
+        var value = TipHistoryCompatibility.evaluate(entry, in: covered ?? coveredEntries, context: context)
         if entry.origin == .githubRelease, case let .available(.older, cautions) = value,
            !cautions.contains(.barrierUnknownInstalledOutsideHistory)
         {
@@ -555,8 +569,9 @@ final class TipHistoryStore: ObservableObject {
         return value
     }
 
-    private func makeRow(_ entry: TipHistoryEntry) -> TipHistoryRow {
-        TipHistoryRow(entry: entry, availability: availability(entry))
+    private func rebuildRows() {
+        let covered = coveredEntries
+        rows = entries.map { TipHistoryRow(entry: $0, availability: availability($0, covered: covered)) }
     }
 
     private func revalidateMissingAssets(in verifiedEntries: [TipHistoryEntry]) {
@@ -585,17 +600,20 @@ final class TipHistoryStore: ObservableObject {
     }
 
     func contextDidChange() {
+        cancelAvailabilityRefresh()
         context = contextProvider()
         for entry in entries where entry.origin != .githubRelease && (entry.downgradeBarrier || entry.metadataProblem != nil) {
             knownBarriers[entry.tag] = entry
         }
-        rows = entries.map { TipHistoryRow(entry: $0, availability: availability($0)) }
+        rebuildRows()
         if let attempt, !attempt.committed, !attemptIsAdmitted(attempt) { cancelDownload() }
     }
 
     func channelDidChange(_ channel: UpdateChannel) {
+        cancelAvailabilityRefresh()
         cancelLoad()
-        guard channel != .tip else { contextDidChange()
+        guard channel != .tip else {
+            contextDidChange()
             return
         }
         entries = []
@@ -707,7 +725,7 @@ final class TipHistoryStore: ObservableObject {
                     if failure.httpStatus == 404 || failure.httpStatus == 410 {
                         missingAssets[tag] = token.entry
                         missingAssetsAwaitingRevalidation.remove(tag)
-                        rows = entries.map(makeRow)
+                        rebuildRows()
                     }
                     downloadState = .failed(tag: tag, failure.reason)
                 } else {
@@ -777,6 +795,7 @@ final class TipHistoryStore: ObservableObject {
 
     func shutdown() async {
         shuttingDown = true
+        cancelAvailabilityRefresh()
         confirmationEntry = nil
         cancelLoad()
         cancelDownload()

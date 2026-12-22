@@ -1799,6 +1799,40 @@ final class TipHistoryStoreTests: XCTestCase {
         await store.shutdown()
     }
 
+    func testUpdaterAvailabilityRefreshCoalescesAndCannotCrossChannelOrShutdown() async throws {
+        let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
+        try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
+        var publications = 0
+        let subscription = store.$rows.dropFirst().sink { _ in publications += 1 }
+        defer { subscription.cancel() }
+        let first = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        notice = AvailableUpdateNotice(channel: .tip, version: "1", buildNumber: "7", shortCommitSHA: nil, date: nil, releaseNotes: nil)
+        let second = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        XCTAssertEqual(publications, 0)
+        await first.value
+        await second.value
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(store.rows.last?.availability, .unavailable(.historyBehindInstalled))
+
+        let stale = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        channel = .stable
+        store.channelDidChange(channel)
+        XCTAssertTrue(stale.isCancelled)
+        XCTAssertNil(store.scheduleAvailabilityRefresh())
+        XCTAssertTrue(store.rows.isEmpty)
+        channel = .tip
+        let beforeReturn = publications
+        store.channelDidChange(channel)
+        await stale.value
+        XCTAssertEqual(publications, beforeReturn + 1)
+
+        let pending = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        await store.shutdown()
+        await pending.value
+        XCTAssertTrue(pending.isCancelled)
+        XCTAssertNil(store.scheduleAvailabilityRefresh())
+    }
+
     func testOutOfOrderHeadAndChannelCancellationCannotPublish() async throws {
         let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
         store.refresh()

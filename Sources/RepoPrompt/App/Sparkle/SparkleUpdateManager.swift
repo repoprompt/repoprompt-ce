@@ -134,7 +134,6 @@ final class SparkleUpdaterManager {
     @ObservationIgnored private var userInitiatedObserverState = SparkleUserInitiatedObserverState()
     @ObservationIgnored private var userCheckResetWorkItem: DispatchWorkItem?
     @ObservationIgnored private let httpClient: HTTPClient = DefaultHTTPClient.uiCriticalClient
-    @ObservationIgnored private let stateChanges = PassthroughSubject<UpdateChannel, Never>()
 
     /// How often to check for updates (12 hours in seconds)
     private nonisolated static let updateCheckInterval: TimeInterval = 12 * 60 * 60
@@ -167,39 +166,29 @@ final class SparkleUpdaterManager {
         updaterController.updater
     }
 
-    func observeStateChanges(_ handler: @escaping @MainActor (UpdateChannel) -> Void) -> AnyCancellable {
-        stateChanges.sink { channel in
-            MainActor.assumeIsolated { handler(channel) }
+    var canCheckForUpdates = false
+    private(set) var availableUpdate: AvailableUpdateNotice? {
+        didSet {
+            guard oldValue != availableUpdate, oldValue?.channel == .tip || availableUpdate?.channel == .tip else { return }
+            tipHistoryStore?.scheduleAvailabilityRefresh()
         }
     }
 
-    var canCheckForUpdates = false {
-        didSet { stateChanges.send(updateChannel) }
-    }
-
-    private(set) var availableUpdate: AvailableUpdateNotice? {
-        didSet { stateChanges.send(updateChannel) }
-    }
-
     private(set) var sparkleConfigurationValid = true {
-        didSet { stateChanges.send(updateChannel) }
+        didSet {
+            if oldValue != sparkleConfigurationValid { tipHistoryStore?.scheduleAvailabilityRefresh() }
+        }
     }
 
-    private(set) var updatesDisabledMessage: String? {
-        didSet { stateChanges.send(updateChannel) }
-    }
-
+    private(set) var updatesDisabledMessage: String?
     private(set) var updateInstallationBlockedMessage: String? {
-        didSet { stateChanges.send(updateChannel) }
+        didSet {
+            if oldValue != updateInstallationBlockedMessage { tipHistoryStore?.scheduleAvailabilityRefresh() }
+        }
     }
 
-    private(set) var appcastCheckState = SparkleAppcastCheckState.notChecked {
-        didSet { stateChanges.send(updateChannel) }
-    }
-
-    private(set) var updateChannel: UpdateChannel {
-        didSet { stateChanges.send(updateChannel) }
-    }
+    private(set) var appcastCheckState = SparkleAppcastCheckState.notChecked
+    private(set) var updateChannel: UpdateChannel
 
     /// Compatibility projections for diagnostics and callers. The notice
     /// remains the sole authority for update identity and presentation.
@@ -338,7 +327,6 @@ final class SparkleUpdaterManager {
                 periodicCheckTimer = nil
                 invalidateActiveAppcastCheck()
             }
-            stateChanges.send(updateChannel)
         }
     }
 
@@ -897,6 +885,8 @@ final class SparkleUpdaterManager {
             scheduleUserInitiatedSparkleCheckReset(for: request)
         }
         updateChannel = channel
+        // Invalidate requests immediately, including a round trip within one run-loop turn.
+        tipHistoryStore?.channelDidChange(channel)
         UpdateChannel.store(channel)
         clearUpdateState()
         appcastCheckState = .notChecked

@@ -2384,7 +2384,15 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         let name = KeyboardShortcuts.Name.newWorkspaceWindow
         let original = KeyboardShortcuts.getShortcut(for: name)
         let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
-        let shortcut = KeyboardShortcuts.Shortcut(.n, modifiers: [.command, .control, .shift])
+        let preferred = KeyboardShortcuts.Shortcut(.n, modifiers: [.command, .control, .shift])
+        let shortcut = original == preferred ? KeyboardShortcuts.Shortcut(.n, modifiers: [.command, .control]) : preferred
+        display.refresh()
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = display.labels[name]
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
         let changed = expectation(description: "Binding display refreshed from defaults notification")
         var fulfilled = false
         let observation = display.observeChanges {
@@ -2397,8 +2405,12 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
             KeyboardShortcuts.setShortcut(original, for: name)
             display.refresh()
         }
+        display.refresh()
+        XCTAssertEqual(invalidations.withLock { $0 }, 0)
         KeyboardShortcuts.setShortcut(shortcut, for: name)
         await fulfillment(of: [changed], timeout: 3)
+        XCTAssertEqual(invalidations.withLock { $0 }, 1)
+        XCTAssertEqual(display.labels[name], shortcut.description)
     }
 
     func testAutomaticCloseAdapterOnlyRemovesStandardCloseEquivalent() {
