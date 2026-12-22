@@ -145,13 +145,23 @@ final class CommandCenterConversationTests: XCTestCase {
         let snapshotInvalidations = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = model.snapshot
-            _ = model.isLoading
-            _ = model.message
         } onChange: {
             snapshotInvalidations.withLock { $0 += 1 }
         }
         model.draft = "typing in draft"
         XCTAssertEqual(snapshotInvalidations.withLock { $0 }, 0)
+
+        // The same observer must fire when a real snapshot arrives.
+        defer { model.stop() }
+        let selected = row()
+        let next = frame(selected, text: "received")
+        model.presentCreatedSession(selected.id, source: .init(
+            isCurrent: { true },
+            snapshot: { _ in next },
+            observeChanges: { _ in AgentRuntimeSubscription {} }
+        ))
+        XCTAssertEqual(model.snapshot, next)
+        XCTAssertEqual(snapshotInvalidations.withLock { $0 }, 1)
     }
 
     func testRecentSessionsSortAcrossProjectsAndKeepCompositeIdentities() {
@@ -1379,13 +1389,22 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         XCTAssertTrue(AgentComposerView.hasEquivalentActionIdentity(current, model.actions()))
     }
 
-    func testIdleRefreshAndDraftTypingDoNotInvalidateComposerModel() {
+    func testIdleRefreshAndDraftTypingDoNotInvalidateComposerModel() async {
         let settings = GlobalSettingsStore.shared
         let prior = settings.experimentalCommandCenter()
         settings.setExperimentalCommandCenter(true, commit: false)
         defer { settings.setExperimentalCommandCenter(prior, commit: false) }
 
-        let model = CommandCenterComposerModel()
+        let coordinator = CommandCenterSendCoordinator(environment: .init(
+            isEnabled: { false },
+            resolve: { _ in nil },
+            destinations: { _ in [] },
+            create: { _, _, _, _, _ in
+                XCTFail("Disabled submission must not allocate a session")
+                return .incomplete(self.id)
+            }
+        ))
+        let model = CommandCenterComposerModel(coordinator: coordinator)
         defer { model.stop() }
         let projectA = UUID()
         let projectB = UUID()
@@ -1428,6 +1447,11 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         model.chooseProject(projectB)
         XCTAssertGreaterThan(invalidations.withLock { $0 }, 0, "Structural target changes must still notify observers")
         XCTAssertEqual(sendingInvalidations.withLock { $0 }, 0, "Changing target project must not invalidate isSending-only observers")
+
+        // Exercise the sending transition without opening a project or dispatching a real message.
+        _ = await model.send("pending")
+        XCTAssertEqual(sendingInvalidations.withLock { $0 }, 1)
+        XCTAssertFalse(model.isSending)
     }
 }
 
