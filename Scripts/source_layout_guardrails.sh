@@ -940,6 +940,7 @@ allowed_tracked_docs=(
   "docs/migrations/build-modularization/ratchets.json"
   "docs/migrations/build-modularization/build-ratchets.json"
   "docs/migrations/build-modularization/core-purity-ratchets.json"
+  "docs/migrations/build-modularization/app-shell-reactivity-ratchets.json"
   "docs/migrations/build-modularization/phase4-4a4-subsystem-simplification-audit.md"
   "docs/open-source-readiness.md"
   "docs/plans/agent-mode-reprompter-2026-10-20.md"
