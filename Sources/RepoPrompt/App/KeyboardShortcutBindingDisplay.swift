@@ -13,27 +13,57 @@ final class KeyboardShortcutBindingDisplay: ObservableObject {
     @Published private(set) var shortcutsEnabled = true
     private var observations: Set<AnyCancellable> = []
     private var settingsObservation: SettingsSubscription?
+    private var cachedRawValues: [KeyboardShortcuts.Name: String] = [:]
+    private static let catalogNames: [KeyboardShortcuts.Name] = KeyboardShortcutCatalog.sections
+        .flatMap(\.bindings)
+        .map(\.name)
 
     init() {
         refresh()
-        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
-            .merge(with: NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification))
+        // Shortcut descriptions depend on the keyboard layout as well as the stored chord.
+        NotificationCenter.default.publisher(for: NSTextInputContext.keyboardSelectionDidChangeNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &observations)
-        settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] _ in
-            RunLoop.main.perform { MainActor.assumeIsolated { self?.refresh() } }
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshIfShortcutDefaultsChanged() }
+            .store(in: &observations)
+        settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] in
+            RunLoop.main.perform { MainActor.assumeIsolated { self?.refreshEnabledState() } }
+        }
+    }
+
+    private func refreshEnabledState() {
+        let enabled = GlobalSettingsStore.shared.enableKeyboardShortcuts()
+        if shortcutsEnabled != enabled { shortcutsEnabled = enabled }
+    }
+
+    private func refreshIfShortcutDefaultsChanged() {
+        let defaults = UserDefaults.standard
+        var changed = false
+        for name in Self.catalogNames where cachedRawValues[name] != defaults.string(forKey: "KeyboardShortcuts_\(name.rawValue)") {
+            changed = true
+            break
+        }
+        if changed {
+            refresh()
+        } else {
+            refreshEnabledState()
         }
     }
 
     func refresh() {
-        let names = KeyboardShortcutCatalog.sections.flatMap(\.bindings).map(\.name)
-        let updated = Dictionary(uniqueKeysWithValues: names.map { name in
-            (name, KeyboardShortcuts.getShortcut(for: name)?.description ?? "")
+        let defaults = UserDefaults.standard
+        var updatedRaw: [KeyboardShortcuts.Name: String] = [:]
+        updatedRaw.reserveCapacity(Self.catalogNames.count)
+        let updated = Dictionary(uniqueKeysWithValues: Self.catalogNames.map { name in
+            updatedRaw[name] = defaults.string(forKey: "KeyboardShortcuts_\(name.rawValue)")
+            return (name, KeyboardShortcuts.getShortcut(for: name)?.description ?? "")
         })
+        cachedRawValues = updatedRaw
         if labels != updated { labels = updated }
-        let enabled = GlobalSettingsStore.shared.enableKeyboardShortcuts()
-        if shortcutsEnabled != enabled { shortcutsEnabled = enabled }
+        refreshEnabledState()
     }
 
     /// Hint text for a view-dispatched binding: empty when cleared or when shortcuts are off.

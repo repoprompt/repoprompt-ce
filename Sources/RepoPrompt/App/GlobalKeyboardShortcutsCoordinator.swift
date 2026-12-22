@@ -13,32 +13,61 @@ final class GlobalKeyboardShortcutsCoordinator {
     lazy var bindingDisplay = KeyboardShortcutBindingDisplay()
     let closeMenuShortcut = ManagedCloseMenuShortcut()
 
+    struct RegistrationContext: Equatable {
+        let isEnabled: Bool
+        let hasEligibleMainWindow: Bool
+        let commandCenterEnabled: Bool
+    }
+
+    enum RegistrationPlan: Equatable {
+        case noOp
+        case disableAll
+        case apply(disableLocal: Bool, windowBindings: Bool, commandCenter: Bool)
+    }
+
+    static func registrationPlan(
+        previous: RegistrationContext?,
+        desired: RegistrationContext,
+        bindingsDirty: Bool
+    ) -> RegistrationPlan {
+        // Monitoring suspension preserves the existing set, but an assignment registers a
+        // chord even if monitoring is already suspended.
+        guard desired.isEnabled else { return bindingsDirty ? .disableAll : .noOp }
+        guard bindingsDirty || previous != desired else { return .noOp }
+        return .apply(
+            disableLocal: bindingsDirty || previous == nil,
+            windowBindings: desired.hasEligibleMainWindow,
+            commandCenter: desired.commandCenterEnabled
+        )
+    }
+
     private var didRegisterHandlers = false
-    private var localBindingObserver: NSObjectProtocol?
-    private var commandCenterPreferenceObserver: SettingsSubscription?
+    private var appliedRegistrationContext: RegistrationContext?
+
+    private static let catalogGlobalNames: [KeyboardShortcuts.Name] = KeyboardShortcutCatalog.sections
+        .flatMap(\.bindings)
+        .map(\.name)
+        .filter { !LocalKeyboardShortcut.names.contains($0) }
+
+    private static let applicationGlobalNameSet: Set<KeyboardShortcuts.Name> = Set(KeyboardShortcutCatalog.applicationNames)
+        .union([.closeComposeTab])
+
+    private static let windowOnlyGlobalNames: [KeyboardShortcuts.Name] = catalogGlobalNames
+        .filter { !applicationGlobalNameSet.contains($0) }
+
+    private static let applicationGlobalNames: [KeyboardShortcuts.Name] = catalogGlobalNames
+        .filter { applicationGlobalNameSet.contains($0) && $0 != .showCommandCenter }
 
     private init() {
-        commandCenterPreferenceObserver = GlobalSettingsStore.shared.observeChanges { [weak self] _ in
-            self?.reconcileCommandCenterShortcut()
-        }
-        // The library registers a hot key whenever an assignment is saved (recorder, reset, or a
-        // first-launch default). Drop local bindings synchronously, before AppKit can deliver another
-        // key event; the app-wide registration update arrives a run-loop turn later. Initializing the
-        // names here first keeps their default-writing static initializers out of the observer.
-        KeyboardShortcuts.disable(LocalKeyboardShortcut.names)
-        localBindingObserver = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification,
-            object: nil,
-            queue: nil
-        ) { _ in
-            guard Thread.isMainThread else { return }
-            MainActor.assumeIsolated { KeyboardShortcuts.disable(LocalKeyboardShortcut.names) }
-        }
+        // Creating a name with a first-launch default registers it immediately, even on
+        // background launch. Start with no reservations until a live context is known.
+        KeyboardShortcuts.disable(Self.catalogGlobalNames + LocalKeyboardShortcut.names)
     }
 
     func ensureHandlersRegistered() {
         guard !didRegisterHandlers else { return }
         didRegisterHandlers = true
+        appliedRegistrationContext = nil
 
         registerApplicationShortcuts()
         registerPresetShortcuts()
@@ -51,38 +80,42 @@ final class GlobalKeyboardShortcutsCoordinator {
 
     /// Callback guards cannot yield an intercepted Carbon event back to AppKit.
     /// Unregister window-only bindings outside main windows so native dialog/editor keys work.
-    func updateRegistrationContext(hasEligibleMainWindow: Bool) {
-        // The library registers a Carbon hot key whenever an assignment is saved, including first-launch
-        // defaults, even for names without handlers. Local bindings must never swallow their keys, so
-        // drop them first (before the handler guard), then restore any global binding sharing those keys.
-        KeyboardShortcuts.disable(LocalKeyboardShortcut.names)
-        guard didRegisterHandlers else { return }
-        let catalog = KeyboardShortcutCatalog.sections.flatMap(\.bindings).map(\.name)
-            .filter { !LocalKeyboardShortcut.names.contains($0) }
-        let applicationNames = Set(KeyboardShortcutCatalog.applicationNames).union([.closeComposeTab])
-        let names = catalog.filter { !applicationNames.contains($0) }
-        if hasEligibleMainWindow {
-            KeyboardShortcuts.enable(names)
-        } else {
-            KeyboardShortcuts.disable(names)
-        }
-        // Last, so application commands (and window close) survive any shared-key disable above.
-        // `enable` registers system-wide Carbon hot keys immediately; never do so while inactive.
-        if KeyboardShortcuts.isEnabled {
-            KeyboardShortcuts.enable(catalog.filter { applicationNames.contains($0) })
-        }
-        reconcileCommandCenterShortcut()
+    func updateRegistrationContext(hasEligibleMainWindow: Bool, bindingsDirty: Bool = false) {
+        let enabled = didRegisterHandlers && KeyboardShortcuts.isEnabled
+        let desired = RegistrationContext(
+            isEnabled: enabled,
+            hasEligibleMainWindow: hasEligibleMainWindow,
+            commandCenterEnabled: enabled && GlobalSettingsStore.shared.experimentalCommandCenter()
+        )
+        let plan = Self.registrationPlan(
+            previous: appliedRegistrationContext,
+            desired: desired,
+            bindingsDirty: bindingsDirty
+        )
+        guard plan != .noOp else { return }
+        Self.apply(plan, disable: { KeyboardShortcuts.disable($0) }, enable: { KeyboardShortcuts.enable($0) })
+        appliedRegistrationContext = plan == .disableAll ? nil : desired
     }
 
-    private func reconcileCommandCenterShortcut() {
-        guard didRegisterHandlers else { return }
-        if NSApplication.shared.isActive, KeyboardShortcuts.isEnabled,
-           GlobalSettingsStore.shared.enableKeyboardShortcuts(),
-           GlobalSettingsStore.shared.experimentalCommandCenter()
-        {
-            KeyboardShortcuts.enable([.showCommandCenter])
-        } else {
-            KeyboardShortcuts.disable([.showCommandCenter])
+    static func apply(
+        _ plan: RegistrationPlan,
+        disable: ([KeyboardShortcuts.Name]) -> Void,
+        enable: ([KeyboardShortcuts.Name]) -> Void
+    ) {
+        switch plan {
+        case .noOp:
+            return
+        case .disableAll:
+            disable(catalogGlobalNames + LocalKeyboardShortcut.names)
+        case let .apply(disableLocal, windowBindings, commandCenter):
+            // Carbon reservations are keyed by chord. Drop all ineligible assignments before
+            // enabling eligible ones so a shared chord survives a remap or context change.
+            if disableLocal { disable(LocalKeyboardShortcut.names) }
+            if !windowBindings { disable(windowOnlyGlobalNames) }
+            if !commandCenter { disable([.showCommandCenter]) }
+            if windowBindings { enable(windowOnlyGlobalNames) }
+            enable(applicationGlobalNames)
+            if commandCenter { enable([.showCommandCenter]) }
         }
     }
 
@@ -149,7 +182,6 @@ final class GlobalKeyboardShortcutsCoordinator {
     private func registerApplicationShortcuts() {
         register(.newWorkspaceWindow) { AppWindowOpener.shared.requestMainWindowFromDock() }
         register(.showCommandCenter) { AppWindowOpener.shared.commandCenter.show() }
-        reconcileCommandCenterShortcut()
         register(.showAppSettings) { [weak self] in self?.openSettings() }
         register(.closeAppWindow) { NSApplication.shared.keyWindow?.performClose(nil) }
         register(.checkForUpdates) { [weak self] in self?.updateAction?() }

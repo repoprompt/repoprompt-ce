@@ -44,6 +44,7 @@ final class ProviderQuotaRuntime {
             await CodexManagedAuthRecoveryService.shared.authTransitions()
         },
         settingsStore: GlobalSettingsStore = .shared,
+        activationCoordinator: AppActivationCoordinator? = nil,
         claudeSourceFactory: (
             @escaping @Sendable () async -> String?,
             @escaping @Sendable () async -> String?
@@ -117,14 +118,12 @@ final class ProviderQuotaRuntime {
                 }
             }
         }
-        // One app-level foreground hook, not one listener per pill/window. Hidden stores
-        // immediately return without creating acquisition work.
-        foregroundObservation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.codexUI.refreshOnForeground()
-                self?.claudeUI.refreshOnForeground()
-            }
+        // One app-level post-presentation foreground hook, not one listener per pill/window.
+        // Hidden stores immediately return without creating acquisition work.
+        foregroundObservation = activationCoordinator?.registerPostPresentationHandler { [weak self] in
+            self?.codexUI.refreshOnForeground()
+            self?.claudeUI.refreshOnForeground()
+        }
         // One app-level subscription. Passive SDK `rate_limit_event` telemetry refreshes the
         // *displayed* Claude snapshot during runs without another CLI launch. It is recorded and
         // shown by default once Claude usage display is connected (no diagnostics toggle

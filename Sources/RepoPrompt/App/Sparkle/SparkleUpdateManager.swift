@@ -151,6 +151,7 @@ final class SparkleUpdaterManager: ObservableObject {
     }
 
     private var activationCheckObserverInstalled = false
+    private var activationCheckObservation: AnyCancellable?
 
     /// UserDefaults key for last passive appcast check timestamp
     private nonisolated static let lastCheckKey = "SparkleLastUpdateCheck"
@@ -438,20 +439,16 @@ final class SparkleUpdaterManager: ObservableObject {
         }
     }
 
-    /// Re-checks the appcast in the background when the app becomes active, so a release
-    /// published while the app stayed open is discovered on the next focus instead of hours later.
-    /// The launch itself anchors the throttle: the initial and periodic checks already cover it.
+    /// Re-checks the appcast in the background after app activation settles, so a release
+    /// published while the app stayed open is discovered on the next focus without competing
+    /// with window presentation. The launch itself anchors the throttle.
     private func setupActivationUpdateCheck() {
         guard !activationCheckObserverInstalled else { return }
         activationCheckObserverInstalled = true
         activationCheckCoordinator.recordPassiveAttempt(at: Date())
-        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.performActivationUpdateCheckIfNeeded()
-                }
-            }
-            .store(in: &cancellables)
+        activationCheckObservation = WindowStatesManager.shared.activationCoordinator.registerPostPresentationHandler { [weak self] in
+            self?.performActivationUpdateCheckIfNeeded()
+        }
     }
 
     /// Respects the passive-check preference, never overlaps an in-flight passive or

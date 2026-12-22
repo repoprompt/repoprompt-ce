@@ -312,7 +312,7 @@ extension WindowState {
                 visible = true
             }
             guard isPresentationVisible != visible else { return }
-            setIsPresentationVisible(visible)
+            chromePresentation.isPresentationVisible = visible
         }
     }
 
@@ -320,13 +320,16 @@ extension WindowState {
         guard !shouldSuppressObservationSideEffects else { return }
         guard isCurrentlyFocused != focused else { return }
         isCurrentlyFocused = focused
-        if focused {
-            let forceDevinRefresh = hasHadInitialFocus
-            hasHadInitialFocus = true
-            Task { [weak apiSettingsViewModel] in
+        directCLIFocusRefresh.handleFocusChange(
+            focused,
+            isStillEligible: { [weak self] in
+                guard let self else { return false }
+                return !shouldSuppressObservationSideEffects && isCurrentlyFocused
+            },
+            refresh: { [weak apiSettingsViewModel] forceDevinRefresh in
                 await apiSettingsViewModel?.refreshDirectCLIProviderConnectionState(forceDevinRefresh: forceDevinRefresh)
             }
-        }
+        )
         NotificationService.shared.agentNotifications.visibilityMayHaveChanged()
         workspaceFilesViewModel.setWindowFocused(focused)
         scheduleFocusSideEffects(focused)
@@ -372,7 +375,7 @@ extension WindowState {
         coherentTitlePresentation = resolveCoherentTitlePresentation()
         let title = coherentTitlePresentation.renderedTitle
         if displayedWindowTitle != title {
-            setDisplayedWindowTitle(title)
+            chromePresentation.displayedWindowTitle = title
         }
         refreshAgentChatTitleCluster()
         guard let window = nsWindow else { return }

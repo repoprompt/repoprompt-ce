@@ -316,8 +316,12 @@ class WindowStatesManager: ObservableObject {
     /// App-global bundled router registry plus shared backend credential/readiness authorities.
     let modelRouterRuntime = AgentTaskRouterRuntime()
 
+    /// Coordinates post-presentation foreground housekeeping so Dock clicks and app switches
+    /// present windows immediately before update, quota, and notification probes run.
+    let activationCoordinator = AppActivationCoordinator()
+
     /// Default-off, app-scoped usage observers; construction starts no provider process.
-    let providerQuotaRuntime = ProviderQuotaRuntime()
+    let providerQuotaRuntime: ProviderQuotaRuntime
 
     /// Serializes workspace activation and deletion claims across every app window.
     let workspaceActivityCoordinator = WorkspaceActivityCoordinator()
@@ -343,6 +347,9 @@ class WindowStatesManager: ObservableObject {
     ) {
         self.agentRuntimeStore = agentRuntimeStore ?? .shared
         self.touchesProcessWideState = touchesProcessWideState
+        providerQuotaRuntime = ProviderQuotaRuntime(
+            activationCoordinator: touchesProcessWideState ? activationCoordinator : nil
+        )
         routingSnapshotStore = touchesProcessWideState ? .processWindows : WindowRoutingSnapshotStore()
         customOpenMainWindow = openMainWindow
         customDiscardPendingIntent = discardPendingIntent
@@ -362,23 +369,20 @@ class WindowStatesManager: ObservableObject {
 
         if touchesProcessWideState {
             let settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] _ in
-                RunLoop.main.perform {
-                    MainActor.assumeIsolated {
-                        guard let self, !self.isTerminating else { return }
-                        self.updateKeyboardShortcutsState()
-                    }
-                }
+                self?.scheduleKeyboardShortcutsStateUpdate()
             }
             AnyCancellable { settingsObservation.cancel() }.store(in: &focusCancellables)
+            // Release Carbon reservations immediately when another application takes focus.
+            NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+                .sink { _ in KeyboardShortcuts.isEnabled = false }
+                .store(in: &focusCancellables)
             for name in [
-                NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                NSApplication.didBecomeActiveNotification,
                 NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
-                UserDefaults.didChangeNotification
+                NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification
             ] {
                 NotificationCenter.default.publisher(for: name)
-                    .receive(on: RunLoop.main)
-                    .sink { [weak self] _ in self?.updateKeyboardShortcutsState() }
+                    .sink { [weak self] _ in self?.scheduleKeyboardShortcutsStateUpdate() }
                     .store(in: &focusCancellables)
             }
             for name in WindowPresentationVisibility.windowNotifications + WindowPresentationVisibility.applicationNotifications + [
@@ -641,8 +645,9 @@ class WindowStatesManager: ObservableObject {
     private let openMainWindowTimeout: Duration
     private var placementPlanner = WindowRestorePlacementPlanner()
     private var suppressSessionWritesForRun = false
-    private var lastUserFocusedWindowID: Int?
+    private(set) var lastUserFocusedWindowID: Int?
     private var lastUserFocusedAtByWindowID: [Int: Date] = [:]
+    private var keyboardShortcutsUpdateScheduled = false
     #if DEBUG
         private var legacyTestUnclaimedRestoreEntries: [WindowSessionEntry]?
     #endif
@@ -1145,7 +1150,7 @@ class WindowStatesManager: ObservableObject {
                 lastUserFocusedAtByWindowID[state.windowID] = Date()
             }
             if touchesProcessWideState {
-                updateKeyboardShortcutsState()
+                scheduleKeyboardShortcutsStateUpdate()
             }
             persistWindowSession(reason: "focusChanged:\(isFocused)")
         }
@@ -1395,9 +1400,29 @@ class WindowStatesManager: ObservableObject {
 
     // MARK: - Keyboard Shortcuts Enabling/Disabling
 
+    /// Coalesces rapid bursts of activation, key-window, focus, and defaults notifications into
+    /// a single pass on the next main run-loop turn.
+    private func scheduleKeyboardShortcutsStateUpdate() {
+        guard !isTerminating, !keyboardShortcutsUpdateScheduled else { return }
+        keyboardShortcutsUpdateScheduled = true
+        RunLoop.main.perform { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.keyboardShortcutsUpdateScheduled = false
+                self.updateKeyboardShortcutsState()
+            }
+        }
+    }
+
+    /// Called synchronously after the recorder finishes saving, including same-key edits.
+    /// The pinned library registers the chord before returning even when monitoring is off.
+    func keyboardShortcutWasRecorded() {
+        updateKeyboardShortcutsState(bindingsDirty: true)
+    }
+
     /// Application commands remain available in Settings and after the last main window closes.
     /// Individual workspace/session handlers additionally require a key main window.
-    private func updateKeyboardShortcutsState() {
+    private func updateKeyboardShortcutsState(bindingsDirty: Bool = false) {
         // Skip during termination to prevent observation crashes
         guard !isTerminating else { return }
 
@@ -1415,7 +1440,10 @@ class WindowStatesManager: ObservableObject {
         let eligible = keyWindow != nil && NSApplication.shared.modalWindow == nil
             && keyWindow?.attachedSheet == nil
             && allWindows.contains { $0.nsWindow === keyWindow && !$0.isClosing }
-        GlobalKeyboardShortcutsCoordinator.shared.updateRegistrationContext(hasEligibleMainWindow: eligible)
+        GlobalKeyboardShortcutsCoordinator.shared.updateRegistrationContext(
+            hasEligibleMainWindow: eligible,
+            bindingsDirty: bindingsDirty
+        )
     }
 
     // MARK: - Window Lookup Helpers (for MCP routing)
@@ -1460,6 +1488,8 @@ class WindowStatesManager: ObservableObject {
                     self.closingWindowReferences.compactMap(\.value)
             )
             self.isTerminating = true
+            self.activationCoordinator.stop()
+            if self.touchesProcessWideState { KeyboardShortcuts.isEnabled = false }
             self.restoreCoordinator.cancelForTermination()
             self.resumeWorkspaceLinkRestoreWaitersIfReady()
             // Before any async teardown: `stopAllServers()` clears each window's MCP tools request,

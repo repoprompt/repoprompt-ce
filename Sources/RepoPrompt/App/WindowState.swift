@@ -60,7 +60,12 @@ class WindowState: ObservableObject {
 
     // MARK: - Focus Tracking
 
-    @Published var isCurrentlyFocused: Bool = false
+    /// Narrow `@Observable` chrome state; keeps focus/occlusion/title off `WindowState.objectWillChange`.
+    let chromePresentation = WindowChromePresentation()
+    var isCurrentlyFocused: Bool {
+        get { chromePresentation.isCurrentlyFocused }
+        set { chromePresentation.isCurrentlyFocused = newValue }
+    }
 
     /// Per-window teardown guard. Not @Published (we don't want SwiftUI updates during teardown).
     private(set) var isClosing: Bool = false {
@@ -83,10 +88,9 @@ class WindowState: ObservableObject {
 
     // MARK: - Presentation Visibility
 
-    /// Whether this window is presented on screen (see `WindowPresentationVisibility`). Unlike
-    /// focus, a visible non-key window counts as visible. Presentation-only: consumed solely to stop
-    /// decorative animation in hidden windows. `true` until an attached window is sampled.
-    @Published private(set) var isPresentationVisible: Bool = true
+    var isPresentationVisible: Bool {
+        chromePresentation.isPresentationVisible
+    }
 
     var presentationVisibilityCancellables = Set<AnyCancellable>()
     weak var presentationVisibilityObservedWindow: NSWindow?
@@ -206,10 +210,9 @@ class WindowState: ObservableObject {
         coherentTitlePresentation.workspaceDisplayName
     }
 
-    /// Source of truth for the SwiftUI scene title (window title and native tab name).
-    /// Published so the scene keeps re-applying it; otherwise SwiftUI falls back to the
-    /// app display name whenever it refreshes the window chrome.
-    @Published private(set) var displayedWindowTitle: String = WindowTitleFormatter.defaultTitle
+    var displayedWindowTitle: String {
+        chromePresentation.displayedWindowTitle
+    }
 
     /// The last complete title resolution. Retained, never partially updated, while the active
     /// workspace model is unresolved or a real switch has not yet assigned the target's number.
@@ -434,6 +437,8 @@ class WindowState: ObservableObject {
         pendingFocusUpdateTask = nil
         pendingFocusSideEffectsTask?.cancel()
         pendingFocusSideEffectsTask = nil
+        directCLIFocusRefresh.cancel()
+        workspaceFilesViewModel.setWindowFocused(false)
         detachTitlebarAccessoryControllers(from: nsWindow)
         clearTitlebarAccessoryRequestsForClose()
         apiSettingsViewModel.prepareForWindowClose()
@@ -927,7 +932,7 @@ class WindowState: ObservableObject {
 
     // MARK: - Relocated Stored State (accessed across WindowState extensions)
 
-    var hasHadInitialFocus = false
+    let directCLIFocusRefresh = DirectCLIFocusRefreshScheduler()
 
     /// At most one dispatch task is queued; it rechecks readiness when it runs.
     var isRestoreDispatchScheduled = false
@@ -939,14 +944,6 @@ class WindowState: ObservableObject {
     #endif
 
     // MARK: - Internal State Mutators (preserve private(set) encapsulation)
-
-    func setIsPresentationVisible(_ visible: Bool) {
-        isPresentationVisible = visible
-    }
-
-    func setDisplayedWindowTitle(_ title: String) {
-        displayedWindowTitle = title
-    }
 
     func setActiveWorkspaceRuntime(_ runtime: WorkspaceRuntime?) {
         activeWorkspaceRuntime = runtime
