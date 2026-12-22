@@ -63,7 +63,7 @@ final class AppActivationCoordinator {
     nonisolated static let defaultPostPresentationDelay: Duration = .milliseconds(250)
 
     private let postPresentationDelay: Duration
-    private let isAppActive: () -> Bool
+    private let isAppActive: @MainActor () -> Bool
     private var observers: [NSObjectProtocol] = []
     private let postPresentation = PassthroughSubject<Void, Never>()
     private(set) var postPresentationTask: Task<Void, Never>?
@@ -72,7 +72,7 @@ final class AppActivationCoordinator {
 
     init(
         postPresentationDelay: Duration = AppActivationCoordinator.defaultPostPresentationDelay,
-        isAppActive: @escaping () -> Bool = { NSApplication.shared.isActive }
+        isAppActive: @escaping @MainActor () -> Bool = { NSApplication.shared.isActive }
     ) {
         self.postPresentationDelay = postPresentationDelay
         self.isAppActive = isAppActive
