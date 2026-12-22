@@ -24,7 +24,7 @@ final class ProviderQuotaRuntime {
     private let claudeSource: ClaudeCLIUsageSource
     private let settingsStore: GlobalSettingsStore
     private var claudeConnectionGeneration: UInt64 = 0
-    private var foregroundObservation: AppActivationSubscription?
+    private var foregroundObservation: AnyCancellable?
     private var consentObservation: SettingsSubscription?
     private var consentTask: Task<Void, Never>?
     private var managedAuthTransitionTask: Task<Void, Never>?

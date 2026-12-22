@@ -771,9 +771,10 @@ extension WorkspaceFilesViewModel {
                 isReplayActive: isReplayActive,
                 routingVersion: routingVersion
             )
-            guard focused, let self else { return }
-            await AppActivationCoordinator.yieldForWindowPresentationIfInteractive(delay: .milliseconds(150))
-            guard !Task.isCancelled, isWindowFocused, deferredReplayRoutingVersion == routingVersion else { return }
+            guard focused else { return }
+            // Give the newly focused window time to present before draining buffered file events.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled, isWindowFocused, deferredReplayRoutingVersion == routingVersion else { return }
             await flushPendingDeltas()
         }
     }
@@ -790,34 +791,33 @@ extension WorkspaceFilesViewModel {
     @MainActor
     func flushPendingDeltas(aggressive: Bool) async {
         while true {
-            // If another replay is running:
-            while true {
-                if let existingTask = deltaReplayTask {
-                    if aggressive {
-                        // Wait for the existing replay to finish (no spin-wait)
-                        await existingTask.value
-                        continue // Re-check in case another started
-                    } else {
-                        // Non-aggressive path: do nothing if a replay is in progress
-                        return
-                    }
-                }
-                break
+            // Foreground replay yields to an existing owner. An explicit flush waits its turn.
+            while let existingTask = deltaReplayTask {
+                guard aggressive else { return }
+                await existingTask.value
             }
 
-            guard isWindowFocused || aggressive else { return }
-            guard await deferredReplay.hasPendingWork() || aggressive else { return }
+            if !aggressive {
+                guard isWindowFocused else { return }
+                let version = deferredReplayRoutingVersion
+                guard await deferredReplay.hasPendingWork(), !Task.isCancelled,
+                      isWindowFocused, version == deferredReplayRoutingVersion else { return }
+            }
 
             // Start a new replay
             let runID = UUID()
             deltaReplayRunID = runID
             isReplayingDeltas = true
             _ = advanceDeferredReplayRoutingVersion()
-            await syncDeferredReplayRoutingState()
 
+            // Install the task before yielding, so unloading the roots can always invalidate it.
             let task = Task { @MainActor [weak self] in
-                guard let self else { return }
-                await runDeltaReplay(aggressive: aggressive)
+                guard let self, deltaReplayRunID == runID else { return }
+                await syncDeferredReplayRoutingState()
+                guard deltaReplayRunID == runID else { return }
+                if !Task.isCancelled, aggressive || isWindowFocused {
+                    await runDeltaReplay(aggressive: aggressive)
+                }
                 // Only clear if this is still our run
                 if deltaReplayRunID == runID {
                     deltaReplayTask = nil
@@ -830,7 +830,7 @@ extension WorkspaceFilesViewModel {
             deltaReplayTask = task
             await task.value
 
-            guard isWindowFocused, await deferredReplay.hasPendingWork() else { return }
+            guard !task.isCancelled, isWindowFocused, await deferredReplay.hasPendingWork() else { return }
         }
     }
 

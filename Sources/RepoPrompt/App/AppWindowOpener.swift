@@ -75,7 +75,7 @@ final class AppWindowOpener: ObservableObject {
     func installSceneActions(_ openWindow: OpenWindowAction, versionManager: VersionManager, sparkleManager: SparkleUpdaterManager) {
         restoreContent = { state in
             MainWindowRoot(
-                content: WindowContentView(restoredState: state, sparkleManager: sparkleManager),
+                content: WindowContentView(restoredState: state),
                 versionManager: versionManager,
                 sparkleManager: sparkleManager,
                 fontScale: .shared

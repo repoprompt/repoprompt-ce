@@ -438,6 +438,7 @@ class WindowState: ObservableObject {
         pendingFocusSideEffectsTask?.cancel()
         pendingFocusSideEffectsTask = nil
         directCLIFocusRefresh.cancel()
+        workspaceFilesViewModel.setWindowFocused(false)
         detachTitlebarAccessoryControllers(from: nsWindow)
         clearTitlebarAccessoryRequestsForClose()
         apiSettingsViewModel.prepareForWindowClose()

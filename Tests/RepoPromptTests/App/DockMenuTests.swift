@@ -1,5 +1,6 @@
 import Cocoa
 import Combine
+import KeyboardShortcuts
 import Observation
 import os
 import RepoPromptAgentRuntime
@@ -1902,34 +1903,58 @@ final class AppActivationCoordinatorTests: XCTestCase {
     }
 
     func testPostPresentationCoordinatorCancelsOnQuickDeactivationAndCoalescesBursts() async {
-        var isActive = true
-        let coordinator = AppActivationCoordinator(
-            postPresentationDelay: .zero,
-            isAppActive: { isActive }
-        )
+        let center = NotificationCenter()
+        let coordinator = AppActivationCoordinator(postPresentationDelay: .zero, isAppActive: { true })
+        coordinator.start(notificationCenter: center)
         var runs = 0
-        let ran = expectation(description: "coalesced post-presentation run completed")
-        let sub = coordinator.registerPostPresentationHandler {
-            runs += 1
-            ran.fulfill()
-        }
+        let sub = coordinator.registerPostPresentationHandler { runs += 1 }
         defer { sub.cancel() }
 
-        // Transient activation cancelled before presentation settles runs zero work.
-        coordinator.applicationDidBecomeActive()
-        isActive = false
+        let transient = coordinator.applicationDidBecomeActive()
         coordinator.applicationDidResignActive()
-        await Task.yield()
-        await Task.yield()
+        await transient.value
         XCTAssertEqual(runs, 0)
 
-        // Rapid activation burst while active coalesces into a single post-presentation pass.
-        isActive = true
-        coordinator.applicationDidBecomeActive()
-        coordinator.applicationDidBecomeActive()
-        await fulfillment(of: [ran], timeout: 2)
-        await Task.yield()
+        let first = coordinator.applicationDidBecomeActive()
+        let latest = coordinator.applicationDidBecomeActive()
+        await first.value
+        await latest.value
         XCTAssertEqual(runs, 1)
+
+        let pending = coordinator.applicationDidBecomeActive()
+        coordinator.stop()
+        await pending.value
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertNil(coordinator.postPresentationTask)
+        XCTAssertEqual(runs, 1)
+    }
+
+    func testProviderRefreshRunsUncancelledAndBlurDoesNotConsumeFirstFocus() async {
+        let scheduler = DirectCLIFocusRefreshScheduler(cooldown: .zero, postPresentationDelay: .zero)
+        var forced: [Bool] = []
+        func focus() -> Task<Void, Never>? {
+            scheduler.handleFocusChange(true, isStillEligible: { true }) { force in
+                XCTAssertFalse(Task.isCancelled)
+                forced.append(force)
+            }
+        }
+        let lost = focus()
+        scheduler.handleFocusChange(false, isStillEligible: { false }) { _ in XCTFail("Blur must not refresh") }
+        await lost?.value
+        XCTAssertTrue(forced.isEmpty)
+        await focus()?.value
+        await focus()?.value
+        XCTAssertEqual(forced, [false, true])
+    }
+
+    func testProviderRefreshCooldownStartsOnlyAfterEligibleRefresh() async {
+        let scheduler = DirectCLIFocusRefreshScheduler(postPresentationDelay: .zero)
+        var runs = 0
+        await scheduler.handleFocusChange(true, isStillEligible: { false }) { _ in runs += 1 }?.value
+        XCTAssertEqual(runs, 0)
+        await scheduler.handleFocusChange(true, isStillEligible: { true }) { _ in runs += 1 }?.value
+        XCTAssertEqual(runs, 1)
+        XCTAssertNil(scheduler.handleFocusChange(true, isStillEligible: { true }) { _ in runs += 1 })
     }
 
     func testShortcutRegistrationPlanAvoidsChurnAcrossAppDeactivationAndReactivation() {
@@ -1943,10 +1968,7 @@ final class AppActivationCoordinatorTests: XCTestCase {
             desired: activeMain,
             bindingsDirty: true
         )
-        XCTAssertTrue(initial.disableLocal)
-        XCTAssertTrue(initial.updateWindowBindings)
-        XCTAssertTrue(initial.enableWindowBindings)
-        XCTAssertTrue(initial.enableApplicationBindings)
+        XCTAssertEqual(initial, .apply(disableLocal: true, windowBindings: true, commandCenter: false))
 
         // Deactivating the app relies on `KeyboardShortcuts.isEnabled = false` soft-unregistration
         // instead of hard-deleting 48 window shortcuts.
@@ -1964,7 +1986,7 @@ final class AppActivationCoordinatorTests: XCTestCase {
             .noOp
         )
 
-        // Reactivating onto an eligible main window performs zero Carbon re-registrations.
+        // Let the library restore its entries without a second registration pass.
         XCTAssertEqual(
             GlobalKeyboardShortcutsCoordinator.registrationPlan(
                 previous: activeMain,
@@ -1985,10 +2007,61 @@ final class AppActivationCoordinatorTests: XCTestCase {
             desired: activeSettings,
             bindingsDirty: false
         )
-        XCTAssertFalse(settingsPlan.disableLocal)
-        XCTAssertTrue(settingsPlan.updateWindowBindings)
-        XCTAssertFalse(settingsPlan.enableWindowBindings)
-        XCTAssertTrue(settingsPlan.enableApplicationBindings)
+        XCTAssertEqual(settingsPlan, .apply(disableLocal: false, windowBindings: false, commandCenter: false))
+    }
+
+    func testRecordingEvenTheSameShortcutRemovesIneligibleCarbonReservations() {
+        typealias Coordinator = GlobalKeyboardShortcutsCoordinator
+        var registered: Set<KeyboardShortcuts.Name> = [.repromptDraft, .pinAgentSession, .showCommandCenter, .newWorkspaceWindow]
+        func record(in context: Coordinator.RegistrationContext) {
+            let plan = Coordinator.registrationPlan(previous: context, desired: context, bindingsDirty: true)
+            Coordinator.apply(plan, disable: { registered.subtract($0) }, enable: { registered.formUnion($0) })
+        }
+
+        record(in: .init(isEnabled: false, hasEligibleMainWindow: true, commandCenterEnabled: false))
+        XCTAssertTrue(registered.isEmpty, "The recorder registers a hotkey even when monitoring is disabled")
+
+        registered = [.repromptDraft, .pinAgentSession, .showCommandCenter]
+        record(in: .init(isEnabled: true, hasEligibleMainWindow: false, commandCenterEnabled: false))
+        XCTAssertFalse(registered.contains(.repromptDraft))
+        XCTAssertFalse(registered.contains(.pinAgentSession))
+        XCTAssertFalse(registered.contains(.showCommandCenter))
+        XCTAssertTrue(registered.contains(.newWorkspaceWindow))
+
+        registered.insert(.repromptDraft)
+        record(in: .init(isEnabled: true, hasEligibleMainWindow: true, commandCenterEnabled: true))
+        XCTAssertFalse(registered.contains(.repromptDraft))
+        XCTAssertTrue(registered.contains(.pinAgentSession))
+        XCTAssertTrue(registered.contains(.showCommandCenter))
+
+        // Simulate two names sharing a physical chord. Disabling the local name last
+        // would steal the reservation from the application command.
+        var reserved = true
+        Coordinator.apply(
+            .apply(disableLocal: true, windowBindings: false, commandCenter: false),
+            disable: { if $0.contains(.repromptDraft) { reserved = false } },
+            enable: { if $0.contains(.newWorkspaceWindow) { reserved = true } }
+        )
+        XCTAssertTrue(reserved)
+    }
+
+    func testWindowCloseInvalidatesFocusedFileReplayBeforeTeardown() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Focus-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+        let window = WindowState(
+            windowStatesManager: manager,
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        let files = window.workspaceFilesViewModel
+        files.setWindowFocused(true)
+        let version = files.deferredReplayRoutingVersion
+        window.beginClose()
+        XCTAssertFalse(files.isWindowFocused)
+        XCTAssertNotEqual(files.deferredReplayRoutingVersion, version)
+        await window.tearDown()
+        XCTAssertNil(files.deltaReplayTask)
     }
 
     func testWindowChromePresentationTracksFieldsIndependentlyOfWindowStateObjectWillChange() {

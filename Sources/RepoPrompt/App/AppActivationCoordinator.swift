@@ -1,27 +1,6 @@
 import AppKit
+import Combine
 import Foundation
-
-/// RAII handle for `AppActivationCoordinator` subscriptions.
-final class AppActivationSubscription: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelAction: (@Sendable () -> Void)?
-
-    init(_ cancel: @escaping @Sendable () -> Void) {
-        cancelAction = cancel
-    }
-
-    func cancel() {
-        let action = lock.withLock {
-            defer { cancelAction = nil }
-            return cancelAction
-        }
-        action?()
-    }
-
-    deinit {
-        cancel()
-    }
-}
 
 /// Pure Dock-reopen decision for `NSApplicationDelegate.applicationShouldHandleReopen`.
 enum AppReopenAction: Equatable {
@@ -86,10 +65,10 @@ final class AppActivationCoordinator {
     private let postPresentationDelay: Duration
     private let isAppActive: () -> Bool
     private var observers: [NSObjectProtocol] = []
-    private var postPresentationHandlers: [(id: UUID, action: @MainActor () -> Void)] = []
-    private var postPresentationTask: Task<Void, Never>?
+    private let postPresentation = PassthroughSubject<Void, Never>()
+    private(set) var postPresentationTask: Task<Void, Never>?
     private var activationGeneration: UInt64 = 0
-    private var isStarted = false
+    private var notificationCenter: NotificationCenter?
 
     init(
         postPresentationDelay: Duration = AppActivationCoordinator.defaultPostPresentationDelay,
@@ -100,15 +79,15 @@ final class AppActivationCoordinator {
     }
 
     func start(notificationCenter: NotificationCenter = .default) {
-        guard !isStarted else { return }
-        isStarted = true
+        guard self.notificationCenter == nil else { return }
+        self.notificationCenter = notificationCenter
         observers.append(notificationCenter.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.applicationDidBecomeActive()
+                _ = self?.applicationDidBecomeActive()
             }
         })
         observers.append(notificationCenter.addObserver(
@@ -122,23 +101,17 @@ final class AppActivationCoordinator {
         })
     }
 
-    @discardableResult
-    func registerPostPresentationHandler(_ action: @escaping @MainActor () -> Void) -> AppActivationSubscription {
-        let id = UUID()
-        postPresentationHandlers.append((id: id, action: action))
-        return AppActivationSubscription { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.postPresentationHandlers.removeAll { $0.id == id }
-            }
-        }
+    func registerPostPresentationHandler(_ action: @escaping @MainActor () -> Void) -> AnyCancellable {
+        postPresentation.sink { action() }
     }
 
-    func applicationDidBecomeActive() {
+    @discardableResult
+    func applicationDidBecomeActive() -> Task<Void, Never> {
         activationGeneration &+= 1
         let generation = activationGeneration
         postPresentationTask?.cancel()
         let delay = postPresentationDelay
-        postPresentationTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             if delay > .zero {
                 try? await Task.sleep(for: delay)
             } else {
@@ -150,8 +123,10 @@ final class AppActivationCoordinator {
                   isAppActive()
             else { return }
             postPresentationTask = nil
-            runPostPresentationHandlers()
+            postPresentation.send(())
         }
+        postPresentationTask = task
+        return task
     }
 
     func applicationDidResignActive() {
@@ -160,27 +135,13 @@ final class AppActivationCoordinator {
         postPresentationTask = nil
     }
 
-    private func runPostPresentationHandlers() {
-        let handlers = postPresentationHandlers.map(\.action)
-        for handler in handlers {
-            handler()
-        }
-    }
-
-    func stop(notificationCenter: NotificationCenter = .default) {
+    func stop() {
         applicationDidResignActive()
         for observer in observers {
-            notificationCenter.removeObserver(observer)
+            notificationCenter?.removeObserver(observer)
         }
         observers.removeAll()
-        isStarted = false
-    }
-
-    /// Yields briefly outside `XCTest` so AppKit can order the newly focused window front and
-    /// composite its initial frame before buffered background work runs on `@MainActor`.
-    static func yieldForWindowPresentationIfInteractive(delay: Duration) async {
-        guard delay > .zero, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        try? await Task.sleep(for: delay)
+        notificationCenter = nil
     }
 }
 
@@ -190,9 +151,8 @@ final class AppActivationCoordinator {
 final class DirectCLIFocusRefreshScheduler {
     private let cooldown: Duration
     private let postPresentationDelay: Duration
-    private var hasHadInitialFocus = false
     private var lastRefreshAt: ContinuousClock.Instant?
-    private var pendingCancellation: AppActivationSubscription?
+    private var pendingTask: Task<Void, Never>?
 
     init(
         cooldown: Duration = .seconds(30),
@@ -202,37 +162,43 @@ final class DirectCLIFocusRefreshScheduler {
         self.postPresentationDelay = postPresentationDelay
     }
 
+    @discardableResult
     func handleFocusChange(
         _ focused: Bool,
         isStillEligible: @escaping @MainActor () -> Bool,
         refresh: @escaping @MainActor (Bool) async -> Void
-    ) {
+    ) -> Task<Void, Never>? {
         guard focused else {
             cancel()
-            return
+            return nil
         }
-        let isFirstFocus = !hasHadInitialFocus
-        hasHadInitialFocus = true
-        let now = ContinuousClock.now
-        if !isFirstFocus, let lastRefreshAt, lastRefreshAt.duration(to: now) < cooldown {
-            return
+        if let lastRefreshAt, lastRefreshAt.duration(to: .now) < cooldown {
+            return nil
         }
         cancel()
-        let delay = isFirstFocus ? .zero : postPresentationDelay
+        let isFirstFocus = lastRefreshAt == nil
+        let delay = postPresentationDelay
         let task = Task { @MainActor [weak self] in
             if delay > .zero {
                 try? await Task.sleep(for: delay)
             }
-            guard let self, !Task.isCancelled, isStillEligible() else { return }
-            lastRefreshAt = ContinuousClock.now
-            pendingCancellation = nil
+            guard !Task.isCancelled, self != nil, isStillEligible() else { return }
             await refresh(!isFirstFocus)
+            // A blur may have cancelled this task and installed a replacement during refresh.
+            guard !Task.isCancelled else { return }
+            self?.lastRefreshAt = .now
+            self?.pendingTask = nil
         }
-        pendingCancellation = AppActivationSubscription { task.cancel() }
+        pendingTask = task
+        return task
     }
 
     func cancel() {
-        pendingCancellation?.cancel()
-        pendingCancellation = nil
+        pendingTask?.cancel()
+        pendingTask = nil
+    }
+
+    deinit {
+        pendingTask?.cancel()
     }
 }

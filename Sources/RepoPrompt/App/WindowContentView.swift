@@ -5,6 +5,7 @@
 //  Created by Eric Provencher on 2025-03-24.
 //
 
+import Combine
 import Observation
 import RepoPromptDesignSystem
 import RepoPromptSettingsUI
@@ -18,30 +19,22 @@ import SwiftUI
 final class WindowChromePresentation {
     var displayedWindowTitle: String = WindowTitleFormatter.defaultTitle {
         didSet {
-            guard !displayedWindowTitleObservers.isEmpty else { return }
-            let title = displayedWindowTitle
-            for entry in displayedWindowTitleObservers {
-                entry.action(title)
-            }
+            #if DEBUG
+                titleChanges.send(displayedWindowTitle)
+            #endif
         }
     }
 
     var isPresentationVisible: Bool = true
     var isCurrentlyFocused: Bool = false
 
-    @ObservationIgnored private var displayedWindowTitleObservers: [(id: UUID, action: (String) -> Void)] = []
+    #if DEBUG
+        private let titleChanges = PassthroughSubject<String, Never>()
 
-    @discardableResult
-    func observeDisplayedWindowTitle(_ action: @escaping (String) -> Void) -> AppActivationSubscription {
-        let id = UUID()
-        displayedWindowTitleObservers.append((id: id, action: action))
-        action(displayedWindowTitle)
-        return AppActivationSubscription { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.displayedWindowTitleObservers.removeAll { $0.id == id }
-            }
+        func observeDisplayedWindowTitle(_ action: @escaping (String) -> Void) -> AnyCancellable {
+            titleChanges.prepend(displayedWindowTitle).sink(receiveValue: action)
         }
-    }
+    #endif
 }
 
 /// Non-publishing lifetime container so `WindowContentView` owns its `WindowState` across scene
@@ -69,6 +62,7 @@ private struct WindowChromePresentationModifier: ViewModifier {
 }
 
 struct MainWindowRoot: View {
+    @Environment(\.openWindow) private var openWindow
     let content: WindowContentView
     let versionManager: VersionManager
     let sparkleManager: SparkleUpdaterManager
@@ -87,23 +81,31 @@ struct MainWindowRoot: View {
             .frame(minWidth: 948, idealWidth: 1080, minHeight: 600)
             .environment(\.font, fontScale.preset.font)
             .environment(\.repoPromptFontScalePreset, fontScale.preset)
+            .onAppear {
+                GlobalKeyboardShortcutsCoordinator.shared.installUpdateAction { [sparkleManager] in
+                    if sparkleManager.availableUpdate != nil {
+                        sparkleManager.performAvailableUpdateAction()
+                    } else if sparkleManager.canInitiateUpdateCheck {
+                        sparkleManager.checkForUpdates()
+                    }
+                }
+
+                // An AppKit host uses the global actions above but has no scene opener of its own.
+                guard !content.hostedByAppKit else { return }
+                AppWindowOpener.shared.mainWindowRegistered()
+                AppWindowOpener.shared.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
+            }
     }
 }
 
-/// This view holds exactly one @StateObject WindowState, meaning
-/// each new Window/Scene gets its own WindowState.
+/// Each scene owns one window state without observing every change it publishes.
 struct WindowContentView: View {
-    @Environment(\.openWindow) private var openWindow
     @EnvironmentObject var versionManager: VersionManager
     /// Not observed: only the lifecycle callbacks below use it, and observing it re-evaluated every
     /// window root whenever any window opened or closed.
     private var windowStatesManager: WindowStatesManager {
         WindowStatesManager.shared
     }
-
-    /// Passed directly (not `@EnvironmentObject`) so passive Sparkle update checks on app
-    /// activation never invalidate `WindowContentView` or rebuild `ContentView`.
-    private let sparkleManager: SparkleUpdaterManager
 
     /// Non-publishing lifetime owner for the window's `WindowState`.
     @StateObject private var owner: WindowStateLifetimeOwner
@@ -112,17 +114,15 @@ struct WindowContentView: View {
         owner.windowState
     }
 
-    private let hostedByAppKit: Bool
+    fileprivate let hostedByAppKit: Bool
 
-    init(restoredState: WindowState, sparkleManager: SparkleUpdaterManager? = nil) {
+    init(restoredState: WindowState) {
         hostedByAppKit = true
-        self.sparkleManager = sparkleManager ?? SparkleUpdaterManager.shared
         _owner = StateObject(wrappedValue: WindowStateLifetimeOwner(windowState: restoredState))
     }
 
-    init(openRequestID: UUID? = nil, sparkleManager: SparkleUpdaterManager? = nil) {
+    init(openRequestID: UUID? = nil) {
         hostedByAppKit = false
-        self.sparkleManager = sparkleManager ?? SparkleUpdaterManager.shared
         _owner = StateObject(wrappedValue: WindowStateLifetimeOwner(windowState: WindowState(
             domainRuntime: AppDomainRuntimeComposition.shared.runtime,
             openRequestID: openRequestID
@@ -137,7 +137,6 @@ struct WindowContentView: View {
             .environmentObject(windowState) // If your subviews need it
             .modifier(WindowChromePresentationModifier(chrome: windowState.chromePresentation))
             .environment(\.agentModePerfRecorder, windowState.agentModeViewModel.perfRecorder)
-            .environmentObject(sparkleManager)
             .environmentObject(versionManager) // Pass versionManager to ContentView
             .removingSystemToolbarTitle()
             .background {
@@ -153,19 +152,6 @@ struct WindowContentView: View {
                 }
                 MCPExternalEventsMonitor.shared.scheduleCleanupOnce()
                 GlobalKeyboardShortcutsCoordinator.shared.closeMenuShortcut.reconcile()
-
-                GlobalKeyboardShortcutsCoordinator.shared.installUpdateAction { [sparkleManager] in
-                    if sparkleManager.availableUpdate != nil {
-                        sparkleManager.performAvailableUpdateAction()
-                    } else if sparkleManager.canInitiateUpdateCheck {
-                        sparkleManager.checkForUpdates()
-                    }
-                }
-
-                // An AppKit host uses the global actions above but has no scene opener of its own.
-                guard !hostedByAppKit else { return }
-                AppWindowOpener.shared.mainWindowRegistered()
-                AppWindowOpener.shared.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
             }
             // Cleanup if the window goes away
             .onDisappear {

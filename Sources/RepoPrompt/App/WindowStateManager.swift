@@ -369,22 +369,19 @@ class WindowStatesManager: ObservableObject {
 
         if touchesProcessWideState {
             let settingsObservation = GlobalSettingsStore.shared.observeChanges { [weak self] _ in
-                RunLoop.main.perform {
-                    MainActor.assumeIsolated {
-                        guard let self, !self.isTerminating else { return }
-                        self.scheduleKeyboardShortcutsStateUpdate()
-                    }
-                }
+                self?.scheduleKeyboardShortcutsStateUpdate()
             }
             AnyCancellable { settingsObservation.cancel() }.store(in: &focusCancellables)
+            // Release Carbon reservations immediately when another application takes focus.
+            NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+                .sink { _ in KeyboardShortcuts.isEnabled = false }
+                .store(in: &focusCancellables)
             for name in [
-                NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                NSApplication.didBecomeActiveNotification,
                 NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
-                UserDefaults.didChangeNotification
+                NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification
             ] {
                 NotificationCenter.default.publisher(for: name)
-                    .receive(on: RunLoop.main)
                     .sink { [weak self] _ in self?.scheduleKeyboardShortcutsStateUpdate() }
                     .store(in: &focusCancellables)
             }
@@ -1417,9 +1414,15 @@ class WindowStatesManager: ObservableObject {
         }
     }
 
+    /// Called synchronously after the recorder finishes saving, including same-key edits.
+    /// The pinned library registers the chord before returning even when monitoring is off.
+    func keyboardShortcutWasRecorded() {
+        updateKeyboardShortcutsState(bindingsDirty: true)
+    }
+
     /// Application commands remain available in Settings and after the last main window closes.
     /// Individual workspace/session handlers additionally require a key main window.
-    private func updateKeyboardShortcutsState() {
+    private func updateKeyboardShortcutsState(bindingsDirty: Bool = false) {
         // Skip during termination to prevent observation crashes
         guard !isTerminating else { return }
 
@@ -1437,7 +1440,10 @@ class WindowStatesManager: ObservableObject {
         let eligible = keyWindow != nil && NSApplication.shared.modalWindow == nil
             && keyWindow?.attachedSheet == nil
             && allWindows.contains { $0.nsWindow === keyWindow && !$0.isClosing }
-        GlobalKeyboardShortcutsCoordinator.shared.updateRegistrationContext(hasEligibleMainWindow: eligible)
+        GlobalKeyboardShortcutsCoordinator.shared.updateRegistrationContext(
+            hasEligibleMainWindow: eligible,
+            bindingsDirty: bindingsDirty
+        )
     }
 
     // MARK: - Window Lookup Helpers (for MCP routing)
@@ -1482,6 +1488,8 @@ class WindowStatesManager: ObservableObject {
                     self.closingWindowReferences.compactMap(\.value)
             )
             self.isTerminating = true
+            self.activationCoordinator.stop()
+            if self.touchesProcessWideState { KeyboardShortcuts.isEnabled = false }
             self.restoreCoordinator.cancelForTermination()
             self.resumeWorkspaceLinkRestoreWaitersIfReady()
             // Before any async teardown: `stopAllServers()` clears each window's MCP tools request,

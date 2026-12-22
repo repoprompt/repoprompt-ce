@@ -272,7 +272,9 @@ struct ShortcutPreferenceRow: View {
                 Text(title)
                     .frame(minWidth: 220, alignment: .leading)
                 Spacer(minLength: 12)
-                KeyboardShortcuts.Recorder(for: shortcut)
+                KeyboardShortcuts.Recorder(for: shortcut) { _ in
+                    WindowStatesManager.shared.keyboardShortcutWasRecorded()
+                }
             }
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)

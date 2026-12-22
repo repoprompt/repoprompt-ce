@@ -13,14 +13,19 @@ final class KeyboardShortcutBindingDisplay: ObservableObject {
     @Published private(set) var shortcutsEnabled = true
     private var observations: Set<AnyCancellable> = []
     private var settingsObservation: SettingsSubscription?
-    private var cachedRawValues: [KeyboardShortcuts.Name: String?] = [:]
+    private var cachedRawValues: [KeyboardShortcuts.Name: String] = [:]
     private static let catalogNames: [KeyboardShortcuts.Name] = KeyboardShortcutCatalog.sections
         .flatMap(\.bindings)
         .map(\.name)
 
     init() {
         refresh()
-        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+        // Shortcut descriptions depend on the keyboard layout as well as the stored chord.
+        NotificationCenter.default.publisher(for: NSTextInputContext.keyboardSelectionDidChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refresh() }
+            .store(in: &observations)
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.refreshIfShortcutDefaultsChanged() }
             .store(in: &observations)
@@ -50,7 +55,7 @@ final class KeyboardShortcutBindingDisplay: ObservableObject {
 
     func refresh() {
         let defaults = UserDefaults.standard
-        var updatedRaw: [KeyboardShortcuts.Name: String?] = [:]
+        var updatedRaw: [KeyboardShortcuts.Name: String] = [:]
         updatedRaw.reserveCapacity(Self.catalogNames.count)
         let updated = Dictionary(uniqueKeysWithValues: Self.catalogNames.map { name in
             updatedRaw[name] = defaults.string(forKey: "KeyboardShortcuts_\(name.rawValue)")

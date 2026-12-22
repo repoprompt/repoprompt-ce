@@ -151,7 +151,7 @@ final class SparkleUpdaterManager: ObservableObject {
     }
 
     private var activationCheckObserverInstalled = false
-    private var activationCheckObservation: AppActivationSubscription?
+    private var activationCheckObservation: AnyCancellable?
 
     /// UserDefaults key for last passive appcast check timestamp
     private nonisolated static let lastCheckKey = "SparkleLastUpdateCheck"

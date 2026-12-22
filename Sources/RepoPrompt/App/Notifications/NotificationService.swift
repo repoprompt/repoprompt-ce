@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import os
 import RepoPromptSettingsCore
@@ -21,7 +22,7 @@ final class NotificationService: NSObject {
     private(set) var authorizationStatus: NotificationAuthorizationStatus = .notDetermined
     private var didInstallDelegate = false
     private var observers: [NSObjectProtocol] = []
-    private var postPresentationObservation: AppActivationSubscription?
+    private var postPresentationObservation: AnyCancellable?
 
     private(set) lazy var agentNotifications = AgentNotificationCoordinator(
         client: client,
