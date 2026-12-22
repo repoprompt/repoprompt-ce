@@ -3,7 +3,7 @@ import SwiftUI
 
 struct TipBuildHistoryView: View {
     @ObservedObject var store: TipHistoryStore
-    @ObservedObject var manager: SparkleUpdaterManager
+    let manager: SparkleUpdaterManager
     @State private var expanded = false
 
     var body: some View {

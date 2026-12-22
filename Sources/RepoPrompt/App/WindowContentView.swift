@@ -61,6 +61,20 @@ private struct WindowChromePresentationModifier: ViewModifier {
     }
 }
 
+private struct VersionManagerSheetsModifier: ViewModifier {
+    @Bindable var versionManager: VersionManager
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $versionManager.shouldShowWelcomeView) {
+                WelcomeView(isPresented: $versionManager.shouldShowWelcomeView, versionManager: versionManager)
+            }
+            .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
+                VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
+            }
+    }
+}
+
 struct MainWindowRoot: View {
     @Environment(\.openWindow) private var openWindow
     let content: WindowContentView
@@ -73,8 +87,7 @@ struct MainWindowRoot: View {
             .environment(\.navigateToLoadedAgentSession) { sessionID in
                 await AppDeepLinkRouter.shared.routeLoadedAgentSession(sessionID: sessionID)
             }
-            .environmentObject(versionManager)
-            .environmentObject(sparkleManager)
+            .environment(versionManager)
             .environmentObject(WindowStatesManager.shared)
             .environmentObject(fontScale)
             .toolbarRole(.automatic)
@@ -100,7 +113,7 @@ struct MainWindowRoot: View {
 
 /// Each scene owns one window state without observing every change it publishes.
 struct WindowContentView: View {
-    @EnvironmentObject var versionManager: VersionManager
+    @Environment(VersionManager.self) private var versionManager
     /// Not observed: only the lifecycle callbacks below use it, and observing it re-evaluated every
     /// window root whenever any window opened or closed.
     private var windowStatesManager: WindowStatesManager {
@@ -137,7 +150,6 @@ struct WindowContentView: View {
             .environmentObject(windowState) // If your subviews need it
             .modifier(WindowChromePresentationModifier(chrome: windowState.chromePresentation))
             .environment(\.agentModePerfRecorder, windowState.agentModeViewModel.perfRecorder)
-            .environmentObject(versionManager) // Pass versionManager to ContentView
             .removingSystemToolbarTitle()
             .background {
                 if !hostedByAppKit {
@@ -158,12 +170,7 @@ struct WindowContentView: View {
                 guard !hostedByAppKit else { return }
                 Self.close(windowState)
             }
-            .sheet(isPresented: $versionManager.shouldShowWelcomeView) {
-                WelcomeView(isPresented: $versionManager.shouldShowWelcomeView, versionManager: versionManager)
-            }
-            .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
-                VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
-            }
+            .modifier(VersionManagerSheetsModifier(versionManager: versionManager))
     }
 
     static func close(_ windowState: WindowState) {

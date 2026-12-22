@@ -253,16 +253,14 @@ extension WindowState {
         .sink { [weak self, weak window] notification in
             guard let self, let window, nsWindow === window, !isClosing else { return }
             scheduleFocusUpdate(from: window)
-            if notification.name == NSWindow.didBecomeKeyNotification || notification.name == NSApplication.didBecomeActiveNotification,
-               NSApplication.shared.isActive, window.isKeyWindow
-            {
-                workspaceManager.refreshWorkspaceOpeningAvailability()
-            }
+            let coordinator = (windowStatesManager ?? WindowStatesManager.shared).activationCoordinator
+            coordinator.handleWorkspaceFocusChange(notification.name, for: self, window: window)
         }
         .store(in: &focusCancellables)
     }
 
     func removeFocusObservers() {
+        (windowStatesManager ?? WindowStatesManager.shared).activationCoordinator.cancelWorkspaceOpeningAvailabilityRefresh(for: windowID)
         focusCancellables.removeAll()
         focusObservedWindow = nil
     }

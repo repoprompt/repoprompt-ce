@@ -77,6 +77,40 @@ final class WindowStateTabbingTests: XCTestCase {
         XCTAssertNil(item.title)
     }
 
+    func testVersionManagerAndShortcutDisplayTrackPropertiesIndependently() async {
+        let versionManager = VersionManager()
+        let popupInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = versionManager.shouldShowVersionPopup
+        } onChange: {
+            popupInvalidations.withLock { $0 += 1 }
+        }
+        versionManager.shouldShowVersionButton.toggle()
+        versionManager.shouldShowWelcomeView.toggle()
+        XCTAssertEqual(popupInvalidations.withLock { $0 }, 0)
+        versionManager.shouldShowVersionPopup.toggle()
+        XCTAssertEqual(popupInvalidations.withLock { $0 }, 1)
+
+        let display = KeyboardShortcutBindingDisplay()
+        let labelInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        let observerCalls = OSAllocatedUnfairLock(initialState: 0)
+        let subscription = display.observeChanges {
+            observerCalls.withLock { $0 += 1 }
+        }
+        defer { subscription.cancel() }
+        withObservationTracking {
+            _ = display.labels
+        } onChange: {
+            labelInvalidations.withLock { $0 += 1 }
+        }
+        let unrelatedKey = "KeyboardShortcutBindingDisplay.UnrelatedProbe.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: unrelatedKey) }
+        UserDefaults.standard.set("probe", forKey: unrelatedKey)
+        await nextMenuTurn()
+        XCTAssertEqual(labelInvalidations.withLock { $0 }, 0)
+        XCTAssertEqual(observerCalls.withLock { $0 }, 0)
+    }
+
     func testNavigationHUDTracksQueryFlagsWithoutInvalidatingPresentation() {
         let hud = AgentNavigationHUDViewModel()
         let presentedInvalidations = OSAllocatedUnfairLock(initialState: 0)

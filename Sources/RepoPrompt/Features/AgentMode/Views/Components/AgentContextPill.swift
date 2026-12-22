@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import KeyboardShortcuts
 import RepoPromptAgentRuntime
@@ -23,10 +22,6 @@ struct AgentContextPill: View {
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     private let settings = GlobalSettingsStore.shared
-    @State private var contextComposerShortcutLabel =
-        GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay.labels[.toggleContextComposer]
-            ?? KeyboardShortcuts.getShortcut(for: .toggleContextComposer)?.description
-            ?? ""
 
     private var estimatedUsedTokens: Int? {
         runtimeVM.snapshot.displayUsedTokens
@@ -72,11 +67,6 @@ struct AgentContextPill: View {
         runtimeVM.snapshot.selectionTokens
     }
 
-    private var contextComposerActionText: String {
-        guard !contextComposerShortcutLabel.isEmpty else { return "Click to review and edit" }
-        return "Click to review and edit · \(contextComposerShortcutLabel)"
-    }
-
     private var claudePressureNotice: String? {
         let threshold = settings.claudeWakeCompactionThresholdPercent()
         guard threshold > 0, let state = runtimeVM.snapshot.claudeWakePressure else { return nil }
@@ -116,7 +106,6 @@ struct AgentContextPill: View {
         if let selectionTokens {
             lines.append("Selection: \(AgentContextIndicator.formatTokens(selectionTokens)) tokens")
         }
-        lines.append(contextComposerActionText)
 
         return lines.joined(separator: "\n")
     }
@@ -163,17 +152,20 @@ struct AgentContextPill: View {
             .agentPillSurface(cornerRadius: cornerRadius, strokeColor: Color.secondary.opacity(0.15), lineWidth: 0.5)
         }
         .buttonStyle(.plain)
-        .hoverTooltip(contextUsageTooltip(detailedFileSummaryText: detailedFileSummaryText), .top)
+        .modifier(ContextUsageTooltip(summary: contextUsageTooltip(detailedFileSummaryText: detailedFileSummaryText)))
         .accessibilityLabel("Agent context: \(detailedFileSummaryText)")
         .accessibilityHint(claudePressureNotice ?? "Review and edit selected context")
-        .onReceive(
-            GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay.$labels
-                .map { $0[.toggleContextComposer] ?? "" }
-                .removeDuplicates()
-        ) { nextLabel in
-            if contextComposerShortcutLabel != nextLabel {
-                contextComposerShortcutLabel = nextLabel
-            }
-        }
+    }
+}
+
+/// A keyboard remap should update the hint without rebuilding the selection summary.
+private struct ContextUsageTooltip: ViewModifier {
+    let summary: String
+    private let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+
+    func body(content: Content) -> some View {
+        let label = display.labels[.toggleContextComposer] ?? ""
+        let action = label.isEmpty ? "Click to review and edit" : "Click to review and edit · \(label)"
+        content.hoverTooltip("\(summary)\n\(action)", .top)
     }
 }

@@ -9,7 +9,7 @@ struct AgentRepromptPill: View {
     let setEnabled: (Bool) -> Void
     let openSettings: () -> Void
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     private var rewriteKey: String {
         shortcutDisplay.localLabel(for: .repromptDraft)

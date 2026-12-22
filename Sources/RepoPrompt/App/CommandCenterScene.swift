@@ -59,9 +59,9 @@ final class CommandCenterMenuItem {
         settingsObservation = settings.observeChanges { _ in
             RunLoop.main.perform { MainActor.assumeIsolated { refresh() } }
         }
-        displayObservation = display.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { _ in refresh() }
+        displayObservation = display.observeChanges {
+            RunLoop.main.perform { MainActor.assumeIsolated { refresh() } }
+        }
     }
 }
 
