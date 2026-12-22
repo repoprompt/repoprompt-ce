@@ -79,6 +79,13 @@ class AppShellReactivityGuardrailsTests(unittest.TestCase):
             code, out, err = self.run_main("check", "--root", tmp)
             self.assertEqual(code, 0, err)
             self.assertIn("app shell reactivity guardrails: ok", out)
+            self.assertEqual(
+                guardrails.load_baseline(root / guardrails.DEFAULT_BASELINE),
+                {
+                    "Sources/RepoPrompt/App/AppActivationCoordinator.swift": {"did_become_active_observer": 1},
+                    "Sources/RepoPrompt/App/LegacyCoordinator.swift": {"app_observable_object": 1},
+                },
+            )
 
     def test_hard_bans_reject_on_receive_userdefaults_activation_and_common_timer(self) -> None:
         cases = [
@@ -130,6 +137,95 @@ let timer = Timer.publish(
                 code, _, err = self.run_main("check", "--root", tmp)
                 self.assertEqual(code, 1)
                 self.assertIn(expected_rule, err)
+                baseline = root / guardrails.DEFAULT_BASELINE
+                before = baseline.read_bytes()
+                code, _, err = self.run_main("update", "--root", tmp, "--allow-regression")
+                self.assertEqual(code, 1)
+                self.assertIn(expected_rule, err)
+                self.assertEqual(baseline.read_bytes(), before)
+
+    def test_on_receive_checks_the_publisher_and_not_the_action(self) -> None:
+        source = """
+extension View {
+    func watch() -> some View {
+        onReceive(NotificationCenter.default.publisher(
+            for: UserDefaults.didChangeNotification, object: nil
+        ).receive(on: RunLoop.main)) { _ in }
+            .onReceive(other, perform: { _ in
+                inspect(UserDefaults.didChangeNotification, NSWindow.didBecomeKeyNotification)
+            },)
+    }
+}
+"""
+        violations, _, _ = guardrails.scan_file("Page.swift", source, is_app_shell=False)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("view_on_receive_userdefaults_did_change: Page.swift:4:", violations[0])
+
+    def test_local_notification_publisher_and_scoped_names(self) -> None:
+        source = """
+func bad() -> some View {
+    let events = NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)
+    return VStack { Text("x") }.onReceive(events.receive(on: RunLoop.main)) { _ in }
+}
+func clean() -> some View {
+    let events = other
+    return VStack {
+        let events = center.publisher(for: UserDefaults.didChangeNotification)
+        Text("y")
+    }.onReceive(events) { _ in }
+}
+"""
+        violations, _, _ = guardrails.scan_file("Page.swift", source, is_app_shell=False)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("view_on_receive_activation_notification: Page.swift:4:", violations[0])
+
+    def test_merged_publisher_keeps_both_inputs_visible(self) -> None:
+        source = """
+let events = center.publisher(for: UserDefaults.didChangeNotification)
+Text("x").onReceive(events.merge(with: center.publisher(for: NSWindow.didBecomeKeyNotification))) { _ in }
+"""
+        issues, _, _ = guardrails.scan_file("Page.swift", source, is_app_shell=False)
+        self.assertEqual([issue.split(":")[0] for issue in issues], [
+            "view_on_receive_userdefaults_did_change",
+            "view_on_receive_activation_notification",
+        ])
+
+    def test_malformed_baseline_is_not_replaced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            for data in ("[]", '{"file_ceilings":{"Foo.swift":{"app_observable_object":true}}}'):
+                write(root, str(guardrails.DEFAULT_BASELINE), data)
+                for command in ("check", "update"):
+                    code, _, err = self.run_main(command, "--root", tmp)
+                    self.assertEqual(code, 1)
+                    self.assertIn("app shell reactivity guardrails:", err)
+                    self.assertEqual((root / guardrails.DEFAULT_BASELINE).read_text(encoding="utf-8"), data)
+
+    def test_timer_checks_only_its_own_run_loop_mode(self) -> None:
+        for mode in (".common", "(.common)", "RunLoop.Mode.common", "Foundation.RunLoop.Mode.common"):
+            with self.subTest(mode=mode):
+                text = f"Foundation.Timer.publish(every: 5, on: .main, in: {mode})"
+                failures, _, _ = guardrails.scan_file("Timer.swift", text, is_app_shell=False)
+                self.assertEqual(len(failures), 1)
+                self.assertIn("timer_publish_common_mode", failures[0])
+        text = "Timer.publish(every: interval(in: .common), on: .main, in: .default)"
+        self.assertFalse(guardrails.scan_file("Timer.swift", text, is_app_shell=False)[0])
+
+    def test_observable_object_conformances_ignore_generic_constraints(self) -> None:
+        text = """
+final class Holder<T>: NSObject where T: ObservableObject {}
+final class Box<T: ObservableObject>: Wrapper<T> {}
+final class Observer {}
+extension Observer: Combine.ObservableObject {}
+final class ViewModel<T>: NSObject,
+    ObservableObject where T: Equatable {}
+final class Isolated: @MainActor ObservableObject {}
+"""
+        _, counts, details = guardrails.scan_file("Models.swift", text, is_app_shell=True)
+        self.assertEqual(counts, {"app_observable_object": 3})
+        self.assertEqual(details["app_observable_object"], ["Models.swift:5", "Models.swift:6", "Models.swift:8"])
+        self.assertEqual(guardrails.scan_file("Models.swift", text, is_app_shell=False)[1], {})
 
     def test_unlisted_new_files_cannot_add_did_become_active_or_app_observable_object(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,6 +12,9 @@ Enforces two classes of invariants across Sources/RepoPrompt/:
    - `app_observable_object`: `ObservableObject` class declarations in Sources/RepoPrompt/App/
      (new App-shell coordinators must use `@Observable`)
 
+The syntax scan covers direct calls and simple local notification publisher bindings.
+It does not resolve imported types, computed properties or arbitrary publisher data flow.
+
 Usage:
   app_shell_reactivity_guardrails.py report [--root DIR] [--details]
   app_shell_reactivity_guardrails.py check  [--root DIR] [--baseline FILE]
@@ -27,7 +30,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from modularization_metrics import swift_files
+from modularization_metrics import declaration_blocks, swift_files
 from swift_imports import SwiftImportScanError, mask_non_code, strip_bom
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -48,27 +51,81 @@ RATCHET_RULES: Tuple[str, ...] = (
     "app_observable_object",
 )
 
-_ON_RECEIVE_CALL = re.compile(r"\.\s*onReceive\s*\(")
+_ON_RECEIVE_CALL = re.compile(r"\bonReceive\s*\(")
 _TIMER_PUBLISH_CALL = re.compile(r"\bTimer\s*\.\s*publish\s*\(")
 _USERDEFAULTS_DID_CHANGE = re.compile(r"\bUserDefaults\s*\.\s*didChangeNotification\b")
 _ACTIVATION_NOTIFICATION = re.compile(r"\b(?:didBecomeActiveNotification|didBecomeKeyNotification)\b")
-_COMMON_RUNLOOP_MODE = re.compile(r"\bin\s*:\s*(?:RunLoop\s*\.\s*Mode\s*)?\.\s*common\b")
+_COMMON_RUNLOOP_MODE = re.compile(
+    r"\s*in\s*:\s*(?:\(\s*)*(?:(?:Foundation\s*\.\s*)?RunLoop\s*\.\s*Mode\s*)?\.\s*common\b"
+)
 _DID_BECOME_ACTIVE = re.compile(r"\bdidBecomeActiveNotification\b")
-_OBSERVABLE_OBJECT_CLASS = re.compile(r"\bclass\s+`?\w+`?(?:\s*<[^>]*>)?\s*:\s*[^\{]*\bObservableObject\b")
+_CALL_DELIMITERS = re.compile(r"[][(){},]")
+_CONFORMANCE_TOKENS = re.compile(
+    r"->|[<>]|\bwhere\b|[:,]\s*(?:@(?:preconcurrency|MainActor)\s+)*(?:Combine\s*\.\s*)?ObservableObject\b"
+)
 
 
-def _extract_call_argument_slice(masked: str, open_paren_index: int) -> str:
-    """Return the substring inside balanced parentheses starting at `open_paren_index`."""
+def _call_arguments(masked: str, start: int) -> List[str]:
+    """Split after the opening parenthesis, preserving nested calls, collections and closures."""
     depth = 0
-    for idx in range(open_paren_index, len(masked)):
-        ch = masked[idx]
-        if ch == "(":
+    result = []
+    for match in _CALL_DELIMITERS.finditer(masked, start):
+        token = match[0]
+        if token == "," and depth == 0:
+            result.append(masked[start:match.start()])
+            start = match.end()
+        elif token in "([{":
             depth += 1
-        elif ch == ")":
-            depth -= 1
+        elif token in ")]}":
             if depth == 0:
-                return masked[open_paren_index + 1 : idx]
-    return masked[open_paren_index + 1 :]
+                return result + [masked[start:match.start()]]
+            depth -= 1
+    return result + [masked[start:]]
+
+
+def _publisher_input(masked: str, call: re.Match) -> str:
+    # In the two-argument form, notification names in perform: aren't subscriptions.
+    parts = _call_arguments(masked, call.end())
+    # A specialized publisher type can itself contain a top-level comma.
+    if len(parts) > 1 and not parts[-1].strip():
+        parts.pop()
+    if len(parts) > 1 and re.match(r"\s*perform\s*:", parts[-1]):
+        parts.pop()
+    publisher = ",".join(parts)
+    alias = re.match(r"\s*(\w+)\s*(?:\.|$)", publisher)
+    if alias:
+        # Follow simple immutable bindings in the same block. Never infer that a
+        # similarly named value in another scope carries the same notification.
+        tokens = re.compile(rf"[{{}}]|\blet\s+{alias[1]}\s*=\s*(?:\w+\s*\.\s*)+publisher\s*\(")
+        depth = 0
+        # Skip completed ViewBuilder scopes, e.g. VStack { ... }.onReceive(events).
+        for token in reversed(list(tokens.finditer(masked, 0, call.start()))):
+            if token[0] == "}":
+                depth += 1
+            elif token[0] == "{":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0:
+                # Keep the call site too, since it may merge another publisher.
+                return _call_arguments(masked, token.end())[0] + " " + publisher
+    return publisher
+
+
+def _conforms_to_observable_object(header: str) -> bool:
+    """Only count an inheritance entry, not a type argument or a where constraint."""
+    depth = 0
+    for match in _CONFORMANCE_TOKENS.finditer(header):
+        token = match[0]
+        if token == "<":
+            depth += 1
+        elif token == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0 and token == "where":
+            break
+        elif depth == 0 and token[0] in ":,":
+            return True
+    return False
 
 
 def scan_file(rel: str, raw: str, *, is_app_shell: bool) -> Tuple[List[str], Dict[str, int], Dict[str, List[str]]]:
@@ -76,6 +133,8 @@ def scan_file(rel: str, raw: str, *, is_app_shell: bool) -> Tuple[List[str], Dic
     stripped = strip_bom(raw)
     try:
         masked = mask_non_code(stripped, preserve_interpolations=True)
+        # Escaped identifiers name the same declarations. Preserve source line numbers.
+        masked = re.sub(r"`(\w+)`", r"\1", masked)
     except SwiftImportScanError as error:
         raise SwiftImportScanError(f"{rel}: {error}") from error
 
@@ -84,8 +143,8 @@ def scan_file(rel: str, raw: str, *, is_app_shell: bool) -> Tuple[List[str], Dic
     details: Dict[str, List[str]] = {rule: [] for rule in RATCHET_RULES}
 
     for match in _ON_RECEIVE_CALL.finditer(masked):
-        args_text = _extract_call_argument_slice(masked, match.end() - 1)
-        line_no = stripped.count("\n", 0, match.start()) + 1
+        args_text = _publisher_input(masked, match)
+        line_no = masked.count("\n", 0, match.start()) + 1
         if _USERDEFAULTS_DID_CHANGE.search(args_text):
             violations.append(
                 f"view_on_receive_userdefaults_did_change: {rel}:{line_no}: "
@@ -98,24 +157,27 @@ def scan_file(rel: str, raw: str, *, is_app_shell: bool) -> Tuple[List[str], Dic
             )
 
     for match in _TIMER_PUBLISH_CALL.finditer(masked):
-        args_text = _extract_call_argument_slice(masked, match.end() - 1)
-        if _COMMON_RUNLOOP_MODE.search(args_text):
-            line_no = stripped.count("\n", 0, match.start()) + 1
+        args = _call_arguments(masked, match.end())
+        if any(_COMMON_RUNLOOP_MODE.match(arg) for arg in args):
+            line_no = masked.count("\n", 0, match.start()) + 1
             violations.append(
                 f"timer_publish_common_mode: {rel}:{line_no}: "
                 "use .default run-loop mode (with tolerance) instead of .common for Timer.publish"
             )
 
     for match in _DID_BECOME_ACTIVE.finditer(masked):
-        line_no = stripped.count("\n", 0, match.start()) + 1
+        line_no = masked.count("\n", 0, match.start()) + 1
         counts["did_become_active_observer"] += 1
         details["did_become_active_observer"].append(f"{rel}:{line_no}")
 
-    if is_app_shell:
-        for match in _OBSERVABLE_OBJECT_CLASS.finditer(masked):
-            line_no = stripped.count("\n", 0, match.start()) + 1
-            counts["app_observable_object"] += 1
-            details["app_observable_object"].append(f"{rel}:{line_no}")
+    if is_app_shell and "ObservableObject" in masked:
+        for block in declaration_blocks(masked):
+            if block.kind not in ("class", "extension"):
+                continue
+            if _conforms_to_observable_object(masked[block.start:block.opening]):
+                line_no = masked.count("\n", 0, block.start) + 1
+                counts["app_observable_object"] += 1
+                details["app_observable_object"].append(f"{rel}:{line_no}")
 
     non_zero_counts = {rule: count for rule, count in sorted(counts.items()) if count > 0}
     non_zero_details = {rule: hits for rule, hits in sorted(details.items()) if hits}
@@ -161,6 +223,8 @@ def collect(
 
 def load_baseline(path: Path) -> Dict[str, Dict[str, int]]:
     document = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("app shell reactivity baseline must be an object")
     raw_map = document.get("file_ceilings")
     if not isinstance(raw_map, dict):
         raise ValueError("app shell reactivity baseline 'file_ceilings' must be an object")
@@ -279,7 +343,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "check" or (baseline_path.is_file() and not args.allow_regression):
         try:
             baseline_files = load_baseline(baseline_path)
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             print(f"app shell reactivity guardrails: {error}", file=sys.stderr)
             return 1
         problems = regressions(current_files, baseline_files)
