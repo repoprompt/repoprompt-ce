@@ -147,11 +147,22 @@ package struct MCPDomainCanonicalWorkspaceService {
         let files = try await Self.runBlocking {
             try limited.map(Self.codeMapResult)
         }
-        return try .object([
+        var reply: [String: Value] = [
             "files": .array(files),
             "updates_pending": .bool(false),
             "backend": .string("headless")
-        ])
+        ]
+        if args["retry_indexing"]?.boolValue == true {
+            // This backend parses files on every call and keeps no index, so none can have stopped.
+            let filePaths = limited.map { $0.resolvingSymlinksInPath().path }
+            reply["index_retries"] = .array(snapshot.roots.filter { root in
+                let rootPath = root.resolvingSymlinksInPath().path
+                return filePaths.contains { $0.hasPrefix(rootPath + "/") }
+            }.map { root in
+                .object(["root": .string(root.lastPathComponent), "outcome": .string("not_stopped")])
+            })
+        }
+        return try .object(reply)
     }
 
     package func renderFileTree(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {

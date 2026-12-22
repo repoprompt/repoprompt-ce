@@ -39,6 +39,24 @@ import XCTest
             XCTAssertEqual(options.contextID, "compose-context")
         }
 
+        func testStructureCommandForwardsRetryIndexingOnlyWhenGiven() throws {
+            func arguments(_ command: String) throws -> [String: Any] {
+                guard case let .aliasCall(toolName, args) = try MCPCommandParser.parseCommand(
+                    command, ctx: CommandParseContext()
+                ) else {
+                    XCTFail("Expected a tool call for \(command)")
+                    return [:]
+                }
+                XCTAssertEqual(toolName, "get_code_structure")
+                return args.mapValues(\.value)
+            }
+
+            XCTAssertNil(try arguments("structure src/")["retry_indexing"])
+            XCTAssertEqual(try arguments("structure src/ --retry-indexing")["retry_indexing"] as? Bool, true)
+            XCTAssertEqual(try arguments("structure src/ --retry-indexing=false")["retry_indexing"] as? Bool, false)
+            XCTAssertThrowsError(try arguments("structure src/ --retry-indexing=maybe"))
+        }
+
         func testExecModePrecedenceAndSelectorStateRemainUnchanged() {
             let mode = parseCLIMode(arguments: [
                 "rpce-cli",

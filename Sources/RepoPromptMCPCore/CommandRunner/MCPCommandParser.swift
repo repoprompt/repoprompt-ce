@@ -704,11 +704,14 @@ enum MCPCommandParser {
             return .aliasCall(toolName: "get_file_tree", args: args)
 
         // Code structure: structure [path ...] [--expand uses|used_by|both] [--depth 1...4] [--size small|medium|large]
+        // [--retry-indexing]
         // Omitting paths targets the current selection.
         case "structure", "struct", "map":
             let remaining = Array(parts.dropFirst())
             let flags = parseFlagArgs(remaining)
-            let allowedFlags: Set = ["paths", "path", "p", "expand", "depth", "signatures", "size"]
+            let allowedFlags: Set = [
+                "paths", "path", "p", "expand", "depth", "signatures", "size", "retry_indexing"
+            ]
             if let unknown = flags.named.keys.first(where: {
                 !allowedFlags.contains($0.replacingOccurrences(of: "-", with: "_"))
             }) {
@@ -740,6 +743,12 @@ enum MCPCommandParser {
                     throw CommandParseError.invalidArgument("structure --signatures must be true or false")
                 }
                 args["signatures"] = UncheckedSendableValue(signatures)
+            }
+            if let rawRetry = flags["retry-indexing"] ?? flags["retry_indexing"] {
+                guard let retry = parseBoolFlag(rawRetry) else {
+                    throw CommandParseError.invalidArgument("structure --retry-indexing must be true or false")
+                }
+                args["retry_indexing"] = UncheckedSendableValue(retry)
             }
             if let size = flags["size"] {
                 guard ["small", "medium", "large"].contains(size) else {

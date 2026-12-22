@@ -155,12 +155,20 @@ enum MCPCodeStructureRead {
                 ),
                 size: request.size, worktreeScope: worktreeScope
             )
-        case let .completed(aggregate, presentation, revalidation):
-            return Self.codeStructureReplyDTO(
+        case let .completed(aggregate, presentation, revalidation, indexRetries):
+            var reply = Self.codeStructureReplyDTO(
                 aggregate: aggregate, presentation: presentation, revalidation: revalidation,
                 includesSignatures: request.includesSignatures, budget: request.budget,
                 size: request.size, worktreeScope: worktreeScope
             )
+            reply.indexRetries = indexRetries?.map {
+                .init(
+                    root: $0.rootDisplayName,
+                    outcome: $0.outcome.code,
+                    retryAfterMilliseconds: $0.outcome.retryAfterMilliseconds
+                )
+            }
+            return reply
         }
     }
 

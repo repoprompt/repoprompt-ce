@@ -136,11 +136,21 @@ final class MCPDomainReadToolProviderTests: XCTestCase {
         } catch let error as MCPError {
             XCTAssertTrue(String(describing: error).contains("unknown get_code_structure parameter"))
         }
+        do {
+            _ = try await structure(["retry_indexing": .string("now")])
+            XCTFail("Expected invalid parameters")
+        } catch let error as MCPError {
+            XCTAssertTrue(String(describing: error).contains("retry_indexing must be a boolean"))
+        }
 
         let invocations = await recorder.snapshot()
         XCTAssertTrue(invocations.isEmpty)
         let resolutionCount = await resolutions.snapshot().count
         XCTAssertEqual(resolutionCount, 0, "argument validation must precede unrelated routing")
+
+        _ = try await structure(["paths": .array([.string("A.swift")]), "retry_indexing": .bool(true)])
+        let accepted = await recorder.snapshot()
+        XCTAssertEqual(accepted.count, 1, "retry_indexing must reach the backend")
     }
 
     func testResolveFailureReturnsTypedValueWithoutExecutingBackend() async throws {

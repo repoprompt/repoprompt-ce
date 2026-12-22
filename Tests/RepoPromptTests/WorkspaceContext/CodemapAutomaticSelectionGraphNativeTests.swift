@@ -714,7 +714,12 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
             )],
             receipt: nil, exclusions: exclusions
         )
-        let dto = Self.structureDTO(.init(status: .partial, roots: [root], issues: []))
+        var dto = Self.structureDTO(.init(status: .partial, roots: [root], issues: []))
+        let encoded = try XCTUnwrap(String(data: JSONEncoder().encode(dto), encoding: .utf8))
+        XCTAssertFalse(encoded.contains("index_retries"), "Only a retry request may add this key")
+        XCTAssertFalse(try Self.formattedStructure(dto).contains("Index retry"))
+        dto.indexRetries = [.init(root: "root", outcome: "rate_limited", retryAfterMilliseconds: 41500)]
+        XCTAssertTrue(try Self.formattedStructure(dto).contains("`root`: not retried; already retried recently, try again in 42 s"))
         let index = try XCTUnwrap(dto.roots.first?.index)
         XCTAssertEqual(index.state, .incomplete)
         XCTAssertEqual(index.indexed, 8)

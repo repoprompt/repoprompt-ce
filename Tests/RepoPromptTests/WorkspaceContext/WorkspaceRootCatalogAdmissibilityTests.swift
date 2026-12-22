@@ -2405,8 +2405,11 @@ final class WorkspaceCodemapStructureQueryExecutorTests: XCTestCase {
             files: [], request: request, includePathNotFoundIssue: false, rootScope: .allLoaded,
             boundLogicalNames: [:], presentationWillStart: { starts.append(true) }, phaseDidChange: { phases.append($0) }
         )
-        guard case let .completed(_, presentation, _) = selection else { return XCTFail("Empty selection must execute") }
+        guard case let .completed(_, presentation, _, indexRetries) = selection else {
+            return XCTFail("Empty selection must execute")
+        }
         XCTAssertNil(presentation)
+        XCTAssertNil(indexRetries, "A request that did not ask for a retry must not report one")
         XCTAssertTrue(starts.values.isEmpty)
         XCTAssertEqual(phases.values, [.graphSnapshot, .graphTraversal, .graphRevalidation, .assembly])
     }

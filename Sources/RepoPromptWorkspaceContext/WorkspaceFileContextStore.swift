@@ -292,6 +292,8 @@ package actor WorkspaceFileContextStore {
     var codemapGraphIndexRetryExhaustionByRootEpoch: [
         WorkspaceCodemapRootEpoch: CodemapGraphIndexRetryExhaustion
     ] = [:]
+    /// When an agent last restarted each root, for the per-root limit on agent retries.
+    var codemapAgentRetryUptimesByRootEpoch: [WorkspaceCodemapRootEpoch: UInt64] = [:]
     var codemapRootAuthorityRecoveryFlightsByRootEpoch: [
         WorkspaceCodemapRootEpoch: CodemapRootAuthorityRecoveryFlight
     ] = [:]

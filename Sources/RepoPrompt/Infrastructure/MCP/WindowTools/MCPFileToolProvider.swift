@@ -286,7 +286,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     }
 
     nonisolated static func codeStructureRequest(_ args: [String: Value]) throws -> WorkspaceCodemapStructureRequest {
-        let allowedKeys: Set = ["paths", "expand", "depth", "signatures", "size"]
+        let allowedKeys: Set = ["paths", "expand", "depth", "signatures", "size", "retry_indexing"]
         guard Set(args.keys).isSubset(of: allowedKeys) else {
             throw MCPError.invalidParams("unknown get_code_structure parameter")
         }
@@ -329,6 +329,16 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             includesSignatures = true
         }
 
+        let retriesIndexing: Bool
+        if let value = args["retry_indexing"] {
+            guard let retry = value.boolValue else {
+                throw MCPError.invalidParams("retry_indexing must be a boolean")
+            }
+            retriesIndexing = retry
+        } else {
+            retriesIndexing = false
+        }
+
         let size: WorkspaceCodemapGraphOutputSize
         if let value = args["size"] {
             guard let rawSize = value.stringValue,
@@ -349,7 +359,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             maximumDepth: direction == nil ? 0 : suppliedDepth,
             includesSignatures: includesSignatures,
             size: size,
-            budget: budget
+            budget: budget,
+            retriesIndexing: retriesIndexing
         )
     }
 

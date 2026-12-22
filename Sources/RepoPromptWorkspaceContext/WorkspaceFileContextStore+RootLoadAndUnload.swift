@@ -1259,6 +1259,7 @@ extension WorkspaceFileContextStore {
                 continuation.resume()
             }
             codemapGraphIndexBuildReschedulePendingRootEpochs.remove(rootEpoch)
+            codemapAgentRetryUptimesByRootEpoch.removeValue(forKey: rootEpoch)
             codemapSuspendedRootEpochs.remove(rootEpoch)
             codemapPauseRestoredRootEpochs.remove(rootEpoch)
             codemapResumeTransitionIDsByRootEpoch.removeValue(forKey: rootEpoch)

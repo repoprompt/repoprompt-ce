@@ -212,6 +212,27 @@ final class DirectHeadlessFileSearchFilterTests: XCTestCase {
         }
     }
 
+    /// Headless keeps no index, so a retry request is answered rather than rejected or ignored.
+    func testHeadlessCodeStructureAnswersRetryRequestsOnlyWhenAsked() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let source = fixture.root.appendingPathComponent("A.swift")
+        try "struct A { let id: Int }\n".write(to: source, atomically: true, encoding: .utf8)
+        let service = Self.service(roots: [fixture.root])
+        let paths = Value.array([.string(source.path)])
+
+        let plain = try await Self.value(service.inspectCodeStructure(Self.request(["paths": paths])))
+        XCTAssertEqual(Set(plain.objectValue?.keys.map(\.self) ?? []), ["files", "updates_pending", "backend"])
+
+        let retried = try await Self.value(service.inspectCodeStructure(Self.request([
+            "paths": paths, "retry_indexing": .bool(true)
+        ])))
+        XCTAssertEqual(retried.objectValue?["files"], plain.objectValue?["files"])
+        XCTAssertEqual(retried.objectValue?["index_retries"], .array([.object([
+            "root": .string(fixture.root.lastPathComponent), "outcome": .string("not_stopped")
+        ])]))
+    }
+
     private static func service(roots: [URL]) -> MCPDomainCanonicalWorkspaceService {
         let identity = DomainContextIdentity(workspaceID: UUID(), contextID: UUID())
         let snapshot: @Sendable () -> DomainCanonicalWorkspaceSnapshot = {

@@ -265,6 +265,7 @@ extension MCPDomainCanonicalToolDefinitions {
         - `depth`: Relationship depth 1...4 (default 1; meaningful only with `expand`).
         - `signatures`: Include codemap signature text (default true). False performs no artifact demands.
         - `size`: Output size `small`, `medium` (default), or `large`.
+        - `retry_indexing`: Restart indexing for requested roots that report it stopped or left files out, at most once a minute each; the reply gives each root's outcome. Send only when a reply says so.
 
         Inspect per-root results in mixed workspaces. `updates_pending` graph data is usable.
         When `truncated` is present, rerun the same call with the next larger `size`.
@@ -280,6 +281,7 @@ extension MCPDomainCanonicalToolDefinitions {
                 "depth": intProp("Relationship depth 1...4 (default 1)"),
                 "expand": stringProp("Relationships from each seed's perspective", enum: ["uses", "used_by", "both"]),
                 "paths": arrayProp("Optional one to 256 file or directory paths; omit for current selection", items: stringProp("File or directory path")),
+                "retry_indexing": boolProp("Restart stopped indexing for the requested roots (default false)"),
                 "signatures": boolProp("Include codemap signature text (default true)"),
                 "size": stringProp("Output size (default medium)", enum: ["small", "medium", "large"])
             ],

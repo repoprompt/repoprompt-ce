@@ -258,9 +258,12 @@ package struct MCPDomainReadToolProvider {
     ) throws {
         switch toolName {
         case "get_code_structure":
-            let allowedKeys: Set = ["paths", "expand", "depth", "signatures", "size"]
+            let allowedKeys: Set = ["paths", "expand", "depth", "signatures", "size", "retry_indexing"]
             guard Set(arguments.keys).isSubset(of: allowedKeys) else {
                 throw MCPError.invalidParams("unknown get_code_structure parameter")
+            }
+            if let retry = arguments["retry_indexing"], retry.boolValue == nil {
+                throw MCPError.invalidParams("retry_indexing must be a boolean")
             }
         case "read_file":
             guard arguments["path"]?.stringValue != nil else {

@@ -351,6 +351,86 @@ final class CodemapIndexStallRecoveryTests: XCTestCase {
         let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
         XCTAssertEqual(status?.graphIndexNextRetryUptimeNanoseconds, deadline)
     }
+
+    // MARK: - Agent retry
+
+    func testAgentRetryActsOnlyOnStoppedRootsAndAtMostOnceAMinute() async throws {
+        let workspace = try StallWorkspace(name: #function)
+        try workspace.write("struct A { let id: Int }\n", to: "A.swift")
+        let recovered = CodemapLockedValues<Bool>()
+        let now = CodemapLockedValues<UInt64>()
+        now.append(1)
+        let harness = try StallHarness(
+            name: #function,
+            test: self,
+            workspace: workspace,
+            failsPages: { recovered.values.isEmpty },
+            makeStore: { fixture, _ in
+                fixture.makeProductionStore(buildRetryPolicy: .init(
+                    maximumRetryCount: 1,
+                    initialBackoffNanoseconds: 0,
+                    maximumBackoffNanoseconds: 0,
+                    nowNanoseconds: { now.values.last ?? 0 },
+                    sleep: { _ in }
+                ))
+            }
+        )
+        let store = harness.store
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        try await harness.waitForStatus(rootID: loaded.id) { $0.unavailableReason == .retryExhausted }
+        let reads = harness.pageReadCount
+
+        let withoutParameter = try await harness.indexRetries(rootID: loaded.id, asking: false)
+        XCTAssertNil(withoutParameter)
+        XCTAssertEqual(harness.pageReadCount, reads, "Reading a stopped root must not restart it")
+
+        let first = try await harness.indexRetries(rootID: loaded.id)
+        XCTAssertEqual(first, [.started])
+        try await AsyncTestWait.waitUntil("the retry reads pages and stops again", timeout: 30) {
+            let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+            return harness.pageReadCount > reads && status?.unavailableReason == .retryExhausted
+        }
+
+        now.append(20_000_000_001)
+        let tooSoon = try await harness.indexRetries(rootID: loaded.id)
+        XCTAssertEqual(tooSoon, [.rateLimited(retryAfterMilliseconds: 40000)])
+
+        let suspended = await store.setCodemapGenerationSuspended(rootID: loaded.id, suspended: true)
+        XCTAssertEqual(suspended, .changed)
+        let paused = try await harness.indexRetries(rootID: loaded.id)
+        XCTAssertEqual(paused, [.paused])
+        let stillPaused = await store.codemapRootStatusSnapshot(rootID: loaded.id)?.isGenerationSuspended
+        XCTAssertEqual(stillPaused, true)
+        _ = await store.setCodemapGenerationSuspended(rootID: loaded.id, suspended: false)
+        try await harness.waitForStatus(rootID: loaded.id) { $0.unavailableReason == .retryExhausted }
+
+        recovered.append(true)
+        now.append(60_000_000_001)
+        let second = try await harness.indexRetries(rootID: loaded.id)
+        XCTAssertEqual(second, [.started])
+        try await harness.waitForStatus(rootID: loaded.id) { $0.availability == .ready }
+        now.append(180_000_000_001)
+        let healthy = try await harness.indexRetries(rootID: loaded.id)
+        XCTAssertEqual(healthy, [.notStopped])
+    }
+
+    func testAgentRetryRechecksACompleteRootThatLeftFilesOut() async throws {
+        try XCTSkipIf(getuid() == 0, "Permission denial cannot be observed while running as root")
+        let workspace = try StallWorkspace(name: #function)
+        try workspace.write("struct Locked { let id: Int }\n", to: "Locked.swift")
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0), 0)
+        let harness = try StallHarness(name: #function, test: self, workspace: workspace)
+        let loaded = try await harness.store.loadRoot(path: workspace.rootURL.path)
+        try await harness.waitForStatus(rootID: loaded.id) {
+            $0.availability == .ready && !$0.graphIndexExclusions.isEmpty
+        }
+
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0o644), 0)
+        let retried = try await harness.indexRetries(rootID: loaded.id)
+        XCTAssertEqual(retried, [.started])
+        try await harness.waitForStatus(rootID: loaded.id) { $0.graphIndexExclusions.isEmpty }
+        try await harness.waitForDefinition("Locked", rootID: loaded.id)
+    }
 }
 
 /// A slow-retry schedule whose timers fire only when the test says so.
@@ -556,19 +636,46 @@ final class StallHarness: Sendable {
         }
     }
 
+    /// Runs the reply path `get_code_structure` uses and returns what it says about retries.
+    func indexRetries(rootID: UUID, asking: Bool = true) async throws -> [WorkspaceCodemapIndexRetryOutcome]? {
+        let result = try await WorkspaceCodemapStructureQueryExecutor(store: store).execute(
+            files: store.files(inRoot: rootID),
+            request: WorkspaceCodemapStructureRequest(
+                direction: nil,
+                maximumDepth: 0,
+                includesSignatures: false,
+                size: .small,
+                budget: Self.budget,
+                retriesIndexing: asking
+            ),
+            includePathNotFoundIssue: true,
+            rootScope: .allLoaded,
+            boundLogicalNames: [:],
+            presentationWillStart: {},
+            phaseDidChange: { _ in }
+        )
+        guard case let .completed(_, _, _, indexRetries) = result else {
+            XCTFail("Expected a completed structure reply")
+            return nil
+        }
+        return indexRetries?.map(\.outcome)
+    }
+
+    private static let budget = WorkspaceCodemapGraphQueryBudget(
+        maximumTokenCount: 100_000,
+        maximumNodeCount: 64,
+        maximumEdgeCount: 256,
+        maximumGraphByteCount: 1 << 20,
+        graphEvidenceTokenCount: 0,
+        renderTokenCount: 0
+    )
+
     func structure(rootID: UUID) async throws -> WorkspaceCodemapStructureAggregateResult {
         try await store.queryCodemapStructureGraphs(
             seedFileIDs: store.files(inRoot: rootID).map(\.id),
             direction: nil,
             maximumDepth: 1,
-            budget: WorkspaceCodemapGraphQueryBudget(
-                maximumTokenCount: 100_000,
-                maximumNodeCount: 64,
-                maximumEdgeCount: 256,
-                maximumGraphByteCount: 1 << 20,
-                graphEvidenceTokenCount: 0,
-                renderTokenCount: 0
-            ),
+            budget: Self.budget,
             rootScope: .allLoaded
         )
     }

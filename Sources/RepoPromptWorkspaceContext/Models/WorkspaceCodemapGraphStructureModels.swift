@@ -130,6 +130,38 @@ package enum WorkspaceCodemapStructureStopReason: String, Hashable {
     case workerRecoveryExhausted = "graph_worker_recovery_exhausted"
 }
 
+/// What an agent's request to retry one root's indexing did. Raw values are wire codes.
+package enum WorkspaceCodemapIndexRetryOutcome: Hashable {
+    case started
+    case notStopped
+    case paused
+    case rateLimited(retryAfterMilliseconds: Int)
+    /// The resource limit that stopped the root still applies, so a retry would stop again.
+    case budgetLimited
+    case unavailable
+
+    package var code: String {
+        switch self {
+        case .started: "started"
+        case .notStopped: "not_stopped"
+        case .paused: "paused"
+        case .rateLimited: "rate_limited"
+        case .budgetLimited: "budget_limited"
+        case .unavailable: "unavailable"
+        }
+    }
+
+    package var retryAfterMilliseconds: Int? {
+        if case let .rateLimited(milliseconds) = self { return milliseconds }
+        return nil
+    }
+}
+
+package struct WorkspaceCodemapIndexRetryResult: Hashable {
+    package let rootDisplayName: String
+    package let outcome: WorkspaceCodemapIndexRetryOutcome
+}
+
 package struct WorkspaceCodemapStructureExecutionStop: Hashable {
     package let reason: WorkspaceCodemapStructureStopReason
     package let budget: WorkspaceCodemapGraphIndexBudget?

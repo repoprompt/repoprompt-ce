@@ -624,6 +624,48 @@ extension WorkspaceFileContextStore {
         return .changed
     }
 
+    static let codemapAgentRetryMinimumIntervalNanoseconds: UInt64 = 60 * 1_000_000_000
+
+    /// Agent-facing form of Code Map Retry.
+    ///
+    /// Unlike the user's button it acts only where a retry can help, at most once a minute per root,
+    /// so an agent that sends the request on every call cannot keep restarting the same work. A
+    /// pause belongs to the user and is never lifted here.
+    package func retryCodemapIndexForAgent(rootID: UUID) async -> WorkspaceCodemapIndexRetryOutcome {
+        guard let state = rootStatesByID[rootID] else { return .unavailable }
+        let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
+        let status = makeCodemapRootStatusSnapshot(rootEpoch: rootEpoch)
+        guard !status.isGenerationSuspended else { return .paused }
+        switch status.unavailableReason {
+        case .retryExhausted, .workerRecoveryExhausted:
+            break
+        case .budgetLimited:
+            return .budgetLimited
+        case .sourceRootUnavailable, .setupFailed, .graphUnavailable:
+            return .unavailable
+        case nil:
+            guard !status.graphIndexExclusions.isEmpty else { return .notStopped }
+        }
+        let now = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
+        if let last = codemapAgentRetryUptimesByRootEpoch[rootEpoch] {
+            let elapsed = now - min(last, now)
+            guard elapsed >= Self.codemapAgentRetryMinimumIntervalNanoseconds else {
+                let remaining = Self.codemapAgentRetryMinimumIntervalNanoseconds - elapsed
+                return .rateLimited(retryAfterMilliseconds: Int(clamping: remaining / 1_000_000))
+            }
+        }
+        // Recorded before the await, so concurrent requests for one root cannot both start it.
+        codemapAgentRetryUptimesByRootEpoch[rootEpoch] = now
+        switch await prioritizeCodemapGraphIndexNow(rootID: rootID) {
+        case .scheduled, .restarted, .promoted:
+            return .started
+        case .alreadyComplete:
+            return .notStopped
+        case .unavailable:
+            return .unavailable
+        }
+    }
+
     package func prioritizeCodemapGraphIndexNow(
         rootID: UUID
     ) async -> WorkspaceCodemapGraphIndexPrioritizeDisposition {

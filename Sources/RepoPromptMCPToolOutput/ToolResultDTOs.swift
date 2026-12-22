@@ -690,6 +690,24 @@ package enum ToolResultDTOs {
             }
         }
 
+        /// Answer to `retry_indexing` for one requested root.
+        package struct IndexRetryDTO: Codable, Equatable {
+            package let root: String
+            package let outcome: String
+            package let retryAfterMilliseconds: Int?
+
+            private enum CodingKeys: String, CodingKey {
+                case root, outcome
+                case retryAfterMilliseconds = "retry_after_ms"
+            }
+
+            package init(root: String, outcome: String, retryAfterMilliseconds: Int?) {
+                self.root = root
+                self.outcome = outcome
+                self.retryAfterMilliseconds = retryAfterMilliseconds
+            }
+        }
+
         package let status: Status
         package let size: WorkspaceCodemapGraphOutputSize
         package let roots: [RootDTO]
@@ -697,6 +715,8 @@ package enum ToolResultDTOs {
         package let summary: SummaryDTO
         package let issues: [IssueDTO]
         package let retry: RetryDTO?
+        /// Present only when the request asked for `retry_indexing`.
+        package var indexRetries: [IndexRetryDTO]?
         package let worktreeScope: WorktreeScopeDTO?
 
         package init(
@@ -721,6 +741,7 @@ package enum ToolResultDTOs {
 
         private enum CodingKeys: String, CodingKey {
             case status, size, roots, files, summary, issues, retry
+            case indexRetries = "index_retries"
             case worktreeScope = "worktree_scope"
         }
     }

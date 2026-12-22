@@ -403,7 +403,7 @@ package enum MCPToolArgsNormalizer {
                 "whole_word", "filter"
             ])
         case "get_code_structure":
-            return common.union(["paths", "expand", "depth", "signatures", "size"])
+            return common.union(["paths", "expand", "depth", "signatures", "size", "retry_indexing"])
         default:
             return common // conservative fallback
         }

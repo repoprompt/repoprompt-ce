@@ -187,7 +187,29 @@ package extension ToolOutputFormatter {
         guard let dto = value.decode(ToolResultDTOs.CodeStructureReplyDTO.self) else {
             return formatGeneric(value: value)
         }
+        let reply = formatCodeStructureReply(dto)
+        guard let retries = dto.indexRetries, !retries.isEmpty else { return reply }
+        let lines = ["### Index retry"] + retries.map { "- `\($0.root)`: \(codeStructureRetryOutcome($0))" }
+        return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)] + reply
+    }
 
+    private static func codeStructureRetryOutcome(
+        _ retry: ToolResultDTOs.CodeStructureReplyDTO.IndexRetryDTO
+    ) -> String {
+        switch retry.outcome {
+        case "started": "retry started; call again shortly without `retry_indexing`"
+        case "not_stopped": "nothing to retry; indexing has not stopped"
+        case "paused": "not retried; the user paused Code Maps for this root"
+        case "rate_limited":
+            "not retried; already retried recently, try again in \(max(1, ((retry.retryAfterMilliseconds ?? 0) + 999) / 1000)) s"
+        case "budget_limited": "not retried; the root exceeds an indexing resource limit"
+        default: "could not be retried"
+        }
+    }
+
+    private static func formatCodeStructureReply(
+        _ dto: ToolResultDTOs.CodeStructureReplyDTO
+    ) -> [MCP.Tool.Content] {
         let allIssues = dto.issues + dto.roots.flatMap(\.issues)
         let stoppedRoots = dto.roots.filter { $0.index.state == .stopped }
         let externalEdgeCount = dto.roots.reduce(0) { count, root in
@@ -406,7 +428,7 @@ package extension ToolOutputFormatter {
             return "This generation cannot be resumed with Retry. Reduce indexed scope or resource usage before reloading the root."
         }
         if issues.contains(where: { $0.code == "graph_retry_exhausted" || $0.code == "graph_worker_recovery_exhausted" }) {
-            return "Use Code Map Retry to restart indexing; polling cannot restart it."
+            return "Call again with `retry_indexing: true`, or use Code Map Retry, to restart indexing now; polling cannot restart it."
         }
         if issues.contains(where: { $0.code == "path_not_found" }) {
             return "Check spelling with get_file_tree, then retry root-relative or root-prefixed."

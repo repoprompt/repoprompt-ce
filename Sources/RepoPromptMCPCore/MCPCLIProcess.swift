@@ -3160,6 +3160,7 @@ func printUsage() {
         get_code_structure (structure, map) - Traverse root-local code graphs
           structure                                   Current selection, seed nodes only
           structure src/auth/ --expand uses --depth 2  Traverse referenced definitions
+          structure src/ --retry-indexing              Restart indexing if it stopped
           get_code_structure paths=["src/"] signatures=false size=large
 
         workspace_context (context) - Get workspace snapshot

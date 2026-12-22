@@ -422,7 +422,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : true
       },
-      "description" : "Return root-local committed code structure for explicit paths or the current selection.\n\n- `paths`: Optional file/directory seeds; omit to use the authoritative current selection.\n- `expand`: Optional `uses`, `used_by`, or `both`; omit for seeds only.\n- `depth`: Relationship depth 1...4 (default 1; meaningful only with `expand`).\n- `signatures`: Include codemap signature text (default true). False performs no artifact demands.\n- `size`: Output size `small`, `medium` (default), or `large`.\n\nInspect per-root results in mixed workspaces. `updates_pending` graph data is usable.\nWhen `truncated` is present, rerun the same call with the next larger `size`.\nSeeds render before related files, so small outputs preserve the graph and degrade signature text gracefully.\n\nExamples:\n- Signatures for a folder: {\"paths\":[\"Sources/Auth/\"]}\n- Who uses a file with large output: {\"paths\":[\"Sources/Auth/SessionStore.swift\"],\"expand\":\"used_by\",\"size\":\"large\"}\n- Cheap graph-only sweep: {\"expand\":\"both\",\"depth\":2,\"signatures\":false,\"size\":\"small\"}",
+      "description" : "Return root-local committed code structure for explicit paths or the current selection.\n\n- `paths`: Optional file/directory seeds; omit to use the authoritative current selection.\n- `expand`: Optional `uses`, `used_by`, or `both`; omit for seeds only.\n- `depth`: Relationship depth 1...4 (default 1; meaningful only with `expand`).\n- `signatures`: Include codemap signature text (default true). False performs no artifact demands.\n- `size`: Output size `small`, `medium` (default), or `large`.\n- `retry_indexing`: Restart indexing for requested roots that report it stopped or left files out, at most once a minute each; the reply gives each root's outcome. Send only when a reply says so.\n\nInspect per-root results in mixed workspaces. `updates_pending` graph data is usable.\nWhen `truncated` is present, rerun the same call with the next larger `size`.\nSeeds render before related files, so small outputs preserve the graph and degrade signature text gracefully.\n\nExamples:\n- Signatures for a folder: {\"paths\":[\"Sources/Auth/\"]}\n- Who uses a file with large output: {\"paths\":[\"Sources/Auth/SessionStore.swift\"],\"expand\":\"used_by\",\"size\":\"large\"}\n- Cheap graph-only sweep: {\"expand\":\"both\",\"depth\":2,\"signatures\":false,\"size\":\"small\"}",
       "inputSchema" : {
         "additionalProperties" : false,
         "properties" : {
@@ -446,6 +446,10 @@
               "type" : "string"
             },
             "type" : "array"
+          },
+          "retry_indexing" : {
+            "description" : "Restart stopped indexing for the requested roots (default false)",
+            "type" : "boolean"
           },
           "signatures" : {
             "description" : "Include codemap signature text (default true)",

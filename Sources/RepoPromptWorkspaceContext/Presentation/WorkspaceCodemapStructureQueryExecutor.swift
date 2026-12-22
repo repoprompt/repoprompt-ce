@@ -7,13 +7,23 @@ package struct WorkspaceCodemapStructureRequest: Equatable {
     package let includesSignatures: Bool
     package let size: WorkspaceCodemapGraphOutputSize
     package let budget: WorkspaceCodemapGraphQueryBudget
+    /// Restart indexing for requested roots that stopped, before reading them.
+    package let retriesIndexing: Bool
 
-    package init(direction: WorkspaceCodemapStructureTraversalDirection?, maximumDepth: Int, includesSignatures: Bool, size: WorkspaceCodemapGraphOutputSize, budget: WorkspaceCodemapGraphQueryBudget) {
+    package init(
+        direction: WorkspaceCodemapStructureTraversalDirection?,
+        maximumDepth: Int,
+        includesSignatures: Bool,
+        size: WorkspaceCodemapGraphOutputSize,
+        budget: WorkspaceCodemapGraphQueryBudget,
+        retriesIndexing: Bool = false
+    ) {
         self.direction = direction
         self.maximumDepth = maximumDepth
         self.includesSignatures = includesSignatures
         self.size = size
         self.budget = budget
+        self.retriesIndexing = retriesIndexing
     }
 }
 
@@ -23,7 +33,9 @@ package enum WorkspaceCodemapStructureExecutionResult {
     case completed(
         aggregate: WorkspaceCodemapStructureAggregateResult,
         presentation: WorkspaceCodemapOperationPresentation?,
-        revalidation: [WorkspaceCodemapRootEpoch: WorkspaceCodemapStructureGraphRevalidationResult]
+        revalidation: [WorkspaceCodemapRootEpoch: WorkspaceCodemapStructureGraphRevalidationResult],
+        // One result per requested root, or nil when no retry was asked for.
+        indexRetries: [WorkspaceCodemapIndexRetryResult]?
     )
 }
 
@@ -56,6 +68,10 @@ package struct WorkspaceCodemapStructureQueryExecutor {
             store: store, rootScope: rootScope, boundLogicalNames: boundLogicalNames
         )
         let orderedFiles = Self.orderFiles(uniqueFiles, roots: roots, logicalRootNames: logicalRootNames)
+        let indexRetries = request.retriesIndexing
+            ? await retryIndexing(files: orderedFiles, roots: roots, logicalRootNames: logicalRootNames)
+            : nil
+        try Task.checkCancellation()
         await phaseDidChange(.graphSnapshot)
         let aggregate = try await store.queryCodemapStructureGraphs(
             seedFileIDs: orderedFiles.map(\.id),
@@ -99,7 +115,28 @@ package struct WorkspaceCodemapStructureQueryExecutor {
         let revalidation = Self.mergeRevalidation(initial: initialRevalidation, final: finalRevalidation)
         try Task.checkCancellation()
         await phaseDidChange(.assembly)
-        return .completed(aggregate: aggregate, presentation: presentation, revalidation: revalidation)
+        return .completed(
+            aggregate: aggregate,
+            presentation: presentation,
+            revalidation: revalidation,
+            indexRetries: indexRetries
+        )
+    }
+
+    private func retryIndexing(
+        files: [WorkspaceFileRecord],
+        roots: [WorkspaceRootRef],
+        logicalRootNames: [UUID: String]
+    ) async -> [WorkspaceCodemapIndexRetryResult] {
+        let requestedRootIDs = Set(files.map(\.rootID))
+        var results: [WorkspaceCodemapIndexRetryResult] = []
+        for root in roots where requestedRootIDs.contains(root.id) {
+            await results.append(WorkspaceCodemapIndexRetryResult(
+                rootDisplayName: logicalRootNames[root.id] ?? root.name,
+                outcome: store.retryCodemapIndexForAgent(rootID: root.id)
+            ))
+        }
+        return results
     }
 
     package static func uniqueScopedFiles(_ files: [WorkspaceFileRecord], roots: [WorkspaceRootRef]) -> [WorkspaceFileRecord] {
