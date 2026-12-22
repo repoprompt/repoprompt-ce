@@ -1056,18 +1056,28 @@ extension WorkspaceFileContextStore {
               shard.key.canonicalConfigurationIdentity.canonicalPath == authority.standardizedRootPath,
               catalogGenerationsByRootID[authority.rootEpoch.rootID] != nil
         else { return nil }
-        return (
-            shard,
-            WorkspaceCodemapGraphIndexCatalogToken(
-                rootEpoch: authority.rootEpoch,
-                topologyGeneration: shard.key.topologyGeneration,
-                appliedIndexGeneration: shard.appliedIndexGeneration,
-                catalogGeneration: authority.catalogGeneration,
-                ingressGeneration: authority.ingressGeneration,
-                graphIndexInvalidationGeneration:
-                codemapGraphIndexInvalidationGenerationsByRootEpoch[authority.rootEpoch] ?? 1
-            )
+        // File edits, moves, removals and authority changes advance the graph invalidation
+        // generation before publication. Folder-only deltas and search-index promotions do
+        // not. Keep the projection token across those changes, even after a shard rebuild.
+        let epoch = authority.rootEpoch
+        let invalidation = codemapGraphIndexInvalidationGenerationsByRootEpoch[epoch] ?? 1
+        guard let session = codemapSessionsByRootEpoch[epoch], session.authority == authority else { return nil }
+        if let token = session.graphCatalogToken, token.graphIndexInvalidationGeneration == invalidation {
+            guard token.topologyGeneration <= shard.key.topologyGeneration,
+                  token.appliedIndexGeneration <= shard.appliedIndexGeneration
+            else { return nil }
+            return (shard, token)
+        }
+        let token = WorkspaceCodemapGraphIndexCatalogToken(
+            rootEpoch: epoch,
+            topologyGeneration: shard.key.topologyGeneration,
+            appliedIndexGeneration: shard.appliedIndexGeneration,
+            catalogGeneration: authority.catalogGeneration,
+            ingressGeneration: authority.ingressGeneration,
+            graphIndexInvalidationGeneration: invalidation
         )
+        codemapSessionsByRootEpoch[epoch]?.graphCatalogToken = token
+        return (shard, token)
     }
 
     func advanceCodemapGraphIndexInvalidationGeneration(
@@ -1383,10 +1393,15 @@ extension WorkspaceFileContextStore {
         rootEpoch: WorkspaceCodemapRootEpoch,
         token: WorkspaceCodemapGraphIndexCatalogToken,
         authority: CodemapRootAuthority
-    ) -> WorkspaceCodemapGraphIndexCatalogTokenDisposition {
-        guard rootEpoch == authority.rootEpoch, token.rootEpoch == rootEpoch else { return .stale }
-        guard codemapAuthorityIsCurrent(authority) else { return .stale }
-        guard !codemapGraphIndexCatalogIsFenced(rootEpoch: rootEpoch) else { return .stale }
+    ) async -> WorkspaceCodemapGraphIndexCatalogTokenDisposition {
+        guard rootEpoch == authority.rootEpoch, token.rootEpoch == rootEpoch,
+              codemapAuthorityIsCurrent(authority), !codemapGraphIndexCatalogIsFenced(rootEpoch: rootEpoch)
+        else { return .stale }
+        if publishedRootCatalogShardsByRootID[rootEpoch.rootID] == nil {
+            _ = await ensureCodemapGraphIndexCatalogShard(authority: authority)
+            guard codemapAuthorityIsCurrent(authority), !codemapGraphIndexCatalogIsFenced(rootEpoch: rootEpoch)
+            else { return .stale }
+        }
         guard let current = codemapGraphIndexCatalogShardAndToken(authority: authority) else {
             return .unavailable(.catalogNotReady)
         }

@@ -251,6 +251,24 @@ final class WorkspaceCodemapRootCapabilityServiceTests: XCTestCase {
         XCTAssertNil(authority)
     }
 
+    func testFileFaultProbeDoesNotFollowAReplacedParentDirectory() throws {
+        let workspace = try StallWorkspace(name: #function)
+        defer { workspace.cleanup() }
+        let parent = workspace.url("Sources")
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        func probe() -> WorkspaceCodemapGraphIndexFileFault? {
+            WorkspaceCodemapGraphIndexFileFault.observed(rootPath: workspace.rootURL.path, relativePath: "Sources/Absent.swift")
+        }
+        XCTAssertEqual(probe(), .missing)
+        let moved = workspace.rootURL.deletingLastPathComponent().appendingPathComponent("outside")
+        try FileManager.default.moveItem(at: parent, to: moved)
+        try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: moved)
+        XCTAssertNil(probe(), "A link outside the root is not evidence that the file is missing")
+        try FileManager.default.removeItem(at: parent)
+        try workspace.write("A regular file", to: "Sources")
+        XCTAssertEqual(probe(), .missing, "A file cannot contain the old directory's children")
+    }
+
     /// Git places no limit on `packed-refs`; a repository with many refs must still be indexable.
     func testRepositoryWithPackedRefsLargerThanOneMebibyteIsEligible() async throws {
         let repository = try ReviewGitRepositoryFixture(name: #function)
@@ -298,6 +316,24 @@ final class WorkspaceCodemapRootCapabilityServiceTests: XCTestCase {
             try FileManager.default.createSymbolicLink(at: link, withDestinationURL: otherTarget)
         }
         XCTAssertNotEqual(beforeRetarget.attributeGeneration, afterRetarget.attributeGeneration)
+    }
+
+    func testConfiguredAttributesResolveLinksBeforeParentComponents() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        addTeardownBlock { repository.cleanup() }
+        let root = try repository.makeRepository(named: "root", files: ["A.swift": "struct A {}\n"])
+        let folder = repository.sandbox.appendingPathComponent("dotfiles")
+        let child = folder.appendingPathComponent("subdirectory")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        let link = repository.sandbox.appendingPathComponent("directory-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: child)
+        let actual = folder.appendingPathComponent("attributes")
+        try "*.bin -text\n".write(to: actual, atomically: true, encoding: .utf8)
+        _ = try repository.runGit(["config", "core.attributesFile", link.path + "/../attributes"], at: root)
+        let (before, after) = try await repositoryAuthorities(for: root) {
+            try "*.bin text\n".write(to: actual, atomically: true, encoding: .utf8)
+        }
+        XCTAssertNotEqual(before.attributeGeneration, after.attributeGeneration)
     }
 
     /// Resolves one Git root before and after `change`.

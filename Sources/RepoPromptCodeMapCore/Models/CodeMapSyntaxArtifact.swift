@@ -285,13 +285,15 @@ package struct CodeMapSyntaxArtifact: Codable, Equatable, Sendable {
     package let globalVars: [VariableInfo]
     package let macros: [String]
     package let referencedTypes: [String]
+    /// Lexically scoped Swift names, absent in existing artifacts and in other languages.
+    private let nestedTypeNames: [String]?
 
     package let apiDescription: String
     package let definedTypeNames: Set<String>
 
     private enum CodingKeys: String, CodingKey {
         case imports, exports, classes, interfaces, aliases, literalUnions,
-             functions, enums, globalVars, macros, referencedTypes
+             functions, enums, globalVars, macros, referencedTypes, nestedTypeNames
     }
 
     package init(
@@ -305,7 +307,8 @@ package struct CodeMapSyntaxArtifact: Codable, Equatable, Sendable {
         enums: [EnumInfo],
         globalVars: [VariableInfo],
         macros: [String],
-        referencedTypes: [String]
+        referencedTypes: [String],
+        nestedTypeNames: [String] = []
     ) {
         self.imports = imports
         self.exports = exports
@@ -318,6 +321,7 @@ package struct CodeMapSyntaxArtifact: Codable, Equatable, Sendable {
         self.globalVars = globalVars
         self.macros = macros
         self.referencedTypes = referencedTypes
+        self.nestedTypeNames = nestedTypeNames.isEmpty ? nil : nestedTypeNames
 
         let summary = CodeMapAPIContentFormatter.summarize(
             classes: classes,
@@ -331,7 +335,7 @@ package struct CodeMapSyntaxArtifact: Codable, Equatable, Sendable {
             macros: macros
         )
         apiDescription = summary.apiDescription
-        definedTypeNames = summary.definedTypeNames
+        definedTypeNames = summary.definedTypeNames.union(nestedTypeNames)
     }
 
     package init(from decoder: Decoder) throws {
@@ -347,7 +351,8 @@ package struct CodeMapSyntaxArtifact: Codable, Equatable, Sendable {
             enums: container.decode([EnumInfo].self, forKey: .enums),
             globalVars: container.decode([VariableInfo].self, forKey: .globalVars),
             macros: container.decode([String].self, forKey: .macros),
-            referencedTypes: container.decode([String].self, forKey: .referencedTypes)
+            referencedTypes: container.decode([String].self, forKey: .referencedTypes),
+            nestedTypeNames: container.decodeIfPresent([String].self, forKey: .nestedTypeNames) ?? []
         )
     }
 }

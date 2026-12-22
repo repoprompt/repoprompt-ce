@@ -69,7 +69,7 @@ package struct WorkspaceCodemapStructureQueryExecutor {
         )
         let orderedFiles = Self.orderFiles(uniqueFiles, roots: roots, logicalRootNames: logicalRootNames)
         let indexRetries = request.retriesIndexing
-            ? await retryIndexing(files: orderedFiles, roots: roots, logicalRootNames: logicalRootNames)
+            ? try await retryIndexing(files: orderedFiles, roots: roots, logicalRootNames: logicalRootNames)
             : nil
         try Task.checkCancellation()
         await phaseDidChange(.graphSnapshot)
@@ -127,13 +127,15 @@ package struct WorkspaceCodemapStructureQueryExecutor {
         files: [WorkspaceFileRecord],
         roots: [WorkspaceRootRef],
         logicalRootNames: [UUID: String]
-    ) async -> [WorkspaceCodemapIndexRetryResult] {
+    ) async throws -> [WorkspaceCodemapIndexRetryResult] {
         let requestedRootIDs = Set(files.map(\.rootID))
         var results: [WorkspaceCodemapIndexRetryResult] = []
         for root in roots where requestedRootIDs.contains(root.id) {
-            await results.append(WorkspaceCodemapIndexRetryResult(
+            try Task.checkCancellation()
+            let outcome = await store.retryCodemapIndexForAgent(rootID: root.id)
+            results.append(WorkspaceCodemapIndexRetryResult(
                 rootDisplayName: logicalRootNames[root.id] ?? root.name,
-                outcome: store.retryCodemapIndexForAgent(rootID: root.id)
+                outcome: outcome
             ))
         }
         return results

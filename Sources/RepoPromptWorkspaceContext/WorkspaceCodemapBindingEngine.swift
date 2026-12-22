@@ -242,12 +242,14 @@ package actor WorkspaceCodemapBindingEngine {
                     registration.capabilityRequest &&
                     registration.catalogGeneration > unavailable.registration.catalogGeneration &&
                     registration.ingressGeneration > unavailable.registration.ingressGeneration
-                if case .unresolved = unavailable.state,
-                   unavailable.registration == registration || replacesRevokedAuthority
-                {
+                // Setup can fail before a session is eligible for catalog invalidation. A
+                // fresh store generation for the same binding must probe a transient failure again.
+                switch unavailable.state {
+                case .unresolved where unavailable.registration == registration || replacesRevokedAuthority,
+                     .transientUnavailable where replacesRevokedAuthority:
                     roots.removeValue(forKey: rootEpoch)
-                } else {
-                    return unavailable.registration == registration ? .exactDuplicate : .failed
+                default:
+                    return unavailable.registration == registration ? .unavailable(unavailable.state) : .failed
                 }
             case let .eligible(session):
                 return session.registration == registration ? .exactDuplicate : .failed
@@ -850,7 +852,13 @@ package actor WorkspaceCodemapBindingEngine {
         switch job.phase {
         case .complete:
             guard !graphIndexExclusions(rootEpoch: rootEpoch).isEmpty else { return .alreadyComplete }
-            recheckGraphIndexExclusionsNow(job)
+            // A recheck already using this job must finish with its own reservations intact.
+            if graphIndexSlowRetries[rootEpoch]?.isRechecking == true { return .promoted }
+            if job.task == nil {
+                recheckGraphIndexExclusionsNow(job)
+            } else {
+                graphIndexJobs[rootEpoch]?.wantsImmediateExclusionRecheck = true
+            }
             return .scheduled
         case .cancelled, .superseded, .retryExhausted:
             // The whole root is indexed again, so every excluded file gets a fresh start with it.
@@ -876,6 +884,9 @@ package actor WorkspaceCodemapBindingEngine {
         }
         prioritizedGraphIndexRootEpoch = rootEpoch
         job.isPriorityPromoted = true
+        if !graphIndexExclusions(rootEpoch: rootEpoch).isEmpty {
+            job.wantsImmediateExclusionRecheck = true
+        }
         job.retryAttempt = 0
         job.retry = nil
         job.lastFailure = nil

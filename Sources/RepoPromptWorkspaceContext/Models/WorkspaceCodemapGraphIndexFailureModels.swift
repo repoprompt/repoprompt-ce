@@ -112,31 +112,47 @@ package enum WorkspaceCodemapGraphIndexFileFault: String, Hashable, CaseIterable
     /// The failing operation cannot be trusted to say so: path classification reports `missing` for
     /// any failed open, including descriptor exhaustion or an unmounted root. Only errors that
     /// describe this path while its root is healthy count; everything else stays root-wide.
-    static func observed(rootPath: String, fullPath: String) -> Self? {
-        let rootDescriptor = open(rootPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    static func observed(rootPath: String, relativePath: String) -> Self? {
+        let rootDescriptor = open(rootPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
         guard rootDescriptor >= 0 else { return nil }
-        close(rootDescriptor)
+        defer { close(rootDescriptor) }
+        do {
+            return try WorkspaceCodemapPathFingerprintClient.withParentDirectory(
+                of: relativePath,
+                under: rootDescriptor,
+                diagnosingMissingFile: true
+            ) { directory, leaf in
+                leaf.withCString { name in
+                    var value = stat()
+                    guard fstatat(directory, name, &value, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        return fileFault(errno)
+                    }
+                    guard (value.st_mode & S_IFMT) == S_IFREG else { return nil }
+                    let descriptor = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+                    guard descriptor >= 0 else { return errno == EIO ? .unreadable : fileFault(errno) }
+                    defer { close(descriptor) }
+                    var opened = stat()
+                    guard fstat(descriptor, &opened) == 0,
+                          opened.st_dev == value.st_dev, opened.st_ino == value.st_ino,
+                          (opened.st_mode & S_IFMT) == S_IFREG
+                    else { return nil }
+                    var byte: UInt8 = 0
+                    return pread(descriptor, &byte, 1, 0) < 0 && errno == EIO ? .unreadable : nil
+                }
+            }
+        } catch let error as POSIXError {
+            return fileFault(error.code.rawValue)
+        } catch {
+            return nil
+        }
+    }
 
-        var value = stat()
-        guard lstat(fullPath, &value) == 0 else {
-            return switch errno {
-            case ENOENT, ENOTDIR: .missing
-            case EACCES, EPERM: .unreadable
-            default: nil
-            }
+    private static func fileFault(_ code: Int32) -> Self? {
+        switch code {
+        case ENOENT: .missing
+        case EACCES, EPERM: .unreadable
+        default: nil
         }
-        guard (value.st_mode & S_IFMT) == S_IFREG else { return nil }
-        let descriptor = open(fullPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-        guard descriptor >= 0 else {
-            return switch errno {
-            case ENOENT: .missing
-            case EACCES, EPERM, EIO: .unreadable
-            default: nil
-            }
-        }
-        defer { close(descriptor) }
-        var byte: UInt8 = 0
-        return pread(descriptor, &byte, 1, 0) < 0 && errno == EIO ? .unreadable : nil
     }
 }
 

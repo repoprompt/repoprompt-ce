@@ -1633,7 +1633,9 @@ package actor WorkspaceCodemapLiveOverlay {
         }
 
         guard var finished = roots.removeValue(forKey: rootEpoch) else { return false }
-        if enumerationFinished {
+        // A file recheck already published its changed slots through the incremental path.
+        // Only the transition to finished (or a closing reconciliation) needs a second pass.
+        if enumerationFinished, !finished.graphEnumerationFinished || publication.completedReconciliation {
             finished.graphEnumerationFinished = true
             if publication.completedReconciliation {
                 finished.graphReconciliationPriorIndexSlotsByFileID = nil

@@ -528,6 +528,8 @@ extension WorkspaceCodemapBindingEngine {
         var slowRetryAttempt = 0
         /// True while a slow retry has restarted this stopped job but no page has succeeded yet.
         var isSlowRetrying = false
+        /// An explicit retry can arrive after coverage is visible but before the worker drains.
+        var wantsImmediateExclusionRecheck = false
         var budget: WorkspaceCodemapGraphIndexBudget?
         var checkpoint: WorkspaceCodemapGraphIndexCheckpoint?
         var workerID: UUID?

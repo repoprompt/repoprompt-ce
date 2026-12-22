@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import RepoPromptFileSystem
 import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -201,6 +202,121 @@ final class CodemapIndexStallRecoveryTests: XCTestCase {
         XCTAssertEqual(harness.slowRetry.pendingCount, 0)
     }
 
+    func testRecheckingSkippedFilesHonorsAdmissionAndPublicationLimits() async throws {
+        try XCTSkipIf(getuid() == 0, "Permission denial cannot be observed while running as root")
+        let workspace = try StallWorkspace(name: #function)
+        let source = (0 ..< 320).map { "struct Recovered\($0) {}" }.joined(separator: "\n")
+        try workspace.write("struct Good {}\n", to: "Good.swift")
+        try workspace.write(source, to: "Locked.swift")
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0), 0)
+        let harness = try StallHarness(name: #function, test: self, workspace: workspace, maximumChangeBytes: 4096)
+        let loaded = try await harness.store.loadRoot(path: workspace.rootURL.path)
+        try await harness.slowRetry.waitForPending(1)
+        let epochs = await harness.store.codemapRootEpochs()
+        let epoch = try XCTUnwrap(epochs[loaded.id])
+        let engine = try harness.fixture.runtime().bindingEngine()
+        let hold = await engine.debugAcquireGraphIndexAdmissionHold(rootEpoch: epoch, expiresAfterMilliseconds: 60000)
+        let holdID = try XCTUnwrap(hold?.holdID)
+        addTeardownBlock { _ = await engine.debugReleaseGraphIndexAdmissionHold(holdID, rootEpoch: epoch) }
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0o644), 0)
+        harness.slowRetry.fire()
+        try await AsyncTestWait.waitUntil("recheck waits for a batch slot", timeout: 30) {
+            await engine.accounting().graphIndexRoots.first?.isQueuedForAdmission == true
+        }
+        XCTAssertFalse(harness.fixture.builtSourceTexts.values.contains(source))
+        _ = await engine.debugReleaseGraphIndexAdmissionHold(holdID, rootEpoch: epoch)
+        try await harness.waitForStatus(rootID: loaded.id) { $0.unavailableReason == .budgetLimited }
+        let status = await harness.store.codemapRootStatusSnapshot(rootID: loaded.id)
+        XCTAssertEqual(status?.graphIndexBudget?.limit, 4096)
+        XCTAssertGreaterThan(status?.graphIndexBudget?.attempted ?? 0, 4096)
+        XCTAssertEqual(status?.graphIndexExclusions.excludedFileCount, 1)
+        XCTAssertEqual(harness.slowRetry.pendingCount, 0)
+        let aggregate = try await harness.structure(rootID: loaded.id)
+        let stopped = try XCTUnwrap(aggregate.roots.first)
+        XCTAssertEqual(stopped.executionStop?.reason, .budgetExhausted)
+        XCTAssertEqual(stopped.nodes.count, 1)
+        let issue = try XCTUnwrap(stopped.issues.first { $0.code == "files_excluded" })
+        XCTAssertFalse(issue.message.contains("automatically"), issue.message)
+    }
+
+    func testCancelledRecheckDrainsBeforeReleasingItsBatchSlot() async throws {
+        try XCTSkipIf(getuid() == 0, "Permission denial cannot be observed while running as root")
+        let workspace = try StallWorkspace(name: #function)
+        try workspace.write("struct Locked {}\n", to: "Locked.swift")
+        let path = workspace.url("Locked.swift").path
+        XCTAssertEqual(chmod(path, 0), 0)
+        let rechecking = CodemapLockedValues<Bool>()
+        let fingerprintGate = TestReleaseFence(name: "excluded file fingerprint")
+        defer { fingerprintGate.release() }
+        let harness = try StallHarness(name: #function, test: self, workspace: workspace, afterSourceFingerprint: {
+            if !rechecking.values.isEmpty { await fingerprintGate.enterAndWait() }
+        })
+        let loaded = try await harness.store.loadRoot(path: workspace.rootURL.path)
+        try await harness.slowRetry.waitForPending(1)
+        let epochs = await harness.store.codemapRootEpochs()
+        let epoch = try XCTUnwrap(epochs[loaded.id])
+        let engine = try harness.fixture.runtime().bindingEngine()
+        XCTAssertEqual(chmod(path, 0o644), 0)
+        rechecking.append(true)
+        harness.slowRetry.fire()
+        guard await fingerprintGate.waitUntilEntered(timeout: 30) else { return }
+        let second = await engine.prioritizeGraphIndexNow(rootEpoch: epoch)
+        XCTAssertEqual(second, .promoted)
+        await engine.cancelGraphIndex(rootEpoch: epoch)
+        let draining = await engine.accounting()
+        XCTAssertEqual(draining.drainingGraphIndexTaskCount, 1)
+        XCTAssertEqual(draining.activeGraphIndexBatchCount, 1)
+        fingerprintGate.release()
+        try await AsyncTestWait.waitUntil("cancelled recheck drains", timeout: 30) {
+            let state = await engine.accounting()
+            return state.drainingGraphIndexTaskCount == 0 && state.activeGraphIndexBatchCount == 0
+        }
+        let timers = await engine.graphIndexSlowRetries.count
+        XCTAssertEqual(timers, 0)
+        XCTAssertTrue(harness.fixture.builtSourceTexts.values.isEmpty)
+    }
+
+    func testFolderMetadataDoesNotStrandAnExcludedFile() async throws {
+        try XCTSkipIf(getuid() == 0, "Permission denial cannot be observed while running as root")
+        let workspace = try StallWorkspace(name: #function)
+        try FileManager.default.createDirectory(at: workspace.url("Sources"), withIntermediateDirectories: true)
+        try workspace.write("struct Recovered {}\n", to: "Sources/Locked.swift")
+        let path = workspace.url("Sources/Locked.swift").path
+        XCTAssertEqual(chmod(path, 0), 0)
+        let harness = try StallHarness(name: #function, test: self, workspace: workspace)
+        let store = harness.store
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        try await harness.slowRetry.waitForPending(1)
+        let reads = harness.pageReadCount
+        try await harness.waitForStatus(rootID: loaded.id) {
+            $0.availability == .ready && $0.graphIndexExclusions.excludedFileCount == 1
+        }
+        let initial = await store.rootCatalogShardComparisonViewForTesting(rootID: loaded.id)
+        let prior = try XCTUnwrap(initial)
+        _ = try await store.replayFileSystemPublicationForInvalidationDiagnosticsForTesting(
+            rootID: loaded.id, deltas: [.folderModified("Sources", Date(timeIntervalSince1970: 500))]
+        )
+        try FileManager.default.createDirectory(at: workspace.url("Empty"), withIntermediateDirectories: true)
+        _ = try await store.replayFileSystemPublicationForInvalidationDiagnosticsForTesting(
+            rootID: loaded.id, deltas: [.folderAdded("Empty")]
+        )
+        _ = await store.searchCatalogSnapshot(rootScope: .allLoaded)
+        let updated = await store.rootCatalogShardComparisonViewForTesting(rootID: loaded.id)
+        XCTAssertGreaterThan(try XCTUnwrap(updated).topologyGeneration, prior.topologyGeneration)
+        XCTAssertGreaterThan(try XCTUnwrap(updated).appliedIndexGeneration, prior.appliedIndexGeneration)
+        XCTAssertEqual(chmod(path, 0o644), 0)
+        harness.slowRetry.fire()
+        try await harness.waitForStatus(rootID: loaded.id) { $0.graphIndexExclusions.isEmpty }
+        let engine = try harness.fixture.runtime().bindingEngine()
+        let epochs = await store.codemapRootEpochs()
+        let graph = try await engine.selectionGraph(rootEpoch: XCTUnwrap(epochs[loaded.id]))
+        guard case let .ready(pinned) = try await XCTUnwrap(graph).latestSnapshot() else {
+            return XCTFail("Clearing the exclusion must wait for the committed graph")
+        }
+        XCTAssertEqual(pinned.snapshot.definitionPostings["Recovered"]?.count, 1)
+        XCTAssertEqual(harness.pageReadCount, reads)
+    }
+
     func testExplicitRetryRechecksExcludedFilesOnACompleteRoot() async throws {
         try XCTSkipIf(getuid() == 0, "Permission denial cannot be observed while running as root")
         let workspace = try StallWorkspace(name: #function)
@@ -219,6 +335,51 @@ final class CodemapIndexStallRecoveryTests: XCTestCase {
 
         let nothingToRetry = await harness.store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
         XCTAssertEqual(nothingToRetry, .alreadyComplete)
+    }
+
+    func testExplicitRetryAndTimerCanRegisterAfterGitRecovers() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        let rootURL = try repository.makeRepository(
+            named: "root", files: ["A.swift": "struct A { let id: Int }\n"]
+        )
+        let recovered = CodemapLockedValues<Bool>()
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: recovered.values.isEmpty)
+        let slowRetry = ManualSlowRetry()
+        let store = fixture.makeStore(buildRetryPolicy: .init(
+            maximumRetryCount: 1,
+            initialBackoffNanoseconds: 0,
+            maximumBackoffNanoseconds: 0,
+            nowNanoseconds: { 1 },
+            sleep: { _ in },
+            slowRetry: slowRetry.schedule
+        ))
+        let loaded = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            repository.cleanup()
+        }
+        try await slowRetry.waitForPending(1)
+        let attempts = fixture.codeMapGitProcessAttempts.values.count
+        XCTAssertGreaterThan(attempts, 0)
+
+        // Retry before any file request has torn down the failed registration.
+        let action = await store.retryCodemapIndexForAgent(rootID: loaded.id)
+        XCTAssertEqual(action, .started)
+        guard action == .started else { return }
+        try await AsyncTestWait.waitUntil("failed explicit retry arms its own timer", timeout: 30) {
+            slowRetry.requestedMinutes == [1, 1] && slowRetry.pendingCount == 1
+        }
+        XCTAssertGreaterThan(fixture.codeMapGitProcessAttempts.values.count, attempts)
+
+        recovered.append(true)
+        slowRetry.fire()
+        try await AsyncTestWait.waitUntil("a fresh registration indexes the restored repository", timeout: 30) {
+            let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+            return status?.availability == .ready && status?.coverage?.classifiedCount == 1
+        }
+        XCTAssertEqual(slowRetry.pendingCount, 0)
+        XCTAssertTrue(fixture.builtSourceTexts.values.contains("struct A { let id: Int }\n"))
     }
 
     func testStoppedSetupRetriesOnTheSlowScheduleAndSurvivesAFileRequest() async throws {
@@ -568,6 +729,7 @@ final class StallHarness: Sendable {
         beforePageRead: @escaping @Sendable () -> Void = {},
         failsPages: @escaping @Sendable () -> Bool = { false },
         afterSourceFingerprint: @escaping @Sendable () async -> Void = {},
+        maximumChangeBytes: UInt64 = WorkspaceCodemapBindingEnginePolicy.default.maximumGraphIndexChangeByteCount,
         makeStore: (CodemapStoreFixture, ManualSlowRetry) -> WorkspaceFileContextStore = { fixture, _ in
             fixture.makeProductionStore()
         }
@@ -580,6 +742,7 @@ final class StallHarness: Sendable {
             name: name,
             capabilityHooks: .init(afterSourcePathFingerprintCapture: afterSourceFingerprint),
             enginePolicy: .init(
+                maximumGraphIndexChangeByteCount: maximumChangeBytes,
                 graphIndexRetryInitialMilliseconds: 1,
                 graphIndexRetryMaximumMilliseconds: 1,
                 graphIndexRetryJitterPercent: 0

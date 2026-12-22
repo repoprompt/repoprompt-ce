@@ -233,6 +233,28 @@ final class DirectHeadlessFileSearchFilterTests: XCTestCase {
         ])]))
     }
 
+    func testHeadlessRetryReportsRequestedRootsEvenWithoutSupportedFiles() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let nested = fixture.root.appendingPathComponent("nested", isDirectory: true)
+        let empty = nested.appendingPathComponent("empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        let service = Self.service(roots: [fixture.root, nested])
+        let parentResult = Value.object(["root": .string("root"), "outcome": .string("not_stopped")])
+        let nestedResult = Value.object(["root": .string("nested"), "outcome": .string("not_stopped")])
+
+        let onlyNested = try await Self.value(service.inspectCodeStructure(Self.request([
+            "paths": .array([.string(empty.path), .string(nested.path)]), "retry_indexing": .bool(true)
+        ])))
+        XCTAssertEqual(onlyNested.objectValue?["index_retries"], .array([nestedResult]))
+        let both = try await Self.value(service.inspectCodeStructure(Self.request([
+            "paths": .array([.string(empty.path), .string(fixture.file.path)]), "retry_indexing": .bool(true)
+        ])))
+        XCTAssertEqual(both.objectValue?["index_retries"], .array([parentResult, nestedResult]))
+        let all = try await Self.value(service.inspectCodeStructure(Self.request(["retry_indexing": .bool(true)])))
+        XCTAssertEqual(all.objectValue?["index_retries"], .array([parentResult, nestedResult]))
+    }
+
     private static func service(roots: [URL]) -> MCPDomainCanonicalWorkspaceService {
         let identity = DomainContextIdentity(workspaceID: UUID(), contextID: UUID())
         let snapshot: @Sendable () -> DomainCanonicalWorkspaceSnapshot = {

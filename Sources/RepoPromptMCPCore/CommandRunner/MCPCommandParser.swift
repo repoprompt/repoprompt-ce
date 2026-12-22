@@ -708,7 +708,7 @@ enum MCPCommandParser {
         // Omitting paths targets the current selection.
         case "structure", "struct", "map":
             let remaining = Array(parts.dropFirst())
-            let flags = parseFlagArgs(remaining)
+            let flags = parseFlagArgs(remaining, booleanFlags: ["retry-indexing", "retry_indexing"])
             let allowedFlags: Set = [
                 "paths", "path", "p", "expand", "depth", "signatures", "size", "retry_indexing"
             ]
@@ -2025,7 +2025,7 @@ enum MCPCommandParser {
     /// Returns both named flags and positional arguments.
     /// Supports: --flag value, --flag=value, -f value
     /// Handles values starting with dash correctly (e.g., "- change bombs")
-    private static func parseFlagArgs(_ tokens: [String]) -> FlagParseResult {
+    private static func parseFlagArgs(_ tokens: [String], booleanFlags: Set<String> = []) -> FlagParseResult {
         var result = FlagParseResult()
         var i = 0
         while i < tokens.count {
@@ -2037,8 +2037,10 @@ enum MCPCommandParser {
                     let key = String(flagPart[..<eqIdx])
                     let value = String(flagPart[flagPart.index(after: eqIdx)...])
                     result.named[key] = value
-                } else if i + 1 < tokens.count, !looksLikeFlagToken(tokens[i + 1]) {
-                    // --flag value format (next token is not a flag)
+                } else if i + 1 < tokens.count, !looksLikeFlagToken(tokens[i + 1]),
+                          !booleanFlags.contains(flagPart) || parseBoolFlag(tokens[i + 1]) != nil
+                {
+                    // A bare boolean flag before a positional path must leave that path in place.
                     result.named[flagPart] = tokens[i + 1]
                     i += 1
                 } else {

@@ -375,7 +375,7 @@ struct AgentWorkspaceRootsSectionView: View {
                         .accessibilityHidden(true)
                 }
             case .ready:
-                Image(systemName: "checkmark.circle")
+                Image(systemName: summary.skippedFileCount == 0 ? "checkmark.circle" : "exclamationmark.triangle.fill")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
             case .paused:
                 Image(systemName: "pause.circle.fill")
@@ -398,7 +398,7 @@ struct AgentWorkspaceRootsSectionView: View {
         switch summary.state {
         case .indexing: .blue
         case .reconciling: .orange
-        case .ready: .secondary
+        case .ready: summary.skippedFileCount == 0 ? .secondary : .orange
         case .recoveryExhausted, .mixed: .orange
         case .paused, .unavailable: .secondary
         }
@@ -457,7 +457,7 @@ struct AgentWorkspaceRootsSectionView: View {
 
     private func codemapRootPopoverRow(_ row: AgentWorkspaceRootRow) -> some View {
         let pending = rootsStore.isCodemapActionPending(rowID: row.id)
-        let actionTitle = row.codemap.canRetry ? "Retry" : (row.codemap.isPaused ? "Resume" : "Pause")
+        let actionTitle = row.codemap.isPaused ? "Resume" : "Pause"
         return VStack(alignment: .leading, spacing: fontPreset.scaledClamped(5, max: 7)) {
             HStack(spacing: fontPreset.scaledClamped(7, max: 9)) {
                 Image(systemName: "folder.fill")
@@ -472,30 +472,26 @@ struct AgentWorkspaceRootsSectionView: View {
                         .foregroundStyle(codemapTint(row.codemap.tone))
                 }
                 Spacer(minLength: 4)
-                if row.codemap.canRetry || row.codemap.canToggle {
+                if pending {
+                    ProgressView().controlSize(.mini)
+                }
+                if row.codemap.canRetry {
                     Button {
-                        Task {
-                            if row.codemap.canRetry {
-                                await rootsStore.retryCodemapGeneration(rowID: row.id)
-                            } else {
-                                await rootsStore.toggleCodemapGeneration(rowID: row.id)
-                            }
-                        }
+                        Task { await rootsStore.retryCodemapGeneration(rowID: row.id) }
                     } label: {
-                        HStack(spacing: 4) {
-                            if pending {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            } else {
-                                Image(
-                                    systemName: row.codemap.canRetry
-                                        ? "arrow.clockwise"
-                                        : (row.codemap.isPaused ? "play.fill" : "pause.fill")
-                                )
-                            }
-                            Text(actionTitle)
-                        }
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .medium))
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .medium))
+                    }
+                    .buttonStyle(CustomButtonStyle(verticalPadding: 0, horizontalPadding: 6, height: 22))
+                    .disabled(pending)
+                    .accessibilityLabel("Retry Code Map indexing for \(row.name)")
+                }
+                if row.codemap.canToggle {
+                    Button {
+                        Task { await rootsStore.toggleCodemapGeneration(rowID: row.id) }
+                    } label: {
+                        Label(actionTitle, systemImage: row.codemap.isPaused ? "play.fill" : "pause.fill")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .medium))
                     }
                     .buttonStyle(CustomButtonStyle(verticalPadding: 0, horizontalPadding: 6, height: 22))
                     .disabled(pending)
@@ -789,21 +785,15 @@ struct AgentWorkspaceRootsSectionView: View {
 
         Divider()
 
-        let canRetryCodemap = row.codemap.canRetry
-        Button(
-            canRetryCodemap
-                ? "Retry Code Map Indexing"
-                : (row.codemap.isPaused ? "Resume Code Map Generation" : "Pause Code Map Generation")
-        ) {
-            Task {
-                if canRetryCodemap {
-                    await rootsStore.retryCodemapGeneration(rowID: row.id)
-                } else {
-                    await rootsStore.toggleCodemapGeneration(rowID: row.id)
-                }
-            }
+        let pending = rootsStore.isCodemapActionPending(rowID: row.id)
+        Button(row.codemap.isPaused ? "Resume Code Map Generation" : "Pause Code Map Generation") {
+            Task { await rootsStore.toggleCodemapGeneration(rowID: row.id) }
         }
-        .disabled(rootsStore.isCodemapActionPending(rowID: row.id) || (!canRetryCodemap && !row.codemap.canToggle))
+        .disabled(pending || !row.codemap.canToggle)
+        Button("Retry Code Map Indexing") {
+            Task { await rootsStore.retryCodemapGeneration(rowID: row.id) }
+        }
+        .disabled(pending || !row.codemap.canRetry)
 
         Divider()
 

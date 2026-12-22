@@ -655,21 +655,44 @@ extension WorkspaceFileContextStore {
         else { return }
         // Not cancelled: this is the timer's own task. From here the ordinary launch owns the root.
         codemapGraphIndexRetryExhaustionByRootEpoch.removeValue(forKey: rootEpoch)
-        if codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase == .retryExhausted {
-            codemapGraphIndexBuildLaunchesByRootEpoch.removeValue(forKey: rootEpoch)
-        }
-        if let setupDisposition = codemapSessionsByRootEpoch[rootEpoch]?.setupDisposition,
-           codemapSetupDispositionIsRetryable(setupDisposition)
-        {
-            _ = detachCodemapSession(rootEpoch: rootEpoch, invalidationCommands: [.catalogAdvanced])
-            await awaitCodemapCleanupFlights(rootIDs: [rootEpoch.rootID])
-        }
-        // Pause, unload or another launch may have won during the await; the schedule call
-        // re-checks all three. The fast budget stays spent, so one failure stops setup again.
-        scheduleCodemapGraphIndexBuildAfterRootReady(
+        await restartCodemapIndexSetup(
             rootEpoch: rootEpoch,
             retryAttempt: codemapGraphIndexBuildRetryPolicy.maximumRetryCount,
             slowRetryAttempt: stopped.slowRetryAttempt
+        )
+    }
+
+    /// Setup owns this retry even if it created an engine before registration failed.
+    /// A file request may already have detached the failed session. Drain its cleanup too.
+    func restartCodemapIndexSetup(
+        rootEpoch: WorkspaceCodemapRootEpoch,
+        retryAttempt: Int = 0,
+        slowRetryAttempt: Int = 0
+    ) async {
+        if codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase == .retryExhausted {
+            codemapGraphIndexBuildLaunchesByRootEpoch.removeValue(forKey: rootEpoch)
+        }
+        if let disposition = codemapSessionsByRootEpoch[rootEpoch]?.setupDisposition,
+           codemapSetupDispositionIsRetryable(disposition)
+        {
+            _ = detachCodemapSession(rootEpoch: rootEpoch)
+        }
+        while rootStatesByID[rootEpoch.rootID]?.lifetimeID == rootEpoch.rootLifetimeID,
+              let cleanup = codemapCleanupFlightsByRootID[rootEpoch.rootID]
+        {
+            await cleanup.task.value
+        }
+        guard rootStatesByID[rootEpoch.rootID]?.lifetimeID == rootEpoch.rootLifetimeID,
+              !codemapGenerationIsSuspended(rootEpoch: rootEpoch)
+        else { return }
+        if codemapRootWorkIsFenced(rootEpoch: rootEpoch) {
+            codemapGraphIndexBuildReschedulePendingRootEpochs.insert(rootEpoch)
+            return
+        }
+        scheduleCodemapGraphIndexBuildAfterRootReady(
+            rootEpoch: rootEpoch,
+            retryAttempt: retryAttempt,
+            slowRetryAttempt: slowRetryAttempt
         )
     }
 
@@ -697,20 +720,7 @@ extension WorkspaceFileContextStore {
             phase: .transientRetry
         )
 
-        if let setupDisposition = codemapSessionsByRootEpoch[authority.rootEpoch]?.setupDisposition,
-           codemapSetupDispositionIsRetryable(setupDisposition)
-        {
-            _ = detachCodemapSession(
-                rootEpoch: authority.rootEpoch,
-                invalidationCommands: [.catalogAdvanced]
-            )
-            await awaitCodemapCleanupFlights(rootIDs: [authority.rootEpoch.rootID])
-            guard !Task.isCancelled else { return }
-        }
-        scheduleCodemapGraphIndexBuildAfterRootReady(
-            rootEpoch: authority.rootEpoch,
-            retryAttempt: attempt
-        )
+        await restartCodemapIndexSetup(rootEpoch: authority.rootEpoch, retryAttempt: attempt)
     }
 
     func requestCodemapArtifact(
@@ -1400,7 +1410,7 @@ extension WorkspaceFileContextStore {
         _ mapped: WorkspaceCodemapStructureRootResult
     ) -> WorkspaceCodemapStructureRootResult {
         let snapshot = makeCodemapRootStatusSnapshot(rootEpoch: mapped.rootEpoch)
-        let mapped = codemapStructureRoot(mapped, reporting: snapshot.graphIndexExclusions)
+        let mapped = codemapStructureRoot(mapped, reporting: snapshot)
         guard snapshot.availability == .unavailable else { return mapped }
         let nextRetryMilliseconds = snapshot.graphIndexNextRetryUptimeNanoseconds.map { deadline in
             let now = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
@@ -1469,9 +1479,12 @@ extension WorkspaceFileContextStore {
     /// A graph that is missing files must say so, even when every other file is indexed.
     private func codemapStructureRoot(
         _ mapped: WorkspaceCodemapStructureRootResult,
-        reporting exclusions: [WorkspaceCodemapGraphIndexExclusion]
+        reporting snapshot: WorkspaceCodemapRootStatusSnapshot
     ) -> WorkspaceCodemapStructureRootResult {
+        let exclusions = snapshot.graphIndexExclusions
         guard !exclusions.isEmpty else { return mapped }
+        let recheck = snapshot.availability == .ready && snapshot.graphIndexNextRetryUptimeNanoseconds != nil
+            ? " Code Map will recheck them automatically." : ""
         return WorkspaceCodemapStructureRootResult(
             rootEpoch: mapped.rootEpoch,
             rootDisplayName: mapped.rootDisplayName,
@@ -1491,7 +1504,7 @@ extension WorkspaceFileContextStore {
                 retryAfterMilliseconds: nil,
                 attempted: exclusions.excludedFileCount,
                 limit: nil,
-                message: "\(exclusions.summary). Their relationships are missing from this graph; they are rechecked automatically."
+                message: "\(exclusions.summary). Their relationships are missing from this graph.\(recheck)"
             )],
             receipt: mapped.receipt,
             executionStop: mapped.executionStop,

@@ -398,7 +398,7 @@ extension WorkspaceCodemapBindingEngine {
         let fault = await Task.detached(priority: .utility) {
             WorkspaceCodemapGraphIndexFileFault.observed(
                 rootPath: identity.standardizedRootPath,
-                fullPath: identity.standardizedFullPath
+                relativePath: identity.standardizedRelativePath
             )
         }.value
         return fault.map { .fileFault($0) } ?? .transient(cause)
@@ -608,11 +608,14 @@ extension WorkspaceCodemapBindingEngine {
 
     enum GraphIndexChangeGroupingResult {
         case groups([GraphIndexChangeGroup])
+        case retry(WorkspaceCodemapGraphIndexFailureCause)
         case budget(WorkspaceCodemapGraphIndexBudget)
     }
 
-    func graphIndexChangeGroups(
-        _ entries: [WorkspaceCodemapGraphIndexEntry]
+    func reserveGraphIndexChangeGroups(
+        _ entries: [WorkspaceCodemapGraphIndexEntry],
+        jobID: UUID,
+        rootEpoch: WorkspaceCodemapRootEpoch
     ) -> GraphIndexChangeGroupingResult {
         var groups: [GraphIndexChangeGroup] = []
         var currentEntries: [WorkspaceCodemapGraphIndexEntry] = []
@@ -661,7 +664,16 @@ extension WorkspaceCodemapBindingEngine {
         if !currentEntries.isEmpty {
             groups.append(GraphIndexChangeGroup(entries: currentEntries, byteCount: currentBytes))
         }
-        return .groups(groups)
+        let retainedBytes = groups.reduce(0) { addingSaturating($0, $1.byteCount) }
+        switch reserveGraphIndexResources(
+            jobID: jobID,
+            rootEpoch: rootEpoch,
+            retainedGraphIndexBytes: retainedBytes
+        ) {
+        case .reserved: return .groups(groups)
+        case let .retry(cause): return .retry(cause)
+        case let .budget(budget): return .budget(budget)
+        }
     }
 
     static func graphSlot(
@@ -1610,6 +1622,17 @@ extension WorkspaceCodemapBindingEngine {
         task?.cancel()
     }
 
+    /// Return admission and byte reservations when a detached batch finally drains.
+    func finishDetachedGraphIndexBatch(jobID: UUID) {
+        activeGraphIndexJobIDs.remove(jobID)
+        cancelGraphIndexAdmission(jobID: jobID)
+        drainingGraphIndexTasks.removeValue(forKey: jobID)
+        drainingGraphIndexResources.removeValue(forKey: jobID)
+        drainingGraphIndexRootEpochs.removeValue(forKey: jobID)
+        scheduleQueuedRequests()
+        scheduleGraphIndexAdmissions()
+    }
+
     func finishGraphIndexWorker(
         jobID: UUID,
         workerID: UUID,
@@ -1617,11 +1640,7 @@ extension WorkspaceCodemapBindingEngine {
         reason: WorkspaceCodemapGraphIndexWorkerCompletionReason
     ) {
         guard var job = graphIndexJobs[rootEpoch], job.id == jobID else {
-            activeGraphIndexJobIDs.remove(jobID)
-            cancelGraphIndexAdmission(jobID: jobID)
-            drainingGraphIndexTasks.removeValue(forKey: jobID)
-            drainingGraphIndexResources.removeValue(forKey: jobID)
-            drainingGraphIndexRootEpochs.removeValue(forKey: jobID)
+            finishDetachedGraphIndexBatch(jobID: jobID)
             return
         }
         guard job.workerID == workerID else { return }

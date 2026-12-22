@@ -316,11 +316,14 @@ enum MCPCodeStructureRead {
             } else {
                 .ok
             }
+            // The requested seed can be unavailable even when the root finished indexing.
+            let skippedSeed = coverage?.isComplete == true && !root.exclusions.isEmpty
+                && root.seeds.contains { $0.state == .excluded }
             let indexStopReason: String? = if let stop = root.executionStop {
                 stop.reason.rawValue
             } else if case let .invalid(code, _)? = graphRevalidation {
                 code
-            } else if root.status == .unavailable {
+            } else if root.status == .unavailable, !skippedSeed {
                 rootIssues.first?.code ?? "graph_unavailable"
             } else {
                 nil
@@ -329,7 +332,7 @@ enum MCPCodeStructureRead {
                 root: root.rootDisplayName,
                 status: status,
                 index: DTO.IndexDTO(
-                    state: root.executionStop != nil || root.status == .unavailable || graphInvalid
+                    state: indexStopReason != nil
                         ? .stopped : coverage?.isComplete != true ? .indexing
                         : root.exclusions.isEmpty ? .complete : .incomplete,
                     indexed: (coverage?.classifiedCount).map { classified in

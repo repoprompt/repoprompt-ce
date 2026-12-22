@@ -289,10 +289,8 @@ struct CodeMapGenerator {
         let globalVariables: [VariableInfo]
         let classesByLine: [Int: ClassInfo]
         let interfacesByLine: [Int: InterfaceInfo]
-        /// Swift types declared without members. Other languages drop these; in Swift the members
-        /// often live in extensions, and then this declaration is the type's only definition.
-        let memberlessClasses: [(line: Int, info: ClassInfo)]
-        let keepsMemberlessInterfaces: Bool
+        let keepsMemberlessTypes: Bool
+        let nestedTypeNames: [String]
     }
 
     static func generateSyntaxArtifact(
@@ -709,7 +707,6 @@ struct CodeMapGenerator {
             swiftContext = SwiftCodeMapStrategy.buildContext(
                 index: captureIndex,
                 content: content,
-                boundaries: boundaries,
                 performanceCollector: activePerfStats
             )
             if perfEnabled {
@@ -717,12 +714,21 @@ struct CodeMapGenerator {
             }
             Signpost.end("codemap.swift_context", swiftToken)
 
-            // Also populate interfaceBoundaries for protocols
-            for boundary in swiftContext!.typeBoundaries where boundary.isProtocol {
-                interfaceBoundaries[boundary.startLine] = InterfaceInfo(name: boundary.name, properties: [], methods: [])
-            }
-            for boundary in swiftContext!.typeBoundaries where boundary.kind == .extension {
-                referencedTypes.insertExtendedType(boundary.name)
+            // A declaration and its extension can share a line. Use source offsets for
+            // Swift and seed even empty types and conformance-only extensions.
+            for boundary in swiftContext!.typeBoundaries {
+                let location = boundary.range.location
+                switch boundary.kind {
+                case .protocol:
+                    interfaceBoundaries[location] = InterfaceInfo(name: boundary.name)
+                case .enum:
+                    break // The enum list owns empty enums.
+                case .class, .struct, .actor, .extension:
+                    classesByLine[location] = boundary.emptyClassInfo
+                    if boundary.kind == .extension {
+                        referencedTypes.insertExtendedType(boundary.name)
+                    }
+                }
             }
 
             if debugLogging {
@@ -1937,10 +1943,6 @@ struct CodeMapGenerator {
         }
         Signpost.end("codemap.referenced_types", typeFinalizeToken)
 
-        let memberlessClasses = (swiftContext?.typeBoundaries ?? []).filter {
-            $0.declaresClassLikeType && classesByLine[$0.startLine]?.name != $0.name
-        }.map { (line: $0.startLine, info: $0.emptyClassInfo) }
-
         return GenerationOutput(
             imports: imports,
             exports: exports,
@@ -1953,8 +1955,8 @@ struct CodeMapGenerator {
             globalVariables: globalVariables,
             classesByLine: classesByLine,
             interfacesByLine: interfaceBoundaries,
-            memberlessClasses: memberlessClasses,
-            keepsMemberlessInterfaces: supportedLanguage == .swift
+            keepsMemberlessTypes: supportedLanguage == .swift,
+            nestedTypeNames: swiftContext?.nestedTypeNames ?? []
         )
     }
 
@@ -1970,11 +1972,10 @@ struct CodeMapGenerator {
             }
         }
 
-        let classes = finalizedClasses(output.classesByLine, memberless: output.memberlessClasses)
-        let interfaces = finalizedInterfaces(
-            output.interfacesByLine,
-            keepsMemberless: output.keepsMemberlessInterfaces
-        )
+        let classes = output.classesByLine.keys.sorted().compactMap { output.classesByLine[$0] }
+            .filter { output.keepsMemberlessTypes || !$0.methods.isEmpty || !$0.properties.isEmpty }
+        let interfaces = output.interfacesByLine.keys.sorted().compactMap { output.interfacesByLine[$0] }
+            .filter { output.keepsMemberlessTypes || !$0.methods.isEmpty || !$0.properties.isEmpty }
         let meaningfulStart = performanceCollector.map { _ in CFAbsoluteTimeGetCurrent() }
         let meaningful = hasMeaningfulContent(
             output: output,
@@ -2001,7 +2002,8 @@ struct CodeMapGenerator {
             enums: output.enums,
             globalVars: output.globalVariables,
             macros: output.macros,
-            referencedTypes: output.referencedTypes
+            referencedTypes: output.referencedTypes,
+            nestedTypeNames: output.nestedTypeNames
         )
         if let artifactStart {
             performanceCollector?.fileAPIInitDuration += CFAbsoluteTimeGetCurrent() - artifactStart
@@ -2011,27 +2013,6 @@ struct CodeMapGenerator {
             performanceCollector?.artifactFinalGlobalVariableCount += output.globalVariables.count
         }
         return artifact
-    }
-
-    private static func finalizedClasses(
-        _ classesByLine: [Int: ClassInfo],
-        memberless: [(line: Int, info: ClassInfo)]
-    ) -> [ClassInfo] {
-        let withMembers = classesByLine.keys.sorted().compactMap { line in
-            classesByLine[line].map { (line: line, info: $0) }
-        }.filter { !$0.info.methods.isEmpty || !$0.info.properties.isEmpty }
-        guard !memberless.isEmpty else { return withMembers.map(\.info) }
-        return (withMembers + memberless).enumerated()
-            .sorted { ($0.element.line, $0.offset) < ($1.element.line, $1.offset) }
-            .map(\.element.info)
-    }
-
-    private static func finalizedInterfaces(
-        _ interfacesByLine: [Int: InterfaceInfo],
-        keepsMemberless: Bool
-    ) -> [InterfaceInfo] {
-        interfacesByLine.keys.sorted().compactMap { interfacesByLine[$0] }
-            .filter { keepsMemberless || !$0.methods.isEmpty || !$0.properties.isEmpty }
     }
 
     private static func hasMeaningfulContent(

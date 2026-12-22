@@ -75,7 +75,7 @@ final class CodemapStoreFixture: @unchecked Sendable {
         graphPullPause: WorkspaceCodemapGraphPullPause = .production,
         slowRetrySchedule: WorkspaceCodemapSlowRetrySchedule = .production,
         overlay: WorkspaceCodemapLiveOverlay = WorkspaceCodemapLiveOverlay(),
-        forbidCodeMapGitProcesses: Bool = false,
+        forbidCodeMapGitProcesses: @autoclosure @escaping @Sendable () -> Bool = false,
         beforeArtifactBuild: @escaping @Sendable (String) async -> Void = { _ in }
     ) throws {
         let registry = WorkspaceCodemapBindingIntegrationRegistry()
@@ -86,7 +86,7 @@ final class CodemapStoreFixture: @unchecked Sendable {
         let codeMapGitService = GitService(
             processSpawner: { executablePath, arguments, environment, workingDirectoryPath in
                 codeMapGitProcessAttempts.append(arguments.joined(separator: " "))
-                if forbidCodeMapGitProcesses {
+                if forbidCodeMapGitProcesses() {
                     throw CodemapForbiddenGitProcessError(arguments: arguments)
                 }
                 return try GitService.defaultProcessSpawner(

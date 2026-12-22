@@ -14,6 +14,7 @@ extension WorkspaceCodemapBindingEngine {
         let attempt: Int
         let nextUptimeNanoseconds: UInt64
         let task: Task<Void, Never>
+        var isRechecking = false
     }
 
     /// Called once a worker has finished, when its job may have stopped or left files out.
@@ -25,7 +26,8 @@ extension WorkspaceCodemapBindingEngine {
         case .retryExhausted:
             armGraphIndexSlowRetry(job, attempt: job.slowRetryAttempt + 1)
         case .complete where !graphIndexExclusions(rootEpoch: rootEpoch).isEmpty:
-            armGraphIndexSlowRetry(job, attempt: 1)
+            graphIndexJobs[rootEpoch]?.wantsImmediateExclusionRecheck = false
+            armGraphIndexSlowRetry(job, attempt: 1, immediately: job.wantsImmediateExclusionRecheck)
         default:
             break
         }
@@ -55,7 +57,9 @@ extension WorkspaceCodemapBindingEngine {
     }
 
     func cancelGraphIndexSlowRetry(rootEpoch: WorkspaceCodemapRootEpoch) {
-        graphIndexSlowRetries.removeValue(forKey: rootEpoch)?.task.cancel()
+        guard let retry = graphIndexSlowRetries.removeValue(forKey: rootEpoch) else { return }
+        // Once admitted the ordinary job cancellation path owns the drain.
+        if !retry.isRechecking { retry.task.cancel() }
     }
 
     /// Rechecks excluded files now, for an explicit retry on a root that is otherwise complete.
@@ -71,7 +75,7 @@ extension WorkspaceCodemapBindingEngine {
         guard !Task.isCancelled, !isShuttingDown,
               let retry = graphIndexSlowRetries[rootEpoch], retry.id == id,
               let job = currentGraphIndexJob(jobID: retry.jobID, rootEpoch: rootEpoch),
-              job.task == nil
+              job.task == nil || retry.isRechecking
         else { return nil }
         return (retry, job)
     }
@@ -90,11 +94,23 @@ extension WorkspaceCodemapBindingEngine {
             graphIndexSlowRetries.removeValue(forKey: rootEpoch)
             resumeStoppedGraphIndexJob(job, slowRetryAttempt: retry.attempt)
         case .complete:
+            // Let cancellation and teardown drain an admitted recheck just like a normal page.
+            graphIndexSlowRetries[rootEpoch]?.isRechecking = true
+            graphIndexJobs[rootEpoch]?.task = retry.task
             await recheckGraphIndexExclusions(id: id, rootEpoch: rootEpoch)
-            guard let (_, current) = currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch) else {
+            guard graphIndexJobs[rootEpoch]?.id == job.id else {
+                finishDetachedGraphIndexBatch(jobID: job.id)
                 return
             }
+            graphIndexJobs[rootEpoch]?.task = nil
+            guard graphIndexSlowRetries[rootEpoch]?.id == id else { return }
             graphIndexSlowRetries.removeValue(forKey: rootEpoch)
+            guard let current = currentGraphIndexJob(jobID: job.id, rootEpoch: rootEpoch),
+                  current.phase == .complete
+            else {
+                publishGraphIndexExecutionState(rootEpoch: rootEpoch)
+                return
+            }
             if graphIndexExclusions(rootEpoch: rootEpoch).isEmpty {
                 publishGraphIndexExecutionState(rootEpoch: rootEpoch)
             } else {
@@ -128,11 +144,35 @@ extension WorkspaceCodemapBindingEngine {
             .filter(\.isExcluded)
             .map(\.candidate)
             .sorted { $0.identity.standardizedRelativePath < $1.identity.standardizedRelativePath }
-        let batchSize = policy.maximumGraphIndexBatchCandidateCount
-        for start in stride(from: 0, to: candidates.count, by: batchSize) {
-            let batch = Array(candidates[start ..< min(start + batchSize, candidates.count)])
-            await recheckGraphIndexExclusionBatch(batch, id: id, rootEpoch: rootEpoch)
-            guard currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch) != nil else { return }
+        var start = 0
+        while start < candidates.count {
+            guard let (_, job) = currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch),
+                  job.phase == .complete,
+                  await awaitGraphIndexAdmission(jobID: job.id, rootEpoch: rootEpoch)
+            else { return }
+            defer {
+                clearGraphIndexBatchResources(jobID: job.id, rootEpoch: rootEpoch)
+                releaseGraphIndexAdmission(jobID: job.id, rootEpoch: rootEpoch)
+            }
+            var pathBytes: UInt64 = 0
+            var end = start
+            while end < candidates.count, end - start < policy.maximumGraphIndexBatchCandidateCount {
+                let bytes = UInt64(candidates[end].identity.standardizedRelativePath.utf8.count)
+                guard bytes <= policy.maximumGraphIndexCatalogPagePathByteCount - pathBytes else { break }
+                pathBytes += bytes
+                end += 1
+            }
+            // Every candidate previously fit a page under this same policy.
+            guard end > start else { return }
+            switch reserveGraphIndexResources(jobID: job.id, rootEpoch: rootEpoch, retainedPathBytes: pathBytes) {
+            case .reserved: break
+            case .retry: return
+            case let .budget(budget):
+                finishGraphIndexForBudget(jobID: job.id, rootEpoch: rootEpoch, budget: budget)
+                return
+            }
+            await recheckGraphIndexExclusionBatch(Array(candidates[start ..< end]), id: id, rootEpoch: rootEpoch)
+            start = end
         }
     }
 
@@ -141,11 +181,11 @@ extension WorkspaceCodemapBindingEngine {
         id: UUID,
         rootEpoch: WorkspaceCodemapRootEpoch
     ) async {
-        guard let (_, job) = currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch),
+        guard await rootAuthorityIsCurrent(rootEpoch: rootEpoch),
+              let (_, job) = currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch),
               let catalogToken = job.generation?.catalogToken,
               case let .eligible(session)? = roots[rootEpoch]
         else { return }
-        defer { clearGraphIndexBatchResources(jobID: job.id, rootEpoch: rootEpoch) }
 
         let classifications = await classifyCandidates(
             session: session,
@@ -187,30 +227,57 @@ extension WorkspaceCodemapBindingEngine {
                 recovered.append(entry)
             case let .fileFault(fault):
                 _ = recordGraphIndexFileFault(fault, candidate: candidate, jobID: job.id, rootEpoch: rootEpoch)
-            case .transient, .budget:
+            case .transient:
                 break
+            case let .budget(budget):
+                finishGraphIndexForBudget(jobID: job.id, rootEpoch: rootEpoch, budget: budget)
+                return
             }
         }
         guard !recovered.isEmpty else { return }
 
-        let tokenDisposition = await catalogClient.revalidateGraphIndexCatalogToken(rootEpoch, catalogToken)
-        guard currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch) != nil,
-              tokenDisposition == .current
-        else { return }
-        let slots = recovered.compactMap(Self.graphSlot)
-        guard slots.count == recovered.count,
-              await publishGraphIndexSlots(
-                  rootEpoch: rootEpoch,
-                  catalogToken: catalogToken,
-                  slots: slots,
-                  catalogSealed: true,
-                  enumerationFinished: true
-              ),
-              currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch) != nil
-        else { return }
-        for entry in recovered {
-            clearGraphIndexFileFault(fileID: entry.identity.fileID, rootEpoch: rootEpoch)
+        let groups: [GraphIndexChangeGroup]
+        switch reserveGraphIndexChangeGroups(recovered, jobID: job.id, rootEpoch: rootEpoch) {
+        case let .groups(reserved): groups = reserved
+        case .retry: return
+        case let .budget(budget):
+            finishGraphIndexForBudget(jobID: job.id, rootEpoch: rootEpoch, budget: budget)
+            return
         }
-        await publishGraphIndexMarkerReadiness(recovered, rootEpoch: rootEpoch)
+        for group in groups {
+            guard await rootAuthorityIsCurrent(rootEpoch: rootEpoch),
+                  await catalogClient.revalidateGraphIndexCatalogToken(rootEpoch, catalogToken) == .current,
+                  currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch) != nil
+            else { return }
+            switch reserveGraphIndexResources(jobID: job.id, rootEpoch: rootEpoch, stagedGraphBytes: group.byteCount) {
+            case .reserved: break
+            case .retry: return
+            case let .budget(budget):
+                finishGraphIndexForBudget(jobID: job.id, rootEpoch: rootEpoch, budget: budget)
+                return
+            }
+            defer {
+                releaseStagedGraphIndexBytes(jobID: job.id, rootEpoch: rootEpoch, byteCount: group.byteCount)
+            }
+            let slots = group.entries.compactMap(Self.graphSlot)
+            guard slots.count == group.entries.count,
+                  await publishGraphIndexSlots(
+                      rootEpoch: rootEpoch,
+                      catalogToken: catalogToken,
+                      slots: slots,
+                      catalogSealed: true,
+                      enumerationFinished: true
+                  ),
+                  currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch) != nil,
+                  await flushSelectionGraph(rootEpoch: rootEpoch),
+                  currentGraphIndexSlowRetryJob(id: id, rootEpoch: rootEpoch) != nil
+            else { return }
+            // The graph is now readable. Report a single exclusion update for the group.
+            for entry in group.entries {
+                graphIndexFileFaults[rootEpoch]?.removeValue(forKey: entry.identity.fileID)
+            }
+            publishGraphIndexExecutionState(rootEpoch: rootEpoch)
+            await publishGraphIndexMarkerReadiness(group.entries, rootEpoch: rootEpoch)
+        }
     }
 }

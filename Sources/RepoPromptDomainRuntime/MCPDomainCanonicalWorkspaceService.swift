@@ -127,13 +127,13 @@ package struct MCPDomainCanonicalWorkspaceService {
         let args = try request.request.mcpArguments()
         let snapshot = try await adapter.readSnapshot(request)
         let requested = args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? snapshot.selection
+        let resolvedPaths = try requested.prefix(256).map { try adapter.resolvePath($0, snapshot.roots, false) }
         let candidates: [URL] = if requested.isEmpty {
             Self.files(under: snapshot.roots).filter {
                 CodeMapSyntaxEngine.supportsCodeMap(fileExtension: $0.pathExtension)
             }
         } else {
-            try requested.prefix(256).flatMap { raw -> [URL] in
-                let resolved = try adapter.resolvePath(raw, snapshot.roots, false)
+            resolvedPaths.flatMap { resolved -> [URL] in
                 var isDirectory: ObjCBool = false
                 if FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory), isDirectory.boolValue {
                     return Self.files(under: [resolved])
@@ -154,15 +154,27 @@ package struct MCPDomainCanonicalWorkspaceService {
         ]
         if args["retry_indexing"]?.boolValue == true {
             // This backend parses files on every call and keeps no index, so none can have stopped.
-            let filePaths = limited.map { $0.resolvingSymlinksInPath().path }
-            reply["index_retries"] = .array(snapshot.roots.filter { root in
-                let rootPath = root.resolvingSymlinksInPath().path
-                return filePaths.contains { $0.hasPrefix(rootPath + "/") }
-            }.map { root in
+            // Determine ownership before filtering or limiting files. An empty directory
+            // still names a root, and a nested root belongs to the most specific match.
+            let requestedRoots = Self.codeStructureRoots(snapshot.roots, for: resolvedPaths)
+            reply["index_retries"] = .array(requestedRoots.map { root in
                 .object(["root": .string(root.lastPathComponent), "outcome": .string("not_stopped")])
             })
         }
         return try .object(reply)
+    }
+
+    private static func codeStructureRoots(_ roots: [URL], for resolvedPaths: [URL]) -> [URL] {
+        guard !resolvedPaths.isEmpty else { return roots }
+        let paths = relativeRoots(roots).map(\.canonicalPath)
+        let owners = Set(resolvedPaths.compactMap { url in
+            let path = url.standardizedFileURL.path
+            return paths.indices.filter { index in
+                let root = paths[index]
+                return path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+            }.max { paths[$0].utf8.count < paths[$1].utf8.count }
+        })
+        return roots.indices.compactMap { owners.contains($0) ? roots[$0] : nil }
     }
 
     package func renderFileTree(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {

@@ -193,9 +193,11 @@ final class CodeMapSyntaxArtifactTests: XCTestCase {
     func testSwiftExtensionReferencesItsTypeInsteadOfDefiningIt() throws {
         let cases: [(source: String, defines: Set<String>, references: Set<String>)] = [
             // The body mentions other keywords, which must not decide what the declaration is.
-            ("extension Foo {\n    enum X { case a }\n    func run() {}\n}\n", ["X"], ["Foo"]),
-            ("@MainActor\npublic extension Foo where T: Sendable {\n    struct Y { let a: Int }\n}\n", ["Y"], ["Foo"]),
-            ("extension Outer.Inner {\n    func run() {}\n}\n", [], ["Inner"]),
+            ("extension Foo {\n    enum X { case a }\n    func run() {}\n}\n", ["X", "Foo.X"], ["Foo"]),
+            ("@MainActor\npublic extension Foo where T: Sendable {\n    struct Y { let a: Int }\n}\n", ["Y", "Foo.Y"], ["Foo"]),
+            ("extension Outer.Inner {\n    func run() {}\n}\n", [], ["Outer.Inner"]),
+            ("extension Foo: Codable {}\n", [], ["Foo"]),
+            ("struct Outer { struct Inner {} }\n", ["Outer", "Inner", "Outer.Inner"], []),
             // The type lives outside the repository, and its name is one the type cleaner drops.
             ("extension String {\n    func shout() {}\n}\n", [], ["String"]),
             ("struct Foo { let a: Int }\nextension Foo {\n    func run() {}\n}\n", ["Foo"], ["Foo"]),
@@ -209,6 +211,15 @@ final class CodeMapSyntaxArtifactTests: XCTestCase {
             XCTAssertEqual(artifact.definedTypeNames, defines, source)
             XCTAssertEqual(Set(artifact.referencedTypes), references, source)
         }
+    }
+
+    func testSwiftDeclarationsAndExtensionsSharingALineRemainSeparateAfterCaching() throws {
+        let artifact = try requireArtifact("struct Foo { struct Bar {} }; extension Foo { func go() {} }\n")
+        let decoded = try JSONDecoder().decode(CodeMapSyntaxArtifact.self, from: JSONEncoder().encode(artifact))
+        XCTAssertEqual(decoded.definedTypeNames, ["Foo", "Bar", "Foo.Bar"])
+        XCTAssertEqual(decoded.classes.map(\.name), ["Foo", "Bar", "Foo"])
+        XCTAssertEqual(decoded.classes.map(\.isExtension), [false, false, true])
+        XCTAssertEqual(decoded.classes.map { $0.methods.map(\.name) }, [[], [], ["go"]])
     }
 
     func testSwiftExtensionsAreListedApartFromDeclarations() throws {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MCP
 @testable import RepoPromptApp
@@ -256,6 +257,8 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         XCTAssertNotEqual(loaded.id, reloaded.id)
         let status = await restored.codemapRootStatusSnapshot(rootID: reloaded.id)
         XCTAssertEqual(status?.isGenerationSuspended, true)
+        XCTAssertFalse(AgentWorkspaceCodemapPresentation.make(status).canRetry)
+        XCTAssertTrue(AgentWorkspaceCodemapPresentation.make(status).canToggle)
         let files = await restored.files(inRoot: reloaded.id)
         let result = try await restored.queryCodemapStructureGraphs(
             seedFileIDs: files.map(\.id), direction: nil, maximumDepth: 1,
@@ -405,6 +408,8 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
             }
             let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
             XCTAssertTrue(AgentWorkspaceCodemapPresentation.make(status).canRetry)
+            XCTAssertTrue(AgentWorkspaceCodemapPresentation.make(status).canToggle)
+            XCTAssertEqual(AgentWorkspaceCodemapPresentation.make(status).statusText, "Retry scheduled")
             XCTAssertFalse(AgentWorkspaceCodemapPresentation.make(status).isActivelyMapping)
             let accounting = await engine.accounting()
             let root = try XCTUnwrap(accounting.graphIndexRoots.first)
@@ -686,6 +691,42 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         }.joined(separator: "\n")
     }
 
+    func testExcludedSeedDoesNotReportAStoppedRoot() async throws {
+        try XCTSkipIf(getuid() == 0, "Permission denial cannot be observed while running as root")
+        let workspace = try StallWorkspace(name: #function)
+        try workspace.write("struct Good {}\n", to: "Good.swift")
+        try workspace.write("struct Locked {}\n", to: "Locked.swift")
+        XCTAssertEqual(chmod(workspace.url("Locked.swift").path, 0), 0)
+        let harness = try StallHarness(name: #function, test: self, workspace: workspace)
+        let store = harness.store
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        try await harness.slowRetry.waitForPending(1)
+        try await harness.waitForStatus(rootID: loaded.id) {
+            $0.availability == .ready && $0.graphIndexExclusions.excludedFileCount == 1
+        }
+        let files = await store.files(inRoot: loaded.id)
+        let locked = try XCTUnwrap(files.first { $0.name == "Locked.swift" })
+        let result = try await store.queryCodemapStructureGraphs(
+            seedFileIDs: [locked.id], direction: nil, maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+        )
+        var dto = await Self.structureDTO(result)
+        let index = try XCTUnwrap(dto.roots.first?.index)
+        XCTAssertEqual(dto.status, .unavailable)
+        XCTAssertEqual(index.state, .incomplete)
+        XCTAssertNil(index.reason)
+        XCTAssertEqual(index.indexed, 1)
+        XCTAssertEqual(index.total, 2)
+        let text = try Self.formattedStructure(dto)
+        XCTAssertTrue(text.contains("1 file could not be indexed: 1 unreadable"), text)
+        XCTAssertTrue(text.contains("retry_indexing: true"), text)
+        let root = try XCTUnwrap(dto.roots.first?.root)
+        dto.indexRetries = [.init(root: root, outcome: "started", retryAfterMilliseconds: nil)]
+        let retried = try Self.formattedStructure(dto)
+        XCTAssertTrue(retried.contains("retry started"), retried)
+        XCTAssertFalse(retried.contains("retry_indexing: true"), retried)
+    }
+
     /// Every file but two is indexed, yet neither the reply nor the sidebar may call that complete.
     @MainActor
     func testExcludedFilesKeepReplyAndSidebarFromLookingFullyIndexed() throws {
@@ -736,6 +777,8 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
             state: .ready, isCatalogSealed: true, classifiedCount: 8, supportedCount: 10, pendingCount: 0,
             updatesPending: false, graphRevision: 1, graphIndexExclusions: exclusions
         )
+        XCTAssertTrue(presentation.canRetry)
+        XCTAssertTrue(presentation.canToggle)
         XCTAssertEqual(presentation.statusText, "Mapped, 2 skipped")
         XCTAssertEqual(presentation.tone, .warning)
         XCTAssertEqual(presentation.percentageText, "80%")

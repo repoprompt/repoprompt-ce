@@ -591,6 +591,8 @@ extension WorkspaceFileContextStore {
         var graphStatusTask: Task<Void, Never>?
         var graphExecutionStatusTask: Task<Void, Never>?
         var selectionGraph: WorkspaceCodemapSelectionGraph?
+        /// The search shard can be replaced without invalidating this session's file projection.
+        var graphCatalogToken: WorkspaceCodemapGraphIndexCatalogToken?
     }
 
     struct DetachedCodemapSession: @unchecked Sendable {

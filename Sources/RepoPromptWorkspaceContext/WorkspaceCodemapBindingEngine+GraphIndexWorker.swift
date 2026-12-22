@@ -214,7 +214,8 @@ extension WorkspaceCodemapBindingEngine {
                 nextGraphIndexQueueOrdinal = addingChecked(nextGraphIndexQueueOrdinal, 1) ?? .max
                 let queuedUptimeNanoseconds = uptimeNanoseconds()
                 current.isQueuedForAdmission = true
-                current.phase = .waitingForAdmission
+                // A file recheck shares batch capacity without reopening completed enumeration.
+                if current.phase != .complete { current.phase = .waitingForAdmission }
                 current.admissionWaitStartUptimeNanoseconds = queuedUptimeNanoseconds
                 current.phaseEnteredUptimeNanoseconds = queuedUptimeNanoseconds
                 graphIndexJobs[rootEpoch] = current
@@ -334,7 +335,7 @@ extension WorkspaceCodemapBindingEngine {
             let admittedUptimeNanoseconds = uptimeNanoseconds()
             job.isQueuedForAdmission = false
             job.isActiveBatch = true
-            job.phase = .readingCatalogPage
+            if job.phase != .complete { job.phase = .readingCatalogPage }
             job.admittedUptimeNanoseconds = admittedUptimeNanoseconds
             job.phaseEnteredUptimeNanoseconds = admittedUptimeNanoseconds
             job.lastProgressUptimeNanoseconds = admittedUptimeNanoseconds
@@ -350,7 +351,7 @@ extension WorkspaceCodemapBindingEngine {
             nextAdmissionOrdinal = addingChecked(nextAdmissionOrdinal, 1) ?? .max
             consecutiveDemandAdmissions = 0
             incrementCounter(\.graphIndexBatchesStarted)
-            emit(.graphIndexBatchStarted, rootEpoch: waiter.rootEpoch, graphIndexPhase: .readingCatalogPage)
+            emit(.graphIndexBatchStarted, rootEpoch: waiter.rootEpoch, graphIndexPhase: job.phase)
             waiter.continuation.resume(returning: true)
         }
     }
@@ -440,9 +441,9 @@ extension WorkspaceCodemapBindingEngine {
             return .superseded
         }
         // One bounded root-proof check per page, not per candidate.
-        guard await rootAuthorityIsCurrent(rootEpoch: rootEpoch),
-              currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil
-        else { return .superseded }
+        let hasCurrentProof = await rootAuthorityIsCurrent(rootEpoch: rootEpoch)
+        guard currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil else { return .superseded }
+        guard hasCurrentProof else { return .retry(.init(.sourceAuthorityUnavailable)) }
         switch reserveGraphIndexResources(
             jobID: jobID,
             rootEpoch: rootEpoch,
@@ -821,27 +822,9 @@ extension WorkspaceCodemapBindingEngine {
             return record
         }
         let changeGroups: [GraphIndexChangeGroup]
-        switch graphIndexChangeGroups(entries) {
+        switch reserveGraphIndexChangeGroups(entries, jobID: jobID, rootEpoch: rootEpoch) {
         case let .groups(groups):
             changeGroups = groups
-        case let .budget(budget):
-            finishGraphIndexForBudget(
-                jobID: jobID,
-                rootEpoch: rootEpoch,
-                budget: budget
-            )
-            return .budgetLimited
-        }
-        let retainedGraphIndexBytes = changeGroups.reduce(0) {
-            addingSaturating($0, $1.byteCount)
-        }
-        switch reserveGraphIndexResources(
-            jobID: jobID,
-            rootEpoch: rootEpoch,
-            retainedGraphIndexBytes: retainedGraphIndexBytes
-        ) {
-        case .reserved:
-            break
         case let .retry(cause):
             return .retry(.init(cause))
         case let .budget(budget):
@@ -1070,9 +1053,9 @@ extension WorkspaceCodemapBindingEngine {
         else { return .retry(.init(.accountingMismatch)) }
         // Final publication also validates root currentness: a completed coverage must describe the
         // root that is bound now, not the one bound when enumeration began.
-        guard await rootAuthorityIsCurrent(rootEpoch: rootEpoch),
-              currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil
-        else { return .superseded }
+        let hasCurrentProofAtCompletion = await rootAuthorityIsCurrent(rootEpoch: rootEpoch)
+        guard currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil else { return .superseded }
+        guard hasCurrentProofAtCompletion else { return .restartPage(.init(.sourceAuthorityUnavailable)) }
         let finalDisposition = await publishGraphIndexEntries(
             [],
             progress: progress,

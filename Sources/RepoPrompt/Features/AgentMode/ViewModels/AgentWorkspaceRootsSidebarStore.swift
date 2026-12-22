@@ -61,11 +61,11 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
     }
 
     var canToggle: Bool {
-        state != .recoveryExhausted && state != .unavailable && state != .revoked
+        state != .unavailable && state != .revoked
     }
 
     var canRetry: Bool {
-        state == .recoveryExhausted
+        state == .recoveryExhausted || (state == .ready && !graphIndexExclusions.isEmpty)
     }
 
     var isActivelyMapping: Bool {
@@ -117,7 +117,7 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
                 ?? "Updating — discovering files…"
         case .reconciling: "Reconciling…"
         case .paused: "Paused"
-        case .recoveryExhausted: "Retry needed"
+        case .recoveryExhausted: graphIndexFailure == nil ? "Retry needed" : "Retry scheduled"
         case .unavailable: graphIndexBudget == nil ? "Unavailable" : "Indexing limit reached"
         case .revoked: "Revoked"
         }
@@ -147,7 +147,7 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
             "Paused for this loaded root. Resume to allow Code Map indexing."
         case .recoveryExhausted:
             if let graphIndexFailure {
-                "Code Map indexing stopped after repeated retries: \(graphIndexFailure.cause.explanation). It retries automatically; Retry starts it now."
+                "Code Map indexing stopped because \(graphIndexFailure.cause.explanation). It will retry automatically. Choose Retry to try again now."
             } else {
                 "Code Map indexing stopped after repeated recovery attempts. Retry to resume indexing."
             }
@@ -272,8 +272,8 @@ struct AgentWorkspaceCodemapSummary: Equatable {
             return "Indexing paused"
         case .recoveryExhausted:
             return stoppedRootCount > 0
-                ? "Indexing needs retry • \(stoppedRootCount) stopped at indexing limit"
-                : "Indexing needs retry"
+                ? "Indexing stopped • \(stoppedRootCount) stopped at indexing limit"
+                : "Indexing stopped"
         case .mixed:
             var details = ["\(readyRootCount) mapped", "\(pausedRootCount) paused"]
             if stoppedRootCount > 0 { details.append("\(stoppedRootCount) stopped at indexing limit") }
@@ -298,7 +298,7 @@ struct AgentWorkspaceCodemapSummary: Equatable {
     }
 
     static func make(_ presentations: [AgentWorkspaceCodemapPresentation]) -> Self {
-        let availableRoots = presentations.filter(\.canToggle)
+        let availableRoots = presentations.filter { $0.canToggle && $0.state != .recoveryExhausted }
         let activelyMappingRoots = availableRoots.filter {
             switch $0.state {
             case .notInitialized, .indexing, .updating: true

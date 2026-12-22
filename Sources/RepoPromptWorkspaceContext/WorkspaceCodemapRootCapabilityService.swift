@@ -11,13 +11,6 @@ package struct WorkspaceCodemapPathFingerprintClient {
         -> GitBlobLStatFingerprint
 
     package static let noFollow = WorkspaceCodemapPathFingerprintClient { repositoryRoot, relativePath in
-        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
-        guard !components.isEmpty,
-              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") })
-        else {
-            throw POSIXError(.EINVAL)
-        }
-
         let rootDescriptor = open(
             repositoryRoot.path,
             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
@@ -25,8 +18,45 @@ package struct WorkspaceCodemapPathFingerprintClient {
         guard rootDescriptor >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        defer { close(rootDescriptor) }
+        return try withParentDirectory(of: relativePath, under: rootDescriptor) { directoryDescriptor, leaf in
+            var value = stat()
+            let status = leaf.withCString { name in
+                fstatat(directoryDescriptor, name, &value, AT_SYMLINK_NOFOLLOW)
+            }
+            guard status == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return GitBlobLStatFingerprint(
+                device: safeDeviceID(value.st_dev),
+                inode: UInt64(value.st_ino),
+                mode: UInt16(value.st_mode),
+                size: Int64(value.st_size),
+                modificationSeconds: Int64(value.st_mtimespec.tv_sec),
+                modificationNanoseconds: Int64(value.st_mtimespec.tv_nsec),
+                changeSeconds: Int64(value.st_ctimespec.tv_sec),
+                changeNanoseconds: Int64(value.st_ctimespec.tv_nsec)
+            )
+        }
+    }
+
+    /// Keep the root open and walk each directory without following links. The diagnostic
+    /// probe must stay inside the same root as the original fingerprint request.
+    static func withParentDirectory<Result>(
+        of relativePath: String,
+        under rootDescriptor: Int32,
+        diagnosingMissingFile: Bool = false,
+        _ body: (Int32, Substring) throws -> Result
+    ) throws -> Result {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") })
+        else {
+            throw POSIXError(.EINVAL)
+        }
+
         var directoryDescriptor = rootDescriptor
-        defer { close(directoryDescriptor) }
+        defer { if directoryDescriptor != rootDescriptor { close(directoryDescriptor) } }
 
         for component in components.dropLast() {
             let nextDescriptor = component.withCString { name in
@@ -37,29 +67,25 @@ package struct WorkspaceCodemapPathFingerprintClient {
                 )
             }
             guard nextDescriptor >= 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                let failure = POSIXErrorCode(rawValue: errno) ?? .EIO
+                if diagnosingMissingFile, failure == .ENOTDIR {
+                    // O_NOFOLLOW can reject a symlink with ENOTDIR too. Only an actual file
+                    // in place of a directory proves that its old descendants are gone.
+                    var obstruction = stat()
+                    let result = component.withCString {
+                        fstatat(directoryDescriptor, $0, &obstruction, AT_SYMLINK_NOFOLLOW)
+                    }
+                    if result == 0, (obstruction.st_mode & S_IFMT) == S_IFREG {
+                        throw POSIXError(.ENOENT)
+                    }
+                }
+                throw POSIXError(failure)
             }
-            close(directoryDescriptor)
+            if directoryDescriptor != rootDescriptor { close(directoryDescriptor) }
             directoryDescriptor = nextDescriptor
         }
 
-        var value = stat()
-        let status = components.last!.withCString { name in
-            fstatat(directoryDescriptor, name, &value, AT_SYMLINK_NOFOLLOW)
-        }
-        guard status == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        return GitBlobLStatFingerprint(
-            device: safeDeviceID(value.st_dev),
-            inode: UInt64(value.st_ino),
-            mode: UInt16(value.st_mode),
-            size: Int64(value.st_size),
-            modificationSeconds: Int64(value.st_mtimespec.tv_sec),
-            modificationNanoseconds: Int64(value.st_mtimespec.tv_nsec),
-            changeSeconds: Int64(value.st_ctimespec.tv_sec),
-            changeNanoseconds: Int64(value.st_ctimespec.tv_nsec)
-        )
+        return try body(directoryDescriptor, components[components.count - 1])
     }
 }
 
@@ -2093,13 +2119,14 @@ package actor WorkspaceCodemapRootCapabilityService {
         guard let configuredAttributesFile else { return Data() }
         // `git config --path --get core.attributesFile` expands `~` to an absolute path, while
         // relative values remain relative and `git check-attr` resolves them from the worktree root.
-        let configuredURL = configuredAttributesFile.hasPrefix("/")
-            ? URL(fileURLWithPath: configuredAttributesFile)
-            : layout.workTreeRoot.appendingPathComponent(configuredAttributesFile)
-        let path = Self.normalizedSystemAliasPath(configuredURL.standardizedFileURL.path)
+        // Resolve links before "..", in the order Git encounters the components.
+        let absolutePath = configuredAttributesFile.hasPrefix("/")
+            ? configuredAttributesFile
+            : layout.workTreeRoot.path + "/" + configuredAttributesFile
+        let path = Self.normalizedSystemAliasPath(absolutePath)
         let chain = try symlinkChain(from: path)
         let target = try digestEvidence(
-            urls: [URL(fileURLWithPath: chain.resolvedPath)],
+            urls: chain.resolvedPath.map { [URL(fileURLWithPath: $0)] } ?? [],
             includeBoundedContents: true
         )
         guard try symlinkChain(from: path) == chain else { throw CapabilityCaptureError.layoutChanged }
@@ -2107,7 +2134,7 @@ package actor WorkspaceCodemapRootCapabilityService {
     }
 
     private struct SymlinkChain: Equatable {
-        let resolvedPath: String
+        let resolvedPath: String?
         let evidence: Data
     }
 
@@ -2131,11 +2158,14 @@ package actor WorkspaceCodemapRootCapabilityService {
                 guard errno == ENOENT || errno == ENOTDIR else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-                // Git treats a missing attributes file as empty; record where the walk ended.
-                resolved = ([candidate] + remaining).joined(separator: "/")
-                break
+                // Git treats a missing attributes file as empty. Do not collapse a later
+                // parent component across a missing path into a different, readable file.
+                return SymlinkChain(resolvedPath: nil, evidence: evidence)
             }
             guard (value.st_mode & S_IFMT) == S_IFLNK else {
+                if !remaining.isEmpty, (value.st_mode & S_IFMT) != S_IFDIR {
+                    return SymlinkChain(resolvedPath: nil, evidence: evidence)
+                }
                 resolved = candidate
                 continue
             }

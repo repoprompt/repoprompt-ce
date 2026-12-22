@@ -644,7 +644,7 @@ extension WorkspaceFileContextStore {
         case .sourceRootUnavailable, .setupFailed, .graphUnavailable:
             return .unavailable
         case nil:
-            guard !status.graphIndexExclusions.isEmpty else { return .notStopped }
+            guard status.availability == .ready, !status.graphIndexExclusions.isEmpty else { return .notStopped }
         }
         let now = codemapGraphIndexBuildRetryPolicy.nowNanoseconds()
         if let last = codemapAgentRetryUptimesByRootEpoch[rootEpoch] {
@@ -672,6 +672,8 @@ extension WorkspaceFileContextStore {
         guard let state = rootStatesByID[rootID] else { return .unavailable }
         let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
         guard !codemapGenerationIsSuspended(rootEpoch: rootEpoch) else { return .unavailable }
+        let retrySetup = codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch] != nil ||
+            codemapGraphIndexBuildRetriesByRootEpoch[rootEpoch] != nil
         clearCodemapRetryExhaustion(rootEpoch: rootEpoch)
         codemapGraphIndexBuildRetriesByRootEpoch.removeValue(forKey: rootEpoch)?.task.cancel()
         recordCodemapGraphIndexBuildStoreEvent(
@@ -688,7 +690,14 @@ extension WorkspaceFileContextStore {
             return codemapRootAuthorityRecoveryFlightsByRootEpoch[rootEpoch] == nil
                 ? .unavailable : .scheduled
         }
-        if let engine = codemapSessionsByRootEpoch[rootEpoch]?.engine {
+        if retrySetup {
+            await restartCodemapIndexSetup(rootEpoch: rootEpoch)
+            publishCodemapRootStatusesIfChanged()
+            return codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch] == nil ? .unavailable : .scheduled
+        }
+        if let session = codemapSessionsByRootEpoch[rootEpoch], case .ready? = session.setupDisposition,
+           let engine = session.engine
+        {
             // Only the execution stream may clear a terminal state. A worker can publish a
             // newer terminal result while this actor is suspended in the prioritize call.
             return await engine.prioritizeGraphIndexNow(rootEpoch: rootEpoch)

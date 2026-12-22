@@ -19,28 +19,18 @@ enum SwiftCodeMapStrategy {
         let name: String
         let range: NSRange
         let isProtocol: Bool
-        let startLine: Int
 
-        init(kind: Kind, name: String, range: NSRange, startLine: Int) {
+        init(kind: Kind, name: String, range: NSRange) {
             self.kind = kind
             self.name = name
             self.range = range
             isProtocol = (kind == .protocol)
-            self.startLine = startLine
         }
 
         var emptyClassInfo: ClassInfo {
             ClassInfo(name: name, methods: [], properties: [], isExtension: kind == .extension)
         }
 
-        /// Whether this declares a nominal type that no other collection records. Enums have their
-        /// own list, protocols are interfaces, and an extension declares nothing.
-        var declaresClassLikeType: Bool {
-            switch kind {
-            case .class, .struct, .actor: true
-            case .enum, .extension, .protocol: false
-            }
-        }
     }
 
     // MARK: - Context
@@ -51,6 +41,30 @@ enum SwiftCodeMapStrategy {
         var typeNamesByRange: [NSRange: String] = [:]
         var protocolNamesByRange: [NSRange: String] = [:]
         var functionCaptures: [CodeMapIndexedCapture] = []
+
+        /// Keep the dotted spelling for extensions of nested declarations. Unqualified uses
+        /// still need the leaf name, so this supplements the ordinary declaration records.
+        var nestedTypeNames: [String] {
+            var scopes: [(range: NSRange, name: String)] = []
+            var names: [String] = []
+            var remainingBytes = CodeMapSyntaxEngine.parseUTF8Limit
+            for boundary in typeBoundaries {
+                while let scope = scopes.last, !SwiftCodeMapStrategy.rangeContains(scope.range, boundary.range) {
+                    scopes.removeLast()
+                }
+                var name = boundary.name
+                if let parent = scopes.last, boundary.kind != .extension {
+                    // Repeating long prefixes on deeply nested input must stay bounded.
+                    let size = parent.name.utf8.count + 1 + name.utf8.count
+                    guard size <= remainingBytes else { break }
+                    remainingBytes -= size
+                    name = parent.name + "." + name
+                    names.append(name)
+                }
+                scopes.append((boundary.range, name))
+            }
+            return names
+        }
     }
 
     private enum SwiftStrategyAttributionCategory {
@@ -109,7 +123,6 @@ enum SwiftCodeMapStrategy {
     static func buildContext(
         index: CodeMapCaptureIndex,
         content: String,
-        boundaries: [Int],
         performanceCollector: CodeMapPerformanceCollector? = nil
     ) -> Context {
         var ctx = Context()
@@ -117,13 +130,23 @@ enum SwiftCodeMapStrategy {
 
         func mapNamesToSmallestContainingDecl(
             nameCaps: [CodeMapIndexedCapture],
-            declCaps: [CodeMapIndexedCapture]
+            declCaps: [CodeMapIndexedCapture],
+            joinComponents: Bool = false
         ) -> [NSRange: String] {
             var mapping: [NSRange: String] = [:]
             guard !nameCaps.isEmpty, !declCaps.isEmpty else { return mapping }
 
             var stack: [CodeMapIndexedCapture] = []
             var declIndex = 0
+
+            func record(_ name: String, for range: NSRange) {
+                // Each direct identifier in an extension's user_type is a separate capture.
+                if joinComponents, mapping[range] != nil {
+                    mapping[range]?.append("." + name)
+                } else {
+                    mapping[range] = name
+                }
+            }
 
             for nameCap in nameCaps {
                 let name = nsContent.substring(with: nameCap.range)
@@ -142,7 +165,7 @@ enum SwiftCodeMapStrategy {
                 }
 
                 if let candidate = stack.last, rangeContains(candidate.range, nameCap.range) {
-                    mapping[candidate.range] = name
+                    record(name, for: candidate.range)
                     continue
                 }
 
@@ -154,7 +177,7 @@ enum SwiftCodeMapStrategy {
                     }
                 }
                 if let decl = bestDecl {
-                    mapping[decl.range] = name
+                    record(name, for: decl.range)
                 }
             }
 
@@ -168,7 +191,8 @@ enum SwiftCodeMapStrategy {
         let typeMappingStart = performanceCollector.map { _ in CFAbsoluteTimeGetCurrent() }
         ctx.typeNamesByRange = mapNamesToSmallestContainingDecl(
             nameCaps: typeNameCaps,
-            declCaps: typeDeclCaps
+            declCaps: typeDeclCaps,
+            joinComponents: true
         )
         if let typeMappingStart {
             performanceCollector?.swiftTypeNameMappingDuration +=
@@ -184,8 +208,7 @@ enum SwiftCodeMapStrategy {
         for cap in typeDeclCaps {
             if let name = ctx.typeNamesByRange[cap.range] {
                 let kind = kindsByRange[cap.range].flatMap(TypeBoundary.Kind.init(rawValue:)) ?? .class
-                let lineNo = lineNumber(for: cap.range.location, using: boundaries)
-                ctx.typeBoundaries.append(TypeBoundary(kind: kind, name: name, range: cap.range, startLine: lineNo))
+                ctx.typeBoundaries.append(TypeBoundary(kind: kind, name: name, range: cap.range))
             }
         }
 
@@ -212,8 +235,7 @@ enum SwiftCodeMapStrategy {
         let protocolBoundaryStart = performanceCollector.map { _ in CFAbsoluteTimeGetCurrent() }
         for cap in protocolDeclCaps {
             if let name = ctx.protocolNamesByRange[cap.range] {
-                let lineNo = lineNumber(for: cap.range.location, using: boundaries)
-                ctx.typeBoundaries.append(TypeBoundary(kind: .protocol, name: name, range: cap.range, startLine: lineNo))
+                ctx.typeBoundaries.append(TypeBoundary(kind: .protocol, name: name, range: cap.range))
             }
         }
 
@@ -532,16 +554,16 @@ enum SwiftCodeMapStrategy {
             )
 
             if let enclosingType = resolvedEnclosingType {
-                let lineNo = enclosingType.startLine
-                if classesByLine[lineNo] == nil {
-					classesByLine[lineNo] = enclosingType.emptyClassInfo
+                let location = enclosingType.range.location
+                if classesByLine[location] == nil {
+					classesByLine[location] = enclosingType.emptyClassInfo
                 }
                 if !containsFunction(
-                    in: classesByLine[lineNo]!.methods,
+                    in: classesByLine[location]!.methods,
                     definitionLine: decl,
                     performanceCollector: activePerfStats
                 ) {
-                    classesByLine[lineNo]?.methods.append(fnInfo)
+                    classesByLine[location]?.methods.append(fnInfo)
                 }
             } else {
                 // Fallback: treat as global if no enclosing type found
@@ -625,11 +647,11 @@ enum SwiftCodeMapStrategy {
             )
 
             if let enclosingProto = resolvedEnclosingProto, enclosingProto.isProtocol {
-                let lineNo = enclosingProto.startLine
-                if interfaceBoundaries[lineNo] == nil {
-                    interfaceBoundaries[lineNo] = InterfaceInfo(name: enclosingProto.name, properties: [], methods: [])
+                let location = enclosingProto.range.location
+                if interfaceBoundaries[location] == nil {
+                    interfaceBoundaries[location] = InterfaceInfo(name: enclosingProto.name, properties: [], methods: [])
                 }
-                interfaceBoundaries[lineNo]?.methods.append(fnInfo)
+                interfaceBoundaries[location]?.methods.append(fnInfo)
             }
             if perfEnabled {
                 record(.modelInsertion, duration: CFAbsoluteTimeGetCurrent() - modelInsertionStart, perfStats: activePerfStats)
@@ -715,17 +737,17 @@ enum SwiftCodeMapStrategy {
             }
             let modelInsertionStart = perfEnabled ? CFAbsoluteTimeGetCurrent() : 0
             if let enclosingType = resolvedEnclosingType {
-                let lineNo = enclosingType.startLine
-                if classesByLine[lineNo] == nil {
-					classesByLine[lineNo] = enclosingType.emptyClassInfo
+                let location = enclosingType.range.location
+                if classesByLine[location] == nil {
+					classesByLine[location] = enclosingType.emptyClassInfo
                 }
                 let propInfo = PropertyInfo(name: fullDecl, typeName: propType)
                 if !containsProperty(
-                    in: classesByLine[lineNo]!.properties,
+                    in: classesByLine[location]!.properties,
                     name: fullDecl,
                     performanceCollector: activePerfStats
                 ) {
-                    classesByLine[lineNo]?.properties.append(propInfo)
+                    classesByLine[location]?.properties.append(propInfo)
                 }
             } else {
                 // Fallback: treat as global if no enclosing type found
@@ -780,12 +802,12 @@ enum SwiftCodeMapStrategy {
             }
             let modelInsertionStart = perfEnabled ? CFAbsoluteTimeGetCurrent() : 0
             if let enclosingProto = resolvedEnclosingProto, enclosingProto.isProtocol {
-                let lineNo = enclosingProto.startLine
-                if interfaceBoundaries[lineNo] == nil {
-                    interfaceBoundaries[lineNo] = InterfaceInfo(name: enclosingProto.name, properties: [], methods: [])
+                let location = enclosingProto.range.location
+                if interfaceBoundaries[location] == nil {
+                    interfaceBoundaries[location] = InterfaceInfo(name: enclosingProto.name, properties: [], methods: [])
                 }
                 let propInfo = PropertyInfo(name: fullDecl, typeName: propType)
-                interfaceBoundaries[lineNo]?.properties.append(propInfo)
+                interfaceBoundaries[location]?.properties.append(propInfo)
             }
             if perfEnabled {
                 record(.modelInsertion, duration: CFAbsoluteTimeGetCurrent() - modelInsertionStart, perfStats: activePerfStats)
@@ -1665,10 +1687,6 @@ enum SwiftCodeMapStrategy {
             NSMaxRange(inner) <= NSMaxRange(outer)
     }
 
-    /// Returns the 1-indexed line number for a given location using precomputed boundaries
-    private static func lineNumber(for location: Int, using boundaries: [Int]) -> Int {
-        CodeMapGenerator.lineNumber(for: location, using: boundaries)
-    }
 }
 
 private extension Array {

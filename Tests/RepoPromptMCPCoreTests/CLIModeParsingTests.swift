@@ -54,6 +54,10 @@ import XCTest
             XCTAssertNil(try arguments("structure src/")["retry_indexing"])
             XCTAssertEqual(try arguments("structure src/ --retry-indexing")["retry_indexing"] as? Bool, true)
             XCTAssertEqual(try arguments("structure src/ --retry-indexing=false")["retry_indexing"] as? Bool, false)
+            let leading = try arguments("structure --retry-indexing src/")
+            XCTAssertEqual(leading["retry_indexing"] as? Bool, true)
+            XCTAssertEqual(leading["paths"] as? [String], try arguments("structure src/")["paths"] as? [String])
+            XCTAssertEqual(try arguments("structure --retry_indexing false src/")["retry_indexing"] as? Bool, false)
             XCTAssertThrowsError(try arguments("structure src/ --retry-indexing=maybe"))
         }
 

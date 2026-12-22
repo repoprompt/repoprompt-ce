@@ -202,7 +202,7 @@ package extension ToolOutputFormatter {
         case "paused": "not retried; the user paused Code Maps for this root"
         case "rate_limited":
             "not retried; already retried recently, try again in \(max(1, ((retry.retryAfterMilliseconds ?? 0) + 999) / 1000)) s"
-        case "budget_limited": "not retried; the root exceeds an indexing resource limit"
+        case "budget_limited": "the root exceeds an indexing resource limit. Reduce indexed scope or resource usage before reloading the root."
         default: "could not be retried"
         }
     }
@@ -212,6 +212,7 @@ package extension ToolOutputFormatter {
     ) -> [MCP.Tool.Content] {
         let allIssues = dto.issues + dto.roots.flatMap(\.issues)
         let stoppedRoots = dto.roots.filter { $0.index.state == .stopped }
+        let answeredRoots = Set(dto.indexRetries?.map(\.root) ?? [])
         let externalEdgeCount = dto.roots.reduce(0) { count, root in
             count + root.edges.count(where: { $0.from != $0.to })
         }
@@ -230,7 +231,19 @@ package extension ToolOutputFormatter {
             if let requested = allIssues.first(where: { $0.code == "path_not_found" })?.path {
                 out.append("- Requested: `\(requested)`")
             }
-            out.append("- \(codeStructureUnavailableAction(issues: allIssues))")
+            let incompleteRoots = dto.roots.filter { $0.index.state == .incomplete }
+            for root in incompleteRoots {
+                if let issue = root.issues.first(where: { $0.code == "files_excluded" }) {
+                    out.append("- \(root.root) — \(issue.message)")
+                }
+            }
+            if !incompleteRoots.isEmpty, stoppedRoots.isEmpty, !allIssues.contains(where: { $0.code == "path_not_found" }) {
+                if incompleteRoots.contains(where: { !answeredRoots.contains($0.root) }) {
+                    out.append("- Use `retry_indexing: true` to recheck skipped files now.")
+                }
+            } else if stoppedRoots.isEmpty || stoppedRoots.contains(where: { !answeredRoots.contains($0.root) }) {
+                out.append("- \(codeStructureUnavailableAction(issues: allIssues))")
+            }
             if dto.worktreeScope != nil {
                 out.append("- Scope: session-bound worktree. Displayed paths use logical/canonical roots; codemap scans use the bound checkout.")
             }
@@ -248,7 +261,9 @@ package extension ToolOutputFormatter {
             ]
             for root in stoppedRoots {
                 out.append("- Stopped `\(root.root)`: \(codeStructureUnavailableCause(issues: root.issues)).")
-                out.append("- \(codeStructureUnavailableAction(issues: root.issues))")
+                if !answeredRoots.contains(root.root) {
+                    out.append("- \(codeStructureUnavailableAction(issues: root.issues))")
+                }
             }
             if dto.worktreeScope != nil {
                 if dto.roots.count == 1, let root = dto.roots.first {
@@ -285,7 +300,9 @@ package extension ToolOutputFormatter {
             if !stoppedRoots.isEmpty {
                 let stopIssues = stoppedRoots.flatMap(\.issues)
                 out.append("- \(codeStructureUnavailableCause(issues: stopIssues)).")
-                out.append("- \(codeStructureUnavailableAction(issues: stopIssues))")
+                if stoppedRoots.contains(where: { !answeredRoots.contains($0.root) }) {
+                    out.append("- \(codeStructureUnavailableAction(issues: stopIssues))")
+                }
                 if dto.roots.contains(where: { $0.index.state == .indexing }) {
                     out.append("- Other roots are still indexing.")
                 }

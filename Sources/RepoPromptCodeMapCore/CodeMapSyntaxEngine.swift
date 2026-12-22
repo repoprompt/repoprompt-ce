@@ -150,8 +150,8 @@ package struct CodeMapSyntaxEngine: CodeMapSyntaxPerformanceQuerying, Sendable {
     /// a shared bump would make every language's stored artifacts be extracted again.
     private static func extractorVersion(for language: LanguageType) -> CodeMapSemanticVersion {
         switch language {
-        // 1.1: extensions reference their type instead of defining it; memberless types are kept.
-        case .swift: CodeMapSemanticVersion(major: 1, minor: 1, patch: 0)
+        // 1.1.1 preserves qualified extension targets, same-line declarations and empty types.
+        case .swift: CodeMapSemanticVersion(major: 1, minor: 1, patch: 1)
         default: CodeMapSemanticVersion(major: 1, minor: 0, patch: 0)
         }
     }
