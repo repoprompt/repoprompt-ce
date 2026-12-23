@@ -8,6 +8,7 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
 
 // MARK: - Onboarding Step
 
@@ -62,31 +63,32 @@ enum AgentOnboardingStep: String, CaseIterable, Identifiable {
 // MARK: - Agent Onboarding Wizard ViewModel
 
 @MainActor
-final class AgentOnboardingWizardViewModel: ObservableObject {
-    // MARK: - Published State
+@Observable
+final class AgentOnboardingWizardViewModel {
+    // MARK: - Observed State
 
-    @Published private(set) var steps: [AgentOnboardingStep] = []
-    @Published var currentStepIndex: Int = 0
-    @Published private(set) var providerStatus: ProviderStatusSnapshot?
+    private(set) var steps: [AgentOnboardingStep] = []
+    var currentStepIndex: Int = 0
+    private(set) var providerStatus: ProviderStatusSnapshot?
 
     // Inline provider testing
-    @Published var isLoadingClaudeCode = false
-    @Published var isLoadingCodex = false
-    @Published var isLoadingOpenCode = false
-    @Published var isLoadingCursor = false
-    @Published var isLoadingGrokBuild = false
+    var isLoadingClaudeCode = false
+    var isLoadingCodex = false
+    var isLoadingOpenCode = false
+    var isLoadingCursor = false
+    var isLoadingGrokBuild = false
 
     // MCP & CLI installers
-    @Published var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
-    @Published var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
-    @Published var installFeedback: String?
-    @Published var installFeedbackIsError = false
+    var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
+    var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
+    var installFeedback: String?
+    var installFeedbackIsError = false
 
     // MARK: - Dependencies
 
     private let engine: AutoRecommendationEngine
-    private weak var apiSettingsViewModel: APISettingsViewModel?
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private weak var apiSettingsViewModel: APISettingsViewModel?
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     // MARK: - Computed Properties
 

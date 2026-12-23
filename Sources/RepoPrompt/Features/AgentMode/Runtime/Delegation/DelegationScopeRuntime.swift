@@ -1,6 +1,6 @@
-import Combine
 import Foundation
 import MCP
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -90,7 +90,8 @@ enum DelegationScopeRequestError: Error, Equatable {
 ///
 /// Held by `AgentSessionLinkRuntimeBridge.shared.delegationScopes`; it is not itself a singleton.
 @MainActor
-final class DelegationScopeRuntime: ObservableObject {
+@Observable
+final class DelegationScopeRuntime {
     enum PersistenceMode: Equatable {
         case requiresStore
         case ephemeral
@@ -104,7 +105,7 @@ final class DelegationScopeRuntime: ObservableObject {
         case terminating
     }
 
-    @Published private(set) var availability: Availability {
+    private(set) var availability: Availability {
         willSet { if (availability == .terminating) != (newValue == .terminating) { ServerNetworkManager.catalogAdvertisementDidChange() } }
     }
 
@@ -143,30 +144,30 @@ final class DelegationScopeRuntime: ObservableObject {
     /// Bounded retention of decided requests so `scope_status` can still report them.
     static let maxRetainedRequests = 256
 
-    @Published private(set) var requests: [UUID: DelegationScopeRequest] = [:]
+    private(set) var requests: [UUID: DelegationScopeRequest] = [:]
     /// Requester sessions the user approved with "Grant all for this session". Later requests from
     /// these sessions are approved without another card until the user stops it, revokes one of the
     /// session's scopes, the session is deleted, or the app quits. Only the user-facing Grant all
     /// action adds to this set; no MCP argument can.
-    @Published private(set) var sessionWideApprovals: Set<UUID> = []
+    private(set) var sessionWideApprovals: Set<UUID> = []
     /// Global user setting (Settings › Agent Permissions), off by default. When on, every agent
     /// delegation request is approved as requested without a card. Deliberately not exposed through
     /// MCP `app_settings`, so an agent cannot enable it.
     static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
     /// Raw setting input, injectable per runtime for tests. Only `authorization` (the engine) reads it.
-    var isGlobalAutoApproveEnabled: @MainActor () -> Bool = { OverseerGlobalAutoApprove.isEnabled() }
+    @ObservationIgnored var isGlobalAutoApproveEnabled: @MainActor () -> Bool = { OverseerGlobalAutoApprove.isEnabled() }
 
     /// This runtime's single authorization engine: full access versus restricted delegation.
-    private(set) lazy var authorization = OverseerAuthorizationEngine(scopes: self)
+    @ObservationIgnored private(set) lazy var authorization = OverseerAuthorizationEngine(scopes: self)
 
     /// Bumped on every authority change so presentation can refresh.
-    @Published private(set) var revision: UInt64 = 0 {
+    private(set) var revision: UInt64 = 0 {
         willSet { if revision != newValue { ServerNetworkManager.catalogAdvertisementDidChange() } }
     }
 
     /// Separate continuity result. Grants save asynchronously; terminal decisions attempt a
     /// synchronous transaction before returning, without undoing the live denial on failure.
-    @Published private(set) var lastPersistenceOutcome: DelegationScopeWriteOutcome?
+    private(set) var lastPersistenceOutcome: DelegationScopeWriteOutcome?
 
     var persistenceFailed: Bool {
         lastPersistenceOutcome == .writeFailed || lastPersistenceOutcome == .blocked || lastPersistenceOutcome == .rejected || !rejectedOperations.isEmpty
@@ -174,8 +175,8 @@ final class DelegationScopeRuntime: ObservableObject {
 
     let confirmations: BatchConfirmationCoordinator
 
-    private var authority = DomainDelegationScopeAuthority()
-    private var store: DelegationScopeStore?
+    @ObservationIgnored private var authority = DomainDelegationScopeAuthority()
+    @ObservationIgnored private var store: DelegationScopeStore?
     private struct DecisionDelivery {
         let tabID: UUID
         let stopFence: AgentRunStartStopFence
@@ -187,35 +188,35 @@ final class DelegationScopeRuntime: ObservableObject {
         var startRetryAttempts = 0
     }
 
-    private var decisions: [UUID: DecisionDelivery] = [:]
+    @ObservationIgnored private var decisions: [UUID: DecisionDelivery] = [:]
     // One grant decision per scope, not one per request settled by that same standing grant.
     // Request-specific continuation outcomes intentionally do not use this set.
-    private var announcedGrantDecisions: Set<UUID> = []
+    @ObservationIgnored private var announcedGrantDecisions: Set<UUID> = []
     let linkConsent = DomainDelegationScopeLinkConsent()
-    var liveScopesDidChange: (@MainActor () -> Void)?
-    var scopesDidInvalidate: (@MainActor (Set<UUID>) -> Void)?
-    private var overseeContinuations: [UUID: @MainActor (DomainDelegationScopeRecord) async -> Void] = [:]
+    @ObservationIgnored var liveScopesDidChange: (@MainActor () -> Void)?
+    @ObservationIgnored var scopesDidInvalidate: (@MainActor (Set<UUID>) -> Void)?
+    @ObservationIgnored private var overseeContinuations: [UUID: @MainActor (DomainDelegationScopeRecord) async -> Void] = [:]
     // Initial link/delivery receipts are task facts, not authority. Keep them with the bounded
     // request ledger so an unchanged client key can inspect a partial result without redelivery.
-    private var overseeInitialRequests: Set<UUID> = []
-    private var overseeInitialOutcomes: [UUID: Value] = [:]
+    @ObservationIgnored private var overseeInitialRequests: Set<UUID> = []
+    @ObservationIgnored private var overseeInitialOutcomes: [UUID: Value] = [:]
     // A resumed waiter can still be cancelled or fail its caller check. Only
     // the original invocation can acknowledge or release this fallback.
-    private var pendingOverseeConfirmations: [UUID: @MainActor () -> Void] = [:]
-    private var overseeInitialWaiters: [UUID: [UUID: CheckedContinuation<Value, Never>]] = [:]
+    @ObservationIgnored private var pendingOverseeConfirmations: [UUID: @MainActor () -> Void] = [:]
+    @ObservationIgnored private var overseeInitialWaiters: [UUID: [UUID: CheckedContinuation<Value, Never>]] = [:]
 
     // Retain only process-local task identity, never consent. A short completed-task window
     // absorbs client retries without making a later deliberate repeat impossible.
-    private var overseeContinuationTasks: [UUID: (scopeID: UUID, task: Task<Void, Never>, request: DelegationScopeRequest, digest: String, completedAt: Date?)] = [:]
+    @ObservationIgnored private var overseeContinuationTasks: [UUID: (scopeID: UUID, task: Task<Void, Never>, request: DelegationScopeRequest, digest: String, completedAt: Date?)] = [:]
     private static let completedOverseeRetryWindow: TimeInterval = 30
     #if DEBUG
         func test_hasOriginalOverseeWaiter(_ id: UUID) -> Bool {
             overseeInitialWaiters[id]?[id] != nil
         }
 
-        var test_scopeDecision: ((UUID, String) -> Void)?
-        var test_decisionDeliveryAttempted: ((DelegationDecisionDeliveryOutcome) -> Void)?
-        var test_decisionStartRetryDelay: Duration?
+        @ObservationIgnored var test_scopeDecision: ((UUID, String) -> Void)?
+        @ObservationIgnored var test_decisionDeliveryAttempted: ((DelegationDecisionDeliveryOutcome) -> Void)?
+        @ObservationIgnored var test_decisionStartRetryDelay: Duration?
         var test_pendingDecisionCount: Int {
             decisions.count
         }
@@ -226,11 +227,11 @@ final class DelegationScopeRuntime: ObservableObject {
 
         /// Unit fixtures must explicitly opt into provider delivery; ordinary scope tests do not
         /// accidentally start installed CLIs merely by approving their synthetic grant cards.
-        var test_suppressDecisionDelivery = AppLaunchConfiguration.isUnitTestProcess
+        @ObservationIgnored var test_suppressDecisionDelivery = AppLaunchConfiguration.isUnitTestProcess
     #endif
-    private var reservations: [UUID: DelegationScopeReservation] = [:]
-    private var requestOrder: [UUID] = []
-    private var requestIDByKey: [String: UUID] = [:]
+    @ObservationIgnored private var reservations: [UUID: DelegationScopeReservation] = [:]
+    @ObservationIgnored private var requestOrder: [UUID] = []
+    @ObservationIgnored private var requestIDByKey: [String: UUID] = [:]
     let persistenceMode: PersistenceMode
     private struct PendingSave {
         let id: UUID
@@ -244,14 +245,14 @@ final class DelegationScopeRuntime: ObservableObject {
 
     private var pendingSaves: [PendingSave] = []
     private var rejectedOperations: [UUID: String] = [:]
-    private var queuedGrantIDs: Set<UUID> = []
-    private var saveTask: Task<Void, Never>?
-    private var retryTask: Task<Void, Never>?
-    private var retryDelay: UInt64 = 1
-    @Published private(set) var lastContinuityOperationID: UUID?
-    @Published private(set) var continuityRecoveryOffers: [DelegationScopeRecoveryOffer] = []
-    @Published private(set) var continuityRecoveryMessage: String?
-    private var reviewedRecoverySources: Set<String> = []
+    @ObservationIgnored private var queuedGrantIDs: Set<UUID> = []
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var retryTask: Task<Void, Never>?
+    @ObservationIgnored private var retryDelay: UInt64 = 1
+    private(set) var lastContinuityOperationID: UUID?
+    private(set) var continuityRecoveryOffers: [DelegationScopeRecoveryOffer] = []
+    private(set) var continuityRecoveryMessage: String?
+    @ObservationIgnored private var reviewedRecoverySources: Set<String> = []
 
     var unsettledScopeIDs: [UUID] {
         Array(Set(pendingSaves.flatMap(\.revoked))).sorted { $0.uuidString < $1.uuidString }
@@ -266,15 +267,15 @@ final class DelegationScopeRuntime: ObservableObject {
     }
 
     /// Revoked/released scope IDs, newest last. Persisted as tombstones honored by `reactivate`.
-    private var revokedScopeIDs: [UUID] = []
-    private var scopeEndings: [UUID: OverseerEndedScope] = [:] {
+    @ObservationIgnored private var revokedScopeIDs: [UUID] = []
+    @ObservationIgnored private var scopeEndings: [UUID: OverseerEndedScope] = [:] {
         didSet { endingRecordsByGrantee = nil
             recentEndingCache = nil
         }
     }
 
-    private var endingRecordsByGrantee: [UUID: [DomainDelegationScopeRecord]]?
-    private var recentEndingCache: [EndingSummary]?
+    @ObservationIgnored private var endingRecordsByGrantee: [UUID: [DomainDelegationScopeRecord]]?
+    @ObservationIgnored private var recentEndingCache: [EndingSummary]?
 
     private func buildEndingIndexIfNeeded() {
         guard endingRecordsByGrantee == nil else { return }
@@ -306,6 +307,7 @@ final class DelegationScopeRuntime: ObservableObject {
 
     /// Bounded monitor projection; terminal identities remain in continuity storage.
     var recentScopeEndings: [EndingSummary] {
+        _ = revision
         buildEndingIndexIfNeeded()
         return recentEndingCache ?? []
     }
@@ -332,13 +334,13 @@ final class DelegationScopeRuntime: ObservableObject {
         }
     }
 
-    private var deletedSessionIDs: Set<UUID> = []
+    @ObservationIgnored private var deletedSessionIDs: Set<UUID> = []
     private let windows: @MainActor () -> [WindowState]
     private let now: () -> Date
     private let sleepForExpiry: @MainActor (TimeInterval) async throws -> Void
-    private var expiryTask: Task<Void, Never>?
-    private var expiryDeadline: Date?
-    private var expiryGeneration: UUID?
+    @ObservationIgnored private var expiryTask: Task<Void, Never>?
+    @ObservationIgnored private var expiryDeadline: Date?
+    @ObservationIgnored private var expiryGeneration: UUID?
     private let makeUUID: () -> UUID
     private let notifyCatalogChanged: (UUID) -> Void
 
@@ -619,6 +621,7 @@ final class DelegationScopeRuntime: ObservableObject {
     /// Every live scope, for the user's "Active delegations" list. A pure query (safe from a view
     /// body): expired-by-time scopes are filtered out without mutating state.
     func allLiveScopes() -> [DomainDelegationScopeRecord] {
+        _ = revision
         guard canUseAuthority else { return [] }
         return authority.activeGrants
             .compactMap { authority.liveRecord(id: $0.id, now: now()) }
@@ -702,6 +705,7 @@ final class DelegationScopeRuntime: ObservableObject {
 
     /// Pending cards for one tab, shown only while the tab is still bound to the requesting session.
     func pendingRequests(forTab tabID: UUID, sessionID: UUID?) -> [DelegationScopeRequest] {
+        _ = requests
         guard let sessionID else { return [] }
         return requestOrder.compactMap { requests[$0] }.filter {
             $0.requesterTabID == tabID && $0.requesterSessionID == sessionID && $0.state == .pending

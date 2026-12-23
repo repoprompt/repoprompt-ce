@@ -4,8 +4,8 @@ import RepoPromptRemoteProtocol
 import SwiftUI
 
 struct RemoteSettingsView: View {
-    @ObservedObject private var gateway: RemoteGatewayController
-    @ObservedObject private var availability: RemoteAvailabilityController
+    private let gateway: RemoteGatewayController
+    private let availability: RemoteAvailabilityController
     @State private var showingStorageReset = false
     private let onAppearConfigure: () -> Void
 
@@ -13,8 +13,8 @@ struct RemoteSettingsView: View {
         gateway: RemoteGatewayController,
         onAppearConfigure: @escaping () -> Void = {}
     ) {
-        _gateway = ObservedObject(wrappedValue: gateway)
-        _availability = ObservedObject(wrappedValue: gateway.availabilityController)
+        self.gateway = gateway
+        availability = gateway.availabilityController
         self.onAppearConfigure = onAppearConfigure
     }
 
@@ -317,7 +317,7 @@ struct RemoteSettingsView: View {
 
 private struct RemoteDeviceRow: View {
     let device: RemotePairedDevice
-    @ObservedObject var gateway: RemoteGatewayController
+    let gateway: RemoteGatewayController
     @State private var editing = false
     @State private var nickname = ""
     @State private var renameError: String?

@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
@@ -60,7 +61,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         unexpected.isInverted = true
         var refreshed: [Int] = []
         for (index, wizard) in wizards.enumerated() {
-            wizard.$recommendations.dropFirst().sink { _ in
+            observeRecommendationsChanges(on: wizard) {
                 refreshed.append(index)
                 if index == 0 { matching.fulfill() }
                 if refreshed.count == 2 { unexpected.fulfill() }
@@ -82,7 +83,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         global.expectedFulfillmentCount = wizards.count
         var globalRecipients = Set<Int>()
         for (index, wizard) in wizards.enumerated() {
-            wizard.$recommendations.dropFirst().sink { _ in
+            observeRecommendationsChanges(on: wizard) {
                 if globalRecipients.insert(index).inserted { global.fulfill() }
             }.store(in: &observations)
         }
@@ -118,7 +119,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
             let unexpected = expectation(description: "No extra refresh: \(description)")
             unexpected.isInverted = true
             var observed = 0
-            let observation = wizard.$recommendations.dropFirst().sink { _ in
+            let observation = observeRecommendationsChanges(on: wizard) {
                 observed += 1
                 if observed <= expectedCount {
                     expected.fulfill()
@@ -266,7 +267,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
             unexpected?.isInverted = true
             var observed = Set<Int>()
             let subscriptions = wizards.enumerated().map { index, wizard in
-                wizard.$recommendations.dropFirst().sink { _ in
+                observeRecommendationsChanges(on: wizard) {
                     guard observed.insert(index).inserted else { return }
                     if recipients.contains(index) {
                         matching.fulfill()
@@ -673,5 +674,72 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         manager.workspaces = workspaces
         manager.activeWorkspace = workspaces.first
         return manager
+    }
+
+    private func observeRecommendationsChanges(
+        on wizard: RecommendationWizardViewModel,
+        onChange: @escaping @MainActor () -> Void
+    ) -> AnyCancellable {
+        final class ObservationState: @unchecked Sendable {
+            var active = true
+        }
+        let state = ObservationState()
+        func arm() {
+            guard state.active else { return }
+            withObservationTracking {
+                _ = wizard.recommendations
+            } onChange: {
+                MainActor.assumeIsolated {
+                    guard state.active else { return }
+                    onChange()
+                    arm()
+                }
+            }
+        }
+        arm()
+        return AnyCancellable { state.active = false }
+    }
+
+    func testMigratedWizardsDelegationAndRemoteStoresIsolateObservation() throws {
+        let (_, engine, api) = try makeFixture()
+        let onboarding = AgentOnboardingWizardViewModel(engine: engine, apiSettingsViewModel: api)
+        var stepInvalidations = 0
+        withObservationTracking {
+            _ = onboarding.currentStepIndex
+        } onChange: {
+            stepInvalidations += 1
+        }
+        onboarding.isLoadingClaudeCode = true
+        XCTAssertEqual(stepInvalidations, 0)
+        onboarding.currentStepIndex = 1
+        XCTAssertEqual(stepInvalidations, 1)
+
+        let delegation = DelegationScopeRuntime(persistenceMode: .ephemeral)
+        var requestsInvalidations = 0
+        withObservationTracking {
+            _ = delegation.pendingRequests(forTab: UUID(), sessionID: UUID())
+        } onChange: {
+            requestsInvalidations += 1
+        }
+        XCTAssertEqual(requestsInvalidations, 0)
+
+        let suiteName = "RemoteObservationIsolation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let availability = RemoteAvailabilityController(
+            defaults: defaults,
+            updateRegistration: { _ in },
+            statusProvider: { .notRegistered }
+        )
+        var loginInvalidations = 0
+        withObservationTracking {
+            _ = availability.launchAtLoginEnabled
+        } onChange: {
+            loginInvalidations += 1
+        }
+        availability.setLaunchAtLogin(true)
+        XCTAssertEqual(loginInvalidations, 1)
     }
 }

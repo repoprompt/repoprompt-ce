@@ -28,7 +28,7 @@ enum AgentOnboardingWizardExitPolicy {
 }
 
 struct AgentOnboardingWizardView: View {
-    @ObservedObject var viewModel: AgentOnboardingWizardViewModel
+    let viewModel: AgentOnboardingWizardViewModel
     var windowID: Int?
     var onDismiss: (() -> Void)?
     var onContinueToMain: (() -> Void)?
@@ -241,7 +241,7 @@ struct AgentOnboardingWizardView: View {
 
 /// Shared welcome step for RepoPrompt CE.
 private struct WelcomeStepView: View {
-    @ObservedObject var viewModel: AgentOnboardingWizardViewModel
+    let viewModel: AgentOnboardingWizardViewModel
     var windowID: Int?
     @State private var showCards = false
 
@@ -498,7 +498,7 @@ private struct FreeFeatureCard: View {
 
 /// Highlights CE Agent Mode features.
 private struct FeatureShowcaseStepView: View {
-    @ObservedObject var viewModel: AgentOnboardingWizardViewModel
+    let viewModel: AgentOnboardingWizardViewModel
     let windowID: Int?
     @State private var showItems = false
 
@@ -802,7 +802,7 @@ private struct WorkflowCard: View {
 
 /// MCP server sales pitch with compact install actions via dropdown menus.
 private struct MCPSetupStepView: View {
-    @ObservedObject var viewModel: AgentOnboardingWizardViewModel
+    let viewModel: AgentOnboardingWizardViewModel
     let windowID: Int?
 
     var body: some View {
@@ -1038,7 +1038,7 @@ private struct MCPAdvantageRow: View {
 // MARK: - Step: CLI Providers (Both tiers)
 
 private struct ProvidersStepView: View {
-    @ObservedObject var viewModel: AgentOnboardingWizardViewModel
+    let viewModel: AgentOnboardingWizardViewModel
     let windowID: Int?
 
     var body: some View {
@@ -1163,7 +1163,7 @@ private struct ProvidersStepView: View {
 // MARK: - Step: Completion
 
 private struct CompletionStepView: View {
-    @ObservedObject var viewModel: AgentOnboardingWizardViewModel
+    let viewModel: AgentOnboardingWizardViewModel
     let windowID: Int?
     let canContinueToMain: Bool
     let onExit: () -> Void

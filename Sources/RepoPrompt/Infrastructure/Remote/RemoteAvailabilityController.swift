@@ -1,5 +1,6 @@
 import AppKit
 import IOKit.pwr_mgt
+import Observation
 import RepoPromptRemoteProtocol
 import ServiceManagement
 
@@ -7,25 +8,26 @@ import ServiceManagement
 /// held only while an authoritative Agent Mode session is active or waiting
 /// for input; an idle gateway does not keep the Mac awake.
 @MainActor
-final class RemoteAvailabilityController: ObservableObject {
+@Observable
+final class RemoteAvailabilityController {
     private static let launchAtLoginKey = "RepoPrompt.remote.launchAtLogin"
 
-    @Published private(set) var launchAtLoginEnabled: Bool
-    @Published private(set) var preventsIdleSleepForActiveRun = false
-    @Published private var registrationError: String?
-    @Published private var statusError: String?
-    @Published private var sleepError: String?
+    private(set) var launchAtLoginEnabled: Bool
+    private(set) var preventsIdleSleepForActiveRun = false
+    private var registrationError: String?
+    private var statusError: String?
+    private var sleepError: String?
 
     var lastError: String? {
         registrationError ?? sleepError ?? statusError
     }
 
-    private var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
+    @ObservationIgnored private var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
     private let defaults: UserDefaults
     private let updateRegistration: (Bool) throws -> Void
     private let statusProvider: @Sendable () -> SMAppService.Status
-    private var statusRefreshGeneration: UInt64 = 0
-    private var statusRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var statusRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var statusRefreshTask: Task<Void, Never>?
 
     init(
         defaults: UserDefaults = .standard,
