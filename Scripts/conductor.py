@@ -415,7 +415,10 @@ JOB_TIMING_MARKS = (
     "cachePublicationFinished",
     "finished",
 )
-TIMING_BUILD_COMPLETE_RE = re.compile(r"Build complete!\s*\((\d+(?:\.\d+)?)s\)")
+TIMING_BUILD_COMPLETE_RE = re.compile(
+    r"^Build(?: of product '[^']+')? complete!"
+    r"(?:\s*\(((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?:s| sec)\))?$"
+)
 TIMING_FIRST_TEST_RE = re.compile(r"^(?:Test Suite '.+' started\b|.{0,4}Test run started\b)")
 TIMING_COLD_RETRY_TEXT = "seeded build failed; removing the proven seeded .build and retrying cold once"
 # Optional per-job peak RSS (build-modularization P0.5, input to admission v2). Heavy-slot jobs
@@ -3820,15 +3823,16 @@ class Job:
         """
         if "firstTestStarted" in self.phase_marks:
             return
-        if "Build complete!" not in text and "started" not in text and "retrying cold" not in text:
+        if "complete!" not in text and "started" not in text and "retrying cold" not in text:
             return
         observed_at = now() if at is None else at
         for raw_line in text.splitlines():
-            line = XCTEST_ANSI_SGR_RE.sub("", raw_line).strip()
+            line = ANSI_RE.sub("", raw_line).strip()
             build = TIMING_BUILD_COMPLETE_RE.search(line)
             if build is not None:
                 self.phase_marks["buildCompleted"] = observed_at
-                self.build_reported_seconds = float(build.group(1))
+                duration = build.group(1)
+                self.build_reported_seconds = float(duration.replace(",", "")) if duration is not None else None
                 self.build_complete_count += 1
             elif TIMING_FIRST_TEST_RE.match(line):
                 self.mark_phase("firstTestStarted", observed_at)
