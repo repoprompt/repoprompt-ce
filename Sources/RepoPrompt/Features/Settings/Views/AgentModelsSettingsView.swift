@@ -35,7 +35,7 @@ struct AgentModelsSettingsView: View {
     let workspaceName: String?
     var onNavigate: ((SettingsTab) -> Void)?
 
-    @StateObject private var viewModel: AgentModelsSettingsViewModel
+    @State private var viewModel: AgentModelsSettingsViewModel
     @State private var showAdvanced: Bool = false
     @State private var showSettingsPopover: Bool = false
     @State private var showCopyWorkspaceToGlobalConfirmation: Bool = false
@@ -57,7 +57,7 @@ struct AgentModelsSettingsView: View {
         self.workspaceID = workspaceID
         self.workspaceName = workspaceName
         self.onNavigate = onNavigate
-        _viewModel = StateObject(wrappedValue: viewModel ?? AgentModelsSettingsViewModel(
+        _viewModel = State(initialValue: viewModel ?? AgentModelsSettingsViewModel(
             apiSettingsVM: apiSettingsVM,
             workspaceID: workspaceID,
             workspaceName: workspaceName,

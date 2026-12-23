@@ -1,6 +1,6 @@
 import AppKit
-import Combine
 import Foundation
+import Observation
 
 /// History has its own request identities; it never alters Sparkle's latest-only
 /// check state machine or any update/channel/defaults preference.
@@ -49,26 +49,41 @@ struct TipHistoryRow: Identifiable, Equatable {
 }
 
 @MainActor
-final class TipHistoryStore: ObservableObject {
+@Observable
+final class TipHistoryStore {
     typealias PageDecoder = @Sendable (Data, String?, String?, String, TipHistoryRepository) throws -> TipHistoryPage
 
-    @Published private(set) var historySource: TipHistorySource?
-    @Published private(set) var releaseOmittedCount = 0
-    @Published private(set) var acquiredForInspectionOnly = false
+    private(set) var historySource: TipHistorySource?
+    private(set) var releaseOmittedCount = 0
+    private(set) var acquiredForInspectionOnly = false
     var isInspectionOnlyContext: Bool {
         context.runningIdentity == .nonOfficial
     }
 
-    @Published private(set) var catalogState: TipHistoryCatalogState = .idle
-    @Published private(set) var olderPageState: TipHistoryOlderPageState = .none
-    @Published private(set) var rows: [TipHistoryRow] = []
-    @Published private(set) var historyStartBuild: String?
-    @Published var selectedTag: String?
-    @Published var confirmationEntry: TipHistoryEntry?
-    @Published private(set) var downloadState: TipHistoryDownloadState = .idle
-    @Published private(set) var retryAfter: Date?
-    @Published private(set) var catalogRetryAfter: Date?
-    @Published private(set) var downloadHTTPStatus: Int?
+    private(set) var catalogState: TipHistoryCatalogState = .idle
+    private(set) var olderPageState: TipHistoryOlderPageState = .none
+    private(set) var rows: [TipHistoryRow] = [] {
+        didSet {
+            #if DEBUG
+                debugOnRowsDidChangeForTesting?()
+            #endif
+        }
+    }
+
+    private(set) var historyStartBuild: String?
+    var selectedTag: String?
+    var confirmationEntry: TipHistoryEntry?
+    private(set) var downloadState: TipHistoryDownloadState = .idle {
+        willSet {
+            #if DEBUG
+                debugOnDownloadStateWillChangeForTesting?(newValue)
+            #endif
+        }
+    }
+
+    private(set) var retryAfter: Date?
+    private(set) var catalogRetryAfter: Date?
+    private(set) var downloadHTTPStatus: Int?
     var offersDownloadRetry: Bool {
         guard case let .failed(_, error) = downloadState, error.permitsRetry || error == .accessDenied else { return false }
         if let status = downloadHTTPStatus, status != 403, status != 408, status != 429, !(500 ... 599).contains(status) { return false }
@@ -79,57 +94,62 @@ final class TipHistoryStore: ObservableObject {
         offersDownloadRetry && (retryAfter.map { clock() >= $0 } ?? true)
     }
 
-    @Published private(set) var lastRefreshedAt: Date?
-    @Published private(set) var pageCount = 0
-    @Published private(set) var context: TipHistoryInstallationContext
-    private(set) var catalogGeneration: UInt64 = 0
-    private(set) var downloadGeneration: UInt64 = 0
+    private(set) var lastRefreshedAt: Date?
+    private(set) var pageCount = 0
+    private(set) var context: TipHistoryInstallationContext
+    @ObservationIgnored private(set) var catalogGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var downloadGeneration: UInt64 = 0
     private(set) var acquiredEntry: TipHistoryEntry?
 
-    let repository: TipHistoryRepository
-    private let fetcher: any TipHistoryCatalogFetching
-    private let releaseProvider: any TipHistoryReleaseDiscovering
-    private let downloader: any TipHistoryArtifactDownloading
-    private let publicKey: String
-    private let contextProvider: @MainActor () -> TipHistoryInstallationContext
-    private let channelProvider: @MainActor () -> UpdateChannel
-    private let latestNoticeProvider: @MainActor () -> AvailableUpdateNotice?
-    private let clock: @MainActor () -> Date
-    private let automaticChecksProvider: @MainActor () -> Bool
+    #if DEBUG
+        @ObservationIgnored var debugOnRowsDidChangeForTesting: (@MainActor () -> Void)?
+        @ObservationIgnored var debugOnDownloadStateWillChangeForTesting: (@MainActor (TipHistoryDownloadState) -> Void)?
+    #endif
+
+    @ObservationIgnored let repository: TipHistoryRepository
+    @ObservationIgnored private let fetcher: any TipHistoryCatalogFetching
+    @ObservationIgnored private let releaseProvider: any TipHistoryReleaseDiscovering
+    @ObservationIgnored private let downloader: any TipHistoryArtifactDownloading
+    @ObservationIgnored private let publicKey: String
+    @ObservationIgnored private let contextProvider: @MainActor () -> TipHistoryInstallationContext
+    @ObservationIgnored private let channelProvider: @MainActor () -> UpdateChannel
+    @ObservationIgnored private let latestNoticeProvider: @MainActor () -> AvailableUpdateNotice?
+    @ObservationIgnored private let clock: @MainActor () -> Date
+    @ObservationIgnored private let automaticChecksProvider: @MainActor () -> Bool
     var automaticallyChecksForUpdates: Bool {
         automaticChecksProvider()
     }
 
-    private let chooseDestination: @MainActor () async -> URL?
-    private let cancelDestination: @MainActor () -> Void
-    private let commitApplication: @MainActor (URL, URL, TipHistoryEntry) throws -> URL
-    private let decode: PageDecoder
-    private var entries: [TipHistoryEntry] = []
+    @ObservationIgnored private let chooseDestination: @MainActor () async -> URL?
+    @ObservationIgnored private let cancelDestination: @MainActor () -> Void
+    @ObservationIgnored private let commitApplication: @MainActor (URL, URL, TipHistoryEntry) throws -> URL
+    @ObservationIgnored private let decode: PageDecoder
+    @ObservationIgnored private var entries: [TipHistoryEntry] = []
     /// Refresh replaces display pages, not already authenticated safety evidence.
-    private var knownBarriers: [String: TipHistoryEntry] = [:]
+    @ObservationIgnored private var knownBarriers: [String: TipHistoryEntry] = [:]
     // A 404/410 disables the exact authenticated entry without removing its row.
     // Only an explicit refresh followed by matching entry revalidation from the
     // active source may clear it; TTL reloads and channel changes cannot. Release
     // metadata revalidation is not a catalog signature or archive verification.
-    private var missingAssets: [String: TipHistoryEntry] = [:]
-    private var missingAssetsAwaitingRevalidation: Set<String> = []
-    private var olderReference: TipHistoryPageReference?
-    private var visitedReferences: Set<TipHistoryPageReference> = []
-    private var visitedTags: Set<String> = []
-    private var highestHead: TipHistoryEntry?
+    @ObservationIgnored private var missingAssets: [String: TipHistoryEntry] = [:]
+    @ObservationIgnored private var missingAssetsAwaitingRevalidation: Set<String> = []
+    @ObservationIgnored private var olderReference: TipHistoryPageReference?
+    @ObservationIgnored private var visitedReferences: Set<TipHistoryPageReference> = []
+    @ObservationIgnored private var visitedTags: Set<String> = []
+    @ObservationIgnored private var highestHead: TipHistoryEntry?
     // Unsigned release metadata never establishes or regresses this authority.
-    private var hasAuthenticatedSignedCatalog = false
-    private var releaseNextPage: Int?
-    private var releaseFetchedPages: Set<Int> = []
-    private var headRequest: UUID?
-    private var olderRequest: UUID?
-    private var headTask: Task<Void, Never>?
-    private var olderTask: Task<Void, Never>?
-    private var downloadTask: Task<Void, Never>?
-    private var ownedTasks: [UUID: Task<Void, Never>] = [:]
-    private var attempt: Attempt?
-    private var shuttingDown = false
-    private var availabilityRefresh: Task<Void, Never>?
+    @ObservationIgnored private var hasAuthenticatedSignedCatalog = false
+    @ObservationIgnored private var releaseNextPage: Int?
+    @ObservationIgnored private var releaseFetchedPages: Set<Int> = []
+    @ObservationIgnored private var headRequest: UUID?
+    @ObservationIgnored private var olderRequest: UUID?
+    @ObservationIgnored private var headTask: Task<Void, Never>?
+    @ObservationIgnored private var olderTask: Task<Void, Never>?
+    @ObservationIgnored private var downloadTask: Task<Void, Never>?
+    @ObservationIgnored private var ownedTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var attempt: Attempt?
+    @ObservationIgnored private var shuttingDown = false
+    @ObservationIgnored private var availabilityRefresh: Task<Void, Never>?
 
     private struct Attempt {
         let id: UUID

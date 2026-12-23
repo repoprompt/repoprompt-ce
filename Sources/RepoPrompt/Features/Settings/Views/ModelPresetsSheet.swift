@@ -339,7 +339,7 @@ struct ModelPresetEditView: View {
     @State private var planPresetID: UUID? = nil
     @State private var editPresetID: UUID? = nil
     @State private var reviewPresetID: UUID? = nil
-    @StateObject private var chatPresetManager = ChatPresetManager.shared
+    private let chatPresetManager = ChatPresetManager.shared
 
     @Environment(\.dismiss) private var dismiss
 
@@ -647,7 +647,7 @@ struct ModelPresetEditView: View {
 struct ChatPresetSelectorButton: View {
     @Binding var selection: UUID?
     let mode: ChatPresetMode
-    @ObservedObject var chatPresetManager: ChatPresetManager
+    let chatPresetManager: ChatPresetManager
     @ObservedObject var promptViewModel: PromptViewModel
     @State private var showPresetPicker = false
     @Environment(\.repoPromptFontScalePreset) private var fontPreset

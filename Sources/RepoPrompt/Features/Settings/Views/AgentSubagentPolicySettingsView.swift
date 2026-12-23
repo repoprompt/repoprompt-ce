@@ -26,7 +26,7 @@ import SwiftUI
 /// Sub-agent sandbox override policy pane. Applies when another agent launches a
 /// sub-agent through MCP.
 struct AgentSubagentPolicySettingsView: View {
-    @ObservedObject var viewModel: AgentSubagentPermissionsSettingsViewModel
+    let viewModel: AgentSubagentPermissionsSettingsViewModel
     let availability: AgentModelCatalog.AvailabilityContext
     /// Reserved for parity with `AgentDirectProviderPermissionsView` and for future
     /// related deep-links (e.g. linking out to Workspace Approvals from the sub-agent

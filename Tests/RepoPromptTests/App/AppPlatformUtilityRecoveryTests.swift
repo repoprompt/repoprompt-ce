@@ -1803,8 +1803,8 @@ final class TipHistoryStoreTests: XCTestCase {
         let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
         try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
         var publications = 0
-        let subscription = store.$rows.dropFirst().sink { _ in publications += 1 }
-        defer { subscription.cancel() }
+        store.debugOnRowsDidChangeForTesting = { publications += 1 }
+        defer { store.debugOnRowsDidChangeForTesting = nil }
         let first = try XCTUnwrap(store.scheduleAvailabilityRefresh())
         notice = AvailableUpdateNotice(channel: .tip, version: "1", buildNumber: "7", shortCommitSHA: nil, date: nil, releaseNotes: nil)
         let second = try XCTUnwrap(store.scheduleAvailabilityRefresh())
@@ -2071,12 +2071,12 @@ final class TipHistoryStoreTests: XCTestCase {
             return destination
         }
         try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
-        let subscription = store.$downloadState.sink { state in
+        store.debugOnDownloadStateWillChangeForTesting = { state in
             guard case .committing = state else { return }
             cancelledOnCommit = true
             store.cancelDownload()
         }
-        defer { subscription.cancel() }
+        defer { store.debugOnDownloadStateWillChangeForTesting = nil }
         store.beginDownload(tag: tag(6))
         await waitUntil { await worker.count() == 1 }
         await worker.finish(0)

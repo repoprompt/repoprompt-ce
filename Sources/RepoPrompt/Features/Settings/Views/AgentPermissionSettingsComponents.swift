@@ -194,7 +194,7 @@ struct AgentPermissionRiskBadge: View {
 /// SEARCH-HELPER: Secure Permission Storage Diagnostics, degraded banner,
 /// permission storage unavailable, safe defaults warning
 struct AgentPermissionSecureStorageDegradedBanner: View {
-    @ObservedObject var diagnostics: AgentPermissionStorageDiagnosticsViewModel
+    let diagnostics: AgentPermissionStorageDiagnosticsViewModel
 
     var body: some View {
         if diagnostics.isSecurePermissionStorageDegraded {

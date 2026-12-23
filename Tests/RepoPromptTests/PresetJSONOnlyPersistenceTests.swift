@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import RepoPromptAIContracts
 import RepoPromptShared
 import XCTest
@@ -475,6 +477,41 @@ final class PresetJSONOnlyPersistenceTests: XCTestCase {
         return PresetFileStore(
             workflowFileURL: blockedParent.appendingPathComponent("workflowPresets.json"),
             modelFileURL: blockedParent.appendingPathComponent("modelPresets.json")
+        )
+    }
+
+    @MainActor
+    func testChatAndCopyPresetManagersTrackAllPresetsIndependentlyFromPersistenceError() throws {
+        let temp = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let blockedStore = try makeBlockedStore(in: temp)
+
+        let chatManager = ChatPresetManager(presetFileStore: blockedStore)
+        let chatAllPresetsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = chatManager.allPresets
+        } onChange: {
+            chatAllPresetsChanged.withLock { $0 += 1 }
+        }
+        chatManager.clearPersistenceError()
+        XCTAssertEqual(
+            chatAllPresetsChanged.withLock { $0 },
+            0,
+            "Clearing persistenceErrorMessage on ChatPresetManager must not invalidate allPresets observers"
+        )
+
+        let copyManager = CopyPresetManager(presetFileStore: blockedStore)
+        let copyAllPresetsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = copyManager.allPresets
+        } onChange: {
+            copyAllPresetsChanged.withLock { $0 += 1 }
+        }
+        copyManager.clearPersistenceError()
+        XCTAssertEqual(
+            copyAllPresetsChanged.withLock { $0 },
+            0,
+            "Clearing persistenceErrorMessage on CopyPresetManager must not invalidate allPresets observers"
         )
     }
 }

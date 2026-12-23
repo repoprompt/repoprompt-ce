@@ -20,7 +20,7 @@ import SwiftUI
 struct AgentPermissionsPopoverView: View {
     let windowID: Int
 
-    @StateObject private var subagentVM = AgentSubagentPermissionsSettingsViewModel()
+    @State private var subagentVM = AgentSubagentPermissionsSettingsViewModel()
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {

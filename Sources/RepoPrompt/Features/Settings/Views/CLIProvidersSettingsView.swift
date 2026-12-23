@@ -37,7 +37,7 @@ struct CLIProvidersSettingsView: View {
     /// SEARCH-HELPER: Open Agent Permissions, Configure in Agent Permissions, A4 progressive disclosure
     var onNavigate: ((SettingsTab) -> Void)?
 
-    @StateObject var providerPermissionsVM: AgentProviderPermissionsSettingsViewModel
+    @State var providerPermissionsVM: AgentProviderPermissionsSettingsViewModel
 
     init(
         viewModel: APISettingsViewModel,
@@ -55,7 +55,7 @@ struct CLIProvidersSettingsView: View {
         self.onAPIKeyUpdated = onAPIKeyUpdated
         self.closeAction = closeAction
         self.onNavigate = onNavigate
-        _providerPermissionsVM = StateObject(wrappedValue: providerPermissionsViewModel())
+        _providerPermissionsVM = State(initialValue: providerPermissionsViewModel())
     }
 
     @State var showAlert = false

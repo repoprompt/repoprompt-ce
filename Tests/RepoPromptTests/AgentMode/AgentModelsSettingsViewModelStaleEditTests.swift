@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import os
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -317,10 +318,13 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
             external.oracleReconciliationGuidance = dirty ? "second external rule" : "first external rule"
             fixture.store.setGlobalAgentModelsProfile(external, contextBuilderWriteIntent: .preserveExistingOwnership)
             let refreshed = expectation(description: "Profile notification delivered")
-            let observation = viewModel.$profileSnapshot.dropFirst().sink { _ in refreshed.fulfill() }
+            withObservationTracking {
+                _ = viewModel.profileSnapshot
+            } onChange: {
+                refreshed.fulfill()
+            }
             center.post(name: .agentModelsSettingsDidChange, object: nil)
             await fulfillment(of: [refreshed], timeout: 2)
-            observation.cancel()
             XCTAssertEqual(viewModel.oracleReconciliationGuidanceDraft, dirty ? "unsaved text" : "first external rule")
             XCTAssertEqual(viewModel.oracleGuidanceHasConflict, dirty)
             XCTAssertEqual(viewModel.isOracleGuidanceDraftDirty, dirty)
@@ -389,5 +393,26 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
             devinRuntimeInstalledProvider: { false }
         )
         return (store, apiSettings)
+    }
+
+    func testDraftEditsDoNotInvalidateProfileSnapshotObservers() throws {
+        let fixture = try makeFixture()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: nil)
+
+        let profileChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = viewModel.profileSnapshot
+        } onChange: {
+            profileChanged.withLock { $0 += 1 }
+        }
+
+        viewModel.repromptGuidanceDraft = "new draft guidance"
+        viewModel.repromptModelDraft = "claude-sonnet-4-5"
+        viewModel.oracleReconciliationGuidanceDraft = "oracle draft"
+        XCTAssertEqual(
+            profileChanged.withLock { $0 },
+            0,
+            "Editing reprompt or oracle draft fields must not invalidate profileSnapshot observers"
+        )
     }
 }
