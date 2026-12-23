@@ -1,5 +1,8 @@
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
@@ -72,6 +75,38 @@ final class AgentContextExportRenderSnapshotTests: XCTestCase {
             .ambiguous(tabIDs: expectedConflicts)
         )
         XCTAssertEqual(viewModel.test_persistentBindingResolutionBuildCount, 2)
+    }
+
+    func testCountObserversAttachedBeforeFirstDisplayReceiveResolvedIdentity() async throws {
+        let context = AgentContextExportViewContext(
+            promptManager: makePromptManager(), selectionCoordinator: nil, currentTabID: UUID(),
+            activeAgentSessionID: nil, worktreeBindingsProvider: nil
+        )
+        let request = context.makeModelRequest(flushPendingUI: false)
+        let coordinator = AgentSelectedFilesModelCoordinator { request in
+            AgentContextExportModel(
+                source: request.source, lookupContext: .visibleWorkspace, rows: [], totalSelectedDisplayTokens: 0,
+                missingPaths: [], invalidPaths: [], codemapPresentation: .empty
+            )
+        }
+        let displayed = OSAllocatedUnfairLock(initialState: false)
+        let loaded = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = coordinator.displayedFileCodemapCountReadiness(for: request.identity)
+        } onChange: {
+            displayed.withLock { $0 = true }
+        }
+        withObservationTracking {
+            _ = coordinator.loadedFileCodemapCountSummary(for: request.identity)
+        } onChange: {
+            loaded.withLock { $0 = true }
+        }
+        coordinator.refreshIfNeeded(request)
+        try await AsyncTestWait.waitUntil("selected file counts") { coordinator.completedModelMatches(request.identity) }
+        XCTAssertTrue(displayed.withLock { $0 })
+        XCTAssertTrue(loaded.withLock { $0 })
+        XCTAssertNotNil(coordinator.displayedFileCodemapCountReadiness(for: request.identity))
+        XCTAssertNotNil(coordinator.loadedFileCodemapCountSummary(for: request.identity))
     }
 
     private func makePromptManager() -> PromptViewModel {

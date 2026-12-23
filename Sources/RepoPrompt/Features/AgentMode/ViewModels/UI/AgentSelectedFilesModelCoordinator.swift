@@ -270,9 +270,9 @@ final class AgentSelectedFilesModelCoordinator {
     }
 
     @ObservationIgnored private let resolver: ResolveModel
-    @ObservationIgnored private var loadedIdentity: AgentSelectedFilesModelIdentity?
-    @ObservationIgnored private var loadingIdentity: AgentSelectedFilesModelIdentity?
-    @ObservationIgnored private var displayedIdentity: AgentSelectedFilesModelIdentity?
+    private var loadedIdentity: AgentSelectedFilesModelIdentity?
+    private var loadingIdentity: AgentSelectedFilesModelIdentity?
+    private var displayedIdentity: AgentSelectedFilesModelIdentity?
     @ObservationIgnored private var refreshID: UUID?
 
     private func completedDisplayedModelMatches(_ identity: AgentSelectedFilesModelIdentity) -> Bool {

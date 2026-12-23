@@ -200,7 +200,10 @@ final class AgentContextFileBrowseModel {
     private(set) var rootScope: AgentContextFileBrowseRootScope = .allRoots
     private(set) var addMode: AgentContextFileBrowseAddMode = .full
     private(set) var codeMapsGloballyDisabled = false
-    private(set) var tokenReadinessRevision: UInt64 = 0
+    // Publish once per batch. The file and container indexes below can change thousands
+    // of times during one operation, without changing any visible row descriptors.
+    private var tokenReadinessRevision: UInt64 = 0
+    private var rowStatusRevision: UInt64 = 0
 
     @ObservationIgnored private let service: AgentContextFileBrowseService
     @ObservationIgnored private let estimator: AgentContextFileSizeEstimator
@@ -208,8 +211,8 @@ final class AgentContextFileBrowseModel {
     @ObservationIgnored private let searchDebounceNanoseconds: UInt64
     @ObservationIgnored private let noticeDurationNanoseconds: UInt64
 
-    @ObservationIgnored private var session: Session?
-    @ObservationIgnored private var mutationRouteProof: AgentContextFileBrowseRouteProof?
+    private var session: Session?
+    private var mutationRouteProof: AgentContextFileBrowseRouteProof?
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
     @ObservationIgnored private var sessionCatalogGeneration: UInt64?
     @ObservationIgnored private var searchGeneration: UInt64 = 0
@@ -223,7 +226,7 @@ final class AgentContextFileBrowseModel {
     @ObservationIgnored private var selectedAncestorDirectoryPaths: Set<String> = []
     @ObservationIgnored private var retainedExpansion: RetainedExpansion?
     @ObservationIgnored private var pendingExpansionRestorePaths: Set<String> = []
-    @ObservationIgnored private var enabledNodeIDs: Set<AgentContextFileBrowseNodeID> = []
+    private var enabledNodeIDs: Set<AgentContextFileBrowseNodeID> = []
     @ObservationIgnored private var hierarchyByContainer: [AgentContextFileBrowseNodeID: AgentContextFileBrowseHierarchy] = [:]
     @ObservationIgnored private var containerAggregates: [AgentContextFileBrowseNodeID: ContainerAggregate] = [:]
     @ObservationIgnored private var containerIDsByFileID: [UUID: Set<AgentContextFileBrowseNodeID>] = [:]
@@ -352,7 +355,8 @@ final class AgentContextFileBrowseModel {
         rootScope = .allRoots
         addMode = .full
         codeMapsGloballyDisabled = false
-        tokenReadinessRevision = 0
+        tokenReadinessRevision &+= 1
+        rowStatusRevision &+= 1
         authoritativeSelection = StoredSelection()
         exportRows = []
         heldModesByPath = [:]
@@ -440,6 +444,7 @@ final class AgentContextFileBrowseModel {
     }
 
     func fileStatus(for file: AgentContextFileBrowseFile) -> AgentContextFileBrowseFileStatus {
+        _ = rowStatusRevision
         let path = file.standardizedFullPath
         let heldMode = heldModesByPath[path]
         let eligibility: AgentContextFileBrowseToggleEligibility = if !routeIsCurrent() {
@@ -467,8 +472,8 @@ final class AgentContextFileBrowseModel {
     }
 
     func containerStatus(for nodeID: AgentContextFileBrowseNodeID) -> AgentContextFileBrowseContainerStatus? {
-        guard let aggregate = containerAggregates[nodeID],
-              let membership = membership(for: nodeID)
+        guard let membership = membership(for: nodeID),
+              let aggregate = containerAggregates[nodeID]
         else { return nil }
         let addableFileCount = aggregate.selectableFileCount - aggregate.selectedFileCount
         let eligibility: AgentContextFileBrowseToggleEligibility = if !routeIsCurrent() {
@@ -495,6 +500,7 @@ final class AgentContextFileBrowseModel {
     }
 
     func membership(for nodeID: AgentContextFileBrowseNodeID) -> AgentContextFileBrowseContainerMembership? {
+        _ = rowStatusRevision
         guard let aggregate = containerAggregates[nodeID] else { return nil }
         guard aggregate.selectableFileCount > 0 else { return AgentContextFileBrowseContainerMembership.none }
         if aggregate.selectedFileCount == 0 { return AgentContextFileBrowseContainerMembership.none }
@@ -543,6 +549,7 @@ final class AgentContextFileBrowseModel {
     }
 
     func tokenEstimate(for nodeID: AgentContextFileBrowseNodeID) -> AgentContextFileBrowseTokenEstimate {
+        _ = tokenReadinessRevision
         switch nodeID {
         case let .file(fileID):
             return tokenEstimatesByFileID[fileID] ?? .notRequested
@@ -687,6 +694,7 @@ final class AgentContextFileBrowseModel {
             let normalized = Self.normalizedPath(physicalPath)
             return manual.contains(normalized) ? nil : normalized
         })
+        rowStatusRevision &+= 1
         rebuildRows()
     }
 
@@ -759,6 +767,8 @@ final class AgentContextFileBrowseModel {
         containerAggregates = aggregates
         containerIDsByFileID = containerIDs
         containerFileContributionByPath = contributionsByPath
+        rowStatusRevision &+= 1
+        tokenReadinessRevision &+= 1
     }
 
     private func accumulate(file: AgentContextFileBrowseFile, into aggregate: inout ContainerAggregate) {
@@ -818,6 +828,7 @@ final class AgentContextFileBrowseModel {
                 containerAggregates[containerID] = aggregate
             }
         }
+        rowStatusRevision &+= 1
     }
 
     private func routeIsCurrent() -> Bool {

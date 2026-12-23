@@ -145,9 +145,8 @@ struct AgentComposerView: View, Equatable {
     }
 
     func flushDraftOnDeparture(tabID: UUID) {
-        guard AgentRepromptUIStore.shouldFlushDraftOnDeparture(
-            tabID: tabID, presentation: repromptStore.presentations[tabID], publication: repromptStore.draftUpdate,
-            acknowledged: acknowledgedRepromptPublicationsByTab[tabID]
+        guard repromptStore.shouldFlushDraftOnDeparture(
+            tabID: tabID, acknowledged: acknowledgedRepromptPublicationsByTab[tabID]
         ) else { return }
         actions.storeDraft(tabID, localInputText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
     }
@@ -529,14 +528,14 @@ struct AgentComposerView: View, Equatable {
                   repromptViewModel?.currentTabID == request.tabID else { return }
             composerFocusRestoreRequest = request.id
         }
-        .onChange(of: repromptStore.draftUpdate, initial: true) { _, update in
-            guard let update, update.tabID == currentTabID else { return }
-            // Read the canonical draft, not a queued older payload, and acknowledge restoration fragments.
-            loadDraftFromSession(for: update.tabID)
-            acknowledgedRepromptPublicationsByTab[update.tabID] = update.identity
+        .onChange(of: currentTabID.flatMap { repromptStore.draftPublications[$0] }) { _, publication in
+            guard let tabID = currentTabID, let publication,
+                  repromptStore.draftPublications[tabID] == publication,
+                  acknowledgedRepromptPublicationsByTab[tabID] != publication else { return }
+            loadDraftFromSession(for: tabID)
         }
         .task(id: repromptAutoSendReadyID) { @MainActor in
-            // Submit after publication commits, never reentrantly inside @Published.willSet.
+            // Submit after the observed request has committed.
             // Automatic mode sends the operation-owned draft, not a possibly older native
             // streaming chunk. Native edits already revoke the operation before mutation.
             await Task.yield()
@@ -721,6 +720,8 @@ struct AgentComposerView: View, Equatable {
                     guard let tabID, let viewModel = repromptViewModel,
                           viewModel.currentTabID == tabID, let operation = viewModel.repromptOperation,
                           operation.sourceTabID == tabID, operation.id != yieldedID, operation.beginUserEditing() else { return nil }
+                    // The native editor takes ownership even if SwiftUI still owes us a streaming update.
+                    acknowledgedRepromptPublicationsByTab[tabID] = repromptStore.draftPublications[tabID]
                     setLocalInputText(text)
                     actions.storeDraft(tabID, text, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
                     return .init(id: operation.id, revision: externalTextUpdateTick)

@@ -40,7 +40,7 @@ final class AgentRepromptUIStore {
     struct SubmittedDraft: Equatable {
         let tabID: UUID
         let recovery: Recovery?
-        let publication: DraftUpdate?
+        let publication: PublicationIdentity?
         let autoSend: AutoSendRequest?
         let cancelledDraft: CancelledDraft?
     }
@@ -49,7 +49,7 @@ final class AgentRepromptUIStore {
         .init(
             tabID: tabID,
             recovery: recoveries[tabID],
-            publication: draftUpdate?.tabID == tabID ? draftUpdate : nil,
+            publication: draftPublications[tabID],
             autoSend: autoSendRequests[tabID],
             cancelledDraft: cancelledDrafts[tabID]
         )
@@ -58,7 +58,9 @@ final class AgentRepromptUIStore {
     /// Completion can arrive after a tab switch or a newer preparation. Only retire captured state.
     func clearSubmittedDraft(_ snapshot: SubmittedDraft) {
         if recoveries[snapshot.tabID] == snapshot.recovery { recoveries[snapshot.tabID] = nil }
-        if draftUpdate == snapshot.publication { draftUpdate = nil }
+        if let publication = snapshot.publication, draftPublications[snapshot.tabID] == publication {
+            draftPublications[snapshot.tabID] = nil
+        }
         if autoSendRequests[snapshot.tabID] == snapshot.autoSend {
             autoSendRequests[snapshot.tabID] = nil
         }
@@ -93,20 +95,14 @@ final class AgentRepromptUIStore {
         let revision: UInt64
     }
 
-    struct DraftUpdate: Equatable {
-        let operationID: UUID
-        let tabID: UUID
-        let revision: UInt64
-        let text: String
-        var identity: PublicationIdentity {
-            .init(operationID: operationID, revision: revision)
-        }
-    }
+    /// A second tab can publish before SwiftUI reads the first tab's completed rewrite.
+    /// Only the session owns the text. Keep each revision until that draft is submitted.
+    var draftPublications: [UUID: PublicationIdentity] = [:]
 
-    /// Pending publications own the canonical draft; acknowledged publications no longer suppress final user-edit flushing.
-    static func shouldFlushDraftOnDeparture(tabID: UUID, presentation: Presentation?, publication: DraftUpdate?, acknowledged: PublicationIdentity?) -> Bool {
-        if presentation?.sourceTabID == tabID, presentation?.phase.isBusy == true { return false }
-        return publication?.tabID != tabID || publication?.identity == acknowledged
+    func shouldFlushDraftOnDeparture(tabID: UUID, acknowledged: PublicationIdentity?) -> Bool {
+        guard presentations[tabID]?.phase.isBusy != true else { return false }
+        guard let pending = draftPublications[tabID] else { return true }
+        return pending == acknowledged
     }
 
     func allowsAttachmentMutation(tabID: UUID, currentTabID: UUID?) -> Bool {
@@ -154,7 +150,6 @@ final class AgentRepromptUIStore {
 
     var autoSendRequests: [UUID: AutoSendRequest] = [:]
     var presentations: [UUID: Presentation] = [:]
-    var draftUpdate: DraftUpdate?
     var pendingQuestionsByTab: [UUID: AgentAskUserPendingState] = [:]
     var recoveries: [UUID: Recovery] = [:]
 
