@@ -7,7 +7,9 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -325,6 +327,242 @@ class StorageFixture(unittest.TestCase):
         self.assertTrue(path.read_bytes().startswith(b"H" * 16 + conductor.JOB_LOG_ROTATION_MARKER))
         self.assertTrue(path.read_bytes().endswith(b"terminal-output!"))
         self.assertEqual(job.log_truncation_reason, "storageLimit")
+
+
+class OversizePublicationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.repo = root / "repo"
+        (self.repo / ".build").mkdir(parents=True)
+        self.key = "a" * 64
+        self.time = 16000.0
+        self.clone = mock.Mock(side_effect=self.clone_fixture)
+        self.cache = conductor.BuildCacheManager(
+            self.repo, store_root=root / "cache", env={"REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES": "10"},
+            clock=lambda: self.time, clone_runner=self.clone, startup_hygiene=False,
+        )
+        self.snapshot = conductor.BuildCacheSnapshot(
+            self.key, {"configuration": "debug", "checkoutPath": str(self.repo)}, "toolchain",
+        )
+        self.sanitize = mock.Mock()
+        self.size = mock.Mock(return_value=11)
+        for name, replacement in (
+            ("snapshot", mock.Mock(return_value=self.snapshot)),
+            ("_sanitize_seed", self.sanitize),
+            ("_disk_usage_bytes", self.size),
+            ("_source_head", mock.Mock(return_value=None)),
+        ):
+            patch = mock.patch.object(self.cache, name, replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.key_dir = self.cache._key_dir(self.key)
+        self.record = self.key_dir / "oversize.json"
+
+    @staticmethod
+    def clone_fixture(_source: Path, destination: Path) -> bool:
+        destination.mkdir()
+        return True
+
+    def publish(self, generation: int = 0) -> dict:
+        return self.cache.publish(conductor.BuildCacheContext(self.snapshot, generation, False, {}))
+
+    def test_repeat_does_not_clone_sanitize_measure_or_refresh(self) -> None:
+        first = self.publish()
+        self.assertEqual(first["reason"], "seed exceeds cache budget")
+        self.time += 3599
+        # Assert on the work first so this fails on repeated cloning with the old code.
+        repeat = self.publish()
+        for operation in (self.clone, self.sanitize, self.size):
+            self.assertEqual(operation.call_count, 1)
+        self.assertEqual(first, {
+            "state": "publicationSkipped", "reason": "seed exceeds cache budget",
+            "generation": 0, "limitBytes": 10, "sizeBytes": 11,
+        })
+        self.assertEqual(repeat, first | {"reason": "repeat oversized seed backoff"})
+        self.assertEqual(json.loads(self.record.read_text()), {
+            "schemaVersion": 1, "generation": 0, "limitBytes": 10, "sizeBytes": 11, "observedAt": 16000.0,
+        })
+        self.assertEqual(set(self.key_dir.iterdir()), {self.record})
+        job = conductor.Job(ticket="fixture", request_key=None, fingerprint="fp", operation="swift-build",
+                            args={"product": "RepoPrompt"}, lanes=[], timeout=None, verbose=False, env={},
+                            created_at=self.time, log_path=self.repo / "fixture.log")
+        job.build_cache["publication"] = repeat
+        self.assertEqual(job.timing_record()["buildCache"]["publicationReason"], repeat["reason"])
+
+    def test_exact_expiry_does_not_move_after_skip(self) -> None:
+        self.publish()
+        self.time += 3599
+        self.assertEqual(self.publish()["reason"], "repeat oversized seed backoff")
+        self.time += 1
+        self.assertEqual(self.publish()["reason"], "seed exceeds cache budget")
+        self.assertEqual(self.clone.call_count, 2)
+        self.assertEqual(json.loads(self.record.read_text())["observedAt"], self.time)
+
+    def test_changed_budget_is_sampled_once_and_retries(self) -> None:
+        self.publish()
+        with mock.patch.object(self.cache, "_retention_limit_bytes", side_effect=[9]):
+            self.assertEqual(self.publish()["limitBytes"], 9)
+        self.assertEqual(self.clone.call_count, 2)
+
+    def test_changed_generation_retries_for_updated_context(self) -> None:
+        self.publish()
+        with self.cache.key_lock(self.key, exclusive=True):
+            conductor._atomic_write_json(self.key_dir / "meta.json", {"generation": 1})
+        self.assertEqual(self.publish()["reason"], "newer generation already published")
+        self.assertEqual(self.publish(generation=1)["reason"], "seed exceeds cache budget")
+        self.assertEqual(self.clone.call_count, 2)
+        self.assertEqual(json.loads(self.record.read_text())["generation"], 1)
+
+    def test_backwards_clock_and_malformed_records_retry(self) -> None:
+        self.publish()
+        self.time -= 1
+        self.assertEqual(self.publish()["reason"], "seed exceeds cache budget")
+        valid = json.loads(self.record.read_text())
+        for bad in (
+            b"\xff", b"{", json.dumps(valid | {"schemaVersion": True}).encode(),
+            json.dumps(valid | {"generation": False}).encode(),
+            json.dumps(valid | {"limitBytes": 10.0}).encode(),
+            json.dumps(valid | {"sizeBytes": 10}).encode(),
+            json.dumps(valid | {"observedAt": float("inf")}).encode(),
+            json.dumps(valid | {"observedAt": "16000"}).encode(),
+            json.dumps(valid | {"observedAt": 10**400}).encode(),
+        ):
+            with self.subTest(bad=bad[:80]):
+                self.record.write_bytes(bad)
+                before = self.clone.call_count
+                self.assertEqual(self.publish()["reason"], "seed exceeds cache budget")
+                self.assertEqual(self.clone.call_count, before + 1)
+
+    def test_write_failure_does_not_replace_existing_seed(self) -> None:
+        self.size.return_value = 5
+        self.assertEqual(self.publish()["state"], "published")
+        meta_path = self.key_dir / "meta.json"
+        meta = meta_path.read_bytes()
+        seed = self.key_dir / "seed"
+        inode = seed.stat().st_ino
+        self.time += 3600
+        self.size.return_value = 11
+        original_write = conductor._atomic_write_json
+
+        def fail_advisory(path: Path, payload: dict) -> None:
+            if path == self.record:
+                raise OSError("fixture write failed")
+            original_write(path, payload)
+
+        with mock.patch.object(conductor, "_atomic_write_json", side_effect=fail_advisory):
+            for _ in range(2):
+                self.assertEqual(self.publish(generation=1)["reason"], "seed exceeds cache budget")
+        self.assertEqual(self.clone.call_count, 3)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(seed.stat().st_ino, inode)
+        self.assertEqual(meta_path.read_bytes(), meta)
+        self.assertTrue(self.cache._validate_seed(self.key, json.loads(meta)))
+
+    def test_advisory_read_failure_falls_through(self) -> None:
+        self.publish()
+        original_read = self.cache._read_json_file
+
+        def fail_advisory(path: Path):
+            if path == self.record:
+                raise OSError("fixture read failed")
+            return original_read(path)
+
+        with mock.patch.object(self.cache, "_read_json_file", side_effect=fail_advisory):
+            self.assertEqual(self.publish()["reason"], "seed exceeds cache budget")
+        self.assertEqual(self.clone.call_count, 2)
+
+    def test_clone_or_measurement_failure_does_not_create_advisory(self) -> None:
+        self.clone.side_effect = None
+        self.clone.return_value = False
+        self.assertEqual(self.publish()["reason"], "COW publication clone failed")
+        self.assertFalse(self.record.exists())
+        self.clone.side_effect = self.clone_fixture
+        self.size.side_effect = conductor.ConductorError("fixture measurement failed")
+        with self.assertRaisesRegex(conductor.ConductorError, "fixture measurement failed"):
+            self.publish()
+        self.assertFalse(self.record.exists())
+
+    def test_backoff_is_local_to_its_cache_key(self) -> None:
+        self.publish()
+        snapshot = conductor.BuildCacheSnapshot("b" * 64, self.snapshot.payload, self.snapshot.toolchain_signature)
+        self.cache.snapshot.return_value = snapshot
+        result = self.cache.publish(conductor.BuildCacheContext(snapshot, 0, False, {}))
+        self.assertEqual(result["reason"], "seed exceeds cache budget")
+        self.assertEqual(self.clone.call_count, 2)
+
+    def test_successful_publication_clears_advisory(self) -> None:
+        self.publish()
+        self.time += 3600
+        self.size.return_value = 5
+        self.assertEqual(self.publish()["state"], "published")
+        self.assertFalse(self.record.exists())
+        self.assertEqual(self.publish(generation=1)["reason"], "publication throttled")
+
+    def test_competing_publishers_share_one_oversize_measurement(self) -> None:
+        first_inside_clone = threading.Event()
+        second_at_lock = threading.Event()
+        release_first = threading.Event()
+        original_lock = self.cache.key_lock
+
+        def clone(source: Path, destination: Path) -> bool:
+            first_inside_clone.set()
+            if not release_first.wait(10):
+                raise TimeoutError("fixture first publisher was not released")
+            return self.clone_fixture(source, destination)
+
+        def lock(key: str, **kwargs):
+            if threading.current_thread().name.startswith("second"):
+                second_at_lock.set()
+            return original_lock(key, **kwargs)
+
+        self.clone.side_effect = clone
+        with mock.patch.object(self.cache, "key_lock", side_effect=lock):
+            with ThreadPoolExecutor(max_workers=1) as first, ThreadPoolExecutor(max_workers=1, thread_name_prefix="second") as second:
+                one = first.submit(self.publish)
+                try:
+                    self.assertTrue(first_inside_clone.wait(10))
+                    two = second.submit(self.publish)
+                    self.assertTrue(second_at_lock.wait(10))
+                finally:
+                    release_first.set()
+                self.assertEqual(one.result(timeout=10)["reason"], "seed exceeds cache budget")
+                self.assertEqual(two.result(timeout=10)["reason"], "repeat oversized seed backoff")
+        self.assertEqual(self.clone.call_count, 1)
+
+    def test_retention_dry_run_and_reap_current_namespace_only(self) -> None:
+        self.publish()
+        old = json.loads(self.record.read_text())
+        self.time += 3600
+
+        def entry(char: str, *, legacy: bool = False, record: dict = old) -> Path:
+            namespace = self.cache.cache_root if legacy else self.cache.store_root
+            path = namespace / (char * 64)
+            conductor.ensure_private_dir(path)
+            (namespace / "locks" / f"{path.name}.lock").touch(mode=0o600)
+            conductor._atomic_write_json(path / "oversize.json", record)
+            return path / "oversize.json"
+
+        locked = entry("b")
+        malformed = entry("c", record={})
+        live = entry("d", record=old | {"observedAt": self.time})
+        superseded = entry("e", record=old | {"observedAt": self.time})
+        meta_path = superseded.with_name("meta.json")
+        conductor._atomic_write_json(meta_path, {"generation": 1})
+        legacy = entry("f", legacy=True)
+        lock = self.cache.locks_dir / f"{self.key}.lock"
+        inode = lock.stat().st_ino
+        with self.cache.key_lock("b" * 64, exclusive=True):
+            dry = self.cache.enforce_retention(dry_run=True)
+            self.assertEqual(dry["oversizeRecordsReclaimable"], 3)
+            self.assertEqual(dry["oversizeRecordsRemoved"], 0)
+            self.assertTrue(all(p.exists() for p in (self.record, locked, malformed, live, superseded, legacy)))
+            wet = self.cache.enforce_retention()
+        self.assertEqual(wet["oversizeRecordsRemoved"], 3)
+        self.assertTrue(all(not p.exists() for p in (self.record, malformed, superseded)))
+        self.assertTrue(all(p.exists() for p in (locked, live, legacy, meta_path)))
+        self.assertEqual(lock.stat().st_ino, inode)
 
 
 if __name__ == "__main__":

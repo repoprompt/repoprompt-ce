@@ -100,6 +100,7 @@ BUILD_CACHE_MAX_BEHIND_COMMITS = 100
 BUILD_CACHE_HISTORY_SCAN_SECONDS = 3
 BUILD_CACHE_RETENTION_SECONDS = 14 * 24 * 60 * 60
 BUILD_CACHE_PUBLISH_THROTTLE_SECONDS = 60 * 60.0
+BUILD_CACHE_OVERSIZE_BACKOFF_SECONDS = 60 * 60.0
 BUILD_CACHE_CLONE_MIN_SECONDS = 60.0
 BUILD_CACHE_CLONE_MAX_SECONDS = 10 * 60.0
 BUILD_CACHE_CLONE_SECONDS_PER_ENTRY = 0.005
@@ -1611,6 +1612,27 @@ class BuildCacheManager:
         except (IndexError, ValueError) as exc:
             raise ConductorError("invalid immutable build-cache disk-usage result") from exc
 
+    def _active_oversize_record(self, path: Path, generation: int) -> Optional[Dict[str, Any]]:
+        # Call only under the key lock. The advisory is not seed metadata.
+        try:
+            info = owned_storage_file(path)
+            if info is None or info.st_size > 64 * 1024:
+                return None
+            record = self._read_json_file(path) or {}
+            timestamp = record.get("observedAt")
+            if not (
+                type(record.get("schemaVersion")) is int and record["schemaVersion"] == 1
+                and type(record.get("generation")) is int and record["generation"] == generation >= 0
+                and type(record.get("limitBytes")) is int and record["limitBytes"] >= 0
+                and type(record.get("sizeBytes")) is int and record["sizeBytes"] > record["limitBytes"]
+                and type(timestamp) in (int, float)
+                and 0 <= self._clock() - timestamp < BUILD_CACHE_OVERSIZE_BACKOFF_SECONDS
+            ):
+                return None
+            return record
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return None
+
     def publish(self, context: BuildCacheContext) -> Dict[str, Any]:
         if not context.snapshot.payload:
             return {"state": "publicationSkipped", "reason": "compatibility key unavailable"}
@@ -1638,6 +1660,12 @@ class BuildCacheManager:
                 and self._clock() - float(existing["publishedAt"]) < BUILD_CACHE_PUBLISH_THROTTLE_SECONDS
             ):
                 return {"state": "publicationSkipped", "reason": "publication throttled", "generation": generation}
+            limit = self._retention_limit_bytes()
+            advisory = key_dir / "oversize.json"
+            backoff = self._active_oversize_record(advisory, generation)
+            if backoff is not None and backoff["limitBytes"] == limit:
+                return {"state": "publicationSkipped", "reason": "repeat oversized seed backoff",
+                        "generation": generation, "sizeBytes": backoff["sizeBytes"], "limitBytes": limit}
             next_generation = generation + 1
             temporary = key_dir / f"seed.tmp-{uuid.uuid4().hex}"
             previous = key_dir / f"seed.previous-{uuid.uuid4().hex}"
@@ -1652,8 +1680,14 @@ class BuildCacheManager:
                 self._sanitize_seed(temporary / ".build")
                 _atomic_write_json(temporary / ".generation.json", {"key": key, "generation": next_generation})
                 size = self._disk_usage_bytes(temporary / ".build")
-                if size > self._retention_limit_bytes():
-                    return {"state": "publicationSkipped", "reason": "seed exceeds cache budget", "sizeBytes": size}
+                if size > limit:
+                    with contextlib.suppress(OSError, ValueError):
+                        _atomic_write_json(advisory, {
+                            "schemaVersion": 1, "generation": generation, "limitBytes": limit,
+                            "sizeBytes": size, "observedAt": self._clock(),
+                        })
+                    return {"state": "publicationSkipped", "reason": "seed exceeds cache budget",
+                            "generation": generation, "sizeBytes": size, "limitBytes": limit}
                 source_head = self._source_head(self.repo_root)
                 meta = {
                     "schemaVersion": BUILD_CACHE_SCHEMA_VERSION,
@@ -1673,6 +1707,8 @@ class BuildCacheManager:
                 swapped = True
                 _atomic_write_json(key_dir / "meta.json", meta)
                 publication_committed = True
+                with contextlib.suppress(OSError):
+                    advisory.unlink(missing_ok=True)
             except Exception:
                 if swapped:
                     if previous.exists():
@@ -1799,7 +1835,7 @@ class BuildCacheManager:
         result: Dict[str, Any] = {
             "storePath": str(self.cache_root), "limitBytes": limit, "remainingBytes": 0,
             "reclaimableBytes": 0, "reclaimedBytes": 0, "evictedKeys": [], "skippedKeys": 0,
-            "strandedTemporariesRemoved": 0,
+            "strandedTemporariesRemoved": 0, "oversizeRecordsReclaimable": 0, "oversizeRecordsRemoved": 0,
         }
         rows = []
         newest: Dict[str, Tuple[float, Path]] = {}
@@ -1808,6 +1844,12 @@ class BuildCacheManager:
         for child in (item for root in roots for item in root.iterdir()):
             if not HASHED_STORAGE_NAME.fullmatch(child.name) or not private_retention_directory(child):
                 continue
+            # No key lock is held by this loop; temp expiry and seed eviction
+            # acquire their own locks in separate scopes.
+            if child.parent == self.store_root and self._reclaim_oversize_record(child, dry_run=dry_run):
+                result["oversizeRecordsReclaimable"] += 1
+                if not dry_run:
+                    result["oversizeRecordsRemoved"] += 1
             seed = child / "seed"
             meta = read_storage_record(child / "meta.json")
             if meta.get("key") == child.name and meta.get("schemaVersion") == BUILD_CACHE_SCHEMA_VERSION:
@@ -1880,6 +1922,25 @@ class BuildCacheManager:
                 result["skippedKeys"] += 1
         result["remainingBytes"] = total
         return result
+
+    def _reclaim_oversize_record(self, key_dir: Path, *, dry_run: bool) -> bool:
+        path = key_dir / "oversize.json"
+        if owned_storage_file(path) is None:
+            return False
+        try:
+            with existing_storage_lock(key_dir.parent / "locks" / f"{key_dir.name}.lock"):
+                if not private_retention_directory(key_dir) or owned_storage_file(path) is None:
+                    return False
+                generation = read_storage_record(key_dir / "meta.json").get("generation", 0)
+                # Retention can run under a different daemon budget. Only
+                # publication compares the advisory's budget to its own limit.
+                if self._active_oversize_record(path, generation) is not None:
+                    return False
+                if not dry_run:
+                    path.unlink()
+                return True
+        except (OSError, ValueError, RecursionError):
+            return False
 
     def _expire_cache_temporaries(self, key_dir: Path) -> int:
         cutoff = self._clock() - STORAGE_SWEEP_INTERVAL
@@ -3805,6 +3866,8 @@ class Job:
         publication = self.build_cache.get("publication")
         if isinstance(publication, dict) and "state" in publication:
             build_cache["publicationState"] = publication["state"]
+            if isinstance(publication.get("reason"), str):
+                build_cache["publicationReason"] = publication["reason"]
         return {
             "schemaVersion": JOB_TIMING_SCHEMA_VERSION,
             "ticket": self.ticket,
