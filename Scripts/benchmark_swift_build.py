@@ -22,12 +22,18 @@ import threading
 import time
 import uuid
 
+from conductor import (
+    ANSI_RE as ANSI, TERMINAL_STATES as TERMINAL, TIMING_BUILD_COMPLETE_RE as COMPLETION,
+    TIMING_FIRST_TEST_RE, ConductorError, measurement_scratch_path,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 GIB = 1024 ** 3
-TERMINAL = {"completed", "failed", "canceled"}
-ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+RPC_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 WARNING = re.compile(r"(?:^|: )(?:warning|error|note): ")
-COMPLETION = re.compile(r"^Build(?: of product '[^']+')? complete!(?:\s*\([\d.]+(?:s| sec)\))?$")
+XCTEST_RESULT = re.compile(r"^Executed ([0-9]+) tests?, with (?:([0-9]+) tests? skipped and )?0 failures?\b")
+SWIFT_RESULT = re.compile(r"^.{0,4}Test run with [1-9][0-9]* tests?(?: in [0-9]+ suites?)? passed\b")
 COMPILE = re.compile(r"^\[\d+\s*/\s*\d+\]\s+Compiling (\S+) (.+\.swift)$")
 PHASES = {"swift-frontend": "swiftFrontend", "clang": "clang", "clang++": "clang",
           "ld": "link", "ld-classic": "link", "dsymutil": "dsymutil"}
@@ -81,26 +87,38 @@ def process_snapshot(pid, pgid):
     return phases, external
 
 
-def log_lines(path, offset):
-    # Leave a partial line for the next batch; always bound the live-read allocation.
-    try:
-        with path.open("rb") as stream:
-            stream.seek(offset)
-            raw = stream.read(1024 * 1024)
-    except FileNotFoundError:
-        return offset, []
-    end = raw.rfind(b"\n") + 1
-    return offset + end, ANSI.sub("", raw[:end].decode(errors="replace")).splitlines()
-
-
-def log_evidence(path):
+def log_evidence(path, sizes=()):
+    """Scan the bounded terminal log once, including output between the last poll and exit."""
     files = {}
-    with path.open(errors="replace") as stream:
-        for line in stream:
-            match = COMPILE.match(ANSI.sub("", line).strip())
-            if match:
-                files.setdefault(match[1], set()).add(match[2])
-    return {target: len(names) for target, names in sorted(files.items())} or None
+    diagnostic_end = None
+    completed = testing = ran_tests = False
+    offset = 0
+    with path.open("rb") as stream:
+        for raw in stream:
+            offset += len(raw)
+            for line in ANSI.sub("", raw.decode(errors="replace")).splitlines():
+                line = line.strip()
+                match = COMPILE.match(line)
+                if match:
+                    files.setdefault(match[1], set()).add(match[2])
+                result = XCTEST_RESULT.match(line)
+                if (result and int(result[1]) > int(result[2] or 0)) or SWIFT_RESULT.match(line):
+                    ran_tests = True
+                if TIMING_FIRST_TEST_RE.match(line):
+                    testing = True
+                if not testing:
+                    if COMPLETION.fullmatch(line):
+                        completed = True
+                        diagnostic_end = None
+                    elif completed and WARNING.search(line):
+                        diagnostic_end = offset
+    # Use the first observation known to include the final diagnostic, even
+    # when the ticket reached a terminal state before the first poll.
+    diagnostic_times = []
+    if diagnostic_end is not None:
+        diagnostic_times.append(next((at for size, at in sizes if size >= diagnostic_end), time.time()))
+    counts = {target: len(names) for target, names in sorted(files.items())} or None
+    return counts, ran_tests, diagnostic_times
 
 
 def app_objects(scratch):
@@ -193,11 +211,11 @@ def phase_evidence(samples, diagnostic_batches, marks, truncated):
                            "sightings": sum(name in phases for _, phases in samples if phases is not None)}
     done, finished = marks.get("buildCompleted"), marks.get("processFinished")
     # Ordered after the completion line in the same log. The upper endpoint
-    # is a collector read timestamp, not the engine's emission timestamp.
+    # is the observation of that log size, which can lag behind emission.
     late = [b for b in diagnostic_batches if done is not None and b >= done]
     estimates["postCompletionDiagnostics"] = {
         "seconds": round(late[-1] - done, 3) if late and not truncated else None,
-        "source": "collector read lag (upper bound, not drain CPU time)" if late and not truncated else "unknown",
+        "source": "collector observation lag (upper bound)" if late and not truncated else "unknown",
     }
     for name, start, end in [("completionToProcessExit", done, finished),
                              ("completionToFirstTest", done, marks.get("firstTestStarted")),
@@ -209,6 +227,8 @@ def phase_evidence(samples, diagnostic_batches, marks, truncated):
 
 
 def verify_job(job, row):
+    if not isinstance(job, dict) or not isinstance(job.get("ticket"), str) or not job["ticket"]:
+        raise RuntimeError("missing job ticket")
     if job.get("requestKey") != row["requestKey"] or (
         row.get("ticket") is not None and job.get("ticket") != row["ticket"]
     ):
@@ -218,36 +238,65 @@ def verify_job(job, row):
 
 def cancel_owned(row):
     target = [row["ticket"]] if row.get("ticket") else ["--request-key", row["requestKey"]]
-    verify_job(conductor("job", "cancel", *target), row)
-    job = verify_job(conductor("job", "wait", *target, "--timeout", "25"), row)
+    try:
+        response = conductor("job", "cancel", *target)
+    except RPC_ERRORS:
+        # A lost response can follow an accepted cancellation. Reconcile by
+        # the original identity before addressing a still-running ticket.
+        status = verify_job(conductor("job", "status", *target), row)
+        row["ticket"] = status["ticket"]
+        if status.get("state") in TERMINAL:
+            return status
+        if not status.get("cancelRequested"):
+            verify_job(conductor("job", "cancel", status["ticket"]), row)
+    else:
+        row["ticket"] = verify_job(response, row)["ticket"]
+    target = [row["ticket"]]
+    try:
+        settled = conductor("job", "wait", *target, "--timeout", "25")
+    except RPC_ERRORS:
+        settled = conductor("job", "status", *target)
+    job = verify_job(settled, row)
     if job.get("state") not in TERMINAL:
-        raise RuntimeError("cancellation not settled; leave scratch in place")
+        raise RuntimeError("cancellation not settled, leave scratch in place")
     return job
 
 
 def run(args):
-    scratch = ROOT / ".build" / "measure" / args.scratch
-    if (scratch.resolve() != scratch or ".." in args.scratch
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.scratch)):
-        raise ValueError("scratch must be a simple, non-symlink label under .build/measure")
+    try:
+        scratch = measurement_scratch_path(ROOT, args.scratch)
+    except ConductorError as exc:
+        raise ValueError(str(exc)) from exc
+    if scratch.resolve() != scratch:
+        raise ValueError("scratch must not be a symlink")
+    if args.filter is not None and not args.filter.strip():
+        raise ValueError("--filter must be nonempty")
+    if args.max_seconds is not None and args.max_seconds <= 0:
+        raise ValueError("--max-seconds must be positive")
+    revision = command("git", "rev-parse", "--verify", "HEAD")
+    if revision.returncode or not REVISION.fullmatch(revision.stdout.strip()):
+        raise ValueError("cannot determine the benchmark revision")
     # Fail before enqueue if this invocation cannot open its evidence ledger.
     with args.results.open("a"):
         pass
     operation = "test" if args.filter else "swift-build"
     flags = ["--filter", args.filter] if args.filter else ["--product", "RepoPrompt"]
+    if args.max_seconds is not None:
+        flags.extend(["--timeout", str(args.max_seconds)])
     key = f"benchmark-{uuid.uuid4()}"
     argv = [operation, *flags, "--scratch", args.scratch, "--request-key", key, "--async", "--json"]
+    cold = not scratch.exists()
     row = {"schemaVersion": 1, "scenario": args.scenario, "scratch": args.scratch, "requestKey": key,
-           "worktree": str(ROOT), "head": command("git", "rev-parse", "HEAD").stdout.strip(),
+           "worktree": str(ROOT), "head": revision.stdout.strip(),
            "argv": ["./conductor", *argv], "before": resources(), "exitCode": None, "seconds": None,
+           "operation": operation, "filter": args.filter, "cold": cold,
            "fixture": args.fixture, "ticket": None, "externalCompiler": None}
-    threshold = 18 if args.cold or not scratch.exists() else 12
+    threshold = 18 if cold else 12
     min_free = row["before"]["freeBytes"]
     peak_load = row["before"]["load"][0]
-    samples, diagnostic_batches = [], []
+    samples, log_sizes = [], []
     starting_objects = None
     job, submitted, log = {}, False, None
-    offset, completion_seen = 0, False
     stopped = threading.Event()
     disk_watch = {"minimum": min_free}
 
@@ -265,7 +314,7 @@ def run(args):
     watcher = threading.Thread(target=watch_disk, daemon=True)
     previous_handler = signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
     try:
-        if args.cold and scratch.exists():
+        if args.cold and not cold:
             raise RuntimeError("cold scratch already exists")
         if min_free < threshold * GIB:
             raise RuntimeError(f"disk admission: less than {threshold} GiB free")
@@ -293,19 +342,10 @@ def run(args):
                 if external is not None:
                     row["externalCompiler"] = bool(row["externalCompiler"] or external)
                 samples.append((stamp, phases))
-                offset, lines = log_lines(log, offset)
-                read_at = time.time()
-                for line in lines:
-                    if COMPLETION.fullmatch(line.strip()):
-                        completion_seen = True
-                        diagnostic_batches.clear()
-                    elif completion_seen and WARNING.search(line):
-                        if not diagnostic_batches or diagnostic_batches[-1] != read_at:
-                            diagnostic_batches.append(read_at)
-            if args.max_seconds and job.get("processStartedAt") and (
-                time.time() - job["processStartedAt"] >= args.max_seconds
-            ):
-                raise RuntimeError(f"process exceeded {args.max_seconds} seconds")
+                try:
+                    log_sizes.append((log.stat().st_size, time.time()))
+                except FileNotFoundError:
+                    pass  # The log can appear after the process starts.
             time.sleep(max(0, 1 - (time.monotonic() - started)))
     except (KeyboardInterrupt, OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as exc:
         row["error"] = str(exc) or type(exc).__name__
@@ -323,22 +363,34 @@ def run(args):
         row["minFreeBytes"] = min(min_free, disk_watch["minimum"], row["after"]["freeBytes"])
         if submitted and row["minFreeBytes"] < 12 * GIB:
             row.setdefault("error", "disk below 12 GiB at endpoint")
-        row["contended"] = row["peakLoad1"] > 16 or row["externalCompiler"] is True
+        row["contended"] = row["peakLoad1"] > 16 or row["externalCompiler"]
         row.update(state=job.get("state"), exitCode=job.get("exitCode"), logPath=job.get("logPath"),
                    measurementInvalid=job.get("measurementInvalid", False))
-        if job.get("state") in TERMINAL:
+        if job.get("state") in TERMINAL and not (
+            job["state"] == "canceled" and job.get("processStartedAt") is None
+        ):
             row["logTruncated"] = truncated = job.get("logTruncated", False)
             try:
                 row["timing"] = receipt(job, operation)
                 timing = row["timing"]["phaseTimings"]
                 row["seconds"] = headline(timing["segments"])
-                row["phases"] = phase_evidence(samples, diagnostic_batches, timing["marks"], truncated)
+                marks = timing["marks"]
+                if args.max_seconds and "processStarted" in marks and "processFinished" in marks:
+                    if marks["processFinished"] - marks["processStarted"] > args.max_seconds:
+                        row.setdefault("error", f"process exceeded {args.max_seconds} seconds")
+                files, ran_tests, diagnostics = (None, False, []) if truncated else log_evidence(
+                    Path(job["logPath"]), log_sizes)
+                row["loggedSwiftFilesByTarget"] = files
+                if operation == "test":
+                    row["testsObserved"] = ran_tests
+                    if not ran_tests and job["state"] == "completed":
+                        row["evidenceError"] = "no executed tests verified, check the filter and log"
+                row["phases"] = phase_evidence(samples, diagnostics, marks, truncated)
                 try:
                     row["swiftBuildRules"] = engine_trace(
                         scratch / "out/Intermediates.noindex/XCBuildData/build.db", timing["marks"])
                 except (OSError, sqlite3.Error) as exc:
                     row["swiftBuildRulesError"] = str(exc)
-                row["loggedSwiftFilesByTarget"] = log_evidence(Path(job["logPath"])) if not truncated else None
                 if starting_objects is not None:
                     objects = app_objects(scratch)
                     row["repoPromptAppObjectEvidence"] = {
@@ -349,28 +401,43 @@ def run(args):
                 row["evidenceError"] = str(exc)
         with args.results.open("a") as stream:
             stream.write(json.dumps(row, sort_keys=True) + "\n")
-    print(json.dumps({k: row.get(k) for k in ["scenario", "state", "exitCode", "seconds", "contended", "error",
+    print(json.dumps({k: row.get(k) for k in ["scenario", "requestKey", "ticket", "state", "exitCode", "seconds", "contended", "error",
                                                  "settlementUnknown", "evidenceError"]}), flush=True)
     return 0 if scoreable(row) else 1
 
 
 def scoreable(row):
+    if not REVISION.fullmatch(row.get("head") or ""):
+        return False
+    if (row.get("operation") == "test" or "--filter" in row.get("argv", [])) and not row.get("testsObserved"):
+        return False
     return (row.get("state") == "completed" and row.get("exitCode") == 0 and row.get("seconds") is not None
             and not row.get("error") and not row.get("evidenceError") and not row.get("measurementInvalid"))
 
 
 def report(path):
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    print("| Scenario | Successful / attempted | Contended successes | Median s | MAD s | Range s |")
-    print("|---|---:|---:|---:|---:|---:|")
-    for scenario in sorted({r["scenario"] for r in rows}):
-        group = [r for r in rows if r["scenario"] == scenario]
+    print("| Scenario | Revision | Operation | Cold | Fixture | Successful / attempted | Contended | Unknown | Median s | MAD s | Range s |")
+    print("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|")
+    groups = {}
+    for row in rows:
+        argv = row.get("argv", [])
+        operation = row.get("operation") or (argv[1] if len(argv) > 1 else "unknown")
+        selection = row.get("filter") or (argv[argv.index("--filter") + 1] if "--filter" in argv else "")
+        key = (row["scenario"], row.get("head"), operation, selection, row.get("cold"), row.get("fixture"))
+        groups.setdefault(key, []).append(row)
+    for (scenario, head, operation, selection, cold, fixture), group in groups.items():
         kept = [r for r in group if scoreable(r)]
         values = [r["seconds"] for r in kept]
         median = statistics.median(values) if values else None
         spread = (f"{median:.3f} | {statistics.median(abs(v - median) for v in values):.3f} | "
                   f"{min(values):.3f}–{max(values):.3f}" if values else "— | — | —")
-        print(f"| {scenario} | {len(kept)} / {len(group)} | {sum(r['contended'] for r in kept)} | {spread} |")
+        fields = (scenario, (head or "unknown")[:12], f"{operation} {selection}".strip(),
+                  "unknown" if cold is None else str(cold), fixture or "—")
+        title = " | ".join(value.replace("|", r"\|").replace("\n", " ") for value in fields)
+        contended = sum(r.get("contended") is True for r in kept)
+        unknown = sum(r.get("contended") is None for r in kept)
+        print(f"| {title} | {len(kept)} / {len(group)} | {contended} | {unknown} | {spread} |")
 
 
 def main():
