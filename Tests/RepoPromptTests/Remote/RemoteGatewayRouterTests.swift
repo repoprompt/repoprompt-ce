@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import Observation
 import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -1120,6 +1121,28 @@ final class RemoteIrohSecurityTests: XCTestCase {
             XCTAssertEqual(ready, !stop)
             XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
         }
+    }
+
+    func testDefaultAuthorityNotifiesReadersOnDowngradeAndPersistsTheRestriction() throws {
+        let suiteName = "RemoteIrohSecurityTests.authority." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let gateway = RemoteGatewayController(pairingManager: makeManager(clock: TestClock(Date())), defaults: defaults)
+        defer { gateway.stop() }
+        gateway.defaultAuthority = .control
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(gateway.authorizationState.allows(.control))
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        gateway.defaultAuthority = .control
+        XCTAssertFalse(changed.withLock { $0 })
+        gateway.defaultAuthority = .observe
+        XCTAssertTrue(changed.withLock { $0 })
+        XCTAssertFalse(gateway.authorizationState.allows(.control))
+        XCTAssertEqual(gateway.defaultAuthority, .observe)
+        XCTAssertEqual(defaults.integer(forKey: "RepoPrompt.remote.defaultAuthority"), RemoteAuthorityLevel.observe.rawValue)
     }
 
     func testIdlePollSkipsUnchangedSnapshotAndRefreshesBeforeReplay() async throws {
@@ -3537,6 +3560,26 @@ final class RemoteSnapshotProjectionTests: XCTestCase {
             lastUpdatedAt: date,
             isLive: false
         )
+    }
+
+    func testLaunchAtLoginObservationUsesTheIsolatedRegistrationResult() throws {
+        let suiteName = "RemoteAvailabilityObservation." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var registrations: [Bool] = []
+        let controller = RemoteAvailabilityController(
+            defaults: defaults, updateRegistration: { registrations.append($0) }, statusProvider: { .notRegistered }
+        )
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertFalse(controller.launchAtLoginEnabled)
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        controller.setLaunchAtLogin(true)
+        XCTAssertTrue(changed.withLock { $0 })
+        XCTAssertTrue(controller.launchAtLoginEnabled)
+        XCTAssertEqual(registrations, [true])
     }
 
     func testRemoteAvailabilityControllerInitDoesNotSynchronouslyProbeSMAppService() async throws {

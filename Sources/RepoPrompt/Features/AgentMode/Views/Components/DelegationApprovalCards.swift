@@ -22,7 +22,7 @@ struct DelegationApprovalSlot: View {
     let tabID: UUID?
     /// The tab's currently bound Agent session.
     let sessionID: UUID?
-    @ObservedObject var runtime: DelegationScopeRuntime
+    let runtime: DelegationScopeRuntime
     let confirmations: BatchConfirmationCoordinator
 
     init(windowID: Int, tabID: UUID?, sessionID: UUID?, runtime: DelegationScopeRuntime) {
@@ -132,7 +132,7 @@ struct DelegationApprovalSlot: View {
 /// The user's list of every live delegation scope, with a Revoke control for each. Hosted in the
 /// oversight monitor popover, alongside bounded diagnostic-only ending history.
 struct DelegationActiveScopesSection: View {
-    @ObservedObject var runtime: DelegationScopeRuntime
+    let runtime: DelegationScopeRuntime
     @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey) private var globalAutoApprove = false
 
     var body: some View {

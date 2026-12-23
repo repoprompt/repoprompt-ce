@@ -1,6 +1,6 @@
 import AppKit
-import Combine
 import Foundation
+import Observation
 import OSLog
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -10,19 +10,20 @@ import RepoPromptRemoteProtocol
 /// intentionally independent from the Unix-socket MCP server and talks to
 /// typed application services through the snapshot and command boundaries.
 @MainActor
-final class RemoteGatewayController: NSObject, ObservableObject {
+@Observable
+final class RemoteGatewayController: NSObject {
     private static let unpairLogger = Logger(subsystem: "com.pvncher.repoprompt.ce", category: "RemoteUnpair")
 
-    @Published private(set) var isRunning = false
-    @Published private(set) var pairingCode: String?
-    @Published private(set) var irohDiagnostics = RemoteIrohGatewayDiagnostics()
-    @Published private(set) var lastError: String?
-    @Published private(set) var lastRequestAt: Date?
-    @Published private(set) var lastSuccessfulRequestAt: Date?
-    @Published private(set) var lastSnapshotAt: Date?
-    @Published private(set) var pairingStatus: RemoteDesktopPairingStatus = .idle
+    private(set) var isRunning = false
+    private(set) var pairingCode: String?
+    private(set) var irohDiagnostics = RemoteIrohGatewayDiagnostics()
+    private(set) var lastError: String?
+    private(set) var lastRequestAt: Date?
+    private(set) var lastSuccessfulRequestAt: Date?
+    private(set) var lastSnapshotAt: Date?
+    private(set) var pairingStatus: RemoteDesktopPairingStatus = .idle
 
-    @Published private(set) var pairedDevices: [RemotePairedDevice] = []
+    private(set) var pairedDevices: [RemotePairedDevice] = []
 
     var isPaired: Bool {
         pairedDevices.contains { !$0.isExpired }
@@ -36,12 +37,12 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         phoneReadiness == .connected
     }
 
-    @Published var isEnabled: Bool {
+    var isEnabled: Bool {
         didSet { defaults.set(isEnabled, forKey: Self.enabledKey) }
     }
 
     /// Consent follows the credential across renames, never a nickname or a replacement pairing.
-    @Published private var workspaceVoiceConsents: Set<Data> {
+    private var workspaceVoiceConsents: Set<Data> {
         didSet {
             defaults.set(Array(workspaceVoiceConsents), forKey: Self.workspaceVoiceConsentKey)
         }
@@ -72,9 +73,9 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         defaults.bool(forKey: enabledKey)
     }
 
-    private weak var windowStatesManager: WindowStatesManager?
+    @ObservationIgnored private weak var windowStatesManager: WindowStatesManager?
     // Each service owns its device's staged uploads, including quota and expiry.
-    private var controlServices: [String: WindowRemoteAgentControlService] = [:]
+    @ObservationIgnored private var controlServices: [String: WindowRemoteAgentControlService] = [:]
     private let workspaceVoice = RemoteWorkspaceVoiceService()
     private let workspacePresentation = RemoteWorkspacePresentationController()
     private let defaults: UserDefaults
@@ -86,27 +87,27 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     /// Changes only when the CE process restarts. Gateway stop/start preserves it.
     private let transcriptRevisionEpoch = UUID()
 
-    private var irohGeneration: UInt64 = 0
-    private var commandGeneration: UInt64 = 0
-    private var isStarting = false
-    private var eventPollTask: Task<Void, Never>?
-    private var detachedObservationPublishTask: Task<Void, Never>?
-    private var detachedSessionObservations: [ObjectIdentifier: AgentRuntimeSubscription] = [:]
-    private var liveStatePublisherGeneration: UInt64?
-    private var baselineReaders: [CheckedContinuation<Void, Never>] = []
-    private var needsLiveStateRepublish = false
-    private var pairingExpiryTask: Task<Void, Never>?
-    private var lastPublishedSnapshot: RemoteSnapshot?
-    private var lastIdleInputs: IdlePollInputs?
-    private var deferredIdleRefresh = false
+    @ObservationIgnored private var irohGeneration: UInt64 = 0
+    @ObservationIgnored private var commandGeneration: UInt64 = 0
+    @ObservationIgnored private var isStarting = false
+    @ObservationIgnored private var eventPollTask: Task<Void, Never>?
+    @ObservationIgnored private var detachedObservationPublishTask: Task<Void, Never>?
+    @ObservationIgnored private var detachedSessionObservations: [ObjectIdentifier: AgentRuntimeSubscription] = [:]
+    @ObservationIgnored private var liveStatePublisherGeneration: UInt64?
+    @ObservationIgnored private var baselineReaders: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var needsLiveStateRepublish = false
+    @ObservationIgnored private var pairingExpiryTask: Task<Void, Never>?
+    @ObservationIgnored private var lastPublishedSnapshot: RemoteSnapshot?
+    @ObservationIgnored private var lastIdleInputs: IdlePollInputs?
+    @ObservationIgnored private var deferredIdleRefresh = false
     #if DEBUG
-        private(set) var test_snapshotBuildCount = 0
-        var test_beforeLiveSnapshot: (() async -> Void)?
-        var test_baselineReaderWaiting: (() -> Void)?
+        @ObservationIgnored private(set) var test_snapshotBuildCount = 0
+        @ObservationIgnored var test_beforeLiveSnapshot: (() async -> Void)?
+        @ObservationIgnored var test_baselineReaderWaiting: (() -> Void)?
     #endif
 
-    private lazy var requestRouter = RemoteGatewayRequestRouter(services: makeRoutingServices())
-    private lazy var irohAdapter = RemoteIrohGatewayAdapter(
+    @ObservationIgnored private lazy var requestRouter = RemoteGatewayRequestRouter(services: makeRoutingServices())
+    @ObservationIgnored private lazy var irohAdapter = RemoteIrohGatewayAdapter(
         router: requestRouter,
         authenticationUnavailable: { [unowned self] in pairingManager.storageError != nil },
         stateChanged: { [weak self] diagnostics in
@@ -216,19 +217,24 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
     var defaultAuthority: RemoteAuthorityLevel {
         get {
-            RemoteAuthorityLevel(
+            access(keyPath: \.defaultAuthority)
+            return RemoteAuthorityLevel(
                 rawValue: defaults.integer(forKey: Self.defaultAuthorityKey)
             ) ?? .observe
         }
         set {
-            if newValue < defaultAuthority {
+            let previous = defaultAuthority
+            if newValue < previous {
                 commandGeneration &+= 1
             }
             if !RemoteAuthorizationState(defaultLevel: newValue).allows(.control) {
                 retainControlServices(for: [])
                 workspaceVoice.invalidate()
             }
-            defaults.set(newValue.rawValue, forKey: Self.defaultAuthorityKey)
+            guard newValue != previous else { return }
+            withMutation(keyPath: \.defaultAuthority) {
+                defaults.set(newValue.rawValue, forKey: Self.defaultAuthorityKey)
+            }
         }
     }
 

@@ -4,8 +4,8 @@ import RepoPromptRemoteProtocol
 import SwiftUI
 
 struct RemoteSettingsView: View {
-    @ObservedObject private var gateway: RemoteGatewayController
-    @ObservedObject private var availability: RemoteAvailabilityController
+    @Bindable private var gateway: RemoteGatewayController
+    private let availability: RemoteAvailabilityController
     @State private var showingStorageReset = false
     private let onAppearConfigure: () -> Void
 
@@ -13,8 +13,8 @@ struct RemoteSettingsView: View {
         gateway: RemoteGatewayController,
         onAppearConfigure: @escaping () -> Void = {}
     ) {
-        _gateway = ObservedObject(wrappedValue: gateway)
-        _availability = ObservedObject(wrappedValue: gateway.availabilityController)
+        self.gateway = gateway
+        availability = gateway.availabilityController
         self.onAppearConfigure = onAppearConfigure
     }
 
@@ -225,10 +225,7 @@ struct RemoteSettingsView: View {
     private var authorizationSection: some View {
         GroupBox("Default authorization") {
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Default authority", selection: Binding(
-                    get: { gateway.defaultAuthority },
-                    set: { gateway.defaultAuthority = $0 }
-                )) {
+                Picker("Default authority", selection: $gateway.defaultAuthority) {
                     ForEach(Self.authorityLevels, id: \.rawValue) { level in
                         Text(authorityTitle(level)).tag(level)
                     }
@@ -317,7 +314,7 @@ struct RemoteSettingsView: View {
 
 private struct RemoteDeviceRow: View {
     let device: RemotePairedDevice
-    @ObservedObject var gateway: RemoteGatewayController
+    let gateway: RemoteGatewayController
     @State private var editing = false
     @State private var nickname = ""
     @State private var renameError: String?

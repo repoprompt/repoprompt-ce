@@ -51,7 +51,7 @@ private func recommendationUpgradeHint(title: Text, hint: String) -> some View {
 
 /// Main popover container for the recommendation wizard.
 struct RecommendationWizardPopoverView: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
     var onDismiss: (() -> Void)?
 
     var body: some View {
@@ -432,7 +432,7 @@ struct RecommendationWizardPopoverView: View {
 // MARK: - Intro Step View
 
 private struct IntroStepView: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -623,7 +623,7 @@ private struct IntroStepView: View {
 // MARK: - Provider Filter Menu
 
 private struct RecommendationProviderFilterMenu: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
     @State private var showProviderPopover = false
 
     var body: some View {
@@ -659,7 +659,7 @@ private struct RecommendationProviderFilterMenu: View {
 }
 
 private struct RecommendationProviderFilterPopover: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
 
     private var allSelected: Bool {
         viewModel.enabledRecommendationProviders == Set(RecommendationProviderKind.allCases)
@@ -731,7 +731,7 @@ private func roleDefaultsSummary(_ defaults: [MCPAgentRoleDefault]) -> String {
 // MARK: - Best Practices Table View (Shared)
 
 private struct BestPracticesTableView: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -768,7 +768,7 @@ private struct BestPracticesTableView: View {
 // MARK: - Chat Model Step View
 
 private struct ChatModelStepView: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -875,7 +875,7 @@ private struct ChatModelStepView: View {
 // MARK: - Context Builder Step View
 
 private struct ContextBuilderStepView: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -933,7 +933,7 @@ private struct ContextBuilderStepView: View {
 // MARK: - Presets Step View
 
 private struct PresetsStepView: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -976,7 +976,7 @@ private struct PresetsStepView: View {
 // MARK: - MCP Agent Defaults Step View
 
 private struct MCPAgentDefaultsStepView: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1045,7 +1045,7 @@ private struct MCPAgentDefaultsStepView: View {
 // MARK: - Summary Step View
 
 private struct SummaryStepView: View {
-    @ObservedObject var viewModel: RecommendationWizardViewModel
+    let viewModel: RecommendationWizardViewModel
 
     private var applied: RecommendationSet {
         viewModel.appliedRecommendations

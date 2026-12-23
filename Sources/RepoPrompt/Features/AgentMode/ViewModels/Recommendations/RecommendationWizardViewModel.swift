@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptSettingsCore
 
 struct RecommendationActionRevisionGuard: Equatable {
@@ -84,7 +85,8 @@ enum RefreshNavigationMode {
 
 /// UI-facing state for the recommendation wizard toolbar button and popover.
 @MainActor
-final class RecommendationWizardViewModel: ObservableObject {
+@Observable
+final class RecommendationWizardViewModel {
     // MARK: - Constants
 
     /// Canonical ordering of wizard steps for navigation calculations.
@@ -92,43 +94,43 @@ final class RecommendationWizardViewModel: ObservableObject {
         .intro, .chatModel, .contextBuilder, .presets, .mcpAgentDefaults, .summary
     ]
 
-    // MARK: - Published State
+    // MARK: - Observed State
 
     /// Current wizard steps (filtered based on available recommendations).
-    @Published private(set) var steps: [RecommendationWizardStep] = []
+    private(set) var steps: [RecommendationWizardStep] = []
 
     /// Current step index in the wizard.
-    @Published var currentStepIndex: Int = 0
+    var currentStepIndex: Int = 0
 
     /// All recommendations for the current workspace.
-    @Published private(set) var recommendations: RecommendationSet = .init()
+    private(set) var recommendations: RecommendationSet = .init()
 
     /// Whether there are any active (non-muted) recommendations.
-    @Published private(set) var hasActiveRecommendations: Bool = false
+    private(set) var hasActiveRecommendations: Bool = false
 
     /// Loading state for refresh operations.
-    @Published private(set) var isLoading: Bool = false
+    private(set) var isLoading: Bool = false
 
     /// Workspace and inherited Agent Models scope targeted by the current wizard state.
-    @Published private(set) var target: AgentModelsOperationIdentity?
+    private(set) var target: AgentModelsOperationIdentity?
 
     /// Provider status snapshot.
-    @Published private(set) var providerStatus: ProviderStatusSnapshot?
+    private(set) var providerStatus: ProviderStatusSnapshot?
 
     /// Providers the wizard is allowed to consider when generating model/agent recommendations.
-    @Published var enabledRecommendationProviders: Set<RecommendationProviderKind> = Set(RecommendationProviderKind.allCases)
+    var enabledRecommendationProviders: Set<RecommendationProviderKind> = Set(RecommendationProviderKind.allCases)
 
     /// The provider set that was last applied (used to detect pending changes in the filter popover).
-    @Published private(set) var appliedRecommendationProviders: Set<RecommendationProviderKind> = Set(RecommendationProviderKind.allCases)
+    private(set) var appliedRecommendationProviders: Set<RecommendationProviderKind> = Set(RecommendationProviderKind.allCases)
 
     // MARK: - Chat Model Step State
 
     /// User's selection for chat backend (in the chat model step).
-    @Published var selectedChatBackend: ChatBackendKind = .claudeCode
+    var selectedChatBackend: ChatBackendKind = .claudeCode
 
     /// Tracks whether the user has explicitly selected a chat backend in the wizard UI.
     /// When true, `updateSelectedChatBackend` will not overwrite the user's selection during refresh.
-    private var userDidSelectChatBackend: Bool = false
+    @ObservationIgnored private var userDidSelectChatBackend: Bool = false
 
     /// Forces provider-sensitive recommendations back into the wizard after the provider filter changes.
     /// Example: the current Oracle may still be a viable model, but Apply should reset it to the filtered recommendation.
@@ -138,10 +140,10 @@ final class RecommendationWizardViewModel: ObservableObject {
 
     private let engine: AutoRecommendationEngine
     private let settingsStore: GlobalSettingsStore
-    private weak var workspaceManager: WorkspaceManagerViewModel?
+    @ObservationIgnored private weak var workspaceManager: WorkspaceManagerViewModel?
     let windowID: Int
-    private var cancellables = Set<AnyCancellable>()
-    private var actionRevisionGuard = RecommendationActionRevisionGuard()
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var actionRevisionGuard = RecommendationActionRevisionGuard()
 
     // MARK: - Computed Properties
 
@@ -848,7 +850,7 @@ final class RecommendationWizardViewModel: ObservableObject {
     // MARK: - Apply All
 
     /// Track what was applied for summary display
-    @Published private(set) var appliedRecommendations: RecommendationSet = .init()
+    private(set) var appliedRecommendations: RecommendationSet = .init()
 
     /// Apply all recommendations at once (for quick setup).
     /// After applying, verifies by recomputing recommendations before deciding whether to show Summary.
