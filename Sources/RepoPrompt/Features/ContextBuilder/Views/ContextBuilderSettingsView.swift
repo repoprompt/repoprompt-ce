@@ -21,7 +21,7 @@ import SwiftUI
 /// - Context Builder VM:                        /RepoPrompt/Features/ContextBuilder/ViewModels/ContextBuilderAgentViewModel.swift
 /// - Plan:                               /docs/plans/settings-ui-agent-mode-progressive-disclosure-plan-2026-04-17.md
 struct ContextBuilderSettingsView: View {
-    @ObservedObject var contextBuilderVM: ContextBuilderAgentViewModel
+    let contextBuilderVM: ContextBuilderAgentViewModel
     @ObservedObject var promptVM: PromptViewModel
     @ObservedObject var apiSettingsVM: APISettingsViewModel
     let windowID: Int
@@ -31,7 +31,7 @@ struct ContextBuilderSettingsView: View {
 
     @State private var showPromptsOverlay = false
     @State private var selectedPromptIDsForSettings: Set<UUID> = [] // Dummy binding for settings view
-    @ObservedObject private var promptStorage = ContextBuilderPromptStorage.shared
+    private let promptStorage = ContextBuilderPromptStorage.shared
 
     var body: some View {
         List {

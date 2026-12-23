@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import RepoPromptDesignSystem
 import RepoPromptShared
 import SwiftUI
@@ -10,6 +11,7 @@ struct ContextBuilderPrompt: Identifiable, Codable, Equatable {
     var title: String
     var content: String
     var isPinned: Bool
+    fileprivate private(set) var hasUnknownFields = false
 
     init(id: UUID = UUID(), title: String, content: String, isPinned: Bool = false) {
         self.id = id
@@ -24,6 +26,23 @@ struct ContextBuilderPrompt: Identifiable, Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
+        // Saving replaces the entire array. Never discard fields from a newer format.
+        struct Field: CodingKey {
+            let stringValue: String
+            var intValue: Int? {
+                nil
+            }
+
+            init?(stringValue: String) {
+                self.stringValue = stringValue
+            }
+
+            init?(intValue: Int) {
+                nil
+            }
+        }
+        let fields = try decoder.container(keyedBy: Field.self)
+        hasUnknownFields = fields.allKeys.contains { CodingKeys(rawValue: $0.stringValue) == nil }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
@@ -36,8 +55,13 @@ struct ContextBuilderPrompt: Identifiable, Codable, Equatable {
 
 /// Manages reading and writing context builder prompts as JSON
 /// in the app's Application Support directory.
-class ContextBuilderPromptStorage: ObservableObject {
-    static let shared = ContextBuilderPromptStorage()
+@MainActor
+@Observable
+final class ContextBuilderPromptStorage {
+    static let shared = ContextBuilderPromptStorage(
+        fileURL: AppProfileLocations.current.savedPromptsRoot.appendingPathComponent("ContextBuilderPrompts.json"),
+        defaults: .standard
+    )
     static let builtInPrompts: [ContextBuilderPrompt] = [
         ContextBuilderPrompt(
             id: UUID(uuidString: "C2F4A6D9-7C9E-4C2B-9B2B-41A4C49F0D2B")!,
@@ -50,12 +74,14 @@ class ContextBuilderPromptStorage: ObservableObject {
         )
     ]
 
-    private let filename = "ContextBuilderPrompts.json"
+    private let fileURL: URL
+    private let defaults: UserDefaults
+    private(set) var readOnlyReason: String?
     private let builtInPinnedDefaultsKey = "ContextBuilderBuiltInPinnedPromptIDs"
     private static let queue = DispatchQueue(label: "com.pvncher.repoprompt.ContextBuilderPromptStorageQueue")
 
-    @Published private(set) var prompts: [ContextBuilderPrompt] = []
-    @Published private(set) var builtInPinnedPromptIDs: Set<UUID> = []
+    private(set) var prompts: [ContextBuilderPrompt] = []
+    private(set) var builtInPinnedPromptIDs: Set<UUID> = []
     var builtInPrompts: [ContextBuilderPrompt] {
         Self.builtInPrompts.map { basePrompt in
             var prompt = basePrompt
@@ -68,52 +94,38 @@ class ContextBuilderPromptStorage: ObservableObject {
         builtInPrompts + prompts
     }
 
-    private var fileURL: URL {
-        AppProfileLocations.current.savedPromptsRoot.appendingPathComponent(filename)
-    }
-
-    private init() {
-        loadPrompts()
+    init(fileURL: URL, defaults: UserDefaults) {
+        self.fileURL = fileURL
+        self.defaults = defaults
+        // A new tab can request pinned IDs immediately, before another main-queue turn.
+        do {
+            prompts = try Self.queue.sync {
+                try AppProfileLocations.current.validateMetadataFile(fileURL)
+                let data = try Data(contentsOf: fileURL)
+                return try JSONDecoder().decode([ContextBuilderPrompt].self, from: data)
+            }
+            if prompts.contains(where: \.hasUnknownFields) {
+                readOnlyReason = "You can select and copy these prompts. Update RepoPrompt CE to edit this newer file."
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            // A new profile has no custom prompts yet.
+        } catch {
+            readOnlyReason = "Couldn’t read custom prompts. New prompts are disabled to protect your saved file."
+            print("⚠️ Failed to load context builder prompts: \(error)")
+        }
         loadBuiltInPinnedPromptIDs()
     }
 
-    /// Load prompts from disk
-    func loadPrompts() {
-        Self.queue.sync {
-            if !FileManager.default.fileExists(atPath: fileURL.path) {
-                DispatchQueue.main.async {
-                    self.prompts = []
-                }
-                return
-            }
-
+    private func savePrompts(_ newPrompts: [ContextBuilderPrompt]) {
+        guard readOnlyReason == nil else { return }
+        // Publish before another editor can mutate the collection. Serialize only disk IO.
+        prompts = newPrompts
+        Self.queue.async { [fileURL] in
             do {
-                let data = try Data(contentsOf: fileURL)
-                let loaded = try JSONDecoder().decode([ContextBuilderPrompt].self, from: data)
-                DispatchQueue.main.async {
-                    self.prompts = loaded
-                }
-            } catch {
-                print("⚠️ Failed to load context builder prompts: \(error)")
-                DispatchQueue.main.async {
-                    self.prompts = []
-                }
-            }
-        }
-    }
-
-    /// Save prompts to disk
-    func savePrompts(_ newPrompts: [ContextBuilderPrompt]) {
-        DispatchQueue.main.async {
-            self.prompts = newPrompts
-        }
-
-        Self.queue.async {
-            do {
-                try AppProfileLocations.current.validateMetadataFile(self.fileURL)
-                try FileManager.default.createDirectory(at: self.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try AppProfileLocations.current.validateMetadataFile(fileURL)
+                try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let data = try JSONEncoder().encode(newPrompts)
-                try data.write(to: self.fileURL, options: .atomicWrite)
+                try data.write(to: fileURL, options: .atomicWrite)
             } catch {
                 print("⚠️ Failed to save context builder prompts: \(error)")
             }
@@ -127,13 +139,12 @@ class ContextBuilderPromptStorage: ObservableObject {
         savePrompts(updated)
     }
 
-    /// Update an existing prompt
-    func updatePrompt(_ prompt: ContextBuilderPrompt) {
+    func editPrompt(id: UUID, title: String, content: String) {
+        guard let index = prompts.firstIndex(where: { $0.id == id }) else { return }
         var updated = prompts
-        if let index = updated.firstIndex(where: { $0.id == prompt.id }) {
-            updated[index] = prompt
-            savePrompts(updated)
-        }
+        updated[index].title = title
+        updated[index].content = content
+        savePrompts(updated)
     }
 
     /// Remove a prompt
@@ -162,12 +173,10 @@ class ContextBuilderPromptStorage: ObservableObject {
             let updatedIsPinned = !isPinned
             setBuiltInPinned(updatedIsPinned, for: prompt.id)
             return updatedIsPinned
-        } else {
-            var updated = prompt
-            updated.isPinned.toggle()
-            updatePrompt(updated)
-            return updated.isPinned
         }
+        guard readOnlyReason == nil, let current = prompts.first(where: { $0.id == prompt.id }) else { return false }
+        setPinned(!current.isPinned, for: current.id)
+        return !current.isPinned
     }
 
     /// Set the pinned state for a prompt by ID
@@ -176,10 +185,10 @@ class ContextBuilderPromptStorage: ObservableObject {
             setBuiltInPinned(isPinned, for: id)
             return
         }
-        guard let prompt = prompts.first(where: { $0.id == id }) else { return }
-        var updated = prompt
-        updated.isPinned = isPinned
-        updatePrompt(updated)
+        guard let index = prompts.firstIndex(where: { $0.id == id }) else { return }
+        var updated = prompts
+        updated[index].isPinned = isPinned
+        savePrompts(updated)
     }
 
     /// Returns IDs of all pinned prompts (for auto-selecting in new tabs)
@@ -194,7 +203,7 @@ class ContextBuilderPromptStorage: ObservableObject {
     }
 
     private func loadBuiltInPinnedPromptIDs() {
-        let storedIDs = UserDefaults.standard.stringArray(forKey: builtInPinnedDefaultsKey) ?? []
+        let storedIDs = defaults.stringArray(forKey: builtInPinnedDefaultsKey) ?? []
         let parsedIDs = storedIDs.compactMap { UUID(uuidString: $0) }
         builtInPinnedPromptIDs = Set(parsedIDs)
     }
@@ -206,7 +215,7 @@ class ContextBuilderPromptStorage: ObservableObject {
             builtInPinnedPromptIDs.remove(id)
         }
         let storedIDs = builtInPinnedPromptIDs.map(\.uuidString)
-        UserDefaults.standard.set(storedIDs, forKey: builtInPinnedDefaultsKey)
+        defaults.set(storedIDs, forKey: builtInPinnedDefaultsKey)
     }
 }
 
@@ -217,7 +226,7 @@ class ContextBuilderPromptStorage: ObservableObject {
 struct ContextBuilderPromptsOverlay: View {
     @Binding var isVisible: Bool
     @Binding var selectedPromptIDs: Set<UUID>
-    @ObservedObject var storage: ContextBuilderPromptStorage = .shared
+    var storage: ContextBuilderPromptStorage = .shared
 
     @State private var showPromptEditor = false
     @State private var editingPrompt: ContextBuilderPrompt?
@@ -269,6 +278,7 @@ struct ContextBuilderPromptsOverlay: View {
                 showPromptEditor = true
             }
             .buttonStyle(CustomButtonStyle())
+            .disabled(storage.readOnlyReason != nil)
 
             Button(action: { isVisible = false }) {
                 Image(systemName: "xmark.circle.fill")
@@ -304,7 +314,12 @@ struct ContextBuilderPromptsOverlay: View {
 
                 promptSectionHeader("Custom")
 
-                if storage.prompts.isEmpty {
+                if let reason = storage.readOnlyReason {
+                    Text(reason)
+                        .font(fontPreset.captionFont)
+                        .foregroundColor(.secondary)
+                }
+                if storage.prompts.isEmpty, storage.readOnlyReason == nil {
                     VStack(spacing: 8) {
                         Image(systemName: "text.badge.plus")
                             .font(.system(size: 24))
@@ -340,7 +355,10 @@ struct ContextBuilderPromptsOverlay: View {
                             onDelete: {
                                 storage.removePrompt(prompt)
                                 selectedPromptIDs.remove(prompt.id)
-                            }
+                            },
+                            showsPinAction: storage.readOnlyReason == nil,
+                            showsEditAction: storage.readOnlyReason == nil,
+                            showsDeleteAction: storage.readOnlyReason == nil
                         )
                     }
                 }
@@ -501,7 +519,7 @@ struct ContextBuilderPromptRow: View {
 struct ContextBuilderPromptEditor: View {
     @Binding var isVisible: Bool
     @Binding var editingPrompt: ContextBuilderPrompt?
-    @ObservedObject var storage: ContextBuilderPromptStorage
+    let storage: ContextBuilderPromptStorage
 
     @State private var title: String = ""
     @State private var content: String = ""
@@ -573,9 +591,7 @@ struct ContextBuilderPromptEditor: View {
         guard !trimmedTitle.isEmpty else { return }
 
         if let editing = editingPrompt {
-            // Update existing prompt
-            let updated = ContextBuilderPrompt(id: editing.id, title: trimmedTitle, content: content)
-            storage.updatePrompt(updated)
+            storage.editPrompt(id: editing.id, title: trimmedTitle, content: content)
         } else {
             // Add new prompt
             let newPrompt = ContextBuilderPrompt(title: trimmedTitle, content: content)
@@ -592,7 +608,7 @@ struct ContextBuilderPromptEditor: View {
 struct ContextBuilderPromptsButton: View {
     @Binding var selectedPromptIDs: Set<UUID>
     @Binding var showOverlay: Bool
-    @ObservedObject var storage: ContextBuilderPromptStorage = .shared
+    var storage: ContextBuilderPromptStorage = .shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var selectedCount: Int {
