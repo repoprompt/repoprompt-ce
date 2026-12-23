@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import RepoPromptAIContracts
 import RepoPromptShared
 import XCTest
@@ -476,5 +478,59 @@ final class PresetJSONOnlyPersistenceTests: XCTestCase {
             workflowFileURL: blockedParent.appendingPathComponent("workflowPresets.json"),
             modelFileURL: blockedParent.appendingPathComponent("modelPresets.json")
         )
+    }
+
+    @MainActor
+    func testChatAndCopyPresetManagersTrackAllPresetsIndependentlyFromPersistenceError() throws {
+        let temp = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let blockedStore = try makeBlockedStore(in: temp)
+
+        let chatManager = ChatPresetManager(presetFileStore: blockedStore)
+        let chatPreset = ChatPreset(name: "Chat", mode: .chat)
+        chatManager.addPreset(chatPreset)
+        XCTAssertNotNil(chatManager.persistenceErrorMessage)
+        let chatAllPresetsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = chatManager.allPresets
+        } onChange: {
+            chatAllPresetsChanged.withLock { $0 += 1 }
+        }
+        chatManager.clearPersistenceError()
+        XCTAssertNil(chatManager.persistenceErrorMessage)
+        XCTAssertEqual(
+            chatAllPresetsChanged.withLock { $0 },
+            0,
+            "Clearing persistenceErrorMessage on ChatPresetManager must not invalidate allPresets observers"
+        )
+
+        let copyManager = CopyPresetManager(presetFileStore: blockedStore)
+        let copyPreset = CopyPreset(name: "Copy")
+        copyManager.addPreset(copyPreset)
+        XCTAssertNotNil(copyManager.persistenceErrorMessage)
+        let copyAllPresetsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = copyManager.allPresets
+        } onChange: {
+            copyAllPresetsChanged.withLock { $0 += 1 }
+        }
+        copyManager.clearPersistenceError()
+        XCTAssertNil(copyManager.persistenceErrorMessage)
+        XCTAssertEqual(
+            copyAllPresetsChanged.withLock { $0 },
+            0,
+            "Clearing persistenceErrorMessage on CopyPresetManager must not invalidate allPresets observers"
+        )
+
+        let parent = blockedStore.workflowFileURL.deletingLastPathComponent()
+        try FileManager.default.removeItem(at: parent)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        chatManager.addPreset(chatPreset)
+        XCTAssertTrue(chatManager.allPresets.contains { $0.id == chatPreset.id })
+        XCTAssertEqual(chatAllPresetsChanged.withLock { $0 }, 1)
+        XCTAssertEqual(copyAllPresetsChanged.withLock { $0 }, 0)
+        copyManager.addPreset(copyPreset)
+        XCTAssertTrue(copyManager.allPresets.contains { $0.id == copyPreset.id })
+        XCTAssertEqual(copyAllPresetsChanged.withLock { $0 }, 1)
     }
 }

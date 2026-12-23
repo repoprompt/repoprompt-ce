@@ -26,7 +26,7 @@ import SwiftUI
 /// ACLs (see MCP Tools) or RepoPrompt workspace operation approvals (see Workspace
 /// Approvals) — those remain separate Settings surfaces.
 struct AgentDirectProviderPermissionsView: View {
-    @ObservedObject var viewModel: AgentProviderPermissionsSettingsViewModel
+    let viewModel: AgentProviderPermissionsSettingsViewModel
     let availability: AgentModelCatalog.AvailabilityContext
     var onNavigate: ((SettingsTab) -> Void)?
 

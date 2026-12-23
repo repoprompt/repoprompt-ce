@@ -7,31 +7,33 @@
 
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 
 @MainActor
-final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
+@Observable
+final class AgentProviderPermissionsSettingsViewModel {
     /// Bumps on provider-native mutations or external secure-store changes so SwiftUI
     /// re-reads preference helpers, summaries, and controls snapshots.
-    @Published private(set) var revision: Int = 0
+    private(set) var revision: Int = 0
 
-    let defaults: UserDefaults
-    let bindingService: AgentModeProviderBindingService?
-    let securePermissions: AgentPermissionSecureStore?
-    let diagnostics: AgentPermissionStorageDiagnosticsViewModel
+    @ObservationIgnored let defaults: UserDefaults
+    @ObservationIgnored let bindingService: AgentModeProviderBindingService?
+    @ObservationIgnored let securePermissions: AgentPermissionSecureStore?
+    @ObservationIgnored let diagnostics: AgentPermissionStorageDiagnosticsViewModel
 
-    private let notificationCenter: NotificationCenter
-    private var cancellables: Set<AnyCancellable> = []
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private var cancellables: Set<AnyCancellable> = []
 
     /// Fired after each provider-native mutation. Production wiring calls
     /// `AgentModeViewModel.providerPreferenceDidChange(_:)` so active sessions refresh.
-    var onProviderPreferenceChanged: ((AgentProviderBindingID) -> Void)?
+    @ObservationIgnored var onProviderPreferenceChanged: ((AgentProviderBindingID) -> Void)?
     /// Specialised hook for Claude effort-level changes. When provided, setting the
     /// effort level delegates end-to-end to this closure so active Claude sessions pick
     /// up the new effort via the existing AgentModeViewModel scheduling path.
-    var onClaudeEffortLevelChanged: ((ClaudeCodeEffortLevel) -> Void)?
-    var claudeEffortLevelProvider: (() -> ClaudeCodeEffortLevel?)?
+    @ObservationIgnored var onClaudeEffortLevelChanged: ((ClaudeCodeEffortLevel) -> Void)?
+    @ObservationIgnored var claudeEffortLevelProvider: (() -> ClaudeCodeEffortLevel?)?
 
     init(
         defaults: UserDefaults = .standard,

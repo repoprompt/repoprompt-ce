@@ -138,7 +138,7 @@ struct AgentInputBar: View {
     @Binding var transcriptBottomClearance: CGFloat
 
     @FocusState var isFocused: Bool
-    @StateObject private var detachedRepromptStore = AgentRepromptUIStore()
+    @State private var detachedRepromptStore = AgentRepromptUIStore()
     @State private var providerSwitchBannerHeight: CGFloat = 0
     @State private var composerOnlyBottomInset: CGFloat = 0
     @State private var composerOnlyBottomClearance: CGFloat = 0

@@ -7,7 +7,7 @@ import SwiftUI
 
 struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
     @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject var modelCoordinator: AgentSelectedFilesModelCoordinator
+    let modelCoordinator: AgentSelectedFilesModelCoordinator
     let exportContext: AgentContextExportViewContext
     let renderSnapshot: AgentContextExportRenderSnapshot
     let isSwitchBlankingSelectedFiles: Bool

@@ -1,37 +1,39 @@
 import Foundation
+import Observation
 import RepoPromptSettingsCore
 import SwiftUI
 
 /// Manager for copy presets - handles both built-in and user-defined presets
 @MainActor
-class CopyPresetManager: ObservableObject {
+@Observable
+class CopyPresetManager {
     // MARK: - Singleton
 
     static let shared = CopyPresetManager()
 
-    // MARK: - Published Properties
+    // MARK: - Observed Properties
 
-    @Published private(set) var userPresets: [CopyPreset] = [] {
+    private(set) var userPresets: [CopyPreset] = [] {
         didSet {
             rebuildAllPresetsCache()
         }
     }
 
-    @Published private var presetVisibility: [UUID: Bool] = [:]
-    @Published private(set) var overrides: [UUID: CopyPresetOverrides] = [:] {
+    private var presetVisibility: [UUID: Bool] = [:]
+    private(set) var overrides: [UUID: CopyPresetOverrides] = [:] {
         didSet {
             rebuildAllPresetsCache()
         }
     }
 
-    @Published private(set) var persistenceErrorMessage: String?
+    private(set) var persistenceErrorMessage: String?
 
     // MARK: - Storage
 
-    private let presetFileStore: PresetFileStore
+    @ObservationIgnored private let presetFileStore: PresetFileStore
 
     /// All presets (built-in + user), with overrides applied to built-ins
-    @Published private(set) var allPresets: [CopyPreset] = []
+    private(set) var allPresets: [CopyPreset] = []
 
     // MARK: - Initialization
 

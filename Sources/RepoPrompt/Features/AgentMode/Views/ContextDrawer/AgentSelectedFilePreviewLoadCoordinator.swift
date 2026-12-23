@@ -1,20 +1,22 @@
 import Foundation
+import Observation
 import RepoPromptWorkspaceContext
 
 @MainActor
-final class AgentSelectedFilePreviewLoadCoordinator: ObservableObject {
-    @Published private(set) var activePreviewRowID: ResolvedPromptFileEntryID?
-    @Published private(set) var contentRevision = 0
-    @Published private(set) var previewText: String? {
+@Observable
+final class AgentSelectedFilePreviewLoadCoordinator {
+    private(set) var activePreviewRowID: ResolvedPromptFileEntryID?
+    private(set) var contentRevision = 0
+    private(set) var previewText: String? {
         didSet { contentRevision &+= 1 }
     }
 
-    @Published private(set) var isLoadingPreview = false {
+    private(set) var isLoadingPreview = false {
         didSet { contentRevision &+= 1 }
     }
 
-    private var activePreviewRow: AgentContextExportRow?
-    private var previewLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var activePreviewRow: AgentContextExportRow?
+    @ObservationIgnored private var previewLoadTask: Task<Void, Never>?
 
     deinit {
         previewLoadTask?.cancel()

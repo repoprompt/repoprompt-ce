@@ -2,7 +2,7 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct AgentRepromptSettingsEditor: View {
-    @ObservedObject var viewModel: AgentModelsSettingsViewModel
+    @Bindable var viewModel: AgentModelsSettingsViewModel
     @State private var showsGuidance = false
     private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 

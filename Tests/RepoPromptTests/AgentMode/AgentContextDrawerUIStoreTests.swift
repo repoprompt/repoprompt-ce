@@ -286,4 +286,208 @@ final class AgentContextDrawerUIStoreTests: XCTestCase {
             canRemove: true
         )
     }
+
+    func testAgentRepromptUIStoreTracksPropertiesIndependently() {
+        let store = AgentRepromptUIStore()
+        let tabID = UUID()
+        let presentationsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.presentations
+        } onChange: {
+            presentationsChanged.withLock { $0 += 1 }
+        }
+
+        store.requestComposerFocus(tabID: tabID)
+        store.rememberCancelledDraft(tabID: tabID, text: "draft")
+        store.draftPublications[tabID] = .init(operationID: UUID(), revision: 1)
+        store.recover(tabID: tabID, text: "recovered", originalDraft: "orig", reason: "test", currentDraft: "orig")
+        XCTAssertEqual(
+            presentationsChanged.withLock { $0 },
+            0,
+            "Unrelated reprompt store mutations must not invalidate presentations observers"
+        )
+
+        store.presentations[tabID] = .init(id: UUID(), sourceTabID: tabID, original: "orig", modelName: "model")
+        XCTAssertEqual(presentationsChanged.withLock { $0 }, 1)
+    }
+
+    func testAgentWorkflowStoreTracksPropertiesIndependentlyAndNotifiesCustomWorkflowListeners() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentWorkflowStoreObservableTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "AgentWorkflowStoreObservableTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AgentWorkflowStore(workflowsDirectoryURL: dir, userDefaults: defaults)
+        await store.waitForRefresh()
+
+        let featuredChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.featuredWorkflowIDs
+        } onChange: {
+            featuredChanged.withLock { $0 += 1 }
+        }
+
+        // Showing a non-featured built-in workflow mutates hiddenBuiltInIDs without touching featuredWorkflowIDs.
+        store.setBuiltInVisibility(.build, isVisible: true)
+        XCTAssertEqual(
+            featuredChanged.withLock { $0 },
+            0,
+            "Mutating hiddenBuiltInIDs without changing featuredWorkflowIDs must not invalidate featuredWorkflowIDs observers"
+        )
+
+        var listenerCalls = 0
+        let token = store.addCustomWorkflowsDidChangeListener {
+            listenerCalls += 1
+        }
+        let created = try store.createWorkflow(name: "Custom Flow")
+        XCTAssertEqual(listenerCalls, 1)
+
+        store.removeCustomWorkflowsDidChangeListener(token)
+        try store.deleteWorkflow(created)
+        XCTAssertEqual(listenerCalls, 1)
+    }
+
+    func testSelectedFilePreviewCoordinatorTracksRowIDIndependentlyFromPreviewContent() async throws {
+        let coordinator = AgentSelectedFilePreviewLoadCoordinator()
+        let row = makeRow(fileID: UUID(), rootID: UUID(), name: "Sample.swift", path: "Sources/Sample.swift", tokens: 12)
+
+        let gate = AsyncStream.makeStream(of: String?.self)
+        coordinator.openPreview(row: row) { _, _ in
+            var iterator = gate.stream.makeAsyncIterator()
+            return await iterator.next() ?? nil
+        }
+        XCTAssertEqual(coordinator.activePreviewRowID, row.id)
+        XCTAssertTrue(coordinator.isLoadingPreview)
+
+        let activeRowChanged = OSAllocatedUnfairLock(initialState: 0)
+        let previewTextChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = coordinator.activePreviewRowID
+        } onChange: {
+            activeRowChanged.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = coordinator.previewText
+        } onChange: {
+            previewTextChanged.withLock { $0 += 1 }
+        }
+
+        gate.continuation.yield("let value = 42")
+        gate.continuation.finish()
+        try await AsyncTestWait.waitUntil("selected file preview", timeout: 5) { !coordinator.isLoadingPreview }
+
+        XCTAssertFalse(coordinator.isLoadingPreview)
+        XCTAssertEqual(coordinator.previewText, "let value = 42")
+        XCTAssertEqual(
+            activeRowChanged.withLock { $0 },
+            0,
+            "Finishing a preview load for the active row must not invalidate activePreviewRowID observers"
+        )
+        XCTAssertEqual(previewTextChanged.withLock { $0 }, 1)
+    }
+}
+
+@MainActor
+final class AgentContextFileBrowseModelTests: XCTestCase {
+    func testSelectionAndRouteChangesInvalidateRowsWithoutChangingHierarchy() async throws {
+        let (model, root, file) = try await makeBrowser()
+        defer { model.end() }
+        let rows = model.rows
+        let fileChanged = observe { _ = model.fileStatus(for: file) }
+        let folderChanged = observe { _ = model.containerDisplayMembership(for: root) }
+        let tokensChanged = observe { _ = model.tokenEstimate(for: root) }
+
+        model.updateAuthoritativeSelection(.init(selectedPaths: [file.standardizedFullPath]), exportRows: [])
+        XCTAssertEqual(model.rows, rows)
+        XCTAssertTrue(fileChanged())
+        XCTAssertTrue(folderChanged())
+        XCTAssertFalse(tokensChanged())
+        XCTAssertEqual(model.fileStatus(for: file).heldMode, .full)
+        XCTAssertEqual(model.containerDisplayMembership(for: root), .all)
+
+        let eligibilityChanged = observe { _ = model.fileStatus(for: file) }
+        model.updateMutationRouteProof(nil)
+        XCTAssertTrue(eligibilityChanged())
+        XCTAssertEqual(model.fileStatus(for: file).toggleEligibility, .disabled(.routeUnavailable))
+    }
+
+    func testCollapsedContainerObservesStartAndCompletionOfMutation() async throws {
+        let (model, root, _) = try await makeBrowser()
+        defer { model.end() }
+        model.toggleExpansion(root)
+        let rows = model.rows
+        let started = observe { _ = model.containerStatus(for: root) }
+        XCTAssertTrue(model.toggleContainer(root))
+        XCTAssertTrue(started())
+        XCTAssertEqual(model.containerStatus(for: root)?.isInFlight, true)
+        let finished = observe { _ = model.containerStatus(for: root) }
+        try await AsyncTestWait.waitUntil("collapsed folder mutation") { model.pendingMutationIdentities.isEmpty }
+        XCTAssertTrue(finished())
+        XCTAssertEqual(model.containerStatus(for: root)?.isInFlight, false)
+        XCTAssertEqual(model.containerDisplayMembership(for: root), .all)
+        XCTAssertEqual(model.rows, rows)
+    }
+
+    func testFileAndContainerObserveEstimateLoadingAndCompletionWithoutSelectionChanges() async throws {
+        let (model, root, file) = try await makeBrowser()
+        defer { model.end() }
+        let node = AgentContextFileBrowseNodeID.file(file.id)
+        let statusChanged = observe { _ = model.containerStatus(for: root) }
+        let fileStarted = observe { _ = model.tokenEstimate(for: node) }
+        let rootStarted = observe { _ = model.tokenEstimate(for: root) }
+        model.rowBecameVisible(node)
+        XCTAssertEqual(model.tokenEstimate(for: node), .loading)
+        XCTAssertEqual(model.tokenEstimate(for: root), .loading)
+        XCTAssertTrue(fileStarted())
+        XCTAssertTrue(rootStarted())
+
+        let fileFinished = observe { _ = model.tokenEstimate(for: node) }
+        let rootFinished = observe { _ = model.tokenEstimate(for: root) }
+        try await AsyncTestWait.waitUntil("visible file estimate") { model.tokenEstimate(for: node) != .loading }
+        XCTAssertTrue(fileFinished())
+        XCTAssertTrue(rootFinished())
+        XCTAssertFalse(statusChanged())
+        guard case let .known(count) = model.tokenEstimate(for: node) else { return XCTFail("Expected a file estimate") }
+        XCTAssertGreaterThan(count, 0)
+        XCTAssertEqual(model.tokenEstimate(for: root), .known(count))
+    }
+
+    private func observe(_ read: () -> Void) -> () -> Bool {
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking(read) {
+            changed.withLock { $0 = true }
+        }
+        return { changed.withLock { $0 } }
+    }
+
+    private func makeBrowser() async throws -> (AgentContextFileBrowseModel, AgentContextFileBrowseNodeID, AgentContextFileBrowseFile) {
+        let directory = try makeTestDirectory()
+        try "let value = 42".write(to: directory.appendingPathComponent("File.swift"), atomically: true, encoding: .utf8)
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let root = try await store.loadRoot(path: directory.path)
+        let identity = WorkspaceSelectionIdentity(workspaceID: UUID(), tabID: UUID())
+        let model = AgentContextFileBrowseModel(
+            service: AgentContextFileBrowseService(store: store),
+            estimator: AgentContextFileSizeEstimator()
+        ) { paths, _, identity, _ in
+            .init(identity: identity, before: StoredSelection(), after: StoredSelection(selectedPaths: paths), revision: 1)
+        }
+        model.updateMutationRouteProof(.init(identity: identity, lookupContext: .visibleWorkspace))
+        await model.begin(
+            target: .init(identity: identity, expectedSelection: StoredSelection()),
+            lookupContext: .visibleWorkspace, exportRows: [], codeMapsGloballyDisabled: false
+        )
+        let node = AgentContextFileBrowseNodeID.root(root.id)
+        model.toggleExpansion(node)
+        try await AsyncTestWait.waitUntil("root hierarchy") { model.containerStatus(for: node) != nil }
+        let file = try XCTUnwrap(model.rows.compactMap { row -> AgentContextFileBrowseFile? in
+            guard case let .file(file, _) = row else { return nil }
+            return file
+        }.first)
+        return (model, node, file)
+    }
 }

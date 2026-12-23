@@ -5,7 +5,7 @@ import SwiftUI
 
 struct CopyPresetsSettingsView: View {
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var presetManager = CopyPresetManager.shared
+    private let presetManager = CopyPresetManager.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// When hosted inside the unified Workflow Presets surface, the inner
@@ -510,7 +510,7 @@ private struct CopyPresetEditView: View {
     }
 
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var presetManager = CopyPresetManager.shared
+    private let presetManager = CopyPresetManager.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     let preset: CopyPreset?

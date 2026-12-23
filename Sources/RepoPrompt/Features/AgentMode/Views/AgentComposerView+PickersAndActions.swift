@@ -1130,9 +1130,7 @@ extension AgentComposerView {
     func loadDraftFromSession(for tabID: UUID) {
         isSyncingDraftFromSession = true
         let snapshot = actions.loadDraft(tabID)
-        if let update = repromptStore.draftUpdate, update.tabID == tabID {
-            acknowledgedRepromptPublicationsByTab[tabID] = update.identity
-        }
+        acknowledgedRepromptPublicationsByTab[tabID] = repromptStore.draftPublications[tabID]
         acknowledgedDraftRestorationSequenceByTab[tabID] = snapshot.restorationSequence
         setLocalInputText(
             snapshot.text,

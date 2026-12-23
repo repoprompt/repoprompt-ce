@@ -7,21 +7,23 @@
 
 import Combine
 import Foundation
+import Observation
 import RepoPromptAIContracts
 
 @MainActor
-final class AgentSubagentPermissionsSettingsViewModel: ObservableObject {
-    @Published private(set) var globalPolicy: AgentSubagentPermissionPolicy
-    @Published private(set) var providerPermissionLevelsByID: [AgentProviderBindingID: AgentProviderPermissionLevelID]
+@Observable
+final class AgentSubagentPermissionsSettingsViewModel {
+    private(set) var globalPolicy: AgentSubagentPermissionPolicy
+    private(set) var providerPermissionLevelsByID: [AgentProviderBindingID: AgentProviderPermissionLevelID]
     /// Bumps when policy or diagnostics are re-read so SwiftUI refreshes derived previews.
-    @Published private(set) var revision: Int = 0
+    private(set) var revision: Int = 0
 
-    let defaults: UserDefaults
-    let securePermissions: AgentPermissionSecureStore?
-    let diagnostics: AgentPermissionStorageDiagnosticsViewModel
+    @ObservationIgnored let defaults: UserDefaults
+    @ObservationIgnored let securePermissions: AgentPermissionSecureStore?
+    @ObservationIgnored let diagnostics: AgentPermissionStorageDiagnosticsViewModel
 
-    private let notificationCenter: NotificationCenter
-    private var cancellables: Set<AnyCancellable> = []
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private var cancellables: Set<AnyCancellable> = []
 
     init(
         defaults: UserDefaults = .standard,

@@ -79,7 +79,7 @@ struct AgentContextSelectedFilesContent: View {
     let onClear: (AgentContextExportModel) -> Void
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
-    @StateObject private var previewCoordinator = AgentSelectedFilePreviewLoadCoordinator()
+    @State private var previewCoordinator = AgentSelectedFilePreviewLoadCoordinator()
     @State private var activeTab: AgentSelectedFilesTab = .files
 
     private var rows: [AgentContextExportRow] {

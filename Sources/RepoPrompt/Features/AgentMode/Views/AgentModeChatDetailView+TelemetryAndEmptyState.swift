@@ -897,7 +897,7 @@ extension AgentModeChatDetailView {
 private struct AgentEmptyStateWorkflowsObserverView: View {
     let agentModeVM: AgentModeViewModel
     let statusPillsUI: AgentStatusPillsUIStore
-    @ObservedObject private var workflowStore = AgentWorkflowStore.shared
+    private let workflowStore = AgentWorkflowStore.shared
     let currentTabID: UUID?
     let onSelect: (AgentEmptyStateWorkflowItem, Bool) -> Void
     let editAction: () -> Void
