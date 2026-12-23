@@ -3,10 +3,10 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct OpenAIDecisionsRouterServiceSettingsCard: View {
-    @ObservedObject var expansionState: RouterOpenAIServiceExpansionState
+    let expansionState: RouterOpenAIServiceExpansionState
     let viewModel: RouterSettingsViewModel
     let viewState: RouterSettingsViewState
-    @ObservedObject var secretDraftState: RouterSecretDraftState
+    let secretDraftState: RouterSecretDraftState
     let row: RouterSettingsViewModel.ServiceRow
     let usageLabels: [String]
     let configurationInputAnchorID: String
@@ -33,9 +33,9 @@ struct OpenAIDecisionsRouterServiceSettingsCard: View {
 }
 
 struct RouterServiceSettingsCard: View {
-    @ObservedObject var viewModel: RouterSettingsViewModel
-    @ObservedObject var viewState: RouterSettingsViewState
-    @ObservedObject var secretDraftState: RouterSecretDraftState
+    let viewModel: RouterSettingsViewModel
+    let viewState: RouterSettingsViewState
+    let secretDraftState: RouterSecretDraftState
     let isExpanded: Bool
     let row: RouterSettingsViewModel.ServiceRow
     let usageLabels: [String]

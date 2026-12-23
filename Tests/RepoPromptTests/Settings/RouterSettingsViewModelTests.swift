@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -160,12 +161,57 @@ final class RouterSettingsViewModelTests: XCTestCase {
         await fulfillment(of: [changedProvidersRefresh], timeout: 1)
     }
 
+    @MainActor
+    private final class InvalidationObservation {
+        private var track: (@MainActor () -> Void)?
+        private var onChange: (@MainActor () -> Void)?
+
+        init(_ track: @escaping @MainActor () -> Void, onChange: @escaping @MainActor () -> Void) {
+            self.track = track
+            self.onChange = onChange
+            arm()
+        }
+
+        func cancel() {
+            track = nil
+            onChange = nil
+        }
+
+        private func arm() {
+            guard let track else { return }
+            withObservationTracking {
+                track()
+            } onChange: { [weak self] in
+                // All writes are on the main actor. Re-arm before the next synchronous edit.
+                MainActor.assumeIsolated {
+                    self?.onChange?()
+                    self?.arm()
+                }
+            }
+        }
+    }
+
+    func testCancellingObservationReleasesDraftWithoutAnotherEdit() {
+        weak var observedDraft: RouterSecretDraftState?
+        let observation: InvalidationObservation
+        do {
+            let draft = RouterSecretDraftState()
+            observedDraft = draft
+            observation = InvalidationObservation({ _ = draft.value }) {
+                XCTFail("No draft changes expected")
+            }
+        }
+
+        observation.cancel()
+        XCTAssertNil(observedDraft)
+    }
+
     func testRuntimePublicationsForwardOnlyChangedSnapshots() async throws {
         let controller = StreamingSettingsController(initial: .ready(generation: 1, policyVersion: "v1"))
         let fixture = try makeFixture(settingsController: controller)
         var forwardedChanges = 0
         var nextPublicationExpectation: XCTestExpectation?
-        let observation = fixture.viewModel.objectWillChange.sink {
+        let observation = InvalidationObservation({ _ = fixture.viewModel.readiness }) {
             forwardedChanges += 1
             nextPublicationExpectation?.fulfill()
             nextPublicationExpectation = nil
@@ -458,9 +504,15 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let callCount = await controller.callCount()
         XCTAssertEqual(callCount, 1)
         XCTAssertTrue(fixture.viewModel.isPerformingBackendOperation)
+        var operationChanges = 0
+        let observation = InvalidationObservation({ _ = fixture.viewModel.isPerformingBackendOperation }) {
+            operationChanges += 1
+        }
         await controller.complete()
         let oldResult = await old.value
+        observation.cancel()
         XCTAssertFalse(oldResult)
+        XCTAssertEqual(operationChanges, 1)
         XCTAssertFalse(fixture.viewModel.isPerformingBackendOperation)
         XCTAssertEqual(fixture.viewModel.backendOperationFeedback(for: .jev), .idle)
 
@@ -486,9 +538,13 @@ final class RouterSettingsViewModelTests: XCTestCase {
         var editedDraftNotifications = 0
         var siblingDraftNotifications = 0
         let observers = [
-            state.objectWillChange.sink { parentNotifications += 1 },
-            editedDraft.objectWillChange.sink { editedDraftNotifications += 1 },
-            siblingDraft.objectWillChange.sink { siblingDraftNotifications += 1 }
+            InvalidationObservation({
+                _ = state.isServiceExpanded(.jev)
+                _ = state.expandedDisclosureIDs
+                _ = state.configureRequest
+            }) { parentNotifications += 1 },
+            InvalidationObservation({ _ = editedDraft.value }) { editedDraftNotifications += 1 },
+            InvalidationObservation({ _ = siblingDraft.value }) { siblingDraftNotifications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -602,10 +658,16 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let state = RouterSettingsViewState()
         var sharedStatePublications = 0
         var openAIExpansionPublications = 0
-        let sharedStateObservation = state.objectWillChange.sink {
+        let sharedStateObservation = InvalidationObservation({
+            _ = state.isServiceExpanded(.jev)
+            _ = state.expandedDisclosureIDs
+            _ = state.configureRequest
+        }) {
             sharedStatePublications += 1
         }
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = InvalidationObservation({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer {
@@ -634,10 +696,16 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let state = RouterSettingsViewState()
         var sharedStatePublications = 0
         var openAIExpansionPublications = 0
-        let sharedStateObservation = state.objectWillChange.sink {
+        let sharedStateObservation = InvalidationObservation({
+            _ = state.isServiceExpanded(.jev)
+            _ = state.expandedDisclosureIDs
+            _ = state.configureRequest
+        }) {
             sharedStatePublications += 1
         }
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = InvalidationObservation({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer {
@@ -659,7 +727,9 @@ final class RouterSettingsViewModelTests: XCTestCase {
         state.setSecretDraft("openai-key", for: .openAIDecisions)
         let draft = state.secretDraftSnapshot(for: .openAIDecisions)
         var openAIExpansionPublications = 0
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = InvalidationObservation({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer { openAIExpansionObservation.cancel() }
