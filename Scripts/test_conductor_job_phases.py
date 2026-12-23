@@ -88,6 +88,18 @@ class OutputObservationTests(unittest.TestCase):
         self.assertEqual(job.build_reported_seconds, 90.5)
         self.assertEqual(job.build_complete_count, 2)
 
+    def test_swift_build_seconds_and_product_forms(self) -> None:
+        job = make_job()
+        job.observe_output_timing("Build complete! (195.92 sec)\n", at=200.0)
+        self.assertEqual(job.build_reported_seconds, 195.92)
+        job.observe_output_timing("\x1b[1mBuild of product 'RepoPrompt' complete!\x1b[0m (3.15s)\n", at=204.0)
+        self.assertEqual(job.build_reported_seconds, 3.15)
+        job.observe_output_timing("Build of product 'RepoPrompt' complete!\n", at=205.0)
+        job.observe_output_timing("warning: Build complete! (99s)\n", at=206.0)
+        self.assertEqual(job.phase_marks["buildCompleted"], 205.0)
+        self.assertIsNone(job.build_reported_seconds)
+        self.assertEqual(job.build_complete_count, 3)
+
     def test_swift_testing_start_counts_as_first_test(self) -> None:
         job = make_job()
         job.observe_output_timing("◇ Test run started.\n", at=7.0)
