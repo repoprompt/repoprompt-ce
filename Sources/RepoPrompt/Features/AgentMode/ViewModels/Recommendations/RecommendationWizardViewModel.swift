@@ -134,7 +134,7 @@ final class RecommendationWizardViewModel {
 
     /// Forces provider-sensitive recommendations back into the wizard after the provider filter changes.
     /// Example: the current Oracle may still be a viable model, but Apply should reset it to the filtered recommendation.
-    @ObservationIgnored private var shouldReapplyProviderSensitiveRecommendations = false
+    private var shouldReapplyProviderSensitiveRecommendations = false
 
     // MARK: - Dependencies
 

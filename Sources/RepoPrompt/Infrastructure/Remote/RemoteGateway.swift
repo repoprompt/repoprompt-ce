@@ -217,19 +217,24 @@ final class RemoteGatewayController: NSObject {
 
     var defaultAuthority: RemoteAuthorityLevel {
         get {
-            RemoteAuthorityLevel(
+            access(keyPath: \.defaultAuthority)
+            return RemoteAuthorityLevel(
                 rawValue: defaults.integer(forKey: Self.defaultAuthorityKey)
             ) ?? .observe
         }
         set {
-            if newValue < defaultAuthority {
+            let previous = defaultAuthority
+            if newValue < previous {
                 commandGeneration &+= 1
             }
             if !RemoteAuthorizationState(defaultLevel: newValue).allows(.control) {
                 retainControlServices(for: [])
                 workspaceVoice.invalidate()
             }
-            defaults.set(newValue.rawValue, forKey: Self.defaultAuthorityKey)
+            guard newValue != previous else { return }
+            withMutation(keyPath: \.defaultAuthority) {
+                defaults.set(newValue.rawValue, forKey: Self.defaultAuthorityKey)
+            }
         }
     }
 

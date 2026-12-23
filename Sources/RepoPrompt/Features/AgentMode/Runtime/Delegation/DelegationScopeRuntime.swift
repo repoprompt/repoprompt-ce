@@ -705,9 +705,10 @@ final class DelegationScopeRuntime {
 
     /// Pending cards for one tab, shown only while the tab is still bound to the requesting session.
     func pendingRequests(forTab tabID: UUID, sessionID: UUID?) -> [DelegationScopeRequest] {
-        _ = requests
         guard let sessionID else { return [] }
-        return requestOrder.compactMap { requests[$0] }.filter {
+        // Read the collection even when the ordering index has no entries yet.
+        let pending = requests
+        return requestOrder.compactMap { pending[$0] }.filter {
             $0.requesterTabID == tabID && $0.requesterSessionID == sessionID && $0.state == .pending
         }
     }

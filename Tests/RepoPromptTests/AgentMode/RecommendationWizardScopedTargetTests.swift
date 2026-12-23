@@ -1,5 +1,6 @@
 import Combine
 import Observation
+import os
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
@@ -53,7 +54,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         let wizards = managers.enumerated().map { index, manager in
             RecommendationWizardViewModel(engine: engine, settingsStore: store, workspaceManager: manager, windowID: index)
         }
-        var observations = Set<AnyCancellable>()
+        var observations: [RecommendationObservation] = []
         defer { withExtendedLifetime((managers, wizards, observations)) {} }
 
         let matching = expectation(description: "Workspace fallback refreshed its wizard")
@@ -61,11 +62,11 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         unexpected.isInverted = true
         var refreshed: [Int] = []
         for (index, wizard) in wizards.enumerated() {
-            observeRecommendationsChanges(on: wizard) {
+            observations.append(RecommendationObservation(on: wizard) {
                 refreshed.append(index)
                 if index == 0 { matching.fulfill() }
                 if refreshed.count == 2 { unexpected.fulfill() }
-            }.store(in: &observations)
+            })
         }
 
         let prompt = managers[0].promptViewModel
@@ -83,9 +84,9 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         global.expectedFulfillmentCount = wizards.count
         var globalRecipients = Set<Int>()
         for (index, wizard) in wizards.enumerated() {
-            observeRecommendationsChanges(on: wizard) {
+            observations.append(RecommendationObservation(on: wizard) {
                 if globalRecipients.insert(index).inserted { global.fulfill() }
-            }.store(in: &observations)
+            })
         }
         store.setGlobalAgentModelsProfile(
             AgentModelsSettingsProfile(planningModelRaw: AIModel.claude4Sonnet.rawValue),
@@ -119,7 +120,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
             let unexpected = expectation(description: "No extra refresh: \(description)")
             unexpected.isInverted = true
             var observed = 0
-            let observation = observeRecommendationsChanges(on: wizard) {
+            let observation = RecommendationObservation(on: wizard) {
                 observed += 1
                 if observed <= expectedCount {
                     expected.fulfill()
@@ -267,7 +268,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
             unexpected?.isInverted = true
             var observed = Set<Int>()
             let subscriptions = wizards.enumerated().map { index, wizard in
-                observeRecommendationsChanges(on: wizard) {
+                RecommendationObservation(on: wizard) {
                     guard observed.insert(index).inserted else { return }
                     if recipients.contains(index) {
                         matching.fulfill()
@@ -676,70 +677,89 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         return manager
     }
 
-    private func observeRecommendationsChanges(
-        on wizard: RecommendationWizardViewModel,
-        onChange: @escaping @MainActor () -> Void
-    ) -> AnyCancellable {
-        final class ObservationState: @unchecked Sendable {
-            var active = true
+    @MainActor
+    private final class RecommendationObservation {
+        private weak var wizard: RecommendationWizardViewModel?
+        private var onChange: (@MainActor () -> Void)?
+
+        init(on wizard: RecommendationWizardViewModel, onChange: @escaping @MainActor () -> Void) {
+            self.wizard = wizard
+            self.onChange = onChange
+            arm()
         }
-        let state = ObservationState()
-        func arm() {
-            guard state.active else { return }
+
+        func cancel() {
+            wizard = nil
+            onChange = nil
+        }
+
+        private func arm() {
+            guard let wizard else { return }
             withObservationTracking {
                 _ = wizard.recommendations
-            } onChange: {
+            } onChange: { [weak self] in
                 MainActor.assumeIsolated {
-                    guard state.active else { return }
-                    onChange()
-                    arm()
+                    self?.onChange?()
+                    self?.arm()
                 }
             }
         }
-        arm()
-        return AnyCancellable { state.active = false }
     }
 
-    func testMigratedWizardsDelegationAndRemoteStoresIsolateObservation() throws {
+    func testWizardObservationDoesNotKeepTheWindowModelAlive() throws {
+        let fixture = try makeFixture()
+        weak var observed: RecommendationWizardViewModel?
+        let observation: RecommendationObservation
+        do {
+            let wizard = RecommendationWizardViewModel(
+                engine: fixture.engine, settingsStore: fixture.store, workspaceManager: nil
+            )
+            observed = wizard
+            observation = RecommendationObservation(on: wizard) {
+                XCTFail("Unexpected recommendation edit")
+            }
+        }
+        defer { observation.cancel() }
+        XCTAssertNil(observed)
+    }
+
+    func testOnboardingForwardsConnectionAndErrorChangesWithoutInvalidatingTheStep() async throws {
         let (_, engine, api) = try makeFixture()
+        defer { withExtendedLifetime(api) {} }
+        api.isCodexConnected = false
+        api.codexError = nil
         let onboarding = AgentOnboardingWizardViewModel(engine: engine, apiSettingsViewModel: api)
-        var stepInvalidations = 0
+        let stepChanged = OSAllocatedUnfairLock(initialState: false)
         withObservationTracking {
             _ = onboarding.currentStepIndex
         } onChange: {
-            stepInvalidations += 1
+            stepChanged.withLock { $0 = true }
         }
+
+        let connection = expectation(description: "The row observes a connection change from Settings")
+        withObservationTracking {
+            XCTAssertFalse(onboarding.codexConnected)
+        } onChange: {
+            connection.fulfill()
+        }
+        api.isCodexConnected = true
+        await fulfillment(of: [connection], timeout: 3)
+        XCTAssertTrue(onboarding.codexConnected)
+
+        let error = expectation(description: "A credential error changes without a connection transition")
+        withObservationTracking {
+            XCTAssertNil(onboarding.codexError)
+        } onChange: {
+            error.fulfill()
+        }
+        api.codexError = "Sign in again"
+        await fulfillment(of: [error], timeout: 3)
+        XCTAssertEqual(onboarding.codexError, "Sign in again")
+        XCTAssertTrue(onboarding.codexConnected)
+
         onboarding.isLoadingClaudeCode = true
-        XCTAssertEqual(stepInvalidations, 0)
-        onboarding.currentStepIndex = 1
-        XCTAssertEqual(stepInvalidations, 1)
-
-        let delegation = DelegationScopeRuntime(persistenceMode: .ephemeral)
-        var requestsInvalidations = 0
-        withObservationTracking {
-            _ = delegation.pendingRequests(forTab: UUID(), sessionID: UUID())
-        } onChange: {
-            requestsInvalidations += 1
-        }
-        XCTAssertEqual(requestsInvalidations, 0)
-
-        let suiteName = "RemoteObservationIsolation.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defaults.removePersistentDomain(forName: suiteName)
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let availability = RemoteAvailabilityController(
-            defaults: defaults,
-            updateRegistration: { _ in },
-            statusProvider: { .notRegistered }
-        )
-        var loginInvalidations = 0
-        withObservationTracking {
-            _ = availability.launchAtLoginEnabled
-        } onChange: {
-            loginInvalidations += 1
-        }
-        availability.setLaunchAtLogin(true)
-        XCTAssertEqual(loginInvalidations, 1)
+        XCTAssertFalse(stepChanged.withLock { $0 })
+        onboarding.nextStep()
+        XCTAssertTrue(stepChanged.withLock { $0 })
     }
 }

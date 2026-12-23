@@ -132,26 +132,24 @@ final class AgentOnboardingWizardViewModel {
     // MARK: - Subscriptions
 
     private func setupSubscriptions() {
-        // React to provider connection changes
-        if let api = apiSettingsViewModel {
-            Publishers.MergeMany(
-                api.$isClaudeCodeConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isCodexConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isOpenCodeConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isCursorConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isGrokBuildConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isAntigravityConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isAntigravityRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
-                api.$isTestingAntigravity.map { _ in () }.eraseToAnyPublisher(),
-                api.$antigravityError.map { _ in () }.eraseToAnyPublisher(),
-                api.$isOpenAIKeyValid.map { _ in () }.eraseToAnyPublisher()
-            )
-            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.refreshProviderStatus()
-            }
-            .store(in: &cancellables)
+        guard let api = apiSettingsViewModel else { return }
+        /// The initial snapshot was read during setup. Ignore each publisher's initial replay.
+        func changes(_ source: Published<some Equatable>.Publisher) -> AnyPublisher<Void, Never> {
+            source.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher()
         }
+        Publishers.MergeMany([
+            changes(api.$isClaudeCodeConnected), changes(api.$claudeCodeError),
+            changes(api.$isCodexConnected), changes(api.$codexError),
+            changes(api.$isOpenCodeConnected), changes(api.$openCodeError),
+            changes(api.$isCursorConnected), changes(api.$cursorError),
+            changes(api.$isGrokBuildConnected), changes(api.$grokBuildError),
+            changes(api.$isAntigravityConnected), changes(api.$isAntigravityRuntimeInstalled),
+            changes(api.$isTestingAntigravity), changes(api.$antigravityError),
+            changes(api.$isOpenAIKeyValid)
+        ])
+        .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
+        .sink { [weak self] _ in self?.refreshProviderStatus() }
+        .store(in: &cancellables)
     }
 
     // MARK: - Refresh
@@ -210,42 +208,49 @@ final class AgentOnboardingWizardViewModel {
 
     // MARK: - Inline Provider Testing
 
+    /// The rows read live CLI state from API settings. Its Combine changes are forwarded
+    /// through the same refresh as the provider snapshot, including error-only changes.
+    private var inlineProviderSettings: APISettingsViewModel? {
+        _ = providerStatus
+        return apiSettingsViewModel
+    }
+
     var claudeCodeConnected: Bool {
-        apiSettingsViewModel?.isClaudeCodeConnected ?? false
+        inlineProviderSettings?.isClaudeCodeConnected ?? false
     }
 
     var codexConnected: Bool {
-        apiSettingsViewModel?.isCodexConnected ?? false
+        inlineProviderSettings?.isCodexConnected ?? false
     }
 
     var openCodeConnected: Bool {
-        apiSettingsViewModel?.isOpenCodeConnected ?? false
+        inlineProviderSettings?.isOpenCodeConnected ?? false
     }
 
     var cursorConnected: Bool {
-        apiSettingsViewModel?.isCursorConnected ?? false
+        inlineProviderSettings?.isCursorConnected ?? false
     }
 
     var grokBuildConnected: Bool {
-        apiSettingsViewModel?.isGrokBuildConnected ?? false
+        inlineProviderSettings?.isGrokBuildConnected ?? false
     }
 
     var antigravityConnected: Bool {
-        apiSettingsViewModel?.isAntigravityConnected ?? false
+        inlineProviderSettings?.isAntigravityConnected ?? false
     }
 
     var antigravitySetupHint: String {
-        apiSettingsViewModel?.isAntigravityRuntimeInstalled == true
+        inlineProviderSettings?.isAntigravityRuntimeInstalled == true
             ? "Installed · check Google sign-in"
             : "Install and sign in with agy"
     }
 
     var isTestingAntigravity: Bool {
-        apiSettingsViewModel?.isTestingAntigravity ?? false
+        inlineProviderSettings?.isTestingAntigravity ?? false
     }
 
     var antigravityError: String? {
-        apiSettingsViewModel?.antigravityError
+        inlineProviderSettings?.antigravityError
     }
 
     func testAntigravity() {
@@ -256,23 +261,23 @@ final class AgentOnboardingWizardViewModel {
     }
 
     var claudeCodeError: String? {
-        apiSettingsViewModel?.claudeCodeError
+        inlineProviderSettings?.claudeCodeError
     }
 
     var codexError: String? {
-        apiSettingsViewModel?.codexError
+        inlineProviderSettings?.codexError
     }
 
     var openCodeError: String? {
-        apiSettingsViewModel?.openCodeError
+        inlineProviderSettings?.openCodeError
     }
 
     var cursorError: String? {
-        apiSettingsViewModel?.cursorError
+        inlineProviderSettings?.cursorError
     }
 
     var grokBuildError: String? {
-        apiSettingsViewModel?.grokBuildError
+        inlineProviderSettings?.grokBuildError
     }
 
     func testClaudeCode() {

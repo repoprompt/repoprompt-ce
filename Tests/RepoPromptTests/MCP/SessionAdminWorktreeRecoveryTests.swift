@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -1837,6 +1839,49 @@ private actor DiscoveryHold {
 
 @MainActor
 final class DelegationScopeEndingTests: XCTestCase {
+    func testApprovalCardsTrackFirstRequestAndScopeProjectionsFollowGrantAndRevocation() throws {
+        let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, windows: { [] }, notifyCatalogChanged: { _ in })
+        runtime.isGlobalAutoApproveEnabled = { false }
+        defer { runtime.freezeForTermination() }
+        let tab = UUID()
+        let session = UUID()
+        let inserted = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(runtime.pendingRequests(forTab: tab, sessionID: session).isEmpty)
+        } onChange: {
+            inserted.withLock { $0 = true }
+        }
+        let request = try runtime.requestScope(
+            requesterSessionID: session, requesterTabID: tab, kind: .session(targetSessionID: UUID()),
+            capabilities: [.observe], guardrails: .init(), reason: nil, idempotencyKey: nil
+        ).get()
+        XCTAssertTrue(inserted.withLock { $0 })
+        XCTAssertEqual(runtime.pendingRequests(forTab: tab, sessionID: session).map(\.id), [request.id])
+        XCTAssertTrue(runtime.pendingRequests(forTab: tab, sessionID: UUID()).isEmpty)
+
+        let activated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(runtime.allLiveScopes().isEmpty)
+        } onChange: {
+            activated.withLock { $0 = true }
+        }
+        let granted = try runtime.approve(requestID: request.id).get()
+        XCTAssertTrue(activated.withLock { $0 })
+        XCTAssertEqual(runtime.allLiveScopes().map(\.id), [granted.id])
+        XCTAssertTrue(runtime.pendingRequests(forTab: tab, sessionID: session).isEmpty)
+
+        let ended = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(runtime.recentScopeEndings.isEmpty)
+        } onChange: {
+            ended.withLock { $0 = true }
+        }
+        _ = runtime.revoke(scopeID: granted.id)
+        XCTAssertTrue(ended.withLock { $0 })
+        XCTAssertTrue(runtime.allLiveScopes().isEmpty)
+        XCTAssertEqual(runtime.recentScopeEndings.map(\.id), [granted.id])
+    }
+
     func testEndingsRetainReasonTimeAndOwnerAcrossRestart() async throws {
         for reason: OverseerScopeEnding.Reason in [.userRevoked, .granteeReleased, .sessionDeleted, .expired] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
