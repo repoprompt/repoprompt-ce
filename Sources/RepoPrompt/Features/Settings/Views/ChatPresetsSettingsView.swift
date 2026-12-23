@@ -6,7 +6,7 @@ import SwiftUI
 
 struct ChatPresetsSettingsView: View {
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var presetManager = ChatPresetManager.shared
+    private let presetManager = ChatPresetManager.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// When hosted inside the unified Workflow Presets surface, the inner
@@ -624,7 +624,7 @@ private struct ChatPresetEditView: View {
     }
 
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var presetManager = ChatPresetManager.shared
+    private let presetManager = ChatPresetManager.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     let preset: ChatPreset?

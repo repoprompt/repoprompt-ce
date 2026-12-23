@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import RepoPromptDesignSystem
 import SwiftUI
 
@@ -9,25 +9,37 @@ import SwiftUI
 final class TipHistoryDownloadNoticeController {
     typealias SetPanelVisible = @MainActor (Bool) -> Void
 
+    private let store: TipHistoryStore
+    private let makePanel: @MainActor (TipHistoryStore) -> SetPanelVisible
     private var setPanelVisible: SetPanelVisible?
-    private var subscription: AnyCancellable?
+    private var lastVisible: Bool?
 
     convenience init(store: TipHistoryStore) {
         self.init(store: store, makePanel: Self.makePanel)
     }
 
     init(store: TipHistoryStore, makePanel: @escaping @MainActor (TipHistoryStore) -> SetPanelVisible) {
-        // @Published sends in willSet. Read the committed values on the next main
-        // queue turn so the first hosting view sees the requested confirmation.
-        subscription = store.$downloadState.combineLatest(store.$confirmationEntry)
-            .receive(on: DispatchQueue.main)
-            .map { _ in store.downloadState != .idle || store.confirmationEntry != nil }
-            .removeDuplicates()
-            .sink { [weak self] visible in
-                guard let self else { return }
-                if visible, setPanelVisible == nil { setPanelVisible = makePanel(store) }
-                setPanelVisible?(visible)
+        self.store = store
+        self.makePanel = makePanel
+        // Read committed values on the next main queue turn so the first hosting
+        // view sees the requested confirmation and init never builds the panel eagerly.
+        DispatchQueue.main.async { [weak self] in
+            self?.observeVisibility()
+        }
+    }
+
+    private func observeVisibility() {
+        let visible = withObservationTracking {
+            store.downloadState != .idle || store.confirmationEntry != nil
+        } onChange: { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                self?.observeVisibility()
             }
+        }
+        guard visible != lastVisible else { return }
+        lastVisible = visible
+        if visible, setPanelVisible == nil { setPanelVisible = makePanel(store) }
+        setPanelVisible?(visible)
     }
 
     /// Keep the cold SwiftUI graph off the launch path. The returned closure
@@ -50,7 +62,7 @@ final class TipHistoryDownloadNoticeController {
 }
 
 private struct TipHistoryDownloadNoticeRoot: View {
-    @ObservedObject var store: TipHistoryStore
+    @Bindable var store: TipHistoryStore
 
     var body: some View {
         ScrollView {
@@ -63,7 +75,7 @@ private struct TipHistoryDownloadNoticeRoot: View {
 }
 
 private struct TipHistoryOlderBuildConfirmation: View {
-    @ObservedObject var store: TipHistoryStore
+    let store: TipHistoryStore
     let entry: TipHistoryEntry
     @State private var acknowledgesBackup = false
     @State private var acknowledgesUnknownCoverage = false
@@ -125,7 +137,7 @@ private struct TipHistoryOlderBuildConfirmation: View {
 }
 
 struct TipHistoryDownloadNoticeView: View {
-    @ObservedObject var store: TipHistoryStore
+    let store: TipHistoryStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

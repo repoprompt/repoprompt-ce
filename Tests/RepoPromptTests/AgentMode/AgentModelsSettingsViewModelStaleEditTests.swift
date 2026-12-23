@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import os
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -317,10 +318,13 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
             external.oracleReconciliationGuidance = dirty ? "second external rule" : "first external rule"
             fixture.store.setGlobalAgentModelsProfile(external, contextBuilderWriteIntent: .preserveExistingOwnership)
             let refreshed = expectation(description: "Profile notification delivered")
-            let observation = viewModel.$profileSnapshot.dropFirst().sink { _ in refreshed.fulfill() }
+            withObservationTracking {
+                _ = viewModel.profileSnapshot
+            } onChange: {
+                refreshed.fulfill()
+            }
             center.post(name: .agentModelsSettingsDidChange, object: nil)
             await fulfillment(of: [refreshed], timeout: 2)
-            observation.cancel()
             XCTAssertEqual(viewModel.oracleReconciliationGuidanceDraft, dirty ? "unsaved text" : "first external rule")
             XCTAssertEqual(viewModel.oracleGuidanceHasConflict, dirty)
             XCTAssertEqual(viewModel.isOracleGuidanceDraftDirty, dirty)
@@ -389,5 +393,81 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
             devinRuntimeInstalledProvider: { false }
         )
         return (store, apiSettings)
+    }
+
+    func testReloadOfMatchingExternalEditClearsObservedDraftFlags() throws {
+        let fixture = try makeFixture()
+        let workspaceID = UUID()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: workspaceID)
+        viewModel.oracleReconciliationGuidanceDraft = "same Oracle text"
+        viewModel.repromptGuidanceDraft = "same re-prompt text"
+
+        var external = fixture.store.globalAgentModelsProfile()
+        external.oracleReconciliationGuidance = viewModel.oracleReconciliationGuidanceDraft
+        external.agentRepromptGuidance = viewModel.repromptGuidanceDraft
+        fixture.store.setGlobalAgentModelsProfile(external, contextBuilderWriteIntent: .preserveExistingOwnership)
+        viewModel.updateWorkspaceContext(workspaceID: workspaceID, workspaceName: "Renamed")
+        XCTAssertEqual(viewModel.profileSnapshot, external)
+
+        /// Track each control independently when only the draft baseline changes.
+        func observe(_ flag: KeyPath<AgentModelsSettingsViewModel, Bool>) -> OSAllocatedUnfairLock<Bool> {
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                XCTAssertTrue(viewModel[keyPath: flag])
+            } onChange: {
+                changed.withLock { $0 = true }
+            }
+            return changed
+        }
+
+        let oracleConflict = observe(\.oracleGuidanceHasConflict)
+        let oracleDirty = observe(\.isOracleGuidanceDraftDirty)
+        let repromptConflict = observe(\.repromptDraftHasConflict)
+        let repromptDirty = observe(\.isRepromptDraftDirty)
+        viewModel.reloadOracleReconciliationGuidanceDraft()
+        XCTAssertTrue(oracleConflict.withLock { $0 })
+        XCTAssertTrue(oracleDirty.withLock { $0 })
+        XCTAssertFalse(viewModel.oracleGuidanceHasConflict)
+        XCTAssertFalse(viewModel.isOracleGuidanceDraftDirty)
+        XCTAssertTrue(viewModel.repromptDraftHasConflict)
+
+        viewModel.reloadRepromptDraft()
+        XCTAssertTrue(repromptConflict.withLock { $0 })
+        XCTAssertTrue(repromptDirty.withLock { $0 })
+        XCTAssertFalse(viewModel.repromptDraftHasConflict)
+        XCTAssertFalse(viewModel.isRepromptDraftDirty)
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), external)
+    }
+
+    func testDraftEditsDoNotInvalidateProfileSnapshotObservers() throws {
+        let fixture = try makeFixture()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: nil)
+
+        let profileChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = viewModel.profileSnapshot
+        } onChange: {
+            profileChanged.withLock { $0 += 1 }
+        }
+
+        viewModel.repromptGuidanceDraft = "new draft guidance"
+        viewModel.repromptModelDraft = "claude-sonnet-4-5"
+        viewModel.oracleReconciliationGuidanceDraft = "oracle draft"
+        XCTAssertEqual(
+            profileChanged.withLock { $0 },
+            0,
+            "Editing reprompt or oracle draft fields must not invalidate profileSnapshot observers"
+        )
+
+        let dirtyChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(viewModel.isOracleGuidanceDraftDirty)
+        } onChange: {
+            dirtyChanged.withLock { $0 = true }
+        }
+        XCTAssertTrue(viewModel.saveOracleReconciliationGuidanceDraft())
+        XCTAssertEqual(profileChanged.withLock { $0 }, 1)
+        XCTAssertTrue(dirtyChanged.withLock { $0 })
+        XCTAssertFalse(viewModel.isOracleGuidanceDraftDirty)
     }
 }

@@ -23,39 +23,44 @@ import RepoPromptSettingsCore
 
 import Combine
 import Foundation
+import Observation
 import OSLog
 import RepoPromptDomainRuntime
 import SwiftUI
 
 @MainActor
-final class AgentModelsSettingsViewModel: ObservableObject {
+@Observable
+final class AgentModelsSettingsViewModel {
     // MARK: - Dependencies
 
-    let apiSettingsVM: APISettingsViewModel
-    private let settingsManager: any AgentModelsSettingsManaging & SettingsStoreProviding
-    private let notificationCenter: NotificationCenter
-    private let engine: AutoRecommendationEngine
+    @ObservationIgnored let apiSettingsVM: APISettingsViewModel
+    @ObservationIgnored private let settingsManager: any AgentModelsSettingsManaging & SettingsStoreProviding
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private let engine: AutoRecommendationEngine
 
-    // MARK: - Published state
+    // MARK: - Observed state
 
-    @Published private(set) var workspaceID: UUID?
-    @Published private(set) var workspaceName: String?
-    @Published private(set) var inheritanceMode: AgentModelsInheritanceMode
-    @Published private(set) var profileSnapshot: AgentModelsSettingsProfile
-    @Published var repromptGuidanceDraft: String
-    @Published var repromptModelDraft: String
-    @Published var repromptModeDraft: AgentRepromptMode
-    @Published var repromptRecentChatDraft: Bool
+    private(set) var workspaceID: UUID?
+    private(set) var workspaceName: String?
+    private(set) var inheritanceMode: AgentModelsInheritanceMode
+    private(set) var profileSnapshot: AgentModelsSettingsProfile
+    var repromptGuidanceDraft: String
+    var repromptModelDraft: String
+    var repromptModeDraft: AgentRepromptMode
+    var repromptRecentChatDraft: Bool
     private var repromptModeBaseline: AgentRepromptMode?
     private var repromptRecentChatBaseline: Bool?
-    let repromptCurrentProvider: () -> AgentProviderKind?
+    @ObservationIgnored let repromptCurrentProvider: () -> AgentProviderKind?
     private var repromptDraftScope: AgentModelsEditingScope
     private var repromptGuidanceBaseline: String?
     private var repromptModelBaseline: String?
-    @Published var oracleReconciliationGuidanceDraft: String
-    @Published private(set) var recommendations: RecommendationSet = .init()
-    @Published private(set) var isApplyingAll: Bool = false
-    @Published var syncChatWithOracle: Bool {
+    var oracleReconciliationGuidanceDraft: String
+    // The draft depends only on guidance and scope; unrelated refreshed profile edits are safe.
+    private var oracleGuidanceDraftScope: AgentModelsEditingScope
+    private var oracleGuidanceDraftBaseline: String?
+    private(set) var recommendations: RecommendationSet = .init()
+    private(set) var isApplyingAll: Bool = false
+    var syncChatWithOracle: Bool {
         didSet {
             guard !isReloadingScopedState, oldValue != syncChatWithOracle else { return }
             updateSelectedProfile(reason: "agent_models.sync_toggle") { profile in
@@ -80,7 +85,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     ///
     /// SEARCH-HELPER: restrict MCP discovery catalog, role-label mappings,
     /// MCP list_agents filtering, hide non-role model IDs
-    @Published var restrictMCPAgentDiscoveryToRoleLabels: Bool {
+    var restrictMCPAgentDiscoveryToRoleLabels: Bool {
         didSet {
             guard !isReloadingScopedState, oldValue != restrictMCPAgentDiscoveryToRoleLabels else { return }
             updateSelectedProfile(reason: "agent_models.hide_non_role_toggle") { profile in
@@ -93,11 +98,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "AgentModelsSettings")
 
-    private var cancellables = Set<AnyCancellable>()
-    private var isReloadingScopedState = false
-    // The draft depends only on guidance and scope; unrelated refreshed profile edits are safe.
-    private var oracleGuidanceDraftScope: AgentModelsEditingScope
-    private var oracleGuidanceDraftBaseline: String?
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var isReloadingScopedState = false
 
     // MARK: - Init
 

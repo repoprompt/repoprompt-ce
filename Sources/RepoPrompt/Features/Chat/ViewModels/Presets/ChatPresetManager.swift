@@ -1,36 +1,38 @@
 import Foundation
+import Observation
 import SwiftUI
 
 /// Manager for chat presets - handles both built-in and user-defined chat presets
 @MainActor
-class ChatPresetManager: ObservableObject {
+@Observable
+class ChatPresetManager {
     // MARK: - Singleton
 
     static let shared = ChatPresetManager()
 
-    // MARK: - Published Properties
+    // MARK: - Observed Properties
 
-    @Published private(set) var userPresets: [ChatPreset] = [] {
+    private(set) var userPresets: [ChatPreset] = [] {
         didSet {
             rebuildAllPresetsCache()
         }
     }
 
-    @Published private var presetVisibility: [UUID: Bool] = [:]
-    @Published private(set) var overrides: [UUID: ChatPresetOverrides] = [:] {
+    private var presetVisibility: [UUID: Bool] = [:]
+    private(set) var overrides: [UUID: ChatPresetOverrides] = [:] {
         didSet {
             rebuildAllPresetsCache()
         }
     }
 
-    @Published private(set) var persistenceErrorMessage: String?
+    private(set) var persistenceErrorMessage: String?
 
     // MARK: - Storage
 
-    private let presetFileStore: PresetFileStore
+    @ObservationIgnored private let presetFileStore: PresetFileStore
 
     /// All presets (built-in + user), with overrides applied to built-ins
-    @Published private(set) var allPresets: [ChatPreset] = []
+    private(set) var allPresets: [ChatPreset] = []
 
     // MARK: - Initialization
 

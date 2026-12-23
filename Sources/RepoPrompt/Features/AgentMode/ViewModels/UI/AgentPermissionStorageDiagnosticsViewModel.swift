@@ -7,19 +7,21 @@
 
 import Combine
 import Foundation
+import Observation
 
 @MainActor
-final class AgentPermissionStorageDiagnosticsViewModel: ObservableObject {
+@Observable
+final class AgentPermissionStorageDiagnosticsViewModel {
     /// Diagnostics reported by `AgentPermissionSecureStore`. Sanitized — no raw
     /// Keychain identifiers are exposed to UI consumers.
-    @Published private(set) var storageDiagnostics: [AgentPermissionStorageDiagnostic] = []
+    private(set) var storageDiagnostics: [AgentPermissionStorageDiagnostic] = []
     /// `true` when secure permission storage reports a failure that forces RepoPrompt
     /// onto safe defaults (read/write/decode/unsupported schema).
-    @Published private(set) var isSecurePermissionStorageDegraded: Bool = false
+    private(set) var isSecurePermissionStorageDegraded: Bool = false
 
-    let securePermissions: AgentPermissionSecureStore?
-    private let notificationCenter: NotificationCenter
-    private var cancellables: Set<AnyCancellable> = []
+    @ObservationIgnored let securePermissions: AgentPermissionSecureStore?
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private var cancellables: Set<AnyCancellable> = []
 
     init(
         securePermissions: AgentPermissionSecureStore?,

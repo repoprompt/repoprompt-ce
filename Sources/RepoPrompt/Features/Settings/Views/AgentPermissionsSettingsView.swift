@@ -35,9 +35,9 @@ import SwiftUI
 /// sandbox override policy, split into two in-pane scopes. The page does NOT claim to
 /// enforce MCP tool ACLs or RepoPrompt workspace operation approvals.
 struct AgentPermissionsSettingsView: View {
-    @StateObject private var providerVM: AgentProviderPermissionsSettingsViewModel
-    @StateObject private var subagentVM: AgentSubagentPermissionsSettingsViewModel
-    @StateObject private var diagnosticsVM: AgentPermissionStorageDiagnosticsViewModel
+    @State private var providerVM: AgentProviderPermissionsSettingsViewModel
+    @State private var subagentVM: AgentSubagentPermissionsSettingsViewModel
+    @State private var diagnosticsVM: AgentPermissionStorageDiagnosticsViewModel
     @ObservedObject var apiSettingsVM: APISettingsViewModel
     var onNavigate: ((SettingsTab) -> Void)?
 
@@ -61,7 +61,7 @@ struct AgentPermissionsSettingsView: View {
             ?? AgentPermissionStorageDiagnosticsViewModel(
                 securePermissions: AgentPermissionSecureStore.shared
             )
-        _diagnosticsVM = StateObject(wrappedValue: resolvedDiagnostics)
+        _diagnosticsVM = State(initialValue: resolvedDiagnostics)
 
         // Keep defaults and secure storage aligned across any default-constructed focused
         // VMs so they observe the same secure store as the diagnostics banner. Prefer any
@@ -79,7 +79,7 @@ struct AgentPermissionsSettingsView: View {
                 securePermissions: resolvedSecurePermissions,
                 diagnostics: resolvedDiagnostics
             )
-        _providerVM = StateObject(wrappedValue: resolvedProvider)
+        _providerVM = State(initialValue: resolvedProvider)
 
         let resolvedSubagent = subagentViewModel
             ?? AgentSubagentPermissionsSettingsViewModel(
@@ -87,7 +87,7 @@ struct AgentPermissionsSettingsView: View {
                 securePermissions: resolvedSecurePermissions,
                 diagnostics: resolvedDiagnostics
             )
-        _subagentVM = StateObject(wrappedValue: resolvedSubagent)
+        _subagentVM = State(initialValue: resolvedSubagent)
     }
 
     private var availability: AgentModelCatalog.AvailabilityContext {
