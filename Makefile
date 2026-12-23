@@ -163,6 +163,7 @@ conductor-portable-selftest:
 	python3 Scripts/test_source_layout_resource_guard.py
 	python3 Scripts/test_modularization_index_graph.py
 	python3 Scripts/test_conductor_job_timings.py
+	python3 Scripts/test_benchmark_swift_build.py
 	python3 Scripts/test_conductor_job_phases.py
 	python3 Scripts/test_conductor_cache_retry.py
 	python3 Scripts/test_conductor_storage_retention.py
