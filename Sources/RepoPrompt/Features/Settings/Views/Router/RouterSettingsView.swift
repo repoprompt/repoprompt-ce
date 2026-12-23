@@ -4,9 +4,9 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct RouterSettingsView: View {
-    @ObservedObject var viewModel: RouterSettingsViewModel
+    let viewModel: RouterSettingsViewModel
     @ObservedObject private var settingsWindowCoordinator = SettingsWindowCoordinator.shared
-    @StateObject private var viewState = RouterSettingsViewState()
+    @State private var viewState = RouterSettingsViewState()
     var onNavigate: ((SettingsTab) -> Void)?
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset

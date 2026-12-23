@@ -1,9 +1,10 @@
-import Combine
 import Foundation
+import Observation
 
 @MainActor
-final class RouterOpenAIServiceExpansionState: ObservableObject {
-    @Published private(set) var isExpanded = false
+@Observable
+final class RouterOpenAIServiceExpansionState {
+    private(set) var isExpanded = false
 
     func setExpanded(_ expanded: Bool) {
         guard isExpanded != expanded else { return }
@@ -12,10 +13,11 @@ final class RouterOpenAIServiceExpansionState: ObservableObject {
 }
 
 @MainActor
-final class RouterSecretDraftState: ObservableObject {
-    @Published private(set) var value = ""
+@Observable
+final class RouterSecretDraftState {
+    private(set) var value = ""
     private(set) var revision: UInt64 = 0
-    private var isTracked = false
+    @ObservationIgnored private var isTracked = false
 
     var snapshot: RouterSettingsViewState.SecretDraftSnapshot {
         .init(value: value, revision: revision)
@@ -51,7 +53,8 @@ final class RouterSecretDraftState: ObservableObject {
 
 /// Window-local Router Settings UI state. This never persists or reads stored credentials.
 @MainActor
-final class RouterSettingsViewState: ObservableObject {
+@Observable
+final class RouterSettingsViewState {
     struct SecretDraftSnapshot: Equatable {
         let value: String
         let revision: UInt64
@@ -66,8 +69,8 @@ final class RouterSettingsViewState: ObservableObject {
         }
     }
 
-    @Published private var nonOpenAIExpandedServiceIDs: Set<DecisionServiceID> = []
-    @Published private(set) var expandedDisclosureIDs: Set<String> = []
+    private var nonOpenAIExpandedServiceIDs: Set<DecisionServiceID> = []
+    private(set) var expandedDisclosureIDs: Set<String> = []
 
     let openAIServiceExpansion = RouterOpenAIServiceExpansionState()
 
@@ -79,9 +82,9 @@ final class RouterSettingsViewState: ObservableObject {
         return serviceIDs
     }
 
-    @Published private(set) var configureRequest: ConfigureRequest?
+    private(set) var configureRequest: ConfigureRequest?
 
-    private var secretDraftStatesByBackendID: [DecisionServiceID: RouterSecretDraftState] = [:]
+    @ObservationIgnored private var secretDraftStatesByBackendID: [DecisionServiceID: RouterSecretDraftState] = [:]
 
     func secretDraftState(for backendID: DecisionServiceID) -> RouterSecretDraftState {
         if let state = secretDraftStatesByBackendID[backendID] {

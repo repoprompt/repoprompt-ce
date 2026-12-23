@@ -300,9 +300,9 @@ private final class ProductionCardFocusAssignments {
 }
 
 private struct ProductionCardFocusHarness: View {
-    @ObservedObject var viewModel: RouterSettingsViewModel
-    @ObservedObject var viewState: RouterSettingsViewState
-    @ObservedObject var expansionState: RouterOpenAIServiceExpansionState
+    let viewModel: RouterSettingsViewModel
+    let viewState: RouterSettingsViewState
+    let expansionState: RouterOpenAIServiceExpansionState
     let row: RouterSettingsViewModel.ServiceRow
     let assignments: ProductionCardFocusAssignments
 

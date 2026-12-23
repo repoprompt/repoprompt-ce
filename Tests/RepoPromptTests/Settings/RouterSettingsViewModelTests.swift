@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -160,12 +161,36 @@ final class RouterSettingsViewModelTests: XCTestCase {
         await fulfillment(of: [changedProvidersRefresh], timeout: 1)
     }
 
+    private func observeInvalidations(
+        _ track: @escaping @MainActor () -> Void,
+        onChange: @escaping @MainActor () -> Void
+    ) -> AnyCancellable {
+        final class ObservationState: @unchecked Sendable {
+            var active = true
+        }
+        let state = ObservationState()
+        func arm() {
+            guard state.active else { return }
+            withObservationTracking {
+                track()
+            } onChange: {
+                MainActor.assumeIsolated {
+                    guard state.active else { return }
+                    onChange()
+                    arm()
+                }
+            }
+        }
+        arm()
+        return AnyCancellable { state.active = false }
+    }
+
     func testRuntimePublicationsForwardOnlyChangedSnapshots() async throws {
         let controller = StreamingSettingsController(initial: .ready(generation: 1, policyVersion: "v1"))
         let fixture = try makeFixture(settingsController: controller)
         var forwardedChanges = 0
         var nextPublicationExpectation: XCTestExpectation?
-        let observation = fixture.viewModel.objectWillChange.sink {
+        let observation = observeInvalidations({ _ = fixture.viewModel.readiness }) {
             forwardedChanges += 1
             nextPublicationExpectation?.fulfill()
             nextPublicationExpectation = nil
@@ -486,9 +511,13 @@ final class RouterSettingsViewModelTests: XCTestCase {
         var editedDraftNotifications = 0
         var siblingDraftNotifications = 0
         let observers = [
-            state.objectWillChange.sink { parentNotifications += 1 },
-            editedDraft.objectWillChange.sink { editedDraftNotifications += 1 },
-            siblingDraft.objectWillChange.sink { siblingDraftNotifications += 1 }
+            observeInvalidations({
+                _ = state.isServiceExpanded(.jev)
+                _ = state.expandedDisclosureIDs
+                _ = state.configureRequest
+            }) { parentNotifications += 1 },
+            observeInvalidations({ _ = editedDraft.value }) { editedDraftNotifications += 1 },
+            observeInvalidations({ _ = siblingDraft.value }) { siblingDraftNotifications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -602,10 +631,16 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let state = RouterSettingsViewState()
         var sharedStatePublications = 0
         var openAIExpansionPublications = 0
-        let sharedStateObservation = state.objectWillChange.sink {
+        let sharedStateObservation = observeInvalidations({
+            _ = state.isServiceExpanded(.jev)
+            _ = state.expandedDisclosureIDs
+            _ = state.configureRequest
+        }) {
             sharedStatePublications += 1
         }
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = observeInvalidations({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer {
@@ -634,10 +669,16 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let state = RouterSettingsViewState()
         var sharedStatePublications = 0
         var openAIExpansionPublications = 0
-        let sharedStateObservation = state.objectWillChange.sink {
+        let sharedStateObservation = observeInvalidations({
+            _ = state.isServiceExpanded(.jev)
+            _ = state.expandedDisclosureIDs
+            _ = state.configureRequest
+        }) {
             sharedStatePublications += 1
         }
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = observeInvalidations({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer {
@@ -659,7 +700,9 @@ final class RouterSettingsViewModelTests: XCTestCase {
         state.setSecretDraft("openai-key", for: .openAIDecisions)
         let draft = state.secretDraftSnapshot(for: .openAIDecisions)
         var openAIExpansionPublications = 0
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = observeInvalidations({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer { openAIExpansionObservation.cancel() }
