@@ -14,6 +14,8 @@ struct ContextBuilderView: View {
         ContextBuilderAgentView(
             viewModel: contextBuilderAgentViewModel,
             oracleViewModel: oracleViewModel,
+            planningModelName: $promptManager.planningModelName,
+            availableModels: promptManager.availableModels,
             windowID: windowID,
             availableWidth: availableWidth,
             openGeneratedAnswerChat: openGeneratedAnswerChat(route:)

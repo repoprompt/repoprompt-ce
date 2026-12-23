@@ -713,6 +713,9 @@ final class OracleViewModel {
             }
         }
         let storedSessionIDs = Array(messageStore.keys)
+        if !storedSessionIDs.isEmpty || !liveOracleTurns.isEmpty {
+            sessionMessageStructureRevision &+= 1
+        }
         messageStore.removeAll(keepingCapacity: false)
         for sessionID in storedSessionIDs {
             transcriptChanges.send(sessionID)
@@ -1003,6 +1006,7 @@ final class OracleViewModel {
             transcript.append(.init(content: message, isUser: true, isFinalized: true, sequenceIndex: next))
             transcript.append(.init(id: queryID, content: "", isUser: false, sequenceIndex: next + 1, modelName: modelName))
             liveOracleTurns[session.id] = .init(messages: transcript, queryID: queryID, ownedByWindow: presenter == ObjectIdentifier(self), cancel: cancel)
+            sessionMessageStructureRevision &+= 1
             setSessionStreaming(session.id, queryId: queryID, streamId: nil)
             transcriptChanges.send(session.id)
         case let .turnProgress(sessionID, queryID, text, reasoning):
@@ -1014,6 +1018,7 @@ final class OracleViewModel {
         case let .turnFinished(sessionID, queryID):
             guard liveOracleTurns[sessionID]?.queryID == queryID else { return }
             liveOracleTurns.removeValue(forKey: sessionID)
+            sessionMessageStructureRevision &+= 1
             if activeQueryId(for: sessionID) == queryID { clearSessionStreaming(sessionID) }
             sessions.removeAll { $0.id == sessionID && $0.fileURL == nil }
             transcriptChanges.send(sessionID)

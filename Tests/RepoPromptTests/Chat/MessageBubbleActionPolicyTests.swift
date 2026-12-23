@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
 import SwiftUI
@@ -182,20 +183,20 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         let composition = await makeComposition(-9414)
         defer { composition.workspaceManager.prepareForWindowClose() }
         let oracle = composition.oracleViewModel
-        var debugModeInvalidations = 0
+        let debugModeInvalidations = OSAllocatedUnfairLock(initialState: 0)
 
         withObservationTracking {
             _ = oracle.debugMode
         } onChange: {
-            debugModeInvalidations += 1
+            debugModeInvalidations.withLock { $0 += 1 }
         }
 
         oracle.setTokenDisplayText("42k tokens")
         oracle.inputText = "Draft message"
-        XCTAssertEqual(debugModeInvalidations, 0)
+        XCTAssertEqual(debugModeInvalidations.withLock { $0 }, 0)
 
         oracle.debugMode.toggle()
-        XCTAssertEqual(debugModeInvalidations, 1)
+        XCTAssertEqual(debugModeInvalidations.withLock { $0 }, 1)
     }
 
     func testMessageBubbleEquatableDetectsMeaningfulPropChanges() async {
