@@ -37,7 +37,7 @@ struct CLIProvidersSettingsView: View {
     /// SEARCH-HELPER: Open Agent Permissions, Configure in Agent Permissions, A4 progressive disclosure
     var onNavigate: ((SettingsTab) -> Void)?
 
-    @State var providerPermissionsVM: AgentProviderPermissionsSettingsViewModel
+    @State var permissionsOwner: SettingsModelOwner<AgentProviderPermissionsSettingsViewModel>
 
     init(
         viewModel: APISettingsViewModel,
@@ -55,7 +55,7 @@ struct CLIProvidersSettingsView: View {
         self.onAPIKeyUpdated = onAPIKeyUpdated
         self.closeAction = closeAction
         self.onNavigate = onNavigate
-        _providerPermissionsVM = State(initialValue: providerPermissionsViewModel())
+        _permissionsOwner = State(initialValue: SettingsModelOwner(providerPermissionsViewModel))
     }
 
     @State var showAlert = false
@@ -167,7 +167,7 @@ struct CLIProvidersSettingsView: View {
                     )
                 }
 
-                AgentPermissionSecureStorageDegradedBanner(diagnostics: providerPermissionsVM.diagnostics)
+                AgentPermissionSecureStorageDegradedBanner(diagnostics: permissionsOwner.model.diagnostics)
 
                 // Provider cards
                 // Codex leads the list (default model for most users); Claude Code and its
@@ -365,7 +365,7 @@ struct CLIProvidersSettingsView: View {
 
     @ViewBuilder
     func directProviderInlineControls(for providerID: AgentProviderBindingID) -> some View {
-        if let binding = providerPermissionsVM.controlsBinding(for: providerID) {
+        if let binding = permissionsOwner.model.controlsBinding(for: providerID) {
             let hasToolRuntimeOptions = binding.codexTools != nil || binding.claudeTools != nil
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 8) {
@@ -396,7 +396,7 @@ struct CLIProvidersSettingsView: View {
 
                 AgentProviderPermissionLevelSection(
                     binding: binding.permission,
-                    onSelectPermissionLevel: { providerPermissionsVM.setPermissionLevel($0) }
+                    onSelectPermissionLevel: { permissionsOwner.model.setPermissionLevel($0) }
                 )
 
                 if hasToolRuntimeOptions {
@@ -404,10 +404,10 @@ struct CLIProvidersSettingsView: View {
                         providerID: providerID,
                         binding: binding,
                         onApplyCodexToolSettingMutation: {
-                            providerPermissionsVM.applyCodexToolSettingMutation($0)
+                            permissionsOwner.model.applyCodexToolSettingMutation($0)
                         },
                         onApplyClaudeToolSettingMutation: {
-                            providerPermissionsVM.applyClaudeToolSettingMutation($0)
+                            permissionsOwner.model.applyClaudeToolSettingMutation($0)
                         }
                     )
                 }

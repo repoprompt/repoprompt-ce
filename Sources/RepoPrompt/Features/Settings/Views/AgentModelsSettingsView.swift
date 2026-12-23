@@ -1,6 +1,7 @@
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 //
 //  AgentModelsSettingsView.swift
@@ -35,7 +36,11 @@ struct AgentModelsSettingsView: View {
     let workspaceName: String?
     var onNavigate: ((SettingsTab) -> Void)?
 
-    @State private var viewModel: AgentModelsSettingsViewModel
+    @State private var modelOwner: SettingsModelOwner<AgentModelsSettingsViewModel>
+    private var viewModel: AgentModelsSettingsViewModel {
+        modelOwner.model
+    }
+
     @State private var showAdvanced: Bool = false
     @State private var showSettingsPopover: Bool = false
     @State private var showCopyWorkspaceToGlobalConfirmation: Bool = false
@@ -57,13 +62,15 @@ struct AgentModelsSettingsView: View {
         self.workspaceID = workspaceID
         self.workspaceName = workspaceName
         self.onNavigate = onNavigate
-        _viewModel = State(initialValue: viewModel ?? AgentModelsSettingsViewModel(
-            apiSettingsVM: apiSettingsVM,
-            workspaceID: workspaceID,
-            workspaceName: workspaceName,
-            settingsManager: settingsManager,
-            repromptCurrentProvider: repromptCurrentProvider
-        ))
+        _modelOwner = State(initialValue: SettingsModelOwner {
+            viewModel ?? AgentModelsSettingsViewModel(
+                apiSettingsVM: apiSettingsVM,
+                workspaceID: workspaceID,
+                workspaceName: workspaceName,
+                settingsManager: settingsManager,
+                repromptCurrentProvider: repromptCurrentProvider
+            )
+        })
     }
 
     var body: some View {
@@ -389,7 +396,8 @@ struct AgentModelsSettingsView: View {
     }
 
     private var oracleReconciliationGuidanceEditor: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        @Bindable var model = viewModel
+        return VStack(alignment: .leading, spacing: 8) {
             Text("Reconciliation guidance")
                 .font(.callout.weight(.medium))
             Text("Used when two or more Oracle answers are returned to the calling agent. The agent reconciles them; no extra synthesis model runs. Changes affect future requests. Blank text restores the default; the lane manifest and end marker remain fixed.")
@@ -397,7 +405,7 @@ struct AgentModelsSettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            TextEditor(text: $viewModel.oracleReconciliationGuidanceDraft)
+            TextEditor(text: $model.oracleReconciliationGuidanceDraft)
                 .font(.body)
                 .scrollContentBackground(.hidden)
                 .frame(height: 160)

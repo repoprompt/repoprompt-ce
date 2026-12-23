@@ -48,13 +48,16 @@ final class AgentModelsSettingsViewModel {
     var repromptModelDraft: String
     var repromptModeDraft: AgentRepromptMode
     var repromptRecentChatDraft: Bool
-    @ObservationIgnored private var repromptModeBaseline: AgentRepromptMode?
-    @ObservationIgnored private var repromptRecentChatBaseline: Bool?
+    private var repromptModeBaseline: AgentRepromptMode?
+    private var repromptRecentChatBaseline: Bool?
     @ObservationIgnored let repromptCurrentProvider: () -> AgentProviderKind?
-    @ObservationIgnored private var repromptDraftScope: AgentModelsEditingScope
-    @ObservationIgnored private var repromptGuidanceBaseline: String?
-    @ObservationIgnored private var repromptModelBaseline: String?
+    private var repromptDraftScope: AgentModelsEditingScope
+    private var repromptGuidanceBaseline: String?
+    private var repromptModelBaseline: String?
     var oracleReconciliationGuidanceDraft: String
+    // The draft depends only on guidance and scope; unrelated refreshed profile edits are safe.
+    private var oracleGuidanceDraftScope: AgentModelsEditingScope
+    private var oracleGuidanceDraftBaseline: String?
     private(set) var recommendations: RecommendationSet = .init()
     private(set) var isApplyingAll: Bool = false
     var syncChatWithOracle: Bool {
@@ -97,9 +100,6 @@ final class AgentModelsSettingsViewModel {
 
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var isReloadingScopedState = false
-    // The draft depends only on guidance and scope; unrelated refreshed profile edits are safe.
-    @ObservationIgnored private var oracleGuidanceDraftScope: AgentModelsEditingScope
-    @ObservationIgnored private var oracleGuidanceDraftBaseline: String?
 
     // MARK: - Init
 

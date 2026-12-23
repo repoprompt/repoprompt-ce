@@ -4,6 +4,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDesignSystem
 import RepoPromptProcess
+import RepoPromptSettingsUI
 import SwiftUI
 
 extension CLIProvidersSettingsView {
@@ -1022,7 +1023,7 @@ extension CLIProvidersSettingsView {
                             get: { claudeNativePromptMode },
                             set: { newValue in
                                 claudeNativePromptMode = newValue
-                                providerPermissionsVM.applyClaudeToolSettingMutation(
+                                permissionsOwner.model.applyClaudeToolSettingMutation(
                                     .agentModePromptDelivery(delivery: newValue)
                                 )
                             }

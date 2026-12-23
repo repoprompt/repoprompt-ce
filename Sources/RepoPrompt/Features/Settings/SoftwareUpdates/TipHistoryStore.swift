@@ -62,25 +62,11 @@ final class TipHistoryStore {
 
     private(set) var catalogState: TipHistoryCatalogState = .idle
     private(set) var olderPageState: TipHistoryOlderPageState = .none
-    private(set) var rows: [TipHistoryRow] = [] {
-        didSet {
-            #if DEBUG
-                debugOnRowsDidChangeForTesting?()
-            #endif
-        }
-    }
-
+    private(set) var rows: [TipHistoryRow] = []
     private(set) var historyStartBuild: String?
     var selectedTag: String?
     var confirmationEntry: TipHistoryEntry?
-    private(set) var downloadState: TipHistoryDownloadState = .idle {
-        willSet {
-            #if DEBUG
-                debugOnDownloadStateWillChangeForTesting?(newValue)
-            #endif
-        }
-    }
-
+    private(set) var downloadState: TipHistoryDownloadState = .idle
     private(set) var retryAfter: Date?
     private(set) var catalogRetryAfter: Date?
     private(set) var downloadHTTPStatus: Int?
@@ -101,11 +87,6 @@ final class TipHistoryStore {
     @ObservationIgnored private(set) var downloadGeneration: UInt64 = 0
     private(set) var acquiredEntry: TipHistoryEntry?
 
-    #if DEBUG
-        @ObservationIgnored var debugOnRowsDidChangeForTesting: (@MainActor () -> Void)?
-        @ObservationIgnored var debugOnDownloadStateWillChangeForTesting: (@MainActor (TipHistoryDownloadState) -> Void)?
-    #endif
-
     @ObservationIgnored let repository: TipHistoryRepository
     @ObservationIgnored private let fetcher: any TipHistoryCatalogFetching
     @ObservationIgnored private let releaseProvider: any TipHistoryReleaseDiscovering
@@ -124,14 +105,14 @@ final class TipHistoryStore {
     @ObservationIgnored private let cancelDestination: @MainActor () -> Void
     @ObservationIgnored private let commitApplication: @MainActor (URL, URL, TipHistoryEntry) throws -> URL
     @ObservationIgnored private let decode: PageDecoder
-    @ObservationIgnored private var entries: [TipHistoryEntry] = []
+    private var entries: [TipHistoryEntry] = []
     /// Refresh replaces display pages, not already authenticated safety evidence.
-    @ObservationIgnored private var knownBarriers: [String: TipHistoryEntry] = [:]
+    private var knownBarriers: [String: TipHistoryEntry] = [:]
     // A 404/410 disables the exact authenticated entry without removing its row.
     // Only an explicit refresh followed by matching entry revalidation from the
     // active source may clear it; TTL reloads and channel changes cannot. Release
     // metadata revalidation is not a catalog signature or archive verification.
-    @ObservationIgnored private var missingAssets: [String: TipHistoryEntry] = [:]
+    private var missingAssets: [String: TipHistoryEntry] = [:]
     @ObservationIgnored private var missingAssetsAwaitingRevalidation: Set<String> = []
     @ObservationIgnored private var olderReference: TipHistoryPageReference?
     @ObservationIgnored private var visitedReferences: Set<TipHistoryPageReference> = []
@@ -719,7 +700,7 @@ final class TipHistoryStore {
                     context = contextProvider()
                     guard isCurrent(token), !shuttingDown, attemptIsAdmitted(token) else { throw CancellationError() }
                     downloadState = .committing(tag: tag)
-                    // @Published subscribers run synchronously and may cancel,
+                    // Observers run synchronously before assignment and may cancel,
                     // change context, or replace this attempt during publication.
                     try Task.checkCancellation()
                     guard isCurrent(token), !shuttingDown, attemptIsAdmitted(token) else { throw CancellationError() }
@@ -732,7 +713,7 @@ final class TipHistoryStore {
                 })
             } catch {
                 guard isCurrent(token), attempt?.committed != true else {
-                    // Cancellation during @Published's willSet can be followed
+                    // Cancellation during observation can be followed
                     // by the outer committing assignment. Settle that cancelled
                     // attempt without changing a replacement attempt's state.
                     if attempt == nil, downloadState == .committing(tag: tag) { downloadState = .idle }
