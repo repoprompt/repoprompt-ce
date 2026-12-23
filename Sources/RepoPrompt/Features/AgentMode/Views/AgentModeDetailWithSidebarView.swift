@@ -88,7 +88,7 @@ struct AgentModeDetailWithSidebarView: View {
             #endif
         }
         .onAppear { synchronizePresentedTab(currentTabID) }
-        .onReceive(contextBuilderAgentVM.$pendingAskUser) { _ in
+        .onChange(of: contextBuilderAgentVM.pendingAskUser(for: currentTabID)?.id, initial: true) { _, _ in
             syncContextBuilderQuestionPresentation()
         }
         .onReceive(promptManager.fileManager.$selectionStateRevision.removeDuplicates()) { _ in

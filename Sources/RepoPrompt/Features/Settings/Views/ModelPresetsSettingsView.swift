@@ -5,7 +5,7 @@ import SwiftUI
 
 struct ModelPresetsSettingsView: View {
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject var presetsManager = ModelPresetsManager.shared
+    var presetsManager = ModelPresetsManager.shared
 
     @State private var showingAddPreset = false
     @State private var editingPreset: ModelPreset?

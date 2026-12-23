@@ -23,6 +23,7 @@ extension ContextBuilderAgentViewModel {
         stopCodexModelsSubscription()
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
+        stopGrokBuildModelsSubscription()
 
         let activeRecords = sessions.keys.compactMap { runRegistry.activeRecord(tabID: $0) }
         for record in activeRecords where !record.origin.isMCP {

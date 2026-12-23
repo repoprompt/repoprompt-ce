@@ -7,13 +7,13 @@ import SwiftUI
 struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
     let item: AgentChatItem
     fileprivate let context: ContextBuilderCardContext
-    @ObservedObject fileprivate var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    fileprivate let contextBuilderAgentVM: ContextBuilderAgentViewModel
     @AgentTranscriptDisclosure("ContextBuilderCallCard") private var isExpanded = false
 
     init(item: AgentChatItem, context: ContextBuilderCardContext) {
         self.item = item
         self.context = context
-        _contextBuilderAgentVM = ObservedObject(wrappedValue: context.contextBuilderAgentVM)
+        contextBuilderAgentVM = context.contextBuilderAgentVM
     }
 
     fileprivate var isActiveCard: Bool {
@@ -89,13 +89,13 @@ struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
 struct ContextBuilderResultCard: View, ContextBuilderLiveCard {
     let item: AgentChatItem
     fileprivate let context: ContextBuilderCardContext
-    @ObservedObject fileprivate var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    fileprivate let contextBuilderAgentVM: ContextBuilderAgentViewModel
     @AgentTranscriptDisclosure("ContextBuilderResultCard") private var isExpanded = false
 
     init(item: AgentChatItem, context: ContextBuilderCardContext) {
         self.item = item
         self.context = context
-        _contextBuilderAgentVM = ObservedObject(wrappedValue: context.contextBuilderAgentVM)
+        contextBuilderAgentVM = context.contextBuilderAgentVM
     }
 
     private var dto: ToolResultDTOs.ContextBuilderDTO? {
@@ -268,7 +268,7 @@ private extension ContextBuilderLiveCard {
 }
 
 private struct ContextBuilderRunDetailsView: View {
-    @ObservedObject var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let tabID: UUID?
     let maxLogEntries: Int
     let showQuestionCard: Bool
@@ -355,7 +355,7 @@ private struct ContextBuilderRunDetailsView: View {
 }
 
 private struct ContextBuilderPlanProgressView: View {
-    @ObservedObject var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let tabID: UUID?
     let followUpLabel: String
     let oracleOpenContext: AgentOracleOpenContext?

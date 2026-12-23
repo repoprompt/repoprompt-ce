@@ -668,7 +668,7 @@ extension ServerNetworkManager {
                 ))
             }
         }
-        if self === Self.shared { await MainActor.run { ToolAvailabilityStore.shared.objectWillChange.send() } }
+        if self === Self.shared { await MainActor.run { ToolAvailabilityStore.shared.noteGlobalMCPEnabledChanged() } }
         for projection in invalidations {
             await deliverRunCatalogObservation(projection)
         }

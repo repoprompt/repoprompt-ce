@@ -18,7 +18,7 @@ func agentContextDrawerGeneratedAnswerPopoverUserInfo(
 }
 
 struct AgentContextDrawerBuilderTab: View {
-    @ObservedObject var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let oracleViewModel: OracleViewModel
     @Binding var planningModelName: String
     let availableModels: [AIModel]

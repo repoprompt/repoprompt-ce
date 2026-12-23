@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import MCP
+import Observation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -18,7 +19,8 @@ import SwiftUI
 // AgentLogEntry and AgentLogEntryType are defined in Models/Agent/AgentLogModels.swift
 
 @MainActor
-final class ContextBuilderAgentViewModel: ObservableObject {
+@Observable
+final class ContextBuilderAgentViewModel {
     #if DEBUG
         private(set) static var constructionCountForTesting = 0
     #endif
@@ -42,12 +44,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     let runRegistry = ContextBuilderRunRegistry()
 
     /// Wired by the app window host to focus the window and reveal a pending clarifying question.
-    var onRevealPendingQuestion: (@MainActor (_ tabID: UUID) async -> Bool)?
+    @ObservationIgnored var onRevealPendingQuestion: (@MainActor (_ tabID: UUID) async -> Bool)?
 
     #if DEBUG
         // One clock domain for source observations, admissions and the grouped poller.
-        var oracleGroupClockForTesting: (@MainActor @Sendable () -> TimeInterval)?
-        var oracleGroupSleepForTesting: (@MainActor @Sendable (TimeInterval) async throws -> Void)?
+        @ObservationIgnored var oracleGroupClockForTesting: (@MainActor @Sendable () -> TimeInterval)?
+        @ObservationIgnored var oracleGroupSleepForTesting: (@MainActor @Sendable (TimeInterval) async throws -> Void)?
     #endif
 
     #if DEBUG
@@ -97,7 +99,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
         }
 
-        var startupObservation: StartupObservationForTesting?
+        @ObservationIgnored var startupObservation: StartupObservationForTesting?
 
         func armStartupObservationForTesting(
             windowID: Int, workspaceID: UUID, tabID: UUID, invokingRunID: UUID
@@ -195,7 +197,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
         }
 
-        var runTestHooks: RunTestHooks?
+        @ObservationIgnored var runTestHooks: RunTestHooks?
 
         func installRunTestHooks(_ hooks: RunTestHooks?) {
             runTestHooks = hooks
@@ -292,20 +294,34 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
     #endif
 
-    // MARK: - Published session-scoped proxies
+    // MARK: - Observed session-scoped proxies
 
-    @Published var agentLog: [AgentLogEntry] = []
-    @Published var agentRunState: AgentRunState = .idle
-    @Published private(set) var isAgentBusy: Bool = false
-    @Published private(set) var isCancelling: Bool = false
-    @Published var runHistory: [AgentRun] = []
-    @Published private(set) var toolCallCount: Int = 0
-    @Published private(set) var runAgentKind: AgentProviderKind?
-    @Published private(set) var runModelRaw: String?
-    @Published private(set) var codexDynamicModels: [CodexAppServerClient.RemoteModel] = []
-    @Published private(set) var acpDynamicModelRevision: Int = 0
-    @Published private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
-    @Published var selectedAgent: AgentProviderKind = .claudeCode {
+    // AgentLogEntry equality is identity-only. A streamed preview reuses the row ID.
+    @ObservationIgnored private var displayedLog: [AgentLogEntry] = []
+    var agentLog: [AgentLogEntry] {
+        get {
+            access(keyPath: \.agentLog)
+            return displayedLog
+        }
+        set {
+            guard !displayedLog.elementsEqual(newValue, by: {
+                $0.id == $1.id && $0.type == $1.type && $0.timestamp == $1.timestamp && $0.message == $1.message
+            }) else { return }
+            withMutation(keyPath: \.agentLog) { displayedLog = newValue }
+        }
+    }
+
+    var agentRunState: AgentRunState = .idle
+    private(set) var isAgentBusy: Bool = false
+    private(set) var isCancelling: Bool = false
+    var runHistory: [AgentRun] = []
+    private(set) var toolCallCount: Int = 0
+    private(set) var runAgentKind: AgentProviderKind?
+    private(set) var runModelRaw: String?
+    private(set) var codexDynamicModels: [CodexAppServerClient.RemoteModel] = []
+    private(set) var acpDynamicModelRevision: Int = 0
+    private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
+    var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue else { return }
             guard !isRestoringState else { return }
@@ -323,7 +339,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
     }
 
-    @Published var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
+    var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             guard selectedModelRaw != oldValue else { return }
             guard !isRestoringState else { return }
@@ -347,7 +363,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
     }
 
-    @Published var selectedModel: AgentModel = .defaultModel {
+    var selectedModel: AgentModel = .defaultModel {
         didSet {
             guard selectedModel != oldValue else { return }
             guard !isRestoringState else { return }
@@ -372,7 +388,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
     }
 
-    @Published var contextBuilderInstructions: String = "" {
+    var contextBuilderInstructions: String = "" {
         didSet {
             guard contextBuilderInstructions != oldValue else { return }
             guard !isRestoringState, let session = activeSession else { return }
@@ -382,7 +398,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     /// Selected context builder prompt IDs for the current tab
-    @Published var selectedContextBuilderPromptIDs: Set<UUID> = [] {
+    var selectedContextBuilderPromptIDs: Set<UUID> = [] {
         didSet {
             guard selectedContextBuilderPromptIDs != oldValue else { return }
             guard !isRestoringState, let session = activeSession else { return }
@@ -391,28 +407,32 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
     }
 
+    private var currentBehaviorSettings: ContextBuilderBehaviorSettings {
+        settingsManager.contextBuilderBehaviorSettings()
+    }
+
     var contextTokenBudget: Int {
-        get { settingsManager.contextBuilderBehaviorSettings().contextTokenBudget }
+        get { currentBehaviorSettings.contextTokenBudget }
         set { updateContextBuilderBehavior { $0.contextTokenBudget = newValue } }
     }
 
     var analysisTokenBudget: Int {
-        get { settingsManager.contextBuilderBehaviorSettings().analysisTokenBudget }
+        get { currentBehaviorSettings.analysisTokenBudget }
         set { updateContextBuilderBehavior { $0.analysisTokenBudget = newValue } }
     }
 
     var enhancementMode: PromptEnhancementMode {
-        get { settingsManager.contextBuilderBehaviorSettings().enhancementMode }
+        get { currentBehaviorSettings.enhancementMode }
         set { updateContextBuilderBehavior { $0.enhancementMode = newValue } }
     }
 
     var followUpAnalysisEnabled: Bool {
-        get { settingsManager.contextBuilderBehaviorSettings().followUpAnalysisEnabled }
+        get { currentBehaviorSettings.followUpAnalysisEnabled }
         set { updateContextBuilderBehavior { $0.followUpAnalysisEnabled = newValue } }
     }
 
     /// Selected follow-up type for automatic analysis (plan/review/question)
-    @Published var selectedFollowUpType: ContextBuilderFollowUpType = .plan {
+    var selectedFollowUpType: ContextBuilderFollowUpType = .plan {
         didSet {
             guard selectedFollowUpType != oldValue else { return }
             guard !isRestoringState else { return }
@@ -424,7 +444,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     var allowUIClarifyingQuestions: Bool {
-        get { settingsManager.contextBuilderBehaviorSettings().allowUIClarifyingQuestions }
+        get { currentBehaviorSettings.allowUIClarifyingQuestions }
         set {
             updateContextBuilderBehavior { settings in
                 settings.allowUIClarifyingQuestions = newValue
@@ -436,12 +456,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     var allowMCPClarifyingQuestions: Bool {
-        get { settingsManager.contextBuilderBehaviorSettings().allowMCPClarifyingQuestions }
+        get { currentBehaviorSettings.allowMCPClarifyingQuestions }
         set { updateContextBuilderBehavior { $0.allowMCPClarifyingQuestions = newValue } }
     }
 
     var questionTimeoutSeconds: TimeInterval {
-        get { settingsManager.contextBuilderBehaviorSettings().questionTimeoutSeconds }
+        get { currentBehaviorSettings.questionTimeoutSeconds }
         set { updateContextBuilderBehavior { $0.questionTimeoutSeconds = newValue } }
     }
 
@@ -457,51 +477,52 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         settingsManager.setContextBuilderBehaviorSettings(settings, commit: true)
     }
 
-    @Published private(set) var sessions: [UUID: TabSession] = [:]
+    private(set) var sessions: [UUID: TabSession] = [:]
 
     /// Current tab ID - derived from promptManager (single source of truth)
     var currentTabID: UUID? {
-        promptManager.activeComposeTabID
+        // Bridge the Combine change even when the two tabs have identical visible state.
+        _ = lastProcessedTabID
+        return promptManager.activeComposeTabID
     }
 
-    /// Track last processed tab to detect changes
     var lastProcessedTabID: UUID?
     /// Immutable generated-answer origin synced from the active tab session
-    @Published private(set) var generatedAnswerRoute: ContextBuilderGeneratedAnswerRoute?
+    private(set) var generatedAnswerRoute: ContextBuilderGeneratedAnswerRoute?
 
     // MARK: - Background Plan Generation State
 
     /// Note: backgroundPlanTask is tracked per-tab in TabSession to allow concurrent plan generation across different tabs.
     /// The single global oracleViewModel is used for all tabs.
     /// True when a plan is being generated in the background (headless mode) - synced from active TabSession
-    @Published private(set) var isBackgroundPlanGenerating: Bool = false
+    private(set) var isBackgroundPlanGenerating: Bool = false
     /// Error message if background plan generation failed - synced from active TabSession
-    @Published private(set) var backgroundPlanError: String?
+    private(set) var backgroundPlanError: String?
     /// Preview-safe projection of the plan response, trimmed to avoid large SwiftUI renders
-    @Published private(set) var backgroundPlanResponsePreviewText: String?
+    private(set) var backgroundPlanResponsePreviewText: String?
     /// Preview-safe projection of the reasoning text, trimmed to avoid large SwiftUI renders
-    @Published private(set) var backgroundPlanReasoningPreviewText: String?
+    private(set) var backgroundPlanReasoningPreviewText: String?
 
     // MARK: - MCP Control State
 
     /// When true, MCP is controlling the current run and UI auto-generate should be suppressed
-    @Published private(set) var isMCPControlledRun: Bool = false
+    private(set) var isMCPControlledRun: Bool = false
     /// MCP response_type requested (plan/question/review/clarify) - synced from active TabSession
-    @Published private(set) var mcpResponseType: String?
+    private(set) var mcpResponseType: String?
     /// Model name that will be used for MCP plan generation - synced from active TabSession
-    @Published private(set) var mcpPlanModel: String?
+    private(set) var mcpPlanModel: String?
 
     // MARK: - Clarifying Questions State
 
     /// Pending structured ask_user interaction from the agent awaiting user response (synced from active TabSession)
-    @Published private(set) var pendingAskUser: AgentAskUserPendingState?
+    private(set) var pendingAskUser: AgentAskUserPendingState?
 
     /// Set of tab IDs that currently have an active discovery run (UI or MCP-initiated)
-    @Published private(set) var tabsWithActiveContextBuilderRun: Set<UUID> = []
+    private(set) var tabsWithActiveContextBuilderRun: Set<UUID> = []
 
     static let backgroundPlanUIRefreshDelayNanos: UInt64 = 200_000_000
-    var pendingBackgroundPlanRefreshTabIDs: Set<UUID> = []
-    var backgroundPlanUIRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var pendingBackgroundPlanRefreshTabIDs: Set<UUID> = []
+    @ObservationIgnored var backgroundPlanUIRefreshTask: Task<Void, Never>?
 
     /// Set of tab IDs that currently have an active plan generation running
     var tabsWithActivePlanGeneration: Set<UUID> {
@@ -634,17 +655,17 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     let promptManager: PromptViewModel
-    weak var workspaceManager: WorkspaceManagerViewModel?
+    @ObservationIgnored weak var workspaceManager: WorkspaceManagerViewModel?
     let mcpServer: MCPServerViewModel
     let providerFactory: ProviderFactory?
 
     /// Chat VM used for headless plan generation from discovery.
     /// Weak to avoid accidental strong cycles with the view layer.
-    weak var oracleViewModel: OracleViewModel?
+    @ObservationIgnored weak var oracleViewModel: OracleViewModel?
     let maxHistoryCount = 5
-    var isRestoringState = false
+    @ObservationIgnored var isRestoringState = false
     let settingsManager: GlobalSettingsStore
-    var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored var cancellables = Set<AnyCancellable>()
 
     var currentWorkspaceID: UUID? {
         workspaceManager?.activeWorkspaceID
@@ -668,18 +689,18 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     /// Track which agents are running (for cleanup)
-    var activeAgentRuns: Set<UUID> = []
+    @ObservationIgnored var activeAgentRuns: Set<UUID> = []
 
     /// Token for tab-close listener (to remove on deinit if needed)
-    var tabCloseListenerToken: UUID?
-    var codexModelsSubscriptionTask: Task<Void, Never>?
-    var openCodeModelsSubscriptionTask: Task<Void, Never>?
-    var cursorModelsSubscriptionTask: Task<Void, Never>?
-    var grokBuildModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var tabCloseListenerToken: UUID?
+    @ObservationIgnored var codexModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var openCodeModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var cursorModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var grokBuildModelsSubscriptionTask: Task<Void, Never>?
     let codexModelPollingService: CodexModelPollingService
     let automaticModelPollingEnabled: Bool
     let perfRecorder: any AgentModePerfRecording
-    var hasPreparedForWindowClose = false
+    @ObservationIgnored var hasPreparedForWindowClose = false
 
     // MARK: - Init / Deinit
 
@@ -750,12 +771,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Live cross-window sync for computed global settings and persisted model selection
+        // Behavior getters track the store directly. Only reapply the persisted model here.
         let settingsObservation = settingsManager.observeChanges { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !hasPreparedForWindowClose else { return }
-                objectWillChange.send()
-                if !hasPreparedForWindowClose, !isRestoringState { applyEffectiveAgentModel() }
+                guard let self, !hasPreparedForWindowClose, !isRestoringState else { return }
+                applyEffectiveAgentModel()
             }
         }
         AnyCancellable { settingsObservation.cancel() }.store(in: &cancellables)
@@ -806,6 +826,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         stopCodexModelsSubscription()
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
+        stopGrokBuildModelsSubscription()
         if let tabCloseListenerToken {
             promptManager.removeComposeTabsWillCloseListener(tabCloseListenerToken)
             self.tabCloseListenerToken = nil
@@ -836,7 +857,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        promptManager.apiSettingsViewModel?.agentModeAvailabilityContext ?? .current
+        // Display names and options also depend on the non-observable ACP registry.
+        _ = acpDynamicModelRevision
+        return promptManager.apiSettingsViewModel?.agentModeAvailabilityContext ?? .current
     }
 
     func defaultModelRaw(for agent: AgentProviderKind) -> String {
@@ -973,13 +996,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         openCodeModelsSubscriptionTask = Task { [weak self, workspacePath] in
             let stream = await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    acpDynamicModelRevision &+= 1
-                    handleAgentProviderAvailabilityChanged()
-                    syncSelectedACPModelFromRegistryIfNeeded(for: .openCode)
-                }
+                guard !Task.isCancelled, let self, !hasPreparedForWindowClose else { return }
+                handleACPModelChange(for: .openCode)
             }
         }
     }
@@ -1009,13 +1027,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         cursorModelsSubscriptionTask = Task { [weak self, workspacePath] in
             let stream = await CursorACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    acpDynamicModelRevision &+= 1
-                    handleAgentProviderAvailabilityChanged()
-                    syncSelectedACPModelFromRegistryIfNeeded(for: .cursor)
-                }
+                guard !Task.isCancelled, let self, !hasPreparedForWindowClose else { return }
+                handleACPModelChange(for: .cursor)
             }
         }
     }
@@ -1045,13 +1058,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         grokBuildModelsSubscriptionTask = Task { [weak self, workspacePath] in
             let stream = await GrokBuildACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    acpDynamicModelRevision &+= 1
-                    handleAgentProviderAvailabilityChanged()
-                    syncSelectedACPModelFromRegistryIfNeeded(for: .grokBuild)
-                }
+                guard !Task.isCancelled, let self, !hasPreparedForWindowClose else { return }
+                handleACPModelChange(for: .grokBuild)
             }
         }
     }
@@ -1059,6 +1067,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     func stopGrokBuildModelsSubscription() {
         grokBuildModelsSubscriptionTask?.cancel()
         grokBuildModelsSubscriptionTask = nil
+    }
+
+    func handleACPModelChange(for agent: AgentProviderKind) {
+        acpDynamicModelRevision &+= 1
+        handleAgentProviderAvailabilityChanged()
+        syncSelectedACPModelFromRegistryIfNeeded(for: agent)
     }
 
     func syncSelectedACPModelFromRegistryIfNeeded(for agent: AgentProviderKind) {

@@ -218,7 +218,7 @@ enum ContextBuilderBehaviorPresentation: Equatable {
 }
 
 struct ContextBuilderAgentView: View {
-    @ObservedObject var viewModel: ContextBuilderAgentViewModel
+    @Bindable var viewModel: ContextBuilderAgentViewModel
     let oracleViewModel: OracleViewModel
     @Binding var planningModelName: String
     let availableModels: [AIModel]
@@ -287,7 +287,7 @@ struct ContextBuilderAgentView: View {
     // MARK: - Context Builder Prompts
 
     @State private var showPromptsOverlay = false
-    @ObservedObject private var promptStorage = ContextBuilderPromptStorage.shared
+    private let promptStorage = ContextBuilderPromptStorage.shared
 
     // MARK: - Background Plan Section
 

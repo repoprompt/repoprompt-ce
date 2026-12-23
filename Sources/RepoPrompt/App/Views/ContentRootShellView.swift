@@ -61,7 +61,7 @@ struct ContentRootShellView: View {
                     windowStatesManager: viewModel.windowStatesManager
                 )
                 .id(generation)
-                .environmentObject(viewModel.state.mcpServer)
+                .environment(viewModel.state.mcpServer)
                 .transition(.identity)
                 .zIndex(1000)
             }
@@ -197,7 +197,7 @@ struct ContentRootShellView: View {
 /// Observes the per-window MCP model directly so a settlement recovery redraws
 /// without depending on an unrelated `ContentViewModel` publication.
 private struct CodeStructureSettlementLimitNoticeBanner: View {
-    @ObservedObject var server: MCPServerViewModel
+    let server: MCPServerViewModel
 
     var body: some View {
         if let notice = server.codeStructureSettlementLimitNotice {
@@ -230,7 +230,7 @@ private struct CodeStructureSettlementLimitNoticeBanner: View {
 struct WorkspaceApprovalOverlayPresenter: View {
     let windowID: Int
     let onPresented: () -> Void
-    @ObservedObject private var approvalManager = WorkspaceApprovalManager.shared
+    private let approvalManager = WorkspaceApprovalManager.shared
 
     var body: some View {
         let request = approvalManager.presentedRequest(inWindowID: windowID)

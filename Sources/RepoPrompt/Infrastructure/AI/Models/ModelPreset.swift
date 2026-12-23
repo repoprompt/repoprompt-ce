@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -388,13 +389,14 @@ struct ChatPresetMappings: Codable, Equatable {
 
 /// Manages storage and retrieval of model presets
 @MainActor
-class ModelPresetsManager: ObservableObject {
+@Observable
+class ModelPresetsManager {
     static let shared = ModelPresetsManager()
 
-    private let presetFileStore: PresetFileStore
+    @ObservationIgnored private let presetFileStore: PresetFileStore
 
-    @Published var presets: [ModelPreset] = []
-    @Published private(set) var persistenceErrorMessage: String?
+    var presets: [ModelPreset] = []
+    private(set) var persistenceErrorMessage: String?
 
     init(presetFileStore: PresetFileStore = .shared) {
         self.presetFileStore = presetFileStore

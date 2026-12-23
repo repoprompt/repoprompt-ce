@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceCore
@@ -467,7 +469,8 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
         let suiteName = "ContextBuilderGlobalTabSettings.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
-        let store = try GlobalSettingsStore(
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = GlobalSettingsStore(
             defaults: defaults,
             fileStore: GlobalSettingsFileStore(
                 fileURL: settingsRoot.appendingPathComponent("Settings/globalSettings.json")
@@ -479,13 +482,19 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
 
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
-
         let composition = WindowStateCompositionFactory.make(
             windowID: -602,
             sharedMCPService: MCPService(),
-            settingsStore: store
+            settingsStore: store,
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
+        GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        defer {
+            composition.contextBuilderAgentViewModel.prepareForWindowClose()
+            composition.mcpServer.stopServiceObservation()
+            composition.workspaceManager.prepareForWindowClose()
+        }
         await composition.workspaceManager.awaitInitialized()
 
         let root = FileManager.default.temporaryDirectory
@@ -532,8 +541,8 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
             syncPromptText: true
         )
 
-        var storeEmissions = 0
-        let subscription = store.observeChanges { _ in storeEmissions += 1 }
+        let storeEmissions = OSAllocatedUnfairLock(initialState: 0)
+        let subscription = store.observeChanges { _ in storeEmissions.withLock { $0 += 1 } }
         defer { subscription.cancel() }
 
         await composition.promptManager.switchComposeTab(firstTab.id)
@@ -548,6 +557,244 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedContextBuilderPromptIDs, [secondPromptID])
         XCTAssertEqual(viewModel.selectedFollowUpType, .review)
         XCTAssertTrue(viewModel.followUpAnalysisEnabled)
-        XCTAssertEqual(storeEmissions, 0)
+        XCTAssertEqual(storeEmissions.withLock { $0 }, 0)
+    }
+
+    private func withObservationFixture(
+        _ body: @MainActor (ContextBuilderAgentViewModel) throws -> Void
+    ) async throws {
+        let settingsRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ContextBuilderObservationIsolation-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: settingsRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: settingsRoot) }
+
+        let suiteName = "ContextBuilderObservationIsolation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(
+                fileURL: settingsRoot.appendingPathComponent("Settings/globalSettings.json")
+            )
+        )
+
+        // MCPServerViewModel reads shared auto-start synchronously at construction.
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        let composition = WindowStateCompositionFactory.make(
+            windowID: -603,
+            sharedMCPService: MCPService(),
+            settingsStore: store,
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        defer {
+            composition.contextBuilderAgentViewModel.prepareForWindowClose()
+            composition.mcpServer.stopServiceObservation()
+            composition.workspaceManager.prepareForWindowClose()
+        }
+        await composition.workspaceManager.awaitInitialized()
+
+        try body(composition.contextBuilderAgentViewModel)
+    }
+
+    func testContextBuilderViewModelObservationIsolatesBehaviorSettingsFromAgentLog() async throws {
+        try await withObservationFixture { viewModel in
+            let store = viewModel.settingsManager
+            let initialBudget = viewModel.contextTokenBudget
+            let updatedBudget = initialBudget == 95000 ? 110_000 : 95000
+            let budgetChanged = OSAllocatedUnfairLock(initialState: false)
+            let logChanged = OSAllocatedUnfairLock(initialState: false)
+
+            withObservationTracking {
+                _ = viewModel.contextTokenBudget
+            } onChange: {
+                budgetChanged.withLock { $0 = true }
+            }
+
+            withObservationTracking {
+                _ = viewModel.agentLog
+            } onChange: {
+                logChanged.withLock { $0 = true }
+            }
+
+            viewModel.agentLog = [AgentLogEntry(timestamp: Date(), type: .system, message: "Log update")]
+            XCTAssertTrue(logChanged.withLock { $0 })
+            store.setShowTooltips(!store.showTooltips(), commit: false)
+            XCTAssertFalse(budgetChanged.withLock { $0 })
+
+            logChanged.withLock { $0 = false }
+            withObservationTracking {
+                _ = viewModel.agentLog
+            } onChange: {
+                logChanged.withLock { $0 = true }
+            }
+
+            var nextSettings = store.contextBuilderBehaviorSettings()
+            nextSettings.contextTokenBudget = updatedBudget
+            store.setContextBuilderBehaviorSettings(nextSettings, commit: true)
+
+            XCTAssertTrue(budgetChanged.withLock { $0 })
+            XCTAssertEqual(viewModel.contextTokenBudget, updatedBudget)
+            XCTAssertFalse(logChanged.withLock { $0 })
+        }
+    }
+
+    func testActiveTabObservationMovesBetweenExistingIdleSessions() async throws {
+        try await withObservationFixture { viewModel in
+            let first = viewModel.session(for: UUID())
+            let second = viewModel.session(for: UUID())
+            viewModel.promptManager.setActiveComposeTabID(first.tabID)
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            @MainActor func observePlan() {
+                withObservationTracking {
+                    _ = viewModel.planStatus(for: viewModel.currentTabID)
+                } onChange: {
+                    changed.withLock { $0 = true }
+                }
+            }
+
+            observePlan()
+            viewModel.promptManager.setActiveComposeTabID(second.tabID)
+            XCTAssertTrue(changed.withLock { $0 })
+            XCTAssertEqual(viewModel.currentTabID, second.tabID)
+            changed.withLock { $0 = false }
+            observePlan()
+            first.isBackgroundPlanGenerating = true
+            XCTAssertFalse(changed.withLock { $0 })
+            second.isBackgroundPlanGenerating = true
+            XCTAssertTrue(changed.withLock { $0 })
+            XCTAssertEqual(viewModel.planStatus(for: viewModel.currentTabID), .generating)
+        }
+    }
+
+    func testStreamedPreviewInvalidatesVisibleLogWithoutChangingRowIdentity() async throws {
+        try await withObservationFixture { viewModel in
+            let session = viewModel.session(for: UUID())
+            viewModel.promptManager.setActiveComposeTabID(session.tabID)
+            XCTAssertTrue(session.applyAssistantOutputPreview("First"))
+            viewModel.updateAgentLogBinding(from: session)
+            let entry = try XCTUnwrap(viewModel.agentLog.first)
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                _ = viewModel.agentLog.first?.message
+            } onChange: {
+                changed.withLock { $0 = true }
+            }
+
+            viewModel.updateAgentLogBinding(from: session)
+            XCTAssertFalse(changed.withLock { $0 })
+            XCTAssertTrue(session.applyAssistantOutputPreview("First and second"))
+            viewModel.updateAgentLogBinding(from: session)
+            XCTAssertTrue(changed.withLock { $0 })
+            XCTAssertEqual(viewModel.agentLog.first?.id, entry.id)
+            XCTAssertEqual(viewModel.agentLog.first?.message, "First and second")
+            XCTAssertEqual(viewModel.toolCallCount, 0)
+        }
+    }
+
+    func testDiscoveryRefreshesTheRunLabelWithoutChangingTheRawModel() async throws {
+        try await withObservationFixture { viewModel in
+            let session = viewModel.session(for: UUID())
+            session.lastRunAgentKind = .openCode
+            session.lastRunModelRaw = "test/unchanged-model"
+            viewModel.applySessionToBindings(session)
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                _ = viewModel.runModelDisplayName
+            } onChange: {
+                changed.withLock { $0 = true }
+            }
+
+            viewModel.handleACPModelChange(for: .openCode)
+            XCTAssertTrue(changed.withLock { $0 })
+            XCTAssertEqual(viewModel.runAgentKind, .openCode)
+            XCTAssertEqual(viewModel.runModelRaw, "test/unchanged-model")
+        }
+    }
+}
+
+@MainActor
+final class ContextBuilderPromptStorageTests: XCTestCase {
+    func testPromptStoragePublishesEditsInOrderAndPreservesAnIndependentPin() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileURL = root.appendingPathComponent("prompts.json")
+        let suite = "ContextBuilderPromptStorage.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let storage = ContextBuilderPromptStorage(fileURL: fileURL, defaults: defaults)
+        XCTAssertNil(storage.readOnlyReason)
+        let first = ContextBuilderPrompt(title: "Original", content: "Before")
+        let second = ContextBuilderPrompt(title: "Another", content: "Second")
+        storage.addPrompt(first)
+        storage.addPrompt(second)
+        XCTAssertEqual(storage.prompts, [first, second])
+        XCTAssertTrue(storage.togglePinned(first))
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = storage.promptText(for: [first.id])
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+
+        storage.editPrompt(id: first.id, title: "Edited", content: "After")
+        XCTAssertTrue(changed.withLock { $0 })
+        XCTAssertEqual(storage.pinnedPromptIDs, [first.id])
+        XCTAssertFalse(storage.togglePinned(first), "A stale row should toggle the current pin without restoring old text")
+        storage.setPinned(true, for: first.id)
+
+        // Opening a second reader drains the same serial queue without a timing wait.
+        let reopened = ContextBuilderPromptStorage(fileURL: fileURL, defaults: defaults)
+        XCTAssertEqual(reopened.prompts, storage.prompts)
+        XCTAssertEqual(reopened.pinnedPromptIDs, [first.id])
+        XCTAssertEqual(reopened.promptText(for: [first.id]), "<meta prompt=\"Edited\">\nAfter\n</meta prompt>")
+        XCTAssertEqual(reopened.prompts.last, second)
+    }
+
+    func testPromptStoragePreservesUnknownFieldsByRefusingToRewriteTheFile() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let original = Data(#"[{"title":"Known","content":"First"},{"title":"Future","content":"Keep","newSetting":42}]"#.utf8)
+        try original.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let suite = "ContextBuilderPromptStorage.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let storage = ContextBuilderPromptStorage(fileURL: fileURL, defaults: defaults)
+        XCTAssertNotNil(storage.readOnlyReason)
+        let known = try XCTUnwrap(storage.prompts.first)
+        XCTAssertEqual(storage.promptText(for: [known.id]), "<meta prompt=\"Known\">\nFirst\n</meta prompt>")
+        XCTAssertEqual(storage.prompts.last?.content, "Keep")
+        storage.addPrompt(ContextBuilderPrompt(title: "Ignored", content: "Text"))
+        storage.editPrompt(id: known.id, title: "Overwrite", content: "Edit")
+        storage.removePrompt(known)
+        XCTAssertFalse(storage.togglePinned(known))
+        XCTAssertEqual(storage.prompts.count, 2)
+        XCTAssertEqual(storage.prompts.first, known)
+        XCTAssertNotNil(ContextBuilderPromptStorage(fileURL: fileURL, defaults: defaults).readOnlyReason)
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
+    }
+
+    func testPreviouslySavedPromptWithoutPinIsAvailableOnFirstRead() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let original = Data(#"[{"title":"Saved","content":"Original body"}]"#.utf8)
+        try original.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let suite = "ContextBuilderPromptStorage.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let storage = ContextBuilderPromptStorage(fileURL: url, defaults: defaults)
+        XCTAssertNil(storage.readOnlyReason)
+        let loaded = try XCTUnwrap(storage.prompts.first)
+        XCTAssertEqual(loaded.title, "Saved")
+        XCTAssertEqual(loaded.content, "Original body")
+        XCTAssertFalse(loaded.isPinned)
+        XCTAssertEqual(try Data(contentsOf: url), original)
     }
 }

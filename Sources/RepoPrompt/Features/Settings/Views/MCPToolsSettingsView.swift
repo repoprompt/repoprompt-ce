@@ -2,8 +2,8 @@ import RepoPromptDesignSystem
 import SwiftUI
 
 struct MCPToolsSettingsView: View {
-    @ObservedObject var server: MCPServerViewModel
-    @ObservedObject private var toolStore = ToolAvailabilityStore.shared
+    let server: MCPServerViewModel
+    private let toolStore = ToolAvailabilityStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var windowToolsEnabledBinding: Binding<Bool> {
