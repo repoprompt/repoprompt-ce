@@ -286,4 +286,110 @@ final class AgentContextDrawerUIStoreTests: XCTestCase {
             canRemove: true
         )
     }
+
+    func testAgentRepromptUIStoreTracksPropertiesIndependently() {
+        let store = AgentRepromptUIStore()
+        let tabID = UUID()
+        let presentationsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.presentations
+        } onChange: {
+            presentationsChanged.withLock { $0 += 1 }
+        }
+
+        store.requestComposerFocus(tabID: tabID)
+        store.rememberCancelledDraft(tabID: tabID, text: "draft")
+        store.draftUpdate = .init(operationID: UUID(), tabID: tabID, revision: 1, text: "updated")
+        store.recover(tabID: tabID, text: "recovered", originalDraft: "orig", reason: "test", currentDraft: "orig")
+        XCTAssertEqual(
+            presentationsChanged.withLock { $0 },
+            0,
+            "Unrelated reprompt store mutations must not invalidate presentations observers"
+        )
+
+        store.presentations[tabID] = .init(id: UUID(), sourceTabID: tabID, original: "orig", modelName: "model")
+        XCTAssertEqual(presentationsChanged.withLock { $0 }, 1)
+    }
+
+    func testAgentWorkflowStoreTracksPropertiesIndependentlyAndNotifiesCustomWorkflowListeners() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentWorkflowStoreObservableTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "AgentWorkflowStoreObservableTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AgentWorkflowStore(workflowsDirectoryURL: dir, userDefaults: defaults)
+        await store.waitForRefresh()
+
+        let featuredChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.featuredWorkflowIDs
+        } onChange: {
+            featuredChanged.withLock { $0 += 1 }
+        }
+
+        // Showing a non-featured built-in workflow mutates hiddenBuiltInIDs without touching featuredWorkflowIDs.
+        store.setBuiltInVisibility(.build, isVisible: true)
+        XCTAssertEqual(
+            featuredChanged.withLock { $0 },
+            0,
+            "Mutating hiddenBuiltInIDs without changing featuredWorkflowIDs must not invalidate featuredWorkflowIDs observers"
+        )
+
+        var listenerCalls = 0
+        let token = store.addCustomWorkflowsDidChangeListener {
+            listenerCalls += 1
+        }
+        let created = try store.createWorkflow(name: "Custom Flow")
+        XCTAssertEqual(listenerCalls, 1)
+
+        store.removeCustomWorkflowsDidChangeListener(token)
+        try store.deleteWorkflow(created)
+        XCTAssertEqual(listenerCalls, 1)
+    }
+
+    func testSelectedFilePreviewCoordinatorTracksRowIDIndependentlyFromPreviewContent() async {
+        let coordinator = AgentSelectedFilePreviewLoadCoordinator()
+        let row = makeRow(fileID: UUID(), rootID: UUID(), name: "Sample.swift", path: "Sources/Sample.swift", tokens: 12)
+
+        let gate = AsyncStream.makeStream(of: String?.self)
+        coordinator.openPreview(row: row) { _, _ in
+            var iterator = gate.stream.makeAsyncIterator()
+            return await iterator.next() ?? nil
+        }
+        XCTAssertEqual(coordinator.activePreviewRowID, row.id)
+        XCTAssertTrue(coordinator.isLoadingPreview)
+
+        let activeRowChanged = OSAllocatedUnfairLock(initialState: 0)
+        let previewTextChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = coordinator.activePreviewRowID
+        } onChange: {
+            activeRowChanged.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = coordinator.previewText
+        } onChange: {
+            previewTextChanged.withLock { $0 += 1 }
+        }
+
+        gate.continuation.yield("let value = 42")
+        gate.continuation.finish()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while coordinator.isLoadingPreview, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+
+        XCTAssertFalse(coordinator.isLoadingPreview)
+        XCTAssertEqual(coordinator.previewText, "let value = 42")
+        XCTAssertEqual(
+            activeRowChanged.withLock { $0 },
+            0,
+            "Finishing a preview load for the active row must not invalidate activePreviewRowID observers"
+        )
+        XCTAssertEqual(previewTextChanged.withLock { $0 }, 1)
+    }
 }

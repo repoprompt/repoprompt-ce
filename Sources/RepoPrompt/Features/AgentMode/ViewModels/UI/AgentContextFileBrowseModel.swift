@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import OSLog
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext
@@ -128,7 +128,8 @@ enum AgentContextFileBrowseRow: Equatable, Identifiable {
 }
 
 @MainActor
-final class AgentContextFileBrowseModel: ObservableObject {
+@Observable
+final class AgentContextFileBrowseModel {
     typealias MutationExecutor = @MainActor (
         _ paths: [String],
         _ targetState: WorkspacePreResolvedSelectionTargetState,
@@ -183,61 +184,61 @@ final class AgentContextFileBrowseModel: ObservableObject {
 
     private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "ContextFileBrowse")
 
-    @Published private(set) var phase: AgentContextFileBrowsePhase = .inactive
-    @Published private(set) var roots: [AgentContextFileBrowseRoot] = []
-    @Published private(set) var rows: [AgentContextFileBrowseRow] = []
-    @Published private(set) var visibleInteractiveRowOrder: [AgentContextFileBrowseNodeID] = []
-    @Published private(set) var searchGroups: [AgentContextFileBrowseSearchRootGroup] = []
-    @Published private(set) var expandedNodeIDs: Set<AgentContextFileBrowseNodeID> = []
-    @Published private(set) var loadingChildNodeIDs: Set<AgentContextFileBrowseNodeID> = []
-    @Published private(set) var inFlightPaths: Set<String> = []
-    @Published private(set) var pendingMutationIdentities: Set<WorkspaceSelectionIdentity> = []
-    @Published private(set) var focusTarget: AgentContextFileBrowseFocusTarget?
-    @Published private(set) var notice: AgentContextFileBrowseNotice?
-    @Published private(set) var accessibilityAnnouncement: AgentContextFileBrowseAccessibilityAnnouncement?
-    @Published private(set) var query = ""
-    @Published private(set) var rootScope: AgentContextFileBrowseRootScope = .allRoots
-    @Published private(set) var addMode: AgentContextFileBrowseAddMode = .full
-    @Published private(set) var codeMapsGloballyDisabled = false
-    @Published private(set) var tokenReadinessRevision: UInt64 = 0
+    private(set) var phase: AgentContextFileBrowsePhase = .inactive
+    private(set) var roots: [AgentContextFileBrowseRoot] = []
+    private(set) var rows: [AgentContextFileBrowseRow] = []
+    private(set) var visibleInteractiveRowOrder: [AgentContextFileBrowseNodeID] = []
+    private(set) var searchGroups: [AgentContextFileBrowseSearchRootGroup] = []
+    private(set) var expandedNodeIDs: Set<AgentContextFileBrowseNodeID> = []
+    private(set) var loadingChildNodeIDs: Set<AgentContextFileBrowseNodeID> = []
+    private(set) var inFlightPaths: Set<String> = []
+    private(set) var pendingMutationIdentities: Set<WorkspaceSelectionIdentity> = []
+    private(set) var focusTarget: AgentContextFileBrowseFocusTarget?
+    private(set) var notice: AgentContextFileBrowseNotice?
+    private(set) var accessibilityAnnouncement: AgentContextFileBrowseAccessibilityAnnouncement?
+    private(set) var query = ""
+    private(set) var rootScope: AgentContextFileBrowseRootScope = .allRoots
+    private(set) var addMode: AgentContextFileBrowseAddMode = .full
+    private(set) var codeMapsGloballyDisabled = false
+    private(set) var tokenReadinessRevision: UInt64 = 0
 
-    private let service: AgentContextFileBrowseService
-    private let estimator: AgentContextFileSizeEstimator
-    private let mutationExecutor: MutationExecutor
-    private let searchDebounceNanoseconds: UInt64
-    private let noticeDurationNanoseconds: UInt64
+    @ObservationIgnored private let service: AgentContextFileBrowseService
+    @ObservationIgnored private let estimator: AgentContextFileSizeEstimator
+    @ObservationIgnored private let mutationExecutor: MutationExecutor
+    @ObservationIgnored private let searchDebounceNanoseconds: UInt64
+    @ObservationIgnored private let noticeDurationNanoseconds: UInt64
 
-    private var session: Session?
-    private var mutationRouteProof: AgentContextFileBrowseRouteProof?
-    private var sessionGeneration: UInt64 = 0
-    private var sessionCatalogGeneration: UInt64?
-    private var searchGeneration: UInt64 = 0
-    private var authoritativeSelection = StoredSelection()
-    private var authoritativeSelectionUpdateVersion: UInt64 = 0
-    private var exportRows: [AgentContextExportRow] = []
-    private var heldModesByPath: [String: AgentContextFileBrowseHeldMode] = [:]
-    private var automaticCodemapPaths: Set<String> = []
-    private var didLogSelectionOverlap = false
-    private var acceptedRootGenerationByRootID: [UUID: UInt64] = [:]
-    private var selectedAncestorDirectoryPaths: Set<String> = []
-    private var retainedExpansion: RetainedExpansion?
-    private var pendingExpansionRestorePaths: Set<String> = []
-    private var enabledNodeIDs: Set<AgentContextFileBrowseNodeID> = []
-    private var hierarchyByContainer: [AgentContextFileBrowseNodeID: AgentContextFileBrowseHierarchy] = [:]
-    private var containerAggregates: [AgentContextFileBrowseNodeID: ContainerAggregate] = [:]
-    private var containerIDsByFileID: [UUID: Set<AgentContextFileBrowseNodeID>] = [:]
-    private var containerFileContributionByPath: [String: ContainerFileContribution] = [:]
-    private var filesByID: [UUID: AgentContextFileBrowseFile] = [:]
-    private var foldersByID: [UUID: AgentContextFileBrowseFolder] = [:]
-    private var tokenEstimatesByFileID: [UUID: AgentContextFileBrowseTokenEstimate] = [:]
-    private var estimateOwnerByFileID: [UUID: AgentContextFileBrowseNodeID] = [:]
-    private var hierarchyTasks: [AgentContextFileBrowseNodeID: Task<Void, Never>] = [:]
-    private var tokenTasks: [AgentContextFileBrowseNodeID: Task<Void, Never>] = [:]
-    private var searchTask: Task<Void, Never>?
-    private var mutationWorker: MutationWorker?
-    private var mutationQueue: [MutationRequest] = []
-    private var pendingMutationCountByIdentity: [WorkspaceSelectionIdentity: Int] = [:]
-    private var noticeDismissalTask: Task<Void, Never>?
+    @ObservationIgnored private var session: Session?
+    @ObservationIgnored private var mutationRouteProof: AgentContextFileBrowseRouteProof?
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var sessionCatalogGeneration: UInt64?
+    @ObservationIgnored private var searchGeneration: UInt64 = 0
+    @ObservationIgnored private var authoritativeSelection = StoredSelection()
+    @ObservationIgnored private var authoritativeSelectionUpdateVersion: UInt64 = 0
+    @ObservationIgnored private var exportRows: [AgentContextExportRow] = []
+    @ObservationIgnored private var heldModesByPath: [String: AgentContextFileBrowseHeldMode] = [:]
+    @ObservationIgnored private var automaticCodemapPaths: Set<String> = []
+    @ObservationIgnored private var didLogSelectionOverlap = false
+    @ObservationIgnored private var acceptedRootGenerationByRootID: [UUID: UInt64] = [:]
+    @ObservationIgnored private var selectedAncestorDirectoryPaths: Set<String> = []
+    @ObservationIgnored private var retainedExpansion: RetainedExpansion?
+    @ObservationIgnored private var pendingExpansionRestorePaths: Set<String> = []
+    @ObservationIgnored private var enabledNodeIDs: Set<AgentContextFileBrowseNodeID> = []
+    @ObservationIgnored private var hierarchyByContainer: [AgentContextFileBrowseNodeID: AgentContextFileBrowseHierarchy] = [:]
+    @ObservationIgnored private var containerAggregates: [AgentContextFileBrowseNodeID: ContainerAggregate] = [:]
+    @ObservationIgnored private var containerIDsByFileID: [UUID: Set<AgentContextFileBrowseNodeID>] = [:]
+    @ObservationIgnored private var containerFileContributionByPath: [String: ContainerFileContribution] = [:]
+    @ObservationIgnored private var filesByID: [UUID: AgentContextFileBrowseFile] = [:]
+    @ObservationIgnored private var foldersByID: [UUID: AgentContextFileBrowseFolder] = [:]
+    @ObservationIgnored private var tokenEstimatesByFileID: [UUID: AgentContextFileBrowseTokenEstimate] = [:]
+    @ObservationIgnored private var estimateOwnerByFileID: [UUID: AgentContextFileBrowseNodeID] = [:]
+    @ObservationIgnored private var hierarchyTasks: [AgentContextFileBrowseNodeID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var tokenTasks: [AgentContextFileBrowseNodeID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var mutationWorker: MutationWorker?
+    @ObservationIgnored private var mutationQueue: [MutationRequest] = []
+    @ObservationIgnored private var pendingMutationCountByIdentity: [WorkspaceSelectionIdentity: Int] = [:]
+    @ObservationIgnored private var noticeDismissalTask: Task<Void, Never>?
 
     init(
         service: AgentContextFileBrowseService,

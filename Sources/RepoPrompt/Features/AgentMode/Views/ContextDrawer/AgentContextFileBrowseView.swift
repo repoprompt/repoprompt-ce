@@ -8,7 +8,7 @@ import SwiftUI
 /// over `AgentContextFileBrowseModel`; enabled checkboxes mutate the captured chat
 /// selection immediately through the model.
 struct AgentContextFileBrowseView: View {
-    @ObservedObject var model: AgentContextFileBrowseModel
+    let model: AgentContextFileBrowseModel
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @FocusState private var focus: AgentContextFileBrowseFocusTarget?

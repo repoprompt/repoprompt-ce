@@ -80,7 +80,7 @@ struct AgentContextSelectedFileCardMetricRowPresentation: Equatable {
 struct AgentContextSelectedFileCard: View, AgentSelectedFilePresenting {
     let row: AgentContextExportRow
     let canRemove: Bool
-    @ObservedObject var previewCoordinator: AgentSelectedFilePreviewLoadCoordinator
+    let previewCoordinator: AgentSelectedFilePreviewLoadCoordinator
     let onLoadContent: (AgentContextExportRow, AgentContextExportRow.ContentPurpose) async -> String?
     let onPromoteToFullFile: ((AgentContextExportRow) -> Void)?
     let onDemoteToCodemap: ((AgentContextExportRow) -> Void)?

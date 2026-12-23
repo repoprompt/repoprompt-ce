@@ -578,12 +578,14 @@ extension AgentModeViewModel {
             }
         }
 
-        workflowStore.$customWorkflows
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+        listeners.addToken(
+            workflowStore.addCustomWorkflowsDidChangeListener { [weak self] in
                 self?.revalidateSelectedCustomWorkflows()
             }
-            .store(in: &cancellables)
+        ) { [weak workflowStore] token in
+            workflowStore?.removeCustomWorkflowsDidChangeListener(token)
+        }
+        revalidateSelectedCustomWorkflows()
     }
 
     func installAgentSessionLifecycleProjectionAuthority() {

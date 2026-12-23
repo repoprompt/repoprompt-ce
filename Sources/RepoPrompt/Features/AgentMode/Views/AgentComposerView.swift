@@ -32,7 +32,7 @@ struct AgentComposerView: View, Equatable {
     let currentTabID: UUID?
     var repromptViewModel: AgentModeViewModel?
     var subject = AgentComposerSubject.currentTab
-    @ObservedObject var repromptStore = AgentRepromptUIStore()
+    let repromptStore: AgentRepromptUIStore
     let pendingSubmissionStore: AgentComposerUIStore
 
     @Binding var resetTextFieldTrigger: Bool
@@ -71,7 +71,7 @@ struct AgentComposerView: View, Equatable {
         self.currentTabID = currentTabID
         self.repromptViewModel = repromptViewModel
         self.subject = subject
-        _repromptStore = ObservedObject(wrappedValue: repromptStore)
+        self.repromptStore = repromptStore
         self.pendingSubmissionStore = pendingSubmissionStore
         _resetTextFieldTrigger = resetTextFieldTrigger
         _composerBottomInset = composerBottomInset
@@ -529,11 +529,10 @@ struct AgentComposerView: View, Equatable {
                   repromptViewModel?.currentTabID == request.tabID else { return }
             composerFocusRestoreRequest = request.id
         }
-        .onReceive(repromptStore.$draftUpdate) { update in
+        .onChange(of: repromptStore.draftUpdate, initial: true) { _, update in
             guard let update, update.tabID == currentTabID else { return }
             // Read the canonical draft, not a queued older payload, and acknowledge restoration fragments.
             loadDraftFromSession(for: update.tabID)
-            // @Published delivers before the stored property changes; acknowledge the incoming revision.
             acknowledgedRepromptPublicationsByTab[update.tabID] = update.identity
         }
         .task(id: repromptAutoSendReadyID) { @MainActor in

@@ -1,6 +1,8 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -1000,20 +1002,24 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         let tabID = fixture.session.tabID
         let generated = "# Ready\n\n" + String(repeating: "Final rewrite. ", count: 80) + "Done."
         vm.repromptService = .init(transport: { _, _, publish in try await publish(generated) })
-        var sawPublication = false
-        let observation = vm.repromptUIStore.$autoSendRequests.sink { requests in
-            guard let request = requests[tabID] else { return }
-            sawPublication = true
-            XCTAssertFalse(
-                vm.consumeRepromptAutoSend(request, tabID: tabID, visibleDraft: generated, hasMarkedText: false),
-                "Combine delivers in willSet; dispatch must wait for committed state"
-            )
+        let publicationState = OSAllocatedUnfairLock(initialState: (sawPublication: false, wasUncommittedDuringWillSet: false))
+        withObservationTracking {
+            _ = vm.repromptUIStore.autoSendRequests
+        } onChange: {
+            MainActor.assumeIsolated {
+                let uncommitted = vm.repromptUIStore.autoSendRequests[tabID] == nil
+                publicationState.withLock {
+                    $0.sawPublication = true
+                    $0.wasUncommittedDuringWillSet = uncommitted
+                }
+            }
         }
-        defer { observation.cancel() }
         XCTAssertTrue(try fixture.begin(text: "Original"))
         try await ready(fixture)
         let request = try XCTUnwrap(vm.repromptUIStore.autoSendRequest)
-        XCTAssertTrue(sawPublication)
+        let observed = publicationState.withLock { $0 }
+        XCTAssertTrue(observed.sawPublication)
+        XCTAssertTrue(observed.wasUncommittedDuringWillSet, "Observation onChange delivers in willSet before autoSendRequests commits")
         XCTAssertEqual(request.text, generated)
         // A lagging native streaming chunk is not the autosend authority. The canonical
         // final draft is installed already, and native edits/marked text fence consumption.

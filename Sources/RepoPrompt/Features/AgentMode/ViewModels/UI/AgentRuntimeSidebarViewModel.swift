@@ -1,11 +1,13 @@
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import SwiftUI
 
 @MainActor
-final class AgentRuntimeSidebarViewModel: ObservableObject {
+@Observable
+final class AgentRuntimeSidebarViewModel {
     enum UsageSource: String, Equatable {
         case codexLive
         case toolDerived
@@ -87,8 +89,8 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var snapshot: ContextSnapshot = .init()
-    @Published private(set) var latestContextBuilderResult: ToolResultDTOs.ContextBuilderDTO?
+    private(set) var snapshot: ContextSnapshot = .init()
+    private(set) var latestContextBuilderResult: ToolResultDTOs.ContextBuilderDTO?
 
     private struct SelectionToolMetrics: Equatable {
         let fileCount: Int
@@ -124,13 +126,13 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
         let timestamp: Date
     }
 
-    private var latestWorkspaceContext: TimestampedToolResult<ToolResultDTOs.PromptContextDTO>?
-    private var latestManageSelection: TimestampedToolResult<ToolResultDTOs.SelectionReply>?
-    private var observedReadFiles: Set<String> = []
-    private var processedItemIDs: Set<UUID> = []
-    private var activeTranscriptFirstItemID: UUID?
-    private var lastSeenCodexUsage: AgentContextUsage?
-    private var lastUpdatedAt: Date?
+    @ObservationIgnored private var latestWorkspaceContext: TimestampedToolResult<ToolResultDTOs.PromptContextDTO>?
+    @ObservationIgnored private var latestManageSelection: TimestampedToolResult<ToolResultDTOs.SelectionReply>?
+    @ObservationIgnored private var observedReadFiles: Set<String> = []
+    @ObservationIgnored private var processedItemIDs: Set<UUID> = []
+    @ObservationIgnored private var activeTranscriptFirstItemID: UUID?
+    @ObservationIgnored private var lastSeenCodexUsage: AgentContextUsage?
+    @ObservationIgnored private var lastUpdatedAt: Date?
 
     func update(
         snapshot transcriptSnapshot: AgentTranscriptAnalyticsSnapshot,

@@ -80,18 +80,18 @@ struct AgentContextControlDrawerView: View {
     let detailStore: AgentContextDrawerDetailStore
     let isPresented: Bool
     @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel
+    let runtimeVM: AgentRuntimeSidebarViewModel
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let oracleViewModel: OracleViewModel
     let selectionCoordinator: WorkspaceSelectionCoordinator
-    @ObservedObject var fileBrowseModel: AgentContextFileBrowseModel
+    let fileBrowseModel: AgentContextFileBrowseModel
     let windowID: Int
     let currentTabID: UUID?
     let activeAgentSessionID: UUID?
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @StateObject private var modelCoordinator = AgentSelectedFilesModelCoordinator()
+    @State private var modelCoordinator = AgentSelectedFilesModelCoordinator()
     @State private var hoveredTab: AgentContextDrawerUIStore.Tab?
     @State private var observedSwitchKey: AgentContextDrawerSwitchKey?
     @State private var selectedFilesBlankingIdentity: AgentSelectedFilesModelIdentity?

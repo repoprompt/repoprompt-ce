@@ -1,10 +1,11 @@
-import Combine
 import Foundation
+import Observation
 
 /// Preparation state is keyed by composer tab: a rewrite keeps running when its session is not
 /// visible, and another session can prepare its own at the same time.
 @MainActor
-final class AgentRepromptUIStore: ObservableObject {
+@Observable
+final class AgentRepromptUIStore {
     /// Preparation, not a keystroke deadline, distinguishes the first Return from the next.
     /// This only chooses the UI action; operation validation and fresh claim admission still apply.
     func hasPreparedDraft(tabID: UUID, text: String) -> Bool {
@@ -17,7 +18,7 @@ final class AgentRepromptUIStore: ObservableObject {
         let text: String
     }
 
-    private(set) var cancelledDrafts: [UUID: CancelledDraft] = [:]
+    @ObservationIgnored private(set) var cancelledDrafts: [UUID: CancelledDraft] = [:]
 
     func rememberCancelledDraft(tabID: UUID, text: String) {
         cancelledDrafts[tabID] = .init(text: text)
@@ -144,18 +145,18 @@ final class AgentRepromptUIStore: ObservableObject {
         let tabID: UUID
     }
 
-    @Published var composerFocusRestoreRequest: ComposerFocusRequest?
+    var composerFocusRestoreRequest: ComposerFocusRequest?
 
     func requestComposerFocus(tabID: UUID?) {
         guard let tabID else { return }
         composerFocusRestoreRequest = .init(tabID: tabID)
     }
 
-    @Published var autoSendRequests: [UUID: AutoSendRequest] = [:]
-    @Published var presentations: [UUID: Presentation] = [:]
-    @Published var draftUpdate: DraftUpdate?
-    @Published var pendingQuestionsByTab: [UUID: AgentAskUserPendingState] = [:]
-    @Published var recoveries: [UUID: Recovery] = [:]
+    var autoSendRequests: [UUID: AutoSendRequest] = [:]
+    var presentations: [UUID: Presentation] = [:]
+    var draftUpdate: DraftUpdate?
+    var pendingQuestionsByTab: [UUID: AgentAskUserPendingState] = [:]
+    var recoveries: [UUID: Recovery] = [:]
 
     func recover(tabID: UUID, text: String, originalDraft: String, reason: String, currentDraft: String, requiresDecision: Bool = false) {
         guard !text.isEmpty, text != originalDraft else { return }

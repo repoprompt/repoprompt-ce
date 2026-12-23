@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptShared
 import SwiftUI
 
@@ -13,28 +13,53 @@ import SwiftUI
 /// - Directory watcher pattern: `MCPExternalEventsMonitor`
 /// - Storage conventions: `MCPFilesystemConstants`
 @MainActor
-final class AgentWorkflowStore: ObservableObject {
+@Observable
+final class AgentWorkflowStore {
     static let shared = AgentWorkflowStore()
 
-    // MARK: Published state
+    // MARK: Observed state
 
-    @Published private(set) var customWorkflows: [AgentWorkflowDefinition] = []
+    private(set) var customWorkflows: [AgentWorkflowDefinition] = [] {
+        didSet {
+            guard customWorkflows != oldValue else { return }
+            notifyCustomWorkflowsDidChange()
+        }
+    }
 
     /// Maps custom workflow UUID to its file URL on disk.
-    private var fileURLsByID: [UUID: URL] = [:]
-    private let customDirectoryURL: URL?
-    private let userDefaults: UserDefaults
-    private var hasCompleteCatalog = false
-    private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var fileURLsByID: [UUID: URL] = [:]
+    @ObservationIgnored private let customDirectoryURL: URL?
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private var hasCompleteCatalog = false
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var customWorkflowsChangeListeners: [UUID: @MainActor () -> Void] = [:]
 
     /// Raw values of built-in workflows the user has hidden.
-    @Published var hiddenBuiltInIDs: Set<String> {
+    var hiddenBuiltInIDs: Set<String> {
         didSet {
             userDefaults.set(Array(hiddenBuiltInIDs), forKey: Self.hiddenBuiltInKey)
         }
     }
 
-    @Published private(set) var featuredWorkflowIDs: [String]
+    private(set) var featuredWorkflowIDs: [String]
+
+    @discardableResult
+    func addCustomWorkflowsDidChangeListener(_ listener: @escaping @MainActor () -> Void) -> UUID {
+        let token = UUID()
+        customWorkflowsChangeListeners[token] = listener
+        return token
+    }
+
+    func removeCustomWorkflowsDidChangeListener(_ token: UUID) {
+        customWorkflowsChangeListeners.removeValue(forKey: token)
+    }
+
+    private func notifyCustomWorkflowsDidChange() {
+        let listeners = Array(customWorkflowsChangeListeners.values)
+        for listener in listeners {
+            listener()
+        }
+    }
 
     private static let hiddenBuiltInKey = "AgentWorkflowStore.hiddenBuiltInIDs"
     static let defaultHiddenBuiltInIDs: Set<String> = [AgentWorkflow.build.rawValue]

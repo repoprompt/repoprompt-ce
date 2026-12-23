@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptFoundation
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
@@ -187,17 +188,18 @@ struct AgentSelectedFilesModelState: Equatable {
 }
 
 @MainActor
-final class AgentSelectedFilesModelCoordinator: ObservableObject {
+@Observable
+final class AgentSelectedFilesModelCoordinator {
     typealias ResolveInterimFileRows = (AgentContextExportModel) async -> Void
     typealias ResolveModel = (
         AgentSelectedFilesModelRequest,
         ResolveInterimFileRows?
     ) async throws -> AgentContextExportModel
 
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
 
-    @Published private var state: AgentSelectedFilesModelState = .empty
-    private(set) var debugStats = AgentSelectedFilesModelDebugStats()
+    private var state: AgentSelectedFilesModelState = .empty
+    @ObservationIgnored private(set) var debugStats = AgentSelectedFilesModelDebugStats()
 
     var model: AgentContextExportModel? {
         state.model
@@ -267,11 +269,11 @@ final class AgentSelectedFilesModelCoordinator: ObservableObject {
         return AgentContextFileCodemapCountReadiness(file: fileReadiness, codemap: codemapReadiness)
     }
 
-    private let resolver: ResolveModel
-    private var loadedIdentity: AgentSelectedFilesModelIdentity?
-    private var loadingIdentity: AgentSelectedFilesModelIdentity?
-    private var displayedIdentity: AgentSelectedFilesModelIdentity?
-    private var refreshID: UUID?
+    @ObservationIgnored private let resolver: ResolveModel
+    @ObservationIgnored private var loadedIdentity: AgentSelectedFilesModelIdentity?
+    @ObservationIgnored private var loadingIdentity: AgentSelectedFilesModelIdentity?
+    @ObservationIgnored private var displayedIdentity: AgentSelectedFilesModelIdentity?
+    @ObservationIgnored private var refreshID: UUID?
 
     private func completedDisplayedModelMatches(_ identity: AgentSelectedFilesModelIdentity) -> Bool {
         loadedIdentity == identity &&
@@ -290,12 +292,12 @@ final class AgentSelectedFilesModelCoordinator: ObservableObject {
         return displayedIdentity.hasSameMutationRoute(as: identity)
     }
 
-    private var refreshTask: Task<Void, Never>?
-    private let cachedModelLimit = 5
-    private var cachedModels: [AgentSelectedFilesModelIdentity: AgentContextExportModel] = [:]
-    private var cachedModelOrder: [AgentSelectedFilesModelIdentity] = []
-    private var completedCountSnapshots: [AgentSelectedFilesModelIdentity: AgentContextFileCodemapCountSummary] = [:]
-    private var completedEntryMetricsSnapshots: [AgentSelectedFilesModelIdentity: PromptContextEntryMetricsSnapshot] = [:]
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private let cachedModelLimit = 5
+    @ObservationIgnored private var cachedModels: [AgentSelectedFilesModelIdentity: AgentContextExportModel] = [:]
+    @ObservationIgnored private var cachedModelOrder: [AgentSelectedFilesModelIdentity] = []
+    @ObservationIgnored private var completedCountSnapshots: [AgentSelectedFilesModelIdentity: AgentContextFileCodemapCountSummary] = [:]
+    @ObservationIgnored private var completedEntryMetricsSnapshots: [AgentSelectedFilesModelIdentity: PromptContextEntryMetricsSnapshot] = [:]
 
     private struct VisibleFileMetricsScope: Equatable {
         let filePathDisplay: FilePathDisplay
@@ -320,7 +322,7 @@ final class AgentSelectedFilesModelCoordinator: ObservableObject {
         let totalSelectedDisplayTokens: Int
     }
 
-    private var visibleFileMetricsSnapshot: VisibleFileMetricsSnapshot?
+    @ObservationIgnored private var visibleFileMetricsSnapshot: VisibleFileMetricsSnapshot?
 
     init(resolver: @escaping ResolveModel = AgentSelectedFilesModelCoordinator.resolveModel) {
         self.resolver = resolver
