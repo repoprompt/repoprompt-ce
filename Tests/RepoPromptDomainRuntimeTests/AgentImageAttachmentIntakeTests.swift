@@ -18,6 +18,10 @@ final class AgentAttachmentDropClassifierTests: XCTestCase {
         }
     }
 
+    func testPaneAcceptedTypesAreClaimedForHoverClassification() {
+        XCTAssertTrue(AgentAttachmentDropClassifier.accepts(typeIdentifiers: [UTType.image.identifier, UTType.fileURL.identifier]))
+    }
+
     func testTextWebLinksAndUnaddressableBinaryDataRemainUnclaimed() {
         for identifier in [UTType.utf8PlainText.identifier, UTType.rtf.identifier, UTType.url.identifier, UTType.data.identifier] {
             XCTAssertFalse(AgentAttachmentDropClassifier.accepts(typeIdentifiers: [identifier]), identifier)

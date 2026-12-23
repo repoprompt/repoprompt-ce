@@ -95,10 +95,12 @@ struct AgentAttachmentPaneDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        controller.paneDragEntered(
-            typeIdentifiers: info.itemProviders(for: Self.acceptedTypes).flatMap(\.registeredTypeIdentifiers),
-            currentTabID: currentTabID()
-        )
+        // itemProviders(for:) starts file-promise receipt, which AppKit only allows at perform time.
+        var typeIdentifiers = (NSPasteboard(name: .drag).types ?? []).map(\.rawValue)
+        if info.hasItemsConforming(to: Self.acceptedTypes) {
+            typeIdentifiers += Self.acceptedTypes.map(\.identifier)
+        }
+        controller.paneDragEntered(typeIdentifiers: typeIdentifiers, currentTabID: currentTabID())
     }
 
     func dropUpdated(info _: DropInfo) -> DropProposal? {
