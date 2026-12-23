@@ -5,7 +5,7 @@ struct ContextBuilderView: View {
     let windowID: Int
     @ObservedObject var workspaceManager: WorkspaceManagerViewModel
     @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject var oracleViewModel: OracleViewModel
+    let oracleViewModel: OracleViewModel
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     var onAppearContextBuilder: () -> Void = {}
     var onDisappearContextBuilder: () -> Void = {}
@@ -14,6 +14,8 @@ struct ContextBuilderView: View {
         ContextBuilderAgentView(
             viewModel: contextBuilderAgentViewModel,
             oracleViewModel: oracleViewModel,
+            planningModelName: $promptManager.planningModelName,
+            availableModels: promptManager.availableModels,
             windowID: windowID,
             availableWidth: availableWidth,
             openGeneratedAnswerChat: openGeneratedAnswerChat(route:)

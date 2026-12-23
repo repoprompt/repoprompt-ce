@@ -2,6 +2,8 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -179,6 +181,52 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(pill.popoverModelName(for: session), "Recorded Model")
     }
 
+    func testOracleSnapshotObservesLiveTurnBoundariesButNotStreamingText() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let session = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Live", messages: [])
+        let query = UUID()
+        vm.sessions = [session]
+        let began = observeStructure { _ = vm.messagesSnapshot(for: session.id) }
+        vm.receiveConversationChange(
+            .turnStarted(session, queryID: query, message: "Ask", modelName: "Model", presenter: nil, cancel: {}),
+            workspaceID: fixture.workspace.id
+        )
+        XCTAssertTrue(began.withLock { $0 })
+        XCTAssertEqual(vm.messagesSnapshot(for: session.id).last?.id, query)
+
+        let ended = observeStructure { _ = vm.messagesSnapshot(for: session.id) }
+        vm.receiveConversationChange(
+            .turnProgress(sessionID: session.id, queryID: query, text: "Streaming", reasoning: nil),
+            workspaceID: fixture.workspace.id
+        )
+        XCTAssertFalse(ended.withLock { $0 })
+        XCTAssertEqual(vm.messagesSnapshot(for: session.id).last?.content, "Streaming")
+        vm.receiveConversationChange(.turnFinished(sessionID: session.id, queryID: query), workspaceID: fixture.workspace.id)
+        XCTAssertTrue(ended.withLock { $0 })
+        XCTAssertTrue(vm.messagesSnapshot(for: session.id).isEmpty)
+    }
+
+    func testClearingSessionStorageInvalidatesBackgroundTranscriptAndCount() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let id = UUID()
+        let inserted = observeStructure { _ = vm.messagesSnapshot(for: id) }
+        vm.withSessionMessages(id) { $0.append(AIChatMessage(content: "Saved", isUser: true)) }
+        XCTAssertTrue(inserted.withLock { $0 })
+        XCTAssertEqual(vm.liveMessageCount(for: id), 1)
+
+        let cleared = observeStructure { _ = vm.messagesSnapshot(for: id) }
+        let countChanged = observeStructure { _ = vm.liveMessageCount(for: id) }
+        vm.clearAllSessionStorage()
+        XCTAssertTrue(cleared.withLock { $0 })
+        XCTAssertTrue(countChanged.withLock { $0 })
+        XCTAssertTrue(vm.messagesSnapshot(for: id).isEmpty)
+        XCTAssertNil(vm.liveMessageCount(for: id))
+    }
+
     func testOracleTranscriptPublishesBackgroundChangesOnlyToTheirLane() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
@@ -193,11 +241,9 @@ final class AgentOraclePillRoutingTests: XCTestCase {
 
         var selectedPublications = 0
         var siblingPublications = 0
-        var wholeModelPublications = 0
         let observers = [
             vm.transcriptChanges(for: selected.id).sink { _ in selectedPublications += 1 },
-            vm.transcriptChanges(for: sibling.id).sink { _ in siblingPublications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            vm.transcriptChanges(for: sibling.id).sink { _ in siblingPublications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -213,21 +259,26 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(selectedPublications, 1)
         XCTAssertEqual(siblingPublications, 1)
 
-        wholeModelPublications = 0
+        let selectedChanged = observeStructure { _ = vm.messagesSnapshot(for: selected.id) }
+        let countChanged = observeStructure { _ = vm.liveMessageCount(for: selected.id) }
         vm.updateMessage(withId: siblingAnswer.id) { $0.updateContent("Sibling delta") }
-        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertFalse(selectedChanged.withLock { $0 })
+        XCTAssertFalse(countChanged.withLock { $0 })
         XCTAssertEqual(siblingPublications, 2)
         XCTAssertEqual(selectedPublications, 1)
         XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.content, "Retained answer")
 
         vm.updateMessage(withId: retainedAnswer.id) { $0.updateReasoningContent("Selected reasoning delta") }
-        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertFalse(selectedChanged.withLock { $0 })
+        XCTAssertFalse(countChanged.withLock { $0 })
         XCTAssertEqual(siblingPublications, 2)
         XCTAssertEqual(selectedPublications, 2)
         XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.reasoningRevisionCount, 1)
         XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.reasoningContent, "Selected reasoning delta")
 
         vm.purgeSessionStorage(selected.id)
+        XCTAssertTrue(selectedChanged.withLock { $0 })
+        XCTAssertTrue(countChanged.withLock { $0 })
         XCTAssertEqual(selectedPublications, 3)
         XCTAssertEqual(siblingPublications, 2)
         XCTAssertTrue(vm.messagesSnapshot(for: selected.id).isEmpty)
@@ -1425,13 +1476,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                 activeAgentSessionID: nil, activeRunID: nil
             )
             let key = try XCTUnwrap(OracleGroupPresentation.Key(session: selected))
-            var observed: [OracleMemberPresentation.Status] = []
-            let observation = vm.$oracleGroupPresentations.sink { snapshots in
-                observed.append(snapshots[key]?.member(selected).status ?? .unknown)
-            }
-            defer { observation.cancel() }
             await vm.loadOracleGroupPresentation(containing: selected)
             XCTAssertEqual(pill.memberDotState(for: selected), .unknown)
+            let delivered = expectation(description: "Open Oracle member receives its terminal status")
+            Self.observeOutcome(on: vm, until: { model in
+                model.oracleGroupPresentations[key]?.member(selected).status == expected
+            }, delivered: delivered)
             var sawPrepared = false
             let invocation = Task { @MainActor in
                 do {
@@ -1474,8 +1524,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                 canonical.turns.last?.results.map(\.status),
                 expected == .cancelled ? [.cancelled, .cancelled] : [.failed, .failed]
             )
-            XCTAssertEqual(observed.first, .unknown)
-            XCTAssertEqual(observed.last, expected, "existing subscriber sees actual publication")
+            await fulfillment(of: [delivered], timeout: 5)
             XCTAssertEqual(pill.memberDotState(for: selected), expected, "same presentation, without a reload call")
             XCTAssertNotNil(vm.oracleMemberPresentation(for: selected).errorMessage)
             XCTAssertTrue(vm.sessions.allSatisfy(\.messages.isEmpty), "no fabricated error transcript")
@@ -2169,13 +2218,13 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         vm.setSessionStreaming(lane0.id, queryId: lane0MessageID, streamId: nil)
         defer { vm.clearSessionStreaming(lane0.id) }
 
+        let currentChanged = observeStructure { _ = vm.messagesSnapshot(for: nil) }
+        let countChanged = observeStructure { _ = vm.liveMessageCount(for: lane0.id) }
         var lane0Publications = 0
         var lane1Publications = 0
-        var wholeModelPublications = 0
         let observers = [
             vm.transcriptChanges(for: lane0.id).sink { _ in lane0Publications += 1 },
-            vm.transcriptChanges(for: lane1.id).sink { _ in lane1Publications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            vm.transcriptChanges(for: lane1.id).sink { _ in lane1Publications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -2186,17 +2235,22 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(wholeModelPublications, 0, "In-place streaming deltas on currentSessionID must not broadcast objectWillChange to unrelated Oracle popover lanes")
+        XCTAssertFalse(currentChanged.withLock { $0 })
+        XCTAssertFalse(countChanged.withLock { $0 })
         XCTAssertEqual(lane1Publications, 0)
         XCTAssertEqual(lane0Publications, 30)
         XCTAssertEqual(vm.messages.last?.content, "Lane 0 streaming token 30")
         XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).last?.content, "Retained lane 1 answer")
 
-        // Structural changes (appending a new message) must still notify objectWillChange.
+        // A single publication refreshes the displayed list and the pill count.
+        let beforeAppend = vm.sessionMessageStructureRevision
         vm.withSessionMessages(lane0.id) { messages in
             messages.append(AIChatMessage(content: "Follow-up", isUser: true))
         }
-        XCTAssertEqual(wholeModelPublications, 1)
+        XCTAssertEqual(vm.sessionMessageStructureRevision, beforeAppend &+ 1)
+        XCTAssertTrue(currentChanged.withLock { $0 })
+        XCTAssertTrue(countChanged.withLock { $0 })
+        XCTAssertEqual(vm.liveMessageCount(for: lane0.id), 2)
     }
 
     func testChatTranscriptNearBottomZoneHysteresisPreventsScrollFlicker() {
@@ -2361,13 +2415,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
 
         // Check the view's streaming inputs directly. AppKit can also perform deferred
         // layout from scrolling, independently of whether Lane 1 receives an update.
+        let siblingChanged = observeStructure { _ = vm.messagesSnapshot(for: lane1.id) }
         var sourcePublications = 0
         var siblingPublications = 0
-        var wholeModelPublications = 0
         let observers = [
             vm.transcriptChanges(for: lane0.id).sink { _ in sourcePublications += 1 },
-            vm.transcriptChanges(for: lane1.id).sink { _ in siblingPublications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            vm.transcriptChanges(for: lane1.id).sink { _ in siblingPublications += 1 }
         ]
         for step in 1 ... 20 {
             vm.updateMessage(withId: lane0MessageID) { msg in
@@ -2377,10 +2430,38 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         observers.forEach { $0.cancel() }
         XCTAssertEqual(sourcePublications, 20)
         XCTAssertEqual(siblingPublications, 0)
-        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertFalse(siblingChanged.withLock { $0 })
         let postStreamLayoutCount = try await awaitQuiescentLayout(after: "sibling streaming")
         XCTAssertLessThan(postStreamLayoutCount, layoutPassBudget, "Sibling streaming must keep layout passes bounded")
         XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).map(\.content), [lane1Question, longMarkdown])
+    }
+
+    private func observeStructure(_ read: () -> Void) -> OSAllocatedUnfairLock<Bool> {
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking(read) {
+            changed.withLock { $0 = true }
+        }
+        return changed
+    }
+
+    private static func observeOutcome(
+        on model: OracleViewModel,
+        until matches: @escaping @MainActor @Sendable (OracleViewModel) -> Bool,
+        delivered: XCTestExpectation
+    ) {
+        // Observation fires before mutation. Read the committed value on the next main-actor turn.
+        withObservationTracking {
+            _ = matches(model)
+        } onChange: { [weak model] in
+            Task { @MainActor in
+                guard let model else { return }
+                if matches(model) {
+                    delivered.fulfill()
+                } else {
+                    observeOutcome(on: model, until: matches, delivered: delivered)
+                }
+            }
+        }
     }
 
     @MainActor

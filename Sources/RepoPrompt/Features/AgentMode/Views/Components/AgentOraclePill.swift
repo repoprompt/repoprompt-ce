@@ -203,7 +203,7 @@ enum AgentOraclePillLogic {
 /// More prominent when streaming. Clicking opens a wide popover with chat transcript.
 struct AgentOraclePill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var oracleViewModel: OracleViewModel
+    let oracleViewModel: OracleViewModel
     let windowID: Int
     let currentTabID: UUID?
     let activeAgentSessionID: UUID?

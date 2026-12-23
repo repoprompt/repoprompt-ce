@@ -457,6 +457,8 @@ struct AgentContextControlDrawerView: View {
             AgentContextDrawerBuilderTab(
                 contextBuilderAgentVM: contextBuilderAgentVM,
                 oracleViewModel: oracleViewModel,
+                planningModelName: $promptManager.planningModelName,
+                availableModels: promptManager.availableModels,
                 windowID: windowID
             )
         case .prompt:

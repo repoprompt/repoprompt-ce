@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
 import SwiftUI
@@ -76,13 +78,14 @@ final class MessageBubbleActionPolicyTests: XCTestCase {
 @MainActor
 final class MessageBubbleInvalidationTests: XCTestCase {
     private struct ObservingTranscript: View {
-        @ObservedObject var oracle: OracleViewModel
+        let oracle: OracleViewModel
         let message: AIChatMessage
         let onProjection: () -> Void
         let onRender: (Bool) -> Void
 
         var body: some View {
             let _ = onProjection()
+            let _ = oracle.tokenDisplayText
             let debug = oracle.debugMode
             MessageBubble(
                 message: message,
@@ -162,8 +165,8 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         let baseline = renders.count
 
         waitingForProjection = true
-        for _ in 0 ..< 10 {
-            oracle.objectWillChange.send()
+        for tick in 0 ..< 10 {
+            oracle.setTokenDisplayText("tick-\(tick)")
         }
         host.layoutSubtreeIfNeeded()
         await fulfillment(of: [projected], timeout: 5)
@@ -174,6 +177,26 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         await fulfillment(of: [changed], timeout: 5)
         XCTAssertEqual(renders.last, true)
+    }
+
+    func testOracleViewModelObservationIsolatesUnrelatedPropertyMutations() async {
+        let composition = await makeComposition(-9414)
+        defer { composition.workspaceManager.prepareForWindowClose() }
+        let oracle = composition.oracleViewModel
+        let debugModeInvalidations = OSAllocatedUnfairLock(initialState: 0)
+
+        withObservationTracking {
+            _ = oracle.debugMode
+        } onChange: {
+            debugModeInvalidations.withLock { $0 += 1 }
+        }
+
+        oracle.setTokenDisplayText("42k tokens")
+        oracle.inputText = "Draft message"
+        XCTAssertEqual(debugModeInvalidations.withLock { $0 }, 0)
+
+        oracle.debugMode.toggle()
+        XCTAssertEqual(debugModeInvalidations.withLock { $0 }, 1)
     }
 
     func testMessageBubbleEquatableDetectsMeaningfulPropChanges() async {
