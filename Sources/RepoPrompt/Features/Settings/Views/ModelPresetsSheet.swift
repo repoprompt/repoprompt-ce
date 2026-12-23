@@ -6,7 +6,7 @@ import SwiftUI
 
 struct ModelPresetsSheet: View {
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject var presetsManager = ModelPresetsManager.shared
+    var presetsManager = ModelPresetsManager.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var showingAddPreset = false

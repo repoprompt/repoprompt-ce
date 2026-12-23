@@ -19,7 +19,6 @@ struct AgentWorkflowsPopoverView: View {
     @Binding var isPresented: Bool
 
     @Binding var showConfigureSheet: Bool
-    @ObservedObject private var toolSettings = ToolAvailabilityStore.shared
     let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
     @State private var showHiddenBuiltIns = false

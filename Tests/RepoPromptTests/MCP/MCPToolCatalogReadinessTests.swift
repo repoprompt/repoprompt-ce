@@ -1,4 +1,7 @@
 import Foundation
+import MCP
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -735,5 +738,118 @@ private actor MCPReadinessRetirementSleepProbe {
 
     func releaseLater() async {
         await laterGate.release()
+    }
+}
+
+@MainActor
+final class MCPInfrastructureStoreObservationTests: XCTestCase {
+    func testToolAvailabilityStoreTracksPropertiesIndependentlyAndSignalsGlobalMCPEnabledChange() async throws {
+        let suiteName = "ToolAvailabilityObservationTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = ToolAvailabilityStore(defaults: defaults)
+        let disabledChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.disabledTools
+        } onChange: {
+            disabledChanged.withLock { $0 += 1 }
+        }
+
+        store.registerTools([
+            RepoPromptApp.Tool(canonicalName: "read_file", returnsValue: { _ in .string("ok") })
+        ])
+        store.noteGlobalMCPEnabledChanged()
+        XCTAssertEqual(
+            disabledChanged.withLock { $0 },
+            0,
+            "Registering tool summaries or bumping globalMCPEnabledRevision must not invalidate disabledTools observers"
+        )
+
+        await store.toggle("read_file", enabled: false)
+        XCTAssertEqual(disabledChanged.withLock { $0 }, 1)
+
+        // AgentWorkflowAvailability.current(_:) reads ToolAvailabilityStore.shared.globalMCPEnabledRevision
+        // so SwiftUI workflow surfaces redraw when MCP is toggled globally without broad objectWillChange.
+        let workflowAvailabilityChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = AgentWorkflowAvailability.current(AgentWorkflow.review.definition)
+        } onChange: {
+            workflowAvailabilityChanged.withLock { $0 += 1 }
+        }
+
+        ToolAvailabilityStore.shared.noteGlobalMCPEnabledChanged()
+        XCTAssertEqual(workflowAvailabilityChanged.withLock { $0 }, 1)
+
+        // Synchronous willSet observer catches disable/enable ABA before assignment.
+        let sawABARevocation = OSAllocatedUnfairLock(initialState: false)
+        let observerToken = store.addEffectiveDisabledToolsWillChangeObserver(emitInitial: false) { proposed in
+            if proposed.contains("custom_beta") {
+                sawABARevocation.withLock { $0 = true }
+            }
+        }
+        defer { store.removeEffectiveDisabledToolsWillChangeObserver(observerToken) }
+        store.debugDisableAndReenableWithoutPersistenceForTesting("custom_beta")
+        XCTAssertTrue(store.isEnabled("custom_beta"))
+        XCTAssertTrue(sawABARevocation.withLock { $0 })
+    }
+
+    func testModelPresetsManagerTracksPresetsIndependentlyFromPersistenceError() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModelPresetsObservationTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileStore = PresetFileStore(
+            workflowFileURL: dir.appendingPathComponent("workflowPresets.json"),
+            modelFileURL: dir.appendingPathComponent("modelPresets.json")
+        )
+        let manager = ModelPresetsManager(presetFileStore: fileStore)
+
+        let presetsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = manager.presets
+        } onChange: {
+            presetsChanged.withLock { $0 += 1 }
+        }
+
+        manager.reportCreationError(NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "boom"]))
+        manager.clearPersistenceError()
+        XCTAssertEqual(
+            presetsChanged.withLock { $0 },
+            0,
+            "Persistence error updates must not invalidate presets observers"
+        )
+
+        let preset = try ModelPreset(name: "TestPreset", modelStrings: ["claude-sonnet-4-5"])
+        XCTAssertTrue(manager.addPreset(preset))
+        XCTAssertEqual(presetsChanged.withLock { $0 }, 1)
+    }
+
+    func testWorkspaceApprovalManagerTracksOverlayVisibilityIndependentlyFromSettings() {
+        let manager = WorkspaceApprovalManager.shared
+        let previousVisibility = manager.isApprovalOverlayVisible
+        let previousAutoApproveAll = manager.settings.autoApproveAll
+        defer {
+            manager.isApprovalOverlayVisible = previousVisibility
+            manager.setAutoApproveAll(previousAutoApproveAll)
+        }
+
+        let overlayChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = manager.isApprovalOverlayVisible
+        } onChange: {
+            overlayChanged.withLock { $0 += 1 }
+        }
+
+        manager.setAutoApproveAll(!previousAutoApproveAll)
+        XCTAssertEqual(
+            overlayChanged.withLock { $0 },
+            0,
+            "Updating approval settings must not invalidate overlay visibility observers"
+        )
+
+        manager.isApprovalOverlayVisible = !previousVisibility
+        XCTAssertEqual(overlayChanged.withLock { $0 }, 1)
     }
 }

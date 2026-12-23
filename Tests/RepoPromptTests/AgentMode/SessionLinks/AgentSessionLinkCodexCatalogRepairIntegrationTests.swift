@@ -1254,10 +1254,10 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     let beforePersisted = UserDefaults.standard.object(forKey: "mcp.disabledTools") as? [String]
                     XCTAssertTrue(store.isEnabled(MCPWindowToolName.agentSessionLink))
                     var disabledProposals: [Bool] = []
-                    let availabilityProbe = store.$disabledTools.sink { names in
+                    let availabilityProbeToken = store.addEffectiveDisabledToolsWillChangeObserver(emitInitial: true) { names in
                         disabledProposals.append(names.contains(MCPWindowToolName.agentSessionLink))
                     }
-                    defer { availabilityProbe.cancel() }
+                    defer { store.removeEffectiveDisabledToolsWillChangeObserver(availabilityProbeToken) }
                     // Keep the original RED schedule's gate after registry insertion. Observation
                     // now precedes the first network check, so this withdrawal must already be latched.
                     // Use real @Published mutations without defaults or delayed broadcast work.

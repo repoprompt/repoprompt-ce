@@ -6,30 +6,31 @@
 //
 
 import AppKit
-import Combine
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 
 /// AppKit presenter and compatibility-policy façade for the domain mutation approval broker.
 /// Queueing, timeout, cancellation, and late-response authority are AppKit-free and runtime-owned.
 @MainActor
-public final class WorkspaceApprovalManager: ObservableObject {
+@Observable
+public final class WorkspaceApprovalManager {
     public static let shared = WorkspaceApprovalManager()
     static let approvalBudgetSeconds = 300
 
-    @Published public private(set) var pendingRequest: WorkspaceApprovalRequest?
+    public private(set) var pendingRequest: WorkspaceApprovalRequest?
     /// Window that should present `pendingRequest`, or `nil` to present app-wide.
     /// Resolved once at presentation time so a request targeting a window that is
     /// no longer live still reaches a window that can answer it.
-    @Published public private(set) var presentedTargetWindowID: Int?
-    @Published public var isApprovalOverlayVisible: Bool = false
-    @Published public private(set) var settings: WorkspaceApprovalSettings
+    public private(set) var presentedTargetWindowID: Int?
+    public var isApprovalOverlayVisible: Bool = false
+    public private(set) var settings: WorkspaceApprovalSettings
 
     private static let settingsKey = "workspace.approvalSettings"
-    private let broker = AppDomainRuntimeComposition.shared.runtime.mutationApprovalBroker
-    private var requestsByID: [UUID: WorkspaceApprovalRequest] = [:]
-    private var outstandingRequestIDs: Set<UUID> = []
-    private var presenterRegistered = false
+    @ObservationIgnored private let broker = AppDomainRuntimeComposition.shared.runtime.mutationApprovalBroker
+    @ObservationIgnored private var requestsByID: [UUID: WorkspaceApprovalRequest] = [:]
+    @ObservationIgnored private var outstandingRequestIDs: Set<UUID> = []
+    @ObservationIgnored private var presenterRegistered = false
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.settingsKey),
@@ -283,6 +284,36 @@ public final class WorkspaceApprovalManager: ObservableObject {
             NSApp.activate(ignoringOtherApps: true)
         }
     }
+
+    #if DEBUG
+        public func observePendingRequestForTesting(
+            requestID: UUID,
+            onPresented: @escaping @MainActor () -> Void
+        ) -> (@MainActor () -> Void) {
+            @MainActor
+            final class ObservationState {
+                var active = true
+            }
+            let observationState = ObservationState()
+            func arm() {
+                guard observationState.active else { return }
+                if pendingRequest?.id == requestID {
+                    observationState.active = false
+                    onPresented()
+                    return
+                }
+                withObservationTracking {
+                    _ = pendingRequest
+                } onChange: {
+                    Task { @MainActor in
+                        arm()
+                    }
+                }
+            }
+            arm()
+            return { observationState.active = false }
+        }
+    #endif
 }
 
 private extension WorkspaceApprovalRiskLevel {

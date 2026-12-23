@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
@@ -38,31 +37,8 @@ private struct MCPToolbarVisualState: Equatable {
             return "Review MCP status for this window"
         }
     }
-}
 
-@MainActor
-private final class MCPToolbarStateObserver: ObservableObject {
-    @Published private(set) var visualState: MCPToolbarVisualState
-
-    private var cancellables = Set<AnyCancellable>()
-
-    init(server: MCPServerViewModel) {
-        visualState = Self.makeState(
-            windowToolsEnabled: server.windowToolsEnabled,
-            lastErrorMessage: server.lastErrorMessage
-        )
-
-        Publishers.CombineLatest(
-            server.$windowToolsEnabled.removeDuplicates(),
-            server.$lastErrorMessage.removeDuplicates()
-        )
-        .map(Self.makeState(windowToolsEnabled:lastErrorMessage:))
-        .removeDuplicates()
-        .sink { [weak self] in self?.visualState = $0 }
-        .store(in: &cancellables)
-    }
-
-    private static func makeState(windowToolsEnabled: Bool, lastErrorMessage: String?) -> MCPToolbarVisualState {
+    static func make(windowToolsEnabled: Bool, lastErrorMessage: String?) -> MCPToolbarVisualState {
         if let lastErrorMessage, !lastErrorMessage.isEmpty {
             return MCPToolbarVisualState(kind: .attention, message: lastErrorMessage)
         }
@@ -81,30 +57,31 @@ struct MCPServerToggleView: View {
     // TOOLBAR POPOVER FIX: Accept binding from parent to survive toolbar re-evaluation
     @Binding var showPopover: Bool
     @State private var isProcessing = false
-    @StateObject private var toolbarStateObserver: MCPToolbarStateObserver
 
     init(windowState: WindowState, showPopover: Binding<Bool>) {
-        let server = windowState.mcpServer
-        self.server = server
+        server = windowState.mcpServer
         promptViewModel = windowState.promptManager
         windowID = windowState.windowID
         _showPopover = showPopover
-        _toolbarStateObserver = StateObject(wrappedValue: MCPToolbarStateObserver(server: server))
     }
 
-    private var buttonIconColor: Color {
-        isProcessing ? .accentColor : toolbarStateObserver.visualState.iconColor
+    private var visualState: MCPToolbarVisualState {
+        MCPToolbarVisualState.make(
+            windowToolsEnabled: server.windowToolsEnabled,
+            lastErrorMessage: server.lastErrorMessage
+        )
     }
 
     var body: some View {
+        let state = visualState
         Button(action: { showPopover.toggle() }) {
             Label("MCP Server", systemImage: "server.rack")
                 .labelStyle(.iconOnly)
                 .imageScale(.medium)
-                .foregroundColor(buttonIconColor)
+                .foregroundColor(isProcessing ? .accentColor : state.iconColor)
         }
-        .hoverTooltip(toolbarStateObserver.visualState.helpText, .bottom)
-        .accessibilityHint(toolbarStateObserver.visualState.helpText)
+        .hoverTooltip(state.helpText, .bottom)
+        .accessibilityHint(state.helpText)
         .popover(isPresented: $showPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
             popoverContent()
         }
@@ -118,7 +95,7 @@ struct MCPServerToggleView: View {
             windowID: windowID,
             onDismiss: { showPopover = false }
         )
-        .environmentObject(server)
+        .environment(server)
     }
 
     private func toggleServer() {
@@ -144,7 +121,7 @@ struct MCPServerPopoverContent: View {
     var onDismiss: (() -> Void)?
 
     // Access current running-tool indicator
-    @EnvironmentObject private var server: MCPServerViewModel
+    @Environment(MCPServerViewModel.self) private var server
     private var isServerRunning: Bool {
         server.isRunning
     }
@@ -193,7 +170,7 @@ struct MCPServerPopoverContent: View {
     @State private var showProAlert = false
 
     /// Track active tool count
-    @StateObject private var toolStore = ToolAvailabilityStore.shared
+    private let toolStore = ToolAvailabilityStore.shared
 
     /// Cache active tool count to avoid frequent recalculation
     @State private var activeToolCount: Int = 0

@@ -9,7 +9,7 @@ import RepoPromptDesignSystem
 import SwiftUI
 
 struct PermissionsSettingsView: View {
-    @ObservedObject private var approvalManager = WorkspaceApprovalManager.shared
+    private let approvalManager = WorkspaceApprovalManager.shared
 
     @State private var showResetConfirmation = false
 

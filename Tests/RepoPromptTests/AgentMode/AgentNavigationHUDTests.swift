@@ -162,9 +162,10 @@ final class AgentNavigationHUDTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertTrue(hud.isPresented)
         let presented = expectation(description: "Request reached the presenter")
-        let observation = manager.$pendingRequest.first { $0?.id == request.id }
-            .sink { _ in presented.fulfill() }
-        defer { observation.cancel() }
+        let cancelObservation = manager.observePendingRequestForTesting(requestID: request.id) {
+            presented.fulfill()
+        }
+        defer { cancelObservation() }
         let pending = Task { await manager.requestApproval(for: request) }
         await fulfillment(of: [presented], timeout: 5)
         host.layoutSubtreeIfNeeded()

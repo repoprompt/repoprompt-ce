@@ -122,16 +122,18 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     @MainActor
     fileprivate func observeFamilyAvailability() {
         let store = ToolAvailabilityStore.shared
-        let revokeIfDisabled: (Set<String>) -> Void = { [weak self] names in
+        let revokeIfDisabled: @MainActor @Sendable (Set<String>) -> Void = { [weak self] names in
             if names.contains(MCPWindowToolName.agentSessionLink) || names.contains(MCPWindowToolName.becomeOverseer) {
                 self?.invalidate()
             }
         }
-        // @Published emits the proposed value synchronously, before assignment. A disable/enable
-        // ABA during network qualification or the no-link await therefore revokes before any broadcast.
+        // Emits the proposed effective-disabled set synchronously inside willSet, before assignment.
+        // A disable/enable ABA during network qualification or the no-link await therefore revokes before any broadcast.
+        let token = store.addEffectiveDisabledToolsWillChangeObserver(emitInitial: true, revokeIfDisabled)
         familyObservers = [
-            store.$disabledTools.sink(receiveValue: revokeIfDisabled),
-            store.$globallySuppressedTools.sink(receiveValue: revokeIfDisabled)
+            AnyCancellable {
+                store.removeEffectiveDisabledToolsWillChangeObserver(token)
+            }
         ]
     }
 
