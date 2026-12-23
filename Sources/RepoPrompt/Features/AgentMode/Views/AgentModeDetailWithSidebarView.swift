@@ -199,7 +199,6 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
     let oracleViewModel: OracleViewModel
     let selectionCoordinator: WorkspaceSelectionCoordinator
     let workspaceSearchService: WorkspaceSearchService
-    @StateObject private var fileBrowseModel: AgentContextFileBrowseModel
     let agentModeVM: AgentModeViewModel
     let windowID: Int
     let currentTabID: UUID?
@@ -229,20 +228,6 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
         self.oracleViewModel = oracleViewModel
         self.selectionCoordinator = selectionCoordinator
         self.workspaceSearchService = workspaceSearchService
-        _fileBrowseModel = StateObject(wrappedValue: AgentContextFileBrowseModel(
-            service: AgentContextFileBrowseService(
-                store: promptManager.workspaceFileContextStore,
-                searchService: workspaceSearchService
-            ),
-            estimator: AgentContextFileSizeEstimator()
-        ) { paths, targetState, identity, lookupContext in
-            await selectionCoordinator.setPreResolvedFilePathsInSelection(
-                paths,
-                targetState: targetState,
-                for: identity,
-                lookupContext: lookupContext
-            )
-        })
         self.agentModeVM = agentModeVM
         self.windowID = windowID
         self.currentTabID = currentTabID
@@ -273,7 +258,11 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
                         contextBuilderAgentVM: contextBuilderAgentVM,
                         oracleViewModel: oracleViewModel,
                         selectionCoordinator: selectionCoordinator,
-                        fileBrowseModel: fileBrowseModel,
+                        fileBrowseModel: drawerStore.fileBrowseModel(
+                            store: promptManager.workspaceFileContextStore,
+                            searchService: workspaceSearchService,
+                            selectionCoordinator: selectionCoordinator
+                        ),
                         windowID: windowID,
                         currentTabID: currentTabID,
                         activeAgentSessionID: sessionID,

@@ -210,7 +210,7 @@ final class AgentRepromptOperation {
         expectedDraftGeneration = generation
         presentation?.startsWithProviderCommand = Self.startsWithProviderCommand(text)
         publicationRevision &+= 1
-        store.draftUpdate = .init(operationID: id, tabID: sourceTabID, revision: publicationRevision, text: text)
+        store.draftPublications[sourceTabID] = .init(operationID: id, revision: publicationRevision)
     }
 
     /// Native editing takes ownership before a keystroke or marked text can race another chunk.

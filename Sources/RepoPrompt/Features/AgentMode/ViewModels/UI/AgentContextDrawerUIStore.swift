@@ -119,6 +119,45 @@ final class AgentContextDrawerUIStore {
         }
     }
 
+    private struct FileBrowseModelKey: Equatable {
+        let storeID: ObjectIdentifier
+        let searchServiceID: ObjectIdentifier
+        let selectionCoordinatorID: ObjectIdentifier
+    }
+
+    private var cachedFileBrowseModel: (key: FileBrowseModelKey, model: AgentContextFileBrowseModel)?
+
+    func fileBrowseModel(
+        store: WorkspaceFileContextStore,
+        searchService: WorkspaceSearchService,
+        selectionCoordinator: WorkspaceSelectionCoordinator
+    ) -> AgentContextFileBrowseModel {
+        let key = FileBrowseModelKey(
+            storeID: ObjectIdentifier(store),
+            searchServiceID: ObjectIdentifier(searchService),
+            selectionCoordinatorID: ObjectIdentifier(selectionCoordinator)
+        )
+        if let cachedFileBrowseModel, cachedFileBrowseModel.key == key {
+            return cachedFileBrowseModel.model
+        }
+        let model = AgentContextFileBrowseModel(
+            service: AgentContextFileBrowseService(
+                store: store,
+                searchService: searchService
+            ),
+            estimator: AgentContextFileSizeEstimator()
+        ) { paths, targetState, identity, lookupContext in
+            await selectionCoordinator.setPreResolvedFilePathsInSelection(
+                paths,
+                targetState: targetState,
+                for: identity,
+                lookupContext: lookupContext
+            )
+        }
+        cachedFileBrowseModel = (key, model)
+        return model
+    }
+
     let presentation = AgentContextDrawerPresentationStore()
     let detail = AgentContextDrawerDetailStore()
 

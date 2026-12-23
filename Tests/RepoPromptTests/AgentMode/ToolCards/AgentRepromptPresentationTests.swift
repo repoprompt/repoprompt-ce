@@ -415,17 +415,34 @@ final class AgentRepromptPresentationTests: XCTestCase {
 
     func testAcknowledgedPublicationResumesFinalDraftFlushing() {
         let tabID = UUID()
-        let update = AgentRepromptUIStore.DraftUpdate(operationID: UUID(), tabID: tabID, revision: 7, text: "brief")
-        var presentation = AgentRepromptUIStore.Presentation(id: update.operationID, sourceTabID: tabID, original: "original", modelName: "model")
+        let store = AgentRepromptUIStore()
+        let update = AgentRepromptUIStore.PublicationIdentity(operationID: UUID(), revision: 7)
+        store.draftPublications[tabID] = update
+        store.presentations[tabID] = .init(id: update.operationID, sourceTabID: tabID, original: "original", modelName: "model")
         func flush(_ acknowledged: AgentRepromptUIStore.PublicationIdentity?) -> Bool {
-            AgentRepromptUIStore.shouldFlushDraftOnDeparture(tabID: tabID, presentation: presentation, publication: update, acknowledged: acknowledged)
+            store.shouldFlushDraftOnDeparture(tabID: tabID, acknowledged: acknowledged)
         }
-        XCTAssertFalse(flush(update.identity), "Streaming owns the canonical draft even after an earlier chunk was acknowledged")
-        presentation.phase = .completed
+        XCTAssertFalse(flush(update), "Streaming owns the canonical draft even after an earlier chunk was acknowledged")
+        store.presentations[tabID]?.phase = .completed
         XCTAssertFalse(flush(nil), "An unconsumed publication must not be overwritten by stale editor text")
-        XCTAssertTrue(flush(update.identity), "A historical publication must not suppress the final edited keystroke")
+        XCTAssertTrue(flush(update), "A historical publication must not suppress the final edited keystroke")
         XCTAssertFalse(flush(.init(operationID: update.operationID, revision: 6)))
-        XCTAssertTrue(AgentRepromptUIStore.shouldFlushDraftOnDeparture(tabID: tabID, presentation: nil, publication: update, acknowledged: update.identity))
+        store.presentations[tabID] = nil
+        XCTAssertTrue(flush(update))
+    }
+
+    func testBackgroundRewriteCannotDisplacePendingVisibleDraftBeforeObservation() {
+        let store = AgentRepromptUIStore()
+        let visible = UUID(), background = UUID()
+        let final = AgentRepromptUIStore.PublicationIdentity(operationID: UUID(), revision: 2)
+        store.draftPublications[visible] = final
+        store.draftPublications[background] = .init(operationID: UUID(), revision: 1)
+        XCTAssertFalse(store.shouldFlushDraftOnDeparture(tabID: visible, acknowledged: .init(operationID: final.operationID, revision: 1)))
+        store.clearSubmittedDraft(store.submittedDraftSnapshot(tabID: background))
+        XCTAssertNil(store.draftPublications[background])
+        XCTAssertEqual(store.submittedDraftSnapshot(tabID: visible).publication, final)
+        XCTAssertFalse(store.shouldFlushDraftOnDeparture(tabID: visible, acknowledged: nil))
+        XCTAssertTrue(store.shouldFlushDraftOnDeparture(tabID: visible, acknowledged: final))
     }
 
     func testDisclosureIsPerRecipientAndDoesNotReuseOldConsultReceipt() throws {

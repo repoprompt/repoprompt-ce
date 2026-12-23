@@ -15,7 +15,7 @@ struct AgentContextPill: View {
     @ObservedObject var promptManager: PromptViewModel
     let openContextDrawerFiles: () -> Void
     let selectionCoordinator: WorkspaceSelectionCoordinator
-    @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel
+    let runtimeVM: AgentRuntimeSidebarViewModel
     let currentTabID: UUID?
     let activeAgentSessionID: UUID?
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]

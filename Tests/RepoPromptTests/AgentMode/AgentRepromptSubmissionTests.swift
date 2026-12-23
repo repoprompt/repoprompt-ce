@@ -1,6 +1,8 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -827,17 +829,37 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         let tab = UUID(), other = UUID()
         store.recover(tabID: tab, text: "rewrite", originalDraft: "original", reason: "test", currentDraft: "rewrite")
         store.recover(tabID: other, text: "other rewrite", originalDraft: "other original", reason: "test", currentDraft: "other rewrite")
-        store.draftUpdate = .init(operationID: UUID(), tabID: tab, revision: 1, text: "rewrite")
+        store.draftPublications[tab] = .init(operationID: UUID(), revision: 1)
         let snapshot = store.submittedDraftSnapshot(tabID: tab)
         store.clearSubmittedDraft(snapshot)
         XCTAssertNil(store.recoveries[tab])
-        XCTAssertNil(store.draftUpdate)
+        XCTAssertNil(store.draftPublications[tab])
         XCTAssertNotNil(store.recoveries[other])
         store.recover(tabID: tab, text: "new rewrite", originalDraft: "new original", reason: "new preparation", currentDraft: "new rewrite")
-        store.draftUpdate = .init(operationID: UUID(), tabID: tab, revision: 1, text: "new rewrite")
+        let newer = AgentRepromptUIStore.PublicationIdentity(operationID: UUID(), revision: 1)
+        store.draftPublications[tab] = newer
         store.clearSubmittedDraft(snapshot)
         XCTAssertEqual(store.recoveries[tab]?.text, "new rewrite", "Old submission must not erase newer recovery")
-        XCTAssertEqual(store.draftUpdate?.text, "new rewrite")
+        XCTAssertEqual(store.draftPublications[tab], newer)
+    }
+
+    func testRetiringWindowPreservesRestorationUntilTheEditorAcknowledgesIt() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        fixture.enableReprompt()
+        XCTAssertTrue(try fixture.begin(text: "Original"))
+        try await ready(fixture)
+        let store = fixture.viewModel.repromptUIStore
+        let tabID = fixture.session.tabID
+        let generated = try XCTUnwrap(store.draftPublications[tabID])
+        XCTAssertNotEqual(fixture.session.draftText, "Original")
+
+        await fixture.viewModel.retireRuntimeForClosingOrQuit()
+        let restored = try XCTUnwrap(store.draftPublications[tabID])
+        XCTAssertEqual(fixture.session.draftText, "Original")
+        XCTAssertNotEqual(restored, generated)
+        XCTAssertFalse(store.shouldFlushDraftOnDeparture(tabID: tabID, acknowledged: generated))
+        XCTAssertTrue(store.shouldFlushDraftOnDeparture(tabID: tabID, acknowledged: restored))
     }
 
     func testRepeatUsesEditedTextOrFirstOriginalWithoutHoldingAClaim() async throws {
@@ -1000,20 +1022,24 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         let tabID = fixture.session.tabID
         let generated = "# Ready\n\n" + String(repeating: "Final rewrite. ", count: 80) + "Done."
         vm.repromptService = .init(transport: { _, _, publish in try await publish(generated) })
-        var sawPublication = false
-        let observation = vm.repromptUIStore.$autoSendRequests.sink { requests in
-            guard let request = requests[tabID] else { return }
-            sawPublication = true
-            XCTAssertFalse(
-                vm.consumeRepromptAutoSend(request, tabID: tabID, visibleDraft: generated, hasMarkedText: false),
-                "Combine delivers in willSet; dispatch must wait for committed state"
-            )
+        let pending = OSAllocatedUnfairLock<AgentRepromptUIStore.AutoSendRequest?>(initialState: nil)
+        withObservationTracking {
+            _ = vm.repromptUIStore.autoSendRequests
+        } onChange: {
+            MainActor.assumeIsolated {
+                guard let operation = vm.repromptOperation else { return XCTFail("Expected a preparing operation") }
+                let candidate = AgentRepromptUIStore.AutoSendRequest(
+                    operationID: operation.id, tabID: tabID, text: operation.expectedDraft, generation: operation.expectedDraftGeneration
+                )
+                XCTAssertNil(vm.repromptUIStore.autoSendRequests[tabID])
+                XCTAssertFalse(vm.consumeRepromptAutoSend(candidate, tabID: tabID, visibleDraft: generated, hasMarkedText: false))
+                pending.withLock { $0 = candidate }
+            }
         }
-        defer { observation.cancel() }
         XCTAssertTrue(try fixture.begin(text: "Original"))
         try await ready(fixture)
         let request = try XCTUnwrap(vm.repromptUIStore.autoSendRequest)
-        XCTAssertTrue(sawPublication)
+        XCTAssertEqual(pending.withLock { $0 }, request, "The exact request must be refused before publication commits")
         XCTAssertEqual(request.text, generated)
         // A lagging native streaming chunk is not the autosend authority. The canonical
         // final draft is installed already, and native edits/marked text fence consumption.
@@ -1248,11 +1274,11 @@ final class AgentRepromptSubmissionTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("partial", timeout: 5) { fixture.session.draftText == "Partial" }
             }
             let operation = try XCTUnwrap(fixture.viewModel.repromptOperation)
-            let publication = fixture.viewModel.repromptUIStore.draftUpdate
+            let publication = fixture.viewModel.repromptUIStore.draftPublications[fixture.session.tabID]
             XCTAssertTrue(operation.beginUserEditing())
             XCTAssertEqual(operation.phase, .completed)
             XCTAssertTrue(operation.hasUserEdits)
-            XCTAssertEqual(fixture.viewModel.repromptUIStore.draftUpdate, publication, "Taking focus for a keystroke or IME must not replace native text")
+            XCTAssertEqual(fixture.viewModel.repromptUIStore.draftPublications[fixture.session.tabID], publication, "Taking focus for a keystroke or IME must not replace native text")
             await gate.release()
             try await Task.sleep(for: .milliseconds(80))
             XCTAssertEqual(fixture.session.draftText, hasPartial ? "Partial" : "Original", "Fence the provider before the editor commits its first character")
@@ -1341,10 +1367,10 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         })
         XCTAssertTrue(try fixture.begin(text: "Original"))
         try await AsyncTestWait.waitUntil("body visible", timeout: 5) { fixture.session.draftText == "Body" }
-        let publication = fixture.viewModel.repromptUIStore.draftUpdate
+        let publication = fixture.viewModel.repromptUIStore.draftPublications[fixture.session.tabID]
         try await publisher.emit(AgentRepromptStreamParser.delimiter + AgentRepromptServiceTests.questions)
         try await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(fixture.viewModel.repromptUIStore.draftUpdate, publication)
+        XCTAssertEqual(fixture.viewModel.repromptUIStore.draftPublications[fixture.session.tabID], publication)
         try await publisher.emit(AgentRepromptStreamParser.endDelimiter)
         await gate.release()
         try await AsyncTestWait.waitUntil("clarification", timeout: 5) { fixture.viewModel.repromptOperation?.phase == .clarifying }

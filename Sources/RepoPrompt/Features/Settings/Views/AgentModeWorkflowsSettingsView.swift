@@ -17,7 +17,7 @@ import SwiftUI
 /// SEARCH-HELPER: Agent Workflows settings, Agent Mode workflows, built-in workflows,
 /// featured workflows, custom workflow markdown, workflow prompts, cleanup guidance
 struct AgentModeWorkflowsSettingsView: View {
-    @ObservedObject var workflowStore: AgentWorkflowStore
+    let workflowStore: AgentWorkflowStore
     var onNavigate: ((SettingsTab) -> Void)?
 
     private let globalSettings = GlobalSettingsStore.shared

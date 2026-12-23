@@ -12,7 +12,7 @@ import SwiftUI
 struct AgentWorkflowPill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let statusPillsUI: AgentStatusPillsUIStore
-    @ObservedObject var workflowStore: AgentWorkflowStore = .shared
+    var workflowStore: AgentWorkflowStore = .shared
     var settingsStore: GlobalSettingsStore = .shared
     let windowID: Int
     let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability

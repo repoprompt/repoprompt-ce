@@ -11,7 +11,7 @@ import SwiftUI
 /// - Store: `AgentWorkflowStore` in `Services/AgentMode/AgentWorkflowStore.swift`
 /// - Pattern reference: `ChatPresetsSettingsView` for clone/create flow
 struct AgentWorkflowsConfigureSheet: View {
-    @ObservedObject var workflowStore: AgentWorkflowStore
+    let workflowStore: AgentWorkflowStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var showNewWorkflowPrompt = false
