@@ -86,7 +86,8 @@ extension AgentWorkflowAvailability {
 
     @MainActor
     static func current(_ workflow: AgentWorkflowDefinition?, routeToolSupport: MCPRouteToolSupport = MCPIndependentHostCapabilities.independentRouteToolSupport, sessionPolicy: SessionPolicy = .init()) -> Self {
-        evaluate(
+        _ = ToolAvailabilityStore.shared.globalMCPEnabledRevision
+        return evaluate(
             workflow?.builtInWorkflow,
             routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy,
             disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools,

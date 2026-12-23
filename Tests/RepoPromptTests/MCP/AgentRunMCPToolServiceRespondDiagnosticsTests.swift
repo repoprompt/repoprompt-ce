@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 import MCP
 import RepoPromptAgentRuntime
@@ -869,10 +868,10 @@ final class WorkspaceApprovalResponseBindingTests: XCTestCase {
 
     private func waitUntilPresented(_ manager: WorkspaceApprovalManager, requestID: UUID) async throws {
         let presented = expectation(description: "Request presented")
-        let observation = manager.$pendingRequest
-            .first { $0?.id == requestID }
-            .sink { _ in presented.fulfill() }
-        defer { observation.cancel() }
+        let cancelObservation = manager.observePendingRequestForTesting(requestID: requestID) {
+            presented.fulfill()
+        }
+        defer { cancelObservation() }
         await fulfillment(of: [presented], timeout: 5)
         XCTAssertEqual(manager.pendingRequest?.id, requestID)
     }

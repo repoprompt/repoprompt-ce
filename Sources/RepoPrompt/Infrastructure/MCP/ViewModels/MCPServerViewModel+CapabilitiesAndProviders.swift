@@ -1644,6 +1644,9 @@ extension MCPServerViewModel {
                 if newest.map({ scope.sequence > $0.sequence }) ?? true { newest = scope }
             }
         }
-        dashboardWindowToolName = newest?.toolName
+        let nextToolName = newest?.toolName
+        if dashboardWindowToolName != nextToolName {
+            dashboardWindowToolName = nextToolName
+        }
     }
 }

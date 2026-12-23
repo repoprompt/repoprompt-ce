@@ -1,4 +1,7 @@
 import Foundation
+import Observation
+import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -735,5 +738,105 @@ private actor MCPReadinessRetirementSleepProbe {
 
     func releaseLater() async {
         await laterGate.release()
+    }
+}
+
+@MainActor
+final class MCPInfrastructureStoreObservationTests: XCTestCase {
+    func testToolAvailabilityStoreTracksPropertiesIndependentlyAndSignalsGlobalMCPEnabledChange() throws {
+        let suiteName = "ToolAvailabilityObservationTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = ToolAvailabilityStore(defaults: defaults)
+        let disabledChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.disabledTools
+        } onChange: {
+            disabledChanged.withLock { $0 += 1 }
+        }
+
+        store.noteGlobalMCPEnabledChanged()
+        XCTAssertEqual(disabledChanged.withLock { $0 }, 0, "Global availability is independent of per-tool selections")
+
+        let workflowAvailabilityChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = AgentWorkflowAvailability.current(AgentWorkflow.review.definition)
+        } onChange: {
+            workflowAvailabilityChanged.withLock { $0 += 1 }
+        }
+
+        ToolAvailabilityStore.shared.noteGlobalMCPEnabledChanged()
+        XCTAssertEqual(workflowAvailabilityChanged.withLock { $0 }, 1)
+
+        #if DEBUG
+            let changes = OSAllocatedUnfairLock(initialState: [Bool]())
+            let token = store.addEffectiveDisabledToolsWillChangeObserver(emitInitial: false) { proposed in
+                changes.withLock { $0.append(proposed.contains("custom_beta")) }
+            }
+            store.debugDisableAndReenableWithoutPersistenceForTesting("custom_beta")
+            XCTAssertTrue(store.isEnabled("custom_beta"))
+            XCTAssertEqual(disabledChanged.withLock { $0 }, 1)
+            XCTAssertEqual(changes.withLock { $0 }, [true, false], "Both proposals must be visible before the next actor turn")
+
+            store.removeEffectiveDisabledToolsWillChangeObserver(token)
+            store.debugDisableAndReenableWithoutPersistenceForTesting("custom_beta")
+            XCTAssertEqual(changes.withLock { $0 }, [true, false], "Removed observers must not receive further changes")
+        #endif
+    }
+
+    func testModelPresetsManagerTracksPresetsIndependentlyFromPersistenceError() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModelPresetsObservationTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileStore = PresetFileStore(
+            workflowFileURL: dir.appendingPathComponent("workflowPresets.json"),
+            modelFileURL: dir.appendingPathComponent("modelPresets.json")
+        )
+        let manager = ModelPresetsManager(presetFileStore: fileStore)
+
+        let presetsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = manager.presets
+        } onChange: {
+            presetsChanged.withLock { $0 += 1 }
+        }
+
+        manager.reportCreationError(NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "boom"]))
+        manager.clearPersistenceError()
+        XCTAssertEqual(
+            presetsChanged.withLock { $0 },
+            0,
+            "Persistence error updates must not invalidate presets observers"
+        )
+
+        let preset = try ModelPreset(name: "TestPreset", modelStrings: ["claude-sonnet-4-5"])
+        XCTAssertTrue(manager.addPreset(preset))
+        XCTAssertEqual(presetsChanged.withLock { $0 }, 1)
+    }
+
+    func testWorkspaceApprovalManagerTracksOverlayVisibilityIndependentlyFromSettings() {
+        let manager = WorkspaceApprovalManager.shared
+        let previousVisibility = manager.isApprovalOverlayVisible
+        defer { manager.isApprovalOverlayVisible = previousVisibility }
+
+        let settingsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = manager.settings
+        } onChange: {
+            settingsChanged.withLock { $0 += 1 }
+        }
+        let overlayChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = manager.isApprovalOverlayVisible
+        } onChange: {
+            overlayChanged.withLock { $0 += 1 }
+        }
+
+        manager.isApprovalOverlayVisible = !previousVisibility
+        XCTAssertEqual(settingsChanged.withLock { $0 }, 0, "Presenting an overlay must not invalidate approval settings")
+        XCTAssertEqual(overlayChanged.withLock { $0 }, 1)
     }
 }

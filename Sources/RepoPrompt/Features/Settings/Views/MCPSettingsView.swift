@@ -4,7 +4,7 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct MCPSettingsView: View {
-    @ObservedObject var vm: MCPServerViewModel
+    let vm: MCPServerViewModel
     @ObservedObject var promptVM: PromptViewModel
     let windowID: Int
     var onNavigate: ((SettingsTab) -> Void)?
@@ -71,7 +71,7 @@ struct MCPSettingsView: View {
     @State private var feedbackIsError = false
     @State private var feedbackDismissTask: Task<Void, Never>?
 
-    @ObservedObject private var toolStore = ToolAvailabilityStore.shared
+    private let toolStore = ToolAvailabilityStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var activeToolCount: Int = 0

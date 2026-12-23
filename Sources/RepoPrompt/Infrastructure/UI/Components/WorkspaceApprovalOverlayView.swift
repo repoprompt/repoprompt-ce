@@ -13,7 +13,7 @@ import SwiftUI
 /// Presents a modern, polished UI that blocks interaction until the user responds.
 /// Aligned with MCPApprovalOverlayView for consistent UX.
 struct WorkspaceApprovalOverlayView: View {
-    @ObservedObject var approvalManager: WorkspaceApprovalManager
+    let approvalManager: WorkspaceApprovalManager
     @State private var isSubmitting = false
     @State private var alwaysAllow = false
     @State private var isAnimating = false
