@@ -292,8 +292,20 @@ extension OverseerAuthorizationEngine {
         projector: any DelegationMembershipProjector
     ) throws -> [DelegationScopeReservation] {
         guard let scopes, !waives(.worktreeQuota) else { return [] }
-        let reactivated = desiredIDs.compactMap { census.ownership.record(worktreeID: $0) }
-            .filter { $0.releasedAt != nil && $0.createdBySessionID != nil }
+        // Recovery publishes off the main actor. If the original creator is unknown, its
+        // quota can apply even when the target has no limit of its own.
+        let revision = census.ownership.accountingRevision
+        let desired = desiredIDs.compactMap { census.ownership.record(worktreeID: $0) }
+        func hasWorktreeLimits() -> Bool {
+            scopes.allLiveScopes().contains { !$0.grant.unrestricted && $0.grant.guardrails.maxWorktrees != nil }
+        }
+        if !projector.ownershipAccountingReady(),
+           desired.count != desiredIDs.count || desired.contains(where: { $0.createdBySessionID == nil }),
+           hasWorktreeLimits()
+        {
+            throw SessionAdminHostError.usageEvidenceUnavailable
+        }
+        let reactivated = desired.filter { $0.releasedAt != nil && $0.createdBySessionID != nil }
         var records = try scopes.scopeChain(from: scope.id)
             + DelegationSpawnAdmission.guardrailScopes(forCreator: target, scopes: scopes, projector: projector)
         for creator in Set(reactivated.compactMap(\.createdBySessionID)) {
@@ -336,8 +348,11 @@ extension OverseerAuthorizationEngine {
             }
             admitted.append((record.id, addedIDs))
         }
-        // Every check and all reservations are synchronous, so no competing bind can pass between the
-        // census and the reservation. Identity reservations remain held independently by each
+        // Never reserve from a mixture of pre-recovery creator rows and post-recovery usage.
+        if census.ownership.accountingRevision != revision, hasWorktreeLimits() {
+            throw SessionAdminHostError.usageEvidenceUnavailable
+        }
+        // Main-actor binds reserve synchronously. Identity reservations remain held independently by each
         // admitted bind, even if another bind of the same identity later fails.
         return admitted.map { scopes.reserve(scopeIDs: [$0.0], worktreeIDs: $0.1) }
     }

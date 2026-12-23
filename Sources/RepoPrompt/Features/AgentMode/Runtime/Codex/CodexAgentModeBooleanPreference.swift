@@ -108,3 +108,10 @@ enum CodexAgentModeBooleanPreference {
         }
     }
 }
+
+extension CodexMemories {
+    @MainActor
+    static var isEnabled: Bool {
+        GlobalSettingsStore.shared.codexMemoriesEnabled()
+    }
+}
