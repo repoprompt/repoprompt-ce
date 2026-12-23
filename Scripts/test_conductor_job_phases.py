@@ -100,6 +100,24 @@ class OutputObservationTests(unittest.TestCase):
         self.assertIsNone(job.build_reported_seconds)
         self.assertEqual(job.build_complete_count, 3)
 
+    def test_grouped_seconds_require_complete_thousands(self) -> None:
+        job = make_job()
+        job.observe_output_timing("Build complete! (1,169.00 sec)\n", at=1500.0)
+        self.assertEqual(job.build_reported_seconds, 1169.0)
+        job.observe_output_timing("Build of product 'RepoPrompt' complete! (12,345.67s)\n", at=1501.0)
+        job.observe_output_timing("Build complete! (1,23.4 sec)\n", at=1502.0)
+        self.assertEqual(job.phase_marks["buildCompleted"], 1501.0)
+        self.assertEqual(job.build_reported_seconds, 12345.67)
+        self.assertEqual(job.build_complete_count, 2)
+
+    def test_terminal_redraws_preserve_anchored_build_completion(self) -> None:
+        job = make_job()
+        job.observe_output_timing("\r\x1b[2K\x1b[1mBuild complete!\x1b[0m (2.50s)\r\n", at=5.0)
+        job.observe_output_timing("\x1b[2Kwarning: Build complete! (99s)\r\n", at=6.0)
+        self.assertEqual(job.phase_marks.get("buildCompleted"), 5.0)
+        self.assertEqual(job.build_reported_seconds, 2.5)
+        self.assertEqual(job.build_complete_count, 1)
+
     def test_swift_testing_start_counts_as_first_test(self) -> None:
         job = make_job()
         job.observe_output_timing("◇ Test run started.\n", at=7.0)
