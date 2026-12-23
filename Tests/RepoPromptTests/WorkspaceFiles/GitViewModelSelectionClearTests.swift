@@ -1,5 +1,8 @@
+import Combine
+import Observation
 @testable import RepoPromptApp
 import RepoPromptFileSystem
+import RepoPromptSettingsCore
 import RepoPromptVCS
 import XCTest
 
@@ -281,6 +284,95 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
         await model.shutdownForWindowClose()
         XCTAssertFalse(model.test_hasGitContextRefreshTask)
         XCTAssertEqual(model.test_pendingWindowCloseTaskCount, 0)
+    }
+
+    func testGitViewModelObservationIsolatesPropertiesAndDeduplicatesDiffModeChanges() async {
+        let model = GitViewModel()
+        var searchInvalidations = 0
+        withObservationTracking {
+            _ = model.fileSearchText
+        } onChange: {
+            searchInvalidations += 1
+        }
+
+        model.currentBranch = "main"
+        model.isLoadingStatus = true
+        XCTAssertEqual(searchInvalidations, 0)
+
+        model.fileSearchText = "README"
+        XCTAssertEqual(searchInvalidations, 1)
+
+        var modeEmissions: [GitDiffInclusionMode] = []
+        var diffInputCount = 0
+        let modeSub = model.gitDiffInclusionModeDidChange.sink { modeEmissions.append($0) }
+        let diffSub = model.diffInputsDidChange.sink { diffInputCount += 1 }
+        defer {
+            modeSub.cancel()
+            diffSub.cancel()
+        }
+
+        let initialMode = model.gitDiffInclusionMode
+        let nextMode: GitDiffInclusionMode = initialMode == .all ? .none : .all
+        model.gitDiffInclusionMode = initialMode
+        XCTAssertTrue(modeEmissions.isEmpty)
+
+        model.gitDiffInclusionMode = nextMode
+        XCTAssertEqual(modeEmissions, [nextMode])
+        XCTAssertGreaterThanOrEqual(diffInputCount, 1)
+
+        let beforeBranchCount = diffInputCount
+        model.selectedDiffBranch = "main"
+        XCTAssertEqual(diffInputCount, beforeBranchCount + 1)
+
+        model.gitDiffInclusionMode = initialMode
+        await model.shutdownForWindowClose()
+    }
+
+    func testGitViewModelFilteredUnstagedFilesTracksUpdatesWhileSearchActive() async {
+        let model = GitViewModel()
+        model.fileSearchText = "alpha"
+        var filteredInvalidations = 0
+        withObservationTracking {
+            _ = model.filteredUnstagedFiles
+        } onChange: {
+            filteredInvalidations += 1
+        }
+
+        model.isLoadingStatus = true
+        XCTAssertEqual(filteredInvalidations, 0)
+
+        model.unstagedFiles = [
+            VCSUncommittedFile(path: "Sources/alpha.swift", status: "M", additions: 1, deletions: 0)
+        ]
+        XCTAssertEqual(filteredInvalidations, 1)
+        XCTAssertEqual(model.filteredUnstagedFiles.map(\.path), ["Sources/alpha.swift"])
+        await model.shutdownForWindowClose()
+    }
+
+    func testTokenCountingViewModelObservationTracksDirtyEdgeAndSuppressesRepeatedDirtyMarks() async {
+        let counter = TokenCountingViewModel()
+        var snapshotInvalidations = 0
+        withObservationTracking {
+            _ = counter.latestPublishedTokenSnapshot(for: nil, scheduleRefreshIfNeeded: false)
+        } onChange: {
+            snapshotInvalidations += 1
+        }
+
+        counter.markPromptDirty()
+        XCTAssertEqual(snapshotInvalidations, 1)
+
+        snapshotInvalidations = 0
+        withObservationTracking {
+            _ = counter.latestPublishedTokenSnapshot(for: nil, scheduleRefreshIfNeeded: false)
+        } onChange: {
+            snapshotInvalidations += 1
+        }
+
+        counter.markPromptDirty()
+        counter.markInstructionsDirty()
+        XCTAssertEqual(snapshotInvalidations, 0)
+
+        await counter.stopTokenCountUpdateTimer()
     }
 
     private func makeRoot(_ name: String) -> FolderViewModel {
