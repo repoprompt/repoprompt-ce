@@ -192,6 +192,7 @@ final class SettingsCoreContractTests: XCTestCase {
             var ui = GlobalScalarPreferences.UISettings()
             ui.fileMentionPickerStyle = "compact"
             fileStore.document.scalarPreferences?.ui = ui
+            fileStore.document.scalarPreferences?.contextBuilder = .init(contextTokenBudget: 43210)
             fileStore.document.scalarPreferences?.agentMode = .init(
                 autoWorkflowEnabled: true,
                 automaticWakesPaused: true,
@@ -202,13 +203,14 @@ final class SettingsCoreContractTests: XCTestCase {
             XCTAssertEqual(loaded.claudeWakeCompactionThresholdPercent(), 75)
             XCTAssertEqual(loaded.fileMentionPickerStyleRaw(), "compact")
             XCTAssertTrue(loaded.autoWorkflowEnabled())
+            XCTAssertEqual(loaded.contextBuilderBehaviorSettings().contextTokenBudget, 43210)
             XCTAssertEqual(fileStore.saveAttempts, 0)
         }
     }
 
     func testObservedScalarPreferencesTrackTargetedFieldsWithoutCrossInvalidation() throws {
         try withStore { store, fileStore in
-            /// Observation stops after the first change. Arm all four separately before each edit.
+            /// Observation stops after the first change. Arm each preference separately before every edit.
             @MainActor
             func expectChanges(_ expected: Set<String>, line: UInt = #line, during edit: () -> Void) {
                 let changed = OSAllocatedUnfairLock(initialState: Set<String>())
@@ -231,6 +233,11 @@ final class SettingsCoreContractTests: XCTestCase {
                     _ = store.autoWorkflowEnabled()
                 } onChange: {
                     changed.withLock { _ = $0.insert("workflow") }
+                }
+                withObservationTracking {
+                    _ = store.contextBuilderBehaviorSettings()
+                } onChange: {
+                    changed.withLock { _ = $0.insert("builder") }
                 }
                 edit()
                 XCTAssertEqual(changed.withLock { $0 }, expected, line: line)
@@ -257,7 +264,15 @@ final class SettingsCoreContractTests: XCTestCase {
                 store.updateUIScalar(commit: false) { $0.fileMentionPickerStyle = "compact" }
             }
 
-            expectChanges(["paused", "threshold", "style", "workflow"]) { XCTAssertTrue(store.reloadFromDisk()) }
+            let originalBudget = store.contextBuilderBehaviorSettings().contextTokenBudget
+            var next = store.contextBuilderBehaviorSettings()
+            next.contextTokenBudget += 1
+            expectChanges(["builder"]) { store.setContextBuilderBehaviorSettings(next, commit: false) }
+            XCTAssertEqual(store.contextBuilderBehaviorSettings().contextTokenBudget, next.contextTokenBudget)
+            expectChanges([]) { store.setContextBuilderBehaviorSettings(next, commit: false) }
+
+            expectChanges(["paused", "threshold", "style", "workflow", "builder"]) { XCTAssertTrue(store.reloadFromDisk()) }
+            XCTAssertEqual(store.contextBuilderBehaviorSettings().contextTokenBudget, originalBudget)
             XCTAssertFalse(store.automaticWakesPaused())
             XCTAssertEqual(store.claudeWakeCompactionThresholdPercent(), 80)
             XCTAssertNil(store.fileMentionPickerStyleRaw())

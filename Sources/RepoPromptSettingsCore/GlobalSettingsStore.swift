@@ -42,6 +42,7 @@ private final class ObservedScalarPreferences {
     var claudeWakeCompactionThresholdPercent = 80
     var fileMentionPickerStyleRaw: String?
     var autoWorkflowEnabled = false
+    var contextBuilder: GlobalScalarPreferences.ContextBuilderSettings?
 }
 
 /// This is the single source of truth for workspace default settings.
@@ -315,6 +316,9 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             let autoWorkflow = scalarPreferences.agentMode?.autoWorkflowEnabled == true
             if observedScalarPreferences.autoWorkflowEnabled != autoWorkflow {
                 observedScalarPreferences.autoWorkflowEnabled = autoWorkflow
+            }
+            if scalarPreferences.contextBuilder != oldValue.contextBuilder {
+                observedScalarPreferences.contextBuilder = scalarPreferences.contextBuilder
             }
             if scalarPreferences.ui != oldValue.ui {
                 let tooltips = scalarPreferences.ui?.showTooltips ?? true
@@ -951,7 +955,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     // MARK: - History
 
     package func contextBuilderBehaviorSettings() -> ContextBuilderBehaviorSettings {
-        let settings = scalarPreferences.contextBuilder
+        let settings = observedScalarPreferences.contextBuilder
         return ContextBuilderBehaviorSettings(
             contextTokenBudget: settings?.contextTokenBudget ?? ContextBuilderDefaults.contextTokenBudget,
             analysisTokenBudget: ContextBuilderDefaults.normalizedAnalysisTokenBudget(

@@ -296,7 +296,21 @@ final class ContextBuilderAgentViewModel {
 
     // MARK: - Observed session-scoped proxies
 
-    var agentLog: [AgentLogEntry] = []
+    // AgentLogEntry equality is identity-only. A streamed preview reuses the row ID.
+    @ObservationIgnored private var displayedLog: [AgentLogEntry] = []
+    var agentLog: [AgentLogEntry] {
+        get {
+            access(keyPath: \.agentLog)
+            return displayedLog
+        }
+        set {
+            guard !displayedLog.elementsEqual(newValue, by: {
+                $0.id == $1.id && $0.type == $1.type && $0.timestamp == $1.timestamp && $0.message == $1.message
+            }) else { return }
+            withMutation(keyPath: \.agentLog) { displayedLog = newValue }
+        }
+    }
+
     var agentRunState: AgentRunState = .idle
     private(set) var isAgentBusy: Bool = false
     private(set) var isCancelling: Bool = false
@@ -393,11 +407,8 @@ final class ContextBuilderAgentViewModel {
         }
     }
 
-    private var behaviorSettingsRevision: UInt64 = 0
-
     private var currentBehaviorSettings: ContextBuilderBehaviorSettings {
-        _ = behaviorSettingsRevision
-        return settingsManager.contextBuilderBehaviorSettings()
+        settingsManager.contextBuilderBehaviorSettings()
     }
 
     var contextTokenBudget: Int {
@@ -470,11 +481,12 @@ final class ContextBuilderAgentViewModel {
 
     /// Current tab ID - derived from promptManager (single source of truth)
     var currentTabID: UUID? {
-        promptManager.activeComposeTabID
+        // Bridge the Combine change even when the two tabs have identical visible state.
+        _ = lastProcessedTabID
+        return promptManager.activeComposeTabID
     }
 
-    /// Track last processed tab to detect changes
-    @ObservationIgnored var lastProcessedTabID: UUID?
+    var lastProcessedTabID: UUID?
     /// Immutable generated-answer origin synced from the active tab session
     private(set) var generatedAnswerRoute: ContextBuilderGeneratedAnswerRoute?
 
@@ -759,12 +771,11 @@ final class ContextBuilderAgentViewModel {
             }
             .store(in: &cancellables)
 
-        // Live cross-window sync for computed global settings and persisted model selection
+        // Behavior getters track the store directly. Only reapply the persisted model here.
         let settingsObservation = settingsManager.observeChanges { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !hasPreparedForWindowClose else { return }
-                behaviorSettingsRevision &+= 1
-                if !hasPreparedForWindowClose, !isRestoringState { applyEffectiveAgentModel() }
+                guard let self, !hasPreparedForWindowClose, !isRestoringState else { return }
+                applyEffectiveAgentModel()
             }
         }
         AnyCancellable { settingsObservation.cancel() }.store(in: &cancellables)
@@ -815,6 +826,7 @@ final class ContextBuilderAgentViewModel {
         stopCodexModelsSubscription()
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
+        stopGrokBuildModelsSubscription()
         if let tabCloseListenerToken {
             promptManager.removeComposeTabsWillCloseListener(tabCloseListenerToken)
             self.tabCloseListenerToken = nil
@@ -845,7 +857,9 @@ final class ContextBuilderAgentViewModel {
     }
 
     var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        promptManager.apiSettingsViewModel?.agentModeAvailabilityContext ?? .current
+        // Display names and options also depend on the non-observable ACP registry.
+        _ = acpDynamicModelRevision
+        return promptManager.apiSettingsViewModel?.agentModeAvailabilityContext ?? .current
     }
 
     func defaultModelRaw(for agent: AgentProviderKind) -> String {
@@ -982,13 +996,8 @@ final class ContextBuilderAgentViewModel {
         openCodeModelsSubscriptionTask = Task { [weak self, workspacePath] in
             let stream = await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    acpDynamicModelRevision &+= 1
-                    handleAgentProviderAvailabilityChanged()
-                    syncSelectedACPModelFromRegistryIfNeeded(for: .openCode)
-                }
+                guard !Task.isCancelled, let self, !hasPreparedForWindowClose else { return }
+                handleACPModelChange(for: .openCode)
             }
         }
     }
@@ -1018,13 +1027,8 @@ final class ContextBuilderAgentViewModel {
         cursorModelsSubscriptionTask = Task { [weak self, workspacePath] in
             let stream = await CursorACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    acpDynamicModelRevision &+= 1
-                    handleAgentProviderAvailabilityChanged()
-                    syncSelectedACPModelFromRegistryIfNeeded(for: .cursor)
-                }
+                guard !Task.isCancelled, let self, !hasPreparedForWindowClose else { return }
+                handleACPModelChange(for: .cursor)
             }
         }
     }
@@ -1054,13 +1058,8 @@ final class ContextBuilderAgentViewModel {
         grokBuildModelsSubscriptionTask = Task { [weak self, workspacePath] in
             let stream = await GrokBuildACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    acpDynamicModelRevision &+= 1
-                    handleAgentProviderAvailabilityChanged()
-                    syncSelectedACPModelFromRegistryIfNeeded(for: .grokBuild)
-                }
+                guard !Task.isCancelled, let self, !hasPreparedForWindowClose else { return }
+                handleACPModelChange(for: .grokBuild)
             }
         }
     }
@@ -1068,6 +1067,12 @@ final class ContextBuilderAgentViewModel {
     func stopGrokBuildModelsSubscription() {
         grokBuildModelsSubscriptionTask?.cancel()
         grokBuildModelsSubscriptionTask = nil
+    }
+
+    func handleACPModelChange(for agent: AgentProviderKind) {
+        acpDynamicModelRevision &+= 1
+        handleAgentProviderAvailabilityChanged()
+        syncSelectedACPModelFromRegistryIfNeeded(for: agent)
     }
 
     func syncSelectedACPModelFromRegistryIfNeeded(for agent: AgentProviderKind) {

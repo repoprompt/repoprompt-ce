@@ -1,4 +1,5 @@
 import Observation
+import os
 @testable import RepoPromptApp
 import XCTest
 
@@ -67,17 +68,17 @@ final class ContextBuilderAskUserStateTests: XCTestCase {
 
     func testTabSessionObservationIsolatesPendingAskUserFromAgentLogUpdates() throws {
         let session = ContextBuilderAgentViewModel.TabSession(tabID: UUID())
-        var pendingAskUserInvalidations = 0
+        let pendingAskUserInvalidations = OSAllocatedUnfairLock(initialState: 0)
 
         withObservationTracking {
             _ = session.pendingAskUser
         } onChange: {
-            pendingAskUserInvalidations += 1
+            pendingAskUserInvalidations.withLock { $0 += 1 }
         }
 
         session.appendLogEntry(AgentLogEntry(timestamp: Date(), type: .tool, message: "read_file"))
         XCTAssertEqual(session.toolCallCount, 1)
-        XCTAssertEqual(pendingAskUserInvalidations, 0)
+        XCTAssertEqual(pendingAskUserInvalidations.withLock { $0 }, 0)
 
         let interaction = AgentAskUserInteraction(
             id: UUID(),
@@ -93,24 +94,24 @@ final class ContextBuilderAskUserStateTests: XCTestCase {
             draftsByQuestionID: interaction.emptyDrafts(),
             currentQuestionIndex: 0
         )
-        XCTAssertEqual(pendingAskUserInvalidations, 1)
+        XCTAssertEqual(pendingAskUserInvalidations.withLock { $0 }, 1)
     }
 
     func testTabSessionPlanStatusObservationTracksBackgroundPlanMutations() {
         let session = ContextBuilderAgentViewModel.TabSession(tabID: UUID())
-        var planStatusInvalidations = 0
+        let planStatusInvalidations = OSAllocatedUnfairLock(initialState: 0)
 
         withObservationTracking {
             _ = session.planStatus
         } onChange: {
-            planStatusInvalidations += 1
+            planStatusInvalidations.withLock { $0 += 1 }
         }
 
         session.appendLogEntry(AgentLogEntry(timestamp: Date(), type: .system, message: "Scanning"))
-        XCTAssertEqual(planStatusInvalidations, 0)
+        XCTAssertEqual(planStatusInvalidations.withLock { $0 }, 0)
 
         session.isBackgroundPlanGenerating = true
-        XCTAssertEqual(planStatusInvalidations, 1)
+        XCTAssertEqual(planStatusInvalidations.withLock { $0 }, 1)
         XCTAssertEqual(session.planStatus, .generating)
     }
 }
