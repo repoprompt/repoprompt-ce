@@ -1612,17 +1612,14 @@ class BuildCacheManager:
         except (IndexError, ValueError) as exc:
             raise ConductorError("invalid immutable build-cache disk-usage result") from exc
 
-    def _active_oversize_record(self, path: Path, generation: int) -> Optional[Dict[str, Any]]:
+    def _active_oversize_record(self, path: Path) -> Optional[Dict[str, Any]]:
         # Call only under the key lock. The advisory is not seed metadata.
         try:
-            info = owned_storage_file(path)
-            if info is None or info.st_size > 64 * 1024:
-                return None
-            record = self._read_json_file(path) or {}
+            record = read_storage_record(path)
             timestamp = record.get("observedAt")
             if not (
                 type(record.get("schemaVersion")) is int and record["schemaVersion"] == 1
-                and type(record.get("generation")) is int and record["generation"] == generation >= 0
+                and type(record.get("generation")) is int and record["generation"] >= 0
                 and type(record.get("limitBytes")) is int and record["limitBytes"] >= 0
                 and type(record.get("sizeBytes")) is int and record["sizeBytes"] > record["limitBytes"]
                 and type(timestamp) in (int, float)
@@ -1662,8 +1659,8 @@ class BuildCacheManager:
                 return {"state": "publicationSkipped", "reason": "publication throttled", "generation": generation}
             limit = self._retention_limit_bytes()
             advisory = key_dir / "oversize.json"
-            backoff = self._active_oversize_record(advisory, generation)
-            if backoff is not None and backoff["limitBytes"] == limit:
+            backoff = self._active_oversize_record(advisory)
+            if backoff is not None and backoff["generation"] == generation and backoff["limitBytes"] == limit:
                 return {"state": "publicationSkipped", "reason": "repeat oversized seed backoff",
                         "generation": generation, "sizeBytes": backoff["sizeBytes"], "limitBytes": limit}
             next_generation = generation + 1
@@ -1682,10 +1679,11 @@ class BuildCacheManager:
                 size = self._disk_usage_bytes(temporary / ".build")
                 if size > limit:
                     with contextlib.suppress(OSError, ValueError):
-                        _atomic_write_json(advisory, {
-                            "schemaVersion": 1, "generation": generation, "limitBytes": limit,
-                            "sizeBytes": size, "observedAt": self._clock(),
-                        })
+                        if _path_identity(advisory) is None or owned_storage_file(advisory) is not None:
+                            _atomic_write_json(advisory, {
+                                "schemaVersion": 1, "generation": generation, "limitBytes": limit,
+                                "sizeBytes": size, "observedAt": self._clock(),
+                            })
                     return {"state": "publicationSkipped", "reason": "seed exceeds cache budget",
                             "generation": generation, "sizeBytes": size, "limitBytes": limit}
                 source_head = self._source_head(self.repo_root)
@@ -1707,8 +1705,9 @@ class BuildCacheManager:
                 swapped = True
                 _atomic_write_json(key_dir / "meta.json", meta)
                 publication_committed = True
-                with contextlib.suppress(OSError):
-                    advisory.unlink(missing_ok=True)
+                if owned_storage_file(advisory) is not None:
+                    with contextlib.suppress(OSError):
+                        advisory.unlink()
             except Exception:
                 if swapped:
                     if previous.exists():
@@ -1931,11 +1930,16 @@ class BuildCacheManager:
             with existing_storage_lock(key_dir.parent / "locks" / f"{key_dir.name}.lock"):
                 if not private_retention_directory(key_dir) or owned_storage_file(path) is None:
                     return False
-                generation = read_storage_record(key_dir / "meta.json").get("generation", 0)
-                # Retention can run under a different daemon budget. Only
-                # publication compares the advisory's budget to its own limit.
-                if self._active_oversize_record(path, generation) is not None:
-                    return False
+                # Other daemons may have different budgets. Only publication
+                # compares the advisory's budget to its own limit.
+                backoff = self._active_oversize_record(path)
+                if backoff is not None:
+                    # A bounded sweep may not be able to read large compatibility
+                    # metadata. Only an absent file establishes generation zero.
+                    meta = key_dir / "meta.json"
+                    generation = 0 if _path_identity(meta) is None else read_storage_record(meta).get("generation")
+                    if type(generation) is not int or generation < 0 or generation == backoff["generation"]:
+                        return False
                 if not dry_run:
                     path.unlink()
                 return True

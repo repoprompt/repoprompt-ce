@@ -462,14 +462,14 @@ class OversizePublicationTests(unittest.TestCase):
 
     def test_advisory_read_failure_falls_through(self) -> None:
         self.publish()
-        original_read = self.cache._read_json_file
+        original_read = conductor.read_storage_record
 
         def fail_advisory(path: Path):
             if path == self.record:
                 raise OSError("fixture read failed")
             return original_read(path)
 
-        with mock.patch.object(self.cache, "_read_json_file", side_effect=fail_advisory):
+        with mock.patch.object(conductor, "read_storage_record", side_effect=fail_advisory):
             self.assertEqual(self.publish()["reason"], "seed exceeds cache budget")
         self.assertEqual(self.clone.call_count, 2)
 
@@ -513,7 +513,7 @@ class OversizePublicationTests(unittest.TestCase):
             return self.clone_fixture(source, destination)
 
         def lock(key: str, **kwargs):
-            if threading.current_thread().name.startswith("second"):
+            if threading.current_thread().name.startswith("second") and not kwargs.get("nonblocking"):
                 second_at_lock.set()
             return original_lock(key, **kwargs)
 
@@ -530,6 +530,37 @@ class OversizePublicationTests(unittest.TestCase):
                 self.assertEqual(one.result(timeout=10)["reason"], "seed exceeds cache budget")
                 self.assertEqual(two.result(timeout=10)["reason"], "repeat oversized seed backoff")
         self.assertEqual(self.clone.call_count, 1)
+
+    def test_retention_preserves_live_backoff_when_generation_cannot_be_read(self) -> None:
+        # Publication can write compatibility data larger than a bounded sweep reads.
+        self.snapshot.payload["environment"] = {"OTHER_SWIFT_FLAGS": "-DDEBUG " * 8192}
+        self.size.return_value = 5
+        self.assertEqual(self.publish()["state"], "published")
+        meta = self.key_dir / "meta.json"
+        self.assertGreater(meta.stat().st_size, 64 * 1024)
+        self.time += 3600
+        self.size.return_value = 11
+        self.assertEqual(self.publish(generation=1)["reason"], "seed exceeds cache budget")
+
+        self.assertEqual(self.cache.enforce_retention()["oversizeRecordsRemoved"], 0)
+        self.assertEqual(self.publish(generation=1)["reason"], "repeat oversized seed backoff")
+        self.assertEqual(self.clone.call_count, 2)
+        self.time += 3600
+        self.assertEqual(self.cache.enforce_retention()["oversizeRecordsRemoved"], 1)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(json.loads(meta.read_text())["generation"], 1)
+
+    def test_publication_leaves_unowned_advisory_paths_alone(self) -> None:
+        self.publish()
+        target = self.repo / "unrelated"
+        self.record.rename(target)
+        self.record.symlink_to(target)
+        self.assertEqual(self.publish()["reason"], "seed exceeds cache budget")
+        self.assertTrue(self.record.is_symlink())
+        self.size.return_value = 5
+        self.assertEqual(self.publish()["state"], "published")
+        self.assertTrue(self.record.is_symlink())
+        self.assertTrue(self.record.samefile(target))
 
     def test_retention_dry_run_and_reap_current_namespace_only(self) -> None:
         self.publish()
