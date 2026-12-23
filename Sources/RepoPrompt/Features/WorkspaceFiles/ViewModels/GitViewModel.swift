@@ -14,14 +14,15 @@ import SwiftUI
 final class GitViewModel {
     var selectedRootFolder: FolderViewModel? {
         didSet {
-            guard isInitialized else { return }
+            guard isInitialized, !isPreparingForWindowClose else { return }
             let oldPath = oldValue?.fullPath
             let newPath = selectedRootFolder?.fullPath
             Task { [statusActor = self.statusActor] in
                 await statusActor.setSelectedRoot(newPath)
             }
             if oldPath != newPath {
-                diffInputsDidChange.send()
+                invalidateDiffCache()
+                diffInputChanges.send()
             }
         }
     }
@@ -30,7 +31,7 @@ final class GitViewModel {
         didSet {
             updateUnstagedFileSearchIndex()
             if isInitialized, unstagedFiles != oldValue {
-                diffInputsDidChange.send()
+                diffInputChanges.send()
             }
         }
     }
@@ -52,8 +53,17 @@ final class GitViewModel {
         }
     }
 
-    let diffInputsDidChange = PassthroughSubject<Void, Never>()
-    let gitDiffInclusionModeDidChange = PassthroughSubject<GitDiffInclusionMode, Never>()
+    private let diffInputChanges = PassthroughSubject<Void, Never>()
+    private let inclusionModeChanges = PassthroughSubject<GitDiffInclusionMode, Never>()
+
+    var diffInputsDidChange: AnyPublisher<Void, Never> {
+        diffInputChanges.eraseToAnyPublisher()
+    }
+
+    var gitDiffInclusionModeDidChange: AnyPublisher<GitDiffInclusionMode, Never> {
+        inclusionModeChanges.eraseToAnyPublisher()
+    }
+
     private let gitWorktreeContextChangesSubject = CurrentValueSubject<Void, Never>(())
     private let fileSelectionStatesSubject = CurrentValueSubject<[String: Bool], Never>([:])
     private let isPopoverVisibleSubject = CurrentValueSubject<Bool, Never>(false)
@@ -109,16 +119,15 @@ final class GitViewModel {
     var availableTags: [VCSTag] = []
     var selectedDiffBranch: String = "HEAD" {
         didSet {
-            guard isInitialized else { return }
+            guard isInitialized, !isPreparingForWindowClose else { return }
+            guard selectedDiffBranch != oldValue else { return }
             invalidateDiffCache()
+            pauseFilteringTemporarily()
             let newBranch = selectedDiffBranch
-            Task { [weak self, statusActor = self.statusActor] in
-                await self?.pauseFilteringTemporarily()
+            Task { [statusActor = self.statusActor] in
                 await statusActor.setSelectedDiffBranch(newBranch)
             }
-            if selectedDiffBranch != oldValue {
-                diffInputsDidChange.send()
-            }
+            diffInputChanges.send()
         }
     }
 
@@ -134,24 +143,21 @@ final class GitViewModel {
     /// Persistent setting for git diff inclusion mode
     var gitDiffInclusionMode: GitDiffInclusionMode = .none {
         didSet {
-            guard isInitialized else { return }
-            gitDiffInclusionModeStorage = gitDiffInclusionMode.rawValue
-            invalidateDiffCache()
-
-            // Don't clear UI state when switching to .none - changes should remain visible
-            // Only the diff inclusion in prompts is affected by the mode
+            guard isInitialized, !isPreparingForWindowClose else { return }
             let newValue = gitDiffInclusionMode
+            // The actor may still need the persisted mode on initial workspace sync.
             Task { [statusActor = self.statusActor] in
                 await statusActor.setInclusionMode(newValue)
             }
-            diffInputsDidChange.send()
-            if gitDiffInclusionMode != oldValue {
-                gitDiffInclusionModeDidChange.send(newValue)
-            }
+            guard newValue != oldValue else { return }
+            gitDiffInclusionModeStorage = newValue.rawValue
+            invalidateDiffCache()
+            diffInputChanges.send()
+            inclusionModeChanges.send(newValue)
         }
     }
 
-    @ObservationIgnored @AppStorage("gitDiffInclusionMode") private var gitDiffInclusionModeStorage: String = GitDiffInclusionMode.none.rawValue
+    @ObservationIgnored @AppStorage private var gitDiffInclusionModeStorage: String
 
     // Background actor for git operations
     private let statusActor: GitStatusActor
@@ -181,7 +187,7 @@ final class GitViewModel {
     @ObservationIgnored private var resolvedStateGeneration: Int = 0
     @ObservationIgnored private var latestStatusGeneration: Int = 0
     @ObservationIgnored private var latestStatusRootPath: String?
-    @ObservationIgnored private var currentGitRootPath: String?
+    private var currentGitRootPath: String?
 
     @ObservationIgnored private var unstagedFileSearchIndex: [(file: VCSUncommittedFile, pathKey: String)] = []
     private var selectedChangedAbsolutePaths: Set<String> = []
@@ -195,9 +201,13 @@ final class GitViewModel {
     init(
         fileManager: WorkspaceFilesViewModel? = nil,
         statusActor: GitStatusActor = GitStatusActor(),
+        defaults: UserDefaults? = nil,
         gitContextRefreshIntervalNanoseconds: UInt64 = 2_500_000_000,
         refreshGitContexts: (@Sendable ([String]) async -> [GitStatusActor.RepoDetection])? = nil
     ) {
+        _gitDiffInclusionModeStorage = AppStorage(
+            wrappedValue: GitDiffInclusionMode.none.rawValue, "gitDiffInclusionMode", store: defaults
+        )
         self.fileManager = fileManager
         self.statusActor = statusActor
         self.gitContextRefreshIntervalNanoseconds = gitContextRefreshIntervalNanoseconds
@@ -224,6 +234,7 @@ final class GitViewModel {
     }
 
     private func apply(_ snapshot: GitStatusActor.GitStatusSnapshot) {
+        guard !isPreparingForWindowClose else { return }
         // Only apply if this snapshot matches the current selected root
         // (or if we have no selection yet)
         if let selected = selectedRootFolder, !snapshot.rootPath.isEmpty {
@@ -232,7 +243,7 @@ final class GitViewModel {
 
         let filesChanged = snapshot.unstagedFiles != unstagedFiles
 
-        // Map snapshot fields to @Published UI state
+        // Map the current repository snapshot to observable UI state.
         unstagedFiles = snapshot.unstagedFiles
         currentBranch = snapshot.currentBranch
         errorMessage = snapshot.errorMessage
@@ -547,6 +558,7 @@ final class GitViewModel {
     func prepareForWindowClose() {
         guard !isPreparingForWindowClose else { return }
         isPreparingForWindowClose = true
+        cancellables.removeAll()
 
         var tasks = [
             statusStreamTask,
@@ -793,7 +805,7 @@ final class GitViewModel {
         isFilteringPaused = false
     }
 
-    private func pauseFilteringTemporarily() async {
+    private func pauseFilteringTemporarily() {
         isFilteringPaused = true
 
         searchDebounceTask?.cancel()
@@ -853,7 +865,8 @@ final class GitViewModel {
     }
 
     var hasCurrentSelectedChangedFiles: Bool {
-        _ = fileSelectionStates
+        // The manager also reconciles selections while the popover's row projection is paused.
+        _ = selectedChangedAbsolutePaths
         return !selectedChangedPaths().absolute.isEmpty
     }
 

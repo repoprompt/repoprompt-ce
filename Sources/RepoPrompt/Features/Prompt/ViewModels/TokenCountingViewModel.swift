@@ -84,7 +84,7 @@ final class TokenCountingViewModel {
     @ObservationIgnored private var lastDuplicatePromptTokens: Int = 0 // Duplicate prompt tokens (if setting is on)
     @ObservationIgnored private var lastInstructionsTokens: Int = 0 // Tokens for meta/stored instructions
     @ObservationIgnored private var lastGitDiffTokens: Int = 0
-    @ObservationIgnored private var lastFileTreeTokens: Int = 0
+    private var lastFileTreeTokens: Int = 0
 
     // MARK: - Private Properties
 
@@ -252,7 +252,8 @@ final class TokenCountingViewModel {
     // MARK: - Dirty Update Scheduling
 
     func startTokenCountUpdateTimer() {
-        if !isTokenCountSchedulerActive {
+        // A forced recount can already own this generation during workspace restoration.
+        if !isTokenCountSchedulerActive, !isImmediateRecountInProgress {
             tokenCountSchedulerGeneration &+= 1
         }
         isTokenCountSchedulerActive = true
@@ -262,6 +263,7 @@ final class TokenCountingViewModel {
     func stopTokenCountUpdateTimer() async {
         isTokenCountSchedulerActive = false
         tokenCountSchedulerGeneration &+= 1
+        isImmediateRecountInProgress = false
         tokenUpdateDebounceTask?.cancel()
         tokenUpdateDebounceTask = nil
         updateTokenCountTask?.cancel()
@@ -316,14 +318,22 @@ final class TokenCountingViewModel {
         let needsHeavy = !kindsToProcess.intersection(heavyDirtyKinds).isEmpty
         updateTokenCountTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if needsHeavy {
-                await performTokenCountOffMainThread()
+            let published = if needsHeavy {
+                await performTokenCountOffMainThread(generation: generation)
             } else {
-                await recalculateLight(kinds: kindsToProcess)
+                await recalculateLight(kinds: kindsToProcess, generation: generation)
             }
             guard tokenCountSchedulerGeneration == generation else { return }
             updateTokenCountTask = nil
-            scheduleTokenCountUpdateIfNeeded()
+            finishRecount(published: published)
+        }
+    }
+
+    private func finishRecount(published: Bool) {
+        // The drawer reads the snapshot synchronously. Only newer work may still mark it pending.
+        scheduleTokenCountUpdateIfNeeded()
+        if published {
+            tokenCalculationCompletedPublisher.send()
         }
     }
 
@@ -447,6 +457,7 @@ final class TokenCountingViewModel {
 
     @MainActor
     func forceImmediateRecount(windowOrdinal: Int? = nil) async {
+        guard !Task.isCancelled else { return }
         #if DEBUG
             let forceStartMS = PromptTokenRecountDiagnostics.start()
             let replacedDebounceTask = tokenUpdateDebounceTask != nil
@@ -475,11 +486,17 @@ final class TokenCountingViewModel {
         updateTokenCountTask = nil
         pendingDirty = []
         isImmediateRecountInProgress = true
+        let generation = tokenCountSchedulerGeneration
         let immediateRecountSpan = StartupPhaseLog.begin(.immediateRecount, window: windowOrdinal)
-        await performTokenCountOffMainThread()
+        let published = await performTokenCountOffMainThread(generation: generation)
         immediateRecountSpan.end()
+        guard tokenCountSchedulerGeneration == generation else { return }
+        if !published, Task.isCancelled {
+            // This forced count already consumed pending work. Leave it for the active scheduler.
+            markDirty()
+        }
         isImmediateRecountInProgress = false
-        scheduleTokenCountUpdateIfNeeded()
+        finishRecount(published: published)
         #if DEBUG
             var endFields = debugTokenRecountStateFields()
             endFields["outcome"] = Task.isCancelled ? "cancelled" : "completed"
@@ -542,7 +559,7 @@ final class TokenCountingViewModel {
     // MARK: - Token Calculation
 
     /// Heavy path (rebuild baseline and everything else).
-    private func performTokenCountOffMainThread() async {
+    private func performTokenCountOffMainThread(generation: UInt64) async -> Bool {
         #if DEBUG
             let calculateStartMS = PromptTokenRecountDiagnostics.start()
             PromptTokenRecountDiagnostics.event("tokenRecount.calculate.begin", fields: debugTokenRecountStateFields())
@@ -561,7 +578,7 @@ final class TokenCountingViewModel {
                     ]
                 )
             #endif
-            return
+            return false
         }
 
         let copySnapshot = resolveCopyContextSnapshot()
@@ -601,15 +618,14 @@ final class TokenCountingViewModel {
                 ]
             )
         #endif
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, tokenCountSchedulerGeneration == generation else {
             #if DEBUG
                 PromptTokenRecountDiagnostics.event("tokenRecount.calculate.cancelled", fields: ["phase": "fileExtensions", "duration": calculateStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"])
             #endif
-            return
+            return false
         }
         // Preserve all-loaded language scope without enumerating file records.
         let detectedLangs = detectedExts.compactMap { SyntaxManager.shared.extensionToLanguage[$0] }
-        scannedLanguages = Set(detectedLangs)
 
         let effectiveCodeMapUsage = copySnapshot.codeMapUsage
         let accountingCodeMapUsage: CodeMapUsage = includeFiles ? effectiveCodeMapUsage : .none
@@ -640,11 +656,11 @@ final class TokenCountingViewModel {
         } else {
             nil
         }
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, tokenCountSchedulerGeneration == generation else {
             #if DEBUG
                 PromptTokenRecountDiagnostics.event("tokenRecount.calculate.cancelled", fields: ["phase": "fileTree", "duration": calculateStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"])
             #endif
-            return
+            return false
         }
         let accountingRequest = PromptContextAccountingRequest(
             selection: accountingSelection,
@@ -681,7 +697,7 @@ final class TokenCountingViewModel {
                     ]
                 )
             #endif
-            return
+            return false
         }
         #if DEBUG
             PromptTokenRecountDiagnostics.event(
@@ -696,11 +712,11 @@ final class TokenCountingViewModel {
                 ]
             )
         #endif
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, tokenCountSchedulerGeneration == generation else {
             #if DEBUG
                 PromptTokenRecountDiagnostics.event("tokenRecount.calculate.cancelled", fields: ["phase": "accounting", "duration": calculateStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"])
             #endif
-            return
+            return false
         }
 
         let predominantLanguage = predominantLanguage(
@@ -753,11 +769,11 @@ final class TokenCountingViewModel {
             )
         #endif
         // When artifact files ARE selected, gitDiffTokens stays 0 - those files are counted as normal files in calculatePromptStats
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, tokenCountSchedulerGeneration == generation else {
             #if DEBUG
                 PromptTokenRecountDiagnostics.event("tokenRecount.calculate.cancelled", fields: ["phase": "gitDiff", "duration": calculateStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"])
             #endif
-            return
+            return false
         }
         #if DEBUG
             let consistencyStartMS = PromptTokenRecountDiagnostics.start()
@@ -770,7 +786,7 @@ final class TokenCountingViewModel {
                 )
             #endif
             markDirty(.selection)
-            return
+            return false
         }
         #if DEBUG
             PromptTokenRecountDiagnostics.event(
@@ -797,6 +813,7 @@ final class TokenCountingViewModel {
                 ]
             )
         #endif
+        scannedLanguages = Set(detectedLangs)
         fileTokenInfo = remapStoreFileTokenInfo(
             result.fileTokenInfo,
             resolvedEntries: accountingResult.resolvedEntries,
@@ -848,7 +865,6 @@ final class TokenCountingViewModel {
             )
         #endif
 
-        tokenCalculationCompletedPublisher.send()
         #if DEBUG
             PromptTokenRecountDiagnostics.event(
                 "tokenRecount.calculate.end",
@@ -858,6 +874,7 @@ final class TokenCountingViewModel {
                 ]
             )
         #endif
+        return true
     }
 
     private func remapStoreFileTokenInfo(
@@ -876,13 +893,13 @@ final class TokenCountingViewModel {
     }
 
     /// Light path (prompt text and/or meta instructions and/or git diff only).
-    private func recalculateLight(kinds: DirtyKind) async {
+    private func recalculateLight(kinds: DirtyKind, generation: UInt64) async -> Bool {
+        guard !Task.isCancelled, tokenCountSchedulerGeneration == generation else { return false }
         guard didComputeBaseline,
               let promptSource = getPromptText?(),
               let instructionsSource = getSelectedInstructionsText?()
         else {
-            await performTokenCountOffMainThread()
-            return
+            return await performTokenCountOffMainThread(generation: generation)
         }
 
         let copySnapshot = resolveCopyContextSnapshot()
@@ -949,6 +966,7 @@ final class TokenCountingViewModel {
                     gitDiffTokens = 0
                 }
             }
+            guard !Task.isCancelled, tokenCountSchedulerGeneration == generation else { return false }
             gitDiffTokenCount = gitDiffTokens
             gitDiffTokenCountString = String(format: "%.2fk", Double(gitDiffTokens) / 1000.0)
             lastGitDiffTokens = gitDiffTokens
@@ -967,7 +985,7 @@ final class TokenCountingViewModel {
         lastDuplicatePromptTokens = duplicatePromptTokens
         lastInstructionsTokens = instructionsTokens
 
-        tokenCalculationCompletedPublisher.send()
+        return true
     }
 
     // MARK: - File Tree Properties

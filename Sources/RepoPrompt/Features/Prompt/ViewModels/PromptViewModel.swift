@@ -1371,8 +1371,7 @@ class PromptViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.isDirty = true
-                // ⬇️ Only git diff tokens change (light recalculation)
-                self?.tokenCountingViewModel.markGitDiffDirty()
+                // The token counter observes the same change through diffInputsDidChange.
                 self?.workspaceManager?.markWorkspaceDirty()
                 self?.updateActiveTabDirtyState()
             }

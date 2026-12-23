@@ -1,9 +1,11 @@
 import Combine
 import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptVCS
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
@@ -76,7 +78,16 @@ final class GitViewModelSelectionClearTests: XCTestCase {
         )
         XCTAssertTrue(gitViewModel.hasTrackedSelectedChangedFiles)
 
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(gitViewModel.hasCurrentSelectedChangedFiles)
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+
         fixture.fileManager.deselectPath(fixture.targetB.file.fullPath, kind: nil)
+        XCTAssertTrue(changed.withLock { $0 })
+        XCTAssertFalse(gitViewModel.hasCurrentSelectedChangedFiles)
         XCTAssertEqual(gitViewModel.test_trackedSelectedChangedAbsolutePaths, [])
         XCTAssertFalse(gitViewModel.hasTrackedSelectedChangedFiles)
 
@@ -86,6 +97,30 @@ final class GitViewModelSelectionClearTests: XCTestCase {
             [fixture.targetB.file.fullPath]
         )
         XCTAssertTrue(gitViewModel.hasTrackedSelectedChangedFiles)
+    }
+
+    func testWindowCloseDetachesSelectionAndIgnoresBufferedStatus() async {
+        let fixture = makeFixture()
+        let model = makeGitViewModel(fixture: fixture)
+        fixture.fileManager.selectPath(fixture.targetA.file.fullPath, kind: nil)
+        await publishStatus(changedFiles: [fixture.targetA], generation: 1, fixture: fixture, gitViewModel: model)
+        let invalidated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(model.hasTrackedSelectedChangedFiles)
+        } onChange: {
+            invalidated.withLock { $0 = true }
+        }
+        var diffInputCount = 0
+        let observation = model.diffInputsDidChange.sink { diffInputCount += 1 }
+        defer { observation.cancel() }
+
+        model.prepareForWindowClose()
+        fixture.fileManager.deselectPath(fixture.targetA.file.fullPath, kind: nil)
+        XCTAssertFalse(invalidated.withLock { $0 })
+        await publishStatus(changedFiles: [fixture.targetB], generation: 2, fixture: fixture, gitViewModel: model)
+        XCTAssertEqual(diffInputCount, 0)
+        XCTAssertEqual(model.unstagedFiles.map(\.path), [fixture.targetA.relativePath])
+        await model.shutdownForWindowClose()
     }
 
     private func makeGitViewModel(
@@ -286,21 +321,38 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
         XCTAssertEqual(model.test_pendingWindowCloseTaskCount, 0)
     }
 
-    func testGitViewModelObservationIsolatesPropertiesAndDeduplicatesDiffModeChanges() async {
-        let model = GitViewModel()
-        var searchInvalidations = 0
+    private func makeRoot(_ name: String) -> FolderViewModel {
+        // Model-only roots: no scratch directories or Git repositories are created.
+        let path = "/nonexistent/item4-polling/" + name
+        return FolderViewModel(
+            folder: Folder(name: name, path: path, modificationDate: .distantPast),
+            rootPath: path,
+            isExpanded: true
+        )
+    }
+}
+
+@MainActor
+final class GitViewModelObservationTests: XCTestCase {
+    func testSearchObservationIsIsolatedAndModeChangesInvalidateDiffOnce() async throws {
+        let suite = "GitViewModelObservationTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(GitDiffInclusionMode.selectedFiles.rawValue, forKey: "gitDiffInclusionMode")
+        let model = GitViewModel(defaults: defaults)
+        XCTAssertEqual(model.gitDiffInclusionMode, .selectedFiles)
+        let searchChanged = OSAllocatedUnfairLock(initialState: false)
         withObservationTracking {
             _ = model.fileSearchText
         } onChange: {
-            searchInvalidations += 1
+            searchChanged.withLock { $0 = true }
         }
 
         model.currentBranch = "main"
         model.isLoadingStatus = true
-        XCTAssertEqual(searchInvalidations, 0)
-
+        XCTAssertFalse(searchChanged.withLock { $0 })
         model.fileSearchText = "README"
-        XCTAssertEqual(searchInvalidations, 1)
+        XCTAssertTrue(searchChanged.withLock { $0 })
 
         var modeEmissions: [GitDiffInclusionMode] = []
         var diffInputCount = 0
@@ -311,77 +363,129 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
             diffSub.cancel()
         }
 
-        let initialMode = model.gitDiffInclusionMode
-        let nextMode: GitDiffInclusionMode = initialMode == .all ? .none : .all
-        model.gitDiffInclusionMode = initialMode
+        model.gitDiffInclusionMode = .selectedFiles
         XCTAssertTrue(modeEmissions.isEmpty)
+        XCTAssertEqual(diffInputCount, 0)
+        model.gitDiffInclusionMode = .all
+        model.gitDiffInclusionMode = .all
+        XCTAssertEqual(modeEmissions, [.all])
+        XCTAssertEqual(diffInputCount, 1)
+        XCTAssertEqual(defaults.string(forKey: "gitDiffInclusionMode"), GitDiffInclusionMode.all.rawValue)
 
-        model.gitDiffInclusionMode = nextMode
-        XCTAssertEqual(modeEmissions, [nextMode])
-        XCTAssertGreaterThanOrEqual(diffInputCount, 1)
-
-        let beforeBranchCount = diffInputCount
         model.selectedDiffBranch = "main"
-        XCTAssertEqual(diffInputCount, beforeBranchCount + 1)
-
-        model.gitDiffInclusionMode = initialMode
+        model.selectedDiffBranch = "main"
+        XCTAssertEqual(diffInputCount, 2)
         await model.shutdownForWindowClose()
     }
 
-    func testGitViewModelFilteredUnstagedFilesTracksUpdatesWhileSearchActive() async {
+    func testFilteredUnstagedFilesTrackUpdatesWhileSearchIsActive() async {
         let model = GitViewModel()
         model.fileSearchText = "alpha"
-        var filteredInvalidations = 0
+        let changed = OSAllocatedUnfairLock(initialState: false)
         withObservationTracking {
             _ = model.filteredUnstagedFiles
         } onChange: {
-            filteredInvalidations += 1
+            changed.withLock { $0 = true }
         }
 
         model.isLoadingStatus = true
-        XCTAssertEqual(filteredInvalidations, 0)
-
+        XCTAssertFalse(changed.withLock { $0 })
         model.unstagedFiles = [
             VCSUncommittedFile(path: "Sources/alpha.swift", status: "M", additions: 1, deletions: 0)
         ]
-        XCTAssertEqual(filteredInvalidations, 1)
+        XCTAssertTrue(changed.withLock { $0 })
         XCTAssertEqual(model.filteredUnstagedFiles.map(\.path), ["Sources/alpha.swift"])
         await model.shutdownForWindowClose()
     }
+}
 
-    func testTokenCountingViewModelObservationTracksDirtyEdgeAndSuppressesRepeatedDirtyMarks() async {
+@MainActor
+final class TokenCountingViewModelObservationTests: XCTestCase {
+    func testObservationTracksDirtyEdgeAndSuppressesRepeatedDirtyMarks() async {
         let counter = TokenCountingViewModel()
-        var snapshotInvalidations = 0
-        withObservationTracking {
-            _ = counter.latestPublishedTokenSnapshot(for: nil, scheduleRefreshIfNeeded: false)
-        } onChange: {
-            snapshotInvalidations += 1
-        }
-
+        let first = observeSnapshot(counter)
         counter.markPromptDirty()
-        XCTAssertEqual(snapshotInvalidations, 1)
+        XCTAssertTrue(first.withLock { $0 })
 
-        snapshotInvalidations = 0
-        withObservationTracking {
-            _ = counter.latestPublishedTokenSnapshot(for: nil, scheduleRefreshIfNeeded: false)
-        } onChange: {
-            snapshotInvalidations += 1
-        }
-
+        let repeated = observeSnapshot(counter)
         counter.markPromptDirty()
         counter.markInstructionsDirty()
-        XCTAssertEqual(snapshotInvalidations, 0)
-
+        XCTAssertFalse(repeated.withLock { $0 })
         await counter.stopTokenCountUpdateTimer()
     }
 
-    private func makeRoot(_ name: String) -> FolderViewModel {
-        // Model-only roots: no scratch directories or Git repositories are created.
-        let path = "/nonexistent/item4-polling/" + name
-        return FolderViewModel(
-            folder: Folder(name: name, path: path, modificationDate: .distantPast),
-            rootPath: path,
-            isExpanded: true
+    func testAlreadyCancelledImmediateRecountPreservesPendingWork() async {
+        let counter = TokenCountingViewModel()
+        counter.markPromptDirty()
+        let recount = Task { @MainActor in
+            await counter.forceImmediateRecount()
+        }
+        // The task cannot start on this actor until we yield.
+        recount.cancel()
+        await recount.value
+        XCTAssertTrue(counter.latestPublishedTokenSnapshot(for: nil, scheduleRefreshIfNeeded: false).isStale)
+        await counter.stopTokenCountUpdateTimer()
+    }
+
+    private func observeSnapshot(_ counter: TokenCountingViewModel) -> OSAllocatedUnfairLock<Bool> {
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = counter.latestPublishedTokenSnapshot(for: nil, scheduleRefreshIfNeeded: false)
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        return changed
+    }
+
+    func testImmediateAndScheduledCompletionPublishSettledSelectionToDrawer() async {
+        let manager = WorkspaceFilesViewModel()
+        let git = GitViewModel(fileManager: manager, gitContextRefreshIntervalNanoseconds: 0)
+        let counter = TokenCountingViewModel()
+        let selection = StoredSelection()
+        counter.configure(
+            fileManager: manager,
+            gitViewModel: git,
+            getPromptText: { "Count this" },
+            getSelectedInstructionsText: { "" },
+            getSettings: {
+                .init(
+                    fileTreeOption: .none, codeMapUsage: .none, filePathDisplayOption: .relative,
+                    includeFilesInClipboard: false, duplicateUserInstructionsAtTop: false,
+                    onlyIncludeRootsWithSelectedFiles: false, codeMapsGloballyDisabled: true
+                )
+            },
+            getCopyContext: {
+                .init(
+                    includeFiles: false, includeUserPrompt: true, includeMetaPrompts: false,
+                    includeFileTree: false, fileTreeMode: .none, codeMapUsage: .none,
+                    gitInclusion: .none, duplicateUserInstructionsAtTop: false
+                )
+            },
+            getStoredSelection: { selection }
         )
+
+        let scheduled = expectation(description: "The scheduled recount delivers its committed snapshot")
+        var completions = 0
+        // The drawer reads synchronously in onReceive. Checking after the task returns misses this edge.
+        let observer = counter.tokenCalculationCompletedPublisher.sink { [weak counter] in
+            guard let counter else { return XCTFail("Missing counter during publication") }
+            let snapshot = counter.latestPublishedTokenSnapshot(for: selection, scheduleRefreshIfNeeded: false)
+            XCTAssertTrue(snapshot.isComplete)
+            XCTAssertFalse(snapshot.isStale)
+            XCTAssertFalse(snapshot.refreshPending)
+            completions += 1
+            if completions == 2 { scheduled.fulfill() }
+        }
+        await counter.forceImmediateRecount()
+        XCTAssertEqual(completions, 1)
+        let next = observeSnapshot(counter)
+        counter.markPromptDirty()
+        XCTAssertTrue(next.withLock { $0 })
+        XCTAssertTrue(counter.latestPublishedTokenSnapshot(for: selection, scheduleRefreshIfNeeded: false).refreshPending)
+        await fulfillment(of: [scheduled], timeout: 5)
+        XCTAssertEqual(completions, 2)
+        observer.cancel()
+        await counter.stopTokenCountUpdateTimer()
+        await git.shutdownForWindowClose()
     }
 }
