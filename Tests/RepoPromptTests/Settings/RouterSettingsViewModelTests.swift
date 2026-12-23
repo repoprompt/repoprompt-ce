@@ -161,28 +161,49 @@ final class RouterSettingsViewModelTests: XCTestCase {
         await fulfillment(of: [changedProvidersRefresh], timeout: 1)
     }
 
-    private func observeInvalidations(
-        _ track: @escaping @MainActor () -> Void,
-        onChange: @escaping @MainActor () -> Void
-    ) -> AnyCancellable {
-        final class ObservationState: @unchecked Sendable {
-            var active = true
+    @MainActor
+    private final class InvalidationObservation {
+        private var track: (@MainActor () -> Void)?
+        private var onChange: (@MainActor () -> Void)?
+
+        init(_ track: @escaping @MainActor () -> Void, onChange: @escaping @MainActor () -> Void) {
+            self.track = track
+            self.onChange = onChange
+            arm()
         }
-        let state = ObservationState()
-        func arm() {
-            guard state.active else { return }
+
+        func cancel() {
+            track = nil
+            onChange = nil
+        }
+
+        private func arm() {
+            guard let track else { return }
             withObservationTracking {
                 track()
-            } onChange: {
+            } onChange: { [weak self] in
+                // All writes are on the main actor. Re-arm before the next synchronous edit.
                 MainActor.assumeIsolated {
-                    guard state.active else { return }
-                    onChange()
-                    arm()
+                    self?.onChange?()
+                    self?.arm()
                 }
             }
         }
-        arm()
-        return AnyCancellable { state.active = false }
+    }
+
+    func testCancellingObservationReleasesDraftWithoutAnotherEdit() {
+        weak var observedDraft: RouterSecretDraftState?
+        let observation: InvalidationObservation
+        do {
+            let draft = RouterSecretDraftState()
+            observedDraft = draft
+            observation = InvalidationObservation({ _ = draft.value }) {
+                XCTFail("No draft changes expected")
+            }
+        }
+
+        observation.cancel()
+        XCTAssertNil(observedDraft)
     }
 
     func testRuntimePublicationsForwardOnlyChangedSnapshots() async throws {
@@ -190,7 +211,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let fixture = try makeFixture(settingsController: controller)
         var forwardedChanges = 0
         var nextPublicationExpectation: XCTestExpectation?
-        let observation = observeInvalidations({ _ = fixture.viewModel.readiness }) {
+        let observation = InvalidationObservation({ _ = fixture.viewModel.readiness }) {
             forwardedChanges += 1
             nextPublicationExpectation?.fulfill()
             nextPublicationExpectation = nil
@@ -483,9 +504,15 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let callCount = await controller.callCount()
         XCTAssertEqual(callCount, 1)
         XCTAssertTrue(fixture.viewModel.isPerformingBackendOperation)
+        var operationChanges = 0
+        let observation = InvalidationObservation({ _ = fixture.viewModel.isPerformingBackendOperation }) {
+            operationChanges += 1
+        }
         await controller.complete()
         let oldResult = await old.value
+        observation.cancel()
         XCTAssertFalse(oldResult)
+        XCTAssertEqual(operationChanges, 1)
         XCTAssertFalse(fixture.viewModel.isPerformingBackendOperation)
         XCTAssertEqual(fixture.viewModel.backendOperationFeedback(for: .jev), .idle)
 
@@ -511,13 +538,13 @@ final class RouterSettingsViewModelTests: XCTestCase {
         var editedDraftNotifications = 0
         var siblingDraftNotifications = 0
         let observers = [
-            observeInvalidations({
+            InvalidationObservation({
                 _ = state.isServiceExpanded(.jev)
                 _ = state.expandedDisclosureIDs
                 _ = state.configureRequest
             }) { parentNotifications += 1 },
-            observeInvalidations({ _ = editedDraft.value }) { editedDraftNotifications += 1 },
-            observeInvalidations({ _ = siblingDraft.value }) { siblingDraftNotifications += 1 }
+            InvalidationObservation({ _ = editedDraft.value }) { editedDraftNotifications += 1 },
+            InvalidationObservation({ _ = siblingDraft.value }) { siblingDraftNotifications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -631,14 +658,14 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let state = RouterSettingsViewState()
         var sharedStatePublications = 0
         var openAIExpansionPublications = 0
-        let sharedStateObservation = observeInvalidations({
+        let sharedStateObservation = InvalidationObservation({
             _ = state.isServiceExpanded(.jev)
             _ = state.expandedDisclosureIDs
             _ = state.configureRequest
         }) {
             sharedStatePublications += 1
         }
-        let openAIExpansionObservation = observeInvalidations({
+        let openAIExpansionObservation = InvalidationObservation({
             _ = state.openAIServiceExpansion.isExpanded
         }) {
             openAIExpansionPublications += 1
@@ -669,14 +696,14 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let state = RouterSettingsViewState()
         var sharedStatePublications = 0
         var openAIExpansionPublications = 0
-        let sharedStateObservation = observeInvalidations({
+        let sharedStateObservation = InvalidationObservation({
             _ = state.isServiceExpanded(.jev)
             _ = state.expandedDisclosureIDs
             _ = state.configureRequest
         }) {
             sharedStatePublications += 1
         }
-        let openAIExpansionObservation = observeInvalidations({
+        let openAIExpansionObservation = InvalidationObservation({
             _ = state.openAIServiceExpansion.isExpanded
         }) {
             openAIExpansionPublications += 1
@@ -700,7 +727,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
         state.setSecretDraft("openai-key", for: .openAIDecisions)
         let draft = state.secretDraftSnapshot(for: .openAIDecisions)
         var openAIExpansionPublications = 0
-        let openAIExpansionObservation = observeInvalidations({
+        let openAIExpansionObservation = InvalidationObservation({
             _ = state.openAIServiceExpansion.isExpanded
         }) {
             openAIExpansionPublications += 1
