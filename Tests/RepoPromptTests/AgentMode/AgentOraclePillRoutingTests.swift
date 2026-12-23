@@ -1479,7 +1479,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             await vm.loadOracleGroupPresentation(containing: selected)
             XCTAssertEqual(pill.memberDotState(for: selected), .unknown)
             let delivered = expectation(description: "Open Oracle member receives its terminal status")
-            observeOutcome(on: vm, until: { model in
+            Self.observeOutcome(on: vm, until: { model in
                 model.oracleGroupPresentations[key]?.member(selected).status == expected
             }, delivered: delivered)
             var sawPrepared = false
@@ -2444,7 +2444,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         return changed
     }
 
-    private func observeOutcome(
+    private static func observeOutcome(
         on model: OracleViewModel,
         until matches: @escaping @MainActor @Sendable (OracleViewModel) -> Bool,
         delivered: XCTestExpectation
@@ -2452,9 +2452,9 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         // Observation fires before mutation. Read the committed value on the next main-actor turn.
         withObservationTracking {
             _ = matches(model)
-        } onChange: { [weak self, weak model] in
+        } onChange: { [weak model] in
             Task { @MainActor in
-                guard let self, let model else { return }
+                guard let model else { return }
                 if matches(model) {
                     delivered.fulfill()
                 } else {
