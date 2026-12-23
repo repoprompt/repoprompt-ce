@@ -1112,7 +1112,7 @@ extension OracleViewModel {
             }
         }
         // A reload can change the model label even when the message count is unchanged.
-        objectWillChange.send()
+        sessionMessageStructureRevision &+= 1
         ensureSessionStorage(sessionID)
         nextSequenceIndexBySession[sessionID] = (replacement.last?.sequenceIndex ?? -1) + 1
         messageStore[sessionID] = replacement
@@ -1129,13 +1129,6 @@ extension OracleViewModel {
 
         transcriptChanges.send(sessionID)
     }
-
-    /*
-     @MainActor
-     func refreshSavedHistoryList() {
-         _ = chatHistoryManager.listSavedHistories()
-     }
-     */
 
     /// Returns the newly saved file URL for a given session, if successful.
     /// If the session has no workspace assigned, fails.
@@ -1316,22 +1309,6 @@ extension OracleViewModel {
             lastMessageUnchanged &&
             !modelChanged && // ← NEW guard
             !presetChanged // ← NEW guard for preset
-
-        /*
-                 print("""
-         Change Detection:
-         - Message count changed: \(currentSession.messages.count != messages.count) (\(currentSession.messages.count) → \(messages.count))
-         - File paths changed: \(filePathsChanged)
-           - Current session files (\(currentSession.selectedFilePaths.count)): \(currentSession.selectedFilePaths)
-           - New selected files (\(selectedFilePaths.count)): \(selectedFilePaths)
-           - Added files: \(Set(selectedFilePaths).subtracting(Set(currentSession.selectedFilePaths)))
-           - Removed files: \(Set(currentSession.selectedFilePaths).subtracting(Set(selectedFilePaths)))
-         - Prompt IDs changed: \(promptIDsChanged)
-         - Last message changed: \(!lastMessageUnchanged)
-         - Model changed: \(modelChanged) (\(String(describing: currentSession.preferredAIModel)) → \(String(describing: promptViewModel.preferredModel)))
-         - Nothing changed: \(nothingChanged)
-         """)
-                 */
 
         if !force && !shouldSkipChangeCheck && nothingChanged {
             oracleViewModelDebugLog("autosaveChatHistory -> skipped (no meaningful changes)")

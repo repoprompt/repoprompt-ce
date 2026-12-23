@@ -219,7 +219,7 @@ enum ContextBuilderBehaviorPresentation: Equatable {
 
 struct ContextBuilderAgentView: View {
     @ObservedObject var viewModel: ContextBuilderAgentViewModel
-    @ObservedObject var oracleViewModel: OracleViewModel
+    let oracleViewModel: OracleViewModel
     let windowID: Int
     var availableWidth: CGFloat
     let openGeneratedAnswerChat: (ContextBuilderGeneratedAnswerRoute) -> Void
@@ -232,7 +232,7 @@ struct ContextBuilderAgentView: View {
         openGeneratedAnswerChat: @escaping (ContextBuilderGeneratedAnswerRoute) -> Void
     ) {
         _viewModel = ObservedObject(wrappedValue: viewModel)
-        _oracleViewModel = ObservedObject(wrappedValue: oracleViewModel)
+        self.oracleViewModel = oracleViewModel
         self.windowID = windowID
         self.availableWidth = availableWidth
         self.openGeneratedAnswerChat = openGeneratedAnswerChat
@@ -699,8 +699,9 @@ struct ContextBuilderAgentView: View {
 
     /// Inline model picker for plan generation
     private var planModelPicker: some View {
-        OptimizedModelPicker(
-            selection: $oracleViewModel.promptViewModel.planningModelName,
+        let selection = Binding(get: { oracleViewModel.promptViewModel.planningModelName }, set: { oracleViewModel.promptViewModel.planningModelName = $0 })
+        return OptimizedModelPicker(
+            selection: selection,
             availableModels: oracleViewModel.promptViewModel.availableModels,
             font: .callout,
             widthStyle: .flexible()

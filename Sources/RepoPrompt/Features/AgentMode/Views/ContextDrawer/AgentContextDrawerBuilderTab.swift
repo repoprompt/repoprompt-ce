@@ -18,7 +18,7 @@ func agentContextDrawerGeneratedAnswerPopoverUserInfo(
 
 struct AgentContextDrawerBuilderTab: View {
     @ObservedObject var contextBuilderAgentVM: ContextBuilderAgentViewModel
-    @ObservedObject var oracleViewModel: OracleViewModel
+    let oracleViewModel: OracleViewModel
     let windowID: Int
 
     var body: some View {

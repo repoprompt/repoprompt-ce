@@ -5,7 +5,7 @@ struct ContextBuilderView: View {
     let windowID: Int
     @ObservedObject var workspaceManager: WorkspaceManagerViewModel
     @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject var oracleViewModel: OracleViewModel
+    let oracleViewModel: OracleViewModel
     @ObservedObject var contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     var onAppearContextBuilder: () -> Void = {}
     var onDisappearContextBuilder: () -> Void = {}

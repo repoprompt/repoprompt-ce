@@ -54,7 +54,7 @@ enum ChatTranscriptNearBottomZone: Equatable {
 }
 
 struct ChatMessagesView: View {
-    @ObservedObject var viewModel: OracleViewModel
+    let viewModel: OracleViewModel
 
     /// Tracks whether we automatically scroll to bottom when new messages arrive.
     @Binding var autoScrollEnabled: Bool
@@ -125,7 +125,6 @@ struct ChatMessagesView: View {
 
     private var renderedMessages: [AIChatMessage] {
         _ = transcriptRevision
-        guard let sessionIDOverride else { return viewModel.messages }
         return viewModel.messagesSnapshot(for: sessionIDOverride)
     }
 

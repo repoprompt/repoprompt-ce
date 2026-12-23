@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -197,7 +198,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let observers = [
             vm.transcriptChanges(for: selected.id).sink { _ in selectedPublications += 1 },
             vm.transcriptChanges(for: sibling.id).sink { _ in siblingPublications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            observeStructuralMessagePublications(on: vm) { wholeModelPublications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -1426,7 +1427,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             )
             let key = try XCTUnwrap(OracleGroupPresentation.Key(session: selected))
             var observed: [OracleMemberPresentation.Status] = []
-            let observation = vm.$oracleGroupPresentations.sink { snapshots in
+            let observation = observeOracleGroupPresentations(on: vm) { snapshots in
                 observed.append(snapshots[key]?.member(selected).status ?? .unknown)
             }
             defer { observation.cancel() }
@@ -2175,7 +2176,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let observers = [
             vm.transcriptChanges(for: lane0.id).sink { _ in lane0Publications += 1 },
             vm.transcriptChanges(for: lane1.id).sink { _ in lane1Publications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            observeStructuralMessagePublications(on: vm) { wholeModelPublications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -2367,7 +2368,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let observers = [
             vm.transcriptChanges(for: lane0.id).sink { _ in sourcePublications += 1 },
             vm.transcriptChanges(for: lane1.id).sink { _ in siblingPublications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            observeStructuralMessagePublications(on: vm) { wholeModelPublications += 1 }
         ]
         for step in 1 ... 20 {
             vm.updateMessage(withId: lane0MessageID) { msg in
@@ -2381,6 +2382,55 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let postStreamLayoutCount = try await awaitQuiescentLayout(after: "sibling streaming")
         XCTAssertLessThan(postStreamLayoutCount, layoutPassBudget, "Sibling streaming must keep layout passes bounded")
         XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).map(\.content), [lane1Question, longMarkdown])
+    }
+
+    private func observeStructuralMessagePublications(
+        on vm: OracleViewModel,
+        onChange: @escaping @MainActor () -> Void
+    ) -> AnyCancellable {
+        final class ObservationState: @unchecked Sendable {
+            var active = true
+        }
+        let state = ObservationState()
+        func arm() {
+            guard state.active else { return }
+            withObservationTracking {
+                _ = vm.sessionMessageStructureRevision
+            } onChange: {
+                MainActor.assumeIsolated {
+                    guard state.active else { return }
+                    onChange()
+                    arm()
+                }
+            }
+        }
+        arm()
+        return AnyCancellable { state.active = false }
+    }
+
+    private func observeOracleGroupPresentations(
+        on vm: OracleViewModel,
+        onValue: @escaping @MainActor ([OracleGroupPresentation.Key: OracleGroupPresentation]) -> Void
+    ) -> AnyCancellable {
+        final class ObservationState: @unchecked Sendable {
+            var active = true
+        }
+        let state = ObservationState()
+        func arm(emitCurrent: Bool) {
+            guard state.active else { return }
+            let snapshot = withObservationTracking {
+                vm.oracleGroupPresentations
+            } onChange: {
+                Task { @MainActor in
+                    arm(emitCurrent: true)
+                }
+            }
+            if emitCurrent {
+                onValue(snapshot)
+            }
+        }
+        arm(emitCurrent: true)
+        return AnyCancellable { state.active = false }
     }
 
     @MainActor

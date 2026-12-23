@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
@@ -10,19 +11,19 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 @MainActor
-class OracleViewModel: ObservableObject {
+@Observable
+final class OracleViewModel {
     let restorePerfRecorder: any WorkspaceRestorePerfRecording
-    /// Current session messages. Structural list changes notify `objectWillChange` so
-    /// chrome/pill eligibility refreshes, while in-place streaming deltas notify only
-    /// subscribers of `transcriptChanges` for that session (preventing cross-lane
-    /// `objectWillChange` invalidation storms in multi-Oracle popovers).
-    var messages: [AIChatMessage] = [] {
+    /// Bumped only on structural message list changes (count/head/tail, purge, reload) so chrome/pill
+    /// eligibility refreshes while streaming deltas wake only `transcriptChanges` for that session.
+    var sessionMessageStructureRevision: UInt64 = 0
+    @ObservationIgnored var messages: [AIChatMessage] = [] {
         willSet {
             if newValue.count != messages.count
                 || newValue.first?.id != messages.first?.id
                 || newValue.last?.id != messages.last?.id
             {
-                objectWillChange.send()
+                sessionMessageStructureRevision &+= 1
             }
         }
         didSet {
@@ -33,25 +34,26 @@ class OracleViewModel: ObservableObject {
     }
 
     private let messagesDidChange = PassthroughSubject<Void, Never>()
-    @Published private(set) var streamingSessions: Set<UUID> = []
+    private let inputTextChanges = PassthroughSubject<String, Never>()
+    private(set) var streamingSessions: Set<UUID> = []
     let transcriptChanges = PassthroughSubject<UUID, Never>()
-    @Published var oracleGroupPresentations: [OracleGroupPresentation.Key: OracleGroupPresentation] = [:]
-    @Published private(set) var currentQueryId: UUID?
+    var oracleGroupPresentations: [OracleGroupPresentation.Key: OracleGroupPresentation] = [:]
+    private(set) var currentQueryId: UUID?
 
     /// Per-session stream state
-    var runStateBySession: [UUID: SessionRunState] = [:]
+    @ObservationIgnored var runStateBySession: [UUID: SessionRunState] = [:]
 
     /// Per-message routing
-    var sessionIDByMessageId: [UUID: UUID] = [:]
+    @ObservationIgnored var sessionIDByMessageId: [UUID: UUID] = [:]
 
     /// Per-session messages
-    var messageStore: [UUID: [AIChatMessage]] = [:]
+    @ObservationIgnored var messageStore: [UUID: [AIChatMessage]] = [:]
 
     /// Per-session sequence numbering
-    var nextSequenceIndexBySession: [UUID: Int] = [:]
+    @ObservationIgnored var nextSequenceIndexBySession: [UUID: Int] = [:]
 
     /// Maps AI message/query IDs to the underlying AIQueriesService stream IDs for targeted cancellation.
-    var streamIDsByQueryId: [UUID: ChatStreamID] = [:]
+    @ObservationIgnored var streamIDsByQueryId: [UUID: ChatStreamID] = [:]
 
     /// Stores ephemeral message state that persists even when messages array is cleared
     let ephemeralState = EphemeralMessageState()
@@ -63,59 +65,65 @@ class OracleViewModel: ObservableObject {
     let programmaticSetText = PassthroughSubject<String, Never>()
 
     /// An ephemeral dictionary to remember typed drafts across tab changes / onDisappear
-    var ephemeralDrafts: [UUID: String] = [:]
+    @ObservationIgnored var ephemeralDrafts: [UUID: String] = [:]
 
     /// Add a flag to signal focusing the input field
-    @Published var focusInputField: Bool = false
+    var focusInputField: Bool = false
 
-    // Additional published properties
-    @Published var debugMode: Bool = false
-    @Published var isNewChat: Bool = false
-    @Published var inputText: String = ""
+    // Additional observed properties
+    var debugMode: Bool = false
+    var isNewChat: Bool = false
+    var inputText: String = "" {
+        didSet {
+            guard inputText != oldValue else { return }
+            inputTextChanges.send(inputText)
+        }
+    }
+
     // NEW: flag to mute costly token recalcs while we bulk-append messages
-    var isBatchLoadingMessages = false
+    @ObservationIgnored var isBatchLoadingMessages = false
 
     // NEW: Skip the *first* autosave that occurs right after a workspace
     //       switch creates its implicit "New Chat".
-    var skipAutosaveCurrentSessionOnce: Bool = false
+    @ObservationIgnored var skipAutosaveCurrentSessionOnce: Bool = false
 
     /// Guard against tab-change reentry while switching sessions.
-    var isSwitchingTabsForSession: Bool = false
+    @ObservationIgnored var isSwitchingTabsForSession: Bool = false
 
     // Sessions pinned in memory (e.g. MCP tool calls building a reply).
-    var pinnedSessionRefCounts: [UUID: Int] = [:]
-    var recentDisplayedSessionIDs: [UUID] = []
+    @ObservationIgnored var pinnedSessionRefCounts: [UUID: Int] = [:]
+    @ObservationIgnored var recentDisplayedSessionIDs: [UUID] = []
     let recentDisplayedSessionLimit = 2
-    var sessionSwitchGeneration: Int = 0
-    var workspaceChatSessionLoadGeneration: UInt64 = 0
-    var chatSessionCatalogWorkspaceID: UUID?
-    var chatSessionCatalogStoragePath: URL?
+    @ObservationIgnored var sessionSwitchGeneration: Int = 0
+    @ObservationIgnored var workspaceChatSessionLoadGeneration: UInt64 = 0
+    @ObservationIgnored var chatSessionCatalogWorkspaceID: UUID?
+    @ObservationIgnored var chatSessionCatalogStoragePath: URL?
     let workspaceSwitchChatStubLoadConcurrency = ContentReadConcurrencyCapacity.maximumConcurrentReads
 
     /// Session management
-    @Published var sessions: [ChatSession] = [] {
+    var sessions: [ChatSession] = [] {
         didSet {
             pruneOracleGroupPresentations()
             refreshSessionLists()
         }
     }
 
-    @Published var currentSessionID: UUID? {
+    var currentSessionID: UUID? {
         didSet {
             syncMCPGlobalsForCurrentSession()
         }
     }
 
-    @Published private(set) var sessionSwitchInProgressID: UUID?
-    @Published private(set) var activeTabSessions: [ChatSession] = []
-    @Published var sessionScope: ChatSessionScope = .activeTabOnly {
+    private(set) var sessionSwitchInProgressID: UUID?
+    private(set) var activeTabSessions: [ChatSession] = []
+    var sessionScope: ChatSessionScope = .activeTabOnly {
         didSet {
             refreshVisibleSessions()
         }
     }
 
-    @Published private(set) var visibleSessions: [ChatSession] = []
-    @Published private(set) var sessionOperationError: String?
+    private(set) var visibleSessions: [ChatSession] = []
+    private(set) var sessionOperationError: String?
 
     struct MCPSessionUIState: Equatable {
         var modelInfo: String
@@ -124,15 +132,15 @@ class OracleViewModel: ObservableObject {
     }
 
     // MCP control state - ephemeral, per session, cleared after each AI response
-    @Published var mcpModelInfo: String?
-    @Published var mcpOverrideChatPresetName: String?
-    @Published var mcpOverrideModelName: String?
-    var mcpUIStateBySession: [UUID: MCPSessionUIState] = [:]
+    var mcpModelInfo: String?
+    var mcpOverrideChatPresetName: String?
+    var mcpOverrideModelName: String?
+    @ObservationIgnored var mcpUIStateBySession: [UUID: MCPSessionUIState] = [:]
 
     /// Token tracking for UI
-    @Published private(set) var tokenDisplayText: String = ""
+    private(set) var tokenDisplayText: String = ""
     // NEW: live estimate for the *next* user prompt
-    @Published private(set) var upcomingInputTokenText: String = ""
+    private(set) var upcomingInputTokenText: String = ""
 
     @MainActor
     func syncMCPGlobalsForCurrentSession() {
@@ -228,8 +236,8 @@ class OracleViewModel: ObservableObject {
     }
 
     // NEW: keep references to background calculations so we can cancel them
-    var latestTokenCountsTask: Task<Void, Never>?
-    var upcomingTokenEstimateTask: Task<Void, Never>?
+    @ObservationIgnored var latestTokenCountsTask: Task<Void, Never>?
+    @ObservationIgnored var upcomingTokenEstimateTask: Task<Void, Never>?
     struct TrackedAutosave {
         let sessionID: UUID
         let task: Task<Void, Never>
@@ -241,15 +249,15 @@ class OracleViewModel: ObservableObject {
         weak var bufferedOutput: OracleStreamCoalescerSession?
     }
 
-    var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
-    var physicalOracleWork: [UUID: PhysicalOracleWork] = [:]
+    @ObservationIgnored var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
+    @ObservationIgnored var physicalOracleWork: [UUID: PhysicalOracleWork] = [:]
 
     /// Store Combine cancellables
-    var cancellables = Set<AnyCancellable>()
-    var activeComposeTabChangedSubscription: AnyCancellable?
+    @ObservationIgnored var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored var activeComposeTabChangedSubscription: AnyCancellable?
 
     /// Token for tab-close listener (to remove on deinit if needed)
-    var tabCloseListenerToken: UUID?
+    @ObservationIgnored var tabCloseListenerToken: UUID?
 
     var currentSession: ChatSession? {
         guard let id = currentSessionID else { return nil }
@@ -471,6 +479,7 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func messagesSnapshot(for sessionID: UUID?) -> [AIChatMessage] {
+        _ = sessionMessageStructureRevision
         guard let sessionID else { return messages }
         if let turn = liveOracleTurns[sessionID] { return turn.messages }
         if let storedMessages = messageStore[sessionID] {
@@ -495,6 +504,7 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func liveMessageCount(for sessionID: UUID?) -> Int? {
+        _ = sessionMessageStructureRevision
         guard let sessionID else { return nil }
 
         let persistedCount = sessions.first(where: { $0.id == sessionID })?.effectiveMessageCount
@@ -553,7 +563,7 @@ class OracleViewModel: ObservableObject {
         // Pill eligibility depends on whether a lane has messages. In-place reply
         // updates only need to wake the transcript subscribed to this session.
         if currentSessionID != sessionID, arr.count != oldCount {
-            objectWillChange.send()
+            sessionMessageStructureRevision &+= 1
         }
         messageStore[sessionID] = arr
         if currentSessionID == sessionID {
@@ -666,7 +676,7 @@ class OracleViewModel: ObservableObject {
     func purgeSessionStorage(_ sessionID: UUID) {
         let messageIDs: [UUID]
         if let stored = messageStore.removeValue(forKey: sessionID) {
-            objectWillChange.send()
+            sessionMessageStructureRevision &+= 1
             transcriptChanges.send(sessionID)
             messageIDs = stored.map(\.id)
         } else {
@@ -762,7 +772,7 @@ class OracleViewModel: ObservableObject {
         let cancel: @MainActor () -> Void
     }
 
-    var liveOracleTurns: [UUID: LiveOracleTurn] = [:]
+    @ObservationIgnored var liveOracleTurns: [UUID: LiveOracleTurn] = [:]
     let finalisationHub = MessageFinalisationHub()
 
     func oracleBackgroundHistoryAdmissionIsOpen(workspaceID: UUID?, groupID: OracleGroupID?) -> Bool {
@@ -792,7 +802,7 @@ class OracleViewModel: ObservableObject {
     // Dependencies
     let aiQueriesService: AIQueriesService
     let headlessRuntime: OracleHeadlessRuntime
-    var promptViewModel: PromptViewModel
+    @ObservationIgnored var promptViewModel: PromptViewModel
 
     #if DEBUG
         private(set) static var constructionCountForTesting = 0
@@ -804,15 +814,15 @@ class OracleViewModel: ObservableObject {
             stream: AsyncThrowingStream<ChatStreamOutput, Error>
         )
 
-        var oracleImageThumbnailsForTesting: (@MainActor ([OracleAttachment]) async throws -> [AIChatFileAttachment])?
+        @ObservationIgnored var oracleImageThumbnailsForTesting: (@MainActor ([OracleAttachment]) async throws -> [AIChatFileAttachment])?
 
-        var oracleReviewPackagingTraceObserverForTesting:
+        @ObservationIgnored var oracleReviewPackagingTraceObserverForTesting:
             OracleReviewPackagingTraceContext.Observer?
-        var oraclePostPackagingTransportOverrideForTesting:
+        @ObservationIgnored var oraclePostPackagingTransportOverrideForTesting:
             OraclePostPackagingTransportOverride?
-        var workspaceChatSessionCancellationBeforeCleanupForTesting: (@MainActor @Sendable (UUID, UUID?) async -> Void)?
-        var workspaceChatSessionDeletionBeforeCommitForTesting: (@MainActor @Sendable (UUID) async -> Void)?
-        var workspaceChatSessionLoadBeforePublicationForTesting: (@MainActor @Sendable (UUID, UInt64) async -> Void)?
+        @ObservationIgnored var workspaceChatSessionCancellationBeforeCleanupForTesting: (@MainActor @Sendable (UUID, UUID?) async -> Void)?
+        @ObservationIgnored var workspaceChatSessionDeletionBeforeCommitForTesting: (@MainActor @Sendable (UUID) async -> Void)?
+        @ObservationIgnored var workspaceChatSessionLoadBeforePublicationForTesting: (@MainActor @Sendable (UUID, UInt64) async -> Void)?
         /// Revoke admission before the fixture's first yield; already-enqueued tasks are not cancelled.
         func disableActiveComposeTabChangedListenerForTesting() {
             activeComposeTabChangedSubscription?.cancel()
@@ -845,26 +855,26 @@ class OracleViewModel: ObservableObject {
     #endif
 
     /// Track the active retry task so it can be properly cancelled
-    var activeRetryTask: Task<Void, Error>?
+    @ObservationIgnored var activeRetryTask: Task<Void, Error>?
 
-    var finalizationWatchdogs: [UUID: Task<Void, Never>] = [:]
-    var finalizationWatchdogTokens: [UUID: UUID] = [:]
-    var streamInactivityWatchdogs: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var finalizationWatchdogs: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var finalizationWatchdogTokens: [UUID: UUID] = [:]
+    @ObservationIgnored var streamInactivityWatchdogs: [UUID: Task<Void, Never>] = [:]
     typealias MessageLifecycleActivityObserver = @MainActor @Sendable (
         _ event: OracleMessageLifecycleActivityEvent
     ) -> Void
-    var messageLifecycleActivityObservers: [UUID: [UUID: MessageLifecycleActivityObserver]] = [:]
+    @ObservationIgnored var messageLifecycleActivityObservers: [UUID: [UUID: MessageLifecycleActivityObserver]] = [:]
     /// Prevents duplicate concurrent finalisers for the same assistant message.
-    var finalizingAIResponses: Set<UUID> = []
-    var lastAnyStreamActivityAt: [UUID: Date] = [:]
-    var lastTextStreamActivityAt: [UUID: Date] = [:]
-    var hasSeenNonReasoningText: Set<UUID> = []
-    var providerStopSeen: Set<UUID> = []
-    var completionPolicies: [UUID: OracleResponseCompletionPolicy] = [:]
-    var oracleControlledResponseIDs: Set<UUID> = []
-    var contextBuilderScopes: [UUID: ContextBuilderOracleLaneScope] = [:]
+    @ObservationIgnored var finalizingAIResponses: Set<UUID> = []
+    @ObservationIgnored var lastAnyStreamActivityAt: [UUID: Date] = [:]
+    @ObservationIgnored var lastTextStreamActivityAt: [UUID: Date] = [:]
+    @ObservationIgnored var hasSeenNonReasoningText: Set<UUID> = []
+    @ObservationIgnored var providerStopSeen: Set<UUID> = []
+    @ObservationIgnored var completionPolicies: [UUID: OracleResponseCompletionPolicy] = [:]
+    @ObservationIgnored var oracleControlledResponseIDs: Set<UUID> = []
+    @ObservationIgnored var contextBuilderScopes: [UUID: ContextBuilderOracleLaneScope] = [:]
     /// Tracks when we last armed the inactivity watchdog per query (for throttling)
-    var lastInactivityWatchdogArmAt: [UUID: Date] = [:]
+    @ObservationIgnored var lastInactivityWatchdogArmAt: [UUID: Date] = [:]
     /// Minimum interval between watchdog re-arms during streaming (reduces Task churn)
     let minWatchdogArmInterval: TimeInterval = 1.0
     let preContentGrace: TimeInterval = 30.0
@@ -875,17 +885,17 @@ class OracleViewModel: ObservableObject {
     #if DEBUG
         // Neutral scheduler/observation seams: tests drive the existing interactive watchdog,
         // not just a replacement supervisor. Defaults retain the production clock and sleeps.
-        var streamWatchdogNowForTesting: (@MainActor @Sendable () -> Date)?
-        var streamWatchdogSleepForTesting: (@MainActor @Sendable (TimeInterval) async throws -> Void)?
-        var streamOutputObservedForTesting: (@MainActor @Sendable (UUID, ChatStreamOutput) -> Void)?
-        var streamWatchdogCheckedForTesting: (@MainActor @Sendable (UUID) -> Void)?
-        var streamWatchdogScheduledForTesting: (@MainActor @Sendable (UUID, TimeInterval, Bool) -> Void)?
-        var contextBuilderBeforeChatResolutionForTesting: (@MainActor @Sendable (ContextBuilderOracleLaneScope, AIModel) async -> Void)?
-        var contextBuilderBeforeAvailabilityForTesting: (@MainActor @Sendable (ContextBuilderOracleLaneScope, AIModel) -> Void)?
-        var contextBuilderBeforeFinalizationForTesting: (@MainActor @Sendable (ContextBuilderOracleLaneScope) async -> Void)?
-        var contextBuilderLaneReleasedForTesting: (@MainActor @Sendable (ContextBuilderOracleLaneScope) -> Void)?
-        var providerConversationCleanupForTesting: (@MainActor @Sendable (ProviderConversationCleanupHandle) async -> Void)?
-        var providerCleanupTaskScheduledForTesting: (@MainActor @Sendable (Task<Void, Never>) -> Void)?
+        @ObservationIgnored var streamWatchdogNowForTesting: (@MainActor @Sendable () -> Date)?
+        @ObservationIgnored var streamWatchdogSleepForTesting: (@MainActor @Sendable (TimeInterval) async throws -> Void)?
+        @ObservationIgnored var streamOutputObservedForTesting: (@MainActor @Sendable (UUID, ChatStreamOutput) -> Void)?
+        @ObservationIgnored var streamWatchdogCheckedForTesting: (@MainActor @Sendable (UUID) -> Void)?
+        @ObservationIgnored var streamWatchdogScheduledForTesting: (@MainActor @Sendable (UUID, TimeInterval, Bool) -> Void)?
+        @ObservationIgnored var contextBuilderBeforeChatResolutionForTesting: (@MainActor @Sendable (ContextBuilderOracleLaneScope, AIModel) async -> Void)?
+        @ObservationIgnored var contextBuilderBeforeAvailabilityForTesting: (@MainActor @Sendable (ContextBuilderOracleLaneScope, AIModel) -> Void)?
+        @ObservationIgnored var contextBuilderBeforeFinalizationForTesting: (@MainActor @Sendable (ContextBuilderOracleLaneScope) async -> Void)?
+        @ObservationIgnored var contextBuilderLaneReleasedForTesting: (@MainActor @Sendable (ContextBuilderOracleLaneScope) -> Void)?
+        @ObservationIgnored var providerConversationCleanupForTesting: (@MainActor @Sendable (ProviderConversationCleanupHandle) async -> Void)?
+        @ObservationIgnored var providerCleanupTaskScheduledForTesting: (@MainActor @Sendable (Task<Void, Never>) -> Void)?
     #endif
 
     var streamWatchdogNow: Date {
@@ -920,7 +930,7 @@ class OracleViewModel: ObservableObject {
         if let id = workspaceManager.activeWorkspaceID { hydrateActiveOracleTurns(workspaceID: id) }
 
         // Debounced input listener – cancels previous attempts automatically
-        $inputText
+        inputTextChanges
             .debounce(for: .milliseconds(200), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -963,15 +973,7 @@ class OracleViewModel: ObservableObject {
         // Initial value
         updateUpcomingInputTokenText()
 
-        /*
-         self.workspaceManager.addBeforeSaveListener { [weak self] _ in
-         	guard let self = self else { return }
-         	self.autosaveChatHistory()
-         }
-         */
-
         // Setup workspace switch callback
-        // New code using multi-listener approach:
         self.workspaceManager.addWorkspaceDidSwitchListener(label: "chat") { [weak self] newWS in
             guard let self else { return }
             Task { [weak self] in
