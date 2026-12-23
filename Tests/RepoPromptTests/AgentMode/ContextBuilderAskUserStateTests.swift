@@ -1,3 +1,4 @@
+import Observation
 @testable import RepoPromptApp
 import XCTest
 
@@ -62,5 +63,54 @@ final class ContextBuilderAskUserStateTests: XCTestCase {
         XCTAssertEqual(stored.draftsByQuestionID["scope"]?.selectedOptionLabels, ["All relevant"])
         XCTAssertEqual(stored.legacyDiscoveryQuestion?.id, interactionID)
         XCTAssertEqual(stored.legacyDiscoveryQuestion?.question, "Which files should be included?")
+    }
+
+    func testTabSessionObservationIsolatesPendingAskUserFromAgentLogUpdates() throws {
+        let session = ContextBuilderAgentViewModel.TabSession(tabID: UUID())
+        var pendingAskUserInvalidations = 0
+
+        withObservationTracking {
+            _ = session.pendingAskUser
+        } onChange: {
+            pendingAskUserInvalidations += 1
+        }
+
+        session.appendLogEntry(AgentLogEntry(timestamp: Date(), type: .tool, message: "read_file"))
+        XCTAssertEqual(session.toolCallCount, 1)
+        XCTAssertEqual(pendingAskUserInvalidations, 0)
+
+        let interaction = AgentAskUserInteraction(
+            id: UUID(),
+            title: "Clarify scope",
+            timeoutSeconds: 30,
+            questions: [
+                AgentAskUserQuestion(id: "q1", question: "Continue?", allowsCustom: true)
+            ]
+        )
+        try interaction.validate()
+        session.pendingAskUser = AgentAskUserPendingState(
+            interaction: interaction,
+            draftsByQuestionID: interaction.emptyDrafts(),
+            currentQuestionIndex: 0
+        )
+        XCTAssertEqual(pendingAskUserInvalidations, 1)
+    }
+
+    func testTabSessionPlanStatusObservationTracksBackgroundPlanMutations() {
+        let session = ContextBuilderAgentViewModel.TabSession(tabID: UUID())
+        var planStatusInvalidations = 0
+
+        withObservationTracking {
+            _ = session.planStatus
+        } onChange: {
+            planStatusInvalidations += 1
+        }
+
+        session.appendLogEntry(AgentLogEntry(timestamp: Date(), type: .system, message: "Scanning"))
+        XCTAssertEqual(planStatusInvalidations, 0)
+
+        session.isBackgroundPlanGenerating = true
+        XCTAssertEqual(planStatusInvalidations, 1)
+        XCTAssertEqual(session.planStatus, .generating)
     }
 }

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceCore
@@ -549,5 +550,77 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedFollowUpType, .review)
         XCTAssertTrue(viewModel.followUpAnalysisEnabled)
         XCTAssertEqual(storeEmissions, 0)
+    }
+
+    func testContextBuilderViewModelObservationIsolatesBehaviorSettingsFromAgentLog() async throws {
+        let settingsRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ContextBuilderObservationIsolation-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: settingsRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: settingsRoot) }
+
+        let suiteName = "ContextBuilderObservationIsolation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        let store = try GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(
+                fileURL: settingsRoot.appendingPathComponent("Settings/globalSettings.json")
+            )
+        )
+
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+
+        let composition = WindowStateCompositionFactory.make(
+            windowID: -603,
+            sharedMCPService: MCPService(),
+            settingsStore: store
+        )
+        defer { composition.contextBuilderAgentViewModel.prepareForWindowClose() }
+        await composition.workspaceManager.awaitInitialized()
+
+        let viewModel = composition.contextBuilderAgentViewModel
+        let initialBudget = viewModel.contextTokenBudget
+        let updatedBudget = initialBudget == 95000 ? 110_000 : 95000
+
+        let budgetChanged = expectation(description: "contextTokenBudget observed external store update")
+        var budgetInvalidations = 0
+        var agentLogInvalidations = 0
+
+        withObservationTracking {
+            _ = viewModel.contextTokenBudget
+        } onChange: {
+            budgetInvalidations += 1
+            budgetChanged.fulfill()
+        }
+
+        withObservationTracking {
+            _ = viewModel.agentLog
+        } onChange: {
+            agentLogInvalidations += 1
+        }
+
+        // Unrelated agentLog mutation must not invalidate behavior-settings observers.
+        viewModel.agentLog = [AgentLogEntry(timestamp: Date(), type: .system, message: "Log update")]
+        XCTAssertEqual(agentLogInvalidations, 1)
+        XCTAssertEqual(budgetInvalidations, 0)
+
+        // Re-arm agentLog observer, then mutate global behavior settings externally.
+        agentLogInvalidations = 0
+        withObservationTracking {
+            _ = viewModel.agentLog
+        } onChange: {
+            agentLogInvalidations += 1
+        }
+
+        var nextSettings = store.contextBuilderBehaviorSettings()
+        nextSettings.contextTokenBudget = updatedBudget
+        store.setContextBuilderBehaviorSettings(nextSettings, commit: true)
+
+        await fulfillment(of: [budgetChanged], timeout: 2.0)
+        XCTAssertEqual(budgetInvalidations, 1)
+        XCTAssertEqual(viewModel.contextTokenBudget, updatedBudget)
+        XCTAssertEqual(agentLogInvalidations, 0)
     }
 }

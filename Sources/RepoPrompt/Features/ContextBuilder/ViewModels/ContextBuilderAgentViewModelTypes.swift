@@ -1,6 +1,6 @@
 import AppKit
-import Combine
 import MCP
+import Observation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -128,18 +128,19 @@ enum ContextBuilderMCPRoutingError: LocalizedError {
 
 extension ContextBuilderAgentViewModel {
     @MainActor
-    final class TabSession: ObservableObject {
+    @Observable
+    final class TabSession {
         private static let maxLogEntries = 5
 
         let tabID: UUID
         let perfRecorder: any AgentModePerfRecording
-        @Published var agentLog: [AgentLogEntry]
+        var agentLog: [AgentLogEntry] = []
         /// Total tool calls for the current run (tracked separately since agentLog is limited)
-        @Published var toolCallCount: Int = 0
+        var toolCallCount: Int = 0
 
         private static let assistantOutputDedupeKey = "assistant-output"
 
-        private var logEntryIDByDedupeKey: [String: UUID] = [:]
+        @ObservationIgnored private var logEntryIDByDedupeKey: [String: UUID] = [:]
 
         /// Inserts or updates a log entry at the front (newest-first) and trims to keep only the last `maxLogEntries`.
         /// When `dedupeKey` is supplied, subsequent entries with the same key update the existing visible row
@@ -216,78 +217,78 @@ extension ContextBuilderAgentViewModel {
             return true
         }
 
-        @Published var agentRunState: AgentRunState
-        @Published var isAgentBusy: Bool
-        @Published var isCancelling: Bool
+        var agentRunState: AgentRunState = .idle
+        var isAgentBusy: Bool = false
+        var isCancelling: Bool = false
         /// Latches user cancel intent for the active discover run.
         /// Used to suppress automatic follow-up generation even if the run exits as completed.
-        var didUserCancelActiveContextBuilderRun: Bool = false
-        @Published var runHistory: [AgentRun]
+        @ObservationIgnored var didUserCancelActiveContextBuilderRun: Bool = false
+        var runHistory: [AgentRun] = []
         /// Agent/model selection is global and shared across workspaces and tabs.
-        @Published var contextBuilderInstructions: String
+        var contextBuilderInstructions: String = ""
         /// Selected context builder prompt IDs for this tab
-        @Published var selectedContextBuilderPromptIDs: Set<UUID> = []
+        var selectedContextBuilderPromptIDs: Set<UUID> = []
         /// Immutable origin of the generated answer (wiped on new discovery run)
-        @Published var generatedAnswerRoute: ContextBuilderGeneratedAnswerRoute?
+        var generatedAnswerRoute: ContextBuilderGeneratedAnswerRoute?
 
         // Per-tab plan UI state
-        @Published var isBackgroundPlanGenerating: Bool
-        @Published var backgroundPlanError: String?
-        @Published var backgroundPlanResponseText: String?
-        @Published var backgroundPlanReasoningText: String?
+        var isBackgroundPlanGenerating: Bool = false
+        var backgroundPlanError: String?
+        var backgroundPlanResponseText: String?
+        var backgroundPlanReasoningText: String?
         var backgroundPlanResponsePreviewText: String?
         var backgroundPlanReasoningPreviewText: String?
 
         /// Generation-safe ownership token for an MCP-controlled discovery/follow-up operation.
-        var mcpControlToken: UUID?
+        @ObservationIgnored var mcpControlToken: UUID?
         var isMCPControlledRun: Bool {
             mcpControlToken != nil
         }
 
         /// Workspace authority for an MCP-controlled run. Nil for ordinary UI sessions.
-        var mcpWorkspaceID: UUID?
+        @ObservationIgnored var mcpWorkspaceID: UUID?
 
         /// MCP response_type requested (plan/question/review/clarify) - only set during MCP runs
-        var mcpResponseType: String?
+        @ObservationIgnored var mcpResponseType: String?
 
         /// Model name that will be used for MCP plan generation (resolved at run start)
-        var mcpPlanModel: String?
+        @ObservationIgnored var mcpPlanModel: String?
 
         /// True if agent output was copied to prompt area (set during completion)
-        var usedAgentOutputAsPrompt: Bool = false
+        @ObservationIgnored var usedAgentOutputAsPrompt: Bool = false
 
         /// Last extracted agent output (set during completion for MCP snapshot)
-        var lastAgentOutput: String?
+        @ObservationIgnored var lastAgentOutput: String?
 
         // MARK: - Run-Start Captured State (prevents tab bleed)
 
         /// Prompt text captured when discovery run started
-        var runStartPromptText: String?
+        @ObservationIgnored var runStartPromptText: String?
         /// File selection captured when discovery run started
-        var runStartSelection: StoredSelection?
+        @ObservationIgnored var runStartSelection: StoredSelection?
         /// Selected Context Builder prompt IDs captured when run started
-        var runStartContextBuilderPromptIDs: Set<UUID>?
+        @ObservationIgnored var runStartContextBuilderPromptIDs: Set<UUID>?
         /// Origin-resolved behavior captured with the prompt and selection
-        var runStartBehavior: ContextBuilderRunBehavior?
+        @ObservationIgnored var runStartBehavior: ContextBuilderRunBehavior?
         /// Agent/model used for the most recent run (kept for log display + cleanup)
-        var lastRunAgentKind: AgentProviderKind?
-        var lastRunModelRaw: String?
+        @ObservationIgnored var lastRunAgentKind: AgentProviderKind?
+        @ObservationIgnored var lastRunModelRaw: String?
 
         // MARK: - Clarifying Questions State
 
         /// Pending structured ask_user interaction from the agent awaiting user response
-        @Published var pendingAskUser: AgentAskUserPendingState?
+        var pendingAskUser: AgentAskUserPendingState?
         /// Continuation to resume after user responds (internal, not published)
-        var askUserContinuation: CheckedContinuation<AgentAskUserResponse, Error>?
+        @ObservationIgnored var askUserContinuation: CheckedContinuation<AgentAskUserResponse, Error>?
         /// Run that owns the pending interaction and all timeout/response callbacks.
-        var pendingAskUserRunID: UUID?
+        @ObservationIgnored var pendingAskUserRunID: UUID?
         /// Task for question timeout handling
-        var askUserTimeoutTask: Task<Void, Never>?
-        var askUserDeadline: DomainInteractionBroker.Deadline?
+        @ObservationIgnored var askUserTimeoutTask: Task<Void, Never>?
+        @ObservationIgnored var askUserDeadline: DomainInteractionBroker.Deadline?
         /// Generation token for timeout reset/cancellation races
-        var pendingAskUserTimeoutGeneration: UInt64 = 0
+        @ObservationIgnored var pendingAskUserTimeoutGeneration: UInt64 = 0
 
-        private(set) var runLifecycleTracker = AgentRunLifecycleTracker()
+        @ObservationIgnored private(set) var runLifecycleTracker = AgentRunLifecycleTracker()
         var activeRunOwnership: AgentRunOwnership? {
             runLifecycleTracker.activeOwnership
         }
@@ -300,21 +301,21 @@ extension ContextBuilderAgentViewModel {
             runLifecycleTracker.liveness
         }
 
-        var boundClientID: String?
+        @ObservationIgnored var boundClientID: String?
 
         // MARK: - Background Plan Generation (per-tab tracking)
 
         /// Task handle for this tab's background plan generation
-        var backgroundPlanTask: Task<Void, Never>?
-        var backgroundPlanGenerationID: UUID?
+        @ObservationIgnored var backgroundPlanTask: Task<Void, Never>?
+        @ObservationIgnored var backgroundPlanGenerationID: UUID?
 
         /// Live single-Oracle chat session used by the exact N=1 follow-up path.
-        var followUpOracleSessionID: UUID?
+        @ObservationIgnored var followUpOracleSessionID: UUID?
 
         /// Generic N>1 post-discovery state and the task that must drain before replacement.
-        var followUpOracleGroupState = ContextBuilderOracleGroupState()
-        var followUpOracleGroupTask: Task<OracleGroupRuntime.Completion, Error>?
-        var followUpOracleGroupSupervision: ContextBuilderOracleGroupSupervision?
+        @ObservationIgnored var followUpOracleGroupState = ContextBuilderOracleGroupState()
+        @ObservationIgnored var followUpOracleGroupTask: Task<OracleGroupRuntime.Completion, Error>?
+        @ObservationIgnored var followUpOracleGroupSupervision: ContextBuilderOracleGroupSupervision?
 
         /// Per-tab selected follow-up type for automatic analysis
         var selectedFollowUpType: ContextBuilderFollowUpType = .plan
@@ -377,31 +378,6 @@ extension ContextBuilderAgentViewModel {
         init(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
             self.tabID = tabID
             self.perfRecorder = perfRecorder
-            agentLog = []
-            agentRunState = .idle
-            isAgentBusy = false
-            isCancelling = false
-            didUserCancelActiveContextBuilderRun = false
-            runHistory = []
-            contextBuilderInstructions = ""
-            generatedAnswerRoute = nil
-            isBackgroundPlanGenerating = false
-            backgroundPlanError = nil
-            backgroundPlanResponseText = nil
-            backgroundPlanReasoningText = nil
-            backgroundPlanResponsePreviewText = nil
-            backgroundPlanReasoningPreviewText = nil
-            mcpControlToken = nil
-            mcpWorkspaceID = nil
-            followUpOracleSessionID = nil
-            followUpOracleGroupTask = nil
-            followUpOracleGroupSupervision = nil
-            pendingAskUser = nil
-            askUserContinuation = nil
-            pendingAskUserRunID = nil
-            askUserTimeoutTask = nil
-            pendingAskUserTimeoutGeneration = 0
-            selectedFollowUpType = .plan
         }
     }
 

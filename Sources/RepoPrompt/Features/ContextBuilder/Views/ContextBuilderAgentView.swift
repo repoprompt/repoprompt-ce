@@ -218,7 +218,7 @@ enum ContextBuilderBehaviorPresentation: Equatable {
 }
 
 struct ContextBuilderAgentView: View {
-    @ObservedObject var viewModel: ContextBuilderAgentViewModel
+    @Bindable var viewModel: ContextBuilderAgentViewModel
     @ObservedObject var oracleViewModel: OracleViewModel
     let windowID: Int
     var availableWidth: CGFloat
@@ -231,7 +231,7 @@ struct ContextBuilderAgentView: View {
         availableWidth: CGFloat,
         openGeneratedAnswerChat: @escaping (ContextBuilderGeneratedAnswerRoute) -> Void
     ) {
-        _viewModel = ObservedObject(wrappedValue: viewModel)
+        self.viewModel = viewModel
         _oracleViewModel = ObservedObject(wrappedValue: oracleViewModel)
         self.windowID = windowID
         self.availableWidth = availableWidth
@@ -299,7 +299,7 @@ struct ContextBuilderAgentView: View {
     // MARK: - Context Builder Prompts
 
     @State private var showPromptsOverlay = false
-    @ObservedObject private var promptStorage = ContextBuilderPromptStorage.shared
+    private let promptStorage = ContextBuilderPromptStorage.shared
 
     // MARK: - Background Plan Section
 

@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import RepoPromptDesignSystem
 import RepoPromptShared
 import SwiftUI
@@ -36,7 +37,8 @@ struct ContextBuilderPrompt: Identifiable, Codable, Equatable {
 
 /// Manages reading and writing context builder prompts as JSON
 /// in the app's Application Support directory.
-class ContextBuilderPromptStorage: ObservableObject {
+@Observable
+final class ContextBuilderPromptStorage {
     static let shared = ContextBuilderPromptStorage()
     static let builtInPrompts: [ContextBuilderPrompt] = [
         ContextBuilderPrompt(
@@ -54,8 +56,8 @@ class ContextBuilderPromptStorage: ObservableObject {
     private let builtInPinnedDefaultsKey = "ContextBuilderBuiltInPinnedPromptIDs"
     private static let queue = DispatchQueue(label: "com.pvncher.repoprompt.ContextBuilderPromptStorageQueue")
 
-    @Published private(set) var prompts: [ContextBuilderPrompt] = []
-    @Published private(set) var builtInPinnedPromptIDs: Set<UUID> = []
+    private(set) var prompts: [ContextBuilderPrompt] = []
+    private(set) var builtInPinnedPromptIDs: Set<UUID> = []
     var builtInPrompts: [ContextBuilderPrompt] {
         Self.builtInPrompts.map { basePrompt in
             var prompt = basePrompt
@@ -217,7 +219,7 @@ class ContextBuilderPromptStorage: ObservableObject {
 struct ContextBuilderPromptsOverlay: View {
     @Binding var isVisible: Bool
     @Binding var selectedPromptIDs: Set<UUID>
-    @ObservedObject var storage: ContextBuilderPromptStorage = .shared
+    var storage: ContextBuilderPromptStorage = .shared
 
     @State private var showPromptEditor = false
     @State private var editingPrompt: ContextBuilderPrompt?
@@ -501,7 +503,7 @@ struct ContextBuilderPromptRow: View {
 struct ContextBuilderPromptEditor: View {
     @Binding var isVisible: Bool
     @Binding var editingPrompt: ContextBuilderPrompt?
-    @ObservedObject var storage: ContextBuilderPromptStorage
+    let storage: ContextBuilderPromptStorage
 
     @State private var title: String = ""
     @State private var content: String = ""
@@ -592,7 +594,7 @@ struct ContextBuilderPromptEditor: View {
 struct ContextBuilderPromptsButton: View {
     @Binding var selectedPromptIDs: Set<UUID>
     @Binding var showOverlay: Bool
-    @ObservedObject var storage: ContextBuilderPromptStorage = .shared
+    var storage: ContextBuilderPromptStorage = .shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var selectedCount: Int {
