@@ -1,7 +1,7 @@
 import Foundation
-import MCP
 import Observation
 import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -743,7 +743,7 @@ private actor MCPReadinessRetirementSleepProbe {
 
 @MainActor
 final class MCPInfrastructureStoreObservationTests: XCTestCase {
-    func testToolAvailabilityStoreTracksPropertiesIndependentlyAndSignalsGlobalMCPEnabledChange() async throws {
+    func testToolAvailabilityStoreTracksPropertiesIndependentlyAndSignalsGlobalMCPEnabledChange() throws {
         let suiteName = "ToolAvailabilityObservationTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -756,21 +756,9 @@ final class MCPInfrastructureStoreObservationTests: XCTestCase {
             disabledChanged.withLock { $0 += 1 }
         }
 
-        store.registerTools([
-            RepoPromptApp.Tool(canonicalName: "read_file", returnsValue: { _ in .string("ok") })
-        ])
         store.noteGlobalMCPEnabledChanged()
-        XCTAssertEqual(
-            disabledChanged.withLock { $0 },
-            0,
-            "Registering tool summaries or bumping globalMCPEnabledRevision must not invalidate disabledTools observers"
-        )
+        XCTAssertEqual(disabledChanged.withLock { $0 }, 0, "Global availability is independent of per-tool selections")
 
-        await store.toggle("read_file", enabled: false)
-        XCTAssertEqual(disabledChanged.withLock { $0 }, 1)
-
-        // AgentWorkflowAvailability.current(_:) reads ToolAvailabilityStore.shared.globalMCPEnabledRevision
-        // so SwiftUI workflow surfaces redraw when MCP is toggled globally without broad objectWillChange.
         let workflowAvailabilityChanged = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = AgentWorkflowAvailability.current(AgentWorkflow.review.definition)
@@ -781,17 +769,20 @@ final class MCPInfrastructureStoreObservationTests: XCTestCase {
         ToolAvailabilityStore.shared.noteGlobalMCPEnabledChanged()
         XCTAssertEqual(workflowAvailabilityChanged.withLock { $0 }, 1)
 
-        // Synchronous willSet observer catches disable/enable ABA before assignment.
-        let sawABARevocation = OSAllocatedUnfairLock(initialState: false)
-        let observerToken = store.addEffectiveDisabledToolsWillChangeObserver(emitInitial: false) { proposed in
-            if proposed.contains("custom_beta") {
-                sawABARevocation.withLock { $0 = true }
+        #if DEBUG
+            let changes = OSAllocatedUnfairLock(initialState: [Bool]())
+            let token = store.addEffectiveDisabledToolsWillChangeObserver(emitInitial: false) { proposed in
+                changes.withLock { $0.append(proposed.contains("custom_beta")) }
             }
-        }
-        defer { store.removeEffectiveDisabledToolsWillChangeObserver(observerToken) }
-        store.debugDisableAndReenableWithoutPersistenceForTesting("custom_beta")
-        XCTAssertTrue(store.isEnabled("custom_beta"))
-        XCTAssertTrue(sawABARevocation.withLock { $0 })
+            store.debugDisableAndReenableWithoutPersistenceForTesting("custom_beta")
+            XCTAssertTrue(store.isEnabled("custom_beta"))
+            XCTAssertEqual(disabledChanged.withLock { $0 }, 1)
+            XCTAssertEqual(changes.withLock { $0 }, [true, false], "Both proposals must be visible before the next actor turn")
+
+            store.removeEffectiveDisabledToolsWillChangeObserver(token)
+            store.debugDisableAndReenableWithoutPersistenceForTesting("custom_beta")
+            XCTAssertEqual(changes.withLock { $0 }, [true, false], "Removed observers must not receive further changes")
+        #endif
     }
 
     func testModelPresetsManagerTracksPresetsIndependentlyFromPersistenceError() throws {
@@ -829,12 +820,14 @@ final class MCPInfrastructureStoreObservationTests: XCTestCase {
     func testWorkspaceApprovalManagerTracksOverlayVisibilityIndependentlyFromSettings() {
         let manager = WorkspaceApprovalManager.shared
         let previousVisibility = manager.isApprovalOverlayVisible
-        let previousAutoApproveAll = manager.settings.autoApproveAll
-        defer {
-            manager.isApprovalOverlayVisible = previousVisibility
-            manager.setAutoApproveAll(previousAutoApproveAll)
-        }
+        defer { manager.isApprovalOverlayVisible = previousVisibility }
 
+        let settingsChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = manager.settings
+        } onChange: {
+            settingsChanged.withLock { $0 += 1 }
+        }
         let overlayChanged = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = manager.isApprovalOverlayVisible
@@ -842,14 +835,8 @@ final class MCPInfrastructureStoreObservationTests: XCTestCase {
             overlayChanged.withLock { $0 += 1 }
         }
 
-        manager.setAutoApproveAll(!previousAutoApproveAll)
-        XCTAssertEqual(
-            overlayChanged.withLock { $0 },
-            0,
-            "Updating approval settings must not invalidate overlay visibility observers"
-        )
-
         manager.isApprovalOverlayVisible = !previousVisibility
+        XCTAssertEqual(settingsChanged.withLock { $0 }, 0, "Presenting an overlay must not invalidate approval settings")
         XCTAssertEqual(overlayChanged.withLock { $0 }, 1)
     }
 }

@@ -1260,7 +1260,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     defer { store.removeEffectiveDisabledToolsWillChangeObserver(availabilityProbeToken) }
                     // Keep the original RED schedule's gate after registry insertion. Observation
                     // now precedes the first network check, so this withdrawal must already be latched.
-                    // Use real @Published mutations without defaults or delayed broadcast work.
+                    // Exercise both synchronous mutations without defaults or delayed broadcast work.
                     store.debugDisableAndReenableWithoutPersistenceForTesting(MCPWindowToolName.agentSessionLink)
                     XCTAssertEqual(disabledProposals, [false, true, false], "Withdrawal and restoration both completed during registered proof qualification")
                     XCTAssertEqual(store.disabledTools, beforeDisabled)

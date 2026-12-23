@@ -1,6 +1,6 @@
 import AppKit
-import Combine
 import Foundation
+import Observation
 import RepoPromptApp
 import XCTest
 
@@ -109,5 +109,38 @@ final class WorkspaceApprovalWindowScopeTests: XCTestCase {
         defer { cancelObservation() }
         await fulfillment(of: [presented], timeout: 5)
         XCTAssertEqual(manager.pendingRequest?.id, requestID)
+    }
+}
+
+extension WorkspaceApprovalManager {
+    /// Observe the requested approval, including one that arrived before the test subscribed.
+    /// Clear the captured expectation even when no further requests arrive after cancellation.
+    func observePendingRequestForTesting(
+        requestID: UUID,
+        onPresented: @escaping @MainActor () -> Void
+    ) -> (@MainActor () -> Void) {
+        @MainActor
+        final class ObservationState {
+            var callback: (@MainActor () -> Void)?
+        }
+        let state = ObservationState()
+        state.callback = onPresented
+        func arm() {
+            guard let callback = state.callback else { return }
+            if pendingRequest?.id == requestID {
+                state.callback = nil
+                callback()
+                return
+            }
+            withObservationTracking {
+                _ = pendingRequest
+            } onChange: {
+                Task { @MainActor in
+                    arm()
+                }
+            }
+        }
+        arm()
+        return { state.callback = nil }
     }
 }

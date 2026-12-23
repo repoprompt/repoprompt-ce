@@ -284,36 +284,6 @@ public final class WorkspaceApprovalManager {
             NSApp.activate(ignoringOtherApps: true)
         }
     }
-
-    #if DEBUG
-        public func observePendingRequestForTesting(
-            requestID: UUID,
-            onPresented: @escaping @MainActor () -> Void
-        ) -> (@MainActor () -> Void) {
-            @MainActor
-            final class ObservationState {
-                var active = true
-            }
-            let observationState = ObservationState()
-            func arm() {
-                guard observationState.active else { return }
-                if pendingRequest?.id == requestID {
-                    observationState.active = false
-                    onPresented()
-                    return
-                }
-                withObservationTracking {
-                    _ = pendingRequest
-                } onChange: {
-                    Task { @MainActor in
-                        arm()
-                    }
-                }
-            }
-            arm()
-            return { observationState.active = false }
-        }
-    #endif
 }
 
 private extension WorkspaceApprovalRiskLevel {
