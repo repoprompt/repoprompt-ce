@@ -561,7 +561,7 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
     }
 
     private func withObservationFixture(
-        _ body: (ContextBuilderAgentViewModel) throws -> Void
+        _ body: @MainActor (ContextBuilderAgentViewModel) throws -> Void
     ) async throws {
         let settingsRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("ContextBuilderObservationIsolation-\(UUID().uuidString)")
@@ -648,7 +648,7 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
             let second = viewModel.session(for: UUID())
             viewModel.promptManager.setActiveComposeTabID(first.tabID)
             let changed = OSAllocatedUnfairLock(initialState: false)
-            func observePlan() {
+            @MainActor func observePlan() {
                 withObservationTracking {
                     _ = viewModel.planStatus(for: viewModel.currentTabID)
                 } onChange: {
