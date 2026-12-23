@@ -1,6 +1,7 @@
 import Foundation
 @testable import RepoPromptProviderQuota
 @testable import RepoPromptSettingsCore
+@testable import RepoPromptSettingsUI
 import XCTest
 
 /// Run telemetry reaches the Claude usage pill by default once Claude usage display is
@@ -8,30 +9,6 @@ import XCTest
 @MainActor
 final class ClaudeRunTelemetryDisplayGateTests: XCTestCase {
     private let profile = "/Users/fixture/.claude"
-
-    func testRecordingFollowsDiagnosticsOrConnectedDisplay() throws {
-        try withStore { settings in
-            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "nothing connected, nothing recorded")
-
-            settings.setUsageLimitsDisplayEnabled(true)
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
-            XCTAssertFalse(settings.claudeUsageQuotaEnabled())
-            XCTAssertTrue(settings.claudeUsageDisplayConsented(profileID: profile))
-            XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "connected display is sufficient consent")
-            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: "/Users/fixture/other"), "grant is profile scoped")
-
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date(), setupCompleted: false))
-            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "unfinished setup is not consent")
-
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
-            settings.setUsageLimitsDisplayEnabled(false)
-            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "display off")
-
-            settings.setClaudeUsageQuotaEnabled(true)
-            XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "diagnostics keeps its own meaning")
-            XCTAssertFalse(settings.claudeUsageDisplayConsented(profileID: profile), "but is not display consent")
-        }
-    }
 
     func testConnectedDisplayShowsRunTelemetryWithDiagnosticsOff() async throws {
         try await withAsyncStore { settings in
@@ -236,12 +213,6 @@ final class ClaudeRunTelemetryDisplayGateTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
         return (GlobalSettingsStore(defaults: defaults, fileStore: fileStore), cleanup)
-    }
-
-    private func withStore(_ body: (GlobalSettingsStore) throws -> Void) throws {
-        let (store, cleanup) = try makeStore()
-        defer { cleanup() }
-        try body(store)
     }
 
     private func withAsyncStore(_ body: (GlobalSettingsStore) async throws -> Void) async throws {

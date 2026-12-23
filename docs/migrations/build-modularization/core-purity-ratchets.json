@@ -26,7 +26,7 @@
       "import_security": 3
     },
     "RepoPromptSettingsCore": {
-      "main_actor": 18
+      "main_actor": 10
     },
     "RepoPromptWorkspaceContext": {
       "main_actor": 8
@@ -218,17 +218,8 @@
     "Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift": {
       "bundle_main": 2
     },
-    "Sources/RepoPromptSettingsCore/ClaudeRunTelemetryDisplayBridge.swift": {
-      "main_actor": 2
-    },
     "Sources/RepoPromptSettingsCore/GlobalSettingsStore.swift": {
       "main_actor": 9
-    },
-    "Sources/RepoPromptSettingsCore/ProviderQuotaIndicatorStore.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPromptSettingsCore/ProviderQuotaUIStore.swift": {
-      "main_actor": 5
     },
     "Sources/RepoPromptSettingsCore/SettingsCoreContracts.swift": {
       "main_actor": 1

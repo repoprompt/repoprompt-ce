@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import RepoPromptShared
 
 //

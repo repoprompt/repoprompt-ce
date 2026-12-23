@@ -372,7 +372,6 @@
         "RepoPromptAIContracts",
         "RepoPromptFoundation",
         "RepoPromptDomainRuntime",
-        "RepoPromptProviderQuota",
         "RepoPromptShared"
       ],
       "test_target": "RepoPromptSettingsCoreTests",
@@ -485,8 +484,7 @@
     "RepoPromptSettingsCoreTests": {
       "source_root": "Tests/RepoPromptSettingsCoreTests",
       "allowed_dependencies": [
-        "RepoPromptSettingsCore",
-        "RepoPromptProviderQuota"
+        "RepoPromptSettingsCore"
       ]
     },
     "RepoPromptWorkspaceContext": {
@@ -575,6 +573,7 @@
       "source_root": "Sources/RepoPromptSettingsUI",
       "allowed_dependencies": [
         "RepoPromptDesignSystem",
+        "RepoPromptProviderQuota",
         "RepoPromptSettingsCore",
         "RepoPromptSecureStorage"
       ],
@@ -583,7 +582,12 @@
     },
     "RepoPromptSettingsUITests": {
       "source_root": "Tests/RepoPromptSettingsUITests",
-      "allowed_dependencies": ["RepoPromptSettingsUI", "RepoPromptSecureStorage"]
+      "allowed_dependencies": [
+        "RepoPromptProviderQuota",
+        "RepoPromptSecureStorage",
+        "RepoPromptSettingsCore",
+        "RepoPromptSettingsUI"
+      ]
     },
     "RepoPromptMCPToolOutput": {
       "source_root": "Sources/RepoPromptMCPToolOutput",

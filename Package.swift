@@ -424,13 +424,13 @@ let package = Package(
         ),
         .testTarget(
             name: "RepoPromptSettingsCoreTests",
-            dependencies: ["RepoPromptSettingsCore", "RepoPromptProviderQuota"],
+            dependencies: ["RepoPromptSettingsCore"],
             path: "Tests/RepoPromptSettingsCoreTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
             name: "RepoPromptSettingsCore",
-            dependencies: ["RepoPromptAIContracts", "RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptProviderQuota", "RepoPromptShared"],
+            dependencies: ["RepoPromptAIContracts", "RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptShared"],
             path: "Sources/RepoPromptSettingsCore",
             swiftSettings: repoPromptSettingsCoreSwiftSettings
         ),
@@ -559,6 +559,7 @@ let package = Package(
             name: "RepoPromptSettingsUI",
             dependencies: [
                 "RepoPromptDesignSystem",
+                "RepoPromptProviderQuota",
                 "RepoPromptSettingsCore",
                 "RepoPromptSecureStorage"
             ],
@@ -569,6 +570,8 @@ let package = Package(
             name: "RepoPromptSettingsUITests",
             dependencies: [
                 "RepoPromptSettingsUI",
+                "RepoPromptSettingsCore",
+                "RepoPromptProviderQuota",
                 "RepoPromptSecureStorage"
             ],
             path: "Tests/RepoPromptSettingsUITests",

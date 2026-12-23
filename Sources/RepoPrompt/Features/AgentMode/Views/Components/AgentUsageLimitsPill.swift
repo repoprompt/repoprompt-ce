@@ -1,7 +1,7 @@
 import Foundation
 import RepoPromptDesignSystem
 import RepoPromptProviderQuota
-import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 /// Dual gauge: the outer ring is the account-wide (weekly) window and matches the printed

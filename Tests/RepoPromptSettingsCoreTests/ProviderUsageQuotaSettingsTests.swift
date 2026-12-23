@@ -135,6 +135,43 @@ final class UsageLimitsDisplaySettingsTests: XCTestCase {
         }
     }
 
+    func testCLIConsentIsVersionedAndLegacyConsentDoesNotPopulateIt() throws {
+        let grant = ClaudeCLIUsageGrant(credentialProfileID: "/profile", grantedAt: Date())
+        let decoded = try JSONDecoder().decode(ClaudeCLIUsageGrant.self, from: JSONEncoder().encode(grant))
+        XCTAssertEqual(decoded, grant)
+        XCTAssertTrue(decoded.applies(toProfileID: "/profile"))
+        XCTAssertFalse(ClaudeCLIUsageGrant(credentialProfileID: "/profile", grantedAt: Date(), consentVersion: 99).applies(toProfileID: "/profile"))
+        XCTAssertFalse(decoded.applies(toProfileID: "/different"))
+        let legacy = Data(#"{"claudeAccountUsageGrant":{"credentialProfileID":"/profile","grantedAt":0}}"#.utf8)
+        let settings = try JSONDecoder().decode(GlobalScalarPreferences.AgentModeSettings.self, from: legacy)
+        XCTAssertNil(settings.claudeCLIUsageGrant)
+    }
+
+    func testRecordingFollowsDiagnosticsOrConnectedDisplay() throws {
+        let profile = "/Users/fixture/.claude"
+        try withStore { settings, _ in
+            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "nothing connected, nothing recorded")
+
+            settings.setUsageLimitsDisplayEnabled(true)
+            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
+            XCTAssertFalse(settings.claudeUsageQuotaEnabled())
+            XCTAssertTrue(settings.claudeUsageDisplayConsented(profileID: profile))
+            XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "connected display is sufficient consent")
+            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: "/Users/fixture/other"), "grant is profile scoped")
+
+            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date(), setupCompleted: false))
+            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "unfinished setup is not consent")
+
+            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
+            settings.setUsageLimitsDisplayEnabled(false)
+            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "display off")
+
+            settings.setClaudeUsageQuotaEnabled(true)
+            XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "diagnostics keeps its own meaning")
+            XCTAssertFalse(settings.claudeUsageDisplayConsented(profileID: profile), "but is not display consent")
+        }
+    }
+
     func testGrantAppliesOnlyToItsOwnNonEmptyProfile() {
         let grant = ClaudeAccountUsageGrant(credentialProfileID: "/a/.claude", grantedAt: Date())
         XCTAssertTrue(grant.applies(toProfileID: "/a/.claude"))
