@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptCodexProvider
 
 @MainActor
@@ -8,7 +8,8 @@ protocol CodexManagedSessionShutdownParticipant: AnyObject {
 }
 
 @MainActor
-final class CodexManagedSessionFence: ObservableObject {
+@Observable
+final class CodexManagedSessionFence {
     struct Token: Equatable {
         fileprivate let generation: UInt64
     }
@@ -17,9 +18,9 @@ final class CodexManagedSessionFence: ObservableObject {
 
     static let blockedMessage = "Codex is signing out. Your draft was preserved; sign in again before sending it."
 
-    @Published private(set) var isFenced = false
-    @Published private(set) var isLogoutInProgress = false
-    private var generation: UInt64 = 0
+    private(set) var isFenced = false
+    private(set) var isLogoutInProgress = false
+    @ObservationIgnored private var generation: UInt64 = 0
 
     func beginLogout() -> Token {
         if !isLogoutInProgress {

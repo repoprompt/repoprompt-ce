@@ -21,12 +21,16 @@ private struct BundledRouterDemandSource: AgentTaskRouterDemandSource {
 }
 
 /// App-global composition owner for bundled router adapters and their credential/readiness state.
-final class AgentTaskRouterRuntime: ObservableObject {
+final class AgentTaskRouterRuntime {
     let registry: DecisionServiceRegistry
     let serviceDisplayNamesByID: [DecisionServiceID: String]
     let coordinator: DecisionCoordinator
     let defaultBackendID: DecisionServiceID?
-    let objectWillChange = ObservableObjectPublisher()
+    private let readinessChangesSubject = PassthroughSubject<Void, Never>()
+    var readinessChanges: AnyPublisher<Void, Never> {
+        readinessChangesSubject.eraseToAnyPublisher()
+    }
+
     @MainActor var usageBalancer: AgentUsageBalancer?
 
     private let readinessLock = NSLock()
@@ -142,8 +146,15 @@ final class AgentTaskRouterRuntime: ObservableObject {
         readinessByBackendID[backendID] = readiness
         readinessLock.unlock()
         guard changed else { return }
-        Task { @MainActor [weak self] in self?.objectWillChange.send() }
+        Task { @MainActor [weak self] in self?.readinessChangesSubject.send() }
     }
+
+    #if DEBUG
+        @MainActor
+        func sendReadinessChangeForTesting() {
+            readinessChangesSubject.send()
+        }
+    #endif
 }
 
 /// One serialized owner. Selection changes cancel route reservations, never credentials.

@@ -1,9 +1,34 @@
+import Combine
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import XCTest
 
 @MainActor
 final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCase {
+    func testCensusPublishesIndexAndReadinessChangesWithoutReplayingOrForwardingSortDates() {
+        let fixture = makeInstalledStore()
+        defer { withExtendedLifetime(fixture.delegate) {} }
+        let store = fixture.store
+        let workspace = AgentSessionWorkspaceDescriptor(fixture.workspace)
+        let child = entry(id(111), tabID: id(11))
+        var snapshots: [(present: Bool, ready: Bool)] = []
+        let subscription = store.censusIndexChanges.sink {
+            let snapshot = store.censusIndex(for: workspace)
+            snapshots.append((snapshot.entries[child.id] == child, snapshot.ready))
+        }
+        XCTAssertTrue(snapshots.isEmpty)
+        store.setSessionIndexAndRebuildSortDates([child.id: child])
+        store.setSortDate(day.addingTimeInterval(1), forTabID: child.tabID)
+        store.setSessionListCacheReady(true, for: fixture.owner)
+        store.setSessionListCacheReady(true, for: fixture.owner)
+        XCTAssertEqual(snapshots.map(\.present), [true, true])
+        XCTAssertEqual(snapshots.map(\.ready), [false, true])
+        subscription.cancel()
+        store.setSessionListCacheReady(false, for: fixture.owner)
+        XCTAssertFalse(store.censusIndex(for: workspace).ready)
+        XCTAssertEqual(snapshots.count, 2)
+    }
+
     func testStorageMoveDoesNotReuseIndexOrReadyFlagForSameWorkspaceID() {
         let fixture = makeInstalledStore()
         defer { withExtendedLifetime(fixture.delegate) {} }
