@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -179,7 +178,7 @@ struct DefaultApplicationOpener {
     }
 }
 
-class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Equatable, Hashable {
+class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable {
     // MARK: - Identity & paths
 
     let id: UUID
@@ -200,20 +199,20 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
     let standardizedRootFolderPath: String
     let rootFolderName: String
 
-    // MARK: - Observable state (MainActor for UI updates)
+    // MARK: - State (MainActor for UI updates)
 
-    @Published private(set) var modificationDate: Date
-    @Published private(set) var isChecked: Bool
-    @Published private(set) var loadingState: LoadingState
-    @Published private(set) var cachedContent: String?
-    @Published private(set) var error: Error?
+    private(set) var modificationDate: Date
+    private(set) var isChecked: Bool
+    private(set) var loadingState: LoadingState
+    private(set) var cachedContent: String?
+    private(set) var error: Error?
 
     /// Preview content, limited for performance (lines/bytes).
-    @Published private(set) var previewContent: String?
+    private(set) var previewContent: String?
 
     /// SVG-safe preview snapshot with mode, truncation info, and content.
     /// Views should use this instead of directly accessing previewContent for SVG-aware rendering.
-    @Published private(set) var previewSnapshot: FilePreviewSnapshot?
+    private(set) var previewSnapshot: FilePreviewSnapshot?
 
     /// Notifies listeners whenever this file’s check state changes:
     /// (file, isChecked)
@@ -298,10 +297,10 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
     private let stateCache: StateCache
 
     /// The last time we successfully loaded content (UI-facing).
-    @Published private(set) var lastLoadedDate: Date?
+    private(set) var lastLoadedDate: Date?
 
     /// Cached line counts for quick UI access
-    @Published private(set) var contentLineCount: Int? = nil
+    private(set) var contentLineCount: Int?
 
     // MARK: - Off-main content mirror (for zero MainActor hop reads)
 

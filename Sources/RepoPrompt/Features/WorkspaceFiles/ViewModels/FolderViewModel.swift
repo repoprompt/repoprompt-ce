@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
@@ -9,7 +8,7 @@ import RepoPromptWorkspaceCore
 /// A folder in the file tree, with subfolders and files.
 /// Keeps a single `children` array, sorted by the last known sort method.
 /// Ensures stable ordering (folders first, then files).
-class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Equatable, Hashable {
+class FolderViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable {
     private(set) var id: UUID
     let name: String
     let nameSortKey: String
@@ -20,21 +19,29 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     let isSystemRoot: Bool
     let fileExtension: String?
 
-    @Published private(set) var isLoading: Bool
+    private(set) var isLoading: Bool
 
     /// Whether this folder is expanded in the UI.
-    @Published var isExpanded: Bool = false
+    var isExpanded: Bool = false {
+        didSet {
+            guard isExpanded != oldValue else { return }
+            onExpandedChanged?(self, isExpanded)
+        }
+    }
+
+    /// Notifies listeners whenever this folder's expansion state changes:
+    /// (folder, isExpanded)
+    var onExpandedChanged: ((FolderViewModel, Bool) -> Void)?
 
     /// Canonical storage for subfolders, kept sorted by `storageSortedBy`.
-    @Published private(set) var subfolders: [FolderViewModel] = []
+    private(set) var subfolders: [FolderViewModel] = []
     /// Canonical storage for files, kept sorted by `storageSortedBy`.
-    @Published private(set) var files: [FileViewModel] = []
+    private(set) var files: [FileViewModel] = []
 
-    /// A single published array for UI consumption, sorted & stable (folders first).
-    @Published private(set) var children: [FileSystemItemType] = []
+    /// A single array for UI consumption, sorted & stable (folders first).
+    private(set) var children: [FileSystemItemType] = []
 
     /// Whether we need to re-apply ordering to storage/children.
-    /// Not published - UI doesn't read this; publishing causes unnecessary objectWillChange noise.
     private var sortDirty: Bool = false
 
     /// The user's last selected sort method (before any override).
@@ -47,10 +54,10 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     /// regardless of the user's selected sort method.
     private let sortMethodOverride: SortMethod?
 
-    @Published private(set) var checkboxState: CheckboxState
-    @Published private(set) var wasExpandedBySearch: Bool = false
-    @Published private(set) var isValid: Bool = true
-    @Published private(set) var modificationDate: Date
+    private(set) var checkboxState: CheckboxState
+    private(set) var wasExpandedBySearch: Bool = false
+    private(set) var isValid: Bool = true
+    private(set) var modificationDate: Date
 
     private struct CheckboxMetrics {
         var checkedFiles: Int = 0
@@ -286,7 +293,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     @MainActor
     func adoptCanonicalIDForStoreCorrelation(_ canonicalID: UUID) {
         guard id != canonicalID else { return }
-        objectWillChange.send()
         id = canonicalID
     }
 
