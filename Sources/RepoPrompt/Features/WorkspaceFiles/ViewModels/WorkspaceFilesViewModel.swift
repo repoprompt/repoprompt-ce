@@ -277,7 +277,7 @@ final class WorkspaceFilesViewModel {
 
     private(set) var selectedFiles: [FileViewModel] = [] {
         didSet {
-            events.sendSelectedFiles(selectedFiles)
+            defer { events.sendSelectedFiles(selectedFiles) }
             guard selectedFiles.map(\.id) != oldValue.map(\.id) else { return }
             selectionStateRevision &+= 1
         }
@@ -285,7 +285,7 @@ final class WorkspaceFilesViewModel {
 
     private(set) var autoCodemapFiles: [FileViewModel] = [] {
         didSet {
-            events.sendAutoCodemapFiles(autoCodemapFiles)
+            defer { events.sendAutoCodemapFiles(autoCodemapFiles) }
             guard autoCodemapFiles.map(\.id) != oldValue.map(\.id) else { return }
             selectionStateRevision &+= 1
         }
@@ -293,7 +293,7 @@ final class WorkspaceFilesViewModel {
 
     private(set) var manualCodemapFiles: [FileViewModel] = [] {
         didSet {
-            events.sendManualCodemapFiles(manualCodemapFiles)
+            defer { events.sendManualCodemapFiles(manualCodemapFiles) }
             guard manualCodemapFiles.map(\.id) != oldValue.map(\.id) else { return }
             selectionStateRevision &+= 1
         }
@@ -303,7 +303,8 @@ final class WorkspaceFilesViewModel {
     @ObservationIgnored var manualCodemapFileIDs: Set<UUID> = []
     var codemapAutoEnabled: Bool = true {
         didSet {
-            events.sendCodemapAutoEnabled(codemapAutoEnabled)
+            // Synchronous subscribers snapshot the selection and its revision together.
+            defer { events.sendCodemapAutoEnabled(codemapAutoEnabled) }
             guard codemapAutoEnabled != oldValue else { return }
             selectionStateRevision &+= 1
             invalidateAutomaticCodemapSelection()
@@ -470,7 +471,7 @@ final class WorkspaceFilesViewModel {
     @ObservationIgnored var currentSlicesByRoot: [String: [String: PartitionStore.StoredSlices]] = [:]
     private(set) var selectionSlicesByFileID: [UUID: [LineRange]] = [:] {
         didSet {
-            events.sendSelectionSlicesByFileID(selectionSlicesByFileID)
+            defer { events.sendSelectionSlicesByFileID(selectionSlicesByFileID) }
             guard selectionSlicesByFileID != oldValue else { return }
             selectionStateRevision &+= 1
         }
@@ -1021,6 +1022,11 @@ final class WorkspaceFilesViewModel {
                 else { return }
             }
             guard snapshotSelection() != change.selection else { return }
+            if change.source == .runtimeMutation, let tabID = change.tabID {
+                // Keep unresolved paths canonical when the sidebar reads after the mirror.
+                await coordinator.mirrorSelectionToActiveUI(change.selection, forTabID: tabID)
+                return
+            }
             await coordinator.withApplyingSelectionMirror {
                 await self.applyStoredSelection(change.selection)
             }

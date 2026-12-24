@@ -197,7 +197,90 @@ import XCTest
             }
         }
 
-        func testWorkspaceFilesObservationTracksPropertiesIndependentlyAndBridgesCombine() {
+        func testCodemapEventCommitsModeAndClearedManualFilesBeforeTheNextRead() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let files = try XCTUnwrap(fixture.files)
+                let active = try XCTUnwrap(manager.activeWorkspace)
+                manager.promptViewModel.loadComposeTabsFromWorkspace(active, syncPromptText: true)
+                let coordinator = WorkspaceSelectionCoordinator(workspaceManager: manager, store: files.workspaceFileContextStore)
+                manager.attachSelectionCoordinator(coordinator)
+                let identity = try XCTUnwrap(coordinator.activeSelectionIdentity())
+                let tab = try XCTUnwrap(manager.composeTab(for: identity))
+                let path = fixture.rootPaths[0] + "/README.md"
+                let matches = await files.findFiles(atPaths: [path], profile: .mcpSelection)
+                let file = try XCTUnwrap(matches[path])
+                XCTAssertTrue(files.codemapAutoEnabled)
+                XCTAssertTrue(tab.selection.codemapAutoEnabled)
+                coordinator.protectCanonicalMCPSelectionFromDeferredUISnapshots(tab.selection, for: identity)
+
+                let initial = files.selectionStateRevision
+                var publishedRevision: UInt64?
+                let subscription = files.events.codemapAutoEnabledChanges.dropFirst().sink { _ in
+                    publishedRevision = files.selectionStateRevision
+                }
+                defer { subscription.cancel() }
+                files.enterManualCodemapMode()
+                XCTAssertGreaterThan(files.selectionStateRevision, initial)
+                XCTAssertEqual(publishedRevision, files.selectionStateRevision)
+                XCTAssertEqual(manager.composeTab(for: identity)?.selection.codemapAutoEnabled, false)
+
+                files.resetManualCodemapFiles([file])
+                XCTAssertEqual(files.snapshotSelection().manualCodemapPaths, [path])
+                files.codemapAutoEnabled = true
+                XCTAssertEqual(publishedRevision, files.selectionStateRevision)
+                XCTAssertEqual(coordinator.activeSelectionSnapshot(flushPendingUI: false).selection, StoredSelection())
+            }
+        }
+
+        func testDelayedSidebarReadPreservesUnresolvedRuntimeSelectionUntilUserEdit() async throws {
+            try await checkDelayedSidebarRead(usingFirstTabFallback: false)
+            try await checkDelayedSidebarRead(usingFirstTabFallback: true)
+        }
+
+        private func checkDelayedSidebarRead(usingFirstTabFallback: Bool) async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let files = try XCTUnwrap(fixture.files)
+                if usingFirstTabFallback {
+                    let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                    manager.workspaces[index].activeComposeTabID = nil
+                    XCTAssertNil(manager.activeWorkspace?.activeComposeTabID)
+                }
+                let active = try XCTUnwrap(manager.activeWorkspace)
+                manager.promptViewModel.loadComposeTabsFromWorkspace(active, syncPromptText: true)
+                let coordinator = WorkspaceSelectionCoordinator(
+                    workspaceManager: manager,
+                    store: files.workspaceFileContextStore,
+                    onChange: files.selectionChanges.receive
+                )
+                manager.attachSelectionCoordinator(coordinator)
+                let identity = try XCTUnwrap(coordinator.activeSelectionIdentity())
+                XCTAssertEqual(manager.promptViewModel.activeComposeTabID, identity.tabID)
+                let selection = StoredSelection(
+                    manualCodemapPaths: [fixture.rootPaths[0] + "/missing-\(UUID()).swift"],
+                    codemapAutoEnabled: false
+                )
+                let initial = files.selectionStateRevision
+                await coordinator.persistSelection(selection, for: identity, source: .runtimeMutation)
+                await files.waitForPendingPresentationTasks()
+                XCTAssertGreaterThan(files.selectionStateRevision, initial)
+                XCTAssertFalse(files.codemapAutoEnabled)
+                XCTAssertTrue(files.snapshotSelection().manualCodemapPaths.isEmpty)
+                XCTAssertEqual(manager.composeTab(for: identity)?.selection, selection)
+
+                let read = coordinator.selectionSnapshot(for: identity.tabID, flushPendingUIIfActive: true)
+                XCTAssertEqual(read?.selection, selection)
+                XCTAssertEqual(manager.composeTab(for: identity)?.selection, selection)
+                files.codemapAutoEnabled = true
+                let edited = coordinator.selectionSnapshot(for: identity.tabID, flushPendingUIIfActive: true)
+                XCTAssertEqual(edited?.selection, files.snapshotSelection())
+                XCTAssertNotEqual(edited?.selection, selection)
+            }
+        }
+
+        func testWorkspaceFilesObservationTracksPropertiesIndependentlyAndBridgesCombine() throws {
+            _ = try WorkspaceTestProcessSandbox.validate()
             let defaults = UserDefaults.standard
             let previousSortMethod = defaults.object(forKey: "fileTreeSortMethod")
             defaults.set(SortMethod.nameAscending.rawValue, forKey: "fileTreeSortMethod")
