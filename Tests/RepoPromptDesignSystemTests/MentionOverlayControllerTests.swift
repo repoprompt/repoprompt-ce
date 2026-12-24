@@ -1,38 +1,53 @@
+import Combine
 import Observation
+import os
 @testable import RepoPromptDesignSystem
 import XCTest
 
 @MainActor
 final class MentionOverlayControllerTests: XCTestCase {
-    func testMentionSuggestionListModelAndFontScaleManagerIsolateObservation() {
-        final class Counter: @unchecked Sendable {
-            var count = 0
-        }
-
+    func testMentionSuggestionsIgnoreHighlightChangesAndPublishRows() {
         let model = MentionSuggestionListModel()
-        let suggestionsHits = Counter()
+        let suggestionsHits = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = model.suggestions
         } onChange: {
-            suggestionsHits.count += 1
+            suggestionsHits.withLock { $0 += 1 }
         }
         model.highlightedIndex = 2
-        XCTAssertEqual(suggestionsHits.count, 0)
+        XCTAssertEqual(suggestionsHits.withLock { $0 }, 0)
         model.suggestions = [
             MentionSuggestion(displayName: "A.swift", relativePath: "A.swift", kind: .file)
         ]
-        XCTAssertEqual(suggestionsHits.count, 1)
+        XCTAssertEqual(suggestionsHits.withLock { $0 }, 1)
+    }
 
+    func testFontScaleReplaysPresetAndObservesOnlyActualChanges() {
         let fontScale = FontScaleManager.shared
-        let presetHits = Counter()
+        guard !fontScale.isFrozen else { return XCTFail("Another operation owns the font freeze") }
+        let initial = fontScale.preset
+        let changed: FontScalePreset = initial == .normal ? .large : .normal
+        var delivered: [FontScalePreset] = []
+        let subscription = fontScale.presetChanges.sink { delivered.append($0) }
+        defer {
+            subscription.cancel()
+            fontScale.applyAppSettingsRawValue(initial.rawValue, broadcastExternalChange: false)
+        }
+        let presetHits = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = fontScale.preset
         } onChange: {
-            presetHits.count += 1
+            presetHits.withLock { $0 += 1 }
         }
         fontScale.freeze()
         fontScale.unfreeze()
-        XCTAssertEqual(presetHits.count, 0)
+        XCTAssertEqual(delivered, [initial])
+        XCTAssertEqual(presetHits.withLock { $0 }, 0)
+
+        fontScale.applyAppSettingsRawValue(changed.rawValue, broadcastExternalChange: false)
+        fontScale.applyAppSettingsRawValue(changed.rawValue, broadcastExternalChange: false)
+        XCTAssertEqual(delivered, [initial, changed])
+        XCTAssertEqual(presetHits.withLock { $0 }, 1)
     }
 
     func testVisibleRowLimitDefaultsToFiveAndNormalizesInvalidValues() {
