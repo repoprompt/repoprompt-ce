@@ -1677,6 +1677,7 @@ import XCTest
                             let snapshot = reader.snapshot
                             peerUpdates.send()
                             let updates = OSAllocatedUnfairLock(initialState: 0)
+                            @MainActor
                             func observeRoute() {
                                 withObservationTracking {
                                     _ = vm.ui.sharedSession.current?.hasInteractiveRoute
