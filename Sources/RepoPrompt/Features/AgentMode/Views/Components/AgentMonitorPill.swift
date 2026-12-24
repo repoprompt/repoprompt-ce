@@ -200,10 +200,7 @@ struct AgentMonitorPopoverView: View {
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
-    @StateObject private var sessionIDEditor = AgentMonitorSessionIDEditor(
-        readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
-            .map { _ in () }.eraseToAnyPublisher()
-    )
+    @State private var sessionIDEditor = AgentMonitorSessionIDEditor()
     @State private var isWorking = false
     @State private var overseerEnableState = AgentMonitorOverseerEnableState()
     /// One busy gate per generation-qualified row. Navigation, acknowledgement, durable Unlink, and
@@ -366,6 +363,7 @@ struct AgentMonitorPopoverView: View {
         }
         .onChange(of: existingOutboundTargetIDs) { _, _ in refreshPreview() }
         .onDisappear {
+            sessionIDEditor.unbind()
             // Presentation only. The revocation itself already committed and stays committed.
             undoExpiryTask?.cancel()
             undoExpiryTask = nil
@@ -1226,7 +1224,7 @@ struct AgentMonitorPopoverView: View {
     private func refreshPreview() {
         let observerID = props.sessionID
         let outboundIDs = existingOutboundTargetIDs
-        sessionIDEditor.refresh { raw in
+        sessionIDEditor.bind { raw in
             AgentSessionLinkRuntimeBridge.shared.resolvePreview(
                 observerSessionID: observerID,
                 rawTargetSessionID: raw,

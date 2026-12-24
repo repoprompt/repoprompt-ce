@@ -1,4 +1,6 @@
+import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 import SwiftUI
@@ -143,9 +145,41 @@ struct AgentTranscriptDisclosure: DynamicProperty {
 }
 
 @MainActor
-final class AgentTranscriptUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    @Published private(set) var snapshot: AgentTranscriptUISnapshot = .empty
+@Observable
+final class AgentTranscriptUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    @ObservationIgnored private let paneTargetSubject = CurrentValueSubject<AgentTranscriptPaneTarget, Never>(
+        AgentTranscriptUISnapshot.empty.paneTarget
+    )
+    #if DEBUG
+        @ObservationIgnored private let snapshotUpdatesForTesting = PassthroughSubject<AgentTranscriptUISnapshot, Never>()
+    #endif
+    private(set) var snapshot: AgentTranscriptUISnapshot = .empty {
+        didSet {
+            if snapshot.paneTarget != oldValue.paneTarget {
+                paneTargetSubject.send(snapshot.paneTarget)
+            }
+            #if DEBUG
+                snapshotUpdatesForTesting.send(snapshot)
+            #endif
+        }
+    }
+
+    var paneTargetChanges: AnyPublisher<AgentTranscriptPaneTarget, Never> {
+        paneTargetSubject.eraseToAnyPublisher()
+    }
+
+    #if DEBUG
+        func observeSnapshotsForTesting(
+            emitCurrent: Bool = true,
+            _ observer: @escaping (AgentTranscriptUISnapshot) -> Void
+        ) -> AnyCancellable {
+            if emitCurrent {
+                return snapshotUpdatesForTesting.prepend(snapshot).sink(receiveValue: observer)
+            }
+            return snapshotUpdatesForTesting.sink(receiveValue: observer)
+        }
+    #endif
 
     struct DisclosureKey: Hashable {
         let workspaceID: UUID?
@@ -155,7 +189,7 @@ final class AgentTranscriptUIStore: ObservableObject {
     }
 
     /// Only user-operated disclosures are recorded; reading a row does not populate this map.
-    private var disclosureChoices: [UUID: [DisclosureKey: Bool]] = [:]
+    @ObservationIgnored private var disclosureChoices: [UUID: [DisclosureKey: Bool]] = [:]
 
     func disclosureChoice(for key: DisclosureKey) -> Bool? {
         guard let tabID = key.tabID else { return nil }

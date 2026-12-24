@@ -1,3 +1,4 @@
+import Observation
 import RepoPromptDesignSystem
 import SwiftUI
 
@@ -12,9 +13,10 @@ struct AgentTranscriptScrollViewState {
 /// so toggling near-bottom / follow attachment during scrolling never invalidates the
 /// transcript `ScrollView` or `LazyVStack`.
 @MainActor
-final class AgentTranscriptScrollOverlayButtonStore: ObservableObject {
-    @Published private(set) var showScrollToBottom = false
-    @Published private(set) var showStressForceDetach = false
+@Observable
+final class AgentTranscriptScrollOverlayButtonStore {
+    private(set) var showScrollToBottom = false
+    private(set) var showStressForceDetach = false
 
     func update(showScrollToBottom: Bool, showStressForceDetach: Bool) {
         if self.showScrollToBottom != showScrollToBottom {
@@ -67,7 +69,7 @@ final class AgentTranscriptScrollEngine: ObservableObject {
     var pinnedMaintenance = PinnedMaintenanceState()
     var smoothSend = SmoothSendEnvelopeState()
     var rehydrate = RehydrateRestoreState()
-    var restoreLayout = AgentModeChatDetailView.BottomReveal.RestoreLayout()
+    var revealLayout = AgentModeChatDetailView.BottomReveal.RevealLayout()
     var detachedRebase = DetachedRebaseCaptureState()
     var userScroll = UserScrollInteractionState()
     var bottomScrollOutcome = BottomScrollOutcomeState()
@@ -256,6 +258,17 @@ struct BottomScrollOutcomeState {
     var lastLayoutMutationAt: Date?
     var generationToken: UInt64 = 0
     var deferredResolveTask: Task<Void, Never>?
+
+    func generation(for tabID: UUID?, source: AgentTranscriptBottomScrollOutcomeSource?) -> UInt64? {
+        guard let pendingOutcome, pendingOutcome.tabID == tabID, pendingOutcome.source == source else { return nil }
+        return generationToken
+    }
+
+    func shouldCancelRevealOutcome(generation: UInt64?, invalidated: Bool) -> Bool {
+        guard let pendingOutcome, generation == generationToken else { return false }
+        // A replacement request can reuse an unexecuted outcome for the same source.
+        return invalidated || pendingOutcome.didExecute
+    }
 
     mutating func prepareForNewPendingOutcome() {
         generationToken &+= 1

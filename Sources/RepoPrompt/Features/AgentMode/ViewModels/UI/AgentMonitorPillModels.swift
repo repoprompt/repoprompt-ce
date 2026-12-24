@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -1583,26 +1584,34 @@ struct AgentMonitorOverseerEnableState: Equatable {
 
 /// Presentation only: readiness and explicit retry re-resolve unchanged input; Add still authorizes.
 @MainActor
-final class AgentMonitorSessionIDEditor: ObservableObject {
-    @Published var identifierText = ""
-    @Published var preview: AgentMonitorResolvedPreview?
-    @Published var validationMessage: String?
-    private var resolve: ((String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>)?
-    private var readinessSubscription: AnyCancellable?
+@Observable
+final class AgentMonitorSessionIDEditor {
+    var identifierText = ""
+    var preview: AgentMonitorResolvedPreview?
+    var validationMessage: String?
+    @ObservationIgnored private var resolve: ((String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>)?
+    @ObservationIgnored private var readinessSubscription: AnyCancellable?
 
-    init(readinessChanges: AnyPublisher<Void, Never>) {
-        readinessSubscription = readinessChanges.receive(on: DispatchQueue.main).sink { [weak self] in
-            MainActor.assumeIsolated { self?.refresh() }
+    /// SwiftUI may create temporary editors. Only a bound popover should listen for readiness.
+    func bind(_ resolve: @escaping (String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>) {
+        self.resolve = resolve
+        if readinessSubscription == nil {
+            readinessSubscription = NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refresh() }
+                }
         }
+        refresh()
+    }
+
+    func unbind() {
+        readinessSubscription = nil
+        resolve = nil
     }
 
     func updateIdentifier(_ text: String) {
         identifierText = text
-        refresh()
-    }
-
-    func refresh(using resolve: @escaping (String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>) {
-        self.resolve = resolve
         refresh()
     }
 

@@ -60,7 +60,7 @@ private enum AgentSessionTranscriptPresentation {
 }
 
 private struct AgentRunningSessionTranscriptView: View {
-    @ObservedObject var transcript: AgentRunningSessionTranscript
+    let transcript: AgentRunningSessionTranscript
     let windowID: Int
     @Environment(\.dismiss) private var dismiss
 
@@ -134,7 +134,7 @@ private struct AgentSharedSessionStatusBadge: View {
 }
 
 private struct AgentSessionTranscriptRows: View {
-    @ObservedObject var transcript: AgentRunningSessionTranscript
+    let transcript: AgentRunningSessionTranscript
     let windowID: Int
     let projection: AgentWindowSessionProjection?
 
@@ -311,7 +311,7 @@ private struct AgentSharedSessionPendingInteractionView: View {
 /// arrive here. The existing owner handles every submission, stop, and approval.
 struct AgentSharedSessionView: View {
     let projection: AgentWindowSessionProjection
-    @ObservedObject var transcript: AgentRunningSessionTranscript
+    let transcript: AgentRunningSessionTranscript
     let windowID: Int
     let draft: AgentWindowSessionDraft
 
@@ -406,7 +406,7 @@ struct AgentSharedSessionView: View {
 /// the shared transcript stack.
 private struct AgentSharedSessionComposerBar: View {
     let projection: AgentWindowSessionProjection
-    @ObservedObject var draft: AgentWindowSessionDraft
+    @Bindable var draft: AgentWindowSessionDraft
     let turn: AgentSharedTurnTarget?
     let canSend: Bool
     let isActive: Bool

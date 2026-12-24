@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -95,7 +96,7 @@ final class AgentWindowSessionProjection: Identifiable {
             // Resolve again for every action. This observation only invalidates presentation.
             routeObservation = changes.map { [weak self] in self?.hasInteractiveRoute == true }
                 .removeDuplicates()
-                .sink { [weak self] _ in self?.transcript.objectWillChange.send() }
+                .sink { [weak self] _ in self?.transcript.noteInteractiveRouteChanged() }
         }
         transcript.onSnapshotUpdated = { [weak self] snapshot in
             self?.handleSnapshotUpdated(snapshot)
@@ -144,7 +145,8 @@ final class AgentWindowSessionProjection: Identifiable {
     }
 
     var hasInteractiveRoute: Bool {
-        currentWriter != nil && destination?.ui.sharedSession.resolveActions?(identity, tabID) != nil
+        _ = transcript.interactiveRouteRevision
+        return currentWriter != nil && destination?.ui.sharedSession.resolveActions?(identity, tabID) != nil
     }
 
     private var resolvedActions: AgentWindowSessionActions? {
@@ -468,14 +470,16 @@ final class AgentWindowSessionProjection: Identifiable {
 }
 
 @MainActor
-final class AgentWindowSessionDraft: ObservableObject {
-    @Published var text = ""
+@Observable
+final class AgentWindowSessionDraft {
+    var text = ""
 }
 
 @MainActor
-final class AgentWindowSessionStore: ObservableObject {
-    var resolveActions: AgentWindowSessionActions.Resolver?
-    var carrierChanges: AnyPublisher<Void, Never>?
+@Observable
+final class AgentWindowSessionStore {
+    @ObservationIgnored var resolveActions: AgentWindowSessionActions.Resolver?
+    @ObservationIgnored var carrierChanges: AnyPublisher<Void, Never>?
     /// The window owns the text across host changes. It never carries an action or a writer identity.
     private struct DraftKey: Hashable {
         let workspaceID: UUID
@@ -483,7 +487,7 @@ final class AgentWindowSessionStore: ObservableObject {
         let sessionID: UUID
     }
 
-    private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
+    @ObservationIgnored private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
 
     func draft(workspaceID: UUID, tabID: UUID, sessionID: UUID) -> AgentWindowSessionDraft {
         let key = DraftKey(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
@@ -515,10 +519,10 @@ final class AgentWindowSessionStore: ObservableObject {
         }
     }
 
-    @Published private(set) var current: AgentWindowSessionProjection?
-    @Published private(set) var unavailableTabID: UUID?
-    private var claimObservation: AnyCancellable?
-    private var claimWriterObservation: AgentRuntimeSubscription?
+    private(set) var current: AgentWindowSessionProjection?
+    private(set) var unavailableTabID: UUID?
+    @ObservationIgnored private var claimObservation: AnyCancellable?
+    @ObservationIgnored private var claimWriterObservation: AgentRuntimeSubscription?
 
     func detach() {
         claimObservation = nil

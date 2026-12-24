@@ -20,8 +20,8 @@ struct AgentModeView: View {
     let promptManager: PromptViewModel
     private let workspaceManager: WorkspaceManagerViewModel
 
-    @ObservedObject private var sharedSession: AgentWindowSessionStore
-    @StateObject private var navigationController: AgentModeNavigationController
+    private let sharedSession: AgentWindowSessionStore
+    @State private var navigationController: AgentModeNavigationController
     private let rootsSidebarStore: AgentWorkspaceRootsSidebarStore
     @State private var currentTabID: UUID?
     @State private var activeWorkspaceID: UUID?
@@ -38,8 +38,8 @@ struct AgentModeView: View {
         self.promptManager = promptManager
         workspaceManager = windowState.workspaceManager
 
-        _sharedSession = ObservedObject(wrappedValue: agentModeVM.ui.sharedSession)
-        _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
+        sharedSession = agentModeVM.ui.sharedSession
+        _navigationController = State(initialValue: AgentModeNavigationController())
         _currentTabID = State(initialValue: promptManager.activeComposeTabID)
         _activeWorkspaceID = State(initialValue: windowState.workspaceManager.activeWorkspace?.id)
         rootsSidebarStore = agentModeVM.ui.rootsSidebarStore {
@@ -101,6 +101,7 @@ struct AgentModeView: View {
     }
 
     private var content: some View {
+        @Bindable var navigationController = navigationController
         let sidebarMinWidth = AgentSidebarSizing.minWidth(for: fontPreset)
         let sidebarMaxWidth = AgentSidebarSizing.resolvedMaxWidth(for: containerWidthBucket, preset: fontPreset)
         let sidebarIdealWidth = AgentSidebarSizing.resolvedIdealWidth(for: containerWidthBucket, preset: fontPreset)
@@ -265,7 +266,7 @@ struct AgentModeView: View {
 
 struct AgentModeChatDetailView: View {
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var transcriptUI: AgentTranscriptUIStore
+    let transcriptUI: AgentTranscriptUIStore
     let runInteractionUI: AgentRunInteractionUIStore
     let statusPillsUI: AgentStatusPillsUIStore
     let openContextDrawerFiles: () -> Void
@@ -710,7 +711,7 @@ struct AgentModeChatDetailView: View {
             codexManagedLoginAction: CodexManagedLoginAction
         ) {
             self.agentModeVM = agentModeVM
-            _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
+            self.transcriptUI = transcriptUI
             self.runInteractionUI = runInteractionUI
             self.statusPillsUI = statusPillsUI
             self.openContextDrawerFiles = openContextDrawerFiles
@@ -745,7 +746,7 @@ struct AgentModeChatDetailView: View {
             codexManagedLoginAction: CodexManagedLoginAction
         ) {
             self.agentModeVM = agentModeVM
-            _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
+            self.transcriptUI = transcriptUI
             self.runInteractionUI = runInteractionUI
             self.statusPillsUI = statusPillsUI
             self.openContextDrawerFiles = openContextDrawerFiles

@@ -1707,7 +1707,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         }
         defer { observation.cancel() }
         var paneOwners: [AgentTranscriptPaneTarget.Owner] = []
-        let paneObservation = viewModel.ui.transcript.$snapshot.sink { paneOwners.append($0.paneTarget.owner) }
+        let paneObservation = viewModel.ui.transcript.paneTargetChanges.sink { paneOwners.append($0.owner) }
         defer { paneObservation.cancel() }
         var atQueued: (pending: Bool, number: Int?, displayed: String, label: String)?
         let token = window.workspaceManager.addWorkspaceDidSwitchListener(label: "issue1112QueuedProbe") { workspace in

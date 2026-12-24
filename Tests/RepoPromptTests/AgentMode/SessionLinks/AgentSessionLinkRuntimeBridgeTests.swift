@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -184,11 +185,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     /// The popover uses this editor and the bridge's payload-free readiness publisher.
     private func makeSessionIDEditor(_ fixture: Fixture) -> AgentMonitorSessionIDEditor {
-        let editor = AgentMonitorSessionIDEditor(
-            readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
-                .map { _ in () }.eraseToAnyPublisher()
-        )
-        editor.refresh { raw in
+        let editor = AgentMonitorSessionIDEditor()
+        editor.bind { raw in
             fixture.bridge.resolvePreview(
                 observerSessionID: fixture.observer.sessionID,
                 rawTargetSessionID: raw,
@@ -200,16 +198,20 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     private func refreshSessionIDEditorForReadiness(_ fixture: Fixture, editor: AgentMonitorSessionIDEditor) async {
         let refreshed = expectation(description: "Readiness refreshes the editor")
-        let subscription = editor.$validationMessage.dropFirst().sink { _ in refreshed.fulfill() }
+        withObservationTracking {
+            _ = editor.validationMessage
+        } onChange: {
+            DispatchQueue.main.async { refreshed.fulfill() }
+        }
         fixture.bridge.noteCandidateReadinessChanged()
         await fulfillment(of: [refreshed], timeout: 2)
-        withExtendedLifetime(subscription) {}
     }
 
     func testSessionIDEditorRecoversUnchangedInputWhenTargetBecomesReady() async {
         let fixture = makeFixture()
         fixture.host.candidates = [fixture.observer]
         let editor = makeSessionIDEditor(fixture)
+        defer { editor.unbind() }
         let raw = fixture.target.sessionID.uuidString
         editor.updateIdentifier(raw)
         XCTAssertNil(editor.preview)
