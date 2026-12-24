@@ -20,4 +20,4 @@ Oracle: For difficult planning, use `mcp__RepoPromptCE__ask_oracle` when availab
 After complex or multi-file implementation, if this session offers Oracle, request one Oracle review before finishing; repeat only if the user asks. If no Oracle model is available or the review fails, review the change yourself and say the Oracle review did not run.
 Apply verified in-scope findings; ask the user before expanding scope.
 
-Interaction: At session start, set the RepoPrompt title if `mcp__RepoPromptCE__set_status` is available. If a consequential decision needs user input, use `mcp__RepoPromptCE__ask_user`. For long jobs, use bounded waits; request only new output on follow-up.
+Interaction: If a consequential decision needs user input, use `mcp__RepoPromptCE__ask_user`. For long jobs, use bounded waits; request only new output on follow-up.

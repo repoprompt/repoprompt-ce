@@ -152,7 +152,33 @@ import XCTest
             }
         }
 
+        func testStartupInstructionsLeaveNamingToTheLiveTab() {
+            XCTAssertFalse(AgentModePrompts.codexNativeDeveloperNote().contains("set_status"))
+            for provider in [AgentProviderKind.claudeCode, .codexExec, .openCode, .antigravity] {
+                for role: AgentModelCatalog.TaskLabelKind? in [nil, .engineer, .explore] {
+                    XCTAssertFalse(SystemPromptService.agentModePrompt(agentKind: provider, taskLabelKind: role).contains("set_status"))
+                }
+            }
+        }
+
+        func testNamingCueKeepsSlashCommandFirstAndSupplementLast() {
+            let cue = AgentSessionLinkPromptComposer.tabNamingCue(forDefaultTitle: " New \n session ")
+            XCTAssertEqual(cue, "Give tab “New session” a short task title with `set_status(session_name)`.")
+            XCTAssertEqual(
+                AgentSessionLinkPromptComposer.decorated("/init", tabNamingCue: cue, fragment: "supplement"),
+                "/init\n\n\(cue)\n\nsupplement"
+            )
+            XCTAssertEqual(AgentSessionLinkPromptComposer.decorated("/init", tabNamingCue: nil, fragment: nil), "/init")
+        }
+
         func testIndependentHostSetStatusNamesDefaultTabOnceAndPreservesCustomTitles() async throws {
+            try await checkNaming(for: .claudeCode, dispatch: .claudeNativeSend(UUID()))
+            try await checkNaming(for: .codexExec, dispatch: .codexNativeSend(UUID()))
+            try await checkNaming(for: .openCode, dispatch: .acpPromptTurn(runAttemptID: UUID()))
+            try await checkNaming(for: .antigravity, dispatch: .acpPromptTurn(runAttemptID: UUID()))
+        }
+
+        private func checkNaming(for provider: AgentProviderKind, dispatch: AgentSessionLinkPromptDispatchID) async throws {
             try await MCPSharedServerTestLease.shared.withLease { _ in
                 try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
                 let manager = ServerNetworkManager.shared
@@ -179,6 +205,7 @@ import XCTest
 
                 @MainActor
                 func cleanup() async {
+                    await manager.debugSetReturnedCatalogToolsForTesting(nil)
                     for endpoint in endpoints {
                         endpoint.client.close()
                         await endpoint.connectionManager.stop()
@@ -215,7 +242,7 @@ import XCTest
                             workspaceID: workspace.id,
                             composeTabID: tab.id,
                             name: tab.name,
-                            agentKind: AgentProviderKind.claudeCode.rawValue
+                            agentKind: provider.rawValue
                         )
                         _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
                     }
@@ -255,7 +282,7 @@ import XCTest
                             ttl: 60,
                             tabID: session.tabID,
                             runID: runID,
-                            additionalTools: MCPDomainToolCatalog.toolNames(for: MCPClientToolPolicyCatalog.agentModeNativeGrantedCapabilities),
+                            additionalTools: AgentModeMCPPolicyInstaller.additionalTools(for: provider),
                             purpose: .agentModeRun,
                             taskLabelKind: .engineer,
                             allowsAgentExternalControlTools: false,
@@ -274,8 +301,50 @@ import XCTest
                         return endpoint
                     }
 
+                    let links = try XCTUnwrap(host.scope.linkExecution)
+                    let input = AgentMessage(systemPrompt: "system", userMessage: "Investigate logs", resumeSessionID: "thread")
+                    let proof = await links.agentSessionLinkProveProviderInput(for: defaultSession, claim: nil)
+                    @MainActor
+                    func outbound(_ session: AgentTabSession, _ id: AgentSessionLinkPromptDispatchID) -> AgentMessage {
+                        links.agentSessionLinkHandoffProviderInput(for: session, dispatchID: id, claim: nil, proof: proof).message(input)
+                    }
+                    XCTAssertEqual(defaultSession.selectedAgent, provider)
+                    XCTAssertEqual(outbound(defaultSession, dispatch), input, "No catalog yet")
                     let defaultEndpoint = try await connectAgent(for: defaultSession, label: "default-tab-agent")
                     let customEndpoint = try await connectAgent(for: customSession, label: "custom-tab-agent")
+                    let observer = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: defaultTab.id))
+                    try await AsyncTestWait.waitUntil("\(provider) returned its tool list") {
+                        links.agentSessionLinkRunCatalogProjectionByEndpoint[observer]?.returnedCatalog?[MCPWindowToolName.setStatus] != nil
+                    }
+                    var expected = input
+                    expected.userMessage = input.userMessage + "\n\nGive tab “T103” a short task title with `set_status(session_name)`."
+                    XCTAssertEqual(outbound(defaultSession, dispatch), expected, "\(provider)")
+                    XCTAssertEqual(outbound(defaultSession, .autoWake(wakeID: UUID())), input)
+                    XCTAssertEqual(outbound(defaultSession, .waitingContinuation(waitID: UUID())), input)
+                    XCTAssertEqual(outbound(customSession, dispatch), input)
+                    // Periodic wakes reach the provider with an ordinary transport ID.
+                    defaultSession.oversight.pendingAutoWake = .init(
+                        wakeID: UUID(), observerEndpoint: observer, queueEpoch: nil, queueRevision: 0,
+                        wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                        physicalOutcome: .notAttempted, phase: .dispatching, task: nil
+                    )
+                    XCTAssertEqual(outbound(defaultSession, dispatch), input)
+                    defaultSession.oversight.pendingAutoWake = nil
+
+                    if provider == .openCode {
+                        await manager.debugSetReturnedCatalogToolsForTesting { tools, _ in tools.filter { $0.name != MCPWindowToolName.setStatus } }
+                        _ = try await Self.listTools(from: defaultEndpoint)
+                        try await AsyncTestWait.waitUntil("OpenCode catalog withdrew set_status") {
+                            guard let tools = links.agentSessionLinkRunCatalogProjectionByEndpoint[observer]?.returnedCatalog else { return false }
+                            return tools[MCPWindowToolName.setStatus] == nil
+                        }
+                        XCTAssertEqual(outbound(defaultSession, dispatch), input)
+                        await manager.debugSetReturnedCatalogToolsForTesting(nil)
+                        _ = try await Self.listTools(from: defaultEndpoint)
+                        try await AsyncTestWait.waitUntil("OpenCode catalog restored set_status") {
+                            outbound(defaultSession, dispatch) == expected
+                        }
+                    }
 
                     // 1. Blank session_name does not modify default title.
                     let blankReply = try await Self.callSetStatus(on: defaultEndpoint, arguments: ["session_name": "   "])
@@ -294,6 +363,7 @@ import XCTest
                     XCTAssertEqual(firstReply["session_name"] as? String, "Fix independent host naming")
                     let nameAfterFirst = try await Self.canonicalTabName(tabID: defaultTab.id, in: workspace.id, authority: authority)
                     XCTAssertEqual(nameAfterFirst, "Fix independent host naming")
+                    XCTAssertEqual(outbound(defaultSession, dispatch), input, "A renamed tab adds zero bytes")
                     let defaultLinkEndpoint = try XCTUnwrap(
                         host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: defaultTab.id)
                     )

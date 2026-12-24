@@ -57,8 +57,15 @@ package struct AgentSessionLinkPromptDispatchID: Hashable, CustomStringConvertib
 
     // MARK: Waiting-instruction continuation
 
+    private static let waitingContinuationFamily = "waiting.continuation"
+
     package static func waitingContinuation(waitID: UUID) -> Self {
-        .init("waiting.continuation", waitID.uuidString)
+        .init(waitingContinuationFamily, waitID.uuidString)
+    }
+
+    /// Whether the input returns as an instruction tool result instead of a provider prompt.
+    package var isWaitingContinuation: Bool {
+        rawValue.hasPrefix("\(Self.waitingContinuationFamily):")
     }
 
     // MARK: Auto-wake
