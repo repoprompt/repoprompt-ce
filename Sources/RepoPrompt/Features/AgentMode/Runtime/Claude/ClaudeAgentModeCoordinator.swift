@@ -519,12 +519,12 @@ final class ClaudeAgentModeCoordinator {
         if let id = status.sessionID, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updateProviderSessionIDIfNeeded(id, for: session)
         }
-        if let controller = session.claudeController, status.supportsCooperativeSteering {
-            session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
-        } else {
-            session.claudeCooperativeSteeringControllerID = nil
-        }
+        session.claudeCooperativeSteeringControllerID = status.supportsCooperativeSteering
+            ? session.claudeController.map { ObjectIdentifier($0 as AnyObject) } : nil
         session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
+        if session.selectedAgent == .claudeCode, let modelsJSON = status.initializeResponse?.modelsJSON {
+            ClaudeDiscoveredModelStore.current.accept(modelsJSON: modelsJSON)
+        }
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
         return ClaudeContextUsageEstimator.reconcileContextWindow(session: session, createsUsage: true)
     }

@@ -129,7 +129,9 @@ enum AgentMCPSelectionResolver {
 
         // Codex is intentionally permissive for dynamic/stale model IDs
         if agent != .codexExec {
-            guard AgentModelCatalog.isValid(rawModel: parsed.modelRaw, for: agent, availability: availability) else {
+            guard AgentModelCatalog.isValid(rawModel: parsed.modelRaw, for: agent, availability: availability),
+                  !ClaudeCompatibleModelCatalogAdapter.isUnlistedNativeModel(parsed.modelRaw, for: agent)
+            else {
                 throw MCPError.invalidParams(
                     "Model '\(parsed.modelRaw)' is not valid for agent '\(parsed.agentRaw)'. Use agent_manage op=list_agents."
                 )

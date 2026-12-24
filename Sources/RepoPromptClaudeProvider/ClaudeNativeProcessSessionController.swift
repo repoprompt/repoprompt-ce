@@ -1035,7 +1035,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             recordObservedSessionID(returnedSessionID)
         }
 
-        let snapshot = Self.parseInitializeResponseSnapshot(from: initializeResult)
+        let snapshot = Self.parseInitializeResponseSnapshot(from: initializeResult, variant: config.runtimeVariant)
         initializeResponseSnapshot = snapshot
 
         if config.enableDebugLogging {
@@ -2294,8 +2294,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
     /// Best-effort parser for the initialize control response.
     /// Malformed entries are skipped; missing fields become nil/empty.
+    /// Compatible backends run the same CLI, so the model list it reports does not describe what they serve.
     package static func parseInitializeResponseSnapshot(
-        from response: [String: Any]
+        from response: [String: Any],
+        variant: ClaudeCodeRuntimeVariant = .standard
     ) -> RuntimeInitStatus.InitializeResponseSnapshot {
         let commands: [RuntimeInitStatus.InitializeResponseSnapshot.Command] = if let rawCommands = response["commands"] as? [[String: Any]] {
             rawCommands.compactMap { cmd in
@@ -2344,7 +2346,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             availableOutputStyles: (response["available_output_styles"] as? [String]) ?? [],
             account: account,
             pid: response["pid"] as? Int,
-            modelsJSON: Self.canonicalJSONString(from: response["models"]),
+            modelsJSON: variant == .standard ? Self.canonicalJSONString(from: response["models"]) : nil,
             fastModeStateJSON: Self.canonicalJSONString(from: response["fast_mode_state"])
         )
     }

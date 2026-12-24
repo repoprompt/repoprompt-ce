@@ -100,6 +100,19 @@ final class ClaudeCodeProviderOwnerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: leasedURL.path))
     }
 
+    func testOnlyNativeClaudeReportsItsModelList() {
+        let response: [String: Any] = ["models": [["value": "claude-opus-5-7", "displayName": "Opus 5.7"]], "pid": 42]
+        for variant in [ClaudeCodeRuntimeVariant.glm, .kimi, .customCompatible] {
+            let snapshot = ClaudeNativeProcessSessionController.parseInitializeResponseSnapshot(from: response, variant: variant)
+            XCTAssertNil(snapshot.modelsJSON, variant.rawValue)
+            XCTAssertEqual(snapshot.pid, 42, "Only the model list is withheld")
+        }
+        XCTAssertEqual(
+            ClaudeNativeProcessSessionController.parseInitializeResponseSnapshot(from: response, variant: .standard).modelsJSON,
+            #"[{"displayName":"Opus 5.7","value":"claude-opus-5-7"}]"#
+        )
+    }
+
     func testClaudeStreamJSONEncodesTransientImages() throws {
         let line = try ClaudeCodeProvider.makeStreamJSONInput(
             prompt: "Inspect",

@@ -189,6 +189,43 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
         XCTAssertTrue(AgentModel.modelsForAgent(.claudeCode).contains(.claudeOpus55))
     }
 
+    func testClaudeCodeCatalogExposesOpus56BetweenOpusLatestAndOpus55() {
+        let availability = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: true,
+            codexAvailable: false,
+            openCodeAvailable: false
+        )
+        let options = AgentModelCatalog.options(for: .claudeCode, availability: availability)
+        var baseOrder: [String] = []
+        for option in options {
+            guard let base = ClaudeModelSpecifier(raw: option.rawValue).baseModel, !baseOrder.contains(base) else { continue }
+            baseOrder.append(base)
+        }
+        XCTAssertEqual(
+            baseOrder.filter { ["opus", "claude-opus-5-6", "claude-opus-5-5"].contains($0) },
+            ["opus", "claude-opus-5-6", "claude-opus-5-5"]
+        )
+
+        let opus56Options = options.filter { $0.rawValue.hasPrefix("claude-opus-5-6:") }
+        XCTAssertEqual(
+            opus56Options.map(\.rawValue),
+            ["low", "medium", "high", "xhigh", "max"].map { "claude-opus-5-6:\($0)" }
+        )
+        XCTAssertEqual(opus56Options.first?.displayName, "Opus 5.6 Low")
+        for option in opus56Options {
+            XCTAssertTrue(
+                AgentModelCatalog.isValid(rawModel: option.rawValue, for: .claudeCode, availability: availability),
+                option.rawValue
+            )
+            XCTAssertEqual(
+                AgentModel.resolvedModel(forRaw: option.rawValue, agentKind: .claudeCode),
+                .claudeOpus56,
+                option.rawValue
+            )
+        }
+        XCTAssertEqual(AgentModel.claudeOpus56.contextWindowTokens, 1_000_000)
+    }
+
     func testClaudeCodeCatalogExposesSonnet55AndRestrictedMythos51() {
         let availability = AgentModelCatalog.AvailabilityContext.current
         for raw in ["claude-sonnet-5-5:xhigh", "claude-sonnet-5-5:max", "claude-mythos-5-1:high"] {
