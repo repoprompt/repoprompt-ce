@@ -172,18 +172,18 @@ extension GlobalSettingsStore: WorkspaceOverlaySettingsManaging, ContextBuilderS
 /// Changes are stored in the overlay by default and can be explicitly committed
 /// to the global store to become workspace defaults.
 @MainActor
-final class WindowSettingsManager: ObservableObject, WorkspaceOverlaySettingsManaging, ContextBuilderSettingsProviding, PromptPackagingSettingsManaging, OracleAndPlanningSettingsManaging, AgentModelsSettingsManaging {
+final class WindowSettingsManager: WorkspaceOverlaySettingsManaging, ContextBuilderSettingsProviding, PromptPackagingSettingsManaging, OracleAndPlanningSettingsManaging, AgentModelsSettingsManaging {
     let windowID: Int
     private let store: GlobalSettingsStore
 
-    /// Exposes the backing store so window view models can observe its `objectWillChange`.
+    /// Exposes the backing store so window view models can observe its changes.
     var globalSettingsStore: GlobalSettingsStore {
         store
     }
 
     // Overlay per workspace for THIS WINDOW ONLY
-    @Published private var copyOverlays: [UUID: CopyGlobalSettings] = [:]
-    @Published private var chatOverlays: [UUID: ChatGlobalSettings] = [:]
+    private var copyOverlays: [UUID: CopyGlobalSettings] = [:]
+    private var chatOverlays: [UUID: ChatGlobalSettings] = [:]
 
     // Policy: off by default to ensure isolation. Can be surfaced in Settings UI.
     @AppStorage("autoPersistWindowSettings") private var autoPersistWindowSettings: Bool = false

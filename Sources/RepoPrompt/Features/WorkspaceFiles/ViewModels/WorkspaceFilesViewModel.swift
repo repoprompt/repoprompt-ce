@@ -197,7 +197,6 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     // Cache expanded folder paths to avoid recursive traversal
     var expandedFolderPaths: Set<String> = []
-    var expansionSubscriptions: [UUID: AnyCancellable] = [:]
     var isApplyingExpansionState = false
 
     // No longer using ExpansionManager - expansion state is stored directly in FolderViewModel

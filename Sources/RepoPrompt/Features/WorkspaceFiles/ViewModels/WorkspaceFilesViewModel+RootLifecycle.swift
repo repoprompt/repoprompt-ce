@@ -52,18 +52,18 @@ extension WorkspaceFilesViewModel {
         visitedFolderIDs: inout Set<UUID>
     ) {
         guard visitedFolderIDs.insert(folder.id).inserted else { return }
-        if expansionSubscriptions[folder.id] == nil {
+        if folder.onExpandedChanged == nil {
             if folder.isExpanded {
                 expandedFolderPaths.insert(folder.standardizedFullPath)
             }
-            expansionSubscriptions[folder.id] = folder.$isExpanded.sink { [weak self, weak folder] expanded in
-                guard let self, let folder else { return }
+            folder.onExpandedChanged = { [weak self] changedFolder, expanded in
+                guard let self else { return }
                 if expanded {
-                    let inserted = expandedFolderPaths.insert(folder.standardizedFullPath).inserted
+                    let inserted = expandedFolderPaths.insert(changedFolder.standardizedFullPath).inserted
                     if inserted, !isApplyingExpansionState {
                         workspaceManager?.markWorkspaceDirty()
                     }
-                } else if expandedFolderPaths.remove(folder.standardizedFullPath) != nil {
+                } else if expandedFolderPaths.remove(changedFolder.standardizedFullPath) != nil {
                     if !isApplyingExpansionState {
                         workspaceManager?.markWorkspaceDirty()
                     }
@@ -87,9 +87,6 @@ extension WorkspaceFilesViewModel {
     func adoptCanonicalFolderIDForStoreCorrelation(_ folder: FolderViewModel, canonicalID: UUID) {
         let oldID = folder.id
         guard oldID != canonicalID else { return }
-        if let subscription = expansionSubscriptions.removeValue(forKey: oldID) {
-            subscription.cancel()
-        }
         let pendingChildren = pendingChildInserts.removeValue(forKey: oldID)
         let pendingParent = pendingInsertParents.removeValue(forKey: oldID)
         folder.adoptCanonicalIDForStoreCorrelation(canonicalID)
@@ -108,8 +105,7 @@ extension WorkspaceFilesViewModel {
         visitedFolderIDs: inout Set<UUID>
     ) {
         guard visitedFolderIDs.insert(folder.id).inserted else { return }
-        expansionSubscriptions[folder.id]?.cancel()
-        expansionSubscriptions.removeValue(forKey: folder.id)
+        folder.onExpandedChanged = nil
         expandedFolderPaths.remove(folder.standardizedFullPath)
         for child in folder.children {
             if case let .folder(subFolder) = child {

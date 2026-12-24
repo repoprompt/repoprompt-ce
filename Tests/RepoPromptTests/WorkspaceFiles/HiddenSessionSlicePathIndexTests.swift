@@ -261,6 +261,51 @@ final class RemovedFolderIndexRebuildTests: XCTestCase {
         XCTAssertLessThan(elapsed, 0.25)
     }
 
+    func testFolderExpansionTrackingUpdatesExpandedPathsAndUnregistersCleanly() {
+        let viewModel = WorkspaceFilesViewModel()
+        let rootPath = "/workspace/project"
+        let root = FolderViewModel(
+            folder: Folder(name: "project", path: rootPath, modificationDate: .distantPast),
+            rootPath: rootPath,
+            isExpanded: true
+        )
+        let childPath = "/workspace/project/Sources"
+        let child = FolderViewModel(
+            folder: Folder(name: "Sources", path: childPath, modificationDate: .distantPast),
+            rootPath: rootPath,
+            hierarchyLevel: 1,
+            isExpanded: false
+        )
+        root.addSubfolder(child)
+
+        viewModel.registerExpansionTracking(for: root)
+        XCTAssertTrue(viewModel.expandedFolderPaths.contains(root.standardizedFullPath))
+        XCTAssertFalse(viewModel.expandedFolderPaths.contains(child.standardizedFullPath))
+
+        child.isExpanded = true
+        XCTAssertTrue(viewModel.expandedFolderPaths.contains(child.standardizedFullPath))
+
+        let canonicalChildID = UUID()
+        viewModel.adoptCanonicalFolderIDForStoreCorrelation(child, canonicalID: canonicalChildID)
+        XCTAssertEqual(child.id, canonicalChildID)
+
+        child.isExpanded = false
+        XCTAssertFalse(viewModel.expandedFolderPaths.contains(child.standardizedFullPath))
+
+        child.isExpanded = true
+        XCTAssertTrue(viewModel.expandedFolderPaths.contains(child.standardizedFullPath))
+
+        viewModel.unregisterExpansionTracking(for: root)
+        XCTAssertFalse(viewModel.expandedFolderPaths.contains(root.standardizedFullPath))
+        XCTAssertFalse(viewModel.expandedFolderPaths.contains(child.standardizedFullPath))
+        XCTAssertNil(root.onExpandedChanged)
+        XCTAssertNil(child.onExpandedChanged)
+
+        child.isExpanded = false
+        child.isExpanded = true
+        XCTAssertFalse(viewModel.expandedFolderPaths.contains(child.standardizedFullPath))
+    }
+
     private func legacyContains(_ path: String, removed: Set<String>) -> Bool {
         guard !removed.isEmpty else { return false }
         if removed.contains(path) {
