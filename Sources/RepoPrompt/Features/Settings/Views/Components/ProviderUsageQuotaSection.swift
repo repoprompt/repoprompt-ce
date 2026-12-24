@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptProviderQuota
@@ -79,10 +80,11 @@ struct ProviderUsageDiagnosticsToggle {
 
 /// User-confirmed setup only. Preparing files is not collection and cannot certify readiness.
 @MainActor
-final class ClaudeUsageSetupAction: ObservableObject {
-    @Published var script: URL?
-    @Published var error: String?
-    @Published private(set) var isOpening = false
+@Observable
+final class ClaudeUsageSetupAction {
+    var script: URL?
+    var error: String?
+    private(set) var isOpening = false
 
     var manualCommand: String? {
         script.map { "/bin/zsh '" + $0.path.replacingOccurrences(of: "'", with: "'\\''") + "'" }
@@ -133,7 +135,7 @@ struct ProviderUsageQuotaSection: View {
     @State private var showsConsent = false
     @State private var showsDetails = false
     @State private var showsSetup = false
-    @StateObject private var setup = ClaudeUsageSetupAction()
+    @State private var setup = ClaudeUsageSetupAction()
     private let store: ProviderQuotaUIStore
     private let settingsStore = GlobalSettingsStore.shared
 

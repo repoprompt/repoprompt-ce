@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import SwiftUI
@@ -23,6 +24,48 @@ final class ModelRouterSettingsNavigationTests: XCTestCase {
         XCTAssertEqual(coordinator.consumeAgentDecisionsSectionRequest(token: latest.token), .autoEffort)
         XCTAssertNil(coordinator.pendingAgentDecisionsSectionRequest)
         XCTAssertNil(coordinator.consumeAgentDecisionsSectionRequest(token: latest.token))
+    }
+
+    @MainActor
+    func testMigratedSettingsAndWorkspaceStoresIsolatePropertyObservation() {
+        final class Counter: @unchecked Sendable {
+            var count = 0
+        }
+
+        let settingsModel = SettingsWindowModel(selectedTab: .appearance)
+        var callbackTabs: [SettingsTab] = []
+        settingsModel.onSelectedTabChanged = { callbackTabs.append($0) }
+        let tabHits = Counter()
+        withObservationTracking {
+            _ = settingsModel.selectedTab
+        } onChange: {
+            tabHits.count += 1
+        }
+        settingsModel.selectedTab = .modelRouter
+        XCTAssertEqual(tabHits.count, 1)
+        XCTAssertEqual(callbackTabs, [.modelRouter])
+
+        let setupAction = ClaudeUsageSetupAction()
+        let scriptHits = Counter()
+        withObservationTracking {
+            _ = setupAction.script
+        } onChange: {
+            scriptHits.count += 1
+        }
+        setupAction.error = "Failed"
+        XCTAssertEqual(scriptHits.count, 0)
+        setupAction.script = URL(fileURLWithPath: "/tmp/setup.sh")
+        XCTAssertEqual(scriptHits.count, 1)
+
+        let accent = WorkspaceAccentModel()
+        let colorHits = Counter()
+        withObservationTracking {
+            _ = accent.state
+        } onChange: {
+            colorHits.count += 1
+        }
+        accent.update(workspaceID: UUID(), color: .teal, activation: 1, menuAction: nil)
+        XCTAssertEqual(colorHits.count, 1)
     }
 }
 

@@ -1,11 +1,21 @@
 import AppKit
 import Combine
+import Observation
 import RepoPromptDesignSystem
 import SwiftUI
 
 @MainActor
-final class SettingsWindowModel: ObservableObject {
-    @Published var selectedTab: SettingsTab
+@Observable
+final class SettingsWindowModel {
+    var selectedTab: SettingsTab {
+        didSet {
+            if selectedTab != oldValue {
+                onSelectedTabChanged?(selectedTab)
+            }
+        }
+    }
+
+    @ObservationIgnored var onSelectedTabChanged: ((SettingsTab) -> Void)?
 
     init(selectedTab: SettingsTab = .appearance) {
         self.selectedTab = selectedTab
@@ -24,7 +34,8 @@ final class SettingsWindowModel: ObservableObject {
 /// SEARCH-HELPER: Settings window, Settings NSWindow, Settings window title,
 /// Settings window autosave, modeless settings, dedicated settings window.
 @MainActor
-final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDelegate {
+@Observable
+final class SettingsWindowCoordinator: NSObject, NSWindowDelegate {
     enum AgentDecisionsSection: String, Equatable {
         case modelRouter
         case autoEffort
@@ -64,12 +75,12 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         )
     }
 
-    @Published private(set) var pendingAgentDecisionsSectionRequest: AgentDecisionsSectionRequest?
-    private var windowController: NSWindowController?
-    private var hostingController: NSHostingController<SettingsWindowRootView>?
-    private var model: SettingsWindowModel?
-    private weak var targetedWindowState: WindowState?
-    private var cancellables: Set<AnyCancellable> = []
+    private(set) var pendingAgentDecisionsSectionRequest: AgentDecisionsSectionRequest?
+    @ObservationIgnored private var windowController: NSWindowController?
+    @ObservationIgnored private var hostingController: NSHostingController<SettingsWindowRootView>?
+    @ObservationIgnored private var model: SettingsWindowModel?
+    @ObservationIgnored private weak var targetedWindowState: WindowState?
+    @ObservationIgnored private var cancellables: Set<AnyCancellable> = []
 
     override private init() {}
 
@@ -84,7 +95,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
 
         if let hostingController, let windowController {
             hostingController.rootView = rootView
-            // Directly refresh the title — the `$selectedTab` sink will also
+            // Directly refresh the title — `onSelectedTabChanged` will also
             // fire when the tab actually changes, but an explicit retarget
             // might reuse the same tab and we still want the window chrome to
             // match the freshly targeted state.
@@ -122,15 +133,14 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         // Keep the window title in sync with the active tab, mirroring the
         // macOS Settings / System Settings convention where the chrome
         // reflects the current pane.
-        model.$selectedTab
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak window] tab in
+        model.onSelectedTabChanged = { [weak self, weak window] tab in
+            DispatchQueue.main.async {
                 guard let self, let window else { return }
-                updateTitle(for: window, using: tab)
+                self.updateTitle(for: window, using: tab)
             }
-            .store(in: &cancellables)
+        }
 
-        FontScaleManager.shared.$preset
+        FontScaleManager.shared.presetChanges
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak window] preset in
@@ -259,6 +269,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         windowController?.window?.delegate = nil
         windowController = nil
         hostingController = nil
+        model?.onSelectedTabChanged = nil
         model = nil
         targetedWindowState = nil
         cancellables.removeAll()

@@ -1,8 +1,40 @@
+import Observation
 @testable import RepoPromptDesignSystem
 import XCTest
 
 @MainActor
 final class MentionOverlayControllerTests: XCTestCase {
+    func testMentionSuggestionListModelAndFontScaleManagerIsolateObservation() {
+        final class Counter: @unchecked Sendable {
+            var count = 0
+        }
+
+        let model = MentionSuggestionListModel()
+        let suggestionsHits = Counter()
+        withObservationTracking {
+            _ = model.suggestions
+        } onChange: {
+            suggestionsHits.count += 1
+        }
+        model.highlightedIndex = 2
+        XCTAssertEqual(suggestionsHits.count, 0)
+        model.suggestions = [
+            MentionSuggestion(displayName: "A.swift", relativePath: "A.swift", kind: .file)
+        ]
+        XCTAssertEqual(suggestionsHits.count, 1)
+
+        let fontScale = FontScaleManager.shared
+        let presetHits = Counter()
+        withObservationTracking {
+            _ = fontScale.preset
+        } onChange: {
+            presetHits.count += 1
+        }
+        fontScale.freeze()
+        fontScale.unfreeze()
+        XCTAssertEqual(presetHits.count, 0)
+    }
+
     func testVisibleRowLimitDefaultsToFiveAndNormalizesInvalidValues() {
         let overlay = MentionOverlayController()
 

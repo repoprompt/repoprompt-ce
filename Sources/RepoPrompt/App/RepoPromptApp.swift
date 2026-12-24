@@ -235,11 +235,10 @@ private struct CloseWindowCommands: Commands {
 }
 
 private struct CommandCenterSceneRootView: View {
-    @ObservedObject var fontScale: FontScaleManager
+    let fontScale: FontScaleManager
 
     var body: some View {
         CommandCenterRootView()
-            .environmentObject(fontScale)
             .environment(\.repoPromptFontScalePreset, fontScale.preset)
             .environment(\.font, fontScale.preset.font)
             .handlesExternalEvents(preferring: [], allowing: [])

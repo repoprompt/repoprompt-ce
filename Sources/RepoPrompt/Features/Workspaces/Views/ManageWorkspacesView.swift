@@ -4,7 +4,7 @@ import SwiftUI
 
 struct ManageWorkspacesView: View {
     @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
-    @StateObject private var windowRegistry = WorkspaceWindowRegistryState()
+    @State private var windowRegistry = WorkspaceWindowRegistryState()
 
     /// Whether this sheet/view is currently visible
     @Binding var isPresented: Bool
@@ -171,7 +171,8 @@ struct ManageWorkspacesView: View {
     }
 
     private var autoRestoreToggle: some View {
-        HStack(spacing: 8) {
+        @Bindable var windowRegistry = windowRegistry
+        return HStack(spacing: 8) {
             Text("On launch:")
                 .foregroundColor(.secondary)
             Picker("On launch", selection: $windowRegistry.startupRestorePolicy) {

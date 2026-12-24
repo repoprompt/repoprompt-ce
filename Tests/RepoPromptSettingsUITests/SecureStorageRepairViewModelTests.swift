@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 @testable import RepoPromptSecureStorage
 @testable import RepoPromptSettingsUI
 import XCTest
@@ -27,6 +28,28 @@ final class SecureStorageRepairViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.records.map(\.state), [.absent])
         XCTAssertEqual(legacy.getCount, 1)
         XCTAssertEqual(target.getCount, 0)
+    }
+
+    func testActiveAccountUpdatesDoNotInvalidateRecordsObservation() async {
+        final class Counter: @unchecked Sendable {
+            var count = 0
+        }
+
+        let service = SecureStorageRepairService(
+            accounts: [.anthropicAPI],
+            legacyStore: CountingSecureStorageBackend(),
+            targetStore: CountingSecureStorageBackend()
+        )
+        let viewModel = SecureStorageRepairViewModel(service: service)
+        let activeAccountHits = Counter()
+        withObservationTracking {
+            _ = viewModel.activeAccount
+        } onChange: {
+            activeAccountHits.count += 1
+        }
+
+        await viewModel.scan()
+        XCTAssertEqual(activeAccountHits.count, 0)
     }
 }
 

@@ -1,4 +1,6 @@
+import Combine
 import Foundation
+import Observation
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -8,31 +10,38 @@ import SwiftUI
 /// - Publishes changes so SwiftUI views can update without each view
 ///   individually observing UserDefaults (avoids layout feedback loops).
 @MainActor
-package final class FontScaleManager: ObservableObject {
+@Observable
+package final class FontScaleManager {
     package static let shared = FontScaleManager()
 
     /// Current preset used for UI scaling.
-    @Published package private(set) var preset: FontScalePreset
+    package private(set) var preset: FontScalePreset
 
     /// Cached preset used during AI response streaming to prevent layout changes
-    private var cachedPreset: FontScalePreset?
+    @ObservationIgnored private var cachedPreset: FontScalePreset?
 
     /// Whether font scaling changes are currently frozen (e.g., during AI streaming)
-    package private(set) var isFrozen = false
+    @ObservationIgnored package private(set) var isFrozen = false
 
     /// Cross-process Darwin notification name shared by every running app instance.
     /// Pinned by `ModularizationCompatibilityGoldenTests`.
     package static let externalChangeNotificationRawName = "com.repoprompt.fontScaleDidChange"
     private static let externalChangeNotificationName = CFNotificationName(externalChangeNotificationRawName as CFString)
 
-    private let store: GlobalSettingsStore
-    private var didRegisterExternalChangeObserver = false
+    @ObservationIgnored private let store: GlobalSettingsStore
+    @ObservationIgnored private let presetSubject: CurrentValueSubject<FontScalePreset, Never>
+    @ObservationIgnored private var didRegisterExternalChangeObserver = false
+
+    package var presetChanges: AnyPublisher<FontScalePreset, Never> {
+        presetSubject.eraseToAnyPublisher()
+    }
 
     private init(store: GlobalSettingsStore? = nil) {
         let store = store ?? GlobalSettingsStore.shared
         self.store = store
         let initial = FontScalePreset(rawValue: store.fontScaleBodySize()) ?? .normal
         preset = initial
+        presetSubject = CurrentValueSubject(initial)
         // Keep the static cache in sync for AppKit bridges and helpers.
         FontScalePreset.updateCachedPreset(initial)
         #if DEBUG
@@ -254,6 +263,7 @@ package final class FontScaleManager: ObservableObject {
         let changed = newPreset != preset
         if changed {
             preset = newPreset
+            presetSubject.send(newPreset)
             #if DEBUG
                 FontScalePerfDiagnosticsHook.event(
                     "fontScale.preset.published",
