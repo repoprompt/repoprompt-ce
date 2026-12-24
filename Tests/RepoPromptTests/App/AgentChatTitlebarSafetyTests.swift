@@ -1547,18 +1547,18 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
     func testWindowStateObservationTracksPropertiesIndependentlyAndIgnoresInternalState() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
-        let target = window.workspaceManager.createWorkspace(
-            name: "Obs \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
-        )
-        _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "windowObs")
-        await resolveTitle(window)
-
-        let initialAssignment = WorkspaceInstanceAssignment(workspaceID: target.id, number: 1)
+        let target = fixture.outgoing
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceID, target.id)
+        let initialAssignment = WorkspaceInstanceAssignment(workspaceID: target.id, number: 6)
         window.setWorkspaceInstanceAssignment(initialAssignment)
+        XCTAssertEqual(window.workspaceInstanceAssignment, initialAssignment)
 
         let kindChanges = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = window.kind
+            _ = window.wantsAgentTitlebarAccessory
+            _ = window.isAgentSidebarCollapsed
+            _ = window.lastAppliedWindowTitle
         } onChange: {
             kindChanges.withLock { $0 += 1 }
         }
@@ -1593,6 +1593,43 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         window.setWorkspaceInstanceAssignment(WorkspaceInstanceAssignment(workspaceID: target.id, number: 2))
         XCTAssertEqual(assignmentChanges.withLock { $0 }, 1)
         XCTAssertEqual(rearmedKindChanges.withLock { $0 }, 0)
+    }
+
+    func testRuntimeObservationDistinguishesReinstallReplacementAndClear() async throws {
+        let fixture = try await makeFixture(systemNumber: 1)
+        let window = fixture.window
+        let previous = window.activeWorkspaceRuntime
+        defer { window.setActiveWorkspaceRuntime(previous) }
+
+        @MainActor func runtime(_ generation: UInt64) -> WorkspaceRuntime {
+            WorkspaceRuntime(
+                workspaceID: fixture.outgoing.id,
+                lifecycleGeneration: generation,
+                fileContextStore: window.workspaceFileContextStore,
+                searchService: window.workspaceSearchService
+            )
+        }
+        let original = runtime(1)
+        let replacement = runtime(2)
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        @MainActor func observeRuntime() -> WorkspaceRuntime? {
+            withObservationTracking {
+                window.activeWorkspaceRuntime
+            } onChange: {
+                changes.withLock { $0 += 1 }
+            }
+        }
+
+        window.setActiveWorkspaceRuntime(original)
+        XCTAssertTrue(observeRuntime() === original)
+        window.setActiveWorkspaceRuntime(original)
+        XCTAssertEqual(changes.withLock { $0 }, 0)
+        window.setActiveWorkspaceRuntime(replacement)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertTrue(observeRuntime() === replacement)
+        window.setActiveWorkspaceRuntime(nil)
+        XCTAssertEqual(changes.withLock { $0 }, 2)
+        XCTAssertNil(window.activeWorkspaceRuntime)
     }
 
     func testTitleWorkspaceColorWithStaleExpectedWorkspaceWritesNothing() async throws {
