@@ -1920,7 +1920,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             _ = await creationSaveGate.requirement()
         }
         var frames: [AgentTranscriptPanePresentation] = []
-        let snapshots = agent.ui.transcript.$snapshot.sink { snapshot in
+        let snapshots = agent.ui.transcript.observeSnapshotsForTesting { snapshot in
             if snapshot.currentTabID == createdTabID { frames.append(snapshot.panePresentation) }
         }
         guard case let .accepted(send) = agent.enqueuePresentedComposerInput(

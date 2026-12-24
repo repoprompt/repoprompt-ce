@@ -200,10 +200,7 @@ struct AgentMonitorPopoverView: View {
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
-    @StateObject private var sessionIDEditor = AgentMonitorSessionIDEditor(
-        readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
-            .map { _ in () }.eraseToAnyPublisher()
-    )
+    @State private var sessionIDEditor = AgentMonitorSessionIDEditor()
     @State private var isWorking = false
     @State private var overseerEnableState = AgentMonitorOverseerEnableState()
     /// One busy gate per generation-qualified row. Navigation, acknowledgement, durable Unlink, and
@@ -354,6 +351,9 @@ struct AgentMonitorPopoverView: View {
         // has to expire with the exact row it was created for rather than following the identifier.
         .onChange(of: visibleRowKeys) { _, _ in
             pruneRetiredRowState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)) { _ in
+            sessionIDEditor.refresh()
         }
         .onAppear {
             overseerEnableState.rebind(to: props.endpoint)

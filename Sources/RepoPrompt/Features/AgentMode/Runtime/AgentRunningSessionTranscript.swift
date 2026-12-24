@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -7,7 +8,8 @@ import RepoPromptDomainRuntime
 
 /// A value-only view of the exact writer. The observation never acquires a presenter or writer claim.
 @MainActor
-final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
+@Observable
+final class AgentRunningSessionTranscript: Identifiable {
     enum PendingInteraction: Equatable {
         case codexHookReview(AgentCodexHookReviewRequest, isStrictModeEnabled: Bool)
         case applyEditsReview(PendingApplyEditsReview)
@@ -44,14 +46,19 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     let title: String
     let isRetainedSession: Bool
     let isSubagent: Bool
-    @Published private(set) var isLoading = false
-    @Published private(set) var isDetached = false
-    @Published private(set) var snapshot: Snapshot?
-    private var observation: AnyCancellable?
-    private var runtimeObservations: [AgentRuntimeSubscription] = []
-    private var deletion: AnyCancellable?
-    var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
-    var onWriterReleased: (@MainActor () -> Void)?
+    private(set) var isLoading = false
+    private(set) var isDetached = false
+    private(set) var snapshot: Snapshot?
+    private(set) var interactiveRouteRevision: UInt64 = 0
+    @ObservationIgnored private var observation: AnyCancellable?
+    @ObservationIgnored private var runtimeObservations: [AgentRuntimeSubscription] = []
+    @ObservationIgnored private var deletion: AnyCancellable?
+    @ObservationIgnored var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
+    @ObservationIgnored var onWriterReleased: (@MainActor () -> Void)?
+
+    func noteInteractiveRouteChanged() {
+        interactiveRouteRevision &+= 1
+    }
 
     init(writer: AgentSessionRuntimeStore.Writer, title: String) {
         writerIdentity = writer.identity
@@ -102,7 +109,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         ]
     }
 
-    private var hasCarrier = true
+    @ObservationIgnored private var hasCarrier = true
 
     func setCarrierAvailable(_ available: Bool, writer: AgentSessionRuntimeStore.Writer?) {
         guard available != hasCarrier else { return }

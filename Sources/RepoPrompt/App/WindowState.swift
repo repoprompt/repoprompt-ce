@@ -829,8 +829,7 @@ class WindowState: ObservableObject {
         .store(in: &cancellables)
         // A queued owner adoption ends when the pane publishes its installed target (awaiting owner →
         // owner); reevaluate a title retained for it. Stable targets do not retrigger on content.
-        agentModeViewModel.ui.transcript.$snapshot
-            .map(\.paneTarget)
+        agentModeViewModel.ui.transcript.paneTargetChanges
             .removeDuplicates()
             .sink { [weak self] _ in
                 self?.requestWindowTitleUpdate(reason: .workspaceChanged)

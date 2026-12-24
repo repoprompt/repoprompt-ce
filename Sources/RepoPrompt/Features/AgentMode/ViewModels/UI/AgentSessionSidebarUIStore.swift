@@ -1,6 +1,10 @@
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+#if DEBUG
+    import Combine
+#endif
 
 /// Filter tabs above the session list. `.all` is the unfiltered sidebar; the others narrow the same
 /// list to matching sessions (plus their parent rows for context).
@@ -89,14 +93,37 @@ struct AgentSessionSidebarSnapshot: Equatable {
 }
 
 @MainActor
-final class AgentSessionSidebarUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    @Published private(set) var snapshot = AgentSessionSidebarSnapshot(
+@Observable
+final class AgentSessionSidebarUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    #if DEBUG
+        @ObservationIgnored private let snapshotUpdatesForTesting = PassthroughSubject<AgentSessionSidebarSnapshot, Never>()
+    #endif
+    private(set) var snapshot = AgentSessionSidebarSnapshot(
         searchText: "",
         visibleSessionCount: AgentModeViewModel.sessionSidebarPageSize,
         archivedVisibleSessionCount: AgentModeViewModel.sessionSidebarArchivedPageSize
-    )
-    @Published private(set) var selectionState = AgentSidebarSelectionState()
+    ) {
+        didSet {
+            #if DEBUG
+                snapshotUpdatesForTesting.send(snapshot)
+            #endif
+        }
+    }
+
+    private(set) var selectionState = AgentSidebarSelectionState()
+
+    #if DEBUG
+        func observeSnapshotsForTesting(
+            emitCurrent: Bool = true,
+            _ observer: @escaping (AgentSessionSidebarSnapshot) -> Void
+        ) -> AnyCancellable {
+            if emitCurrent {
+                return snapshotUpdatesForTesting.prepend(snapshot).sink(receiveValue: observer)
+            }
+            return snapshotUpdatesForTesting.sink(receiveValue: observer)
+        }
+    #endif
 
     func update(searchText: String, visibleSessionCount: Int, archivedVisibleSessionCount: Int) {
         var next = snapshot

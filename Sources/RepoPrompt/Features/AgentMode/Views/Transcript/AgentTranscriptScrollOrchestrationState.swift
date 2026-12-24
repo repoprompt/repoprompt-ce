@@ -1,3 +1,4 @@
+import Observation
 import RepoPromptDesignSystem
 import SwiftUI
 
@@ -12,9 +13,10 @@ struct AgentTranscriptScrollViewState {
 /// so toggling near-bottom / follow attachment during scrolling never invalidates the
 /// transcript `ScrollView` or `LazyVStack`.
 @MainActor
-final class AgentTranscriptScrollOverlayButtonStore: ObservableObject {
-    @Published private(set) var showScrollToBottom = false
-    @Published private(set) var showStressForceDetach = false
+@Observable
+final class AgentTranscriptScrollOverlayButtonStore {
+    private(set) var showScrollToBottom = false
+    private(set) var showStressForceDetach = false
 
     func update(showScrollToBottom: Bool, showStressForceDetach: Bool) {
         if self.showScrollToBottom != showScrollToBottom {

@@ -1,9 +1,11 @@
+import Observation
 import SwiftUI
 
 @MainActor
-final class AgentModeNavigationController: ObservableObject {
-    @Published var columnVisibility: NavigationSplitViewVisibility = .all
-    @Published var preferredColumn: NavigationSplitViewColumn = .sidebar
+@Observable
+final class AgentModeNavigationController {
+    var columnVisibility: NavigationSplitViewVisibility = .all
+    var preferredColumn: NavigationSplitViewColumn = .sidebar
 
     init() {}
 

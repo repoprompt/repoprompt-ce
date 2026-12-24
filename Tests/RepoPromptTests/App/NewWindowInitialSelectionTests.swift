@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -1672,20 +1673,26 @@ import XCTest
                         XCTAssertEqual(reader.snapshot?.runState, state)
                         XCTAssertEqual(vm.ui.sharedSession.current?.hasInteractiveRoute, false)
                         if state == .running {
+                            final class Counter: @unchecked Sendable {
+                                var count = 0
+                            }
                             let snapshot = reader.snapshot
-                            var updates = 0
-                            let observation = reader.objectWillChange.sink { updates += 1 }
                             peerUpdates.send()
-                            let previous = updates
+                            let updates = Counter()
+                            withObservationTracking {
+                                _ = vm.ui.sharedSession.current?.hasInteractiveRoute
+                            } onChange: {
+                                updates.count += 1
+                            }
+                            let previous = updates.count
                             vm.ui.sharedSession.resolveActions = { _, _ in
                                 .init(submit: { _, _ in .blocked(message: "Not submitted") }, stop: { _ in false })
                             }
                             peerUpdates.send()
-                            XCTAssertGreaterThan(updates, previous)
+                            XCTAssertGreaterThan(updates.count, previous)
                             XCTAssertEqual(vm.ui.sharedSession.current?.hasInteractiveRoute, true)
                             XCTAssertEqual(reader.snapshot, snapshot)
                             vm.ui.sharedSession.resolveActions = { _, _ in nil }
-                            observation.cancel()
                         }
                         XCTAssertNil(vm.sessions[child.id])
                         XCTAssertTrue(writer.isCurrent)

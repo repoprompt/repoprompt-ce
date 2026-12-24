@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -1583,16 +1584,19 @@ struct AgentMonitorOverseerEnableState: Equatable {
 
 /// Presentation only: readiness and explicit retry re-resolve unchanged input; Add still authorizes.
 @MainActor
-final class AgentMonitorSessionIDEditor: ObservableObject {
-    @Published var identifierText = ""
-    @Published var preview: AgentMonitorResolvedPreview?
-    @Published var validationMessage: String?
-    private var resolve: ((String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>)?
-    private var readinessSubscription: AnyCancellable?
+@Observable
+final class AgentMonitorSessionIDEditor {
+    var identifierText = ""
+    var preview: AgentMonitorResolvedPreview?
+    var validationMessage: String?
+    @ObservationIgnored private var resolve: ((String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>)?
+    @ObservationIgnored private var readinessSubscription: AnyCancellable?
 
-    init(readinessChanges: AnyPublisher<Void, Never>) {
-        readinessSubscription = readinessChanges.receive(on: DispatchQueue.main).sink { [weak self] in
-            MainActor.assumeIsolated { self?.refresh() }
+    init(readinessChanges: AnyPublisher<Void, Never>? = nil) {
+        if let readinessChanges {
+            readinessSubscription = readinessChanges.receive(on: DispatchQueue.main).sink { [weak self] in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
         }
     }
 

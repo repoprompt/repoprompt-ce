@@ -1,9 +1,59 @@
+import Observation
 import RepoPromptAgentRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
 @MainActor
 final class AgentSessionSidebarUIStoreTests: XCTestCase {
+    func testMigratedAgentModeUIStoresIsolatePropertyObservation() {
+        final class Counter: @unchecked Sendable {
+            var count = 0
+        }
+
+        let sidebar = AgentSessionSidebarUIStore()
+        let snapshotHits = Counter()
+        withObservationTracking {
+            _ = sidebar.snapshot
+        } onChange: {
+            snapshotHits.count += 1
+        }
+        let first = AgentSidebarSelectionIdentity.active(tabID: id(1))
+        _ = sidebar.handleSelectionGesture(.toggle, identity: first, renderedOrder: [first], workspaceID: id(99))
+        XCTAssertEqual(snapshotHits.count, 0)
+        sidebar.setSidebarTab(.pinned)
+        XCTAssertEqual(snapshotHits.count, 1)
+
+        let overlay = AgentTranscriptScrollOverlayButtonStore()
+        let bottomHits = Counter()
+        withObservationTracking {
+            _ = overlay.showScrollToBottom
+        } onChange: {
+            bottomHits.count += 1
+        }
+        overlay.update(showScrollToBottom: false, showStressForceDetach: true)
+        XCTAssertEqual(bottomHits.count, 0)
+        overlay.update(showScrollToBottom: true, showStressForceDetach: true)
+        XCTAssertEqual(bottomHits.count, 1)
+
+        let editor = AgentMonitorSessionIDEditor()
+        let previewHits = Counter()
+        withObservationTracking {
+            _ = editor.preview
+        } onChange: {
+            previewHits.count += 1
+        }
+        editor.validationMessage = "Invalid"
+        XCTAssertEqual(previewHits.count, 0)
+        editor.preview = AgentMonitorResolvedPreview(
+            sessionID: id(7),
+            displayName: "Worker",
+            providerDisplayName: nil,
+            locationLabel: nil,
+            status: .running
+        )
+        XCTAssertEqual(previewHits.count, 1)
+    }
+
     func testDefaultCollapseSeedingIsOneShotAndPreservesUserIntent() {
         let store = AgentSessionSidebarUIStore()
         let root = AgentSidebarThreadKey.session(id(1))

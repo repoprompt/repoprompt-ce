@@ -1775,7 +1775,7 @@ extension AgentModeChatDetailView {
 /// or `LazyVStack`.
 @MainActor
 private struct AgentTranscriptScrollOverlayButtons: View {
-    @ObservedObject var store: AgentTranscriptScrollOverlayButtonStore
+    let store: AgentTranscriptScrollOverlayButtonStore
     let composerBottomInset: CGFloat
     let onForceDetach: () -> Void
     let onScrollToBottom: () -> Void

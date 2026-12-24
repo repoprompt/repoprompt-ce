@@ -44,7 +44,7 @@ struct AgentModeSessionsSidebarView: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let rootsStore: AgentWorkspaceRootsSidebarStore
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
+    let sidebarUI: AgentSessionSidebarUIStore
     /// Plain `let` — collapse-all tab observation lives in `AgentSidebarCollapseAllToolbarButton`
     /// so unrelated `PromptViewModel` publishes never invalidate the sidebar container.
     let promptManager: PromptViewModel
@@ -187,7 +187,7 @@ struct AgentModeSessionsSidebarView: View {
 @MainActor
 private struct AgentSidebarCollapseAllToolbarButton: View {
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
+    let sidebarUI: AgentSessionSidebarUIStore
     let promptManager: PromptViewModel
     let currentTabID: UUID?
     @State private var composeTabsTick: UInt64 = 0
@@ -330,7 +330,7 @@ private struct BulkActionChip: View {
 struct AgentModeSessionsListView: View, Equatable {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
+    let sidebarUI: AgentSessionSidebarUIStore
     /// Not observed: this list reads only `sidebarWorkspaceSnapshot`, mirrored below. Observing the
     /// whole prompt view model re-rendered the list on every unrelated publish (prompt text, presets,
     /// switching flags, dirty state), several times per session switch (#1373).

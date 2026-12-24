@@ -993,7 +993,7 @@
             changed.text = changed.text.replacingOccurrences(of: "CODEMARK", with: "CALIBRATED")
             let before = fixture.recorder.counts[rowID]?["update", default: 0] ?? 0
             var publications = 0
-            let subscription = fixture.store.$snapshot.dropFirst().sink { _ in publications += 1 }
+            let subscription = fixture.store.observeSnapshotsForTesting(emitCurrent: false) { _ in publications += 1 }
             defer { subscription.cancel() }
             publishSourceItem(changed, in: fixture)
             try await wait(fixture, seconds: 5, gate: "native positive control update and attached storage") {

@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -200,10 +201,13 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     private func refreshSessionIDEditorForReadiness(_ fixture: Fixture, editor: AgentMonitorSessionIDEditor) async {
         let refreshed = expectation(description: "Readiness refreshes the editor")
-        let subscription = editor.$validationMessage.dropFirst().sink { _ in refreshed.fulfill() }
+        withObservationTracking {
+            _ = editor.validationMessage
+        } onChange: {
+            DispatchQueue.main.async { refreshed.fulfill() }
+        }
         fixture.bridge.noteCandidateReadinessChanged()
         await fulfillment(of: [refreshed], timeout: 2)
-        withExtendedLifetime(subscription) {}
     }
 
     func testSessionIDEditorRecoversUnchangedInputWhenTargetBecomesReady() async {
