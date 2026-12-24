@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import MCP
 import Observation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -1673,26 +1674,31 @@ import XCTest
                         XCTAssertEqual(reader.snapshot?.runState, state)
                         XCTAssertEqual(vm.ui.sharedSession.current?.hasInteractiveRoute, false)
                         if state == .running {
-                            final class Counter: @unchecked Sendable {
-                                var count = 0
-                            }
                             let snapshot = reader.snapshot
                             peerUpdates.send()
-                            let updates = Counter()
-                            withObservationTracking {
-                                _ = vm.ui.sharedSession.current?.hasInteractiveRoute
-                            } onChange: {
-                                updates.count += 1
+                            let updates = OSAllocatedUnfairLock(initialState: 0)
+                            func observeRoute() {
+                                withObservationTracking {
+                                    _ = vm.ui.sharedSession.current?.hasInteractiveRoute
+                                } onChange: {
+                                    updates.withLock { $0 += 1 }
+                                }
                             }
-                            let previous = updates.count
+                            observeRoute()
+                            peerUpdates.send()
+                            XCTAssertEqual(updates.withLock { $0 }, 0, "An unchanged route should not invalidate the composer")
                             vm.ui.sharedSession.resolveActions = { _, _ in
                                 .init(submit: { _, _ in .blocked(message: "Not submitted") }, stop: { _ in false })
                             }
                             peerUpdates.send()
-                            XCTAssertGreaterThan(updates.count, previous)
+                            XCTAssertEqual(updates.withLock { $0 }, 1)
                             XCTAssertEqual(vm.ui.sharedSession.current?.hasInteractiveRoute, true)
-                            XCTAssertEqual(reader.snapshot, snapshot)
+                            observeRoute()
                             vm.ui.sharedSession.resolveActions = { _, _ in nil }
+                            peerUpdates.send()
+                            XCTAssertEqual(updates.withLock { $0 }, 2)
+                            XCTAssertEqual(vm.ui.sharedSession.current?.hasInteractiveRoute, false)
+                            XCTAssertEqual(reader.snapshot, snapshot)
                         }
                         XCTAssertNil(vm.sessions[child.id])
                         XCTAssertTrue(writer.isCurrent)

@@ -3202,6 +3202,9 @@ extension AgentTranscriptPaneSnapshotPublicationTests {
             ]
             let store = AgentTranscriptUIStore()
             store.update(variant(.welcome))
+            var targets: [AgentTranscriptPaneTarget] = []
+            let targetSubscription = store.paneTargetChanges.sink { targets.append($0) }
+            XCTAssertEqual(targets, [target], "Window titles need the current target on attachment")
             var publications = 0
             let subscription = store.observeSnapshotsForTesting(emitCurrent: false) { _ in publications += 1 }
             for (index, (label, snapshot)) in sequence.enumerated() {
@@ -3212,6 +3215,8 @@ extension AgentTranscriptPaneSnapshotPublicationTests {
                 XCTAssertEqual(publications, index + 1, "\(label) identical repeat deduplicates")
             }
             subscription.cancel()
+            targetSubscription.cancel()
+            XCTAssertEqual(targets, [target, reboundTarget, target, regeneratedTarget], "Only target changes should refresh titles")
         }
     }
 }

@@ -185,11 +185,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     /// The popover uses this editor and the bridge's payload-free readiness publisher.
     private func makeSessionIDEditor(_ fixture: Fixture) -> AgentMonitorSessionIDEditor {
-        let editor = AgentMonitorSessionIDEditor(
-            readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
-                .map { _ in () }.eraseToAnyPublisher()
-        )
-        editor.refresh { raw in
+        let editor = AgentMonitorSessionIDEditor()
+        editor.bind { raw in
             fixture.bridge.resolvePreview(
                 observerSessionID: fixture.observer.sessionID,
                 rawTargetSessionID: raw,
@@ -214,6 +211,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let fixture = makeFixture()
         fixture.host.candidates = [fixture.observer]
         let editor = makeSessionIDEditor(fixture)
+        defer { editor.unbind() }
         let raw = fixture.target.sessionID.uuidString
         editor.updateIdentifier(raw)
         XCTAssertNil(editor.preview)

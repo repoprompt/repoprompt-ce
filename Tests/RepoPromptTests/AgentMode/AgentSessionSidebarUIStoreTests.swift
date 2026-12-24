@@ -1,4 +1,5 @@
 import Observation
+import os
 import RepoPromptAgentRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
@@ -6,44 +7,40 @@ import XCTest
 @MainActor
 final class AgentSessionSidebarUIStoreTests: XCTestCase {
     func testMigratedAgentModeUIStoresIsolatePropertyObservation() {
-        final class Counter: @unchecked Sendable {
-            var count = 0
-        }
-
         let sidebar = AgentSessionSidebarUIStore()
-        let snapshotHits = Counter()
+        let snapshotHits = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = sidebar.snapshot
         } onChange: {
-            snapshotHits.count += 1
+            snapshotHits.withLock { $0 += 1 }
         }
         let first = AgentSidebarSelectionIdentity.active(tabID: id(1))
         _ = sidebar.handleSelectionGesture(.toggle, identity: first, renderedOrder: [first], workspaceID: id(99))
-        XCTAssertEqual(snapshotHits.count, 0)
+        XCTAssertEqual(snapshotHits.withLock { $0 }, 0)
         sidebar.setSidebarTab(.pinned)
-        XCTAssertEqual(snapshotHits.count, 1)
+        XCTAssertEqual(snapshotHits.withLock { $0 }, 1)
 
         let overlay = AgentTranscriptScrollOverlayButtonStore()
-        let bottomHits = Counter()
+        let bottomHits = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = overlay.showScrollToBottom
         } onChange: {
-            bottomHits.count += 1
+            bottomHits.withLock { $0 += 1 }
         }
         overlay.update(showScrollToBottom: false, showStressForceDetach: true)
-        XCTAssertEqual(bottomHits.count, 0)
+        XCTAssertEqual(bottomHits.withLock { $0 }, 0)
         overlay.update(showScrollToBottom: true, showStressForceDetach: true)
-        XCTAssertEqual(bottomHits.count, 1)
+        XCTAssertEqual(bottomHits.withLock { $0 }, 1)
 
         let editor = AgentMonitorSessionIDEditor()
-        let previewHits = Counter()
+        let previewHits = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = editor.preview
         } onChange: {
-            previewHits.count += 1
+            previewHits.withLock { $0 += 1 }
         }
         editor.validationMessage = "Invalid"
-        XCTAssertEqual(previewHits.count, 0)
+        XCTAssertEqual(previewHits.withLock { $0 }, 0)
         editor.preview = AgentMonitorResolvedPreview(
             sessionID: id(7),
             displayName: "Worker",
@@ -51,7 +48,7 @@ final class AgentSessionSidebarUIStoreTests: XCTestCase {
             locationLabel: nil,
             status: .running
         )
-        XCTAssertEqual(previewHits.count, 1)
+        XCTAssertEqual(previewHits.withLock { $0 }, 1)
     }
 
     func testDefaultCollapseSeedingIsOneShotAndPreservesUserIntent() {

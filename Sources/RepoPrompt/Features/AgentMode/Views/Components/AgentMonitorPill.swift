@@ -352,9 +352,6 @@ struct AgentMonitorPopoverView: View {
         .onChange(of: visibleRowKeys) { _, _ in
             pruneRetiredRowState()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)) { _ in
-            sessionIDEditor.refresh()
-        }
         .onAppear {
             overseerEnableState.rebind(to: props.endpoint)
             refreshPreview()
@@ -366,6 +363,7 @@ struct AgentMonitorPopoverView: View {
         }
         .onChange(of: existingOutboundTargetIDs) { _, _ in refreshPreview() }
         .onDisappear {
+            sessionIDEditor.unbind()
             // Presentation only. The revocation itself already committed and stays committed.
             undoExpiryTask?.cancel()
             undoExpiryTask = nil
@@ -1226,7 +1224,7 @@ struct AgentMonitorPopoverView: View {
     private func refreshPreview() {
         let observerID = props.sessionID
         let outboundIDs = existingOutboundTargetIDs
-        sessionIDEditor.refresh { raw in
+        sessionIDEditor.bind { raw in
             AgentSessionLinkRuntimeBridge.shared.resolvePreview(
                 observerSessionID: observerID,
                 rawTargetSessionID: raw,

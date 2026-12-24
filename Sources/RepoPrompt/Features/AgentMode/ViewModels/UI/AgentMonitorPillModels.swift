@@ -1592,21 +1592,26 @@ final class AgentMonitorSessionIDEditor {
     @ObservationIgnored private var resolve: ((String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>)?
     @ObservationIgnored private var readinessSubscription: AnyCancellable?
 
-    init(readinessChanges: AnyPublisher<Void, Never>? = nil) {
-        if let readinessChanges {
-            readinessSubscription = readinessChanges.receive(on: DispatchQueue.main).sink { [weak self] in
-                MainActor.assumeIsolated { self?.refresh() }
-            }
+    /// SwiftUI may create temporary editors. Only a bound popover should listen for readiness.
+    func bind(_ resolve: @escaping (String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>) {
+        self.resolve = resolve
+        if readinessSubscription == nil {
+            readinessSubscription = NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refresh() }
+                }
         }
+        refresh()
+    }
+
+    func unbind() {
+        readinessSubscription = nil
+        resolve = nil
     }
 
     func updateIdentifier(_ text: String) {
         identifierText = text
-        refresh()
-    }
-
-    func refresh(using resolve: @escaping (String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>) {
-        self.resolve = resolve
         refresh()
     }
 
