@@ -3,7 +3,7 @@ import RepoPromptWorkspaceCore
 import SwiftUI
 
 struct ManageWorkspacesView: View {
-    @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
+    @Environment(WorkspaceManagerViewModel.self) var workspaceManager
     @State private var windowRegistry = WorkspaceWindowRegistryState()
 
     /// Whether this sheet/view is currently visible
@@ -651,7 +651,8 @@ struct ManageWorkspacesView: View {
     // MARK: - Create New Workspace
 
     private var createNewWorkspaceSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        @Bindable var workspaceManager = workspaceManager
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Create a New Workspace")
                 .font(fontPreset.headlineFont)
 

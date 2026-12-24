@@ -408,7 +408,7 @@ final class WindowStatesManager {
     /// Only selected peer transcripts subscribe. Each resolver uses the carrier index for its own session.
     @ObservationIgnored lazy var sessionCarrierChanges: AnyPublisher<Void, Never> = allWindowsSubject.map { windows in
         Publishers.MergeMany(windows.map { window in
-            window.workspaceManager.$workspaces.dropFirst().map { _ in () }
+            window.workspaceManager.events.workspacesChanges.dropFirst().map { _ in () }
         }).prepend(())
     }
     .switchToLatest()

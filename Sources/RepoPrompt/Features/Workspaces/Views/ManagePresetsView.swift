@@ -23,7 +23,7 @@ struct HoverButtonStyle: ButtonStyle {
 }
 
 struct ManagePresetsView: View {
-    @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
+    @Environment(WorkspaceManagerViewModel.self) var workspaceManager
 
     /// Whether this sheet is currently visible
     @Binding var isPresented: Bool

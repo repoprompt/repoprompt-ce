@@ -301,7 +301,7 @@ final class RecommendationWizardViewModel {
     /// Subscribe to changes that affect recommendations.
     private func setupSubscriptions() {
         // Subscribe to workspace changes - new workspace should start at intro
-        workspaceManager?.$activeWorkspaceID
+        workspaceManager?.events.activeWorkspaceIDChanges
             .removeDuplicates()
             .sink { [weak self] workspaceID in
                 self?.handleActiveWorkspaceChange(to: workspaceID)

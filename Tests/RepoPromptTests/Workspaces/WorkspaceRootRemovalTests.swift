@@ -628,7 +628,7 @@ import XCTest
                 let removal = fixture.startOwnedTask { await fixture.manager.removeActiveWorkspaceRoot(path: fixture.rootPaths[1]) }
                 try await fixture.awaitGateEvent(assigned)
                 var metadataPublications: [[String]] = []
-                let publicationObserver = fixture.manager.$workspaces.sink { models in
+                let publicationObserver = fixture.manager.events.workspacesChanges.sink { models in
                     if let model = models.first(where: { $0.id == fixture.workspace.id }) { metadataPublications.append(model.repoPaths) }
                 }
                 var metadata = before.model

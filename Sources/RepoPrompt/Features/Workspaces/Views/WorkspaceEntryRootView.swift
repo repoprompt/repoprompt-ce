@@ -9,7 +9,7 @@ import SwiftUI
 
 /// Full-window entry view. Routes between full-screen onboarding and workspace chooser.
 struct WorkspaceEntryRootView: View {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
     let windowID: Int
     @Binding var tab: WorkspaceEntryTab
 

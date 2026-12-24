@@ -86,8 +86,8 @@ struct AgentModeView: View {
     /// the main queue instead of retaining or scanning every published catalog.
     static func activeWorkspaceIDs(in manager: WorkspaceManagerViewModel) -> AnyPublisher<UUID?, Never> {
         Publishers.Merge(
-            manager.$activeWorkspaceID.map { _ in () },
-            manager.$workspaces.map { _ in () }
+            manager.events.activeWorkspaceIDChanges.map { _ in () },
+            manager.events.workspacesChanges.map { _ in () }
         )
         .receive(on: DispatchQueue.main)
         .map { [weak manager] _ in manager?.activeWorkspace?.id }

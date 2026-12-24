@@ -161,65 +161,32 @@ enum WorkspaceRecoveryDraftMerge {
     }
 }
 
-/// Narrow single-subscription observer for the active workspace's recovery-backup block.
-///
-/// Holding the Combine pipeline in a `@StateObject` keeps it out of `View.body` so SwiftUI
-/// never tears down and re-subscribes to `@Published` current-value subjects on every render
-/// pass (which otherwise triggers an unbounded synchronous replay/re-render feedback loop).
-@MainActor
-final class WorkspaceRecoveryBackupBlockObserver: ObservableObject {
-    @Published private(set) var block: WorkspaceRecoveryBackupBlock?
-    private var cancellable: AnyCancellable?
-
-    convenience init(workspaceManager: WorkspaceManagerViewModel) {
-        self.init(
-            initialBlock: workspaceManager.activeWorkspaceID.flatMap { workspaceManager.recoveryBackupBlocks[$0] },
-            blocksPublisher: workspaceManager.$recoveryBackupBlocks,
-            activeWorkspaceIDPublisher: workspaceManager.$activeWorkspaceID
-        )
-    }
-
-    init<BlocksPublisher: Publisher, ActiveIDPublisher: Publisher>(
-        initialBlock: WorkspaceRecoveryBackupBlock? = nil,
-        blocksPublisher: BlocksPublisher,
-        activeWorkspaceIDPublisher: ActiveIDPublisher
-    ) where BlocksPublisher.Output == [UUID: WorkspaceRecoveryBackupBlock],
-        BlocksPublisher.Failure == Never,
-        ActiveIDPublisher.Output == UUID?,
-        ActiveIDPublisher.Failure == Never
-    {
-        block = initialBlock
-        cancellable = blocksPublisher
-            .combineLatest(activeWorkspaceIDPublisher.removeDuplicates())
-            .map { blocks, activeID in activeID.flatMap { blocks[$0] } }
-            .removeDuplicates()
-            .sink { [weak self] current in
-                guard let self, block != current else { return }
-                block = current
-            }
-    }
-}
-
 /// Banner for the active workspace's recovery-backup block, with one bounded Retry per press.
 struct WorkspaceRecoveryBackupBlockBanner: View {
     let workspaceManager: WorkspaceManagerViewModel
 
-    @StateObject private var observer: WorkspaceRecoveryBackupBlockObserver
     @State private var isRetrying = false
     @State private var retryFailed = false
 
-    init(workspaceManager: WorkspaceManagerViewModel) {
-        self.workspaceManager = workspaceManager
-        _observer = StateObject(wrappedValue: WorkspaceRecoveryBackupBlockObserver(workspaceManager: workspaceManager))
+    /// Reads `recoveryBackupBlocks` first so switching workspaces while unblocked never tracks
+    /// `activeWorkspaceID` or triggers no-op view invalidations.
+    static func activeBlock(in workspaceManager: WorkspaceManagerViewModel) -> WorkspaceRecoveryBackupBlock? {
+        let blocks = workspaceManager.recoveryBackupBlocks
+        guard !blocks.isEmpty, let activeID = workspaceManager.activeWorkspaceID else { return nil }
+        return blocks[activeID]
+    }
+
+    private var activeBlock: WorkspaceRecoveryBackupBlock? {
+        Self.activeBlock(in: workspaceManager)
     }
 
     var body: some View {
         Group {
-            if let block = observer.block {
+            if let block = activeBlock {
                 content(block)
             }
         }
-        .onChange(of: observer.block?.id) { _, _ in
+        .onChange(of: activeBlock?.id) { _, _ in
             retryFailed = false
         }
     }
@@ -294,9 +261,9 @@ struct WorkspaceRecoveryBackupBlockBanner: View {
         isRetrying = true
         Task { @MainActor in
             defer { isRetrying = false }
-            guard observer.block?.id == block.id else { return }
+            guard activeBlock?.id == block.id else { return }
             let saved = await workspaceManager.retryRecoveryBackupBlockedSave(workspaceID: block.workspaceID)
-            guard observer.block?.id == block.id else { return }
+            guard activeBlock?.id == block.id else { return }
             retryFailed = !saved
         }
     }

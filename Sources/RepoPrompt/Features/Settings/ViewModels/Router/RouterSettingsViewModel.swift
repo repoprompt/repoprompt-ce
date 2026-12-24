@@ -193,7 +193,7 @@ final class RouterSettingsViewModel {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.scheduleRefresh() }
             .store(in: &cancellables)
-        workspaceManager.$activeWorkspaceID
+        workspaceManager.events.activeWorkspaceIDChanges
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.scheduleRefresh() }

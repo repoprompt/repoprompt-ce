@@ -80,7 +80,7 @@ final class AgentWindowSessionProjection: Identifiable {
             title: destination.workspaceManager?.composeTab(with: tabID)?.name ?? "Agent Session"
         )
         // Workspace publication precedes the carrier index update.
-        carrierObservation = manager.$workspaces.dropFirst().map { _ in () }
+        carrierObservation = manager.events.workspacesChanges.dropFirst().map { _ in () }
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak manager] in
                 guard let self else { return }
@@ -563,7 +563,7 @@ final class AgentWindowSessionStore {
             handleChange()
         }
         // A duplicate carrier can disappear without changing the live writer.
-        claimObservation = manager.$workspaces.dropFirst().map { _ in () }.receive(on: DispatchQueue.main).sink {
+        claimObservation = manager.events.workspacesChanges.dropFirst().map { _ in () }.receive(on: DispatchQueue.main).sink {
             handleChange()
         }
         return true

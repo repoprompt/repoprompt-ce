@@ -381,7 +381,7 @@ struct SettingsView: View {
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .manageWorkspaces:
             ManageWorkspacesView(isPresented: .constant(true), showCloseButton: false)
-                .environmentObject(windowState.workspaceManager)
+                .environment(windowState.workspaceManager)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .managePresets:
             if let activeWorkspace = windowState.workspaceManager.activeWorkspace {
@@ -390,7 +390,7 @@ struct SettingsView: View {
                     showCloseButton: false,
                     workspace: activeWorkspace
                 )
-                .environmentObject(windowState.workspaceManager)
+                .environment(windowState.workspaceManager)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
             } else {
                 VStack {

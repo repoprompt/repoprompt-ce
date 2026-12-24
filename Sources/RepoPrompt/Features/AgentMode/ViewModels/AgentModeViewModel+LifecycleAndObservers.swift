@@ -454,7 +454,7 @@ extension AgentModeViewModel {
 
         // Early pane invalidation (§4.5): record each emitted active workspace ID (delivered in willSet)
         // and resynchronize; never installs an owner or starts a load.
-        workspaceManager?.$activeWorkspaceID
+        workspaceManager?.events.activeWorkspaceIDChanges
             .sink { [weak self] emittedWorkspaceID in
                 guard let self else { return }
                 emittedActiveWorkspace = .init(
@@ -471,7 +471,7 @@ extension AgentModeViewModel {
             }
             .store(in: &cancellables)
         // Switch start/finish re-evaluates awaiting targets (emitted value; the flag is not re-read).
-        workspaceManager?.$activeWorkspaceSwitch
+        workspaceManager?.events.activeWorkspaceSwitchChanges
             .sink { [weak self] activity in
                 guard let self else { return }
                 activeSwitchOperationID = activity?.operationID

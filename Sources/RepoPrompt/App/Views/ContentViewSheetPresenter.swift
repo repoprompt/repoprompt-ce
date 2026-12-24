@@ -33,13 +33,13 @@ struct ContentViewSheetPresenter: ViewModifier {
                         }
                     }
                 )
-                .environmentObject(viewModel.workspaceManager)
+                .environment(viewModel.workspaceManager)
             }
             // Create-Preset naming sheet
             .sheet(isPresented: $showCreatePresetSheet) {
                 if let ws = viewModel.workspaceManager.activeWorkspace {
                     PresetCreationSheet(workspace: ws)
-                        .environmentObject(viewModel.workspaceManager)
+                        .environment(viewModel.workspaceManager)
                 } else {
                     Text("No active workspace")
                         .padding()

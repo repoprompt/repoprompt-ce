@@ -185,7 +185,7 @@ struct WorkspaceSwitchOverlayState: Equatable {
 // Extracted to reduce type-checking complexity in ContentView
 
 struct WorkspaceSwitchConfirmationModifier: ViewModifier {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
 
     static func confirmationPresentationBinding(
         manager: WorkspaceManagerViewModel,

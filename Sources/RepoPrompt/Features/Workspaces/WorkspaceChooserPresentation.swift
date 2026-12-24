@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceCore
 
@@ -170,11 +171,11 @@ enum WorkspaceChooserPresentation: Equatable {
 }
 
 /// Stores full, current clearance witnesses without invalidating the chooser for witness-only reports.
-/// Healthy complete stamp-only updates still reach the subject, but do not invalidate the manager.
-/// Real changes retain @Published's synchronous preassignment delivery; newer reentrant writes win.
+/// Healthy complete stamp-only updates still reach the subject, but do not invalidate Observation.
+/// Real changes retain synchronous preassignment delivery; newer reentrant writes win.
 @MainActor
-@propertyWrapper
-final class WorkspaceChooserPublication {
+final class WorkspaceChooserPublication: Observation.Observable {
+    private let _$observationRegistrar = ObservationRegistrar()
     private var value: WorkspaceChooserPresentation
     private let publications: CurrentValueSubject<WorkspaceChooserPresentation, Never>
     private var writeGeneration: UInt64 = 0
@@ -184,13 +185,35 @@ final class WorkspaceChooserPublication {
         publications = CurrentValueSubject(wrappedValue)
     }
 
-    @available(*, unavailable, message: "Use on an ObservableObject instance")
-    var wrappedValue: WorkspaceChooserPresentation {
-        get { fatalError() }
-        set { fatalError() }
+    var current: WorkspaceChooserPresentation {
+        get {
+            _$observationRegistrar.access(self, keyPath: \.current)
+            return value
+        }
+        set {
+            writeGeneration += 1
+            let generation = writeGeneration
+            // Compare to the announced value, which can lead the getter during synchronous delivery.
+            if !publications.value.hasEquivalentUI(to: newValue) {
+                let invalidatesObservation = !publications.value.hasOnlyCompleteAuthorityStampChange(to: newValue)
+                if invalidatesObservation {
+                    _$observationRegistrar.willSet(self, keyPath: \.current)
+                    guard generation == writeGeneration else { return }
+                }
+                publications.send(newValue)
+                guard generation == writeGeneration else { return }
+                value = newValue
+                if invalidatesObservation {
+                    _$observationRegistrar.didSet(self, keyPath: \.current)
+                }
+            } else {
+                guard generation == writeGeneration else { return }
+                value = newValue
+            }
+        }
     }
 
-    var projectedValue: AnyPublisher<WorkspaceChooserPresentation, Never> {
+    var publisher: AnyPublisher<WorkspaceChooserPresentation, Never> {
         Deferred { [self] in
             var initial = true
             return publications.map { [weak self] publication in
@@ -203,28 +226,69 @@ final class WorkspaceChooserPublication {
             }.eraseToAnyPublisher()
         }.eraseToAnyPublisher()
     }
+}
 
-    static subscript<Owner: ObservableObject>(
-        _enclosingInstance owner: Owner,
-        wrapped wrappedKeyPath: ReferenceWritableKeyPath<Owner, WorkspaceChooserPresentation>,
-        storage storageKeyPath: ReferenceWritableKeyPath<Owner, WorkspaceChooserPublication>
-    ) -> WorkspaceChooserPresentation where Owner.ObjectWillChangePublisher == ObservableObjectPublisher {
-        get { owner[keyPath: storageKeyPath].value }
-        set {
-            let storage = owner[keyPath: storageKeyPath]
-            storage.writeGeneration += 1
-            let generation = storage.writeGeneration
-            // Compare to the announced value, which can lead the getter during synchronous delivery.
-            if !storage.publications.value.hasEquivalentUI(to: newValue) {
-                if !storage.publications.value.hasOnlyCompleteAuthorityStampChange(to: newValue) {
-                    owner.objectWillChange.send()
-                }
-                guard generation == storage.writeGeneration else { return }
-                storage.publications.send(newValue)
-            }
-            guard generation == storage.writeGeneration else { return }
-            storage.value = newValue
-        }
+/// Combine event bridge for non-view consumers of `WorkspaceManagerViewModel`.
+/// Preserves synchronous preassignment (`willSet`) delivery for Combine subscribers.
+@MainActor
+final class WorkspaceManagerEventBus {
+    let chooserPublication = WorkspaceChooserPublication(wrappedValue: .loading)
+    private let workspacesSubject = CurrentValueSubject<[WorkspaceModel], Never>([])
+    private let activeWorkspaceIDSubject = CurrentValueSubject<UUID?, Never>(nil)
+    private let activeWorkspaceSwitchSubject = CurrentValueSubject<WorkspaceSwitchActivity?, Never>(nil)
+    private let domainWorkspaceAuthorityIssueSubject = CurrentValueSubject<DomainWorkspaceAuthorityIssue?, Never>(nil)
+
+    var workspacesChanges: AnyPublisher<[WorkspaceModel], Never> {
+        workspacesSubject.eraseToAnyPublisher()
+    }
+
+    var activeWorkspaceIDChanges: AnyPublisher<UUID?, Never> {
+        activeWorkspaceIDSubject.eraseToAnyPublisher()
+    }
+
+    var activeWorkspaceSwitchChanges: AnyPublisher<WorkspaceSwitchActivity?, Never> {
+        activeWorkspaceSwitchSubject.eraseToAnyPublisher()
+    }
+
+    var domainWorkspaceAuthorityIssueChanges: AnyPublisher<DomainWorkspaceAuthorityIssue?, Never> {
+        domainWorkspaceAuthorityIssueSubject.eraseToAnyPublisher()
+    }
+
+    var workspaceChooserPresentationChanges: AnyPublisher<WorkspaceChooserPresentation, Never> {
+        chooserPublication.publisher
+    }
+
+    var workspaceMetadataChanges: AnyPublisher<Void, Never> {
+        Publishers.Merge(
+            workspacesSubject.dropFirst().map { _ in () },
+            activeWorkspaceIDSubject.dropFirst().map { _ in () }
+        )
+        .eraseToAnyPublisher()
+    }
+
+    var workspaceSelectionOrSwitchChanges: AnyPublisher<Void, Never> {
+        Publishers.Merge3(
+            activeWorkspaceIDSubject.dropFirst().map { _ in () },
+            workspacesSubject.dropFirst().map { _ in () },
+            activeWorkspaceSwitchSubject.dropFirst().map { _ in () }
+        )
+        .eraseToAnyPublisher()
+    }
+
+    func sendWorkspaces(_ workspaces: [WorkspaceModel]) {
+        workspacesSubject.send(workspaces)
+    }
+
+    func sendActiveWorkspaceID(_ id: UUID?) {
+        activeWorkspaceIDSubject.send(id)
+    }
+
+    func sendActiveWorkspaceSwitch(_ activity: WorkspaceSwitchActivity?) {
+        activeWorkspaceSwitchSubject.send(activity)
+    }
+
+    func sendDomainWorkspaceAuthorityIssue(_ issue: DomainWorkspaceAuthorityIssue?) {
+        domainWorkspaceAuthorityIssueSubject.send(issue)
     }
 }
 

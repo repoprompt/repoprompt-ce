@@ -1463,7 +1463,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
         let rebuilds = manager.test_sessionCarrierIndexRebuildCount
         var bindingPublications: [Int] = []
-        let observer = manager.$workspaces.dropFirst().sink { workspaces in
+        let observer = manager.events.workspacesChanges.dropFirst().sink { workspaces in
             guard let value = workspaces.first(where: { $0.id == workspace.id }) else { return }
             bindingPublications.append(value.composeTabs.compactMap(\.activeAgentSessionID).filter(ids.contains).count)
         }

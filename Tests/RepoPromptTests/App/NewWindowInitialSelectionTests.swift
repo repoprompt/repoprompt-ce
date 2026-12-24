@@ -2933,7 +2933,7 @@ import XCTest
                 XCTAssertNil(failedManager.pendingWorkspaceSwitchBlockedNotice, "failure is not reported as absence")
 
                 let switched = Signal("recovered catalog dispatches the waiting restore")
-                let observation = failedManager.$activeWorkspaceID.sink { id in
+                let observation = failedManager.events.activeWorkspaceIDChanges.sink { id in
                     if id == Fixture.requestedID { switched.fire() }
                 }
                 failed.restartDomainWorkspaceProjectionForTesting()
@@ -4094,7 +4094,7 @@ import XCTest
             try await Fixture.run { f in
                 let manager = f.makeManager()
                 var emitted: [WorkspaceChooserPresentation] = []
-                let token = manager.$workspaceChooserPresentation.sink { emitted.append($0) }
+                let token = manager.events.workspaceChooserPresentationChanges.sink { emitted.append($0) }
                 defer { token.cancel() }
                 XCTAssertEqual(emitted, [.loading], "Constructor-loaded legacy rows are not accepted membership")
                 XCTAssertTrue(manager.workspacesForMenu().isEmpty)
@@ -4224,7 +4224,7 @@ import XCTest
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
                 var emitted: [WorkspaceChooserPresentation] = []
-                let token = manager.$workspaceChooserPresentation.sink { emitted.append($0) }
+                let token = manager.events.workspaceChooserPresentationChanges.sink { emitted.append($0) }
                 defer { token.cancel() }
                 let checkpoint = try await f.awaitCatalogProjection(window)
                 let receipt = try XCTUnwrap(checkpoint.catalogReceipt)
@@ -4501,7 +4501,7 @@ import XCTest
                 let retained = try XCTUnwrap(manager.activeWorkspace)
                 let acceptedChooser = manager.workspaceChooserPresentation
                 var selections: [UUID?] = []
-                let subscription = manager.$activeWorkspaceID.sink { selections.append($0) }
+                let subscription = manager.events.activeWorkspaceIDChanges.sink { selections.append($0) }
                 defer { subscription.cancel() }
                 var attempts = 0
                 manager.setCatalogRecordDecodeFailureForTesting { id in
@@ -4832,7 +4832,7 @@ import XCTest
                     try await catchUpPeers(through: baseline.publicationSequence)
                     var peerPublishes = 0
                     let peerSubscriptions = peers.map { peer in
-                        peer.$workspaces.dropFirst().sink { _ in peerPublishes += 1 }
+                        peer.events.workspacesChanges.dropFirst().sink { _ in peerPublishes += 1 }
                     }
                     defer { peerSubscriptions.forEach { $0.cancel() } }
                     let clock = ContinuousClock()
@@ -4843,7 +4843,7 @@ import XCTest
                     // Exclude independent timer ticks, not explicit route or tab-switch saves.
                     manager.pollTimerWindowCountOverrideForTesting = 2
                     var ownerPublishes = 0
-                    let ownerSubscription = manager.$workspaces.dropFirst().sink { _ in ownerPublishes += 1 }
+                    let ownerSubscription = manager.events.workspacesChanges.dropFirst().sink { _ in ownerPublishes += 1 }
                     defer { ownerSubscription.cancel() }
                     await manager.awaitInitialized()
                     await manager.debugDrainScheduledSaves()
@@ -4959,7 +4959,7 @@ import XCTest
                 defer { manager.removeBeforeSaveListener(listener) }
                 let before = f.projectionState(for: peer).generation
                 var observedDrafts: [String] = []
-                let subscription = peer.workspaceManager.$workspaces.dropFirst().sink { workspaces in
+                let subscription = peer.workspaceManager.events.workspacesChanges.dropFirst().sink { workspaces in
                     if let text = workspaces.first(where: { $0.id == Fixture.aardvarkID })?.composeTabs.first?.promptText {
                         observedDrafts.append(text)
                     }
@@ -5976,15 +5976,18 @@ import XCTest
                 XCTAssertNotNil(manager.applyDomainWorkspaceCatalog(snapshot, projection: .full(models), preferredActiveWorkspaceID: nil, rootMapPolicy: .decodedModels).receipt)
                 let initial = manager.workspaceChooserPresentation
                 let generation = manager.domainCatalogReconciliationGeneration
-                var invalidations = 0
+                let invalidations = OSAllocatedUnfairLock(initialState: 0)
                 var emitted: [WorkspaceChooserPresentation] = []
-                let changes = manager.objectWillChange.sink { invalidations += 1 }
-                let subject = manager.$workspaceChooserPresentation.dropFirst().sink { emitted.append($0) }
-                defer { changes.cancel()
-                    subject.cancel()
+                withObservationTracking {
+                    _ = manager.workspaceChooserPresentation
+                    _ = manager.activeWorkspace?.name
+                } onChange: {
+                    invalidations.withLock { $0 += 1 }
                 }
+                let subject = manager.events.workspaceChooserPresentationChanges.dropFirst().sink { emitted.append($0) }
+                defer { subject.cancel() }
                 let receipt = try XCTUnwrap(manager.applyDomainWorkspaceCatalog(snapshot, projection: .metadata(baselineGeneration: manager.domainCatalogReconciliationGeneration), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata).receipt)
-                XCTAssertEqual(invalidations, 0)
+                XCTAssertEqual(invalidations.withLock { $0 }, 0)
                 XCTAssertEqual(emitted, [manager.workspaceChooserPresentation])
                 XCTAssertNotEqual(initial, manager.workspaceChooserPresentation)
                 XCTAssertEqual(receipt.reconciliationGeneration, generation + 1)
@@ -6023,11 +6026,11 @@ import XCTest
                 var last = managers.map(\.workspaceChooserPresentation)
                 var subscriptions: [AnyCancellable] = []
                 for (index, manager) in managers.enumerated() {
-                    subscriptions.append(manager.objectWillChange.sink {
+                    subscriptions.append(manager.events.workspaceMetadataChanges.sink {
                         invalidations += 1
                         pendingSidebar.insert(index)
                     })
-                    subscriptions.append(manager.$workspaceChooserPresentation.dropFirst().sink { next in
+                    subscriptions.append(manager.events.workspaceChooserPresentationChanges.dropFirst().sink { next in
                         deliveries += 1
                         if case let .ready(oldCatalog, .current) = last[index],
                            case let .ready(newCatalog, .current) = next,
@@ -6098,9 +6101,12 @@ import XCTest
                     let first = try XCTUnwrap(manager.workspaceChooserPresentation.failure)
                     let olderClearance = manager.beginDomainCatalogAttempt()
                     let emissions = chooser.emitted.count
-                    var invalidations = 0
-                    let objectChanges = manager.objectWillChange.sink { invalidations += 1 }
-                    defer { objectChanges.cancel() }
+                    let invalidations = OSAllocatedUnfairLock(initialState: 0)
+                    withObservationTracking {
+                        _ = manager.workspaceChooserPresentation
+                    } onChange: {
+                        invalidations.withLock { $0 += 1 }
+                    }
                     let repeatedAttempt = manager.beginDomainCatalogAttempt()
                     XCTAssertTrue(manager.reportDomainCatalogFailure(.modelProjection("equivalent cause"), snapshot: snapshot, attempt: repeatedAttempt))
                     let latest = try XCTUnwrap(manager.workspaceChooserPresentation.failure)
@@ -6108,10 +6114,10 @@ import XCTest
                     XCTAssertGreaterThan(latest.reportVersion, first.reportVersion)
                     XCTAssertNotEqual(latest.legacyIssue, first.legacyIssue)
                     XCTAssertEqual(chooser.emitted.count, emissions, "witness-only report is not a chooser UI change")
-                    XCTAssertEqual(invalidations, 0, "witness-only report must not invalidate SwiftUI")
+                    XCTAssertEqual(invalidations.withLock { $0 }, 0, "witness-only report must not invalidate SwiftUI")
                     XCTAssertEqual(try chooser.consume(.compact(maxRecent: 5)).failure, latest, "actual consumer reads fresh full witnesses")
                     var initialForNewSubscriber: WorkspaceChooserPresentation?
-                    let newSubscriber = manager.$workspaceChooserPresentation.sink { initialForNewSubscriber = $0 }
+                    let newSubscriber = manager.events.workspaceChooserPresentationChanges.sink { initialForNewSubscriber = $0 }
                     newSubscriber.cancel()
                     XCTAssertEqual(initialForNewSubscriber?.failure, latest, "new subscriptions receive the latest stored value, not the last emitted value")
 
@@ -6149,7 +6155,7 @@ import XCTest
                 let first = try XCTUnwrap(manager.workspaceChooserPresentation.failure)
                 var newer: WorkspaceChooserFailure?
                 var fired = false
-                let subscription = manager.$workspaceChooserPresentation.dropFirst().sink { value in
+                let subscription = manager.events.workspaceChooserPresentationChanges.dropFirst().sink { value in
                     guard value.failure?.recovery.isRetrying == true, !fired else { return }
                     fired = true
                     // Getter is still idle, but the announced retry must be reset by this newer report.
@@ -6168,7 +6174,7 @@ import XCTest
                 XCTAssertEqual(latest.recovery, .idle)
                 XCTAssertTrue(chooser.emitted.contains { $0.failure == latest }, "newer idle must be emitted after the announced retry, regardless of subscriber order")
                 var initial: WorkspaceChooserPresentation?
-                let newSubscription = manager.$workspaceChooserPresentation.sink { initial = $0 }
+                let newSubscription = manager.events.workspaceChooserPresentationChanges.sink { initial = $0 }
                 newSubscription.cancel()
                 XCTAssertEqual(initial?.failure, latest)
             }
@@ -6181,7 +6187,7 @@ import XCTest
                 var retiredRun: UUID?
                 let restarted = Signal("restart from ready emission")
                 var didRestart = false
-                let observation = manager.$workspaceChooserPresentation.sink { value in
+                let observation = manager.events.workspaceChooserPresentationChanges.sink { value in
                     guard case .ready = value, !didRestart else { return }
                     didRestart = true
                     retiredRun = bridge.projectionObservationStateForTesting.runID
@@ -6241,7 +6247,7 @@ import XCTest
                     let snapshot = await f.runtime.workspaceStore.snapshot()
                     let interrupted = Signal("failure legacy issue reentered lifetime")
                     var emissionsAtInterruption: Int?
-                    let observation = manager.$domainWorkspaceAuthorityIssue.sink { issue in
+                    let observation = manager.events.domainWorkspaceAuthorityIssueChanges.sink { issue in
                         guard issue != nil else { return }
                         if closes { window.beginClose() } else { withUnsafeCurrentTask { $0?.cancel() } }
                         emissionsAtInterruption = chooser.emitted.count
@@ -6383,7 +6389,7 @@ import XCTest
                 var newer: WorkspaceChooserFailure?
                 var issueID: UUID?
                 var fired = false
-                let subscription = manager.$domainWorkspaceAuthorityIssue.dropFirst().sink { issue in
+                let subscription = manager.events.domainWorkspaceAuthorityIssueChanges.dropFirst().sink { issue in
                     guard issue != nil, !fired else { return }
                     fired = true
                     XCTAssertTrue(manager.reportDomainCatalogFailure(.modelProjection("newer nested failure"), snapshot: snapshot, attempt: manager.beginDomainCatalogAttempt()))
@@ -6408,7 +6414,7 @@ import XCTest
                     XCTAssertNotNil(manager.applyDomainWorkspaceCatalog(snapshot, projection: .full(models), preferredActiveWorkspaceID: nil, rootMapPolicy: .decodedModels).receipt)
                     XCTAssertTrue(manager.reportDomainCatalogFailure(.modelProjection("same failure"), snapshot: snapshot, attempt: manager.beginDomainCatalogAttempt()))
                     var issueEmissions: [DomainWorkspaceAuthorityIssue?] = []
-                    let issueObserver = manager.$domainWorkspaceAuthorityIssue.sink { issueEmissions.append($0) }
+                    let issueObserver = manager.events.domainWorkspaceAuthorityIssueChanges.sink { issueEmissions.append($0) }
                     defer { issueObserver.cancel() }
                     let recovery = manager.beginDomainCatalogAttempt()
                     let intermediate = manager.beginDomainCatalogAttempt()
@@ -6424,11 +6430,11 @@ import XCTest
                         issueID = manager.domainWorkspaceAuthorityIssue?.id
                     }
                     let subscription: AnyCancellable = if duringIssueClearance {
-                        manager.$domainWorkspaceAuthorityIssue.dropFirst().sink { issue in
+                        manager.events.domainWorkspaceAuthorityIssueChanges.dropFirst().sink { issue in
                             if issue == nil { reportNewer() }
                         }
                     } else {
-                        manager.$workspaces.dropFirst().sink { _ in reportNewer() }
+                        manager.events.workspacesChanges.dropFirst().sink { _ in reportNewer() }
                     }
                     defer { subscription.cancel() }
                     let result = manager.applyDomainWorkspaceCatalog(snapshot, projection: .full(models), preferredActiveWorkspaceID: nil, rootMapPolicy: .decodedModels, attempt: recovery)
@@ -6693,7 +6699,7 @@ import XCTest
                 let closed = Signal("close reentered during covered issue clearance")
                 var emissionsAtClose: Int?
                 var presentationAtClose: WorkspaceChooserPresentation?
-                let observation = manager.$domainWorkspaceAuthorityIssue.sink { issue in
+                let observation = manager.events.domainWorkspaceAuthorityIssueChanges.sink { issue in
                     guard issue == nil else { return }
                     window.beginClose()
                     emissionsAtClose = chooser.emitted.count
@@ -6723,7 +6729,7 @@ import XCTest
                 var acceptedBeforeClose: WorkspaceChooserPresentation?
                 var emissionCount: Int?
                 var observed: [WorkspaceChooserPresentation] = []
-                let observation = manager.$workspaceChooserPresentation.sink { value in
+                let observation = manager.events.workspaceChooserPresentationChanges.sink { value in
                     observed.append(value)
                     guard case .ready = value else { return }
                     acceptedBeforeClose = value
@@ -8083,7 +8089,7 @@ import XCTest
         private weak var observedRoute: ContentViewModel?
 
         init(manager: WorkspaceManagerViewModel, route: ContentViewModel?) {
-            manager.$activeWorkspaceID
+            manager.events.activeWorkspaceIDChanges
                 .sink { [weak self] in self?.emittedIDs.append($0) }
                 .store(in: &cancellables)
             guard let route else { return }
@@ -8124,7 +8130,7 @@ import XCTest
 
         init(manager: WorkspaceManagerViewModel) {
             self.manager = manager
-            token = manager.$workspaceChooserPresentation.sink { [weak self] value in
+            token = manager.events.workspaceChooserPresentationChanges.sink { [weak self] value in
                 self?.emitted.append(value)
             }
             manager.setWorkspaceChooserConsumptionHandlerForTesting { [weak self] value in
@@ -9125,11 +9131,21 @@ final class WindowRestoreLifetimeTests: XCTestCase {
 
 @MainActor
 final class WorkspaceChooserPublicationTests: XCTestCase {
-    private final class Owner: ObservableObject {
-        @WorkspaceChooserPublication var presentation: WorkspaceChooserPresentation = .loading
+    @MainActor
+    private final class Owner {
+        private let publication: WorkspaceChooserPublication
+
+        var presentation: WorkspaceChooserPresentation {
+            get { publication.current }
+            set { publication.current = newValue }
+        }
+
+        var presentationChanges: AnyPublisher<WorkspaceChooserPresentation, Never> {
+            publication.publisher
+        }
 
         init(_ initial: WorkspaceChooserPresentation) {
-            _presentation = WorkspaceChooserPublication(wrappedValue: initial)
+            publication = WorkspaceChooserPublication(wrappedValue: initial)
         }
     }
 
@@ -9147,36 +9163,37 @@ final class WorkspaceChooserPublicationTests: XCTestCase {
         let initial = ready(generation: 1)
         let next = ready(generation: 2)
         let owner = Owner(initial)
-        var invalidations = 0
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
         var emitted: [WorkspaceChooserPresentation] = []
         var gettersDuringDelivery: [WorkspaceChooserPresentation] = []
-        let changes = owner.objectWillChange.sink { invalidations += 1 }
-        let subject = owner.$presentation.dropFirst().sink {
+        withObservationTracking {
+            _ = owner.presentation
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
+        let subject = owner.presentationChanges.dropFirst().sink {
             emitted.append($0)
             gettersDuringDelivery.append(owner.presentation)
         }
-        defer {
-            changes.cancel()
-            subject.cancel()
-        }
+        defer { subject.cancel() }
         owner.presentation = next
-        XCTAssertEqual(invalidations, 0)
+        XCTAssertEqual(invalidations.withLock { $0 }, 0)
         XCTAssertEqual(emitted, [next])
         XCTAssertEqual(gettersDuringDelivery, [initial], "delivery retains preassignment semantics")
         XCTAssertEqual(owner.presentation, next)
         var newSubscriberValue: WorkspaceChooserPresentation?
-        let newSubscriber = owner.$presentation.sink { newSubscriberValue = $0 }
+        let newSubscriber = owner.presentationChanges.sink { newSubscriberValue = $0 }
         newSubscriber.cancel()
         XCTAssertEqual(newSubscriberValue, next)
         owner.presentation = next
         XCTAssertEqual(emitted, [next], "identical values retain existing deduplication")
         let third = ready(generation: 3)
         owner.presentation = third
-        XCTAssertEqual(invalidations, 0)
+        XCTAssertEqual(invalidations.withLock { $0 }, 0)
         XCTAssertEqual(emitted, [next, third])
         let changedRows = ready(generation: 4, rows: [WorkspaceModel(id: UUID(), name: "Visible change", repoPaths: [])])
         owner.presentation = changedRows
-        XCTAssertEqual(invalidations, 1, "stamp chain must not swallow a later row change")
+        XCTAssertEqual(invalidations.withLock { $0 }, 1, "stamp chain must not swallow a later row change")
         XCTAssertEqual(emitted, [next, third, changedRows])
         XCTAssertEqual(gettersDuringDelivery, [initial, next, third])
         XCTAssertEqual(owner.presentation, changedRows)
@@ -9201,15 +9218,18 @@ final class WorkspaceChooserPublicationTests: XCTestCase {
         ]
         for (label, initial, next) in cases {
             let owner = Owner(initial)
-            var invalidations = 0
+            let invalidations = OSAllocatedUnfairLock(initialState: 0)
             var emitted: [WorkspaceChooserPresentation] = []
-            let changes = owner.objectWillChange.sink { invalidations += 1 }
-            let subject = owner.$presentation.dropFirst().sink { emitted.append($0) }
+            withObservationTracking {
+                _ = owner.presentation
+            } onChange: {
+                invalidations.withLock { $0 += 1 }
+            }
+            let subject = owner.presentationChanges.dropFirst().sink { emitted.append($0) }
             owner.presentation = next
-            XCTAssertEqual(invalidations, 1, label)
+            XCTAssertEqual(invalidations.withLock { $0 }, 1, label)
             XCTAssertEqual(emitted, [next], label)
             XCTAssertEqual(owner.presentation, next, label)
-            changes.cancel()
             subject.cancel()
         }
     }
@@ -9220,23 +9240,24 @@ final class WorkspaceChooserPublicationTests: XCTestCase {
         let newest = ready(generation: 3)
         let owner = Owner(initial)
         var emitted: [WorkspaceChooserPresentation] = []
-        var invalidations = 0
-        let changes = owner.objectWillChange.sink { invalidations += 1 }
-        let subject = owner.$presentation.dropFirst().sink { value in
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = owner.presentation
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
+        let subject = owner.presentationChanges.dropFirst().sink { value in
             emitted.append(value)
             if value == announced {
                 XCTAssertEqual(owner.presentation, initial)
                 owner.presentation = newest
             }
         }
-        defer {
-            changes.cancel()
-            subject.cancel()
-        }
+        defer { subject.cancel() }
         owner.presentation = announced
         XCTAssertEqual(emitted, [announced, newest])
         XCTAssertEqual(owner.presentation, newest)
-        XCTAssertEqual(invalidations, 0)
+        XCTAssertEqual(invalidations.withLock { $0 }, 0)
     }
 
     func testReentrantStampOnlyWriteComparesAnnouncedRowsNotPreassignmentGetter() {
@@ -9246,23 +9267,28 @@ final class WorkspaceChooserPublicationTests: XCTestCase {
         let newest = ready(generation: 3, rows: rows)
         let owner = Owner(initial)
         var emitted: [WorkspaceChooserPresentation] = []
-        var invalidations = 0
-        let changes = owner.objectWillChange.sink { invalidations += 1 }
-        let subject = owner.$presentation.dropFirst().sink { value in
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        @MainActor func armTracking() {
+            withObservationTracking {
+                _ = owner.presentation
+            } onChange: {
+                invalidations.withLock { $0 += 1 }
+                MainActor.assumeIsolated { armTracking() }
+            }
+        }
+        armTracking()
+        let subject = owner.presentationChanges.dropFirst().sink { value in
             emitted.append(value)
             if value == announced {
                 XCTAssertEqual(owner.presentation, initial)
                 owner.presentation = newest
             }
         }
-        defer {
-            changes.cancel()
-            subject.cancel()
-        }
+        defer { subject.cancel() }
         owner.presentation = announced
         XCTAssertEqual(emitted, [announced, newest])
         XCTAssertEqual(owner.presentation, newest)
-        XCTAssertEqual(invalidations, 1, "only the visible row change invalidates")
+        XCTAssertEqual(invalidations.withLock { $0 }, 1, "only the visible row change invalidates")
     }
 
     func testManagerInvalidationReentrancyStillPreventsOlderSubjectAndBackingWrite() {
@@ -9270,19 +9296,24 @@ final class WorkspaceChooserPublicationTests: XCTestCase {
         let newest = ready(generation: 3)
         let owner = Owner(initial)
         var emitted: [WorkspaceChooserPresentation] = []
-        let subject = owner.$presentation.dropFirst().sink { emitted.append($0) }
-        var fired = false
-        let changes = owner.objectWillChange.sink {
-            guard !fired else { return }
-            fired = true
-            owner.presentation = newest
+        let subject = owner.presentationChanges.dropFirst().sink { emitted.append($0) }
+        let fired = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = owner.presentation
+        } onChange: {
+            let shouldFire = fired.withLock { flag -> Bool in
+                guard !flag else { return false }
+                flag = true
+                return true
+            }
+            guard shouldFire else { return }
+            MainActor.assumeIsolated {
+                owner.presentation = newest
+            }
         }
-        defer {
-            changes.cancel()
-            subject.cancel()
-        }
+        defer { subject.cancel() }
         owner.presentation = .loading
-        XCTAssertTrue(fired)
+        XCTAssertTrue(fired.withLock { $0 })
         XCTAssertEqual(emitted, [newest])
         XCTAssertEqual(owner.presentation, newest)
     }

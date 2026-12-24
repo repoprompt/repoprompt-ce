@@ -12,7 +12,7 @@ import SwiftUI
 ///
 /// SEARCH-HELPER: Workspace Picker, workspace switcher, switch workspace menu
 struct WorkspacePickerMenu<Label: View>: View {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
     var query: WorkspaceMenuQuery = .init()
     var includeSaveActions: Bool = false
     var includeExitAction: Bool = false

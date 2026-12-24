@@ -371,7 +371,7 @@ struct AgentOraclePill: View {
             openRequestGeneration &+= 1
             reconcilePresentedSession()
         }
-        .onReceive(oracleViewModel.workspaceManager.$activeWorkspaceID) { _ in
+        .onChange(of: oracleViewModel.workspaceManager.activeWorkspaceID) { _, _ in
             openRequestGeneration &+= 1
             if presentedPopover?.isExplicit == true {
                 presentedPopover = nil
