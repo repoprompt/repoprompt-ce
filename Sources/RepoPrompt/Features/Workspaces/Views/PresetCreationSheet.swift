@@ -4,7 +4,7 @@ import SwiftUI
 /// A simple sheet that asks the user for a preset name, then creates it via
 /// `WorkspaceManagerViewModel`.  UI intentionally matches the rename-preset sheet.
 struct PresetCreationSheet: View {
-    @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
+    @Environment(WorkspaceManagerViewModel.self) var workspaceManager
     /// Workspace in which the preset will be created
     let workspace: WorkspaceModel
 

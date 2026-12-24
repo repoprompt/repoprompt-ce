@@ -189,7 +189,7 @@ extension AgentModeViewModel {
             onProjectionRemovalCommitted: onProjectionRemovalCommitted,
             validate: {
                 // Deliver will-change before the final admission check, not after carrier commit.
-                self.objectWillChange.send()
+                self.events.sendSessionsWillChange()
                 guard self.captureUnavailableTabRemoval(for: session, archiving: target.archiving) == target,
                       let workspace = self.workspaceManager?.activeWorkspace
                 else { return false }

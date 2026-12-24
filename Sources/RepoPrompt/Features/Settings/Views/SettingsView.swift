@@ -381,7 +381,7 @@ struct SettingsView: View {
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .manageWorkspaces:
             ManageWorkspacesView(isPresented: .constant(true), showCloseButton: false)
-                .environmentObject(windowState.workspaceManager)
+                .environment(windowState.workspaceManager)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .managePresets:
             if let activeWorkspace = windowState.workspaceManager.activeWorkspace {
@@ -390,7 +390,7 @@ struct SettingsView: View {
                     showCloseButton: false,
                     workspace: activeWorkspace
                 )
-                .environmentObject(windowState.workspaceManager)
+                .environment(windowState.workspaceManager)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
             } else {
                 VStack {
@@ -545,7 +545,7 @@ struct SettingsDetailViewport<Content: View>: View {
 }
 
 private struct SettingsObservingContent<Content: View>: View {
-    @ObservedObject private var fileManager: WorkspaceFilesViewModel
+    private let fileManager: WorkspaceFilesViewModel
     private let promptViewModel: PromptViewModel
     private let apiSettingsViewModel: APISettingsViewModel
     private let content: () -> Content
@@ -556,7 +556,7 @@ private struct SettingsObservingContent<Content: View>: View {
         apiSettingsViewModel: APISettingsViewModel,
         @ViewBuilder content: @escaping () -> Content
     ) {
-        _fileManager = ObservedObject(wrappedValue: fileManager)
+        self.fileManager = fileManager
         self.promptViewModel = promptViewModel
         self.apiSettingsViewModel = apiSettingsViewModel
         self.content = content

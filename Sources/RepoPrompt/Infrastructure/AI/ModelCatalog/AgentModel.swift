@@ -114,6 +114,7 @@ enum AgentModel: String, CaseIterable, Codable {
     case claudeSonnet5 = "claude-sonnet-5"
     case claudeSonnet46 = "claude-sonnet-4-6"
     case claudeSonnet45 = "claude-sonnet-4-5"
+    case claudeOpus56 = "claude-opus-5-6"
     case claudeOpus55 = "claude-opus-5-5"
     case claudeOpus5 = "claude-opus-5"
     case claudeOpus48 = "claude-opus-4-8"
@@ -214,6 +215,7 @@ enum AgentModel: String, CaseIterable, Codable {
         case .claudeSonnet5: "Sonnet 5"
         case .claudeSonnet46: "Sonnet 4.6"
         case .claudeSonnet45: "Sonnet 4.5"
+        case .claudeOpus56: "Opus 5.6"
         case .claudeOpus55: "Opus 5.5"
         case .claudeOpus5: "Opus 5"
         case .claudeOpus48: "Opus 4.8"
@@ -308,6 +310,7 @@ enum AgentModel: String, CaseIterable, Codable {
         case .claudeSonnet5: "Pinned Claude Sonnet 5. Balanced speed and capability with 1M context for everyday engineering."
         case .claudeSonnet46: "Pinned Claude Sonnet 4.6. Balanced speed and capability for everyday engineering."
         case .claudeSonnet45: "Pinned Claude Sonnet 4.5. Balanced speed and capability for everyday engineering."
+        case .claudeOpus56: "Pinned Claude Opus 5.6 with 1M context for long-running agentic coding and knowledge work."
         case .claudeOpus55: "Pinned Claude Opus 5.5 with 1M context for long-running agentic coding and knowledge work."
         case .claudeOpus5: "Pinned Claude Opus 5 with 1M context for demanding reasoning and long-horizon agentic work. Requires Claude Code 2.1.219 or newer."
         case .claudeOpus48: "Pinned Claude Opus 4.8 with native 1M context. Opus-tier capability for complex reasoning and architecture."
@@ -398,7 +401,7 @@ enum AgentModel: String, CaseIterable, Codable {
                 .defaultModel,
                 .claudeFable, .claudeFable52, .claudeFable51, .claudeFable5, .claudeMythos51,
                 .claudeOpus1m,
-                .claudeOpus, .claudeOpus55, .claudeOpus5, .claudeOpus48, .claudeOpus47, .claudeOpus46, .claudeOpus45,
+                .claudeOpus, .claudeOpus56, .claudeOpus55, .claudeOpus5, .claudeOpus48, .claudeOpus47, .claudeOpus46, .claudeOpus45,
                 .claudeSonnet, .claudeSonnet55, .claudeSonnet5, .claudeSonnet46, .claudeSonnet45,
                 .claudeHaiku, .claudeHaiku45
             ]
@@ -734,7 +737,7 @@ enum AgentModel: String, CaseIterable, Codable {
             [.fast, .exploration, .engineering]
         case .gpt56SolHigh:
             [.complex, .engineering, .pair]
-        case .claudeFable, .claudeFable52, .claudeFable51, .claudeFable5, .claudeOpus55, .claudeOpus5:
+        case .claudeFable, .claudeFable52, .claudeFable51, .claudeFable5, .claudeOpus56, .claudeOpus55, .claudeOpus5:
             [.complex, .engineering, .pair, .extendedContext]
         case .claudeSonnet55:
             [.balanced, .engineering, .extendedContext]
@@ -754,7 +757,7 @@ enum AgentModel: String, CaseIterable, Codable {
              .gpt6SolLow, .gpt6SolMedium, .gpt6SolHigh, .gpt6SolXHigh, .gpt6SolMax,
              .gpt6LunaLow, .gpt6LunaMedium, .gpt6LunaHigh, .gpt6LunaXHigh, .gpt6LunaMax:
             1_050_000
-        case .claudeFable, .claudeFable52, .claudeFable51, .claudeFable5, .claudeMythos51, .claudeSonnet55, .claudeSonnet5, .claudeOpus55, .claudeOpus5, .claudeOpus48, .claudeOpus1m, .glm52_1m:
+        case .claudeFable, .claudeFable52, .claudeFable51, .claudeFable5, .claudeMythos51, .claudeSonnet55, .claudeSonnet5, .claudeOpus56, .claudeOpus55, .claudeOpus5, .claudeOpus48, .claudeOpus1m, .glm52_1m:
             1_000_000
         case .claudeSonnet, .claudeOpus, .claudeHaiku,
              .claudeSonnet46, .claudeSonnet45,

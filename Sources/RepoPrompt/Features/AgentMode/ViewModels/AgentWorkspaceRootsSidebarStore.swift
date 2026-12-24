@@ -578,7 +578,7 @@ final class AgentWorkspaceRootsSidebarStore {
             }
             .store(in: &cancellables)
 
-        workspaceManager.objectWillChange
+        workspaceManager.events.workspaceMetadataChanges
             .sink { [weak self] _ in
                 Task { @MainActor in
                     self?.scheduleWorkspaceMetadataResnapshot()

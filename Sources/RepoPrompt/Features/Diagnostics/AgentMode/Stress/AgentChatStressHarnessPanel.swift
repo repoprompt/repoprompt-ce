@@ -2,7 +2,7 @@
     import SwiftUI
 
     struct AgentChatStressHarnessPanel: View {
-        @ObservedObject var harness: AgentChatStressHarness
+        let harness: AgentChatStressHarness
         let currentTabID: UUID?
 
         var body: some View {

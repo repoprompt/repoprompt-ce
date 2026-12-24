@@ -212,6 +212,147 @@ final class DirectHeadlessFileSearchFilterTests: XCTestCase {
         }
     }
 
+    func testSearchFilesSkipsBinaryHonorsWholeWordRegexAndParallelDeterministicOrder() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let binaryURL = fixture.root.appendingPathComponent("binary.dat")
+        try Data([0x41, 0x00, 0x42] + Array("func resolve()".utf8)).write(to: binaryURL)
+
+        let crlfURL = fixture.root.appendingPathComponent("crlf.swift")
+        try Data("let unresolved = 1\r\nfunc   resolve(x: Int) {}\r\n".utf8).write(to: crlfURL)
+
+        for i in 0 ..< 40 {
+            let name = String(format: "batch/file_%02d.swift", i)
+            let url = fixture.root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let body = (i % 5 == 0) ? "line1\nfunc resolve(\(i))\n" : "line1\nunrelated_\(i)\n"
+            try body.write(to: url, atomically: true, encoding: .utf8)
+        }
+
+        let service = Self.service(roots: [fixture.root])
+
+        // 1. Regex search with ASCII literal hint ("resolve(") skips binary.dat and finds CRLF + batch files.
+        let regexResult = try await Self.value(service.searchFiles(Self.request([
+            "pattern": .string(#"func\s+resolve\("#),
+            "regex": .bool(true),
+            "max_results": .int(50)
+        ])))
+        let regexMatches = try XCTUnwrap(regexResult.objectValue?["matches"]?.arrayValue)
+        let regexPaths = regexMatches.compactMap { $0.objectValue?["path"]?.stringValue }
+        XCTAssertFalse(regexPaths.contains("binary.dat"))
+        XCTAssertTrue(regexPaths.contains("crlf.swift"))
+        let crlfMatch = try XCTUnwrap(regexMatches.first { $0.objectValue?["path"]?.stringValue == "crlf.swift" }?.objectValue)
+        XCTAssertEqual(crlfMatch["line"]?.intValue, 2)
+        XCTAssertEqual(crlfMatch["text"]?.stringValue, "func   resolve(x: Int) {}")
+        XCTAssertEqual(regexMatches.count, 9) // crlf.swift + 8 batch files (0,5,10,15,20,25,30,35)
+
+        // 2. Whole-word literal search skips `unresolved` on line 1 of crlf.swift and matches `resolve` on line 2.
+        let wholeWordResult = try await Self.value(service.searchFiles(Self.request([
+            "pattern": .string("resolve"),
+            "regex": .bool(false),
+            "whole_word": .bool(true),
+            "filter": .object(["paths": .array([.string("crlf.swift")])])
+        ])))
+        XCTAssertEqual(wholeWordResult.objectValue?["count"]?.intValue, 1)
+        XCTAssertEqual(wholeWordResult.objectValue?["matches"]?.arrayValue?.first?.objectValue?["line"]?.intValue, 2)
+
+        // 3. Regex with alternation, end-of-line anchor, and hex escape matches accurately (no false-negative hint).
+        let altResult = try await Self.value(service.searchFiles(Self.request([
+            "pattern": .string(#"unresolved|\x75nrelated_1$"#),
+            "regex": .bool(true),
+            "max_results": .int(10)
+        ])))
+        let altPaths = Set((altResult.objectValue?["matches"]?.arrayValue ?? []).compactMap { $0.objectValue?["path"]?.stringValue })
+        XCTAssertEqual(altPaths, ["crlf.swift", "batch/file_01.swift"])
+
+        // 4. Parallel search respects max_results and returns deterministic results across repeated runs.
+        let run1 = try await Self.value(service.searchFiles(Self.request([
+            "pattern": .string("func resolve("),
+            "regex": .bool(false),
+            "max_results": .int(4)
+        ])))
+        let run2 = try await Self.value(service.searchFiles(Self.request([
+            "pattern": .string("func resolve("),
+            "regex": .bool(false),
+            "max_results": .int(4)
+        ])))
+        XCTAssertEqual(run1.objectValue?["count"]?.intValue, 4)
+        XCTAssertEqual(run1, run2)
+    }
+
+    func testLineLocalAnchorsWordBoundariesAndUnicodeNewlines() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = Self.service(roots: [fixture.root])
+        try "before\nneedle\nafter\r猫cat\u{2028}caté\r\ncat\n7\nfoo(bar".write(
+            to: fixture.file, atomically: true, encoding: .utf8
+        )
+        func lines(_ pattern: String, regex: Bool, whole: Bool = false) async throws -> [Int] {
+            let result = try await Self.value(service.searchFiles(Self.request([
+                "pattern": .string(pattern), "mode": .string("content"),
+                "regex": .bool(regex), "whole_word": .bool(whole)
+            ])))
+            return try XCTUnwrap(result.objectValue?["matches"]?.arrayValue).compactMap { $0.objectValue?["line"]?.intValue }
+        }
+
+        let anchored = try await lines(#"\Aneedle\z"#, regex: true)
+        let digit = try await lines(#"[[:digit:]abc]"#, regex: true)
+        let word = try await lines("cat", regex: false, whole: true)
+        let punctuated = try await lines("foo(", regex: false, whole: true)
+        let across = try await lines("before\nneedle", regex: false)
+        XCTAssertEqual(anchored, [2])
+        XCTAssertTrue(digit.contains(7))
+        XCTAssertEqual(word, [6])
+        XCTAssertEqual(punctuated, [8])
+        XCTAssertEqual(across, [])
+    }
+
+    func testReplacedSnapshotRootDoesNotAuthorizeANewDestination() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = Self.service(roots: [fixture.root])
+        let before = try await Self.search(service)
+        XCTAssertEqual(before, Self.expected(["fixture.txt"]))
+        let outside = fixture.container.appendingPathComponent("outside")
+        try FileManager.default.moveItem(at: fixture.root, to: outside)
+        try FileManager.default.createSymbolicLink(at: fixture.root, withDestinationURL: outside)
+        let after = try await Self.search(service)
+        XCTAssertEqual(after, Self.expected([]))
+    }
+
+    func testEmptyFilterStillRejectsMalformedRegex() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = Self.service(roots: [fixture.root])
+        do {
+            _ = try await service.searchFiles(Self.request([
+                "pattern": .string("["), "regex": .bool(true),
+                "filter": .object(["paths": .array([.string("absent.txt")])])
+            ]))
+            XCTFail("Invalid expressions must be rejected even without candidate files")
+        } catch {
+            XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
+        }
+    }
+
+    func testLargeLinesHaveBoundedOutputAndRetainCountAcrossWaves() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = Self.service(roots: [fixture.root])
+        let line = "needle " + String(repeating: "x", count: 26000)
+        for index in 0 ..< 35 {
+            try line.write(to: fixture.root.appendingPathComponent("match-\(index)"), atomically: true, encoding: .utf8)
+        }
+        let query: [String: Value] = ["pattern": .string("needle"), "max_results": .int(25)]
+        let result = try await Self.value(service.searchFiles(Self.request(query)))
+        XCTAssertEqual(result.objectValue?["count"]?.intValue, 25)
+        XCTAssertEqual(result.objectValue?["matches"]?.arrayValue?.count, 1)
+        var countQuery = query
+        countQuery["count_only"] = .bool(true)
+        let count = try await Self.value(service.searchFiles(Self.request(countQuery)))
+        XCTAssertEqual(count, .object(["count": .int(25)]))
+    }
+
     private static func service(roots: [URL]) -> MCPDomainCanonicalWorkspaceService {
         let identity = DomainContextIdentity(workspaceID: UUID(), contextID: UUID())
         let snapshot: @Sendable () -> DomainCanonicalWorkspaceSnapshot = {

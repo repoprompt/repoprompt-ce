@@ -93,6 +93,8 @@ package struct NativeAgentRuntimeRuntimeInitStatus: Equatable {
         package let account: Account?
         package let pid: Int?
         package let modelsJSON: String?
+        /// Carried unchanged when the same initialize result is re-emitted with updated tools.
+        package let modelsReportedAt: ContinuousClock.Instant?
         package let fastModeStateJSON: String?
 
         package init(commands: [Command], agents: [Agent], outputStyle: String?, availableOutputStyles: [String], account: Account?, pid: Int?, modelsJSON: String?, fastModeStateJSON: String?) {
@@ -103,6 +105,7 @@ package struct NativeAgentRuntimeRuntimeInitStatus: Equatable {
             self.account = account
             self.pid = pid
             self.modelsJSON = modelsJSON
+            modelsReportedAt = modelsJSON == nil ? nil : .now
             self.fastModeStateJSON = fastModeStateJSON
         }
     }

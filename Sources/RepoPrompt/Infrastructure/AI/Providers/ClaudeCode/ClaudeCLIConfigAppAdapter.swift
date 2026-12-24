@@ -64,9 +64,11 @@ enum ClaudeCLIAppModelPolicy {
         guard let runtimeModel = specifier.runtimeModelParam else {
             throw AIProviderError.invalidModel
         }
+        let models = ClaudeDiscoveredModelStore.current.models
         return ClaudeCodeCLIModelSelection(
             modelArgument: runtimeModel,
-            effortLevel: specifier.explicitEffortLevel
+            effortLevel: models.supportedEffort(specifier.explicitEffortLevel, for: runtimeModel),
+            suppressesEffortSettings: models.entry(for: runtimeModel)?.efforts.isEmpty == true
         )
     }
 }

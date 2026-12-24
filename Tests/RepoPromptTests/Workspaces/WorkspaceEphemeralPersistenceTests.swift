@@ -110,7 +110,7 @@ import XCTest
             let rebuilds = manager.test_sessionCarrierIndexRebuildCount
             manager.test_sessionCarrierIndexMaintenanceRowsVisited = 0
             var publications = 0
-            let subscription = manager.$workspaces.dropFirst().sink { _ in publications += 1 }
+            let subscription = manager.events.workspacesChanges.dropFirst().sink { _ in publications += 1 }
             var update = originalTab
             update.selection = StoredSelection(selectedPaths: ["/stored/README.md"])
             XCTAssertTrue(manager.updateComposeTabStoredOnly(update, inWorkspaceID: seed.id))
@@ -150,7 +150,7 @@ import XCTest
             let workspace = WorkspaceModel(name: "Identity owner", repoPaths: [], ephemeralFlag: true, composeTabs: [tab])
             manager.workspaces = [workspace]
             var publications = 0
-            let subscription = manager.$workspaces.dropFirst().sink { _ in publications += 1 }
+            let subscription = manager.events.workspacesChanges.dropFirst().sink { _ in publications += 1 }
             let rebuilds = manager.test_sessionCarrierIndexRebuildCount
             var update = tab
             update.activeAgentSessionID = UUID()
@@ -185,7 +185,7 @@ import XCTest
                 manager.workspaces = models
                 let rebuilds = manager.test_sessionCarrierIndexRebuildCount
                 var publications = 0
-                let subscription = manager.$workspaces.dropFirst().sink { _ in publications += 1 }
+                let subscription = manager.events.workspacesChanges.dropFirst().sink { _ in publications += 1 }
                 var update = tab
                 update.selection = StoredSelection(selectedPaths: ["/first-match"])
                 manager.updateComposeTabStoredOnly(update)
@@ -239,7 +239,7 @@ import XCTest
             var publications = Array(repeating: 0, count: observed.count)
             let subscriptions = observed.enumerated().map { index, manager in
                 manager.test_sessionCarrierIndexMaintenanceRowsVisited = 0
-                return manager.$workspaces.dropFirst().sink { _ in publications[index] += 1 }
+                return manager.events.workspacesChanges.dropFirst().sink { _ in publications[index] += 1 }
             }
             defer { subscriptions.forEach { $0.cancel() } }
             let selection = StoredSelection(selectedPaths: (0 ..< 500).map { "/stress/File\($0).swift" })
@@ -368,7 +368,7 @@ import XCTest
             let prompt = manager.promptViewModel
             prompt.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
             var interrupted = false
-            let subscription = manager.$workspaces.sink { models in
+            let subscription = manager.events.workspacesChanges.sink { models in
                 guard !interrupted,
                       models.first(where: { $0.id == workspace.id })?.activeComposeTabID == target.id
                 else { return }
@@ -550,7 +550,7 @@ import XCTest
             notified.assertForOverFulfill = false
             let readerAdopted = expectation(description: "another window reloads the colour from disk")
             readerAdopted.assertForOverFulfill = false
-            let subscription = reader.$workspaces.sink { workspaces in
+            let subscription = reader.events.workspacesChanges.sink { workspaces in
                 if workspaces.first(where: { $0.id == workspace.id })?.color == "teal" {
                     readerAdopted.fulfill()
                 }

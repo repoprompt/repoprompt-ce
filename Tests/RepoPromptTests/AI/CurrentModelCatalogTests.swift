@@ -1,6 +1,12 @@
+import Combine
 import Foundation
+import Observation
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptClaudeProvider
 @testable import RepoPromptHTTPProviders
+import RepoPromptSecureStorage
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp
 
@@ -194,6 +200,23 @@ final class CurrentModelCatalogTests: XCTestCase {
         }
     }
 
+    func testClaudeCodePickerListsOpus56BetweenOpusLatestAndOpus55() throws {
+        let picker = ClaudeCodeAIModelCatalog.modelsForPicker()
+        let opusLatest = try XCTUnwrap(picker.firstIndex(of: .claudeCodeOpus))
+        let opus56 = try XCTUnwrap(picker.firstIndex(of: .claudeCodeModel(specifier: "claude-opus-5-6")))
+        let opus55 = try XCTUnwrap(picker.firstIndex(of: .claudeCodeModel(specifier: "claude-opus-5-5")))
+        XCTAssertLessThan(opusLatest, opus56)
+        XCTAssertLessThan(opus56, opus55)
+
+        let specifiers = ["claude-opus-5-6"] + ["low", "medium", "high", "xhigh", "max"].map { "claude-opus-5-6:\($0)" }
+        XCTAssertEqual(picker[opus56 ..< opus55].compactMap { ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: $0) }, specifiers)
+        for model in picker[opus56 ..< opus55] {
+            XCTAssertEqual(AIModel.fromModelName(model.rawValue), model, model.rawValue)
+        }
+        XCTAssertEqual(ClaudeCodeAIModelCatalog.displayName(for: "claude-opus-5-6:high"), "Claude Code Opus 5.6 High")
+        XCTAssertEqual(ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: .claudeCodeOpus), "opus")
+    }
+
     // MARK: Defaults
 
     func testPriorityListsPromoteGPT61SolAheadOfGPT56Sol() throws {
@@ -322,5 +345,359 @@ final class OpenAIProModeTests: XCTestCase {
 
     private func json(_ request: URLRequest) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+    }
+}
+
+/// Every test binds its own store and defaults suite, so the user's stored list is never read or written.
+@MainActor
+final class ClaudeDiscoveredModelTests: XCTestCase {
+    private var suiteName = ""
+    private var defaults: UserDefaults!
+
+    /// Follows Claude Code's `ModelInfo` schema: aliases carry the concrete model in `resolvedModel`.
+    private static let modelsJSON = """
+    [
+      {"value": "default", "resolvedModel": "claude-opus-5-6[1m]", "displayName": "Default (recommended)", "description": "Opus 5.6",
+       "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+      {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6",
+       "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsFastMode": true},
+      {"value": "opus[1m]", "resolvedModel": "claude-opus-5-6[1m]", "displayName": "Opus (1M context)", "description": "Opus 5.6"},
+      {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku", "description": "Haiku 4.5"},
+      {"value": "claude-opus-5-7", "displayName": "Opus 5.7", "description": "Next Opus",
+       "supportsEffort": true, "supportedEffortLevels": ["high", "low", "turbo", 3]},
+      {"value": "fable", "resolvedModel": "claude-fable-6", "displayName": "Fable", "description": "Next Fable"},
+      {"value": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "Already built in"},
+      {"value": "claude-opus-5-9", "displayName": "Opus 5.9", "description": "Not selectable", "disabled": true},
+      {"value": "glm-5.1", "displayName": "GLM 5.1", "description": "Not a Claude model"},
+      {"value": 7, "displayName": "Bad value"},
+      {"displayName": "No value"},
+      "not an object",
+      null
+    ]
+    """
+
+    private let availability = AgentModelCatalog.AvailabilityContext(
+        claudeCodeAvailable: true, codexAvailable: false, openCodeAvailable: false
+    )
+
+    override func setUp() async throws {
+        suiteName = "ClaudeDiscoveredModelTests.\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    }
+
+    override func tearDown() async throws {
+        defaults.removePersistentDomain(forName: suiteName)
+        // Catalog reads refresh the shared admission index; drop anything recorded from a test store.
+        AgentModelCatalogRuntime.shared.invalidate(.claudeCode)
+    }
+
+    /// Clears the shared suite first, so a list stored earlier in the same test cannot leak in.
+    private func emptyStore() -> ClaudeDiscoveredModelStore {
+        defaults.removePersistentDomain(forName: suiteName)
+        return ClaudeDiscoveredModelStore(defaults: defaults)
+    }
+
+    private func populatedStore() -> ClaudeDiscoveredModelStore {
+        let store = emptyStore()
+        store.accept(modelsJSON: Self.modelsJSON)
+        return store
+    }
+
+    private func bind<T>(_ store: ClaudeDiscoveredModelStore, _ body: () throws -> T) rethrows -> T {
+        try ClaudeDiscoveredModelStore.currentStore.withValue(store, operation: body)
+    }
+
+    // MARK: Decoding
+
+    func testDecodingKeepsUsableRowsAndSkipsTheRest() throws {
+        let models = try XCTUnwrap(ClaudeDiscoveredModels(modelsJSON: Self.modelsJSON))
+        XCTAssertEqual(models.entries, [
+            .init(id: "claude-opus-5-7", displayName: "Opus 5.7", description: "Next Opus", efforts: [.low, .high]),
+            .init(id: "claude-fable-6", displayName: "Fable 6", description: "Next Fable", efforts: [])
+        ])
+        XCTAssertEqual(models.aliasVersions, ["opus": "5.6", "opus[1m]": "5.6", "haiku": "4.5", "fable": "6"])
+    }
+
+    func testAliasResolvingOutsideItsFamilyGetsNoVersion() throws {
+        let models = try XCTUnwrap(ClaudeDiscoveredModels(modelsJSON: #"[{"value": "opus", "resolvedModel": "claude-sonnet-5-5"}]"#))
+        XCTAssertTrue(models.aliasVersions.isEmpty)
+    }
+
+    // MARK: Persistence
+
+    func testLastGoodListSurvivesRelaunchAndUnusableLists() {
+        XCTAssertEqual(emptyStore().models, ClaudeDiscoveredModels())
+        XCTAssertTrue((defaults.persistentDomain(forName: suiteName) ?? [:]).isEmpty, "Reading must not write")
+
+        let store = populatedStore()
+        let expected = store.models
+        XCTAssertFalse(expected.entries.isEmpty)
+        for unusable in ["", "{}", "[]", "not json", #"[{"value": "opus", "displayName": "Opus"}]"#] {
+            store.accept(modelsJSON: unusable)
+            XCTAssertEqual(store.models, expected, unusable)
+        }
+        let relaunched = ClaudeDiscoveredModelStore(defaults: defaults)
+        XCTAssertEqual(relaunched.models, expected, "A new process restores the stored list")
+    }
+
+    // MARK: Pickers
+
+    func testAgentPickerAppendsUnknownModelsAndLeavesBuiltInRowsInPlace() {
+        for variants in [true, false] {
+            let options = { AgentModelCatalog.options(for: .claudeCode, availability: self.availability, includeClaudeEffortVariants: variants) }
+            let builtIn = bind(emptyStore(), options)
+            let merged = bind(populatedStore(), options)
+            XCTAssertEqual(Array(merged.prefix(builtIn.count)).map(\.rawValue), builtIn.map(\.rawValue))
+            XCTAssertEqual(
+                merged.dropFirst(builtIn.count).map(\.rawValue),
+                variants ? ["claude-opus-5-7:low", "claude-opus-5-7:high", "claude-fable-6"] : ["claude-opus-5-7", "claude-fable-6"]
+            )
+            for (before, after) in zip(builtIn, merged) where before.displayName != after.displayName {
+                XCTAssertTrue(before.displayName.contains("Latest"), before.displayName)
+                XCTAssertEqual(before.description, after.description)
+            }
+        }
+    }
+
+    func testAgentMenuOffersOnlyTheEffortsClaudeCodeListed() throws {
+        try bind(populatedStore()) {
+            let menu = AgentModelCatalog.claudeMenu(
+                for: AgentModelCatalog.options(for: .claudeCode, availability: availability), agentKind: .claudeCode
+            )
+            let opus = try XCTUnwrap(menu.groups.first { $0.baseModelRaw == "claude-opus-5-7" })
+            XCTAssertEqual(opus.displayName, "Opus 5.7")
+            XCTAssertEqual(opus.options.map(\.rawValue), ["claude-opus-5-7:low", "claude-opus-5-7:high"])
+            let fable = try XCTUnwrap(menu.groups.first { $0.baseModelRaw == "claude-fable-6" })
+            XCTAssertEqual(fable.options.map(\.rawValue), ["claude-fable-6"])
+            XCTAssertFalse(fable.rendersAsSubmenu)
+        }
+    }
+
+    func testOraclePickerAppendsUnknownModelsAndTheirRawValuesRoundTrip() throws {
+        let builtIn = bind(emptyStore()) { ClaudeCodeAIModelCatalog.modelsForPicker() }
+        try bind(populatedStore()) {
+            let merged = ClaudeCodeAIModelCatalog.modelsForPicker()
+            XCTAssertEqual(Array(merged.prefix(builtIn.count)), builtIn)
+            let added = Array(merged.dropFirst(builtIn.count))
+            XCTAssertEqual(
+                added.compactMap(ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for:)),
+                ["claude-opus-5-7", "claude-opus-5-7:low", "claude-opus-5-7:high", "claude-fable-6"]
+            )
+            for model in added {
+                XCTAssertEqual(AIModel.fromModelName(model.rawValue), model, model.rawValue)
+            }
+            let groups = ClaudeCodeAIModelCatalog.menu(for: merged).groups
+            XCTAssertEqual(groups.suffix(2).map(\.displayName), ["Fable 6", "Opus 5.7"])
+            let opus = try XCTUnwrap(groups.last)
+            XCTAssertEqual(opus.options.map(\.displayName), ["Low", "High"])
+        }
+    }
+
+    func testLatestAliasShowsItsVersionAndKeepsItsWireID() throws {
+        XCTAssertEqual(
+            bind(emptyStore()) { AgentModelCatalog.displayName(for: "opus:high", agentKind: .claudeCode, availability: availability) },
+            "Opus Latest High"
+        )
+        try bind(populatedStore()) {
+            let options = AgentModelCatalog.options(for: .claudeCode, availability: availability)
+            XCTAssertEqual(options.first { $0.rawValue == "opus:high" }?.displayName, "Opus Latest (5.6) High")
+            XCTAssertEqual(options.first { $0.rawValue == "claude-opus-5-6:high" }?.displayName, "Opus 5.6 High")
+            XCTAssertEqual(
+                AgentModelCatalog.displayName(for: "opus:high", agentKind: .claudeCode, availability: availability),
+                "Opus Latest (5.6) High"
+            )
+
+            let groups = ClaudeCodeAIModelCatalog.menu(for: ClaudeCodeAIModelCatalog.modelsForPicker()).groups
+            let opus = try XCTUnwrap(groups.first { $0.baseModelRaw == "opus" })
+            XCTAssertEqual(opus.displayName, "Opus Latest (5.6)")
+            XCTAssertEqual(opus.options.first?.model.rawValue, "claude_code__opus:low")
+            XCTAssertEqual(ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: .claudeCodeOpus), "opus")
+            XCTAssertEqual(AIModel.claudeCodeOpus.displayName, "Claude Code Opus Latest (5.6)")
+            XCTAssertEqual(AIModel.claudeCodeHaiku.displayName, "Claude Code Haiku Latest (4.5)")
+            XCTAssertEqual(AIModel.claudeCodeHaiku.rawValue, "haiku")
+        }
+    }
+
+    func testChangedListRefreshesLabelReadersAndTheSettingsModelList() async {
+        let store = emptyStore()
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let api = bind(store) {
+            APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys),
+                keyManager: keys,
+                loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { false },
+                antigravityCLIInstalledProvider: { false },
+                devinRuntimeInstalledProvider: { false }
+            )
+        }
+        defer { api.prepareForWindowClose() }
+
+        let rebuilt = expectation(description: "The settings model list gains the discovered model")
+        rebuilt.assertForOverFulfill = false
+        let subscription = api.events.availableModelsChanges.sink { models in
+            if models.contains(.claudeCodeModel(specifier: "claude-opus-5-7")) { rebuilt.fulfill() }
+        }
+        defer { subscription.cancel() }
+
+        // `opus` keeps its identity and only gains a version, so the model list alone cannot announce it.
+        let relabeled = expectation(description: "A reader of the alias label is notified")
+        bind(store) {
+            api.isClaudeCodeConnected = true
+            withObservationTracking {
+                XCTAssertEqual(
+                    AgentModelCatalog.displayName(for: "opus:high", agentKind: .claudeCode, availability: availability),
+                    "Opus Latest High"
+                )
+            } onChange: {
+                relabeled.fulfill()
+            }
+            store.accept(modelsJSON: Self.modelsJSON)
+        }
+        await fulfillment(of: [relabeled, rebuilt], timeout: 5)
+    }
+
+    // MARK: Guards
+
+    func testOnlyNativeClaudeSessionsFeedTheCatalog() {
+        let viewModel = AgentModeViewModel(
+            testWorkspacePath: FileManager.default.currentDirectoryPath,
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Discovery tests must not start a Codex session") }
+        )
+        let status = NativeAgentRuntimeRuntimeInitStatus(
+            sessionID: nil, tools: [], mcpServerStatuses: [:],
+            initializeResponse: NativeAgentRuntimeRuntimeInitStatus.InitializeResponseSnapshot(
+                commands: [], agents: [], outputStyle: nil, availableOutputStyles: [], account: nil, pid: nil,
+                modelsJSON: Self.modelsJSON, fastModeStateJSON: nil
+            )
+        )
+        let store = emptyStore()
+        bind(store) {
+            for agent in [AgentProviderKind.claudeCodeGLM, .kimiCode, .customClaudeCompatible] {
+                let session = AgentTabSession(tabID: UUID())
+                session.selectedAgent = agent
+                viewModel.claudeCoordinator.observeRuntimeInit(status, session: session)
+                XCTAssertEqual(store.models, ClaudeDiscoveredModels(), agent.rawValue)
+            }
+            let native = AgentTabSession(tabID: UUID())
+            native.selectedAgent = .claudeCode
+            viewModel.claudeCoordinator.observeRuntimeInit(status, session: native)
+            XCTAssertEqual(store.models.entries.map(\.id), ["claude-opus-5-7", "claude-fable-6"])
+        }
+    }
+
+    func testOlderRuntimeStatusCannotReplaceNewerDiscovery() {
+        let store = emptyStore()
+        let first = ContinuousClock.now
+        let other = #"[{"value":"opus","resolvedModel":"claude-opus-5-7"}]"#
+        store.accept(modelsJSON: Self.modelsJSON, reportedAt: first)
+        store.accept(modelsJSON: other, reportedAt: first.advanced(by: .seconds(1)))
+        store.accept(modelsJSON: Self.modelsJSON, reportedAt: first)
+        XCTAssertEqual(store.models.aliasVersions["opus"], "5.7")
+        store.accept(modelsJSON: other, reportedAt: first.advanced(by: .seconds(3)))
+        store.accept(modelsJSON: Self.modelsJSON, reportedAt: first.advanced(by: .seconds(2)))
+        XCTAssertEqual(ClaudeDiscoveredModelStore(defaults: defaults).models.aliasVersions["opus"], "5.7")
+    }
+
+    func testNoEffortModelDoesNotInheritAnEffortAtLaunch() async throws {
+        try await ClaudeDiscoveredModelStore.currentStore.withValue(populatedStore()) {
+            let config = ClaudeCodeAgentConfig.agentMode(modelString: "claude-fable-6", effortLevel: .high)
+            XCTAssertNil(config.effortLevel)
+            let cli = try ClaudeCLIAppModelPolicy.resolveModelSelection(.claudeCodeModel(specifier: "claude-fable-6:high"))
+            XCTAssertNil(cli.effortLevel)
+            XCTAssertTrue(cli.suppressesEffortSettings)
+            let resolver = ClaudeCodeLaunchEnvironmentResolver(zaiKeyProvider: { nil })
+            let native = try await resolver.resolve(variant: .standard, requestedModel: "claude-fable-6")
+            XCTAssertTrue(native.suppressesEffortSettings)
+            XCTAssertTrue(native.removedEnvironmentKeys.contains("CLAUDE_CODE_EFFORT_LEVEL"))
+            let opus = try await resolver.resolve(variant: .standard, requestedModel: "claude-opus-5-7")
+            XCTAssertFalse(opus.suppressesEffortSettings)
+            XCTAssertFalse(opus.removedEnvironmentKeys.contains("CLAUDE_CODE_EFFORT_LEVEL"))
+
+            #if DEBUG
+                let controller = ClaudeNativeProcessSessionController(
+                    host: ClaudeNativeSessionAppHost(), runID: UUID(), tabID: UUID(), windowID: 1,
+                    workspacePath: nil, config: .discovery(commandName: "/usr/bin/false")
+                )
+                let request = try await controller.test_resolveApplyFlagSettingsRequest(model: "claude-fable-6", effortLevel: .high)
+                let settings = try XCTUnwrap(request?["settings"] as? [String: Any])
+                XCTAssertEqual(settings["model"] as? String, "claude-fable-6")
+                XCTAssertNil(settings["effortLevel"])
+                let supported = try await controller.test_resolveApplyFlagSettingsRequest(model: "claude-opus-5-7", effortLevel: .low)
+                XCTAssertEqual((supported?["settings"] as? [String: Any])?["effortLevel"] as? String, "low")
+                await controller.shutdown()
+            #endif
+        }
+    }
+
+    func testDiscoveryNeverReachesCompatibleBackendCatalogs() {
+        let context = AgentModelCatalog.AvailabilityContext(
+            zaiConfigured: true, kimiConfigured: true, customClaudeCompatibleConfigured: true
+        )
+        for agent in [AgentProviderKind.claudeCodeGLM, .kimiCode, .customClaudeCompatible] {
+            let options = { AgentModelCatalog.options(for: agent, availability: context) }
+            XCTAssertEqual(bind(populatedStore(), options), bind(emptyStore(), options), agent.rawValue)
+        }
+    }
+
+    func testDiscoveryChangesNoDefaultRoleOrRoutedModel() throws {
+        func choices() throws -> [String] {
+            let roles = AgentModelCatalog.taskLabels.map {
+                AgentModelCatalog.resolveTaskLabelKind($0.kind, availability: availability)?.modelRaw ?? "none"
+            }
+            let routed = try AgentTaskRoutingCandidateBuilder()
+                .build(allowedProviders: [.claudeCode], availability: availability)
+                .map(\.target.modelRaw)
+            return [
+                AgentModelCatalog.defaultModelRaw(for: .claudeCode, availability: availability),
+                AgentModelCatalog.normalizeSelection(agentRaw: "claudeCode", modelRaw: nil, availability: availability).modelRaw,
+                AgentModelCatalog.normalizeSelection(agentRaw: "claudeCode", modelRaw: "not-a-model", availability: availability).modelRaw
+            ] + roles + routed
+        }
+        let before = try bind(emptyStore()) { try choices() }
+        XCTAssertEqual(before.first, "opus")
+        XCTAssertEqual(try bind(populatedStore()) { try choices() }, before)
+        bind(populatedStore()) {
+            XCTAssertFalse(AgentModelCatalog.options(for: .claudeCode, availability: availability).contains(where: \.isProviderDefault))
+        }
+    }
+
+    func testSavedDiscoveredModelRestoresWithoutTheStoredList() {
+        bind(emptyStore()) {
+            for raw in ["claude-opus-5-7", "claude-opus-5-7:high", "claude-opus-5-7:xhigh"] {
+                let restored = AgentModelCatalog.normalizePersistedSelection(agentRaw: "claudeCode", modelRaw: raw, availability: .none)
+                XCTAssertEqual(restored.modelRaw, raw)
+                XCTAssertTrue(AgentModelCatalog.isValid(rawModel: raw, for: .claudeCode, availability: availability), raw)
+                let oracleRaw = "claude_code__\(raw)"
+                XCTAssertEqual(AIModel.fromModelName(oracleRaw)?.rawValue, oracleRaw)
+            }
+            XCTAssertEqual(
+                AgentModelCatalog.displayName(for: "claude-opus-5-7:high", agentKind: .claudeCode, availability: availability),
+                "Opus 5.7 High"
+            )
+            XCTAssertEqual(ClaudeCodeAIModelCatalog.displayName(for: "claude-opus-5-7"), "Claude Code Opus 5.7")
+            XCTAssertFalse(AgentModelCatalog.isValid(rawModel: "gpt-9", for: .claudeCode, availability: availability))
+        }
+    }
+
+    func testSavedEffortSurvivesAListThatNoLongerOffersIt() {
+        bind(populatedStore()) {
+            XCTAssertTrue(AgentModelCatalog.isValid(rawModel: "claude-opus-5-7:xhigh", for: .claudeCode, availability: availability))
+        }
+    }
+
+    func testExplicitMCPRequestStillNeedsAListedModel() throws {
+        let modelID = "claudeCode:claude-opus-5-7:high"
+        XCTAssertThrowsError(try bind(emptyStore()) {
+            try AgentMCPSelectionResolver.resolve(modelID: modelID, availability: availability)
+        })
+        try bind(populatedStore()) {
+            XCTAssertEqual(try AgentMCPSelectionResolver.resolve(modelID: modelID, availability: availability).modelRaw, "claude-opus-5-7:high")
+            for invalid in ["claudeCode:claude-opus-5-7:xhigh", "claudeCode:claude-fable-6:high"] {
+                XCTAssertThrowsError(try AgentMCPSelectionResolver.resolve(modelID: invalid, availability: availability))
+            }
+            let bare = try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:claude-fable-6", availability: availability)
+            XCTAssertEqual(bare.modelRaw, "claude-fable-6")
+        }
     }
 }

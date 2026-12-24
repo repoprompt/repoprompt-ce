@@ -16,6 +16,19 @@ package struct ConversationEntry {
     }
 }
 
+/// A single ordered block produced from `AIMessage` context sections, annotated with whether
+/// providers that support explicit prompt caching (e.g. Anthropic) should place a cache
+/// breakpoint at the end of the block.
+package struct PromptTailBlock: Equatable, Sendable {
+    package let text: String
+    package let isCacheBreakpoint: Bool
+
+    package init(text: String, isCacheBreakpoint: Bool) {
+        self.text = text
+        self.isCacheBreakpoint = isCacheBreakpoint
+    }
+}
+
 /// Keep each piece separate. We also provide "XML getters" for certain fields.
 package struct AIMessage {
     /// The main system prompt
@@ -172,43 +185,82 @@ package struct AIMessage {
     ///     tail instead of being sent as an independent `.system` role.
     /// - Returns: A single string, without leading / trailing blank lines.
     package func buildTail(embedSystemPrompt: Bool) -> String {
-        var parts: [String] = []
+        var parts = buildCacheableTailBlocks().map(\.text)
+        if embedSystemPrompt, !systemPrompt.isEmpty {
+            if !parts.isEmpty { parts.append("") }
+            parts.append(systemPrompt)
+        }
+        return parts.joined(separator: "\n\n")
+    }
 
-        // ───── 1)  Optional *top* copy of the user instructions  ─────
+    /// Only a contiguous context prefix can move ahead of history. Once the caller
+    /// asks for a turn-specific section, the rest stay in order on the current turn.
+    package func conversationTail(embedSystemPrompt: Bool = false) -> (prefix: [PromptTailBlock], turn: [PromptTailBlock]) {
+        let blocks = buildCacheableTailBlocks()
+        let count = blocks.prefix(while: \.isCacheBreakpoint).count
+        var turn = blocks.dropFirst(count).map { PromptTailBlock(text: $0.text, isCacheBreakpoint: false) }
+        if embedSystemPrompt, !systemPrompt.isEmpty {
+            let separator = blocks.isEmpty ? "" : "\n\n"
+            turn.append(PromptTailBlock(text: separator + systemPrompt, isCacheBreakpoint: false))
+        }
+        return (Array(blocks.prefix(count)), turn)
+    }
+
+    /// Splits the non-conversation prompt sections into cache-aligned blocks while honoring
+    /// `promptSectionsOrder` and `disabledPromptSections`.
+    ///
+    /// Contiguous stable repository-context sections (`.fileMap`, `.fileContents`) are grouped into
+    /// a single cacheable block, `.gitDiff` forms its own cacheable breakpoint so `<workspace_context>`
+    /// stays cached across diff-free (`chat`/`plan`) and diff-bearing (`review`) turns, and
+    /// mode/per-turn `.metaPrompts` stay uncached at the tail.
+    package func buildCacheableTailBlocks() -> [PromptTailBlock] {
+        var blocks: [PromptTailBlock] = []
+
         if duplicateUserInstructionsAtTop,
            let userBlock = conversationMessages.last(where: { $0.role == .user })?.content,
            !userBlock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            parts.append(userBlock)
+            blocks.append(PromptTailBlock(text: userBlock, isCacheBreakpoint: false))
         }
 
-        // ───── 2)  Auto‑generated sections in caller‑defined order  ─────
+        var pendingWorkspaceParts: [String] = []
+        func flushWorkspaceContext() {
+            guard !pendingWorkspaceParts.isEmpty else { return }
+            blocks.append(PromptTailBlock(
+                text: pendingWorkspaceParts.joined(separator: "\n\n"),
+                isCacheBreakpoint: true
+            ))
+            pendingWorkspaceParts.removeAll(keepingCapacity: true)
+        }
+
         for section in promptSectionsOrder where !disabledPromptSections.contains(section) {
             switch section {
             case .fileMap:
-                if !fileTree.isEmpty { parts.append(fileTreeXML) }
+                if !fileTree.isEmpty {
+                    pendingWorkspaceParts.append(fileTreeXML)
+                }
             case .fileContents:
-                if !fileBlocks.isEmpty { parts.append(fileBlocksXML) }
-            case .metaPrompts:
-                if !metaPrompts.isEmpty {
-                    parts.append(metaPrompts.joined(separator: "\n"))
+                if !fileBlocks.isEmpty {
+                    pendingWorkspaceParts.append(fileBlocksXML)
                 }
             case .gitDiff:
                 if let diff = gitDiff, !diff.isEmpty {
-                    parts.append(gitDiffXML)
+                    flushWorkspaceContext()
+                    blocks.append(PromptTailBlock(text: gitDiffXML, isCacheBreakpoint: true))
+                }
+            case .metaPrompts:
+                if !metaPrompts.isEmpty {
+                    flushWorkspaceContext()
+                    blocks.append(PromptTailBlock(
+                        text: metaPrompts.joined(separator: "\n"),
+                        isCacheBreakpoint: false
+                    ))
                 }
             case .userInstructions:
-                // User-authored block, never auto-prepended.
                 continue
             }
         }
-
-        // ───── 3)  Inline system prompt (optional)  ─────
-        if embedSystemPrompt, !systemPrompt.isEmpty {
-            if !parts.isEmpty { parts.append("") } // blank line separator
-            parts.append(systemPrompt)
-        }
-
-        return parts.joined(separator: "\n\n")
+        flushWorkspaceContext()
+        return blocks
     }
 }

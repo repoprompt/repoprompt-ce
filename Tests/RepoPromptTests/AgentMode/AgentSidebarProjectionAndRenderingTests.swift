@@ -1276,6 +1276,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         let rowContentRevisionBefore = fixture.vm.ui.sessionSidebar.snapshot.rowContentRevision
         let fingerprintBefore = fixture.vm.makeSessionSidebarContentFingerprint()
         renderedTitles = []
+        changedModelFields = []
 
         // The production chain (`.activeComposeTabChanged` → `onTabChanged` → `syncAllActiveUIState`)
         // runs the sidebar sync; the selected tab must not count as row content.
@@ -1476,8 +1477,20 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         let fixture = try await makeFixture()
         renderedTitles = []
 
-        fixture.state.promptManager.promptText = "unrelated draft text"
+        // Exercise the actual workspace publication even when the host lays out faster than the debounce.
+        let manager = fixture.state.workspaceManager
+        let text = "unrelated draft text"
+        let published = expectation(description: "prompt observation committed")
+        manager.deferredPromptObservationDidFinishForTesting = { value in
+            if value == text { published.fulfill() }
+        }
+        defer { manager.deferredPromptObservationDidFinishForTesting = nil }
+
+        fixture.state.promptManager.promptText = text
         fixture.state.promptManager.instructionsHeight += 10
+        let result = await XCTWaiter.fulfillment(of: [published], timeout: 5)
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(manager.composeTab(with: fixture.tabs[0].id)?.promptText, text)
         await render(fixture, currentTabID: fixture.tabs[0].id)
 
         XCTAssertEqual(renderedTitles, [], "Prompt publishes the sidebar never reads must not re-render rows")

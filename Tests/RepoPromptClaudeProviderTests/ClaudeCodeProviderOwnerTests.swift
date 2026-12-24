@@ -100,6 +100,58 @@ final class ClaudeCodeProviderOwnerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: leasedURL.path))
     }
 
+    func testOnlyNativeClaudeReportsItsModelList() {
+        let response: [String: Any] = ["models": [["value": "claude-opus-5-7", "displayName": "Opus 5.7"]], "pid": 42]
+        for variant in [ClaudeCodeRuntimeVariant.glm, .kimi, .customCompatible] {
+            let snapshot = ClaudeNativeProcessSessionController.parseInitializeResponseSnapshot(from: response, variant: variant)
+            XCTAssertNil(snapshot.modelsJSON, variant.rawValue)
+            XCTAssertEqual(snapshot.pid, 42, "Only the model list is withheld")
+        }
+        XCTAssertEqual(
+            ClaudeNativeProcessSessionController.parseInitializeResponseSnapshot(from: response, variant: .standard).modelsJSON,
+            #"[{"displayName":"Opus 5.7","value":"claude-opus-5-7"}]"#
+        )
+    }
+
+    func testNativeModelCapabilitiesComeFromTheSelectableConcreteRowInEitherOrder() throws {
+        let alias = #"{"value":"default","resolvedModel":"claude-opus-5-7","supportedEffortLevels":["max"]}"#
+        let direct = #"{"value":"claude-opus-5-7","supportedEffortLevels":["low"],"unexpected":"do not persist"}"#
+        let disabled = #"{"value":"claude-fable-6","disabled":true}"#
+        let fable = #"{"value":"fable","resolvedModel":"claude-fable-6"}"#
+        let noEffort = #"{"value":"claude-haiku-5-5","supportsEffort":false,"supportedEffortLevels":["high"]}"#
+        for rows in [[alias, direct, fable, disabled, noEffort], [direct, alias, disabled, fable, noEffort]] {
+            let list = try XCTUnwrap(ClaudeNativeModelList(modelsJSON: "[" + rows.joined(separator: ",") + "]"))
+            XCTAssertFalse(list.storageJSON.contains("unexpected"))
+            let fromDisk = try XCTUnwrap(ClaudeNativeModelList(modelsJSON: list.storageJSON))
+            for decoded in [list, fromDisk] {
+                XCTAssertEqual(decoded.models.map(\.id), ["claude-opus-5-7", "claude-haiku-5-5"])
+                XCTAssertEqual(decoded.models.first?.efforts, [.low])
+                XCTAssertEqual(decoded.models.last?.efforts, [])
+                XCTAssertNil(decoded.aliases["fable"])
+            }
+        }
+        XCTAssertNil(ClaudeNativeModelList(modelsJSON: #"[{"value":"claude-opus[1m]"}]"#))
+        XCTAssertNil(ClaudeNativeModelList(modelsJSON: #"[{"value":"claude-.-3"}]"#))
+        XCTAssertNil(ClaudeNativeModelList(modelsJSON: "[\(fable),\(disabled)]"))
+    }
+
+    func testNativeClaudeInitializeAliasesAndEfforts() throws {
+        // Native Claude Code 2.1.357, reduced to the fields used by the model catalog.
+        let json = """
+        [
+          {"value":"default","resolvedModel":"claude-opus-5-6"},
+          {"value":"opus","resolvedModel":"claude-opus-5-6","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+          {"value":"fable","resolvedModel":"claude-fable-5-2"},
+          {"value":"sonnet","resolvedModel":"claude-sonnet-5-6"},
+          {"value":"haiku","resolvedModel":"claude-haiku-5-5"}
+        ]
+        """
+        let list = try XCTUnwrap(ClaudeNativeModelList(modelsJSON: json))
+        XCTAssertEqual(list.models.map(\.id), ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"])
+        XCTAssertEqual(list.models.first?.efforts, [.low, .medium, .high, .xhigh, .max])
+        XCTAssertEqual(list.aliases["haiku"], "claude-haiku-5-5")
+    }
+
     func testClaudeStreamJSONEncodesTransientImages() throws {
         let line = try ClaudeCodeProvider.makeStreamJSONInput(
             prompt: "Inspect",

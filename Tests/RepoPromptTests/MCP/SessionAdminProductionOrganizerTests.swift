@@ -1456,9 +1456,9 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             let rebuilds = manager.test_sessionCarrierIndexRebuildCount
             var armed = false
             var reentered = false
-            // @Published sends synchronously before storage is installed, earlier than didSet
+            // The event bridge sends synchronously before storage is installed, earlier than didSet
             // and the owner's manual notifications. This specifically exercises that boundary.
-            let subscription = manager.$workspaces.sink { models in
+            let subscription = manager.events.workspacesChanges.sink { models in
                 guard armed, !reentered else { return }
                 reentered = true
                 manager.workspaces = models + [replacement]
@@ -1482,6 +1482,9 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             }
             subscription.cancel()
             XCTAssertTrue(reentered, outerMutation)
+            var replay: [[UUID]] = []
+            manager.events.workspacesChanges.first().sink { replay.append($0.map(\.id)) }.cancel()
+            XCTAssertEqual(replay, [manager.workspaces.map(\.id)], outerMutation)
             XCTAssertGreaterThan(manager.test_sessionCarrierIndexRebuildCount, rebuilds, "A reentrant replacement requires the generic rebuild")
             assertCarrierIndexesMatchFullRebuild(
                 manager, sessionIDs: Set([target, sibling].compactMap(\.activeAgentSessionID)),
@@ -1512,7 +1515,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             var reentered = false
             // Chooser delivery runs after workspaces storage is installed, but before the
             // stored update records its selection revision. Reordering here must persist.
-            let subscription = manager.$workspaceChooserPresentation.dropFirst().sink { _ in
+            let subscription = manager.events.workspaceChooserPresentationChanges.dropFirst().sink { _ in
                 guard !reentered else { return }
                 reentered = true
                 var models = manager.workspaces

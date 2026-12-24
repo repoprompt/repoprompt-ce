@@ -628,7 +628,7 @@ import XCTest
                 let removal = fixture.startOwnedTask { await fixture.manager.removeActiveWorkspaceRoot(path: fixture.rootPaths[1]) }
                 try await fixture.awaitGateEvent(assigned)
                 var metadataPublications: [[String]] = []
-                let publicationObserver = fixture.manager.$workspaces.sink { models in
+                let publicationObserver = fixture.manager.events.workspacesChanges.sink { models in
                     if let model = models.first(where: { $0.id == fixture.workspace.id }) { metadataPublications.append(model.repoPaths) }
                 }
                 var metadata = before.model
@@ -902,7 +902,7 @@ import XCTest
                 fixture.manager.setSnapshotsSuspended(true, forTabID: tabID)
                 defer { fixture.manager.setSnapshotsSuspended(false, forTabID: tabID) }
                 let schedule = SaveSchedule(fixture: fixture)
-                let selectionObserver = fixture.files.$selectedFiles.dropFirst().sink { _ in
+                let selectionObserver = fixture.files.events.selectedFilesChanges.dropFirst().sink { _ in
                     schedule.record("selection-emission")
                 }
                 defer { selectionObserver.cancel() }
@@ -1128,7 +1128,7 @@ import XCTest
                         selectionCommitted.fulfill()
                     }
                 }
-                let selectionObserver = fixture.files.$selectedFiles.dropFirst().sink { _ in schedule.record("selection-emission") }
+                let selectionObserver = fixture.files.events.selectedFilesChanges.dropFirst().sink { _ in schedule.record("selection-emission") }
                 defer {
                     fixture.manager.selectionObservationDidFinish = nil
                     selectionObserver.cancel()

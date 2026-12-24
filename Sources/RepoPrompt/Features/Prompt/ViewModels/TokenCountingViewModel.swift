@@ -199,28 +199,28 @@ final class TokenCountingViewModel {
     private func setupObservers() {
         guard let fileManager else { return }
 
-        fileManager.$selectedFiles
+        fileManager.events.selectedFilesChanges
             .dropFirst()
             .sink { [weak self] _ in
                 self?.recordSelectionProjectionChanged()
             }
             .store(in: &cancellables)
 
-        fileManager.$selectionSlicesByFileID
+        fileManager.events.selectionSlicesByFileIDChanges
             .dropFirst()
             .sink { [weak self] _ in
                 self?.recordSelectionProjectionChanged()
             }
             .store(in: &cancellables)
 
-        fileManager.$autoCodemapFiles
+        fileManager.events.autoCodemapFilesChanges
             .dropFirst()
             .sink { [weak self] _ in
                 self?.markDirty(.codeMap)
             }
             .store(in: &cancellables)
 
-        fileManager.$manualCodemapFiles
+        fileManager.events.manualCodemapFilesChanges
             .dropFirst()
             .sink { [weak self] _ in
                 self?.markDirty(.codeMap)

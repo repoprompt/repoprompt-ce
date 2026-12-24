@@ -5106,17 +5106,24 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertNil(fixture.host.publishedInventoriesByEndpoint[third.domainEndpoint])
         let reads = fixture.host.candidateReadCount
         var menuResolutions = 0
+        var endpointResolutions = 0
         let row = AgentSessionRow(
             title: "Third", isActive: false, isPinned: false, isMCPControlled: false, runState: .idle,
             threadDepth: 0, onSelectionGesture: { _ in .ignored }, onSelect: {}, onTogglePin: {},
             onDelete: {}, onRename: { _ in },
-            resolveSidebarOversightSummary: { fixture.bridge.sidebarOversightSummary(for: third.domainEndpoint) },
+            sidebarOversightSummary: fixture.bridge.sidebarOversightSummary(for: third.domainEndpoint),
+            sidebarOversightTargetEndpoint: third.domainEndpoint,
             resolveSidebarOversightMenu: { menuResolutions += 1
                 return fixture.bridge.sidebarOversightMenu(for: third.domainEndpoint)
+            },
+            resolveSidebarOversightTargetEndpoint: {
+                endpointResolutions += 1
+                return third.domainEndpoint
             },
             sessionIDCopyAction: .init(sessionID: third.sessionID, clipboardWriter: { _ in })
         )
         _ = row.body
+        XCTAssertEqual(endpointResolutions, 0, "Rendering must not observe live session ownership")
         XCTAssertEqual(menuResolutions, 0, "Rendering may not materialize choices")
         XCTAssertEqual(fixture.host.candidateReadCount, reads, "Summary must not discover all chats")
         for candidate in fixture.host.candidates {

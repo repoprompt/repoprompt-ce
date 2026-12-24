@@ -1284,7 +1284,7 @@ final class PromptViewModel {
             }
             .store(in: &cancellables)
 
-        fileManager.$selectedFiles
+        fileManager.events.selectedFilesChanges
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -1306,8 +1306,8 @@ final class PromptViewModel {
 
         // Dedupe before dropFirst so the initial value is the comparison baseline.
         Publishers.Merge(
-            fileManager.$autoCodemapFiles.map { $0.map(\.fullPath) }.removeDuplicates().dropFirst(),
-            fileManager.$manualCodemapFiles.map { $0.map(\.fullPath) }.removeDuplicates().dropFirst()
+            fileManager.events.autoCodemapFilesChanges.map { $0.map(\.fullPath) }.removeDuplicates().dropFirst(),
+            fileManager.events.manualCodemapFilesChanges.map { $0.map(\.fullPath) }.removeDuplicates().dropFirst()
         )
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _ in
@@ -1324,7 +1324,7 @@ final class PromptViewModel {
         }
         AnyCancellable { codeMapsObservation.cancel() }.store(in: &cancellables)
 
-        fileManager.$selectionSlicesByFileID
+        fileManager.events.selectionSlicesByFileIDChanges
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -1351,7 +1351,7 @@ final class PromptViewModel {
             .store(in: &cancellables)
 
         // Update git view model when root folders change
-        fileManager.$rootFolders
+        fileManager.events.rootFoldersChanges
             .receive(on: DispatchQueue.main)
             .sink { [weak self] rootFolders in
                 let visibleRoots = rootFolders.filter { !$0.isSystemRoot }

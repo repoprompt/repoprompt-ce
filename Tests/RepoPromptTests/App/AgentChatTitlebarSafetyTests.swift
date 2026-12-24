@@ -2061,7 +2061,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         // milestones before switching so neither can be missed while waiting for the other.
         let rootStarted = XCTestExpectation(description: "Target root started loading")
         let hydrating = XCTestExpectation(description: "Switch reached the post-compose hydration phase")
-        let phaseObservation = window.workspaceManager.$activeWorkspaceSwitch
+        let phaseObservation = window.workspaceManager.events.activeWorkspaceSwitchChanges
             .first { $0?.targetWorkspaceID == target.id && $0?.phase == .hydratingRoots }
             .sink { _ in hydrating.fulfill() }
         defer { phaseObservation.cancel() }

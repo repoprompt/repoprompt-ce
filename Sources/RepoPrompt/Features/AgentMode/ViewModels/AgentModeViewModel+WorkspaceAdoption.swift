@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import Observation
 import OSLog
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -22,6 +23,7 @@ import SwiftUI
 @MainActor
 extension AgentModeViewModel {
     @MainActor
+    @Observable
     final class WorkspaceHostBinding {
         fileprivate(set) var host: AgentSessionRuntimeHost
 
@@ -1281,7 +1283,7 @@ extension AgentModeViewModel {
         releasePermits.withLock { $0 = detachedOwners }
         // A restore publishes its compose binding before it can acquire worktree roots.
         // Revoke synchronously on publication, then claim at the store's mutation boundary.
-        let observation = detachedOwners.isEmpty ? nil : workspaceManager?.$workspaces.sink { workspaces in
+        let observation = detachedOwners.isEmpty ? nil : workspaceManager?.events.workspacesChanges.sink { workspaces in
             let workspace = workspaces.first { $0.id == workspaceID }
             releasePermits.withLock { permits in
                 if let workspace {

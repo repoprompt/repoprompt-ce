@@ -82,7 +82,7 @@ extension PromptViewModel {
         )
         headlessConfig.gitInclusion = effectiveGitScope
         // 4. System prompt based on mode
-        let systemPrompt: String = oraclePromptConfiguration?.systemPrompt ?? {
+        let systemPrompt: String = oraclePromptConfiguration?.systemPromptForSections(order: promptSectionsOrder, disabled: disabledPromptSections) ?? {
             switch mode {
             case .plan:
                 let custom = customPlanningPrompt.trimmingCharacters(in: .whitespacesAndNewlines)

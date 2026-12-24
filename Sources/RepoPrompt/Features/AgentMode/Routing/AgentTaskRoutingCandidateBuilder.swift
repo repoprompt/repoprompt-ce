@@ -423,7 +423,9 @@ struct AgentTaskRoutingCandidateBuilder {
         ),
         .init(
             provider: .claudeCode,
-            baseModelAliases: ["claude-opus-5-5", "opus", "claude-opus-5"],
+            // The first advertised alias is the family's routed default. Opus 5.6 is last so it is
+            // recognized when selected explicitly without displacing that default.
+            baseModelAliases: ["claude-opus-5-5", "opus", "claude-opus-5", "claude-opus-5-6"],
             modelClass: "claude-opus",
             rubric: "Opus is Anthropic's recommended flagship for long-running agentic coding and knowledge work. Strong default for substantive primary work; its base capability avoids missed findings and retries."
         ),

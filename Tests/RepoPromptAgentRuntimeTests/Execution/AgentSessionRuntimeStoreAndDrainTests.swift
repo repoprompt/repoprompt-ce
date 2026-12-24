@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -71,6 +73,34 @@ private func waitUntil(
 
 @MainActor
 final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
+    func testObservedMembershipFollowsOnlyTheRequestedTabAcrossBulkReplacementAndRemoval() {
+        let runtime = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = runtime.makeScope()
+        let tab = UUID(), other = UUID()
+        let original = scope.makeSession(tabID: tab)
+        let replacement = scope.makeSession(tabID: tab)
+        let sibling = scope.makeSession(tabID: other)
+        scope.installSession(original)
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        func track(_ expected: AgentTabSession) {
+            withObservationTracking {
+                XCTAssertTrue(scope.observation[tab] === expected)
+            } onChange: {
+                changes.withLock { $0 += 1 }
+            }
+        }
+        track(original)
+        scope.replaceSessions([tab: original, other: sibling])
+        scope.removeSession(tabID: other)
+        XCTAssertEqual(changes.withLock { $0 }, 0)
+        scope.replaceSessions([tab: replacement])
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        track(replacement)
+        scope.removeSession(tabID: tab)
+        XCTAssertEqual(changes.withLock { $0 }, 2)
+        XCTAssertNil(scope.observation[tab])
+    }
+
     func testWriterRunStateFollowsOnlyUniqueLiveCarrier() throws {
         @MainActor
         final class Deletion {

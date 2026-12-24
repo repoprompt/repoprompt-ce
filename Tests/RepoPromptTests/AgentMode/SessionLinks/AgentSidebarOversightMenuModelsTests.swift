@@ -1109,15 +1109,13 @@ final class AgentOversightMarkRenderTests: XCTestCase {
         if interactive {
             let props = props()
             row.resolveSidebarOversightMenu = { props }
-            row.resolveSidebarOversightSummary = {
-                AgentSidebarOversightSummary(
-                    linkedObserverCount: props.linkedObservers.count, availableObserverCount: props.availableObservers.count,
-                    inboundObserverNames: props.linkedObservers.map(\.displayName),
-                    inboundObserverSessionIDs: props.linkedObservers.map(\.peerSessionID),
-                    outboundTargetNames: [], createdByLabel: nil, creatorSessionID: nil,
-                    targetIneligibleReason: nil, observerIneligibleReason: nil
-                )
-            }
+            row.sidebarOversightSummary = AgentSidebarOversightSummary(
+                linkedObserverCount: props.linkedObservers.count, availableObserverCount: props.availableObservers.count,
+                inboundObserverNames: props.linkedObservers.map(\.displayName),
+                inboundObserverSessionIDs: props.linkedObservers.map(\.peerSessionID),
+                outboundTargetNames: [], createdByLabel: nil, creatorSessionID: nil,
+                targetIneligibleReason: nil, observerIneligibleReason: nil
+            )
             row.onAddSidebarOversight = { _, _ in .changed }
             row.onStopSidebarOversight = { _, _, _ in .changed }
         }

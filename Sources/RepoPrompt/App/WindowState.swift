@@ -777,7 +777,7 @@ final class WindowState {
             }
         }
 
-        workspaceManager.$workspaceChooserPresentation
+        workspaceManager.events.workspaceChooserPresentationChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.applyPendingRestoreEntryIfPossible()
@@ -789,7 +789,7 @@ final class WindowState {
         // switch was refused after resolution succeeded -- and it lets a later deliberate exit
         // back to the empty chooser persist normally. The witness is taken at publication, before
         // the deferred hop, so a selection published before a newer acceptance cannot release it.
-        workspaceManager.$activeWorkspaceID
+        workspaceManager.events.activeWorkspaceIDChanges
             .map { [weak self] newWorkspaceID in
                 (newWorkspaceID, self?.restoreLifetime.selectionWitness)
             }
@@ -807,14 +807,14 @@ final class WindowState {
         // Title transition facts are read at publication, separately from the restore witness
         // above: whether this ID arrived inside a real switch. A switch ending (successfully,
         // recovered, or cancelled) requests reevaluation after the switching flag clears.
-        workspaceManager.$activeWorkspaceID
+        workspaceManager.events.activeWorkspaceIDChanges
             .sink { [weak self] workspaceID in
                 self?.noteActiveWorkspacePublishedForCapture(workspaceID)
                 self?.noteActiveWorkspacePublishedForTitle(workspaceID)
                 self?.syncWorkspaceRuntimeAttachment(workspaceID: workspaceID)
             }
             .store(in: &cancellables)
-        workspaceManager.$activeWorkspaceSwitch
+        workspaceManager.events.activeWorkspaceSwitchChanges
             .filter { $0 == nil }
             .sink { [weak self] _ in
                 self?.requestWindowTitleUpdate(reason: .workspaceChanged)
@@ -823,8 +823,8 @@ final class WindowState {
         // Same-ID model edits (colour, rename) do not republish the active ID. The initial value is
         // covered by the active-ID subscription above.
         ActiveWorkspaceTitleFacts.publisher(
-            workspaces: workspaceManager.$workspaces,
-            activeWorkspaceID: workspaceManager.$activeWorkspaceID
+            workspaces: workspaceManager.events.workspacesChanges,
+            activeWorkspaceID: workspaceManager.events.activeWorkspaceIDChanges
         )
         .dropFirst()
         .sink { [weak self] _ in

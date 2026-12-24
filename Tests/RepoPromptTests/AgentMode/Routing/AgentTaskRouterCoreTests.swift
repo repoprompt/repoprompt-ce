@@ -237,6 +237,34 @@ final class AgentTaskRoutingCandidateBuilderPolicyTests: XCTestCase {
         XCTAssertEqual(opusCandidate.target.modelRaw, "opus")
     }
 
+    func testOpus56IsRoutableWithoutDisplacingTheOpusDefault() throws {
+        let availability = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: true, codexAvailable: true, openCodeAvailable: false
+        )
+        let opus56 = Self.modelOption("claude-opus-5-6", "Claude Opus 5.6")
+        let without55 = Self.advertisedClaudeOptions.filter { $0.rawValue != "claude-opus-5-5" }
+        let cases: [(options: [AgentModelOption], routed: String)] = [
+            ([opus56] + Self.advertisedClaudeOptions, "claude-opus-5-5"),
+            ([opus56] + without55, "opus"),
+            ([opus56], "claude-opus-5-6")
+        ]
+        for (options, routed) in cases {
+            let candidates = try candidateBuilder(claudeOptions: options).build(
+                allowedProviders: [.claudeCode], availability: availability
+            )
+            let opus = try XCTUnwrap(candidates.first { $0.utilityTier == "claude-opus" })
+            XCTAssertEqual(opus.target.modelRaw, routed)
+        }
+
+        // An explicitly selected Opus 5.6 still belongs to the Opus class for usage balancing.
+        let usage = try XCTUnwrap(candidateBuilder(claudeOptions: [opus56] + Self.advertisedClaudeOptions).usageCandidates(
+            basedOn: .init(agentRaw: AgentProviderKind.claudeCode.rawValue, modelRaw: "claude-opus-5-6", reasoningEffortRaw: nil, modelParameters: []),
+            allowedProviders: [.claudeCode, .codexExec], availability: availability, surface: .general
+        ))
+        XCTAssertEqual(usage.selected.target.modelRaw, "claude-opus-5-6")
+        XCTAssertEqual(usage.selected.utilityTier, "claude-opus")
+    }
+
     func testGPT6EffortAndAgentModelResolution() {
         XCTAssertEqual(CodexModelSpecifier(raw: "gpt-6-sol-max").reasoningEffort, .max)
         XCTAssertEqual(CodexModelSpecifier(raw: "gpt-6-sol-xhigh").reasoningEffort, .xhigh)
@@ -1531,7 +1559,7 @@ final class RoutingModelProfileResolverTests: XCTestCase {
         let resolver = RoutingModelProfileResolver.bundled
         let document = try XCTUnwrap(resolver.document)
         XCTAssertEqual(document.schemaVersion, 1)
-        XCTAssertEqual(document.models.count, 18)
+        XCTAssertEqual(document.models.count, 19)
         let luna = resolver.resolve(model("gpt-6-luna"), catalogRevision: "catalog-1", now: date)
         XCTAssertEqual(luna.match, .exact)
         XCTAssertTrue(luna.description(snapshotDate: resolver.snapshotDate).contains("$0.10 input / $0.50 output"))

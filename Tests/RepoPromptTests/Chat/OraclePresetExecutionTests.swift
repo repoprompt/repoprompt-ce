@@ -121,6 +121,108 @@ final class OraclePresetExecutionTests: XCTestCase {
         XCTAssertTrue(system.metaPrompts.isEmpty)
     }
 
+    func testBuiltInChatPlanReviewShareModeInvariantSystemPromptForKVCaching() {
+        let defaults = [PromptViewModel.defaultArchitectPrompt, PromptViewModel.defaultReviewPrompt]
+        let sharedChatPrompt = PromptViewModel.chatPrompt(hasRoots: true)
+        let activeConfig = PromptContextResolved(
+            includeFiles: true,
+            includeUserPrompt: true,
+            includeMetaPrompts: true,
+            includeFileTree: true,
+            fileTreeMode: .auto,
+            codeMapUsage: .auto,
+            gitInclusion: .none,
+            storedPromptIds: nil
+        )
+        let chatConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.chat,
+            mode: .chat,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+        let planConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.plan,
+            mode: .plan,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+        let reviewConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.review,
+            mode: .review,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+
+        XCTAssertEqual(chatConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertEqual(planConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertEqual(reviewConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertTrue(planConfig.metaInstructions.contains { $0.content.contains(PromptViewModel.defaultArchitectPrompt.content) })
+        XCTAssertTrue(reviewConfig.metaInstructions.contains { $0.content.contains(PromptViewModel.defaultReviewPrompt.content) })
+    }
+
+    func testBuiltInOverridesPreserveSystemRoleAndRequiredModes() {
+        var saved = PromptViewModel.defaultReviewPrompt
+        saved.content = "private-review-criteria"
+        saved.isUserEdited = true
+        let config = PromptContextResolved(
+            includeFiles: true, includeUserPrompt: true, includeMetaPrompts: true,
+            includeFileTree: true, fileTreeMode: .auto, codeMapUsage: .auto,
+            gitInclusion: .none, storedPromptIds: nil
+        )
+        func capture(_ preset: ChatPreset, _ mode: OracleMode, plan: String = "private-plan") -> OraclePromptConfiguration {
+            OraclePromptConfiguration.capture(
+                chatPreset: preset, mode: mode, activeConfig: config, storedPrompts: [saved],
+                planningPrompt: plan, chatPrompt: "chat", metaInstructionsForChat: []
+            )
+        }
+        var chat = ChatPreset.BuiltIn.chat
+        chat.useStoredPromptsAsSystem = true
+        chat.storedPromptIds = [saved.id]
+        for override in [capture(chat, .chat), capture(ChatPreset.BuiltIn.review, .review)] {
+            XCTAssertTrue(override.systemPrompt.hasPrefix(saved.content))
+            XCTAssertTrue(override.metaInstructions.isEmpty)
+        }
+        let custom = capture(ChatPreset.BuiltIn.plan, .plan)
+        XCTAssertTrue(custom.systemPrompt.hasPrefix("private-plan"))
+        XCTAssertTrue(custom.metaInstructions.isEmpty)
+
+        let stock = capture(ChatPreset.BuiltIn.plan, .plan, plan: PromptViewModel.defaultArchitectPrompt.content)
+        let fallback = stock.systemPromptForSections(order: PromptAssemblyBuilder.defaultSectionOrder, disabled: [.metaPrompts])
+        XCTAssertTrue(fallback.hasPrefix(PromptViewModel.defaultArchitectPrompt.content))
+    }
+
+    func testOracleTurnPackagingOnlyStabilizesTheWorkspacePrefix() throws {
+        let history: [ConversationEntry] = [
+            .init(role: .user, content: "first"), .init(role: .assistant, content: "answer"),
+            .init(role: .user, content: "second")
+        ]
+        func package(_ messages: [ConversationEntry], directive: String) -> AIMessage {
+            PromptPackagingService.buildAIMessage(
+                systemPrompt: "shared", metaInstructions: [.init(title: "Mode", content: directive)],
+                fileTree: "Sources", fileContents: ["swift"], conversation: messages, temperature: nil,
+                promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder, disabledPromptSections: []
+            )
+        }
+        let first = package([history[0]], directive: "plan")
+        let next = package(history, directive: "review")
+        let prefix = first.conversationTail().prefix
+        XCTAssertTrue(try XCTUnwrap(prefix.first).text.contains("Sources"))
+        XCTAssertEqual(prefix, next.conversationTail().prefix)
+        XCTAssertTrue(try XCTUnwrap(next.conversationTail().turn.first).text.contains("review"))
+        XCTAssertTrue(try XCTUnwrap(first.conversationMessages.first).content.contains("<user_instructions>"))
+        XCTAssertEqual(next.conversationMessages.first?.content, "first")
+        XCTAssertTrue(try XCTUnwrap(next.conversationMessages.last).content.contains("<user_instructions>"))
+    }
+
     func testBackgroundFlatSchemaSurvivesCanonicalCallerProjection() async throws {
         let canonical = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.askOracle))
         var schema = try XCTUnwrap(canonical.inputSchema.objectValue)

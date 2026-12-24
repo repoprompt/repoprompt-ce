@@ -1013,7 +1013,7 @@ import XCTest
                 // teardown gate rather than observe or reuse the lifetime about to be unloaded.
                 let loadEntered = XCTestExpectation(description: "same-path load entered loadFolder")
                 loadEntered.assertForOverFulfill = false
-                let loading = fixture.files.$isLoading.dropFirst().sink { isLoading in
+                let loading = fixture.files.events.isLoadingChanges.dropFirst().sink { isLoading in
                     if isLoading { loadEntered.fulfill() }
                 }
                 let loadDone = XCTestExpectation(description: "same-path load settled")
@@ -1237,7 +1237,7 @@ import XCTest
                 try await fixture.awaitGateEvent(hold.entered)
                 let loadEntered = XCTestExpectation(description: "same-path load waiting at the teardown gate")
                 loadEntered.assertForOverFulfill = false
-                let loading = fixture.files.$isLoading.dropFirst().sink { isLoading in
+                let loading = fixture.files.events.isLoadingChanges.dropFirst().sink { isLoading in
                     if isLoading { loadEntered.fulfill() }
                 }
                 let loadDone = XCTestExpectation(description: "waiting load settled")

@@ -8,7 +8,7 @@ struct WorkspaceLandingView: View {
         case expanded
     }
 
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
     let onOpenWorkspace: (WorkspaceModel) -> Void
     let onManageWorkspaces: () -> Void
     let onSelectFolder: () -> Void
@@ -200,7 +200,7 @@ struct WorkspaceLandingView: View {
 
 /// Both Landing layouts consume one captured presentation and one production query.
 struct WorkspaceChooserResultsView: View {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     let query: WorkspaceChooserQuery
     let onOpenWorkspace: (WorkspaceModel) -> Void

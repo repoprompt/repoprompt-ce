@@ -120,7 +120,7 @@ struct ContentView: View {
                 closeAllSheets()
             }
         }
-        .environmentObject(viewModel.workspaceManager)
+        .environment(viewModel.workspaceManager)
     }
 
     private func closeAllSheets() {
