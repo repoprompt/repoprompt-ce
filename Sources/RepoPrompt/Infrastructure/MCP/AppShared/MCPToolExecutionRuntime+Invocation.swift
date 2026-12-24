@@ -120,13 +120,23 @@ extension MCPToolExecutionRuntime {
             }
         }
         if let presentation {
-            await MainActor.run {
+            let didPresent = await MainActor.run {
+                // The hop can outlast the call. A withdrawn call must not take the active-tool
+                // slot from whichever call legitimately started since.
+                guard !Task.isCancelled else { return false }
                 EditFlowPerf.lifecycleEvent(
                     EditFlowPerf.Lifecycle.MCPRunTool.registrationMainActorEntered,
                     correlation: lifecycleCorrelation,
                     EditFlowPerf.Dimensions(toolName: name)
                 )
                 presentation.didStart(toolToken) { task.cancel() }
+                return true
+            }
+            guard didPresent else {
+                task.cancel()
+                await startGate.open()
+                EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.runToolRegistration, registrationState)
+                throw MCPToolExecutionCancelledError()
             }
         }
         registerToolExecution(

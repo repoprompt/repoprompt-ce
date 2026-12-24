@@ -17,6 +17,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
     private let fence: MCPToolDispatchFence
     private let effects: MCPToolExecutionEffects
     private let codeStructureSettlementRegistry: MCPCodeStructureSettlementRegistry
+    private let withdrawnCalls: MCPWithdrawnCallLedger
     private let executionWatchdogEnvironment: MCPToolExecutionWatchdogEnvironment
     private let executionSink: any MCPToolExecutionEventSink
     private let handlerPhaseRecorder: any MCPToolExecutionHandlerPhaseRecording
@@ -37,6 +38,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
         fence: MCPToolDispatchFence,
         effects: MCPToolExecutionEffects,
         codeStructureSettlementRegistry: MCPCodeStructureSettlementRegistry,
+        withdrawnCalls: MCPWithdrawnCallLedger = .shared,
         executionWatchdogEnvironment: MCPToolExecutionWatchdogEnvironment,
         executionSink: any MCPToolExecutionEventSink,
         handlerPhaseRecorder: any MCPToolExecutionHandlerPhaseRecording,
@@ -56,6 +58,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
         self.fence = fence
         self.effects = effects
         self.codeStructureSettlementRegistry = codeStructureSettlementRegistry
+        self.withdrawnCalls = withdrawnCalls
         self.executionWatchdogEnvironment = executionWatchdogEnvironment
         self.executionSink = executionSink
         self.handlerPhaseRecorder = handlerPhaseRecorder
@@ -314,6 +317,8 @@ package struct MCPToolExecutionSupervisor: Sendable {
                 let cleanupNotAfter: Duration?
                 let operationCompletionInstant: @Sendable () -> Duration?
                 let watchdogOperation: @Sendable () async throws -> Value
+                // Prompt export already owns an exact provider-entry bridge and mutation receipt.
+                var effectAdmission: MCPToolEffectAdmission?
                 if isPromptExport {
                     // Host validation runs in one task before the watchdog supervises
                     // that same task from the exact provider-entry instant. Outer-envelope
@@ -381,7 +386,14 @@ package struct MCPToolExecutionSupervisor: Sendable {
                     watchdogEnvironment = executionWatchdogEnvironment
                     cleanupNotAfter = nil
                     operationCompletionInstant = { nil }
-                    watchdogOperation = { try await tracedOperation(nil) }
+                    let admission = MCPToolEffectAdmission(ledger: withdrawnCalls, connectionID: connectionID)
+                    effectAdmission = admission
+                    watchdogOperation = {
+                        defer { admission.operationDidSettle() }
+                        return try await MCPToolEffectAdmission.$current.withValue(admission) {
+                            try await tracedOperation(nil)
+                        }
+                    }
                 }
 
                 return try await MCPToolExecutionWatchdog.execute(
@@ -390,6 +402,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
                     cleanupNotAfter: cleanupNotAfter,
                     cleanupDisposition: settlementAdmission.cleanupDisposition ?? .forceDisconnect,
                     settlementSlot: settlementAdmission.slot,
+                    effectAdmission: effectAdmission,
                     environment: watchdogEnvironment,
                     onEvent: { event in
                         switch event {

@@ -85,6 +85,20 @@ import XCTest
             }
         }
 
+        func testWithdrawnManageSelectionCannotPersistLate() async throws {
+            try await withPrerequisite(timeout: .zero) { prerequisite in
+                let withdrawn = MCPToolEffectAdmission(ledger: .init(), connectionID: prerequisite.connection.connectionID)
+                XCTAssertTrue(withdrawn.expireIfUnclaimed())
+                let before = prerequisite.currentSelection
+                let error = await MCPToolEffectAdmission.$current.withValue(withdrawn) {
+                    await prerequisite.invokeFailure(MCPWindowToolName.manageSelection, prerequisite.addArguments)
+                }
+                XCTAssertTrue(MCPToolExecutionCancelledError.matches(error), "\(error)")
+                XCTAssertEqual(prerequisite.currentSelection, before)
+                XCTAssertFalse(prerequisite.currentSelection?.selectedPaths.contains(prerequisite.addPath) ?? false)
+            }
+        }
+
         func testSocketDeferredPrerequisiteAfterFileSearchIsNotCancellation() async throws {
             // An eligible content file_search enqueues into the same auto-selection coordinator as read_file.
             try await withPrerequisite(timeout: .zero) { prerequisite in

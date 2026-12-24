@@ -238,7 +238,7 @@ enum WindowStateCompositionFactory {
         let persistence = storage.persistenceComposition(
             scope: host.scope, canonicalStorage: .init(workspaceID: workspace.id) { id in
                 guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed else { return nil }
-                return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
+                return try? await WorkspaceFileDecodeCache.shared.documentPreparation.sessionWorkspace(from: snapshot.document)
             }
         )
         persistence.canonicalDisplayName = { workspace, tabID in

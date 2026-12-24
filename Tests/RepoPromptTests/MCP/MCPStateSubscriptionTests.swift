@@ -3036,3 +3036,80 @@ final class MCPIndependentRouteToolExecutionTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class MCPToolEffectBoundaryTests: XCTestCase {
+    func testExpiredWindowCallCannotRunItsImplementationLate() async throws {
+        let ran = BoundaryFlag()
+        let admission = MCPToolEffectAdmission(ledger: .init(), connectionID: UUID())
+        let tool = makeTool(beforeImplementation: {
+            XCTAssertTrue(admission.expireIfUnclaimed(), "Preparation must stay withdrawable")
+        }, implementation: { ran.set() })
+        try admission.enterHost()
+        do {
+            _ = try await MCPToolEffectAdmission.$current.withValue(admission) { try await tool([:]) }
+            XCTFail("An expired call must not return a result")
+        } catch {
+            XCTAssertTrue(MCPToolExecutionCancelledError.matches(error), "\(error)")
+        }
+        XCTAssertFalse(ran.isSet)
+    }
+
+    func testDefaultImplementationIsClaimedBeforeItRuns() async throws {
+        let admission = MCPToolEffectAdmission(ledger: .init(), connectionID: UUID())
+        let tool = makeTool(implementation: {
+            XCTAssertFalse(admission.expireIfUnclaimed(), "A running body may already have taken effect")
+        })
+        try admission.enterHost()
+        _ = try await MCPToolEffectAdmission.$current.withValue(admission) { try await tool([:]) }
+    }
+
+    func testSelfClaimingImplementationStaysWithdrawableUntilItClaims() async throws {
+        let admission = MCPToolEffectAdmission(ledger: .init(), connectionID: UUID())
+        let ran = BoundaryFlag()
+        let tool = makeTool(boundary: .claimedByImplementation, implementation: {
+            XCTAssertTrue(admission.expireIfUnclaimed())
+            try MCPToolEffectAdmission.claimCurrent()
+            ran.set()
+        })
+        try admission.enterHost()
+        do {
+            _ = try await MCPToolEffectAdmission.$current.withValue(admission) { try await tool([:]) }
+            XCTFail("The late claim must be refused")
+        } catch {
+            XCTAssertTrue(MCPToolExecutionCancelledError.matches(error), "\(error)")
+        }
+        XCTAssertFalse(ran.isSet)
+    }
+
+    private func makeTool(
+        boundary: MCPToolEffectBoundary = .implementation,
+        beforeImplementation: @escaping @Sendable () -> Void = {},
+        implementation: @escaping @Sendable () throws -> Void
+    ) -> RepoPromptApp.Tool {
+        let binder = MCPAppToolBinder(windowID: 7) { name, _, arguments, body in
+            beforeImplementation()
+            let context = ToolInvocationContext.trustedLocal(
+                toolName: name,
+                metadata: MCPRequestMetadata(connectionID: UUID(), clientName: nil, windowID: 7)
+            )
+            return try await body(MCPAppToolInvocation(toolName: name, windowID: 7, context: context), arguments)
+        }
+        return binder.canonicalTool(name: "set_status", freshnessPolicy: .none, effectBoundary: boundary) { _, _ in
+            try implementation()
+            return .bool(true)
+        }
+    }
+}
+
+private final class BoundaryFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool {
+        lock.withLock { value }
+    }
+
+    func set() {
+        lock.withLock { value = true }
+    }
+}

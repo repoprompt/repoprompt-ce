@@ -157,7 +157,7 @@ enum AgentRunHostStartTransaction {
                         case let .blocked(failure): throw MCPError.invalidParams(failure.message)
                         case let .delivered(delivery):
                             guard delivery.deliveryState == .runStarted || session.runState == .failed else {
-                                throw MCPError.invalidParams("The initial instruction was saved, but the originating run did not start.")
+                                throw MCPError.invalidParams(delivery.notStartedMessage(subject: "The initial instruction"))
                             }
                             return .startedRun
                         }

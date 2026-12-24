@@ -158,6 +158,18 @@ actor WorkspaceDocumentPreparation {
         }
     }
 
+    /// Every agent-session save re-reads its canonical workspace. Resolving that here keeps a
+    /// large document's decode off the main actor, which MCP dispatch also needs, and an unchanged
+    /// document is answered by the digest cache. This is a read: it never writes a recovery copy.
+    func sessionWorkspace(from document: DomainWorkspaceDocument) throws -> WorkspaceModel {
+        let workspace = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+            documentBytes: document.documentBytes, fileURL: document.fileURL,
+            knownDigest: document.contentDigest, preserveUnreadableDocument: false
+        )
+        guard workspace.id == document.workspaceID else { throw CocoaError(.fileReadCorruptFile) }
+        return workspace
+    }
+
     func document(for workspace: WorkspaceModel, fileURL: URL) throws -> DomainWorkspaceDocument {
         try Task.checkCancellation()
         #if DEBUG

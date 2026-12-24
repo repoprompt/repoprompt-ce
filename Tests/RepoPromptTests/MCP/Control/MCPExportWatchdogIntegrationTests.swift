@@ -4055,6 +4055,76 @@ import XCTest
             }
         }
 
+        /// The reported outage: a selection change stalled before its body, and the watchdog severed
+        /// the connection, so every later call on it failed with "Transport closed".
+        func testCallStalledBeforeItsBodyFailsAloneAndItsConnectionStaysUsable() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease)
+                let clock = MCPExportWatchdogManualClock()
+                let gate = MCPExecutionIgnoringCancellationGate()
+                let manager = fixture.networkManager
+                let host = AppDomainRuntimeComposition.shared.runtime.domainHost
+                var endpoint: PersistentMCPTestEndpoint?
+                func cleanUp() async {
+                    await host.debugSetBeforeProviderActivationForTesting(nil)
+                    await gate.release()
+                    await manager.debugResetToolExecutionWatchdogEnvironment()
+                    if let endpoint { await Self.cleanupEndpoint(endpoint, manager: manager) }
+                    await fixture.cleanup()
+                }
+                do {
+                    let connected = try await PersistentMCPTestEndpoint.make(
+                        label: "stalled-before-body", networkManager: manager,
+                        clientName: "stalled-before-body-\(UUID().uuidString)",
+                        requiredToolNames: [MCPWindowToolName.manageSelection]
+                    )
+                    endpoint = connected
+                    try await fixture.registerDomainWorkspace(fixture.contextA)
+                    try await Self.activateWorkspace(for: fixture.contextA)
+                    _ = try await connected.callTool(
+                        name: "bind_context", arguments: ["op": "bind", "context_id": fixture.contextA.tabID.uuidString]
+                    )
+                    let fileName = fixture.contextA.fileURL.lastPathComponent
+                    @Sendable func selection(_ arguments: [String: Any]) async throws -> String {
+                        try await Self.toolResultText(connected.callTool(name: MCPWindowToolName.manageSelection, arguments: arguments))
+                    }
+                    let selected = try await selection(["op": "set", "paths": [fixture.contextA.fileURL.path], "view": "files"])
+                    XCTAssertTrue(selected.contains(fileName), selected)
+
+                    await manager.debugSetToolExecutionWatchdogEnvironment(clock.environment)
+                    await host.debugSetBeforeProviderActivationForTesting { _, tool, _ in
+                        if tool == MCPWindowToolName.manageSelection { await gate.enterAndWait() }
+                    }
+                    let stalled = Task { try await selection(["op": "clear"]) }
+                    try await gate.waitUntilEntered(count: 1)
+                    await host.debugSetBeforeProviderActivationForTesting(nil)
+                    try await clock.waitForSleeperCount(1)
+                    try await clock.advanceNext(expected: MCPTimeoutPolicy.boundedToolExecutionDeadline)
+                    try await clock.waitForSleeperCount(1)
+                    try await clock.advanceNext(expected: MCPTimeoutPolicy.boundedToolCancellationCleanupGrace)
+
+                    let failure = try await stalled.value
+                    XCTAssertTrue(failure.contains("tool_execution_not_started"), failure)
+                    XCTAssertTrue(failure.contains("withdrawn before making any change"), failure)
+                    let isTerminal = await manager.debugIsExecutionWatchdogTerminal(connectionID: connected.connectionID)
+                    XCTAssertFalse(isTerminal)
+                    let whileUnwinding = try await selection(["op": "get", "view": "files"])
+                    XCTAssertTrue(whileUnwinding.contains(fileName), whileUnwinding)
+
+                    await gate.release()
+                    let didSettle = await Self.waitUntil { MCPWithdrawnCallLedger.shared.unsettledCount(connected.connectionID) == 0 }
+                    XCTAssertTrue(didSettle)
+                    let afterRelease = try await selection(["op": "get", "view": "files"])
+                    XCTAssertTrue(afterRelease.contains(fileName), "The withdrawn clear must never apply: \(afterRelease)")
+                    await cleanUp()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    await cleanUp()
+                    throw error
+                }
+            }
+        }
+
         func testRealManageSelectionDrainTimeoutSettlesDuringGraceAndKeepsQueuedCallUsable() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease)

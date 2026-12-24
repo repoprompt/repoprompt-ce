@@ -47,6 +47,7 @@ package struct MCPServerResolvedInvocation: Sendable {
             try await MCPInvocationContextBridge.withInvocation(context) {
                 #if DEBUG
                     if let operation = await testOperation() {
+                        try MCPToolEffectAdmission.current?.enterHost()
                         try providerEntry?.providerWillEnter()
                         MCPLifecycleDiagnostics.shared.record(.providerEntered, connectionID: connectionID, invocationID: invocationID)
                         defer {
@@ -64,6 +65,7 @@ package struct MCPServerResolvedInvocation: Sendable {
                     admittedContext: admittedContext,
                     admissionDeadline: admissionDeadline,
                     onProviderEntry: {
+                        try MCPToolEffectAdmission.current?.enterHost()
                         try providerEntry?.providerWillEnter()
                         MCPLifecycleDiagnostics.shared.record(.providerEntered, connectionID: connectionID, invocationID: invocationID)
                     },

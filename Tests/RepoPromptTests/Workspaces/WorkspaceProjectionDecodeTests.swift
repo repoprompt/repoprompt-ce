@@ -330,6 +330,29 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(remaining, 0)
         }
 
+        func testSessionSaveReadReusesUnchangedDocumentAndObservesTheNextRevision() async throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.removeAllForTesting()
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("session-save-\(UUID().uuidString)/workspace.json")
+            var model = WorkspaceModel(name: "Before", repoPaths: ["/synthetic/repo"])
+            let first = try DomainWorkspaceAuthorityClient.document(for: model, fileURL: fileURL)
+            let baseline = cache.digestDecodeStatsForTesting()
+            for _ in 0 ..< 3 {
+                let workspace = try await cache.documentPreparation.sessionWorkspace(from: first)
+                XCTAssertEqual(workspace.name, "Before")
+                XCTAssertEqual(workspace.registeredDocumentURL, fileURL.standardizedFileURL)
+            }
+            let reused = cache.digestDecodeStatsForTesting()
+            XCTAssertEqual(reused.misses - baseline.misses, 1, "An unchanged document decodes once")
+            XCTAssertEqual(reused.hits - baseline.hits, 2)
+
+            model.name = "After"
+            let second = try DomainWorkspaceAuthorityClient.document(for: model, fileURL: fileURL)
+            let updated = try await cache.documentPreparation.sessionWorkspace(from: second)
+            XCTAssertEqual(updated.name, "After")
+        }
+
         func testWorkspaceDocumentPreparationDecodesBatchOffMainThreadWithKnownDigest() async throws {
             let cache = WorkspaceFileDecodeCache.shared
             cache.removeAllForTesting()

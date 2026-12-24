@@ -255,7 +255,7 @@ enum AppSavedAgentSessionExecution {
         )
         let canonicalStorage = AgentSessionPersistenceRuntime.CanonicalStorage(workspaceID: workspace.id) { id in
             guard let snapshot = await authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed else { return nil }
-            return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
+            return try? await WorkspaceFileDecodeCache.shared.documentPreparation.sessionWorkspace(from: snapshot.document)
         }
         let storage = AgentSessionStorageInputs(
             workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },

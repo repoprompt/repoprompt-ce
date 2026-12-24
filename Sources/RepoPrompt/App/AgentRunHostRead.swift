@@ -568,7 +568,7 @@ extension AgentRunHostAdmission {
             case let .blocked(failure): throw MCPError.invalidParams(failure.message)
             case let .delivered(delivery):
                 guard delivery.deliveryState == .runStarted || session.runState == .failed else {
-                    throw MCPError.invalidParams("The instruction was saved, but the originating run did not start.")
+                    throw MCPError.invalidParams(delivery.notStartedMessage(subject: "The instruction"))
                 }
                 if delivery.deliveryState == .runStarted, let selection = effort?.selection {
                     policy.recordSubmittedAutoEffort(selection, for: session)

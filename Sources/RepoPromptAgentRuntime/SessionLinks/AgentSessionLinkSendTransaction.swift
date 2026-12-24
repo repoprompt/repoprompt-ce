@@ -404,6 +404,25 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
 
 /// A delivery that durably committed. `deliveryState` distinguishes a persisted-but-unstarted row
 /// from a started turn and from a turn whose provider start failed after the row was committed.
+/// Why a durably saved instruction was not handed to a provider. The row stays saved in every case.
+package enum AgentPersistedStartRefusal: Equatable {
+    case ownerUnavailable
+    case requestCancelled
+    case admissionRevoked(String)
+    case targetChanged
+    case linkRevoked
+
+    package var message: String {
+        switch self {
+        case .ownerUnavailable: "the session's runtime closed while the instruction was being saved"
+        case .requestCancelled: "the request was cancelled while the instruction was being saved"
+        case let .admissionRevoked(reason): reason
+        case .targetChanged: "the session changed while the instruction was being saved"
+        case .linkRevoked: "the session link was revoked before the run started"
+        }
+    }
+}
+
 package struct AgentSessionLinkSendDelivery: Equatable {
     package let targetItemID: UUID
     package let acceptedAt: Date
@@ -415,6 +434,25 @@ package struct AgentSessionLinkSendDelivery: Equatable {
     package var compactionRunsInBackground = false
     /// A local run-start recorder can settle before a provider acknowledges the first prompt.
     package var physicalDispatch: AgentRunDispatchObservation.Outcome?
+    /// Set only when the instruction was saved and its provider start was withheld.
+    package var startRefusal: AgentPersistedStartRefusal?
+
+    package func withholdingStart(_ refusal: AgentPersistedStartRefusal) -> Self {
+        var copy = self
+        copy.startRefusal = refusal
+        return copy
+    }
+
+    /// Caller-facing detail for a saved instruction whose run is not active.
+    package func notStartedMessage(subject: String) -> String {
+        let base = "\(subject) was saved, but the originating run did not start"
+        if let startRefusal {
+            // Authority errors are already sentences.
+            let reason = startRefusal.message
+            return "\(base): \(reason.hasSuffix(".") ? reason : reason + ".")"
+        }
+        return deliveryState == .runStartFailed ? "\(base): the provider could not start it." : "\(base)."
+    }
 
     package init(
         targetItemID: UUID,

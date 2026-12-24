@@ -636,6 +636,17 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         }
                         XCTAssertNil(namingActivation.savedTitle)
                     }
+                    let withdrawn = MCPToolEffectAdmission(ledger: .init(), connectionID: connectionID)
+                    XCTAssertTrue(withdrawn.expireIfUnclaimed())
+                    do {
+                        _ = try await MCPToolEffectAdmission.$current.withValue(withdrawn) {
+                            try await invoke(MCPWindowToolName.setStatus, ["session_name": .string("Withdrawn name")])
+                        }
+                        XCTFail("A withdrawn call must not reach the naming owner")
+                    } catch {
+                        XCTAssertTrue(MCPToolExecutionCancelledError.matches(error), "\(error)")
+                    }
+                    XCTAssertNil(namingActivation.savedTitle)
                     let naming = try await invoke(MCPWindowToolName.setStatus, [
                         "session_name": .string(defaultHistoricalName ? "Saved target" : "Do not replace")
                     ])
