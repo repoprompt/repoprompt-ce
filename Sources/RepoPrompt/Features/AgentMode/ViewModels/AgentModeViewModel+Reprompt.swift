@@ -194,7 +194,7 @@ extension AgentModeViewModel {
         let check: AgentTabSession.SessionAction = { [weak operation] in operation?.scheduleValidation() }
         let sessionObservation = session.observeStateChanges(check)
         AnyCancellable { sessionObservation.cancel() }.store(in: &operation.observations)
-        objectWillChange.sink { _ in check() }.store(in: &operation.observations)
+        events.stateChanges.sink { _ in check() }.store(in: &operation.observations)
         let settingsObservation = modelRouterSettingsStore.observeChanges { [weak operation] _ in operation?.scheduleValidation() }
         AnyCancellable { settingsObservation.cancel() }.store(in: &operation.observations)
         workspaceManager?.objectWillChange.sink { _ in check() }.store(in: &operation.observations)

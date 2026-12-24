@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import Observation
 import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -2866,7 +2867,15 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 let retained = await window.workspaceRuntimeRegistry?.runtime(for: workspace.id)
                 XCTAssertTrue(retained?.fileContextStore === rootLease.resources.files, "The running Agent still holds the original workspace runtime")
             }
+            let adopted = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                XCTAssertNil(agent.observedSession(for: session.tabID))
+            } onChange: {
+                adopted.withLock { $0 = true }
+            }
             try await activateVisibleLifetimeWorkspace(workspace, in: window)
+            XCTAssertTrue(adopted.withLock { $0 }, "Returning to a retained host must refresh an empty lookup.")
+            XCTAssertTrue(agent.observedSession(for: session.tabID) === session)
             if otherRoot != nil {
                 let visible = await window.workspaceFilesViewModel.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
                 XCTAssertEqual(visible.map(\.id), rootIDs)
