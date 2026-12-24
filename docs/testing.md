@@ -143,6 +143,43 @@ Records contain receipt time, byte count, sanitized CLI version, and only five-h
 
 Managed settings can override the probe. Zero invocations are inconclusive without a known-working authorized interactive control, and results apply only to the tested CLI version/configuration. Keep the output private; remove the temporary directory manually after inspection. The `claimed` marker is intentionally not automatically reset, including after a failed launch.
 
+## MCP tool-call timing
+
+Each production `tools/call` that takes at least one second emits one `event=mcpToolCall.timing`
+line through the `MCPToolCallTiming` OSLog category, in release builds too. To log every
+call, enable execution tracing:
+`defaults write <bundle-id> enableMCPToolExecutionTrace -bool YES`. Read the lines with:
+
+```bash
+log show --last 30m --predicate 'category == "MCPToolCallTiming"' --style compact
+```
+
+`invocation=` matches the ID in execution traces. `totalMS` runs from handler entry until the
+result is ready, and is the sum of these exclusive stages:
+
+| Stage | Covers |
+| --- | --- |
+| `pre_lane` | Handler entry, argument normalization, routing context and tool policy |
+| `lane_wait` | Waiting for the per-connection lane |
+| `routing` | Window and run resolution once the lane is held |
+| `resource_wait` | Waiting for the window or app resource lease |
+| `prepare` | Observers, ownership and tool lookup before dispatch |
+| `provider` | The tool itself, including the execution supervisor's own checks |
+| `publish` | Formatting, completion observers and other work after the tool or a rejection |
+
+A call that ends early leaves the stages it skipped at zero. `file_search.*` and `agent_run.*`
+fields, and most phases other tools report to the watchdog, are sections of `provider`; export
+formatting and publication belong to `publish`. Provider time that no section covers is
+unattributed, not free. `agent_run.started_wait` is time spent waiting for the child after it
+started; exclude it when judging start latency. `unfinished=` names a section that started and
+never completed. Each `get_code_structure` interval ends at the next checkpoint or a successful
+return. Timing these checkpoints leaves the watchdog reports unchanged.
+
+Durations are elapsed time, not CPU time, and executor contention can inflate any stage.
+Response encoding and the socket write happen after the handler returns and are not covered;
+debug builds trace those with `MCPResponseDeliveryTracer`. Lines hold only catalog tool and
+operation names, random IDs, fixed section names and durations.
+
 ## Agent admission slow-phase diagnostics
 
 Agent identity admission automatically emits `event=agentAdmission.slow` through the

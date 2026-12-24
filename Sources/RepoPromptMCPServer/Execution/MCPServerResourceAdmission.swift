@@ -19,6 +19,8 @@ package enum MCPServerResourceAdmission {
         evidenceClass: MCPToolConcurrencyEvidenceClass,
         operationIdentity: MCPDomainToolOperationIdentity
     ) async -> Outcome {
+        MCPToolCallTiming.current?.enter(.resourceWait)
+        defer { MCPToolCallTiming.current?.enter(.prepare) }
         let resource: MCPDomainToolResourceAdmissionController.Resource
         let waitingDescription: String
         switch admissionClass {

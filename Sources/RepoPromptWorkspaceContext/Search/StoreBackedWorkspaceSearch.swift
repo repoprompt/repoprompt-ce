@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
+import RepoPromptInstrumentation
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
@@ -94,25 +95,32 @@ package enum StoreBackedWorkspaceSearch {
                 }
             #endif
             try Task.checkCancellation()
-            try await ensureRootScopeAvailable(rootScope, store: store)
-            let readinessTicket = try await acquireSearchReadiness(
-                store: store,
-                workspaceManager: workspaceManager
-            )
-            try await ensureRootScopeAvailable(
-                rootScope,
-                store: store,
-                readinessTicket: readinessTicket,
-                workspaceManager: workspaceManager
-            )
-            try await validateSearchReadiness(readinessTicket, workspaceManager: workspaceManager)
+            let readinessTicket = try await MCPToolCallTiming.measure(.fileSearchReadiness) {
+                try await ensureRootScopeAvailable(rootScope, store: store)
+                let ticket = try await acquireSearchReadiness(
+                    store: store,
+                    workspaceManager: workspaceManager
+                )
+                try await ensureRootScopeAvailable(
+                    rootScope,
+                    store: store,
+                    readinessTicket: ticket,
+                    workspaceManager: workspaceManager
+                )
+                try await validateSearchReadiness(ticket, workspaceManager: workspaceManager)
+                return ticket
+            }
 
             let effectiveMode = mode == .auto ? FileSearchActor.inferredAutoMode(pattern) : mode
             let admissionClass = broadSearchAdmissionClass(pattern: pattern, mode: mode, paths: paths)
+            let timing = MCPToolCallTiming.current
+            timing?.begin(.fileSearchAdmissionWait)
+            defer { timing?.end(.fileSearchAdmissionWait) }
             return try await store.withStoreBackedSearchAccess(
                 searchMode: effectiveMode,
                 admissionClass: admissionClass
             ) { fileSearchActor in
+                timing?.end(.fileSearchAdmissionWait)
                 if admissionClass != nil {
                     try await ensureRootScopeAvailable(
                         rootScope,
@@ -149,11 +157,13 @@ package enum StoreBackedWorkspaceSearch {
                 let ingressFreshnessState = EditFlowPerf.begin(EditFlowPerf.Stage.Search.ingressFreshnessWait)
                 let appliedIngressSamples: [WorkspaceIngressBarrierSample]
                 do {
-                    appliedIngressSamples = try await awaitAppliedIngress(
-                        rootRefs: freshnessRootRefs,
-                        store: store,
-                        timeout: freshnessWaitTimeout
-                    )
+                    appliedIngressSamples = try await MCPToolCallTiming.measure(.fileSearchFreshness) {
+                        try await awaitAppliedIngress(
+                            rootRefs: freshnessRootRefs,
+                            store: store,
+                            timeout: freshnessWaitTimeout
+                        )
+                    }
                     try await validateSearchReadiness(readinessTicket, workspaceManager: workspaceManager)
                 } catch {
                     EditFlowPerf.end(EditFlowPerf.Stage.Search.ingressFreshnessWait, ingressFreshnessState)
@@ -306,10 +316,12 @@ package enum StoreBackedWorkspaceSearch {
         #endif
         // `performSearch` only consumes `snapshot.roots` and `snapshot.files` and never
         // reads `snapshot.rootPathIndexes`, so avoid materializing/promoting path indexes.
-        let catalogAccess = await store.searchCatalogAccess(
-            rootScope: rootScope,
-            requirement: .recordsOnly
-        )
+        let catalogAccess = await MCPToolCallTiming.measure(.fileSearchCatalog) {
+            await store.searchCatalogAccess(
+                rootScope: rootScope,
+                requirement: .recordsOnly
+            )
+        }
         #if DEBUG
             let diagnosticCatalogEnd = WorkspaceFileSearchDebugTiming.now()
             WorkspaceFileSearchDebugContext.collector?.recordFirstCatalogAccess(
@@ -340,6 +352,12 @@ package enum StoreBackedWorkspaceSearch {
             EditFlowPerf.Dimensions(status: (paths?.isEmpty == false) ? "explicit" : "all", fileCount: allFiles.count)
         )
 
+        let timing = MCPToolCallTiming.current
+        defer {
+            timing?.end(.fileSearchScopeFilter)
+            timing?.end(.fileSearchMatching)
+        }
+        timing?.begin(.fileSearchScopeFilter)
         let filesToSearch: [WorkspaceFileRecord]
         if let rawPaths = paths, !rawPaths.isEmpty {
             guard let parsed = parsedSearchScope else {
@@ -386,6 +404,7 @@ package enum StoreBackedWorkspaceSearch {
         } else {
             filesToSearch = allFiles
         }
+        timing?.end(.fileSearchScopeFilter)
         EditFlowPerf.end(
             EditFlowPerf.Stage.Search.scopeFiltering,
             scopePerfState,
@@ -421,6 +440,7 @@ package enum StoreBackedWorkspaceSearch {
                 WorkspaceFileSearchDebugContext.collector?.setRequestedPathLimit(max(0, maxPaths))
                 diagnosticActorStart = WorkspaceFileSearchDebugTiming.now()
             #endif
+            timing?.begin(.fileSearchMatching)
             results = try await EditFlowPerf.measure(
                 EditFlowPerf.Stage.Search.actorSearchCall,
                 EditFlowPerf.Dimensions(
@@ -457,6 +477,7 @@ package enum StoreBackedWorkspaceSearch {
                     aliasByRootPath: aliasByRootPath
                 )
             }
+            timing?.end(.fileSearchMatching)
             #if DEBUG
                 if let diagnosticActorStart {
                     let diagnosticActorEnd = WorkspaceFileSearchDebugTiming.now()

@@ -2,11 +2,25 @@ import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
+import RepoPromptInstrumentation
 import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
 #if DEBUG
+    private final class LockedTimingReports: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reports: [MCPToolCallTiming.Report] = []
+
+        func append(_ report: MCPToolCallTiming.Report) {
+            lock.withLock { reports.append(report) }
+        }
+
+        func snapshot() -> [MCPToolCallTiming.Report] {
+            lock.withLock { reports }
+        }
+    }
+
     @MainActor
     final class MCPReadAutoSelectionRecoveryIntegrationTests: XCTestCase {
         func testFileActionsCreatePreservesNewerBoundSelectionAndForegroundSlices() async throws {
@@ -15,6 +29,103 @@ import XCTest
 
         func testApplyEditsCreatePreservesBoundSelectionAndForegroundSlices() async throws {
             try await assertCreatedFileUsesLatestBoundSelection(toolName: MCPWindowToolName.applyEdits)
+        }
+
+        func testEarlyRejectionsHaveCatalogTimingWithoutReachingTheProvider() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                do {
+                    let endpoint = try fixture.endpointA()
+                    let connectionID = endpoint.connectionID
+                    let reports = LockedTimingReports()
+                    MCPToolCallTiming.setTestSink { report in
+                        if report.identity.connectionID == connectionID { reports.append(report) }
+                    }
+                    defer { MCPToolCallTiming.setTestSink(nil) }
+                    let marker = UUID().uuidString
+                    let wake = try await endpoint.callTool(name: MCPWindowToolName.selfConfigureWake, arguments: ["unexpected": marker])
+                    XCTAssertTrue(wake.rawJSON.contains(AgentSelfMCPToolService.invalidWakePatchDetail))
+                    let invalid = try await endpoint.callTool(
+                        name: MCPWindowToolName.prompt,
+                        arguments: [
+                            "op": "export", "operation_id": marker, "_rawJSON": true,
+                            MCPTimeoutPolicy.promptExportReservedEnvelopeArgumentKey: "malformed"
+                        ]
+                    )
+                    XCTAssertTrue(invalid.rawJSON.contains("tool_execution_invalid_envelope"))
+                    let calls = reports.snapshot()
+                    XCTAssertEqual(calls.map(\.identity.tool), [MCPWindowToolName.selfConfigureWake, MCPWindowToolName.prompt])
+                    XCTAssertEqual(calls.last?.identity.operation, "export")
+                    for call in calls {
+                        XCTAssertFalse(call.logMessage.contains(marker))
+                        XCTAssertEqual(call.stageMilliseconds[MCPToolCallTiming.Stage.provider.rawValue], 0)
+                    }
+                    await fixture.cleanup()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    await fixture.cleanup()
+                    throw error
+                }
+            }
+        }
+
+        func testFileSearchTimingAttributesProviderSectionsWithoutLoggingArguments() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let context = fixture.contextA
+                var endpoints: [PersistentMCPTestEndpoint] = []
+                do {
+                    try await fixture.registerDomainWorkspace(context)
+                    try await Self.activateWorkspace(context)
+                    let caller = try await Self.makeBoundEndpoint(
+                        label: "timed-search", fixture: fixture, requiredToolNames: [MCPWindowToolName.search]
+                    )
+                    endpoints.append(caller)
+                    let reports = LockedTimingReports()
+                    let connectionID = caller.connectionID
+                    MCPToolCallTiming.setTestSink { report in
+                        if report.identity.connectionID == connectionID { reports.append(report) }
+                    }
+                    defer { MCPToolCallTiming.setTestSink(nil) }
+
+                    let response = try await caller.callTool(
+                        name: MCPWindowToolName.search,
+                        arguments: ["pattern": context.sentinel, "mode": "content"]
+                    )
+                    XCTAssertTrue(response.rawJSON.contains(context.fileURL.lastPathComponent), response.rawJSON)
+
+                    let report = try XCTUnwrap(reports.snapshot().first)
+                    XCTAssertEqual(reports.snapshot().count, 1)
+                    XCTAssertEqual(report.identity.tool, MCPWindowToolName.search)
+                    let expected: [MCPToolCallTiming.Section] = [
+                        .fileSearchReadiness, .fileSearchAdmissionWait, .fileSearchFreshness, .fileSearchCatalog,
+                        .fileSearchScopeFilter, .fileSearchMatching, .fileSearchReply
+                    ]
+                    XCTAssertEqual(Array(report.sections.map(\.name).prefix(7)), expected.map(\.rawValue))
+                    XCTAssertNil(report.unfinishedSection)
+                    let provider = report.stageMilliseconds[MCPToolCallTiming.Stage.provider.rawValue]
+                    XCTAssertGreaterThan(provider, 0)
+                    XCTAssertLessThanOrEqual(report.sections.reduce(0) { $0 + $1.milliseconds }, provider + 1)
+                    XCTAssertFalse(report.logMessage.contains(context.sentinel))
+                    XCTAssertFalse(report.logMessage.contains(context.rootURL.lastPathComponent))
+                    for endpoint in endpoints {
+                        await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager)
+                    }
+                    await fixture.cleanup()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    for endpoint in endpoints {
+                        await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager)
+                    }
+                    await fixture.cleanup()
+                    throw error
+                }
+            }
         }
 
         func testApplyEditsDisconnectReleasesPrepublicationCodemapFence() async throws {
