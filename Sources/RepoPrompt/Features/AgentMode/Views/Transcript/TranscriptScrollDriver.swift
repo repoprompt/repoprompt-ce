@@ -71,23 +71,32 @@ struct TranscriptBottomReveal<Scope: Equatable, EntryID: Equatable> {
     /// A lazy stack can report a visible row during its estimated layout, then
     /// move it offscreen before settling. For restores, hold that witness until
     /// the existing reveal task fires. Never extend the request deadline.
-    struct RestoreLayout {
+    struct RevealLayout {
         private var readyID: UUID?
         private var earlyRow: TranscriptBottomRevealFrame?
         private var earlyTail: TranscriptBottomRevealFrame?
+        private var movedWitnessID: UUID?
         private var placedWitnessID: UUID?
 
+        mutating func willMoveToRow(witnessID: UUID) {
+            movedWitnessID = witnessID
+        }
+
         enum Landing: Equatable {
-            case place, wait, finish, finishInPlace
+            case place, wait, finish, finishInPlace, correct
         }
 
         /// A visible row is an invitation to scroll, not evidence that the
         /// bottom stayed put. Keep the original deadline (and cancellation)
         /// through lazy height corrections. Place at most once per witness
-        /// before that deadline. Ordinary scrolling never enters this path.
-        mutating func landing(for event: Event, witnessID: UUID, measuredAtBottom: Bool) -> Landing {
+        /// before that deadline. An ordinary jump needs the same protection
+        /// only if a preliminary row scroll can displace the footer.
+        mutating func landing(for event: Event, witnessID: UUID, measuredAtBottom: Bool, restoring: Bool) -> Landing {
+            guard restoring || movedWitnessID == witnessID else { return .finish }
             if case .deadline = event {
-                return placedWitnessID == witnessID && measuredAtBottom ? .finishInPlace : .finish
+                guard placedWitnessID == witnessID else { return .finish }
+                if measuredAtBottom { return .finishInPlace }
+                return restoring ? .finish : .correct
             }
             guard placedWitnessID != witnessID else { return .wait }
             placedWitnessID = witnessID
