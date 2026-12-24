@@ -87,6 +87,11 @@ final class AgentSessionHostWorkspaceActivation {
         return oversightTitle(for: endpoint)
     }
 
+    /// The live title, only while it is still eligible for automatic naming.
+    func defaultExecutionSessionTitle(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> String? {
+        executionSessionTitle(for: endpoint).flatMap { ComposeTabState.isDefaultName($0) ? $0 : nil }
+    }
+
     private(set) var oversightPrimaryRoot: String?
     private(set) var oversightWorkspaceName: String?
     private var oversightWorkingRevision: UInt64?

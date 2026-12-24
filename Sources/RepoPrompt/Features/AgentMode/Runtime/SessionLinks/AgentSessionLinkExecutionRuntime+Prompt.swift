@@ -1025,25 +1025,8 @@ extension AgentSessionLinkExecutionRuntime {
             session.oversight.overseerMessageOwners[message.occurrence] = dispatchID
         }
         agentSessionLinkReconcileReleasedWakeMessages(for: session, dispatchID: dispatchID, finalized: finalized, released: released)
-        if !released.mustAbortDispatch { released.tabNamingCue = tabNamingCue(for: session, dispatchID: dispatchID) }
+        if !released.mustAbortDispatch { released.tabNamingCue = AgentSessionLinkTabNaming.cue(for: session, dispatchID: dispatchID, links: self) }
         return released
-    }
-
-    /// Sample the live title and returned tool list at handoff. A missing catalog skips the cue.
-    func tabNamingCue(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> String? {
-        guard commands.isAvailable(), !dispatchID.isWaitingContinuation,
-              !Self.dispatchRequiresLaneBatch(session, dispatchID),
-              sessions[session.tabID] === session,
-              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
-              let title = scope?.executableHost?.workspaceActivation?.executionSessionTitle(for: endpoint),
-              ComposeTabState.isDefaultName(title),
-              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.setStatus),
-              let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
-              let route = projection.routeToken, route.runID == session.runID, route.observerEndpoint == endpoint,
-              projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,
-              hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID)
-        else { return nil }
-        return AgentSessionLinkPromptComposer.tabNamingCue(forDefaultTitle: title)
     }
 
     /// Shared physical boundary used by native Codex (including fallback/auth replay), Claude,

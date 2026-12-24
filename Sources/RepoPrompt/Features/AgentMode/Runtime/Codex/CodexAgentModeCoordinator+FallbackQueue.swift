@@ -614,11 +614,7 @@ extension CodexAgentModeCoordinator {
                     carryingClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
                         for: session, dispatchID: promptDispatchID, claim: claim, proof: inputProof
                     )
-                    let retry = AgentSessionLinkPromptComposer.decorated(
-                        head.providerText,
-                        tabNamingCue: linkExecutionRuntime.tabNamingCue(for: session, dispatchID: promptDispatchID),
-                        fragment: carryingClaim?.fragment
-                    )
+                    let retry = AgentSessionLinkTabNaming.retryText(head.providerText, claim: carryingClaim, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime)
                     return oracle?.decorating(retry) ?? retry
                 }
             }

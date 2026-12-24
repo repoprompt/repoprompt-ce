@@ -851,7 +851,6 @@ extension CodexAgentModeCoordinator {
                                 throw CancellationError()
                             }
                             releasedMonitoringClaim = released?.claim
-                            // A self-compaction note is the exact provider input.
                             let baseText = isSelfNote ? text : released?.text(text) ?? monitoring?.text ?? text
                             let dispatchText = parkedNote.map { $0.frame + "\n\n" + baseText } ?? baseText
                             oracleAwareness = isSelfNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
@@ -868,11 +867,7 @@ extension CodexAgentModeCoordinator {
                                 releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
                                     for: session, dispatchID: promptDispatchID, claim: claim, proof: proof
                                 )
-                                let baseline = AgentSessionLinkPromptComposer.decorated(
-                                    text,
-                                    tabNamingCue: linkExecutionRuntime.tabNamingCue(for: session, dispatchID: promptDispatchID),
-                                    fragment: releasedMonitoringClaim?.fragment
-                                )
+                                let baseline = AgentSessionLinkTabNaming.retryText(text, claim: releasedMonitoringClaim, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime)
                                 let retry = parkedNote.map { $0.frame + "\n\n" + baseline } ?? baseline
                                 return oracleAwareness?.decorating(retry) ?? retry
                             }
@@ -1056,11 +1051,7 @@ extension CodexAgentModeCoordinator {
                     do {
                         // This logical input already crossed handoff. A bounded transport retry
                         // reuses only its exact baseline; optional inputs never replay.
-                        let retryText = AgentSessionLinkPromptComposer.decorated(
-                            text,
-                            tabNamingCue: linkExecutionRuntime?.tabNamingCue(for: session, dispatchID: promptDispatchID),
-                            fragment: releasedMonitoringClaim?.fragment
-                        )
+                        let retryText = AgentSessionLinkTabNaming.retryText(text, claim: releasedMonitoringClaim, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime)
                         oracleAwareness = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                         let receipt = try await controller.steerUserTurn(
                             text: oracleAwareness?.decorating(retryText) ?? retryText,
