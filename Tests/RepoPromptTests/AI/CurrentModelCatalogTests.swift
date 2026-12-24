@@ -4,6 +4,7 @@ import Observation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptClaudeProvider
 @testable import RepoPromptHTTPProviders
 import RepoPromptSecureStorage
 import XCTest
@@ -403,7 +404,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
     }
 
     private func bind<T>(_ store: ClaudeDiscoveredModelStore, _ body: () throws -> T) rethrows -> T {
-        try ClaudeDiscoveredModelStore.$current.withValue(store, operation: body)
+        try ClaudeDiscoveredModelStore.currentStore.withValue(store, operation: body)
     }
 
     // MARK: Decoding
@@ -511,6 +512,9 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             XCTAssertEqual(opus.displayName, "Opus Latest (5.6)")
             XCTAssertEqual(opus.options.first?.model.rawValue, "claude_code__opus:low")
             XCTAssertEqual(ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: .claudeCodeOpus), "opus")
+            XCTAssertEqual(AIModel.claudeCodeOpus.displayName, "Claude Code Opus Latest (5.6)")
+            XCTAssertEqual(AIModel.claudeCodeHaiku.displayName, "Claude Code Haiku Latest (4.5)")
+            XCTAssertEqual(AIModel.claudeCodeHaiku.rawValue, "haiku")
         }
     }
 
@@ -582,6 +586,50 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         }
     }
 
+    func testOlderRuntimeStatusCannotReplaceNewerDiscovery() {
+        let store = emptyStore()
+        let first = ContinuousClock.now
+        let other = #"[{"value":"opus","resolvedModel":"claude-opus-5-7"}]"#
+        store.accept(modelsJSON: Self.modelsJSON, reportedAt: first)
+        store.accept(modelsJSON: other, reportedAt: first.advanced(by: .seconds(1)))
+        store.accept(modelsJSON: Self.modelsJSON, reportedAt: first)
+        XCTAssertEqual(store.models.aliasVersions["opus"], "5.7")
+        store.accept(modelsJSON: other, reportedAt: first.advanced(by: .seconds(3)))
+        store.accept(modelsJSON: Self.modelsJSON, reportedAt: first.advanced(by: .seconds(2)))
+        XCTAssertEqual(ClaudeDiscoveredModelStore(defaults: defaults).models.aliasVersions["opus"], "5.7")
+    }
+
+    func testNoEffortModelDoesNotInheritAnEffortAtLaunch() async throws {
+        try await ClaudeDiscoveredModelStore.currentStore.withValue(populatedStore()) {
+            let config = ClaudeCodeAgentConfig.agentMode(modelString: "claude-fable-6", effortLevel: .high)
+            XCTAssertNil(config.effortLevel)
+            let cli = try ClaudeCLIAppModelPolicy.resolveModelSelection(.claudeCodeModel(specifier: "claude-fable-6:high"))
+            XCTAssertNil(cli.effortLevel)
+            XCTAssertTrue(cli.suppressesEffortSettings)
+            let resolver = ClaudeCodeLaunchEnvironmentResolver(zaiKeyProvider: { nil })
+            let native = try await resolver.resolve(variant: .standard, requestedModel: "claude-fable-6")
+            XCTAssertTrue(native.suppressesEffortSettings)
+            XCTAssertTrue(native.removedEnvironmentKeys.contains("CLAUDE_CODE_EFFORT_LEVEL"))
+            let opus = try await resolver.resolve(variant: .standard, requestedModel: "claude-opus-5-7")
+            XCTAssertFalse(opus.suppressesEffortSettings)
+            XCTAssertFalse(opus.removedEnvironmentKeys.contains("CLAUDE_CODE_EFFORT_LEVEL"))
+
+            #if DEBUG
+                let controller = ClaudeNativeProcessSessionController(
+                    host: ClaudeNativeSessionAppHost(), runID: UUID(), tabID: UUID(), windowID: 1,
+                    workspacePath: nil, config: .discovery(commandName: "/usr/bin/false")
+                )
+                let request = try await controller.test_resolveApplyFlagSettingsRequest(model: "claude-fable-6", effortLevel: .high)
+                let settings = try XCTUnwrap(request?["settings"] as? [String: Any])
+                XCTAssertEqual(settings["model"] as? String, "claude-fable-6")
+                XCTAssertNil(settings["effortLevel"])
+                let supported = try await controller.test_resolveApplyFlagSettingsRequest(model: "claude-opus-5-7", effortLevel: .low)
+                XCTAssertEqual((supported?["settings"] as? [String: Any])?["effortLevel"] as? String, "low")
+                await controller.shutdown()
+            #endif
+        }
+    }
+
     func testDiscoveryNeverReachesCompatibleBackendCatalogs() {
         let context = AgentModelCatalog.AvailabilityContext(
             zaiConfigured: true, kimiConfigured: true, customClaudeCompatibleConfigured: true
@@ -645,6 +693,11 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         })
         try bind(populatedStore()) {
             XCTAssertEqual(try AgentMCPSelectionResolver.resolve(modelID: modelID, availability: availability).modelRaw, "claude-opus-5-7:high")
+            for invalid in ["claudeCode:claude-opus-5-7:xhigh", "claudeCode:claude-fable-6:high"] {
+                XCTAssertThrowsError(try AgentMCPSelectionResolver.resolve(modelID: invalid, availability: availability))
+            }
+            let bare = try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:claude-fable-6", availability: availability)
+            XCTAssertEqual(bare.modelRaw, "claude-fable-6")
         }
     }
 }

@@ -238,7 +238,11 @@ struct AgentComposerProps: Equatable {
     var manualEffortControl: ManualEffortControl? {
         guard hasAvailableAgentProviders, !isGlobalModelRouterControllingFreshTask else { return nil }
         if selectedAgent == .codexExec { return .codex }
-        if selectedAgent.usesClaudeTooling, providerControls?.claudeTools != nil { return .claude }
+        if selectedAgent.usesClaudeTooling, providerControls?.claudeTools != nil,
+           !AgentModelCatalog.supportedClaudeEfforts(forSelectedModelRaw: selectedModelRaw, agentKind: selectedAgent).isEmpty
+        {
+            return .claude
+        }
         return nil
     }
 

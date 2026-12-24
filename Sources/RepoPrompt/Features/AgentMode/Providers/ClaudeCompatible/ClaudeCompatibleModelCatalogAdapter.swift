@@ -101,10 +101,12 @@ enum ClaudeCompatibleModelCatalogAdapter {
 
     /// `isValid` keeps any well-formed saved ID usable. A new explicit request is held to the
     /// listed models, so a mistyped ID is refused instead of failing after launch.
-    static func isUnlistedNativeModel(_ rawModel: String, for agentKind: AgentProviderKind) -> Bool {
-        guard agentKind == .claudeCode, let base = ClaudeModelSpecifier(raw: rawModel).baseModel else { return false }
-        return ClaudeDiscoveredModels.isUnknownConcreteID(base)
-            && ClaudeDiscoveredModelStore.current.models.entry(for: base) == nil
+    static func isUnsupportedNativeSelection(_ rawModel: String, for agentKind: AgentProviderKind) -> Bool {
+        guard agentKind == .claudeCode else { return false }
+        let selection = ClaudeModelSpecifier(raw: rawModel)
+        guard let base = selection.baseModel, ClaudeDiscoveredModels.isUnknownConcreteID(base) else { return false }
+        guard let entry = ClaudeDiscoveredModelStore.current.models.entry(for: base) else { return true }
+        return selection.explicitEffortLevel.map { !entry.efforts.contains($0) } ?? false
     }
 
     static func modelOptions(

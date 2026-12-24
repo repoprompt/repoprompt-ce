@@ -477,7 +477,7 @@ extension AIModel {
         if case let .openaiCustom(n) = self { return "\(n)" }
         if case let .openaiCustomResponses(n) = self { return "\(n)" }
         if case let .openaiCustomReasoning(n, effort) = self { return "\(n) \(effort.displayName)" }
-        if case let .claudeCodeModel(specifier) = self { return ClaudeCodeAIModelCatalog.displayName(for: specifier) }
+        if let specifier = ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: self) { return ClaudeCodeAIModelCatalog.displayName(for: specifier) }
         if case let .anthropicCustom(n) = self { return "\(n)" }
         if case let .geminiCustom(n) = self { return "\(n)" }
         if case let .deepseekCustom(n) = self { return "\(n)" }

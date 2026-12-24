@@ -129,12 +129,23 @@ struct ClaudeCodeLaunchEnvironmentResolver: ClaudeCodeLaunchEnvironmentResolving
         variant: ClaudeCodeRuntimeVariant,
         requestedModel: String?
     ) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
-        try await ClaudeCompatibleProviderRuntimeBridge.resolveLaunchEnvironment(
+        let environment = try await ClaudeCompatibleProviderRuntimeBridge.resolveLaunchEnvironment(
             variant: variant,
             requestedModel: requestedModel,
             backendConfigProvider: { backendStore.config(for: $0) },
             zaiKeyProvider: zaiKeyProvider,
             backendSecretProvider: backendSecretProvider
+        )
+        guard variant == .standard, let id = environment.effectiveModel,
+              ClaudeDiscoveredModelStore.current.models.entry(for: id)?.efforts.isEmpty == true
+        else { return environment }
+        // A session can carry an effort preference from its previous model.
+        return ClaudeCompatiblePluginLaunchEnvironment(
+            effectiveModel: id,
+            environmentOverrides: environment.environmentOverrides,
+            removedEnvironmentKeys: environment.removedEnvironmentKeys.union(["CLAUDE_CODE_EFFORT_LEVEL"]),
+            backendID: environment.backendID,
+            suppressesEffortSettings: true
         )
     }
 }

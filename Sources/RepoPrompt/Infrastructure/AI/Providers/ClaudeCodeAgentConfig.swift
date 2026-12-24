@@ -147,9 +147,12 @@ extension ClaudeCodeAgentConfig {
         let resolvedModel = modelSpecifier.runtimeModelParam
         let connectTimeout = max(1, sdkConnectTimeoutSeconds)
         let relaunchAttempts = max(0, sdkRelaunchMaxAttempts)
-        let resolvedEffort = Self.isNoModelCompatibleBackend(runtimeVariant)
-            ? nil
-            : (modelSpecifier.explicitEffortLevel ?? effortLevel)
+        let requestedEffort = modelSpecifier.explicitEffortLevel ?? effortLevel
+        let resolvedEffort: ClaudeCodeEffortLevel? = if runtimeVariant == .standard {
+            ClaudeDiscoveredModelStore.current.models.supportedEffort(requestedEffort, for: resolvedModel)
+        } else {
+            Self.isNoModelCompatibleBackend(runtimeVariant) ? nil : requestedEffort
+        }
         let resolvedDisallowedTools = Self.normalizedToolList(
             disallowedBuiltInTools
                 ?? MCPIntegrationHelper.claudeDisallowedTools(

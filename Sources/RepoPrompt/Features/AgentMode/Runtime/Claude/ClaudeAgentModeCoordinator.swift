@@ -522,9 +522,7 @@ final class ClaudeAgentModeCoordinator {
         session.claudeCooperativeSteeringControllerID = status.supportsCooperativeSteering
             ? session.claudeController.map { ObjectIdentifier($0 as AnyObject) } : nil
         session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
-        if session.selectedAgent == .claudeCode, let modelsJSON = status.initializeResponse?.modelsJSON {
-            ClaudeDiscoveredModelStore.current.accept(modelsJSON: modelsJSON)
-        }
+        ClaudeDiscoveredModelStore.current.accept(status.initializeResponse, for: session.selectedAgent)
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
         return ClaudeContextUsageEstimator.reconcileContextWindow(session: session, createsUsage: true)
     }
