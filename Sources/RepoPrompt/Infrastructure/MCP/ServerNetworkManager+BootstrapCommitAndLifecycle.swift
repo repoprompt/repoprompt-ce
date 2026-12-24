@@ -493,7 +493,7 @@ extension ServerNetworkManager {
         if let runBindingTicket {
             guard let clientName, !clientName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .unknown }
             pruneExpiredPolicies(for: clientName)
-            if let entry = pendingPolicyEntry(matchingRunBindingTicket: runBindingTicket, for: clientName) {
+            if let entry = pendingPolicyEntry(matchingRunBindingTicket: runBindingTicket, for: clientName, peerPID: observedKernelPeerPID) {
                 return entry.policy.reservationConnectionID == nil ? entry.policy.purpose : .unknown
             }
             return ticketReconnectPolicy(

@@ -987,6 +987,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         /// Optional one-time run-binding ticket for deterministic app-managed child binding (v3).
         var runBindingTicket: String?
         var cleanupReceipt: MCPRunRoutingCleanupReceipt?
+        var isWatchdogReplacement = false
     }
 
     /// Run-scoped policy state captured when the first connection for a run is admitted.

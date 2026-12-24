@@ -1081,6 +1081,109 @@ import XCTest
             }
         }
 
+        /// A severed helper cannot reconnect as itself: its provider launches another process with
+        /// another token. That replacement must rejoin the same run and tab, exactly once.
+        func testHelperRelaunchedAfterWatchdogAbortRejoinsItsRunAndTabOnce() async throws {
+            for presentsTicket in [true, false] {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let clientName = agent.endpoint.clientName
+                    await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: agent.runID, registration: receipt)
+                    func relaunch() async throws -> PersistentMCPTestEndpoint {
+                        try await PersistentMCPTestEndpoint.make(
+                            label: "watchdog-replacement", networkManager: manager, clientName: clientName,
+                            useProductionAgentAdmission: true, verifyHelper: true,
+                            runBindingTicket: presentsTicket ? receipt.runBindingTicket : nil,
+                            requiredToolNames: [MCPWindowToolName.manageSelection]
+                        )
+                    }
+                    await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+                    let replacement = try await relaunch()
+                    let runID = await manager.runIDForConnection(replacement.connectionID)
+                    XCTAssertEqual(runID, agent.runID, "ticket=\(presentsTicket)")
+                    let tabID = await MainActor.run {
+                        agent.host.route.runRouteBindings.tabContextByConnectionID[replacement.connectionID]?.tabID
+                    }
+                    XCTAssertEqual(tabID, agent.context.tabID)
+                    let selection = try await Self.toolResultText(replacement.callTool(
+                        name: MCPWindowToolName.manageSelection, arguments: ["op": "get"]
+                    ))
+                    XCTAssertFalse(selection.contains("No tab context is bound"), selection)
+
+                    let remaining = await manager.pendingPoliciesByClient.values.joined().filter { $0.runID == agent.runID }
+                    XCTAssertTrue(remaining.isEmpty, "The replacement policy is single use")
+                    try await Self.assertNewHelperStaysUnbound(
+                        agent, manager: manager, ticket: presentsTicket ? receipt.runBindingTicket : nil, "second helper"
+                    )
+                    let owner = await manager.runIDForConnection(replacement.connectionID)
+                    XCTAssertEqual(owner, agent.runID, "A refused peer must not displace the replacement")
+                    await Self.cleanupEndpoint(replacement, manager: manager)
+                }
+            }
+        }
+
+        func testWatchdogReplacementIsNeverIssuedWithoutLiveVerifiableOwnership() async throws {
+            enum Scenario: CaseIterable { case noRegisteredProcess, unrelatedProcess, endedRun, ordinaryRemoval, registeredAgain }
+            for scenario in Scenario.allCases {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let clientName = agent.endpoint.clientName
+                    if scenario != .noRegisteredProcess {
+                        // No process has this PID, so it cannot be an ancestor of the peer.
+                        let pid = scenario == .unrelatedProcess ? pid_t.max - 1 : getpid()
+                        await manager.registerExpectedAgentPID(pid, for: clientName, runID: agent.runID, registration: receipt)
+                    }
+                    if scenario == .ordinaryRemoval {
+                        await manager.removeConnection(agent.endpoint.connectionID)
+                    } else {
+                        await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+                    }
+                    if scenario == .endedRun { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+                    if scenario == .registeredAgain {
+                        // The same run moves to another window, with no route owner to fence it.
+                        _ = await manager.installClientConnectionPolicy(
+                            for: "another-client", windowID: agent.host.routeID + 1000, restrictedTools: [],
+                            runID: agent.runID, purpose: .agentModeRun, requiresExpectedAgentPID: true
+                        )
+                    }
+                    await manager.pruneExpiredPolicies(for: clientName)
+                    let queued = await manager.pendingPoliciesByClient.values.joined().contains {
+                        $0.runID == agent.runID && $0.isWatchdogReplacement
+                    }
+                    XCTAssertEqual(queued, scenario == .unrelatedProcess, "\(scenario)")
+                    // The original ticket was spent at launch, so holding it proves nothing here.
+                    for ticket in [nil, receipt.runBindingTicket] {
+                        let started = ContinuousClock.now
+                        try await Self.assertNewHelperStaysUnbound(agent, manager: manager, ticket: ticket, "\(scenario)")
+                        if scenario == .unrelatedProcess {
+                            XCTAssertLessThan(ContinuousClock.now - started, .seconds(1.5), "Recovery must not hold unrelated clients")
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Ordinary client approval can still admit an unknown helper. It must not acquire the run.
+        private static func assertNewHelperStaysUnbound(
+            _ agent: QueuedSessionAdminAgent, manager: ServerNetworkManager, ticket: String?, _ message: String
+        ) async throws {
+            let stranger = try await PersistentMCPTestEndpoint.make(
+                label: "watchdog-stranger", networkManager: manager, clientName: agent.endpoint.clientName,
+                runBindingTicket: ticket, requiredToolNames: []
+            )
+            let runID = await manager.runIDForConnection(stranger.connectionID)
+            XCTAssertNil(runID, message)
+            let context = await MainActor.run { agent.host.route.runRouteBindings.tabContextByConnectionID[stranger.connectionID] }
+            XCTAssertNil(context, message)
+            await cleanupEndpoint(stranger, manager: manager)
+        }
+
+        private static func abortForWatchdog(_ connectionID: UUID, manager: ServerNetworkManager) async {
+            await manager.abortConnectionForExecutionWatchdog(
+                connectionID, toolName: MCPWindowToolName.setStatus, invocationID: UUID(), elapsedMilliseconds: 36000,
+                handlerPhase: nil, handlerPhaseAgeMilliseconds: nil,
+                executionDeadlineMilliseconds: 30000, cleanupGraceMilliseconds: 5000
+            )
+        }
+
         func testAntigravityWarmLinkUsesFreshPolicyOnOriginalSocket() async throws {
             try await checkWarmLink(.verified)
         }

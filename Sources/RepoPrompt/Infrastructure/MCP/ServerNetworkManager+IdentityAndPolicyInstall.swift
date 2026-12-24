@@ -412,7 +412,7 @@ extension ServerNetworkManager {
                 )
                 return true
             }
-            guard let entry = pendingPolicyEntry(matchingRunBindingTicket: ticket, for: clientName),
+            guard let entry = pendingPolicyEntry(matchingRunBindingTicket: ticket, for: clientName, peerPID: verifiedBundledHelperPID),
                   entry.policy.reservationConnectionID == nil,
                   let runID = entry.policy.runID,
                   runPolicyStateByRunID[runID] != nil,
@@ -500,7 +500,7 @@ extension ServerNetworkManager {
                 return false
             }
             guard requiresPendingPolicy else { return true }
-            guard let entry = pendingPolicyEntry(matchingRunBindingTicket: ticket, for: clientName) else { return false }
+            guard let entry = pendingPolicyEntry(matchingRunBindingTicket: ticket, for: clientName, peerPID: proof.observedHelperPID) else { return false }
             return entry.key == key && entry.policy.id == id && entry.policy.runID == proof.runID
                 && entry.policy.reservationConnectionID == nil
         case let .liveToken(token):
@@ -744,7 +744,7 @@ extension ServerNetworkManager {
     }
 
     func hasPIDGatedPendingPolicy(for clientName: String) -> Bool {
-        oldestPendingPolicyEntry(for: clientName) { $0.requiresExpectedAgentPID } != nil
+        oldestPendingPolicyEntry(for: clientName) { $0.requiresExpectedAgentPID && !$0.isWatchdogReplacement } != nil
     }
 
     func oldestPIDGatedPendingPolicyEntry(

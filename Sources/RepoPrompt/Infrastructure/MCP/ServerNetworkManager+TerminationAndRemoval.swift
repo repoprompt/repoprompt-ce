@@ -672,6 +672,8 @@ extension ServerNetworkManager {
             #endif
         }
         guard let connection else { return }
+        // Before the peer can learn of the abort: its replacement may arrive immediately.
+        MCPWatchdogReplacementAdmission.queue(for: id, in: self)
         await connection.abortForExecutionWatchdog(context: MCPExecutionWatchdogTerminalContext(
             reason: closeContext.reason,
             toolName: toolName,

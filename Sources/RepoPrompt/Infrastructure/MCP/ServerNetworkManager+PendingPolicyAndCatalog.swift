@@ -200,6 +200,7 @@ extension ServerNetworkManager {
             guard var queue = pendingPoliciesByClient[key], !queue.isEmpty else { continue }
             queue.removeAll {
                 !$0.prunesOnlyAfterSettlement && now.timeIntervalSince($0.createdAt) > $0.ttl
+                    || !MCPWatchdogReplacementAdmission.isCurrent($0, in: self)
             }
             if queue.isEmpty {
                 pendingPoliciesByClient.removeValue(forKey: key)
@@ -322,10 +323,11 @@ extension ServerNetworkManager {
     }
 
     func pendingPolicyEntry(
-        matchingRunBindingTicket ticket: String, for clientName: String
+        matchingRunBindingTicket ticket: String, for clientName: String, peerPID: Int?
     ) -> (key: String, index: Int, policy: ClientConnectionPolicy)? {
         oldestPendingPolicyEntry(for: clientName) { policy in
             policy.runBindingTicket == ticket && self.isCurrentTicket(ticket, receipt: policy.cleanupReceipt)
+                && (!policy.isWatchdogReplacement || self.canConsumePendingPolicy(policy, clientName: clientName, clientPid: peerPID))
         }
     }
 
@@ -355,14 +357,7 @@ extension ServerNetworkManager {
               let receipt = state.cleanupReceipt, receipt.policyID == owner.policyID,
               isCurrentTicket(ticket, receipt: receipt)
         else { return nil }
-        return ClientConnectionPolicy(
-            id: receipt.policyID, windowID: state.windowID, restrictedTools: state.restrictedTools,
-            oneShot: false, reason: "live helper reconnect", createdAt: state.updatedAt, ttl: 0,
-            prunesOnlyAfterSettlement: true, tabID: state.tabID, runID: affinity.runID,
-            additionalTools: state.additionalTools, purpose: state.purpose, taskLabelKind: state.taskLabelKind,
-            allowsAgentExternalControlTools: state.allowsAgentExternalControlTools,
-            requiresExpectedAgentPID: true, runBindingTicket: ticket, cleanupReceipt: receipt
-        )
+        return receipt.reconnectPolicy(state: state, oneShot: false, reason: "live helper reconnect", createdAt: state.updatedAt, ttl: 0)
     }
 
     private func expectedDiscoverRunID(
@@ -392,7 +387,7 @@ extension ServerNetworkManager {
     private func oldestReservedPendingPolicyEntry(
         for clientName: String
     ) -> (key: String, index: Int, policy: ClientConnectionPolicy)? {
-        oldestPendingPolicyEntry(for: clientName) { $0.reservationConnectionID != nil }
+        oldestPendingPolicyEntry(for: clientName) { $0.reservationConnectionID != nil && !$0.isWatchdogReplacement }
     }
 
     private func reserveOneShotPendingPolicy(
@@ -508,7 +503,7 @@ extension ServerNetworkManager {
             if let boundRunID, let liveAffinity, boundRunID != liveAffinity.runID {
                 return .rejected(runID: boundRunID, reason: "session_token_bound_to_other_run")
             }
-            matchedQueueEntry = pendingPolicyEntry(matchingRunBindingTicket: connectionRunBindingTicket, for: clientName)
+            matchedQueueEntry = pendingPolicyEntry(matchingRunBindingTicket: connectionRunBindingTicket, for: clientName, peerPID: clientPid)
             if matchedQueueEntry == nil {
                 reconnectPolicy = ticketReconnectPolicy(for: clientName, connectionID: connectionID, ticket: connectionRunBindingTicket)
             }
@@ -534,7 +529,7 @@ extension ServerNetworkManager {
             }
 
             if let reservedEntry = oldestPendingPolicyEntry(for: clientName, where: {
-                $0.reservationConnectionID == nil && $0.requiresExpectedAgentPID
+                $0.reservationConnectionID == nil && $0.requiresExpectedAgentPID && !$0.isWatchdogReplacement
             }),
                 oldestPIDGatedPendingPolicyEntry(for: clientName, matching: clientPid ?? -1) == nil
             {
@@ -693,7 +688,7 @@ extension ServerNetworkManager {
                 if let reservedEntry = oldestReservedPendingPolicyEntry(for: clientName) {
                     return .rejected(runID: reservedEntry.policy.runID, reason: "policy_reserved")
                 }
-                if let reservedEntry = oldestPendingPolicyEntry(for: clientName) {
+                if let reservedEntry = oldestPendingPolicyEntry(for: clientName, where: { !$0.isWatchdogReplacement }) {
                     logReservedPendingPolicy(
                         reservedEntry.policy,
                         clientName: clientName,
@@ -797,7 +792,7 @@ extension ServerNetworkManager {
             return .rejected(runID: policyRunID, reason: "session_token_bound_to_other_run")
         }
 
-        if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil || connectionRunBindingTicket != nil,
+        if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil || connectionRunBindingTicket != nil || policy.isWatchdogReplacement,
            !ownsRunRegistration(receipt) || runRoutingAuthorityGenerationByRunID[receipt.runID] != receipt.routingAuthorityGeneration
            || revocationFenceGenerationByRunID[receipt.runID] == receipt.routingAuthorityGeneration
         {
