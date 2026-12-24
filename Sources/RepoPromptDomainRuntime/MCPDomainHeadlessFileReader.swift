@@ -166,7 +166,7 @@ package enum MCPDomainHeadlessFileReader {
     /// Foundation can spell canonical /private/var and /private/tmp URLs using their
     /// root-owned aliases. Resolve only that trusted top-level alias before admission;
     /// never resolve user-controlled parent components after the authorization boundary.
-    private static func physicalPath(_ url: URL) throws -> String {
+    static func physicalPath(_ url: URL) throws -> String {
         let path = url.path
         guard let first = path.split(separator: "/").first else { return path }
         let anchor = "/" + first
@@ -180,7 +180,7 @@ package enum MCPDomainHeadlessFileReader {
 
     /// The resolver returns a canonical authorized path. Walk it from a trusted descriptor
     /// without following any new symlink, including parent components replaced during admission.
-    private static func openWithoutSymlinks(_ path: String) throws -> Int32 {
+    static func openWithoutSymlinks(_ path: String) throws -> Int32 {
         let parts = path.split(separator: "/").map(String.init)
         var directory = open("/", O_SEARCH | O_NOFOLLOW | O_CLOEXEC)
         guard directory >= 0 else { throw POSIXError(.EIO) }
