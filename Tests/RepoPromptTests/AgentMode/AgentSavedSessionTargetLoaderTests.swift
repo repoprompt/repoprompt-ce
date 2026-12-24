@@ -1673,11 +1673,13 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         let path = try XCTUnwrap(follow.objectValue?["oracle_export_path"])
         let exported = try await invoke("read_file", ["path": path])
         XCTAssertTrue(exported.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
+        let expectedFollowUp = "Controlled Oracle reply from " + oracleModel + ControlledHostOracleTransport.longReplySuffix
         let log = try await invoke("oracle_chat_log", ["include_user": .bool(true), "limit": .int(100)])
         XCTAssertEqual(log.objectValue?["messages"]?.arrayValue?.count, 4)
+        XCTAssertEqual(log.objectValue?["messages"]?.arrayValue?.last?.objectValue?["text"]?.stringValue, expectedFollowUp)
         let latest = try await invoke("oracle_chat_log", ["chat_id": firstID, "limit": .int(0)])
         XCTAssertEqual(latest.objectValue?["messages"]?.arrayValue?.count, 1)
-        XCTAssertTrue(latest.objectValue?["messages"]?.arrayValue?.last?.objectValue?["text"]?.stringValue?.hasSuffix("… [truncated]") == true)
+        XCTAssertEqual(latest.objectValue?["messages"]?.arrayValue?.last?.objectValue?["text"]?.stringValue, expectedFollowUp)
         do {
             _ = try await invoke("oracle_chat_log", ["chat_id": .int(42)])
             XCTFail("An explicit non-string chat ID must not read the latest chat")
@@ -2397,6 +2399,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
 }
 
 actor ControlledHostOracleTransport {
+    static let longReplySuffix = String(repeating: "x", count: 8100) + "-tail-past-8000"
+
     private(set) var count = 0
     private(set) var lastPromptEvidence = ""
     private(set) var reviewBlocks: [String] = []
@@ -2456,7 +2460,7 @@ actor ControlledHostOracleTransport {
         case "Hold Oracle across workspace switch": switchStream = output
         default:
             let reply = "Controlled Oracle reply from " + model.rawValue
-            output.yield(.init(text: reply + (prompt.conversationMessages.count > 1 ? String(repeating: "x", count: 8100) : ""), reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            output.yield(.init(text: reply + (prompt.conversationMessages.count > 1 ? Self.longReplySuffix : ""), reasoning: nil, tokens: .init(), terminalOutcome: .completed))
             output.finish()
         }
         return (UUID(), stream)

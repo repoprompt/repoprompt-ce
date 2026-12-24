@@ -234,20 +234,12 @@ struct OracleConversationHistory {
         }()
         let includeUser = args["include_user"]?.boolValue ?? false
 
-        let maxCharsPerMessage = 8000
-        func compactOracleLogText(_ text: String) -> String {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count > maxCharsPerMessage else { return trimmed }
-            let endIndex = trimmed.index(trimmed.startIndex, offsetBy: maxCharsPerMessage)
-            return String(trimmed[..<endIndex]) + "\n… [truncated]"
-        }
-
         let filteredMessages = resolvedSession.messages.filter { includeUser || !$0.isUser }
         let trimmedMessages = Array(filteredMessages.suffix(limit))
         let msgArray: [Value] = trimmedMessages.map { msg in
             .object([
                 "role": .string(msg.isUser ? "user" : "assistant"),
-                "text": .string(compactOracleLogText(msg.rawText))
+                "text": .string(msg.rawText.trimmingCharacters(in: .whitespacesAndNewlines))
             ])
         }
 
