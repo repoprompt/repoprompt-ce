@@ -34,10 +34,12 @@ package struct ClaudeCLICompatibleDescriptor {
 package struct ClaudeCodeCLIModelSelection: Equatable {
     package let modelArgument: String?
     package let effortLevel: ClaudeCodeEffortLevel?
+    package let suppressesEffortSettings: Bool
 
-    package init(modelArgument: String?, effortLevel: ClaudeCodeEffortLevel?) {
+    package init(modelArgument: String?, effortLevel: ClaudeCodeEffortLevel?, suppressesEffortSettings: Bool = false) {
         self.modelArgument = modelArgument
-        self.effortLevel = effortLevel
+        self.effortLevel = suppressesEffortSettings ? nil : effortLevel
+        self.suppressesEffortSettings = suppressesEffortSettings
     }
 }
 
@@ -379,6 +381,9 @@ package final class ClaudeCodeProvider: AIProvider {
         let selection = try resolveModelSelection(model)
         options.model = selection.modelArgument
         options.effortLevel = selection.effortLevel
+        if selection.suppressesEffortSettings {
+            options.removedEnvironmentKeys.insert("CLAUDE_CODE_EFFORT_LEVEL")
+        }
         options.timeout = defaultRequestTimeout
         return options
     }

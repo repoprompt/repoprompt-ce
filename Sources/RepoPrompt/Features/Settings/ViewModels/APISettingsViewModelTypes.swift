@@ -258,6 +258,7 @@ final class APISettingsEventBus {
         let onboarding: OnboardingInputs
         let autoApply: AutoApplyInputs
         let isAntigravityConnected: Bool
+        let claudeDiscoveredModels: ClaudeDiscoveredModels
     }
 
     private weak var owner: APISettingsViewModel?
@@ -396,6 +397,9 @@ final class APISettingsEventBus {
         if next.isAntigravityConnected != previous.isAntigravityConnected {
             antigravityConnectionChangedSubject.send()
         }
+        if next.claudeDiscoveredModels != previous.claudeDiscoveredModels {
+            owner.rebuildAvailableModels()
+        }
     }
 
     private static func captureSnapshot(from owner: APISettingsViewModel) -> WatchedSnapshot {
@@ -439,7 +443,8 @@ final class APISettingsEventBus {
                 isCursorConnected: owner.isCursorConnected,
                 isOpenAIKeyValid: owner.isOpenAIKeyValid
             ),
-            isAntigravityConnected: owner.isAntigravityConnected
+            isAntigravityConnected: owner.isAntigravityConnected,
+            claudeDiscoveredModels: ClaudeDiscoveredModelStore.current.models
         )
     }
 }

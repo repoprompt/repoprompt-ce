@@ -6,8 +6,8 @@ package enum BundledRoutingProfiles {
     package static let data = Data((#"""
     {
       "schemaVersion": 1,
-      "profileVersion": "rpce.bundled-routing-profiles.2026-11-10.1",
-      "evidenceVersion": "rpce.model-routing-evidence.2026-11-10.1",
+      "profileVersion": "rpce.bundled-routing-profiles.2026-12-22.1",
+      "evidenceVersion": "rpce.model-routing-evidence.2026-12-22.1",
       "rubricVersion": "rpce.capability-first-frontier.v3-evidence-2026-10-26.1",
       "issuedAt": "2026-09-23T00:00:00Z",
       "expiresAt": "2027-09-23T00:00:00Z",
@@ -289,6 +289,21 @@ package enum BundledRoutingProfiles {
             "text": "API list price: $4 input / $20 output per 1M tokens.",
             "checkedAt": "2026-09-23T00:00:00Z",
             "expiresAt": "2026-12-31T00:00:00Z"
+          },
+          "evidenceIDs": []
+        },
+        {
+          "providerID": "claudeCode",
+          "id": "claude-opus-5-6",
+          "aliases": [],
+          "familyID": "opus",
+          "utilityTier": "claude-opus",
+          "summary": "Claude Opus 5.6 is built for long-running agentic coding and knowledge work, with a 1M-token context window, 128K-token maximum output, and low through max reasoning effort (medium default).",
+          "rubric": null,
+          "price": {
+            "text": "API list price: $4 input / $20 output per 1M tokens.",
+            "checkedAt": "2026-12-22T00:00:00Z",
+            "expiresAt": "2027-03-31T00:00:00Z"
           },
           "evidenceIDs": []
         },

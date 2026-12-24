@@ -230,6 +230,7 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
             "claude-mythos-5-1",
             "opus[1m]",
             "opus",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
             "claude-opus-4-8",
@@ -249,6 +250,10 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         let fable52 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-fable-5-2" })
         XCTAssertEqual(fable52.displayName, "Fable 5.2")
         XCTAssertEqual(fable52.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
+        let opus56 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-opus-5-6" })
+        XCTAssertEqual(opus56.displayName, "Opus 5.6")
+        XCTAssertEqual(opus56.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
+        XCTAssertFalse(opus56.isProviderDefault)
         let opus55 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-opus-5-5" })
         XCTAssertEqual(opus55.displayName, "Opus 5.5")
         XCTAssertEqual(opus55.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
@@ -273,6 +278,16 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         XCTAssertEqual(sonnet5.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
 
         let expandedClaude = ClaudeCompatibleModelCatalog.snapshot(pluginID: .claudeCode)
+        XCTAssertEqual(
+            expandedClaude.options.filter { $0.rawValue.hasPrefix("claude-opus-5-6:") }.map(\.rawValue),
+            [
+                "claude-opus-5-6:low",
+                "claude-opus-5-6:medium",
+                "claude-opus-5-6:high",
+                "claude-opus-5-6:xhigh",
+                "claude-opus-5-6:max"
+            ]
+        )
         XCTAssertEqual(
             expandedClaude.options.filter { $0.rawValue.hasPrefix("claude-opus-5-5:") }.map(\.rawValue),
             [
@@ -353,6 +368,7 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         XCTAssertEqual(ClaudeCompatibleModelNormalizer.normalizedSlotModel("glm-5.2[1m]:xhigh", config: ClaudeCompatibleBackendID.glmZAI.defaultPreset), "sonnet")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("opus:xhigh"), "opus")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-fable-5-2:xhigh"), "claude-fable-5-2")
+        XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-opus-5-6:max"), "claude-opus-5-6")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-opus-5-5:max"), "claude-opus-5-5")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-opus-5-5:xhigh"), "claude-opus-5-5")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-opus-5:max"), "claude-opus-5")

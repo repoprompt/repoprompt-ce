@@ -543,6 +543,9 @@ enum AgentModelCatalog {
             : normalized
 
         func baseDisplayName(for raw: String) -> String {
+            if agentKind == .claudeCode, let name = ClaudeDiscoveredModelStore.current.models.displayName(forBaseModelRaw: raw) {
+                return name
+            }
             if let compatibleDisplayName = ClaudeCompatibleModelCatalogAdapter.compatibleBackendDisplayName(forRequestedModelRaw: raw, agentKind: agentKind) {
                 return compatibleDisplayName
             }
