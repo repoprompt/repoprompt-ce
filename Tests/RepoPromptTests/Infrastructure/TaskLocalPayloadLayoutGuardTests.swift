@@ -56,6 +56,7 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
             "Bool (DEBUG-only publication fence marker)",
         "Sources/RepoPromptDomainRuntime/MCPDomainProtectedMutationToolProvider.swift#observer": "closure",
         "Sources/RepoPromptDomainRuntime/MCPDomainMutationCall.swift#current": "optional final-class reference",
+        "Sources/RepoPromptDomainRuntime/MCPToolEffectAdmission.swift#current": "optional final class reference (MCPToolEffectAdmission)",
         "Sources/RepoPromptProcess/ProcessTermination.swift#reaperPollObserverForTesting":
             "closure (optional @Sendable function; DEBUG-only poll observer)",
         "Sources/RepoPromptShared/ProviderProcessLaunchPolicy.swift#allowsLaunchForTesting": "Bool"

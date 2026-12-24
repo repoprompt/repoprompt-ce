@@ -3,6 +3,14 @@ import Foundation
 import XCTest
 
 final class MCPToolEffectAdmissionTests: XCTestCase {
+    /// The back-deployed TaskLocal.withValue path must bind a single reference (#1039).
+    func testEffectAdmissionTaskLocalStoresOneOptionalClassReference() {
+        func checkReference(_ local: TaskLocal<(some AnyObject & Sendable)?>) {
+            XCTAssertEqual(MemoryLayout.size(ofValue: local.get()), MemoryLayout<UnsafeRawPointer>.size)
+        }
+        checkReference(MCPToolEffectAdmission.$current)
+    }
+
     func testCallThatNeverReachedItsBodyFailsAloneAndCannotTakeEffectLate() async throws {
         let admission = makeAdmission()
         let probe = EffectProbe()
