@@ -802,7 +802,7 @@ extension WorkspaceManagerViewModel {
     ) async {
         guard let active = activeWorkspace,
               active.id == workspaceID,
-              active.activeComposeTabID == tabID
+              (active.activeComposeTabID ?? active.composeTabs.first?.id) == tabID
         else { return }
 
         // A coordinated mirror already fences the transient file UI. Keep editor
