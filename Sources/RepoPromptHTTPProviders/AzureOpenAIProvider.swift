@@ -280,6 +280,7 @@ extension AzureOpenAIProvider: ResponsesJobProvider {
                                     reasoning: nil,
                                     promptTokens: response.usage?.inputTokens,
                                     completionTokens: response.usage?.outputTokens,
+                                    cacheReadTokens: response.usage?.inputTokensDetails?.cachedTokens,
                                     cost: nil,
                                     stopReason: didComplete ? nil : response.incompleteDetails?.reason ?? "unknown"
                                 )
@@ -716,6 +717,11 @@ package final class AzureOpenAIProvider: AIProvider {
                             let message = failed.response.error?.message ?? "Responses API returned a failure."
                             throw AIProviderError.invalidResponse(detail: message)
                         case let .responseIncomplete(incomplete):
+                            if let usage = incomplete.response.usage {
+                                promptTokens = usage.inputTokens
+                                completionTokens = usage.outputTokens
+                                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
+                            }
                             let reason = incomplete.response.incompleteDetails?.reason ?? "unknown"
                             observedCompletionOutcome = .incomplete(reason: reason)
                         case let .error(errorEvent):
@@ -826,8 +832,8 @@ package final class AzureOpenAIProvider: AIProvider {
                         if Task.isCancelled { break }
 
                         if let usage = chunk.usage {
-                            promptTokens = usage.promptTokens
-                            completionTokens = usage.completionTokens
+                            promptTokens = usage.promptTokens ?? promptTokens
+                            completionTokens = usage.completionTokens ?? completionTokens
                             if let cached = usage.promptTokensDetails?.cachedTokens {
                                 cacheReadTokens = cached
                             }
@@ -908,6 +914,7 @@ package final class AzureOpenAIProvider: AIProvider {
                     text: text,
                     promptTokens: promptTokens,
                     completionTokens: completionTokens,
+                    cacheReadTokens: response.usage?.inputTokensDetails?.cachedTokens,
                     completionOutcome: completionOutcome
                 )
             } catch let error as APIError {
@@ -937,6 +944,7 @@ package final class AzureOpenAIProvider: AIProvider {
             text: text,
             promptTokens: response.usage?.promptTokens,
             completionTokens: response.usage?.completionTokens,
+            cacheReadTokens: response.usage?.promptTokensDetails?.cachedTokens,
             completionOutcome: completionOutcome
         )
     }

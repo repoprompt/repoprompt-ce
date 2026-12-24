@@ -280,6 +280,79 @@ final class DirectHeadlessFileSearchFilterTests: XCTestCase {
         XCTAssertEqual(run1, run2)
     }
 
+    func testLineLocalAnchorsWordBoundariesAndUnicodeNewlines() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = Self.service(roots: [fixture.root])
+        try "before\nneedle\nafter\r猫cat\u{2028}caté\r\ncat\n7\nfoo(bar".write(
+            to: fixture.file, atomically: true, encoding: .utf8
+        )
+        func lines(_ pattern: String, regex: Bool, whole: Bool = false) async throws -> [Int] {
+            let result = try await Self.value(service.searchFiles(Self.request([
+                "pattern": .string(pattern), "mode": .string("content"),
+                "regex": .bool(regex), "whole_word": .bool(whole)
+            ])))
+            return try XCTUnwrap(result.objectValue?["matches"]?.arrayValue).compactMap { $0.objectValue?["line"]?.intValue }
+        }
+
+        let anchored = try await lines(#"\Aneedle\z"#, regex: true)
+        let digit = try await lines(#"[[:digit:]abc]"#, regex: true)
+        let word = try await lines("cat", regex: false, whole: true)
+        let punctuated = try await lines("foo(", regex: false, whole: true)
+        let across = try await lines("before\nneedle", regex: false)
+        XCTAssertEqual(anchored, [2])
+        XCTAssertTrue(digit.contains(7))
+        XCTAssertEqual(word, [6])
+        XCTAssertEqual(punctuated, [8])
+        XCTAssertEqual(across, [])
+    }
+
+    func testReplacedSnapshotRootDoesNotAuthorizeANewDestination() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = Self.service(roots: [fixture.root])
+        let before = try await Self.search(service)
+        XCTAssertEqual(before, Self.expected(["fixture.txt"]))
+        let outside = fixture.container.appendingPathComponent("outside")
+        try FileManager.default.moveItem(at: fixture.root, to: outside)
+        try FileManager.default.createSymbolicLink(at: fixture.root, withDestinationURL: outside)
+        let after = try await Self.search(service)
+        XCTAssertEqual(after, Self.expected([]))
+    }
+
+    func testEmptyFilterStillRejectsMalformedRegex() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = Self.service(roots: [fixture.root])
+        do {
+            _ = try await service.searchFiles(Self.request([
+                "pattern": .string("["), "regex": .bool(true),
+                "filter": .object(["paths": .array([.string("absent.txt")])])
+            ]))
+            XCTFail("Invalid expressions must be rejected even without candidate files")
+        } catch {
+            XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
+        }
+    }
+
+    func testLargeLinesHaveBoundedOutputAndRetainCountAcrossWaves() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = Self.service(roots: [fixture.root])
+        let line = "needle " + String(repeating: "x", count: 26000)
+        for index in 0 ..< 35 {
+            try line.write(to: fixture.root.appendingPathComponent("match-\(index)"), atomically: true, encoding: .utf8)
+        }
+        let query: [String: Value] = ["pattern": .string("needle"), "max_results": .int(25)]
+        let result = try await Self.value(service.searchFiles(Self.request(query)))
+        XCTAssertEqual(result.objectValue?["count"]?.intValue, 25)
+        XCTAssertEqual(result.objectValue?["matches"]?.arrayValue?.count, 1)
+        var countQuery = query
+        countQuery["count_only"] = .bool(true)
+        let count = try await Self.value(service.searchFiles(Self.request(countQuery)))
+        XCTAssertEqual(count, .object(["count": .int(25)]))
+    }
+
     private static func service(roots: [URL]) -> MCPDomainCanonicalWorkspaceService {
         let identity = DomainContextIdentity(workspaceID: UUID(), contextID: UUID())
         let snapshot: @Sendable () -> DomainCanonicalWorkspaceSnapshot = {

@@ -24,7 +24,7 @@ package class AnthropicProvider: AIProvider {
 
     package static func makeMessages(for aiMessage: RepoPromptDomainRuntime.AIMessage) throws -> [MessageParameter.Message] {
         let planned = try AttachmentEncoding.plan(aiMessage.attachments, route: .anthropicMessages)
-        let tailBlocks = aiMessage.buildCacheableTailBlocks()
+        let tail = aiMessage.conversationTail()
         let firstUserIndex = aiMessage.conversationMessages.firstIndex { $0.role == .user }
         let lastUserIndex = aiMessage.conversationMessages.lastIndex { $0.role == .user }
         // Anthropic enforces at most 4 cache_control breakpoints per request. The system prompt
@@ -36,95 +36,57 @@ package class AnthropicProvider: AIProvider {
             nil
         }
 
-        var messages: [MessageParameter.Message] = []
-        messages.reserveCapacity(aiMessage.conversationMessages.count + 1)
-
-        for (idx, entry) in aiMessage.conversationMessages.enumerated() {
-            let role: MessageParameter.Message.Role = (entry.role == .user) ? .user : .assistant
-            let isFirstUser = entry.role == .user && idx == firstUserIndex
-            let isLastUser = entry.role == .user && idx == lastUserIndex
-            let body = isLastUser
-                ? AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
-                : entry.content
-
-            if isFirstUser, !tailBlocks.isEmpty {
-                var objects: [MessageParameter.Message.Content.ContentObject] = []
-                objects.reserveCapacity(tailBlocks.count + 1 + planned.count)
-                for block in tailBlocks where !block.text.isEmpty {
-                    if block.isCacheBreakpoint, remainingBreakpoints > 0 {
-                        remainingBreakpoints -= 1
-                        objects.append(.cache(MessageParameter.Cache(
-                            type: .text,
-                            text: block.text,
-                            cacheControl: MessageParameter.CacheControl(type: .ephemeral)
-                        )))
-                    } else {
-                        objects.append(.text(block.text))
-                    }
-                }
-                if !body.isEmpty {
-                    objects.append(.text(body))
-                }
-                if isLastUser {
-                    try Self.appendNativeAttachments(of: planned, to: &objects)
-                }
-                messages.append(MessageParameter.Message(role: role, content: .list(objects)))
-            } else if isLastUser {
-                let content = try Self.userContent(text: body, planned: planned)
-                messages.append(MessageParameter.Message(role: role, content: content))
-            } else if idx == priorTurnCacheIndex, remainingBreakpoints > 0, !body.isEmpty {
-                remainingBreakpoints -= 1
-                messages.append(MessageParameter.Message(
-                    role: role,
-                    content: .list([
-                        .cache(MessageParameter.Cache(
-                            type: .text,
-                            text: body,
-                            cacheControl: MessageParameter.CacheControl(type: .ephemeral)
-                        ))
-                    ])
-                ))
-            } else {
-                messages.append(MessageParameter.Message(role: role, content: .text(body)))
-            }
-        }
-
-        if lastUserIndex == nil, !planned.isEmpty || (!tailBlocks.isEmpty && messages.isEmpty) {
+        func userContent(
+            _ blocks: [PromptTailBlock], body: String, attachments: [PlannedAttachment]
+        ) throws -> MessageParameter.Message.Content {
             var objects: [MessageParameter.Message.Content.ContentObject] = []
-            for block in tailBlocks where !block.text.isEmpty {
+            for block in blocks where !block.text.isEmpty {
                 if block.isCacheBreakpoint, remainingBreakpoints > 0 {
                     remainingBreakpoints -= 1
                     objects.append(.cache(MessageParameter.Cache(
-                        type: .text,
-                        text: block.text,
+                        type: .text, text: block.text,
                         cacheControl: MessageParameter.CacheControl(type: .ephemeral)
                     )))
                 } else {
                     objects.append(.text(block.text))
                 }
             }
-            let inlineText = AttachmentEncoding.prependingInlineText(of: planned, to: "")
-            if !inlineText.isEmpty {
-                objects.append(.text(inlineText))
+            let text = AttachmentEncoding.prependingInlineText(of: attachments, to: body)
+            if !text.isEmpty { objects.append(.text(text)) }
+            let nativeCount = try Self.appendNativeAttachments(of: attachments, to: &objects)
+            return blocks.isEmpty && nativeCount == 0 ? .text(text) : .list(objects)
+        }
+
+        var messages: [MessageParameter.Message] = []
+        messages.reserveCapacity(aiMessage.conversationMessages.count + 1)
+        for (index, entry) in aiMessage.conversationMessages.enumerated() {
+            if entry.role == .user {
+                let blocks = (index == firstUserIndex ? tail.prefix : []) + (index == lastUserIndex ? tail.turn : [])
+                let content = try userContent(
+                    blocks, body: entry.content, attachments: index == lastUserIndex ? planned : []
+                )
+                messages.append(MessageParameter.Message(role: .user, content: content))
+            } else if index == priorTurnCacheIndex, remainingBreakpoints > 0, !entry.content.isEmpty {
+                remainingBreakpoints -= 1
+                messages.append(MessageParameter.Message(
+                    role: .assistant,
+                    content: .list([
+                        .cache(MessageParameter.Cache(
+                            type: .text, text: entry.content,
+                            cacheControl: MessageParameter.CacheControl(type: .ephemeral)
+                        ))
+                    ])
+                ))
+            } else {
+                messages.append(MessageParameter.Message(role: .assistant, content: .text(entry.content)))
             }
-            try Self.appendNativeAttachments(of: planned, to: &objects)
-            messages.append(MessageParameter.Message(role: .user, content: .list(objects)))
         }
 
+        if lastUserIndex == nil, !planned.isEmpty || (messages.isEmpty && (!tail.prefix.isEmpty || !tail.turn.isEmpty)) {
+            let content = try userContent(tail.prefix + tail.turn, body: "", attachments: planned)
+            messages.append(MessageParameter.Message(role: .user, content: content))
+        }
         return messages
-    }
-
-    private static func userContent(
-        text: String,
-        planned: [PlannedAttachment]
-    ) throws -> MessageParameter.Message.Content {
-        var blocks: [MessageParameter.Message.Content.ContentObject] = []
-        // Anthropic rejects empty text blocks.
-        if !text.isEmpty {
-            blocks.append(.text(text))
-        }
-        let nativeCount = try Self.appendNativeAttachments(of: planned, to: &blocks)
-        return nativeCount == 0 ? .text(text) : .list(blocks)
     }
 
     @discardableResult
@@ -174,6 +136,35 @@ package class AnthropicProvider: AIProvider {
         ])
     }
 
+    /// Anthropic reports uncached input, cache creation and cache reads separately.
+    /// A delta can contain only output usage, so preserve each previously reported field.
+    private struct MessageUsage {
+        private var uncachedInput: Int?
+        private(set) var cacheCreation: Int?
+        private(set) var cacheRead: Int?
+        private(set) var completion: Int?
+
+        var prompt: Int? {
+            guard uncachedInput != nil || cacheCreation != nil || cacheRead != nil else { return nil }
+            let partial = (uncachedInput ?? 0).addingReportingOverflow(cacheCreation ?? 0)
+            let total = partial.partialValue.addingReportingOverflow(cacheRead ?? 0)
+            return partial.overflow || total.overflow ? nil : total.partialValue
+        }
+
+        mutating func update(_ usage: MessageResponse.Usage?) {
+            guard let usage else { return }
+            if let input = usage.inputTokens, input >= 0 { uncachedInput = input }
+            if let created = usage.cacheCreationInputTokens, created >= 0 { cacheCreation = created }
+            if let read = usage.cacheReadInputTokens, read >= 0 { cacheRead = read }
+            let thinking = usage.thinkingTokens ?? 0
+            let output = usage.outputTokens.addingReportingOverflow(thinking)
+            guard usage.outputTokens >= 0, thinking >= 0, !output.overflow else { return }
+            if output.partialValue > 0 || completion == nil {
+                completion = output.partialValue
+            }
+        }
+    }
+
     package func streamMessage(_ aiMessage: RepoPromptDomainRuntime.AIMessage, model: AIModel, maxTokens: Int? = nil) async throws -> AsyncThrowingStream<RepoPromptDomainRuntime.AIStreamResult, Error> {
         // Check if streaming is enabled for the model
         if !host.canStream(for: model) {
@@ -182,9 +173,9 @@ package class AnthropicProvider: AIProvider {
                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: result.text, reasoning: nil, promptTokens: nil, completionTokens: nil))
                 switch result.completionOutcome {
                 case .completed:
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, cacheCreationTokens: result.cacheCreationTokens, contextUsedTokens: result.promptTokens))
                 case let .incomplete(reason):
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, stopReason: reason))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, cacheCreationTokens: result.cacheCreationTokens, stopReason: reason, contextUsedTokens: result.promptTokens))
                 }
                 continuation.finish()
             }
@@ -259,49 +250,23 @@ package class AnthropicProvider: AIProvider {
         let stream = try await service.streamMessage(parameters)
 
         return AsyncThrowingStream { continuation in
-            Task {
+            let task = Task {
                 do {
                     // Track current thinking content
                     var currentThinking = ""
-                    // Track token counts across message_start, message_delta, and message_stop.
-                    // Anthropic sends input + cache usage on message_start and output usage on
-                    // message_delta; never overwrite previously captured input/cache counts with nil.
-                    var uncachedInputTokens: Int? = nil
-                    var cacheCreationTokens: Int? = nil
-                    var cacheReadTokens: Int? = nil
-                    var promptTokens: Int? = nil
-                    var completionTokens: Int? = nil
+                    var usage = MessageUsage()
                     var observedStopReason: String?
                     var didObserveMessageStop = false
 
-                    func mergeUsage(_ usage: MessageResponse.Usage?) {
-                        guard let usage else { return }
-                        if let input = usage.inputTokens {
-                            uncachedInputTokens = input
-                        }
-                        if let created = usage.cacheCreationInputTokens {
-                            cacheCreationTokens = created
-                        }
-                        if let read = usage.cacheReadInputTokens {
-                            cacheReadTokens = read
-                        }
-                        if uncachedInputTokens != nil || cacheCreationTokens != nil || cacheReadTokens != nil {
-                            promptTokens = (uncachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) + (cacheReadTokens ?? 0)
-                        }
-                        let output = usage.outputTokens + (usage.thinkingTokens ?? 0)
-                        if output > 0 || completionTokens == nil {
-                            completionTokens = output
-                        }
-                    }
-
                     for try await result in stream {
+                        try Task.checkCancellation()
                         var reasoning: String? = nil
                         var shouldYieldEvent = true
 
                         // Handle different stream events
                         switch result.streamEvent {
                         case .messageStart:
-                            mergeUsage(result.message?.usage)
+                            usage.update(result.message?.usage)
 
                         case .contentBlockStart:
                             // Check if this is a thinking block starting
@@ -333,12 +298,12 @@ package class AnthropicProvider: AIProvider {
                             {
                                 observedStopReason = stopReason
                             }
-                            mergeUsage(result.usage)
+                            usage.update(result.usage)
 
                         case .messageStop:
                             didObserveMessageStop = true
                             shouldYieldEvent = false
-                            mergeUsage(result.usage)
+                            usage.update(result.usage)
 
                         default:
                             break
@@ -349,11 +314,11 @@ package class AnthropicProvider: AIProvider {
                             type: result.type,
                             text: result.contentBlock?.text ?? result.delta?.text,
                             reasoning: reasoning,
-                            promptTokens: promptTokens,
-                            completionTokens: completionTokens,
-                            cacheReadTokens: cacheReadTokens,
-                            cacheCreationTokens: cacheCreationTokens,
-                            contextUsedTokens: promptTokens
+                            promptTokens: usage.prompt,
+                            completionTokens: usage.completion,
+                            cacheReadTokens: usage.cacheRead,
+                            cacheCreationTokens: usage.cacheCreation,
+                            contextUsedTokens: usage.prompt
                         )
 
                         if shouldYieldEvent {
@@ -370,12 +335,12 @@ package class AnthropicProvider: AIProvider {
                             type: type,
                             text: nil,
                             reasoning: nil,
-                            promptTokens: promptTokens,
-                            completionTokens: completionTokens,
-                            cacheReadTokens: cacheReadTokens,
-                            cacheCreationTokens: cacheCreationTokens,
+                            promptTokens: usage.prompt,
+                            completionTokens: usage.completion,
+                            cacheReadTokens: usage.cacheRead,
+                            cacheCreationTokens: usage.cacheCreation,
                             stopReason: stopReason,
-                            contextUsedTokens: promptTokens
+                            contextUsedTokens: usage.prompt
                         ))
                     }
 
@@ -384,6 +349,7 @@ package class AnthropicProvider: AIProvider {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
@@ -483,20 +449,8 @@ package class AnthropicProvider: AIProvider {
             }
         }.joined()
 
-        // Extract token counts from the response (Anthropic reports uncached input,
-        // cache creation, and cache read tokens separately).
-        let uncachedInputTokens = response.usage.inputTokens
-        let cacheCreationTokens = response.usage.cacheCreationInputTokens
-        let cacheReadTokens = response.usage.cacheReadInputTokens
-        let promptTokens: Int? = if uncachedInputTokens != nil || cacheCreationTokens != nil || cacheReadTokens != nil {
-            (uncachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) + (cacheReadTokens ?? 0)
-        } else {
-            nil
-        }
-        // Combine outputTokens and thinkingTokens for completion tokens
-        let outputTokens = response.usage.outputTokens
-        let thinkingTokens = response.usage.thinkingTokens ?? 0
-        let completionTokens = outputTokens + thinkingTokens
+        var usage = MessageUsage()
+        usage.update(response.usage)
 
         let stopReason = response.stopReason ?? "missing_stop_reason"
         let completionOutcome: AIProviderCompletionOutcome = Self.isSuccessfulCompletionStopReason(stopReason)
@@ -505,10 +459,10 @@ package class AnthropicProvider: AIProvider {
 
         return RepoPromptDomainRuntime.AICompletionResult(
             text: text,
-            promptTokens: promptTokens,
-            completionTokens: completionTokens,
-            cacheReadTokens: cacheReadTokens,
-            cacheCreationTokens: cacheCreationTokens,
+            promptTokens: usage.prompt,
+            completionTokens: usage.completion,
+            cacheReadTokens: usage.cacheRead,
+            cacheCreationTokens: usage.cacheCreation,
             completionOutcome: completionOutcome
         )
     }

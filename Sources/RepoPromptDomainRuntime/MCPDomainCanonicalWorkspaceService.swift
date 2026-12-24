@@ -204,26 +204,28 @@ package struct MCPDomainCanonicalWorkspaceService {
         guard ["auto", "path", "content", "both"].contains(mode) else {
             throw MCPError.invalidParams("mode must be auto, path, content, or both")
         }
-        let relativeRoots = Self.relativeRoots(snapshot.roots)
-        let filter = searchFilter(args, roots: snapshot.roots, canonicalRoots: relativeRoots.map(\.canonicalPath))
+        let relativeRoots = admittedSearchRoots(snapshot.roots)
+        let filter = searchFilter(args, roots: snapshot.roots, canonicalRoots: relativeRoots)
         let searchesPaths = mode == "path" || mode == "both" || (mode == "auto" && pattern.contains("*"))
         let searchesContent = mode == "content" || mode == "both" || (mode == "auto" && !searchesPaths)
-        let candidates = Self.searchCandidates(under: snapshot.roots, relativeRoots: relativeRoots, filter: filter)
-        let matchedEntries = try await HeadlessFileSearchEngine.search(
-            candidates: candidates,
-            pattern: pattern,
-            searchesPaths: searchesPaths,
-            searchesContent: searchesContent,
-            regexEnabled: regexEnabled,
-            wholeWord: wholeWord,
-            maxResults: maxResults
+        // Validate the expression before doing any filesystem work, even for an empty filter.
+        let matcher = try HeadlessFileSearchEngine.compileMatcher(
+            pattern: pattern, regexEnabled: regexEnabled, wholeWord: wholeWord
         )
-        if args["count_only"]?.boolValue == true {
-            return try .object(["count": .int(matchedEntries.count)])
+        let countOnly = args["count_only"]?.boolValue == true
+        let candidates = try await HeadlessFileSearchEngine.withIO { cancellation in
+            try Self.searchCandidates(under: relativeRoots, filter: filter, cancellation: cancellation)
+        }
+        let result = try await HeadlessFileSearchEngine.search(
+            candidates: candidates, matcher: matcher, searchesPaths: searchesPaths,
+            searchesContent: searchesContent, maxResults: maxResults, countOnly: countOnly
+        )
+        if countOnly {
+            return try .object(["count": .int(result.count)])
         }
         return try .object([
-            "matches": .array(matchedEntries.map(\.mcpValue)),
-            "count": .int(matchedEntries.count)
+            "matches": .array(result.entries.map(\.mcpValue)),
+            "count": .int(result.count)
         ])
     }
 
@@ -345,7 +347,7 @@ package struct MCPDomainCanonicalWorkspaceService {
         pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
     }
 
-    private static func globMatches(_ pattern: String, _ path: String, caseInsensitive: Bool = true) -> Bool {
+    static func globMatches(_ pattern: String, _ path: String, caseInsensitive: Bool = true) -> Bool {
         let wildstar: UInt32 = 0x40
         let casefold: UInt32 = 0x10
         let flags = (pattern.contains("**") ? wildstar : 0) | (caseInsensitive ? casefold : 0)
@@ -534,34 +536,51 @@ package struct MCPDomainCanonicalWorkspaceService {
     }
 
     private static func searchCandidates(
-        under roots: [URL],
-        relativeRoots: [RelativeRoot],
-        filter: SearchFilter
-    ) -> [HeadlessFileSearchEngine.CandidateFile] {
+        under roots: [String],
+        filter: SearchFilter,
+        cancellation: DomainBlockingCancellation
+    ) throws -> [HeadlessFileSearchEngine.CandidateFile] {
         var candidates: [HeadlessFileSearchEngine.CandidateFile] = []
-        var nextIndex = 0
         for root in roots {
-            autoreleasepool {
+            try cancellation.check()
+            try autoreleasepool {
+                // Freeze the physical root before enumeration. Never resolve a candidate
+                // through a newly introduced symlink between discovery and opening it.
+                let directory = URL(fileURLWithPath: root, isDirectory: true)
+                let physical = try MCPDomainHeadlessFileReader.physicalPath(directory)
+                let prefix = directory.path == "/" ? "/" : directory.path + "/"
+                let physicalPrefix = physical == "/" ? "/" : physical + "/"
                 guard let enumerator = FileManager.default.enumerator(
-                    at: root,
-                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                    at: directory,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey],
                     options: [.skipsHiddenFiles, .skipsPackageDescendants]
                 ) else { return }
                 while let item = enumerator.nextObject() {
+                    try cancellation.check()
                     autoreleasepool {
                         guard let url = item as? URL,
-                              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                              values.isRegularFile == true
+                              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]),
+                              values.isRegularFile == true, values.isSymbolicLink != true
                         else { return }
-                        let relative = relativePath(url, roots: relativeRoots)
+                        // Foundation can return /private/var items for an admitted /var
+                        // root. Accept only either frozen spelling, never a fresh realpath.
+                        let path = url.path
+                        let suffix: Substring
+                        if path.hasPrefix(physicalPrefix) {
+                            suffix = path.dropFirst(physicalPrefix.count)
+                        } else if path.hasPrefix(prefix) {
+                            suffix = path.dropFirst(prefix.count)
+                        } else {
+                            return
+                        }
+                        let relative = relativePath(url, roots: roots)
                         guard includes(relativePath: relative, file: url, filter: filter) else { return }
+                        guard !suffix.split(separator: "/").contains("..") else { return }
                         candidates.append(HeadlessFileSearchEngine.CandidateFile(
-                            index: nextIndex,
-                            url: url,
+                            path: physicalPrefix + suffix,
                             relativePath: relative,
-                            fileSize: values.fileSize.map(Int64.init)
+                            fileSize: values.fileSize
                         ))
-                        nextIndex += 1
                     }
                 }
             }
@@ -589,27 +608,21 @@ package struct MCPDomainCanonicalWorkspaceService {
         return lines
     }
 
-    private struct RelativeRoot {
-        let rawPath: String
-        let canonicalPath: String
-    }
-
-    private static func relativeRoots(_ roots: [URL]) -> [RelativeRoot] {
-        roots.map {
-            RelativeRoot(
-                rawPath: $0.standardizedFileURL.path,
-                canonicalPath: $0.resolvingSymlinksInPath().standardizedFileURL.path
-            )
+    private func admittedSearchRoots(_ roots: [URL]) -> [String] {
+        roots.compactMap { root in
+            // Physical roots were admitted when the snapshot was captured. Never
+            // grant access to a replacement symlink target during discovery.
+            let raw = root.standardizedFileURL.path
+            guard let admitted = try? adapter.resolvePath(raw, roots, false), admitted.path == raw else { return nil }
+            return raw
         }
     }
 
-    private static func relativePath(_ url: URL, roots: [RelativeRoot]) -> String {
+    private static func relativePath(_ url: URL, roots: [String]) -> String {
         let path = url.standardizedFileURL.path
         for root in roots {
-            for rootPath in [root.rawPath, root.canonicalPath] {
-                guard path.hasPrefix(rootPath + "/") else { continue }
-                return String(path.dropFirst(rootPath.count + 1))
-            }
+            let prefix = root == "/" ? root : root + "/"
+            if path.hasPrefix(prefix) { return String(path.dropFirst(prefix.count)) }
         }
         return path
     }

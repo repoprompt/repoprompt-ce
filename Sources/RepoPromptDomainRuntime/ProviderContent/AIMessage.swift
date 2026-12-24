@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// A single conversation entry
@@ -186,44 +185,25 @@ package struct AIMessage {
     ///     tail instead of being sent as an independent `.system` role.
     /// - Returns: A single string, without leading / trailing blank lines.
     package func buildTail(embedSystemPrompt: Bool) -> String {
-        var parts: [String] = []
-
-        // ───── 1)  Optional *top* copy of the user instructions  ─────
-        if duplicateUserInstructionsAtTop,
-           let userBlock = conversationMessages.last(where: { $0.role == .user })?.content,
-           !userBlock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            parts.append(userBlock)
-        }
-
-        // ───── 2)  Auto‑generated sections in caller‑defined order  ─────
-        for section in promptSectionsOrder where !disabledPromptSections.contains(section) {
-            switch section {
-            case .fileMap:
-                if !fileTree.isEmpty { parts.append(fileTreeXML) }
-            case .fileContents:
-                if !fileBlocks.isEmpty { parts.append(fileBlocksXML) }
-            case .metaPrompts:
-                if !metaPrompts.isEmpty {
-                    parts.append(metaPrompts.joined(separator: "\n"))
-                }
-            case .gitDiff:
-                if let diff = gitDiff, !diff.isEmpty {
-                    parts.append(gitDiffXML)
-                }
-            case .userInstructions:
-                // User-authored block, never auto-prepended.
-                continue
-            }
-        }
-
-        // ───── 3)  Inline system prompt (optional)  ─────
+        var parts = buildCacheableTailBlocks().map(\.text)
         if embedSystemPrompt, !systemPrompt.isEmpty {
-            if !parts.isEmpty { parts.append("") } // blank line separator
+            if !parts.isEmpty { parts.append("") }
             parts.append(systemPrompt)
         }
-
         return parts.joined(separator: "\n\n")
+    }
+
+    /// Only a contiguous context prefix can move ahead of history. Once the caller
+    /// asks for a turn-specific section, the rest stay in order on the current turn.
+    package func conversationTail(embedSystemPrompt: Bool = false) -> (prefix: [PromptTailBlock], turn: [PromptTailBlock]) {
+        let blocks = buildCacheableTailBlocks()
+        let count = blocks.prefix(while: \.isCacheBreakpoint).count
+        var turn = blocks.dropFirst(count).map { PromptTailBlock(text: $0.text, isCacheBreakpoint: false) }
+        if embedSystemPrompt, !systemPrompt.isEmpty {
+            let separator = blocks.isEmpty ? "" : "\n\n"
+            turn.append(PromptTailBlock(text: separator + systemPrompt, isCacheBreakpoint: false))
+        }
+        return (Array(blocks.prefix(count)), turn)
     }
 
     /// Splits the non-conversation prompt sections into cache-aligned blocks while honoring
@@ -264,13 +244,13 @@ package struct AIMessage {
                     pendingWorkspaceParts.append(fileBlocksXML)
                 }
             case .gitDiff:
-                flushWorkspaceContext()
                 if let diff = gitDiff, !diff.isEmpty {
+                    flushWorkspaceContext()
                     blocks.append(PromptTailBlock(text: gitDiffXML, isCacheBreakpoint: true))
                 }
             case .metaPrompts:
-                flushWorkspaceContext()
                 if !metaPrompts.isEmpty {
+                    flushWorkspaceContext()
                     blocks.append(PromptTailBlock(
                         text: metaPrompts.joined(separator: "\n"),
                         isCacheBreakpoint: false
@@ -282,33 +262,5 @@ package struct AIMessage {
         }
         flushWorkspaceContext()
         return blocks
-    }
-
-    /// Stable, privacy-safe cache routing key (<= 64 chars) derived from the cacheable prompt
-    /// prefix (`systemPrompt` + cacheable workspace context / git diff blocks).
-    ///
-    /// Returns `nil` when the cacheable prefix is below 2048 UTF-8 bytes (well under OpenAI's
-    /// 1024-token prompt caching threshold) so small test/ping prompts omit `prompt_cache_key`.
-    package func promptCacheKey() -> String? {
-        var hasher = SHA256()
-        var totalBytes = 0
-        let separator = Data([0x1F])
-
-        if !systemPrompt.isEmpty {
-            let bytes = Data(systemPrompt.utf8)
-            hasher.update(data: bytes)
-            hasher.update(data: separator)
-            totalBytes += bytes.count
-        }
-        for block in buildCacheableTailBlocks() where block.isCacheBreakpoint && !block.text.isEmpty {
-            let bytes = Data(block.text.utf8)
-            hasher.update(data: bytes)
-            hasher.update(data: separator)
-            totalBytes += bytes.count
-        }
-        guard totalBytes >= 2048 else { return nil }
-        let digest = hasher.finalize()
-        let hexPrefix = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
-        return "rpce-v1-" + hexPrefix
     }
 }

@@ -254,6 +254,20 @@ package struct AICompletionResult {
 
 /// Groups all token-usage info so we can extend it later.
 public struct ChatTokenInfo: Codable, Equatable, Sendable {
+    package var hasUsage: Bool {
+        promptTokens != nil || completionTokens != nil || cacheReadTokens != nil || cacheCreationTokens != nil || cost != nil
+    }
+
+    package func updating(with result: AIStreamResult) -> Self {
+        Self(
+            promptTokens: result.promptTokens ?? promptTokens,
+            completionTokens: result.completionTokens ?? completionTokens,
+            cacheReadTokens: result.cacheReadTokens ?? cacheReadTokens,
+            cacheCreationTokens: result.cacheCreationTokens ?? cacheCreationTokens,
+            cost: result.cost ?? cost
+        )
+    }
+
     public let promptTokens: Int?
     public let completionTokens: Int?
     public let cacheReadTokens: Int?

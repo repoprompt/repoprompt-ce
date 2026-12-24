@@ -1,66 +1,125 @@
+import CryptoKit
 import Foundation
 import RepoPromptDomainRuntime
 import SwiftOpenAI
 
-package extension RepoPromptDomainRuntime.AIMessage {
-    /// Generates the full array of `ChatCompletionParameters.Message` objects
-    /// that an OpenAI‑style chat endpoint expects.
-    ///
-    /// Replaces the old `createMessages` helper (which has been removed from
-    /// providers).
-    func openAIChatMessages(embedSystemPrompt: Bool) throws -> [ChatCompletionParameters.Message] {
+/// Shared ordering and attachment plan for SDK chat and block-based OpenRouter requests.
+struct OpenAIChatTurn {
+    let role: ConversationEntry.Role
+    let blocks: [PromptTailBlock]
+    let body: String
+    let images: [(title: String?, url: URL)]
+    let isPriorAssistant: Bool
+
+    var text: String {
+        let context = blocks.map(\.text).joined(separator: "\n\n")
+        guard !context.isEmpty else { return body }
+        return body.isEmpty ? context : context + "\n" + body
+    }
+
+    var content: ChatCompletionParameters.Message.ContentType {
+        guard !images.isEmpty else { return .text(text) }
+        var parts: [ChatCompletionParameters.Message.ContentType.MessageContent] = []
+        let combined = text
+        if !combined.isEmpty { parts.append(.text(combined)) }
+        for image in images {
+            if let title = image.title { parts.append(.text(title)) }
+            parts.append(.imageUrl(.init(url: image.url, detail: nil)))
+        }
+        return .contentArray(parts)
+    }
+}
+
+extension RepoPromptDomainRuntime.AIMessage {
+    /// Use only the stable prefix that actually starts Responses input. Stop after
+    /// enough context, so an optional review diff does not reroute a large workspace.
+    private func promptCacheKey(prefix: [PromptTailBlock]) -> String? {
+        var hash = SHA256()
+        var length = 0
+        func append(_ text: String) {
+            guard !text.isEmpty else { return }
+            hash.update(data: Data(text.utf8.prefix(8192 - length)))
+            hash.update(data: Data([0x1F]))
+            length += min(8192 - length, text.utf8.count)
+        }
+
+        append(systemPrompt)
+        if conversationMessages.first?.role == .user || (conversationMessages.isEmpty && attachments.isEmpty) {
+            for block in prefix {
+                append(block.text)
+                if length >= 2048 { break }
+            }
+        }
+        guard length >= 2048 else { return nil }
+        return "rpce-v1-" + hash.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func openAIChatTurns(embedSystemPrompt: Bool) throws -> [OpenAIChatTurn] {
         let planned = try AttachmentEncoding.plan(attachments, route: .openAIChat)
-        let tail = buildTail(embedSystemPrompt: embedSystemPrompt)
+        let tail = conversationTail(embedSystemPrompt: embedSystemPrompt)
+        let first = conversationMessages.firstIndex { $0.role == .user }
+        let last = conversationMessages.lastIndex { $0.role == .user }
+        let images = try planned.compactMap { item -> (title: String?, url: URL)? in
+            switch item.delivery {
+            case let .nativeImage(mediaType, data):
+                guard let url = URL(string: AttachmentEncoding.dataURL(mimeType: mediaType.rawValue, data: data)) else {
+                    throw AttachmentEncodingInvariant.unencodable(fileName: item.attachment.fileName, route: .openAIChat)
+                }
+                return (item.titleAnnotation, url)
+            case .inlineText:
+                return nil
+            case .nativeDocument:
+                throw item.undeclaredRung(on: .openAIChat)
+            }
+        }
 
-        var msgs: [ChatCompletionParameters.Message] = []
+        var turns = conversationMessages.enumerated().map { index, entry in
+            let current = index == last
+            let blocks = (index == first ? tail.prefix : []) + (current ? tail.turn : [])
+            let prior = entry.role == .assistant && first != last && index + 1 == last
+            return OpenAIChatTurn(
+                role: entry.role,
+                blocks: blocks,
+                body: current ? AttachmentEncoding.prependingInlineText(of: planned, to: entry.content) : entry.content,
+                images: current ? images : [],
+                isPriorAssistant: prior
+            )
+        }
+        if last == nil, !planned.isEmpty || (turns.isEmpty && (!tail.prefix.isEmpty || !tail.turn.isEmpty)) {
+            let blocks = tail.prefix + tail.turn
+            // Inline files precede the context in this synthetic turn. A breakpoint
+            // after a request-specific attachment would also cache the attachment.
+            let inline = planned.contains { $0.inlineTextBlock != nil }
+            let body = inline ? AttachmentEncoding.prependingInlineText(of: planned, to: blocks.map(\.text).joined(separator: "\n\n")) : ""
+            turns.append(OpenAIChatTurn(role: .user, blocks: inline ? [] : blocks, body: body, images: images, isPriorAssistant: false))
+        }
+        return turns
+    }
 
+    package func openAIChatMessages(embedSystemPrompt: Bool) throws -> [ChatCompletionParameters.Message] {
+        var messages: [ChatCompletionParameters.Message] = []
         if !embedSystemPrompt, !systemPrompt.isEmpty {
-            msgs.append(.init(role: .system, content: .text(systemPrompt)))
+            messages.append(.init(role: .system, content: .text(systemPrompt)))
         }
-
-        let firstUserIndex = conversationMessages.firstIndex { $0.role == .user }
-        let lastUserIndex = conversationMessages.lastIndex { $0.role == .user }
-
-        for (idx, entry) in conversationMessages.enumerated() {
-            let role: ChatCompletionParameters.Message.Role = (entry.role == .user)
-                ? .user
-                : .assistant
-            let isFirstUser = entry.role == .user && idx == firstUserIndex
-            let isLastUser = entry.role == .user && idx == lastUserIndex
-            var body = isLastUser
-                ? AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
-                : entry.content
-            if isFirstUser, !tail.isEmpty {
-                body = body.isEmpty ? tail : tail + "\n" + body
-            }
-            if isLastUser {
-                try msgs.append(.init(role: role, content: openAIChatContent(text: body, planned: planned)))
-            } else {
-                msgs.append(.init(role: role, content: .text(body)))
-            }
+        for turn in try openAIChatTurns(embedSystemPrompt: embedSystemPrompt) {
+            messages.append(.init(role: turn.role == .user ? .user : .assistant, content: turn.content))
         }
-
-        if lastUserIndex == nil, !planned.isEmpty {
-            let text = AttachmentEncoding.prependingInlineText(of: planned, to: tail)
-            try msgs.append(.init(role: .user, content: openAIChatContent(text: text, planned: planned)))
-        }
-
-        return msgs
+        return messages
     }
 
     /// Generates the full array of `InputItem`s for the Responses-API,
-    /// applying the **same** "tail-on-last-user" logic that
-    /// `openAIChatMessages(_:)` uses.
+    /// keeping the same workspace prefix and current-turn instructions as Chat.
     ///
     /// All assistant turns are encoded as normal `message` objects
     /// (role = "assistant").  This avoids the need for the `msg_…` ids that
     /// `output_message` objects require.
-    func openAIResponsesInput() throws -> SwiftOpenAI.InputType {
+    package func openAIResponsesInput() throws -> SwiftOpenAI.InputType {
+        try openAIResponsesPayload(includeCacheKey: false).input
+    }
+
+    func openAIResponsesPayload(includeCacheKey: Bool) throws -> (input: SwiftOpenAI.InputType, cacheKey: String?) {
         let planned = try AttachmentEncoding.plan(attachments, route: .openAIResponses)
-        // 1. Build the XML / meta tail that must be prepended to the *first*
-        //    user message.
-        let tail = buildTail(embedSystemPrompt: false)
-        let additions = tail.isEmpty ? "" : tail + "\n\n"
+        let tail = conversationTail()
 
         var items: [SwiftOpenAI.InputItem] = []
         var firstUser = true
@@ -73,10 +132,11 @@ package extension RepoPromptDomainRuntime.AIMessage {
                 var text = index == lastUserIndex
                     ? AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
                     : entry.content
-                if firstUser {
-                    text = additions + text // prepend only once
-                    firstUser = false
+                let blocks = (firstUser ? tail.prefix : []) + (index == lastUserIndex ? tail.turn : [])
+                if !blocks.isEmpty {
+                    text = blocks.map(\.text).joined(separator: "\n\n") + "\n\n" + text
                 }
+                firstUser = false
 
                 let content = if index == lastUserIndex {
                     try openAIResponsesContent(text: text, planned: planned)
@@ -101,10 +161,9 @@ package extension RepoPromptDomainRuntime.AIMessage {
 
         // 3. Edge-case: no user message yet. Preserve the text-only behavior of
         // adding context only when there are no existing conversation items.
-        if lastUserIndex == nil,
-           !planned.isEmpty || items.isEmpty && !additions.isEmpty
-        {
-            let text = AttachmentEncoding.prependingInlineText(of: planned, to: additions)
+        if lastUserIndex == nil, !planned.isEmpty || (items.isEmpty && (!tail.prefix.isEmpty || !tail.turn.isEmpty)) {
+            let prompt = (tail.prefix + tail.turn).map(\.text).joined(separator: "\n\n")
+            let text = AttachmentEncoding.prependingInlineText(of: planned, to: prompt)
             let msg = try SwiftOpenAI.InputMessage(
                 role: "user",
                 content: openAIResponsesContent(text: text, planned: planned)
@@ -112,36 +171,7 @@ package extension RepoPromptDomainRuntime.AIMessage {
             items.append(.message(msg))
         }
 
-        return .array(items)
-    }
-
-    private func openAIChatContent(
-        text: String,
-        planned: [PlannedAttachment]
-    ) throws -> ChatCompletionParameters.Message.ContentType {
-        var parts: [ChatCompletionParameters.Message.ContentType.MessageContent] = []
-        if !text.isEmpty {
-            parts.append(.text(text))
-        }
-        var nativeCount = 0
-        for item in planned {
-            switch item.delivery {
-            case let .nativeImage(mediaType, data):
-                guard let imageURL = URL(string: AttachmentEncoding.dataURL(mimeType: mediaType.rawValue, data: data)) else {
-                    throw AttachmentEncodingInvariant.unencodable(fileName: item.attachment.fileName, route: .openAIChat)
-                }
-                if let annotation = item.titleAnnotation {
-                    parts.append(.text(annotation))
-                }
-                parts.append(.imageUrl(.init(url: imageURL, detail: nil)))
-                nativeCount += 1
-            case .inlineText:
-                break
-            case .nativeDocument:
-                throw item.undeclaredRung(on: .openAIChat)
-            }
-        }
-        return nativeCount == 0 ? .text(text) : .contentArray(parts)
+        return (.array(items), includeCacheKey ? promptCacheKey(prefix: tail.prefix) : nil)
     }
 
     private func openAIResponsesContent(

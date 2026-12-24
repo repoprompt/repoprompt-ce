@@ -489,7 +489,7 @@ extension OracleViewModel {
                     let delta = output.text
                     let reasoningDelta = output.reasoning
                     let tokenInfo = output.tokens
-                    if tokenInfo.promptTokens != nil || tokenInfo.completionTokens != nil || tokenInfo.cost != nil {
+                    if tokenInfo.hasUsage {
                         latestTokenInfo = tokenInfo
                     }
                     let isStreamFinalized = output.isFinal
