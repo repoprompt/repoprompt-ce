@@ -1,3 +1,4 @@
+import Combine
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
@@ -45,10 +46,7 @@ extension AgentModelCatalog.TaskLabelKind {
 /// - Role defaults:       /RepoPrompt/Services/MCP/Agent/MCPAgentRoleDefaultsService.swift
 struct AgentModelsPopoverView: View {
     let promptViewModel: PromptViewModel
-    /// Not `@ObservedObject` — this popover only reads the derived
-    /// `agentModeAvailabilityContext` when building role-default menus. Treating
-    /// it as plain state avoids invalidating the popover on unrelated API
-    /// settings changes.
+    /// Only changes in provider availability affect the role pickers.
     let apiSettingsVM: APISettingsViewModel
     let windowID: Int
 
@@ -74,6 +72,10 @@ struct AgentModelsPopoverView: View {
 
     private var availability: AgentModelCatalog.AvailabilityContext {
         apiSettingsVM.agentModeAvailabilityContext
+    }
+
+    var roleAvailabilityChanges: AnyPublisher<AgentModelCatalog.AvailabilityContext, Never> {
+        apiSettingsVM.$agentAvailability.removeDuplicates().dropFirst().eraseToAnyPublisher()
     }
 
     private var roleResolutions: [MCPAgentRoleDefaultsService.RoleDefaultResolution] {
@@ -135,6 +137,9 @@ struct AgentModelsPopoverView: View {
         }
         .frame(width: popoverWidth)
         .frame(maxHeight: popoverMaxHeight)
+        .onReceive(roleAvailabilityChanges) { _ in
+            roleDefaultsRevision &+= 1
+        }
         .onReceive(
             NotificationCenter.default
                 .publisher(for: .recommendationsShouldRefresh)

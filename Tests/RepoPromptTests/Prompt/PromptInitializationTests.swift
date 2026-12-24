@@ -1,5 +1,7 @@
+import Combine
 import Foundation
 import Observation
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -292,8 +294,29 @@ final class ReviewPromptUpgradeTests: XCTestCase {
             XCTAssertEqual(packagingHits.count, 1)
             XCTAssertEqual(promptTextHits.count, 0)
 
-            let originalSpellCheck = prompt.spellCheckInstructions
-            defer { prompt.spellCheckInstructions = originalSpellCheck }
+            prompt.setAvailableModels([.gpt61SolLow])
+            var texts: [String] = []
+            var models: [[AIModel]] = []
+            let textSubscription = prompt.promptTextChanges.sink { value in
+                XCTAssertEqual(prompt.promptText, value)
+                texts.append(value)
+            }
+            let modelSubscription = prompt.availableModelsChanges.sink { value in
+                XCTAssertEqual(prompt.availableModels, value)
+                models.append(value)
+            }
+            prompt.promptText = "Next"
+            prompt.setAvailableModels([])
+            XCTAssertEqual(promptTextHits.count, 1)
+            textSubscription.cancel()
+            modelSubscription.cancel()
+            prompt.promptText = "Ignored"
+            prompt.setAvailableModels([.gpt61SolLow])
+            XCTAssertEqual(texts, ["Hello", "Next"])
+            XCTAssertEqual(models, [[.gpt61SolLow], []])
+
+            let originalSpellCheck = UserDefaults.standard.object(forKey: "spellCheckInstructions")
+            defer { UserDefaults.standard.set(originalSpellCheck, forKey: "spellCheckInstructions") }
             let spellCheckHits = Counter()
             withObservationTracking {
                 _ = prompt.spellCheckInstructions

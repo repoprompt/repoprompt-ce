@@ -589,7 +589,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         }
     #endif
 
-    func testHiddenRepromptPublishesConfigurationAndKeepsEnabledUnavailableIntentReachable() async throws {
+    private func makeRepromptCatalog() -> (APISettingsViewModel, PromptViewModel) {
         let files = WorkspaceFilesViewModel()
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         let api = APISettingsViewModel(
@@ -602,6 +602,41 @@ final class AgentRepromptSubmissionTests: XCTestCase {
             fileManager: files, apiSettingsViewModel: api, windowID: -1,
             settingsManager: WindowSettingsManager(windowID: -1), refreshAvailableModelsOnInit: false
         )
+        return (api, prompt)
+    }
+
+    func testKeyLossRecoversCompletedRepromptWithoutModelListChange() async throws {
+        let (api, prompt) = makeRepromptCatalog()
+        defer { api.prepareForWindowClose() }
+        api.isOpenAIKeyValid = true
+        prompt.setAvailableModels([.gpt61SolLow])
+        let fixture = try await AgentRepromptTestFixture(promptManager: prompt)
+        defer { fixture.cleanUp() }
+        fixture.enableReprompt()
+        let vm = fixture.viewModel
+        vm.repromptAvailability = nil
+        XCTAssertEqual(vm.resolvedRepromptModel(), .gpt61SolLow)
+        let session = fixture.session
+        vm.storeDraftText(for: session.tabID, "Original")
+        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+        XCTAssertTrue(vm.beginComposerReprompt(target: target, text: "Original", forceReview: true))
+        try await ready(fixture)
+        let rewrite = fixture.session.draftText
+        XCTAssertNotEqual(rewrite, "Original")
+
+        api.isOpenAIKeyValid = false
+        try await AsyncTestWait.waitUntil("lost key invalidates the prepared draft", timeout: 5) {
+            vm.repromptOperation == nil
+        }
+        XCTAssertEqual(prompt.availableModels, [.gpt61SolLow])
+        XCTAssertEqual(fixture.session.draftText, "Original")
+        XCTAssertEqual(vm.repromptUIStore.recoveries[fixture.session.tabID]?.text, rewrite)
+        XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
+    }
+
+    func testHiddenRepromptPublishesConfigurationAndKeepsEnabledUnavailableIntentReachable() async throws {
+        let (api, prompt) = makeRepromptCatalog()
+        defer { api.prepareForWindowClose() }
         let fixture = try await AgentRepromptTestFixture(promptManager: prompt)
         defer { fixture.cleanUp() }
         let viewModel = fixture.viewModel

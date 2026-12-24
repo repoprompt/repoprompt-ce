@@ -241,6 +241,10 @@ extension AgentModeViewModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 guard let self else { return }
+                // A provider can disconnect without changing the model list.
+                for operation in repromptOperations.values {
+                    operation.scheduleValidation()
+                }
                 ui.statusPills.update(makeStatusPillsSnapshot())
             }
             .store(in: &cancellables)
