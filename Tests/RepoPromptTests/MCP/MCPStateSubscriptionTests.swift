@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MCP
+import Observation
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -1554,6 +1555,57 @@ final class MCPExternalEventsCleanupTests: XCTestCase {
         }
         // Missing directories remain a best-effort no-op.
         MCPExternalEventsMonitor.cleanupOldEvents(in: directory.appendingPathComponent("missing"), now: now)
+    }
+
+    @MainActor
+    func testMigratedSmallStoresIsolatePropertyObservation() {
+        final class Counter: @unchecked Sendable {
+            var count = 0
+        }
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let monitor = MCPExternalEventsMonitor(eventsDirectory: directory) { _ in }
+        let latestEventHits = Counter()
+        withObservationTracking {
+            _ = monitor.latestEvent
+        } onChange: {
+            latestEventHits.count += 1
+        }
+        monitor.clearEventForClient("cursor")
+        XCTAssertEqual(monitor.lastConnectedClientProtocolName, "cursor")
+        XCTAssertEqual(latestEventHits.count, 0)
+
+        let fence = CodexManagedSessionFence()
+        let logoutToken = fence.beginLogout()
+        fence.finishLogout(token: logoutToken, succeeded: true)
+        let logoutInProgressHits = Counter()
+        withObservationTracking {
+            _ = fence.isLogoutInProgress
+        } onChange: {
+            logoutInProgressHits.count += 1
+        }
+        let fencedHits = Counter()
+        withObservationTracking {
+            _ = fence.isFenced
+        } onChange: {
+            fencedHits.count += 1
+        }
+        let authToken = fence.capturePublicationToken()
+        XCTAssertTrue(fence.finishAuthentication(token: authToken))
+        XCTAssertEqual(logoutInProgressHits.count, 0)
+        XCTAssertEqual(fencedHits.count, 1)
+
+        let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener())
+        let urlRequestHits = Counter()
+        withObservationTracking {
+            _ = opener.pendingURLWindowRequest
+        } onChange: {
+            urlRequestHits.count += 1
+        }
+        opener.requestEmptyMainWindow()
+        XCTAssertEqual(opener.pendingDockWindowRequestCount, 1)
+        XCTAssertEqual(urlRequestHits.count, 0)
     }
 }
 

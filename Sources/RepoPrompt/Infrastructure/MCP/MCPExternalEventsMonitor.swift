@@ -1,34 +1,54 @@
 import Combine
 import Darwin
 import Foundation
+import Observation
 import RepoPromptShared
 
 /// Monitors the MCP events directory for error events written by external CLI clients.
 /// Surfaces these events to the UI even when network communication is impossible.
 @MainActor
-final class MCPExternalEventsMonitor: ObservableObject {
+@Observable
+final class MCPExternalEventsMonitor {
     static let shared = MCPExternalEventsMonitor()
 
     /// The most recent external client error event
-    @Published private(set) var latestEvent: MCPExternalClientEvent?
+    private(set) var latestEvent: MCPExternalClientEvent? {
+        didSet {
+            latestEventSubject.send(latestEvent)
+        }
+    }
 
     /// Number of similar errors from the same client in the tracking window
-    @Published private(set) var recentErrorCount: Int = 0
+    private(set) var recentErrorCount: Int = 0 {
+        didSet {
+            recentErrorCountSubject.send(recentErrorCount)
+        }
+    }
 
     /// The last successfully connected client's MCP protocol name (e.g., "claude-ai", "cursor")
     /// Used as a fallback when CLI can't detect the client name from the process tree
-    @Published private(set) var lastConnectedClientProtocolName: String?
+    private(set) var lastConnectedClientProtocolName: String?
 
-    private let eventsDirectory: URL
-    private let cleanupOperation: @Sendable (URL) -> Void
-    private var cleanupTask: Task<Void, Never>?
-    private var dispatchSource: DispatchSourceFileSystemObject?
-    private var directoryFileDescriptor: Int32 = -1
-    private var lastSeenFilename: String?
+    @ObservationIgnored private let latestEventSubject = CurrentValueSubject<MCPExternalClientEvent?, Never>(nil)
+    @ObservationIgnored private let recentErrorCountSubject = CurrentValueSubject<Int, Never>(0)
+    @ObservationIgnored private let eventsDirectory: URL
+    @ObservationIgnored private let cleanupOperation: @Sendable (URL) -> Void
+    @ObservationIgnored private var cleanupTask: Task<Void, Never>?
+    @ObservationIgnored private var dispatchSource: DispatchSourceFileSystemObject?
+    @ObservationIgnored private var directoryFileDescriptor: Int32 = -1
+    @ObservationIgnored private var lastSeenFilename: String?
 
     /// Tracks recent errors for frequency detection (client+code -> timestamps)
-    private var recentErrors: [(clientName: String?, code: MCPExternalClientEvent.Code, timestamp: Date)] = []
-    private let errorTrackingWindow: TimeInterval = 5 * 60 // 5 minutes
+    @ObservationIgnored private var recentErrors: [(clientName: String?, code: MCPExternalClientEvent.Code, timestamp: Date)] = []
+    @ObservationIgnored private let errorTrackingWindow: TimeInterval = 5 * 60 // 5 minutes
+
+    var latestEventChanges: AnyPublisher<MCPExternalClientEvent?, Never> {
+        latestEventSubject.eraseToAnyPublisher()
+    }
+
+    var recentErrorCountChanges: AnyPublisher<Int, Never> {
+        recentErrorCountSubject.eraseToAnyPublisher()
+    }
 
     init(
         eventsDirectory: URL = MCPExternalClientEvent.eventsDirectoryURL,

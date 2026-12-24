@@ -221,7 +221,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
         await drainMainRunLoop()
         forwardedChanges = 0
 
-        fixture.runtime.objectWillChange.send()
+        fixture.runtime.sendReadinessChangeForTesting()
         await drainMainRunLoop()
         XCTAssertEqual(forwardedChanges, 0)
 
