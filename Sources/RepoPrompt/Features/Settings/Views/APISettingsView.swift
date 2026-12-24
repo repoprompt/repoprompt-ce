@@ -10,7 +10,7 @@ struct APISettingsView: View {
     var onAPIKeyUpdated: (() -> Void)?
     var closeAction: (() -> Void)?
 
-    @StateObject private var secureStorageRepairViewModel = SecureStorageRepairViewModel()
+    @State private var secureStorageRepairViewModel = SecureStorageRepairViewModel()
     @State private var showSecureStorageRepair = false
     @State private var showAlert = false
     @State private var alertMessage = ""

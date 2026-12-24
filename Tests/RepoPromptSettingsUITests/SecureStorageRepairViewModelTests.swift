@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 @testable import RepoPromptSecureStorage
 @testable import RepoPromptSettingsUI
 import XCTest
@@ -27,6 +29,38 @@ final class SecureStorageRepairViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.records.map(\.state), [.absent])
         XCTAssertEqual(legacy.getCount, 1)
         XCTAssertEqual(target.getCount, 0)
+    }
+
+    func testScanUpdatesRecordsWithoutInvalidatingTheObservedActiveAccount() async {
+        let service = SecureStorageRepairService(
+            accounts: [.anthropicAPI],
+            legacyStore: CountingSecureStorageBackend(),
+            targetStore: CountingSecureStorageBackend()
+        )
+        let viewModel = SecureStorageRepairViewModel(service: service)
+        let activeAccountHits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = viewModel.activeAccount
+        } onChange: {
+            activeAccountHits.withLock { $0 += 1 }
+        }
+
+        let recordsHits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = viewModel.records
+        } onChange: {
+            recordsHits.withLock { $0 += 1 }
+        }
+
+        await viewModel.scan()
+        XCTAssertEqual(viewModel.records.map(\.state), [.absent])
+        XCTAssertEqual(recordsHits.withLock { $0 }, 1)
+        XCTAssertEqual(activeAccountHits.withLock { $0 }, 0)
+
+        let result = await viewModel.importAccount(.anthropicAPI)
+        XCTAssertEqual(result?.state, .absent)
+        XCTAssertEqual(activeAccountHits.withLock { $0 }, 1)
+        XCTAssertNil(viewModel.activeAccount)
     }
 }
 

@@ -32,7 +32,7 @@ package struct SecureStorageRepairBanner: View {
 }
 
 package struct SecureStorageRepairView: View {
-    @ObservedObject package var viewModel: SecureStorageRepairViewModel
+    package let viewModel: SecureStorageRepairViewModel
     package let onImported: () -> Void
 
     @Environment(\.dismiss) private var dismiss

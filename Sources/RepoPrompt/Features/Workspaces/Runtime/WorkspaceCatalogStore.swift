@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceCore
 
@@ -11,15 +11,16 @@ import RepoPromptWorkspaceCore
 ///
 /// One store instance is shared across all windows bound to the same `MCPDomainRuntime`.
 @MainActor
-final class WorkspaceCatalogStore: ObservableObject {
-    @Published private(set) var entries: [DomainWorkspaceCatalogEntry] = []
-    @Published private(set) var entriesByID: [UUID: DomainWorkspaceCatalogEntry] = [:]
-    @Published private(set) var unavailableWorkspaceIDs: Set<UUID> = []
-    @Published private(set) var catalogRevision: UInt64 = 0
-    @Published private(set) var publicationSequence: UInt64 = 0
-    @Published private(set) var health: DomainAuthorityHealth = .writable
-    @Published private(set) var isLoaded = false
-    @Published private(set) var isBootstrapped = false
+@Observable
+final class WorkspaceCatalogStore {
+    private(set) var entries: [DomainWorkspaceCatalogEntry] = []
+    private(set) var entriesByID: [UUID: DomainWorkspaceCatalogEntry] = [:]
+    private(set) var unavailableWorkspaceIDs: Set<UUID> = []
+    private(set) var catalogRevision: UInt64 = 0
+    private(set) var publicationSequence: UInt64 = 0
+    private(set) var health: DomainAuthorityHealth = .writable
+    private(set) var isLoaded = false
+    private(set) var isBootstrapped = false
 
     private struct CachedDecodedWorkspace {
         let contentDigest: String
@@ -27,19 +28,19 @@ final class WorkspaceCatalogStore: ObservableObject {
         let model: WorkspaceModel
     }
 
-    private let store: DomainWorkspaceStore
-    private var subscriptionTask: Task<Void, Never>?
-    private var loadedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private var lastAppliedSequence: UInt64 = 0
-    private var activeRunID: UUID?
+    @ObservationIgnored private let store: DomainWorkspaceStore
+    @ObservationIgnored private var subscriptionTask: Task<Void, Never>?
+    @ObservationIgnored private var loadedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    @ObservationIgnored private var lastAppliedSequence: UInt64 = 0
+    @ObservationIgnored private var activeRunID: UUID?
     /// Process-wide canonical `WorkspaceModel` decode cache keyed by workspace ID + exact
     /// `(contentDigest, fileURL)`. Shared across all windows bound to this runtime so opening
     /// additional windows never re-decodes unchanged `workspace.json` documents.
-    private var decodedModelsByID: [UUID: CachedDecodedWorkspace] = [:]
+    @ObservationIgnored private var decodedModelsByID: [UUID: CachedDecodedWorkspace] = [:]
 
     #if DEBUG
-        private(set) var decodedCacheHitsForTesting: Int = 0
-        private(set) var decodedCacheMissesForTesting: Int = 0
+        @ObservationIgnored private(set) var decodedCacheHitsForTesting: Int = 0
+        @ObservationIgnored private(set) var decodedCacheMissesForTesting: Int = 0
 
         func resetDecodedCacheMetricsForTesting() {
             decodedCacheHitsForTesting = 0
