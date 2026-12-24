@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -104,9 +105,21 @@ package struct AgentPendingSourceItemsMutationSummary: Equatable {
 /// prerequisite for persistence or control publication. Existing session and save owners retain
 /// their lifecycle, binding, restoration and durable-effect authority.
 @MainActor
+@Observable
 package final class AgentSessionObservationRuntime {
-    private weak var scope: AgentSessionRuntimeStore.Scope?
-    package var coalescesDerivedRefresh: () -> Bool = { true }
+    @ObservationIgnored private weak var scope: AgentSessionRuntimeStore.Scope?
+    @ObservationIgnored package var coalescesDerivedRefresh: () -> Bool = { true }
+
+    /// Opt-in lookup. Ordinary session map reads must not subscribe to unrelated tabs.
+    package subscript(tabID: UUID) -> AgentTabSession? {
+        access(keyPath: \.[tabID])
+        return scope?.sessions[tabID]
+    }
+
+    /// The scope owns storage and indexes. Invalidate the derived lookup only after both agree.
+    func membershipDidChange(for tabID: UUID) {
+        withMutation(keyPath: \.[tabID]) {}
+    }
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope

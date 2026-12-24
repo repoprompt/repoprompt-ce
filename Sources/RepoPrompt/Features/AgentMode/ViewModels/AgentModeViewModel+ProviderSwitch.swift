@@ -1003,10 +1003,10 @@ extension AgentModeViewModel {
         let handoff = claim.scope.handoff
         guard let mutation = handoff.beginProviderSwitchMutation(command: command, previewID: preview.id) else { return false }
         providerSwitchBackgroundOutcome = nil
-        noteProviderSwitchMutationChanged()
+        events.sendStateChange()
         defer {
             handoff.endProviderSwitchMutation(mutation.id)
-            noteProviderSwitchMutationChanged()
+            events.sendStateChange()
         }
         func current() -> Bool {
             // Forcing deliberately mutates the source's live state (declines interactions, stops
@@ -1114,7 +1114,7 @@ extension AgentModeViewModel {
                 guard let retire = handoff.detachProviderForSwitch(
                     claim: claim, mutationID: mutation.id, retirementOverride: retirementOverride
                 ) else { return false }
-                noteProviderSwitchMutationChanged()
+                events.sendStateChange()
                 _ = await providerSwitchAwaitDeadline(.retirementTail) { await retire()
                     return true
                 }

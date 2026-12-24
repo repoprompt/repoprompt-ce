@@ -739,7 +739,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let operation = Task { await vm.applyProviderSwitch(id) }
                 try await AsyncTestWait.waitUntil("apply preparing") { probe.entered }
                 session.codexRolloutPath = "/foreign/change"
+                let cancelled = OSAllocatedUnfairLock(initialState: false)
+                withObservationTracking {
+                    XCTAssertEqual(vm.providerSwitchMutation?.phase, .preparing)
+                } onChange: {
+                    cancelled.withLock { $0 = true }
+                }
                 vm.cancelProviderSwitchPreview()
+                XCTAssertTrue(cancelled.withLock { $0 }, "Re-enable actions before the idle probe resumes.")
                 XCTAssertNil(vm.providerSwitchMutation)
                 XCTAssertNil(vm.providerSwitchPreview)
                 probe.open()
@@ -772,7 +779,17 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     }
                     let operation = Task { await vm.applyProviderSwitch(id) }
                     try await AsyncTestWait.waitUntil("detached tail suspended") { tail.entered }
-                    XCTAssertEqual(vm.providerSwitchMutation?.phase, .detached)
+                    let enteredSave = OSAllocatedUnfairLock(initialState: false)
+                    withObservationTracking {
+                        XCTAssertEqual(vm.providerSwitchMutation?.phase, .detached)
+                    } onChange: {
+                        enteredSave.withLock { $0 = true }
+                    }
+                    vm.test_providerSwitchBeforeSave = { _ in
+                        XCTAssertTrue(enteredSave.withLock { $0 }, "Update the controls before waiting on the writer.")
+                        XCTAssertEqual(vm.providerSwitchMutation?.phase, .staged)
+                    }
+                    defer { vm.test_providerSwitchBeforeSave = nil }
                     XCTAssertNil(session.codexComputerUseArmingRequestID)
                     vm.storeDraftText(for: session.tabID, "draft edited after detach")
                     vm.cancelProviderSwitchPreview()

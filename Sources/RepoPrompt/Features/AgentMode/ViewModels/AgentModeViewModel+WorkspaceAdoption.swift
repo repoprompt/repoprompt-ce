@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import Observation
 import OSLog
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -22,6 +23,7 @@ import SwiftUI
 @MainActor
 extension AgentModeViewModel {
     @MainActor
+    @Observable
     final class WorkspaceHostBinding {
         fileprivate(set) var host: AgentSessionRuntimeHost
 

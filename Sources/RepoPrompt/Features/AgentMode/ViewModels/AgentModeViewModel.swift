@@ -314,15 +314,8 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     static let lastUsedModelsByAgentKey = "agentMode.lastUsedModelsByAgent"
 
     var providerSwitchPreview: ProviderSwitchPreview?
-    private(set) var providerSwitchMutationRevision: UInt64 = 0
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
-        _ = providerSwitchMutationRevision
-        return runtimeSessionStore.handoff.providerSwitchMutation
-    }
-
-    func noteProviderSwitchMutationChanged() {
-        providerSwitchMutationRevision &+= 1
-        events.sendStateChange()
+        runtimeSessionStore.handoff.providerSwitchMutation
     }
 
     var providerSwitchBackgroundOutcome: ProviderSwitchBackgroundOutcome?
@@ -545,26 +538,19 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     }
 
     @ObservationIgnored var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
-    private(set) var sessionsRevision: UInt64 = 0
     var sessions: [UUID: TabSession] {
         runtimeSessionStore.sessions
     }
 
     /// Observation-tracked lookup for views that specifically need to react to session install/removal.
     func observedSession(for tabID: UUID) -> TabSession? {
-        _ = sessionsRevision
-        return runtimeSessionStore.sessions[tabID]
+        runtimeSessionStore.observation[tabID]
     }
 
     private func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, _ mutate: () -> Void) {
         let previous = runtimeSessionStore.sessions
-        // Preserve will-change ordering without a second stored dictionary.
-        if publishWillChange {
-            events.sendSessionsWillChange()
-            sessionsRevision &+= 1
-        }
+        if publishWillChange { events.sendSessionsWillChange() }
         mutate()
-        if !publishWillChange { sessionsRevision &+= 1 }
         // Reset the presentation for the requested removal even while its writer drains.
         if let shouldClearDisclosure {
             for tabID in previous.keys where shouldClearDisclosure(tabID) {
