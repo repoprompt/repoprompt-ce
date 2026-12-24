@@ -196,6 +196,11 @@ final class WorkspaceChooserPublication: Observation.Observable {
             // Compare to the announced value, which can lead the getter during synchronous delivery.
             if !publications.value.hasEquivalentUI(to: newValue) {
                 let invalidatesObservation = !publications.value.hasOnlyCompleteAuthorityStampChange(to: newValue)
+                defer {
+                    if invalidatesObservation {
+                        _$observationRegistrar.didSet(self, keyPath: \.current)
+                    }
+                }
                 if invalidatesObservation {
                     _$observationRegistrar.willSet(self, keyPath: \.current)
                     guard generation == writeGeneration else { return }
@@ -203,9 +208,6 @@ final class WorkspaceChooserPublication: Observation.Observable {
                 publications.send(newValue)
                 guard generation == writeGeneration else { return }
                 value = newValue
-                if invalidatesObservation {
-                    _$observationRegistrar.didSet(self, keyPath: \.current)
-                }
             } else {
                 guard generation == writeGeneration else { return }
                 value = newValue
@@ -214,16 +216,26 @@ final class WorkspaceChooserPublication: Observation.Observable {
     }
 
     var publisher: AnyPublisher<WorkspaceChooserPresentation, Never> {
-        Deferred { [self] in
+        publications.replayingCommittedValue(of: self) { $0.value }
+    }
+}
+
+private extension CurrentValueSubject where Failure == Never {
+    /// A silent witness change or a nested preassignment can leave the last emission
+    /// out of sync with storage. Seed each subscription from the owner at delivery time.
+    @MainActor
+    func replayingCommittedValue<Owner: AnyObject>(
+        of owner: Owner?,
+        read: @escaping @MainActor (Owner) -> Output
+    ) -> AnyPublisher<Output, Never> {
+        Deferred { [weak owner] in
             var initial = true
-            return publications.map { [weak self] publication in
-                // The subject's last emission may predate a silent witness update.
-                if initial {
-                    initial = false
-                    return self?.value ?? publication
-                }
-                return publication
-            }.eraseToAnyPublisher()
+            return self.map { [weak owner] publication in
+                guard initial else { return publication }
+                initial = false
+                guard let owner else { return publication }
+                return read(owner)
+            }
         }.eraseToAnyPublisher()
     }
 }
@@ -232,26 +244,31 @@ final class WorkspaceChooserPublication: Observation.Observable {
 /// Preserves synchronous preassignment (`willSet`) delivery for Combine subscribers.
 @MainActor
 final class WorkspaceManagerEventBus {
+    private weak var manager: WorkspaceManagerViewModel?
     let chooserPublication = WorkspaceChooserPublication(wrappedValue: .loading)
     private let workspacesSubject = CurrentValueSubject<[WorkspaceModel], Never>([])
     private let activeWorkspaceIDSubject = CurrentValueSubject<UUID?, Never>(nil)
     private let activeWorkspaceSwitchSubject = CurrentValueSubject<WorkspaceSwitchActivity?, Never>(nil)
     private let domainWorkspaceAuthorityIssueSubject = CurrentValueSubject<DomainWorkspaceAuthorityIssue?, Never>(nil)
 
+    init(manager: WorkspaceManagerViewModel) {
+        self.manager = manager
+    }
+
     var workspacesChanges: AnyPublisher<[WorkspaceModel], Never> {
-        workspacesSubject.eraseToAnyPublisher()
+        workspacesSubject.replayingCommittedValue(of: manager) { $0.workspaces }
     }
 
     var activeWorkspaceIDChanges: AnyPublisher<UUID?, Never> {
-        activeWorkspaceIDSubject.eraseToAnyPublisher()
+        activeWorkspaceIDSubject.replayingCommittedValue(of: manager) { $0.activeWorkspaceID }
     }
 
     var activeWorkspaceSwitchChanges: AnyPublisher<WorkspaceSwitchActivity?, Never> {
-        activeWorkspaceSwitchSubject.eraseToAnyPublisher()
+        activeWorkspaceSwitchSubject.replayingCommittedValue(of: manager) { $0.activeWorkspaceSwitch }
     }
 
     var domainWorkspaceAuthorityIssueChanges: AnyPublisher<DomainWorkspaceAuthorityIssue?, Never> {
-        domainWorkspaceAuthorityIssueSubject.eraseToAnyPublisher()
+        domainWorkspaceAuthorityIssueSubject.replayingCommittedValue(of: manager) { $0.domainWorkspaceAuthorityIssue }
     }
 
     var workspaceChooserPresentationChanges: AnyPublisher<WorkspaceChooserPresentation, Never> {

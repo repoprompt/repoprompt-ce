@@ -446,7 +446,8 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(refreshed.failedIDs, [corruptID])
         }
 
-        func testRecoveryBackupBlockBannerSuppressesNoOpInvalidationsWhenUnblocked() {
+        func testRecoveryBackupBlockBannerSuppressesNoOpInvalidationsWhenUnblocked() throws {
+            _ = try WorkspaceTestProcessSandbox.validate()
             let files = WorkspaceFilesViewModel()
             let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
             let api = APISettingsViewModel(

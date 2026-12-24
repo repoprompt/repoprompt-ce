@@ -4411,6 +4411,72 @@ import XCTest
             }
         }
 
+        func testMissingActiveWorkspaceInvalidatesWhenItsRowArrives() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager()
+                let row = Fixture.model(id: UUID(), name: "Restored")
+                let invalidations = OSAllocatedUnfairLock(initialState: 0)
+                manager.setActiveWorkspaceID(row.id)
+                let initial = withObservationTracking {
+                    manager.activeWorkspace
+                } onChange: {
+                    invalidations.withLock { $0 += 1 }
+                }
+                XCTAssertNil(initial)
+                manager.workspaces = [row]
+                XCTAssertEqual(invalidations.withLock { $0 }, 1)
+                XCTAssertEqual(manager.activeWorkspaceID, row.id)
+                XCTAssertEqual(manager.activeWorkspace?.name, row.name)
+            }
+        }
+
+        func testActiveWorkspaceReplayReadsCommittedSelectionAfterNestedChange() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager()
+                let first = Fixture.model(id: UUID(), name: "Outer")
+                let second = Fixture.model(id: UUID(), name: "Inner")
+                manager.workspaces = [first, second]
+                let changes = manager.events.activeWorkspaceIDChanges
+                var received: [UUID?] = []
+                let observer = changes.dropFirst().sink { id in
+                    received.append(id)
+                    if id == first.id {
+                        XCTAssertNil(manager.activeWorkspaceID)
+                        manager.setActiveWorkspaceID(second.id)
+                    }
+                }
+                manager.setActiveWorkspaceID(first.id)
+                observer.cancel()
+                XCTAssertEqual(received, [first.id, second.id])
+                XCTAssertEqual(manager.activeWorkspaceID, first.id)
+                var replay: [UUID?] = []
+                changes.first().sink { replay.append($0) }.cancel()
+                XCTAssertEqual(replay, [manager.activeWorkspaceID])
+            }
+        }
+
+        func testUnacceptedImportInvalidatesInitialChooserBeforeAnyAcceptedRows() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager()
+                let snapshot = await f.runtime.workspaceStore.snapshot()
+                let entries = snapshot.workspaces.map { DomainWorkspaceCatalogEntry(from: $0) }
+                XCTAssertFalse(entries.isEmpty)
+                manager.initialChooser = .init(entries: entries) { _ in nil }
+                let invalidations = OSAllocatedUnfairLock(initialState: 0)
+                let visible = withObservationTracking {
+                    manager.workspaceChooserPresentation == .loading && manager.initialChooser != nil
+                        && !manager.isPreparingForWindowClose && !manager.requiresFullCatalogReconciliation
+                } onChange: {
+                    invalidations.withLock { $0 += 1 }
+                }
+                XCTAssertTrue(visible)
+                manager.replaceWorkspacesFromUnacceptedImport([Fixture.model(id: UUID(), name: "Imported")])
+                XCTAssertEqual(invalidations.withLock { $0 }, 1)
+                XCTAssertTrue(manager.requiresFullCatalogReconciliation)
+                XCTAssertEqual(manager.workspaceChooserPresentation, .loading)
+            }
+        }
+
         func testUnacceptedImportNeverReachesChooserUntilFullReconciliation() async throws {
             try await Fixture.run { f in
                 let manager = f.makeManager()

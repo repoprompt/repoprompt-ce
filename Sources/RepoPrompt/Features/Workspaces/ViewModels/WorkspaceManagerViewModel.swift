@@ -43,7 +43,7 @@ struct WorkspacePublicationFrame {
 @MainActor
 @Observable
 class WorkspaceManagerViewModel {
-    @ObservationIgnored let events = WorkspaceManagerEventBus()
+    @ObservationIgnored private(set) lazy var events = WorkspaceManagerEventBus(manager: self)
     let restorePerfRecorder: any WorkspaceRestorePerfRecording
     let workspaceSaveTracer: WorkspaceSaveTracer
     var workspaces: [WorkspaceModel] = [] {
@@ -1005,7 +1005,6 @@ class WorkspaceManagerViewModel {
                 }
             #endif
             workspaces = loaded
-            events.sendWorkspaces(loaded)
             publishChooserRows(.init(workspaces: loaded, source: .local), refresh: .current)
             corpusLoadSpan.end(extraFields: ["entries": indexEntries.count, "loaded": loaded.count])
             recordRepoPathBaselines(for: loaded)
@@ -1342,7 +1341,7 @@ class WorkspaceManagerViewModel {
     )?
     /// Set by unaccepted bulk replacement or an uncertain save; only an accepted complete full
     /// reconciliation clears it, so metadata/self-echo cannot certify unresolved retained state.
-    @ObservationIgnored private(set) var requiresFullCatalogReconciliation = false
+    private(set) var requiresFullCatalogReconciliation = false
 
     #if DEBUG
         @ObservationIgnored var didPrepareFullCatalogForTesting: ((Bool) async -> Void)?

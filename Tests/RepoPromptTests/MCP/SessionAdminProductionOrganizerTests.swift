@@ -1456,7 +1456,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             let rebuilds = manager.test_sessionCarrierIndexRebuildCount
             var armed = false
             var reentered = false
-            // @Published sends synchronously before storage is installed, earlier than didSet
+            // The event bridge sends synchronously before storage is installed, earlier than didSet
             // and the owner's manual notifications. This specifically exercises that boundary.
             let subscription = manager.events.workspacesChanges.sink { models in
                 guard armed, !reentered else { return }
@@ -1482,6 +1482,9 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             }
             subscription.cancel()
             XCTAssertTrue(reentered, outerMutation)
+            var replay: [[UUID]] = []
+            manager.events.workspacesChanges.first().sink { replay.append($0.map(\.id)) }.cancel()
+            XCTAssertEqual(replay, [manager.workspaces.map(\.id)], outerMutation)
             XCTAssertGreaterThan(manager.test_sessionCarrierIndexRebuildCount, rebuilds, "A reentrant replacement requires the generic rebuild")
             assertCarrierIndexesMatchFullRebuild(
                 manager, sessionIDs: Set([target, sibling].compactMap(\.activeAgentSessionID)),
