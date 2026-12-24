@@ -1,28 +1,18 @@
 import Darwin
 import Foundation
 import MCP
-import RepoPromptC
 
-/// High-throughput, zero-`NSString`-bridging file search engine for headless
-/// `MCPDomainCanonicalWorkspaceService.searchFiles`.
-///
-/// Key properties:
-/// - Skips binary files via an 8 KiB `NUL`-byte header probe and caps scanned files at 10 MiB.
-/// - Compiles matchers (including whole-word and regex) exactly once per search call.
-/// - Pre-filters raw UTF-8 bytes directly (SIMD `memmem` for regex literal hints, tight ASCII
-///   byte scan for literal queries) before ever splitting lines or decoding `String`.
-/// - Scans candidate files in bounded parallel batches with deterministic output ordering and
-///   early stopping once `maxResults` is reached.
+/// Searches the standalone workspace in discovery order. Batches share host admission
+/// and reuse one bounded read buffer each. Only the requested prefix of matches is kept.
 enum HeadlessFileSearchEngine {
-    static let maxSearchFileBytes: Int64 = 10_000_000
-    static let binaryProbeBytes = 8_192
+    private static let maxSearchFileBytes = MCPDomainHeadlessFileReader.maximumBytes
+    private static let binaryProbeBytes = 8_192
     private static let batchSize = 16
 
     struct CandidateFile: Sendable {
-        let index: Int
-        let url: URL
+        let path: String
         let relativePath: String
-        let fileSize: Int64?
+        let fileSize: Int?
     }
 
     struct SearchMatchEntry: Sendable {
@@ -42,16 +32,62 @@ enum HeadlessFileSearchEngine {
         }
     }
 
-    enum ContentMatcher: Sendable {
-        case asciiLiteral(lowerNeedle: [UInt8], firstLower: UInt8, firstUpper: UInt8, wholeWord: Bool)
-        case regex(wholeFile: NSRegularExpression, perLine: NSRegularExpression, asciiHint: [UInt8]?)
-        case glob(pattern: String)
-        case unicodeLiteral(pattern: String, wholeWordRegex: NSRegularExpression?)
+    struct Matches: Sendable {
+        // file_search promises an approximately 50k response. Keep counting after
+        // the output prefix fills up, without retaining large lines in each worker.
+        private(set) var entries: [SearchMatchEntry] = []
+        private(set) var count = 0
+        private var bytesLeft: Int
+
+        init(countOnly: Bool) {
+            bytesLeft = countOnly ? 0 : 50_000
+        }
+
+        mutating func record(_ entry: SearchMatchEntry) {
+            count += 1
+            guard bytesLeft > 0 else { return }
+            let size = entry.relativePath.utf8.count + (entry.text?.utf8.count ?? 0) + 48
+            guard size <= bytesLeft else {
+                bytesLeft = 0
+                return
+            }
+            bytesLeft -= size
+            entries.append(entry)
+        }
+
+        mutating func append(_ other: Self, upTo limit: Int) {
+            let accepted = min(limit - count, other.count)
+            for entry in other.entries.prefix(accepted) {
+                record(entry)
+            }
+            let omitted = accepted - min(accepted, other.entries.count)
+            if omitted > 0 {
+                count += omitted
+                bytesLeft = 0
+            }
+        }
+    }
+
+    enum Matcher: Sendable {
+        case literal(String, lowerASCII: [UInt8]?)
+        case regex(NSRegularExpression, requiredPrefix: [UInt8]?)
+        case glob(String)
+
+        func matches(_ value: String) -> Bool {
+            switch self {
+            case let .regex(expression, _):
+                expression.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+            case let .glob(pattern):
+                MCPDomainCanonicalWorkspaceService.globMatches(pattern, value)
+            case let .literal(pattern, _):
+                value.localizedCaseInsensitiveContains(pattern)
+            }
+        }
     }
 
     private struct BatchResult: Sendable {
         let batchIndex: Int
-        let entries: [SearchMatchEntry]
+        let matches: Matches
     }
 
     /// Reusable raw POSIX read buffer that avoids zero-filling or Swift `Array` element-by-element
@@ -61,24 +97,13 @@ enum HeadlessFileSearchEngine {
         var capacity: Int = 0
         var count: Int = 0
 
-        init(initialCapacity: Int = 65_536) {
-            ensureCapacity(initialCapacity)
-        }
-
-        func ensureCapacity(_ required: Int) {
+        func ensureCapacity(_ required: Int) throws {
             guard required > capacity else { return }
-            let newCapacity = max(required, capacity * 2, 65_536)
-            if let existing = pointer {
-                guard let grown = Darwin.realloc(existing, newCapacity) else {
-                    fatalError("Failed to grow HeadlessFileSearchEngine scratch buffer to \(newCapacity) bytes")
-                }
-                pointer = grown.assumingMemoryBound(to: UInt8.self)
-            } else {
-                guard let allocated = Darwin.malloc(newCapacity) else {
-                    fatalError("Failed to allocate HeadlessFileSearchEngine scratch buffer of \(newCapacity) bytes")
-                }
-                pointer = allocated.assumingMemoryBound(to: UInt8.self)
+            let newCapacity = min(max(required, capacity * 2, 65_536), maxSearchFileBytes)
+            guard let allocation = Darwin.realloc(pointer, newCapacity) else {
+                throw POSIXError(.ENOMEM)
             }
+            pointer = allocation.assumingMemoryBound(to: UInt8.self)
             capacity = newCapacity
         }
 
@@ -89,431 +114,221 @@ enum HeadlessFileSearchEngine {
         }
     }
 
-    static func compileContentMatcher(
-        pattern: String,
-        regexEnabled: Bool,
-        wholeWord: Bool
-    ) throws -> ContentMatcher {
+    static func compileMatcher(pattern: String, regexEnabled: Bool, wholeWord: Bool) throws -> Matcher {
         if regexEnabled {
-            let regexPattern = wholeWord ? "\\b(?:\(pattern))\\b" : pattern
-            let perLine = try NSRegularExpression(pattern: regexPattern)
-            let wholeFile = try NSRegularExpression(pattern: regexPattern, options: [.anchorsMatchLines])
-            let hint = extractRequiredASCIILiteral(from: pattern)
-            return .regex(wholeFile: wholeFile, perLine: perLine, asciiHint: hint)
+            let expression = try NSRegularExpression(pattern: wholeWord ? "\\b(?:\(pattern))\\b" : pattern)
+            return .regex(expression, requiredPrefix: requiredLiteralPrefix(pattern))
         }
-        if containsWildcard(pattern) {
-            return .glob(pattern: pattern)
+        if pattern.contains("*") || pattern.contains("?") || pattern.contains("[") {
+            return .glob(pattern)
         }
-        let utf8Bytes = Array(pattern.utf8)
-        if !utf8Bytes.isEmpty, utf8Bytes.allSatisfy({ $0 < 0x80 }) {
-            let lower = utf8Bytes.map(asciiLowercase)
-            let firstLower = lower[0]
-            let firstUpper = (firstLower >= 97 && firstLower <= 122) ? firstLower - 32 : firstLower
-            return .asciiLiteral(
-                lowerNeedle: lower,
-                firstLower: firstLower,
-                firstUpper: firstUpper,
-                wholeWord: wholeWord
-            )
-        }
-        let wholeWordRegex: NSRegularExpression? = if wholeWord {
-            try NSRegularExpression(
+        if wholeWord {
+            // ICU handles word boundaries beside non-ASCII letters and punctuation.
+            let expression = try NSRegularExpression(
                 pattern: "\\b\(NSRegularExpression.escapedPattern(for: pattern))\\b",
                 options: .caseInsensitive
             )
-        } else {
-            nil
+            return .regex(expression, requiredPrefix: nil)
         }
-        return .unicodeLiteral(pattern: pattern, wholeWordRegex: wholeWordRegex)
+        let fast = (1 ... 256).contains(pattern.utf8.count) && pattern.utf8.allSatisfy { $0 < 128 }
+            && pattern.rangeOfCharacter(from: .newlines) == nil
+        return .literal(pattern, lowerASCII: fast ? pattern.utf8.map(asciiLowercase) : nil)
     }
 
-    /// Conservatively extracts a required contiguous case-sensitive ASCII literal run from a regex
-    /// pattern to pre-filter files with `memmem` before invoking `NSRegularExpression`.
-    ///
-    /// Returns `nil` whenever the pattern contains top-level alternation (`|`) or cannot be proven
-    /// to require a literal of at least 2 ASCII bytes, ensuring zero false negatives.
-    static func extractRequiredASCIILiteral(from pattern: String) -> [UInt8]? {
-        let bytes = Array(pattern.utf8)
-        guard !bytes.isEmpty else { return nil }
-
-        var groupDepth = 0
-        var inCharClass = false
-        var bestRun: [UInt8] = []
-        var currentRun: [UInt8] = []
-        var i = 0
-
-        func flushCurrent() {
-            if currentRun.count > bestRun.count {
-                bestRun = currentRun
+    /// Only infer a leading plain literal. Never parse nested ICU classes or escapes,
+    /// and do not assume any particular branch or inline case mode.
+    private static func requiredLiteralPrefix(_ pattern: String) -> [UInt8]? {
+        guard !pattern.contains("|"), !pattern.contains("(?") else { return nil }
+        var bytes = pattern.utf8[...]
+        if bytes.first == UInt8(ascii: "^") { bytes = bytes.dropFirst() }
+        var prefix: [UInt8] = []
+        for byte in bytes {
+            switch byte {
+            case 48 ... 57, 65 ... 90, 97 ... 122, 95, 32:
+                prefix.append(byte)
+                continue
+            case UInt8(ascii: "?"), UInt8(ascii: "*"), UInt8(ascii: "{"):
+                _ = prefix.popLast()
+            default:
+                break
             }
-            currentRun.removeAll(keepingCapacity: true)
+            break
         }
-
-        func nextByteIsOptionalQuantifier(after index: Int) -> Bool {
-            let next = index + 1
-            guard next < bytes.count else { return false }
-            let c = bytes[next]
-            if c == UInt8(ascii: "*") || c == UInt8(ascii: "?") {
-                return true
-            }
-            if c == UInt8(ascii: "{") {
-                // `{0` or `{0,n}` makes the preceding token optional.
-                return next + 1 < bytes.count && bytes[next + 1] == UInt8(ascii: "0")
-            }
-            return false
-        }
-
-        while i < bytes.count {
-            let c = bytes[i]
-            if inCharClass {
-                if c == UInt8(ascii: "\\"), i + 1 < bytes.count {
-                    i += 2
-                    continue
-                }
-                if c == UInt8(ascii: "]") {
-                    inCharClass = false
-                }
-                i += 1
-                continue
-            }
-
-            if c == UInt8(ascii: "|") {
-                // Top-level alternation means no single literal from one branch is guaranteed.
-                if groupDepth == 0 { return nil }
-                flushCurrent()
-                i += 1
-                continue
-            }
-
-            if c == UInt8(ascii: "(") {
-                flushCurrent()
-                // Inline flags like (?i) could enable case-insensitivity; bail out conservatively.
-                if i + 1 < bytes.count, bytes[i + 1] == UInt8(ascii: "?") {
-                    return nil
-                }
-                groupDepth += 1
-                i += 1
-                continue
-            }
-            if c == UInt8(ascii: ")") {
-                flushCurrent()
-                groupDepth = max(0, groupDepth - 1)
-                i += 1
-                continue
-            }
-            if c == UInt8(ascii: "[") {
-                flushCurrent()
-                inCharClass = true
-                i += 1
-                continue
-            }
-
-            if groupDepth > 0 {
-                if c == UInt8(ascii: "\\"), i + 1 < bytes.count {
-                    i += 2
-                } else {
-                    i += 1
-                }
-                continue
-            }
-
-            if c == UInt8(ascii: "\\") {
-                guard i + 1 < bytes.count else {
-                    flushCurrent()
-                    break
-                }
-                let escaped = bytes[i + 1]
-                // Bail out conservatively on multi-character escape sequences (\xHH, \uHHHH, \p{...}, \Q...\E, backrefs).
-                if escaped == UInt8(ascii: "x") || escaped == UInt8(ascii: "u") || escaped == UInt8(ascii: "U")
-                    || escaped == UInt8(ascii: "p") || escaped == UInt8(ascii: "P") || escaped == UInt8(ascii: "N")
-                    || escaped == UInt8(ascii: "c") || escaped == UInt8(ascii: "Q")
-                    || (escaped >= UInt8(ascii: "0") && escaped <= UInt8(ascii: "9"))
-                {
-                    return nil
-                }
-                // Escaped punctuation/metacharacters represent literal ASCII characters.
-                if isEscapedLiteralPunctuation(escaped) {
-                    if nextByteIsOptionalQuantifier(after: i + 1) {
-                        flushCurrent()
-                    } else {
-                        currentRun.append(escaped)
-                    }
-                } else {
-                    flushCurrent()
-                }
-                i += 2
-                continue
-            }
-
-            if isRegexMetaByte(c) {
-                flushCurrent()
-                if c == UInt8(ascii: "{") {
-                    // Skip quantifier body `{m,n}`.
-                    while i < bytes.count, bytes[i] != UInt8(ascii: "}") {
-                        i += 1
-                    }
-                }
-                i += 1
-                continue
-            }
-
-            if c < 0x80 {
-                if nextByteIsOptionalQuantifier(after: i) {
-                    flushCurrent()
-                } else {
-                    currentRun.append(c)
-                }
-            } else {
-                flushCurrent()
-            }
-            i += 1
-        }
-        flushCurrent()
-        return bestRun.count >= 2 ? bestRun : nil
+        return prefix.count >= 2 ? prefix : nil
     }
 
     static func search(
-        candidates: [CandidateFile],
-        pattern: String,
-        searchesPaths: Bool,
-        searchesContent: Bool,
-        regexEnabled: Bool,
-        wholeWord: Bool,
-        maxResults: Int
-    ) async throws -> [SearchMatchEntry] {
-        guard !candidates.isEmpty, maxResults > 0 else { return [] }
-        let contentMatcher: ContentMatcher? = searchesContent
-            ? try compileContentMatcher(pattern: pattern, regexEnabled: regexEnabled, wholeWord: wholeWord)
-            : nil
-        let pathRegex: NSRegularExpression? = if searchesPaths, regexEnabled {
-            try NSRegularExpression(pattern: wholeWord ? "\\b(?:\(pattern))\\b" : pattern)
-        } else if searchesPaths, wholeWord, !containsWildcard(pattern) {
-            try NSRegularExpression(
-                pattern: "\\b\(NSRegularExpression.escapedPattern(for: pattern))\\b",
-                options: .caseInsensitive
-            )
-        } else {
-            nil
-        }
-
-        // Fast path: path-only or tiny candidate sets don't need TaskGroup overhead.
-        if !searchesContent || candidates.count <= batchSize {
-            return try scanSlice(
-                candidates[...],
-                pattern: pattern,
-                searchesPaths: searchesPaths,
-                pathRegex: pathRegex,
-                contentMatcher: contentMatcher,
-                maxResults: maxResults
-            )
-        }
-
-        let workerLimit = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount))
-        let totalBatches = (candidates.count + batchSize - 1) / batchSize
-        var results: [SearchMatchEntry] = []
-        results.reserveCapacity(min(maxResults, 64))
-
-        var waveStart = 0
-        while waveStart < totalBatches, results.count < maxResults {
+        candidates: [CandidateFile], matcher: Matcher, searchesPaths: Bool,
+        searchesContent: Bool, maxResults: Int, countOnly: Bool
+    ) async throws -> Matches {
+        var results = Matches(countOnly: countOnly)
+        let workers = searchesContent ? min(8, ContentReadConcurrencyCapacity.maximumConcurrentReads) : 1
+        let batch = searchesContent ? batchSize : max(1, candidates.count)
+        let totalBatches = (candidates.count + batch - 1) / batch
+        for start in stride(from: 0, to: totalBatches, by: workers) {
             try Task.checkCancellation()
-            let waveEnd = min(totalBatches, waveStart + workerLimit)
-            let remainingBudget = maxResults - results.count
-
-            let waveResults = try await withThrowingTaskGroup(of: BatchResult.self, returning: [BatchResult].self) { group in
-                for batchIndex in waveStart ..< waveEnd {
-                    let start = batchIndex * batchSize
-                    let end = min(candidates.count, start + batchSize)
-                    let slice = Array(candidates[start ..< end])
+            let remaining = maxResults - results.count
+            let wave = try await withThrowingTaskGroup(of: BatchResult.self) { group in
+                for index in start ..< min(totalBatches, start + workers) {
+                    let first = index * batch
+                    let slice = candidates[first ..< min(first + batch, candidates.count)]
                     group.addTask(priority: .utility) {
-                        try Task.checkCancellation()
-                        let entries = try scanSlice(
-                            slice[...],
-                            pattern: pattern,
-                            searchesPaths: searchesPaths,
-                            pathRegex: pathRegex,
-                            contentMatcher: contentMatcher,
-                            maxResults: remainingBudget
-                        )
-                        return BatchResult(batchIndex: batchIndex, entries: entries)
+                        let reservation = searchesContent ? try await HostResourceBudget.shared.reserveContent() : nil
+                        defer { reservation?.release() }
+                        let matches = try await DomainBlockingIO.runAdmitted(.io) { cancellation in
+                            try scanSlice(
+                                slice, matcher: matcher, searchesPaths: searchesPaths,
+                                searchesContent: searchesContent, maxResults: remaining,
+                                countOnly: countOnly, cancellation: cancellation
+                            )
+                        }
+                        return BatchResult(batchIndex: index, matches: matches)
                     }
                 }
                 var collected: [BatchResult] = []
-                collected.reserveCapacity(waveEnd - waveStart)
-                for try await batch in group {
-                    collected.append(batch)
-                }
+                for try await result in group { collected.append(result) }
                 return collected.sorted { $0.batchIndex < $1.batchIndex }
             }
-
-            for batch in waveResults {
-                for entry in batch.entries {
-                    results.append(entry)
-                    if results.count >= maxResults { break }
-                }
-                if results.count >= maxResults { break }
+            for batch in wave {
+                results.append(batch.matches, upTo: maxResults)
+                if results.count >= maxResults { return results }
             }
-            waveStart = waveEnd
         }
-
         return results
     }
 
     private static func scanSlice(
-        _ candidates: ArraySlice<CandidateFile>,
-        pattern: String,
-        searchesPaths: Bool,
-        pathRegex: NSRegularExpression?,
-        contentMatcher: ContentMatcher?,
-        maxResults: Int
-    ) throws -> [SearchMatchEntry] {
-        var results: [SearchMatchEntry] = []
-        let scratchBuffer = RawScratchBuffer(initialCapacity: 65_536)
-
+        _ candidates: ArraySlice<CandidateFile>, matcher: Matcher, searchesPaths: Bool,
+        searchesContent: Bool, maxResults: Int, countOnly: Bool, cancellation: DomainBlockingCancellation
+    ) throws -> Matches {
+        var results = Matches(countOnly: countOnly)
+        let scratchBuffer = RawScratchBuffer()
         for candidate in candidates {
-            try Task.checkCancellation()
+            try cancellation.check()
             if results.count >= maxResults { break }
-
-            if searchesPaths, matchesPath(pattern, value: candidate.relativePath, regex: pathRegex) {
-                results.append(SearchMatchEntry(relativePath: candidate.relativePath, line: nil, text: nil))
+            if searchesPaths, matcher.matches(candidate.relativePath) {
+                results.record(SearchMatchEntry(relativePath: candidate.relativePath, line: nil, text: nil))
                 if results.count >= maxResults { break }
             }
-
-            guard let contentMatcher else { continue }
-            if let fileSize = candidate.fileSize, fileSize == 0 || fileSize > maxSearchFileBytes {
-                continue
-            }
-
-            let remaining = maxResults - results.count
-            guard readTextCandidate(atPath: candidate.url.path, into: scratchBuffer),
+            guard searchesContent else { continue }
+            if let size = candidate.fileSize, size == 0 || size > maxSearchFileBytes { continue }
+            guard try readTextCandidate(atPath: candidate.path, into: scratchBuffer, cancellation: cancellation),
                   let base = scratchBuffer.pointer
-            else {
-                continue
+            else { continue }
+            let remaining = maxResults - results.count
+            try autoreleasepool {
+                try scanFileBuffer(
+                    UnsafeBufferPointer(start: base, count: scratchBuffer.count),
+                    relativePath: candidate.relativePath, matcher: matcher,
+                    maxMatches: remaining, results: &results, cancellation: cancellation
+                )
             }
-            let buf = UnsafeBufferPointer(start: base, count: scratchBuffer.count)
-            scanFileBuffer(
-                buf,
-                relativePath: candidate.relativePath,
-                matcher: contentMatcher,
-                maxMatches: remaining,
-                results: &results
-            )
         }
         return results
     }
 
     /// Reads a non-empty, non-binary file (<= `maxSearchFileBytes`) into `buffer` using POSIX I/O,
     /// sniffing the first 8 KiB for `NUL` bytes before reading the rest of the file.
-    private static func readTextCandidate(atPath path: String, into buffer: RawScratchBuffer) -> Bool {
-        let fd = path.withCString { Darwin.open($0, O_RDONLY | O_CLOEXEC) }
-        guard fd >= 0 else { return false }
+    private static func readTextCandidate(
+        atPath path: String, into buffer: RawScratchBuffer, cancellation: DomainBlockingCancellation
+    ) throws -> Bool {
+        // Unreadable and vanished files are not matches. A replaced path must never
+        // redirect a read outside the admitted root or block on a pipe.
+        guard let fd = try? MCPDomainHeadlessFileReader.openWithoutSymlinks(path) else { return false }
         defer { Darwin.close(fd) }
-
         var info = stat()
-        guard Darwin.fstat(fd, &info) == 0 else { return false }
-        let fileSize = info.st_size
-        guard fileSize > 0, fileSize <= maxSearchFileBytes else { return false }
-        let totalSize = Int(fileSize)
+        guard Darwin.fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= maxSearchFileBytes
+        else { return false }
 
-        buffer.ensureCapacity(totalSize)
+        let size = Int(info.st_size)
+        let probe = min(size, binaryProbeBytes)
+        try buffer.ensureCapacity(size)
         guard let base = buffer.pointer else { return false }
-
-        let probeTarget = min(totalSize, binaryProbeBytes)
-        var totalRead = 0
-        while totalRead < probeTarget {
-            let n = Darwin.read(fd, base.advanced(by: totalRead), probeTarget - totalRead)
-            if n > 0 {
-                totalRead += n
-            } else if n == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                buffer.count = 0
-                return false
-            }
+        var offset = 0
+        while offset < size {
+            try cancellation.check()
+            let target = offset < probe ? probe : min(size, offset + 65_536)
+            let n = Darwin.read(fd, base.advanced(by: offset), target - offset)
+            if n < 0, errno == EINTR { continue }
+            guard n > 0 else { return false }
+            offset += n
+            if offset == probe, Darwin.memchr(base, 0, probe) != nil { return false }
         }
-        if totalRead == 0 {
-            buffer.count = 0
-            return false
-        }
-        // Reject binary files immediately based on NUL byte in the 8 KiB header probe.
-        if Darwin.memchr(base, 0, totalRead) != nil {
-            buffer.count = 0
-            return false
-        }
-        while totalRead < totalSize {
-            let n = Darwin.read(fd, base.advanced(by: totalRead), totalSize - totalRead)
-            if n > 0 {
-                totalRead += n
-            } else if n == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                buffer.count = 0
-                return false
-            }
-        }
-        guard totalRead == totalSize else {
-            buffer.count = 0
-            return false
-        }
-        buffer.count = totalSize
+        buffer.count = size
         return true
     }
 
     private static func scanFileBuffer(
         _ buffer: UnsafeBufferPointer<UInt8>,
         relativePath: String,
-        matcher: ContentMatcher,
+        matcher: Matcher,
         maxMatches: Int,
-        results: inout [SearchMatchEntry]
-    ) {
-        guard !buffer.isEmpty, maxMatches > 0 else { return }
-
-        switch matcher {
-        case let .asciiLiteral(lowerNeedle, firstLower, firstUpper, wholeWord):
-            scanASCIILiteral(
-                buffer: buffer,
-                lowerNeedle: lowerNeedle,
-                firstLower: firstLower,
-                firstUpper: firstUpper,
-                wholeWord: wholeWord,
-                relativePath: relativePath,
-                maxMatches: maxMatches,
-                results: &results
+        results: inout Matches,
+        cancellation: DomainBlockingCancellation
+    ) throws {
+        guard let base = buffer.baseAddress, !buffer.isEmpty, maxMatches > 0 else { return }
+        if case let .regex(_, prefix?) = matcher, !containsExactBytes(buffer, needle: prefix) { return }
+        // Reject invalid UTF-8 as a unit, not just the malformed lines. A BOM is
+        // stripped only at file start. ASCII-only LF files take the byte fast path.
+        let start = buffer.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
+        guard let text = String(bytes: UnsafeBufferPointer(rebasing: buffer[start...]), encoding: .utf8) else { return }
+        let ascii = text.utf16.count == buffer.count - start
+        let simpleLines = Darwin.memchr(base, 13, buffer.count) == nil
+            && Darwin.memchr(base, 11, buffer.count) == nil
+            && Darwin.memchr(base, 12, buffer.count) == nil
+            && (ascii || (!containsExactBytes(buffer, needle: [0xC2, 0x85])
+                && !containsExactBytes(buffer, needle: [0xE2, 0x80, 0xA8])
+                && !containsExactBytes(buffer, needle: [0xE2, 0x80, 0xA9])))
+        if simpleLines, ascii, case let .literal(_, lower?) = matcher {
+            let first = lower[0]
+            try scanASCIILiteral(
+                buffer: UnsafeBufferPointer(rebasing: buffer[start...]), lowerNeedle: lower,
+                firstLower: first, firstUpper: (97 ... 122).contains(first) ? first - 32 : first,
+                relativePath: relativePath, maxMatches: maxMatches, results: &results, cancellation: cancellation
             )
+            return
+        }
 
-        case let .regex(wholeFile, perLine, asciiHint):
-            if let asciiHint, !containsExactBytes(buffer, needle: asciiHint) {
-                return
+        // Evaluate expressions independently on each line. Whole-file matching is
+        // not a valid gate for line-local anchors, lookarounds or word boundaries.
+        var lineStart = start
+        var number = 1
+        let limit = results.count + maxMatches
+        while lineStart <= buffer.count, results.count < limit {
+            if number % 64 == 1 { try cancellation.check() }
+            let (end, width) = simpleLines
+                ? (findLineEnd(base: base, from: lineStart, count: buffer.count), 1)
+                : try nextDelimiter(buffer, from: lineStart, cancellation: cancellation)
+            let line = String(decoding: buffer[lineStart ..< end], as: UTF8.self)
+            if matcher.matches(line) {
+                results.record(SearchMatchEntry(relativePath: relativePath, line: number, text: line))
             }
-            autoreleasepool {
-                scanRegex(
-                    buffer: buffer,
-                    wholeFile: wholeFile,
-                    perLine: perLine,
-                    relativePath: relativePath,
-                    maxMatches: maxMatches,
-                    results: &results
-                )
-            }
+            lineStart = end + width
+            number += 1
+        }
+    }
 
-        case let .glob(pattern):
-            scanLineByLineUTF8(buffer: buffer, relativePath: relativePath, maxMatches: maxMatches, results: &results) { line in
-                globMatches(pattern, line)
-            }
-
-        case let .unicodeLiteral(pattern, wholeWordRegex):
-            autoreleasepool {
-                scanLineByLineUTF8(buffer: buffer, relativePath: relativePath, maxMatches: maxMatches, results: &results) { line in
-                    if let regex = wholeWordRegex {
-                        return regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
-                    }
-                    return line.localizedCaseInsensitiveContains(pattern)
-                }
+    private static func nextDelimiter(
+        _ bytes: UnsafeBufferPointer<UInt8>, from start: Int, cancellation: DomainBlockingCancellation
+    ) throws -> (Int, Int) {
+        for i in start ..< bytes.count {
+            if i % 65_536 == 0 { try cancellation.check() }
+            switch bytes[i] {
+            case 13:
+                return (i, i + 1 < bytes.count && bytes[i + 1] == 10 ? 2 : 1)
+            case 10 ... 12:
+                return (i, 1)
+            case 0xC2 where i + 1 < bytes.count && bytes[i + 1] == 0x85:
+                return (i, 2)
+            case 0xE2 where i + 2 < bytes.count && bytes[i + 1] == 0x80
+                && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9):
+                return (i, 3)
+            default:
+                continue
             }
         }
+        return (bytes.count, 1)
     }
 
     private static func scanASCIILiteral(
@@ -521,16 +336,16 @@ enum HeadlessFileSearchEngine {
         lowerNeedle: [UInt8],
         firstLower: UInt8,
         firstUpper: UInt8,
-        wholeWord: Bool,
         relativePath: String,
         maxMatches: Int,
-        results: inout [SearchMatchEntry]
-    ) {
+        results: inout Matches,
+        cancellation: DomainBlockingCancellation
+    ) throws {
         let needleCount = lowerNeedle.count
         let bufferCount = buffer.count
         guard needleCount > 0, bufferCount >= needleCount, let base = buffer.baseAddress else { return }
 
-        lowerNeedle.withUnsafeBufferPointer { needle in
+        try lowerNeedle.withUnsafeBufferPointer { needle in
             guard let needleBase = needle.baseAddress else { return }
 
             let lastPossibleStart = bufferCount - needleCount
@@ -545,7 +360,12 @@ enum HeadlessFileSearchEngine {
             var currentLineNumber = 1
             var matchesAdded = 0
 
+            var nextCancellationCheck = 0
             while searchPos <= lastPossibleStart, matchesAdded < maxMatches {
+                if searchPos >= nextCancellationCheck {
+                    try cancellation.check()
+                    nextCancellationCheck = searchPos + 65_536
+                }
                 // Jump to the next occurrence of firstLower or firstUpper using SIMD memchr.
                 let scanLen = lastPossibleStart - searchPos + 1
                 if nextLowerPos < searchPos {
@@ -583,14 +403,6 @@ enum HeadlessFileSearchEngine {
                     }
                 }
 
-                if matched, wholeWord {
-                    if searchPos > 0, isASCIIWordByte(base[searchPos - 1]) {
-                        matched = false
-                    } else if searchPos + needleCount < bufferCount, isASCIIWordByte(base[searchPos + needleCount]) {
-                        matched = false
-                    }
-                }
-
                 if !matched {
                     searchPos += 1
                     continue
@@ -606,7 +418,7 @@ enum HeadlessFileSearchEngine {
                 let trimmedEnd = (lineEnd > lineStart && base[lineEnd - 1] == 0x0D) ? lineEnd - 1 : lineEnd
 
                 if let lineText = String(bytes: buffer[lineStart ..< trimmedEnd], encoding: .utf8) {
-                    results.append(SearchMatchEntry(
+                    results.record(SearchMatchEntry(
                         relativePath: relativePath,
                         line: currentLineNumber,
                         text: lineText
@@ -624,67 +436,6 @@ enum HeadlessFileSearchEngine {
                 }
             }
         }
-    }
-
-    private static func scanRegex(
-        buffer: UnsafeBufferPointer<UInt8>,
-        wholeFile: NSRegularExpression,
-        perLine: NSRegularExpression,
-        relativePath: String,
-        maxMatches: Int,
-        results: inout [SearchMatchEntry]
-    ) {
-        guard let text = String(bytes: buffer, encoding: .utf8) else { return }
-        let fullRange = NSRange(location: 0, length: (text as NSString).length)
-        guard wholeFile.firstMatch(in: text, range: fullRange) != nil else { return }
-
-        // File contains at least one match; scan lines directly via raw UTF-8 newline offsets
-        // so regex semantics match per-line evaluation with zero NSArray allocation.
-        scanLineByLineUTF8(buffer: buffer, relativePath: relativePath, maxMatches: maxMatches, results: &results) { line in
-            perLine.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
-        }
-    }
-
-    private static func scanLineByLineUTF8(
-        buffer: UnsafeBufferPointer<UInt8>,
-        relativePath: String,
-        maxMatches: Int,
-        results: inout [SearchMatchEntry],
-        predicate: (String) -> Bool
-    ) {
-        let count = buffer.count
-        guard let base = buffer.baseAddress else { return }
-        var lineStart = 0
-        var lineNumber = 1
-        var matchesAdded = 0
-
-        while lineStart <= count, matchesAdded < maxMatches {
-            let lineEnd = findLineEnd(base: base, from: lineStart, count: count)
-            let trimmedEnd = (lineEnd > lineStart && base[lineEnd - 1] == 0x0D) ? lineEnd - 1 : lineEnd
-            if let lineText = String(bytes: buffer[lineStart ..< trimmedEnd], encoding: .utf8),
-               predicate(lineText)
-            {
-                results.append(SearchMatchEntry(
-                    relativePath: relativePath,
-                    line: lineNumber,
-                    text: lineText
-                ))
-                matchesAdded += 1
-            }
-            if lineEnd >= count { break }
-            lineStart = lineEnd + 1
-            lineNumber += 1
-        }
-    }
-
-    private static func matchesPath(_ pattern: String, value: String, regex: NSRegularExpression?) -> Bool {
-        if let regex {
-            return regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
-        }
-        if containsWildcard(pattern) {
-            return globMatches(pattern, value)
-        }
-        return value.localizedCaseInsensitiveContains(pattern)
     }
 
     @inline(__always)
@@ -735,54 +486,5 @@ enum HeadlessFileSearchEngine {
     @inline(__always)
     private static func asciiLowercase(_ byte: UInt8) -> UInt8 {
         (byte >= 65 && byte <= 90) ? byte &+ 32 : byte
-    }
-
-    @inline(__always)
-    private static func isASCIIWordByte(_ byte: UInt8) -> Bool {
-        (byte >= 48 && byte <= 57) // 0-9
-            || (byte >= 65 && byte <= 90) // A-Z
-            || (byte >= 97 && byte <= 122) // a-z
-            || byte == 95 // _
-    }
-
-    @inline(__always)
-    private static func isRegexMetaByte(_ byte: UInt8) -> Bool {
-        switch byte {
-        case UInt8(ascii: "."), UInt8(ascii: "*"), UInt8(ascii: "+"), UInt8(ascii: "?"),
-             UInt8(ascii: "^"), UInt8(ascii: "$"), UInt8(ascii: "{"), UInt8(ascii: "}"):
-            true
-        default:
-            false
-        }
-    }
-
-    @inline(__always)
-    private static func isEscapedLiteralPunctuation(_ byte: UInt8) -> Bool {
-        switch byte {
-        case UInt8(ascii: "("), UInt8(ascii: ")"), UInt8(ascii: "["), UInt8(ascii: "]"),
-             UInt8(ascii: "{"), UInt8(ascii: "}"), UInt8(ascii: "."), UInt8(ascii: "*"),
-             UInt8(ascii: "+"), UInt8(ascii: "?"), UInt8(ascii: "^"), UInt8(ascii: "$"),
-             UInt8(ascii: "|"), UInt8(ascii: "\\"), UInt8(ascii: "/"), UInt8(ascii: "-"),
-             UInt8(ascii: "_"), UInt8(ascii: ":"):
-            true
-        default:
-            false
-        }
-    }
-
-    @inline(__always)
-    private static func containsWildcard(_ pattern: String) -> Bool {
-        pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
-    }
-
-    private static func globMatches(_ pattern: String, _ path: String) -> Bool {
-        let wildstar: UInt32 = 0x40
-        let casefold: UInt32 = 0x10
-        let flags = (pattern.contains("**") ? wildstar : 0) | casefold
-        return pattern.withCString { patternCString in
-            path.withCString { pathCString in
-                repo_wildmatch(patternCString, pathCString, flags) == 0
-            }
-        }
     }
 }

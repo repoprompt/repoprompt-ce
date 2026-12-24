@@ -5,7 +5,7 @@ import RepoPromptC
 /// Fast, deterministic, `.gitignore`-aware POSIX directory walker for headless workspace tools
 /// (`file_search`, `get_file_tree`, and `get_code_structure`).
 ///
-/// Uses `opendir`/`readdir` with `d_type` fast paths to avoid per-entry `stat()` syscalls and
+/// Uses descriptor-relative metadata and sorted directory entries to avoid per-file
 /// `FileManager.enumerator` / `URL` bridging overhead, while pruning hidden entries, macOS
 /// package bundles, and `.gitignore`-excluded directories before descending into them.
 package enum HeadlessWorkspaceWalker {
@@ -35,31 +35,21 @@ package enum HeadlessWorkspaceWalker {
         "xpc"
     ]
 
-    package struct RootDescriptor: Sendable {
-        package let rawPath: String
-        package let canonicalPath: String
+    package struct RootDescriptor {
+        package let physicalPath: String
+        package let logicalPath: String
 
-        package init(url: URL) {
-            let raw = Self.trimTrailingSlashes(url.standardizedFileURL.path)
-            let canonical = Self.trimTrailingSlashes(url.resolvingSymlinksInPath().standardizedFileURL.path)
-            rawPath = raw
-            canonicalPath = canonical
-        }
-
-        private static func trimTrailingSlashes(_ path: String) -> String {
-            guard path.count > 1 else { return path }
-            var trimmed = path
-            while trimmed.count > 1, trimmed.hasSuffix("/") {
-                trimmed.removeLast()
-            }
-            return trimmed
+        package init(url: URL) throws {
+            logicalPath = url.path
+            physicalPath = try MCPDomainHeadlessFileReader.physicalPath(url)
         }
     }
 
-    package struct VisitedEntry: Sendable {
+    package struct VisitedEntry {
         package let fullPath: String
         package let relativePath: String
         package let name: String
+        let fileSize: Int
         package let lowercasedDotExtension: String
         package let canonicalRootPath: String
     }
@@ -91,7 +81,9 @@ package enum HeadlessWorkspaceWalker {
                 return entryName.hasSuffix(suffix)
             case .none:
                 return pattern.withCString { patternC in
-                    scopedRelativePath.withCString { pathC in
+                    // Ancestors were matched at descent. A negated directory must
+                    // not get excluded again by a basename glob on its children.
+                    (anchored ? scopedRelativePath : entryName).withCString { pathC in
                         let result = anchored
                             ? repo_gitignore_match_anchored(patternC, pathC)
                             : repo_gitignore_match_anywhere(patternC, pathC)
@@ -143,7 +135,7 @@ package enum HeadlessWorkspaceWalker {
                 case .anchoredLiteral:
                     if rule.directoryOnly { anchDir.insert(rule.pattern) } else { anchAny.insert(rule.pattern) }
                 case let .basenameSuffix(suffix):
-                    if suffix.hasPrefix("."), !suffix.dropFirst().contains(".") {
+                    if suffix.count > 1, suffix.hasPrefix("."), !suffix.dropFirst().contains(".") {
                         if rule.directoryOnly { sufDir.insert(suffix) } else { sufAny.insert(suffix) }
                     } else if rule.directoryOnly {
                         fbDir.append(rule)
@@ -233,7 +225,7 @@ package enum HeadlessWorkspaceWalker {
     private struct DirectoryItem {
         let name: String
         let isDirectory: Bool
-        let isRegularFile: Bool
+        let size: Int
     }
 
     // MARK: - Public Entry Points
@@ -242,18 +234,19 @@ package enum HeadlessWorkspaceWalker {
     /// bundles, and `.gitignore`-excluded subtrees.
     static func searchCandidates(
         under roots: [RootDescriptor],
+        cancellation: DomainBlockingCancellation,
         include: (VisitedEntry) -> Bool
-    ) -> [HeadlessFileSearchEngine.CandidateFile] {
+    ) throws -> [HeadlessFileSearchEngine.CandidateFile] {
         var candidates: [HeadlessFileSearchEngine.CandidateFile] = []
         candidates.reserveCapacity(512)
-        var nextIndex = 0
 
         for root in roots {
             var scopes: [GitignoreScope] = []
-            walkDirectory(
-                dirPath: root.rawPath,
+            try walkDirectory(
+                cancellation: cancellation,
+                dirPath: root.physicalPath,
                 relativeDirPath: "",
-                canonicalRootPath: root.canonicalPath,
+                canonicalRootPath: root.logicalPath,
                 depth: 1,
                 maxDepth: Int.max,
                 scopes: &scopes,
@@ -261,12 +254,10 @@ package enum HeadlessWorkspaceWalker {
                 onRegularFile: { entry, _ in
                     guard include(entry) else { return true }
                     candidates.append(HeadlessFileSearchEngine.CandidateFile(
-                        index: nextIndex,
-                        url: URL(fileURLWithPath: entry.fullPath, isDirectory: false),
+                        path: entry.fullPath,
                         relativePath: entry.relativePath,
-                        fileSize: nil
+                        fileSize: entry.fileSize
                     ))
-                    nextIndex += 1
                     return true
                 }
             )
@@ -281,8 +272,9 @@ package enum HeadlessWorkspaceWalker {
         under roots: [RootDescriptor],
         workspaceRoots: [RootDescriptor] = [],
         limit: Int? = nil,
+        cancellation: DomainBlockingCancellation,
         include: (VisitedEntry) -> Bool = { _ in true }
-    ) -> [URL] {
+    ) throws -> [URL] {
         if let limit, limit <= 0 {
             return []
         }
@@ -295,10 +287,13 @@ package enum HeadlessWorkspaceWalker {
             if let limit, results.count >= limit {
                 break
             }
-            let ancestor = ancestorContext(for: root, workspaceRoots: workspaceRoots)
+            guard let ancestor = try ancestorContext(
+                for: root, workspaceRoots: workspaceRoots, cancellation: cancellation
+            ) else { continue }
             var scopes = ancestor.scopes
-            walkDirectory(
-                dirPath: root.rawPath,
+            try walkDirectory(
+                cancellation: cancellation,
+                dirPath: root.physicalPath,
                 relativeDirPath: ancestor.relativeDirPath,
                 canonicalRootPath: ancestor.canonicalRootPath,
                 depth: 1,
@@ -313,7 +308,8 @@ package enum HeadlessWorkspaceWalker {
                         return false
                     }
                     if include(entry) {
-                        results.append(URL(fileURLWithPath: entry.fullPath, isDirectory: false))
+                        let path = joinPath(entry.canonicalRootPath, entry.relativePath)
+                        results.append(URL(fileURLWithPath: path, isDirectory: false))
                     }
                     if let limit {
                         return results.count < limit
@@ -331,16 +327,20 @@ package enum HeadlessWorkspaceWalker {
     package static func treeLines(
         root: URL,
         workspaceRoots: [RootDescriptor] = [],
-        maxDepth: Int
-    ) -> [String] {
-        let descriptor = RootDescriptor(url: root)
+        maxDepth: Int,
+        cancellation: DomainBlockingCancellation
+    ) throws -> [String] {
+        let descriptor = try RootDescriptor(url: root)
         var lines: [String] = [root.lastPathComponent + "/"]
         guard maxDepth > 0 else { return lines }
 
-        let ancestor = ancestorContext(for: descriptor, workspaceRoots: workspaceRoots)
+        guard let ancestor = try ancestorContext(
+            for: descriptor, workspaceRoots: workspaceRoots, cancellation: cancellation
+        ) else { return lines }
         var scopes = ancestor.scopes
-        walkDirectory(
-            dirPath: descriptor.rawPath,
+        try walkDirectory(
+            cancellation: cancellation,
+            dirPath: descriptor.physicalPath,
             relativeDirPath: ancestor.relativeDirPath,
             canonicalRootPath: ancestor.canonicalRootPath,
             depth: 1,
@@ -359,47 +359,89 @@ package enum HeadlessWorkspaceWalker {
         return lines
     }
 
+    /// A direct subtree request must pass the same directory checks as a walk from the root.
     private static func ancestorContext(
-        for target: RootDescriptor,
-        workspaceRoots: [RootDescriptor]
-    ) -> (scopes: [GitignoreScope], relativeDirPath: String, canonicalRootPath: String) {
-        guard let enclosing = workspaceRoots
-            .filter({ root in
-                target.canonicalPath != root.canonicalPath
-                    && target.canonicalPath.hasPrefix(root.canonicalPath == "/" ? "/" : (root.canonicalPath + "/"))
-            })
-            .max(by: { $0.canonicalPath.count < $1.canonicalPath.count })
-        else {
-            return ([], "", target.canonicalPath)
+        for target: RootDescriptor, workspaceRoots: [RootDescriptor], cancellation: DomainBlockingCancellation
+    ) throws -> (scopes: [GitignoreScope], relativeDirPath: String, canonicalRootPath: String)? {
+        if workspaceRoots.isEmpty || workspaceRoots.contains(where: { $0.physicalPath == target.physicalPath }) {
+            return ([], "", target.logicalPath)
         }
+        guard let root = workspaceRoots.filter({
+            target.physicalPath.hasPrefix($0.physicalPath == "/" ? "/" : $0.physicalPath + "/")
+        }).max(by: { $0.physicalPath.count < $1.physicalPath.count }) else { return nil }
 
-        let prefixLen = enclosing.canonicalPath == "/" ? 1 : (enclosing.canonicalPath.count + 1)
-        let relative = String(target.canonicalPath.dropFirst(prefixLen))
-        let components = relative.split(separator: "/").map(String.init)
         var scopes: [GitignoreScope] = []
-        var currentDir = enclosing.rawPath
-        var currentRel = ""
-
-        // Load ancestor `.gitignore` files strictly above `target` (target's own `.gitignore` is loaded by walkDirectory).
-        if let rootRules = loadGitignoreRules(at: joinPath(currentDir, ".gitignore")), !rootRules.isEmpty {
-            scopes.append(GitignoreScope(scopePrefix: "", rules: rootRules))
-        }
-        if components.count > 1 {
-            for component in components.dropLast() {
-                currentDir = joinPath(currentDir, component)
-                currentRel = currentRel.isEmpty ? component : (currentRel + "/" + component)
-                if let rules = loadGitignoreRules(at: joinPath(currentDir, ".gitignore")), !rules.isEmpty {
-                    scopes.append(GitignoreScope(scopePrefix: currentRel, rules: rules))
-                }
+        var directory = root.physicalPath
+        var relative = ""
+        for part in target.physicalPath.dropFirst(directory.count).split(separator: "/") {
+            try cancellation.check()
+            let name = String(part)
+            guard !name.hasPrefix(".") else { return nil }
+            if let rules = try loadGitignoreRules(at: joinPath(directory, ".gitignore"), cancellation: cancellation) {
+                scopes.append(GitignoreScope(scopePrefix: relative, rules: rules))
             }
+            relative = relative.isEmpty ? name : relative + "/" + name
+            directory = joinPath(directory, name)
+            let suffix = dotExtension(of: name)
+            guard !isIgnored(relativePath: relative, entryName: name, dotExtension: suffix, isDirectory: true, scopes: scopes),
+                  let fd = try? MCPDomainHeadlessFileReader.openWithoutSymlinks(directory, directory: true)
+            else { return nil }
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_flags & UInt32(UF_HIDDEN) == 0,
+                  !isPackage(directory, dotExtension: suffix)
+            else { return nil }
         }
-        return (scopes, relative, enclosing.canonicalPath)
+        return (scopes, relative, root.logicalPath)
     }
 
     // MARK: - Core POSIX DFS Walker
 
+    /// Close the directory before visiting its children, even when enumeration throws.
+    private static func contents(
+        of path: String, cancellation: DomainBlockingCancellation
+    ) throws -> ([DirectoryItem], Bool) {
+        guard let fd = try? MCPDomainHeadlessFileReader.openWithoutSymlinks(path, directory: true) else {
+            return ([], false)
+        }
+        guard let dir = fdopendir(fd) else {
+            close(fd)
+            return ([], false)
+        }
+        defer { closedir(dir) }
+        var items: [DirectoryItem] = []
+        var hasGitignore = false
+        while true {
+            try cancellation.check()
+            errno = 0
+            guard let entry = readdir(dir) else {
+                if errno != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                break
+            }
+            let type = Int32(entry.pointee.d_type)
+            guard type == DT_DIR || type == DT_REG || type == DT_UNKNOWN else { continue }
+            let length = Int(entry.pointee.d_namlen)
+            guard length > 0, let name = decodeEntryName(entry, length: length) else { continue }
+            if name.hasPrefix(".") {
+                if name == ".gitignore" { hasGitignore = true }
+                continue
+            }
+            // d_type does not include Finder's hidden bit. Keep this lookup relative
+            // to the open directory and never follow a replacement symlink.
+            var info = stat()
+            guard fstatat(dirfd(dir), name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_flags & UInt32(UF_HIDDEN) == 0
+            else { continue }
+            let mode = info.st_mode & S_IFMT
+            guard mode == S_IFDIR || mode == S_IFREG else { continue }
+            items.append(DirectoryItem(name: name, isDirectory: mode == S_IFDIR, size: Int(info.st_size)))
+        }
+        return (items, hasGitignore)
+    }
+
     @discardableResult
     private static func walkDirectory(
+        cancellation: DomainBlockingCancellation,
         dirPath: String,
         relativeDirPath: String,
         canonicalRootPath: String,
@@ -408,65 +450,19 @@ package enum HeadlessWorkspaceWalker {
         scopes: inout [GitignoreScope],
         onDirectory: (_ name: String, _ depth: Int, _ isPackage: Bool, _ relativePath: String) -> Bool,
         onRegularFile: (VisitedEntry, Int) -> Bool
-    ) -> Bool {
+    ) throws -> Bool {
+        try cancellation.check()
         guard depth <= maxDepth else { return true }
-        guard let dir = opendir(dirPath) else { return true }
-
-        var items: [DirectoryItem] = []
-        var hasGitignore = false
-
-        while let entryPtr = readdir(dir) {
-            let nameLength = Int(entryPtr.pointee.d_namlen)
-            guard nameLength > 0 else { continue }
-            let firstByte: UInt8 = withUnsafePointer(to: entryPtr.pointee.d_name) { ptr in
-                UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self).pointee
-            }
-            if firstByte == 0x2E { // '.'
-                if nameLength == 10 {
-                    let name = decodeEntryName(entryPtr, length: nameLength)
-                    if name == ".gitignore" {
-                        hasGitignore = true
-                    }
-                }
-                continue
-            }
-
-            let name = decodeEntryName(entryPtr, length: nameLength)
-            let dType = Int32(entryPtr.pointee.d_type)
-            let isDir: Bool
-            let isReg: Bool
-            if dType == DT_REG {
-                isDir = false
-                isReg = true
-            } else if dType == DT_DIR {
-                isDir = true
-                isReg = false
-            } else if dType == DT_LNK {
-                // Match FileManager.enumerator's isRegularFileKey behavior: skip symlinks and never follow dir symlinks.
-                continue
-            } else {
-                let childFullPath = joinPath(dirPath, name)
-                var statBuf = stat()
-                guard lstat(childFullPath, &statBuf) == 0 else { continue }
-                let mode = statBuf.st_mode & S_IFMT
-                isDir = (mode == S_IFDIR)
-                isReg = (mode == S_IFREG)
-                if !isDir, !isReg {
-                    continue
-                }
-            }
-
-            items.append(DirectoryItem(name: name, isDirectory: isDir, isRegularFile: isReg))
-        }
-        closedir(dir)
-
+        let listing = try contents(of: dirPath, cancellation: cancellation)
+        var items = listing.0
+        let hasGitignore = listing.1
         guard !items.isEmpty else { return true }
         items.sort { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
 
         var pushedScope = false
         if hasGitignore {
             let gitignorePath = joinPath(dirPath, ".gitignore")
-            if let rules = loadGitignoreRules(at: gitignorePath), !rules.isEmpty {
+            if let rules = try loadGitignoreRules(at: gitignorePath, cancellation: cancellation) {
                 scopes.append(GitignoreScope(scopePrefix: relativeDirPath, rules: rules))
                 pushedScope = true
             }
@@ -478,6 +474,7 @@ package enum HeadlessWorkspaceWalker {
         }
 
         for item in items {
+            try cancellation.check()
             let childRelPath = relativeDirPath.isEmpty ? item.name : (relativeDirPath + "/" + item.name)
             let dotExt = dotExtension(of: item.name)
             if !scopes.isEmpty, isIgnored(
@@ -492,10 +489,11 @@ package enum HeadlessWorkspaceWalker {
 
             let childFullPath = joinPath(dirPath, item.name)
             if item.isDirectory {
-                let isPackage = isSkippedPackageDirectory(dotExtension: dotExt)
+                let isPackage = Self.isPackage(childFullPath, dotExtension: dotExt)
                 let shouldDescend = onDirectory(item.name, depth, isPackage, childRelPath)
                 if shouldDescend, !isPackage, depth < maxDepth {
-                    let keepGoing = walkDirectory(
+                    let keepGoing = try walkDirectory(
+                        cancellation: cancellation,
                         dirPath: childFullPath,
                         relativeDirPath: childRelPath,
                         canonicalRootPath: canonicalRootPath,
@@ -509,12 +507,13 @@ package enum HeadlessWorkspaceWalker {
                         return false
                     }
                 }
-            } else if item.isRegularFile {
+            } else {
                 let entry = VisitedEntry(
                     fullPath: childFullPath,
                     relativePath: childRelPath,
                     name: item.name,
-                    lowercasedDotExtension: asciiLowercased(dotExt),
+                    fileSize: item.size,
+                    lowercasedDotExtension: dotExt.lowercased(),
                     canonicalRootPath: canonicalRootPath
                 )
                 if !onRegularFile(entry, depth) {
@@ -528,40 +527,22 @@ package enum HeadlessWorkspaceWalker {
 
     // MARK: - Gitignore Loading & Evaluation
 
-    private static func loadGitignoreRules(at path: String) -> [GitignoreRule]? {
-        let fd = open(path, O_RDONLY)
-        guard fd >= 0 else { return nil }
+    private static func loadGitignoreRules(
+        at path: String, cancellation: DomainBlockingCancellation
+    ) throws -> [GitignoreRule]? {
+        guard let fd = try? MCPDomainHeadlessFileReader.openWithoutSymlinks(path) else { return nil }
         defer { close(fd) }
-
-        var statBuf = stat()
-        guard fstat(fd, &statBuf) == 0 else { return nil }
-        let fileSize = Int(statBuf.st_size)
-        guard fileSize > 0, fileSize <= maxGitignoreBytes else { return nil }
-
-        var bytes = [UInt8](repeating: 0, count: fileSize)
-        var totalRead = 0
-        let readOK = bytes.withUnsafeMutableBytes { rawBuffer -> Bool in
-            guard let base = rawBuffer.baseAddress else { return false }
-            while totalRead < fileSize {
-                let n = read(fd, base.advanced(by: totalRead), fileSize - totalRead)
-                if n > 0 {
-                    totalRead += n
-                } else if n == 0 {
-                    break
-                } else if errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
-        guard readOK, totalRead > 0 else { return nil }
-
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= maxGitignoreBytes
+        else { return nil }
+        let totalRead = Int(info.st_size)
+        let bytes = try MCPDomainHeadlessFileReader.readExactly(fd, count: totalRead, cancellation: cancellation)
         var rules: [GitignoreRule] = []
-        var lineStart = 0
-        var index = 0
+        var lineStart = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
+        var index = lineStart
         while index <= totalRead {
+            if index % 4096 == 0 { try cancellation.check() }
             let isEOL = (index == totalRead) || (bytes[index] == 0x0A)
             if isEOL {
                 var lineEnd = index
@@ -599,7 +580,7 @@ package enum HeadlessWorkspaceWalker {
             index += 1
         }
 
-        return rules
+        return rules.isEmpty ? nil : rules
     }
 
     private static func isIgnored(
@@ -651,11 +632,11 @@ package enum HeadlessWorkspaceWalker {
 
     // MARK: - Helpers
 
-    private static func decodeEntryName(_ entryPtr: UnsafeMutablePointer<dirent>, length: Int) -> String {
+    private static func decodeEntryName(_ entryPtr: UnsafeMutablePointer<dirent>, length: Int) -> String? {
         withUnsafePointer(to: entryPtr.pointee.d_name) { namePtr in
             let rawBytes = UnsafeRawPointer(namePtr).assumingMemoryBound(to: UInt8.self)
             let buffer = UnsafeBufferPointer(start: rawBytes, count: length)
-            return String(decoding: buffer, as: UTF8.self)
+            return String(bytes: buffer, encoding: .utf8)
         }
     }
 
@@ -682,30 +663,10 @@ package enum HeadlessWorkspaceWalker {
         return ""
     }
 
-    private static func asciiLowercased(_ value: String) -> String {
-        guard !value.isEmpty else { return value }
-        var needsLowercase = false
-        for byte in value.utf8 {
-            if byte >= 0x41, byte <= 0x5A {
-                needsLowercase = true
-                break
-            }
-            if byte >= 0x80 {
-                return value.lowercased()
-            }
-        }
-        guard needsLowercase else { return value }
-        var bytes = Array(value.utf8)
-        for index in bytes.indices where bytes[index] >= 0x41 && bytes[index] <= 0x5A {
-            bytes[index] &+= 32
-        }
-        return String(decoding: bytes, as: UTF8.self)
-    }
-
-    private static func isSkippedPackageDirectory(dotExtension: String) -> Bool {
-        guard dotExtension.count > 1 else { return false }
-        let ext = asciiLowercased(String(dotExtension.dropFirst()))
-        return skippedPackageExtensions.contains(ext)
+    private static func isPackage(_ path: String, dotExtension: String) -> Bool {
+        if skippedPackageExtensions.contains(dotExtension.dropFirst().lowercased()) { return true }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        return (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true
     }
 
     private static func makeFastMatcher(pattern: String, anchored: Bool) -> FastMatcher {

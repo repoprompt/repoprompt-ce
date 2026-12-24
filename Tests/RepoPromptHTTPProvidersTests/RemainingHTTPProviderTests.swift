@@ -151,6 +151,44 @@ final class RemainingHTTPEncodingTests: XCTestCase {
         XCTAssertFalse(finalUserText.contains("<file_contents>"))
     }
 
+    func testCachePrefixNeverMovesCurrentInstructionsBeforeConversationHistory() throws {
+        for duplicate in [false, true] {
+            let message = AIMessage(
+                systemPrompt: "system",
+                metaPrompts: ["new-directive"],
+                fileTree: "stable-tree",
+                fileBlocks: ["ordered-after-directive"],
+                conversationMessages: [
+                    .init(role: .user, content: "prior-question"),
+                    .init(role: .assistant, content: "answer"),
+                    .init(role: .user, content: "current-question")
+                ],
+                temperature: nil, promptSectionsOrder: [.fileMap, .metaPrompts, .fileContents],
+                disabledPromptSections: [], duplicateUserInstructionsAtTop: duplicate
+            )
+            let encodings = try [
+                jsonObject(AnthropicProvider.makeMessages(for: message)),
+                jsonObject(message.openAIChatMessages(embedSystemPrompt: false)),
+                jsonObject(message.openAIResponsesInput())
+            ]
+            for json in encodings {
+                let rows = try XCTUnwrap(json as? [[String: Any]])
+                let first = try jsonText(XCTUnwrap(rows.first { $0["role"] as? String == "user" }))
+                let final = try jsonText(XCTUnwrap(rows.last))
+                XCTAssertTrue(first.contains("prior-question"))
+                XCTAssertFalse(first.contains("new-directive"))
+                XCTAssertFalse(first.contains("ordered-after-directive"))
+                XCTAssertFalse(first.contains("current-question"))
+                XCTAssertEqual(first.contains("stable-tree"), !duplicate)
+                XCTAssertEqual(final.contains("stable-tree"), duplicate)
+                XCTAssertFalse(final.contains("cache_control"))
+                XCTAssertTrue(final.contains("new-directive"))
+                XCTAssertTrue(final.contains("ordered-after-directive"))
+                XCTAssertEqual(final.components(separatedBy: "current-question").count, duplicate ? 3 : 2)
+            }
+        }
+    }
+
     func testCustomOpenAITextOnlyMessagesRemainScalar() throws {
         let message = AIMessage(systemPrompt: "system", userMessage: "plain")
         let provider = CustomOpenAIProvider(

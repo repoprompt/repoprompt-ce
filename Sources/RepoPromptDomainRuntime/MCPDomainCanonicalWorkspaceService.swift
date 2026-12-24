@@ -132,37 +132,38 @@ package struct MCPDomainCanonicalWorkspaceService {
         let args = try request.request.mcpArguments()
         let snapshot = try await adapter.readSnapshot(request)
         let requested = args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? snapshot.selection
-        let rootDescriptors = snapshot.roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
-        let maxFiles = 256
-        let limited: [URL]
-        if requested.isEmpty {
-            limited = HeadlessWorkspaceWalker.regularFiles(under: rootDescriptors, limit: maxFiles) { entry in
-                guard !entry.lowercasedDotExtension.isEmpty else { return false }
-                return CodeMapSyntaxEngine.supportsCodeMap(fileExtension: String(entry.lowercasedDotExtension.dropFirst()))
+        let snapshotRoots = snapshot.roots
+        let resolve = adapter.resolvePath
+        let limited = try await DomainBlockingIO.runAdmitted(.io) { cancellation -> [URL] in
+            let roots = Self.admittedRoots(snapshotRoots, resolve: resolve)
+            let descriptors = try roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
+            let maxFiles = 256
+            func supported(_ entry: HeadlessWorkspaceWalker.VisitedEntry) -> Bool {
+                CodeMapSyntaxEngine.supportsCodeMap(fileExtension: String(entry.lowercasedDotExtension.dropFirst()))
             }
-        } else {
+            if requested.isEmpty {
+                return try HeadlessWorkspaceWalker.regularFiles(
+                    under: descriptors, limit: maxFiles, cancellation: cancellation, include: supported
+                )
+            }
             var collected: [URL] = []
-            collected.reserveCapacity(min(requested.count, maxFiles))
             for raw in requested.prefix(maxFiles) {
+                try cancellation.check()
                 guard collected.count < maxFiles else { break }
-                let resolved = try adapter.resolvePath(raw, snapshot.roots, false)
+                let url = try resolve(raw, roots, false)
                 var isDirectory: ObjCBool = false
-                if FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                    let remaining = maxFiles - collected.count
-                    let dirFiles = HeadlessWorkspaceWalker.regularFiles(
-                        under: [HeadlessWorkspaceWalker.RootDescriptor(url: resolved)],
-                        workspaceRoots: rootDescriptors,
-                        limit: remaining
-                    ) { entry in
-                        guard !entry.lowercasedDotExtension.isEmpty else { return false }
-                        return CodeMapSyntaxEngine.supportsCodeMap(fileExtension: String(entry.lowercasedDotExtension.dropFirst()))
-                    }
-                    collected.append(contentsOf: dirFiles)
-                } else if CodeMapSyntaxEngine.supportsCodeMap(fileExtension: resolved.pathExtension) {
-                    collected.append(resolved)
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                    let directory = try HeadlessWorkspaceWalker.RootDescriptor(url: url)
+                    collected += try HeadlessWorkspaceWalker.regularFiles(
+                        under: [directory], workspaceRoots: descriptors, limit: maxFiles - collected.count,
+                        cancellation: cancellation, include: supported
+                    )
+                } else if CodeMapSyntaxEngine.supportsCodeMap(fileExtension: url.pathExtension) {
+                    // An explicitly selected source is not a recursive discovery request.
+                    collected.append(url)
                 }
             }
-            limited = collected
+            return collected
         }
         let files = try await codeMapCache.resolveAll(limited)
         return try .object([
@@ -179,14 +180,18 @@ package struct MCPDomainCanonicalWorkspaceService {
             return try .mcp(.string(snapshot.roots.map(\.path).joined(separator: "\n")))
         }
         let maxDepth = max(0, min(args["max_depth"]?.intValue ?? 6, 32))
-        let roots: [URL] = if let path = args["path"]?.stringValue {
-            try [adapter.resolvePath(path, snapshot.roots, false)]
-        } else {
-            snapshot.roots
-        }
-        let workspaceDescriptors = snapshot.roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
-        let lines = roots.flatMap { root in
-            HeadlessWorkspaceWalker.treeLines(root: root, workspaceRoots: workspaceDescriptors, maxDepth: maxDepth)
+        let snapshotRoots = snapshot.roots
+        let path = args["path"]?.stringValue
+        let resolve = adapter.resolvePath
+        let lines = try await DomainBlockingIO.runAdmitted(.io) { cancellation in
+            let roots = Self.admittedRoots(snapshotRoots, resolve: resolve)
+            let targets: [URL] = if let path { try [resolve(path, roots, false)] } else { roots }
+            let workspace = try roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
+            return try targets.flatMap { root in
+                try HeadlessWorkspaceWalker.treeLines(
+                    root: root, workspaceRoots: workspace, maxDepth: maxDepth, cancellation: cancellation
+                )
+            }
         }
         return try .mcp(.string(lines.joined(separator: "\n")))
     }
@@ -225,28 +230,33 @@ package struct MCPDomainCanonicalWorkspaceService {
         guard ["auto", "path", "content", "both"].contains(mode) else {
             throw MCPError.invalidParams("mode must be auto, path, content, or both")
         }
-        let rootDescriptors = snapshot.roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
-        let filter = searchFilter(args, roots: snapshot.roots, canonicalRoots: rootDescriptors.map(\.canonicalPath))
         let searchesPaths = mode == "path" || mode == "both" || (mode == "auto" && pattern.contains("*"))
         let searchesContent = mode == "content" || mode == "both" || (mode == "auto" && !searchesPaths)
-        let candidates = HeadlessWorkspaceWalker.searchCandidates(under: rootDescriptors) { entry in
-            Self.includes(entry: entry, filter: filter)
-        }
-        let matchedEntries = try await HeadlessFileSearchEngine.search(
-            candidates: candidates,
-            pattern: pattern,
-            searchesPaths: searchesPaths,
-            searchesContent: searchesContent,
-            regexEnabled: regexEnabled,
-            wholeWord: wholeWord,
-            maxResults: maxResults
+        // Validate the expression before doing any filesystem work, even for an empty filter.
+        let matcher = try HeadlessFileSearchEngine.compileMatcher(
+            pattern: pattern, regexEnabled: regexEnabled, wholeWord: wholeWord
         )
-        if args["count_only"]?.boolValue == true {
-            return try .object(["count": .int(matchedEntries.count)])
+        let countOnly = args["count_only"]?.boolValue == true
+        let snapshotRoots = snapshot.roots
+        let resolve = adapter.resolvePath
+        let candidates = try await DomainBlockingIO.runAdmitted(.io) { cancellation in
+            let roots = Self.admittedRoots(snapshotRoots, resolve: resolve)
+            let descriptors = try roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
+            let filter = Self.searchFilter(args, roots: roots, resolve: resolve)
+            return try HeadlessWorkspaceWalker.searchCandidates(under: descriptors, cancellation: cancellation) { entry in
+                Self.includes(entry: entry, filter: filter)
+            }
+        }
+        let result = try await HeadlessFileSearchEngine.search(
+            candidates: candidates, matcher: matcher, searchesPaths: searchesPaths,
+            searchesContent: searchesContent, maxResults: maxResults, countOnly: countOnly
+        )
+        if countOnly {
+            return try .object(["count": .int(result.count)])
         }
         return try .object([
-            "matches": .array(matchedEntries.map(\.mcpValue)),
-            "count": .int(matchedEntries.count)
+            "matches": .array(result.entries.map(\.mcpValue)),
+            "count": .int(result.count)
         ])
     }
 
@@ -284,7 +294,18 @@ package struct MCPDomainCanonicalWorkspaceService {
         let excludes: [String]
     }
 
-    private func searchFilter(_ args: [String: Value], roots: [URL], canonicalRoots: [String]) -> SearchFilter {
+    private static func admittedRoots(_ roots: [URL], resolve: DomainCanonicalWorkspaceAdapter.ResolvePath) -> [URL] {
+        // A replacement symlink cannot grant admission to a new destination.
+        roots.filter { root in
+            let path = root.standardizedFileURL.path
+            return (try? resolve(path, roots, false))?.path == path
+        }
+    }
+
+    private static func searchFilter(
+        _ args: [String: Value], roots: [URL], resolve: DomainCanonicalWorkspaceAdapter.ResolvePath
+    ) -> SearchFilter {
+        let canonicalRoots = roots.map(\.path)
         let object = args["filter"]?.objectValue ?? [:]
         let extensions = Set(Self.strings(object["extensions"]).map {
             let normalized = $0.lowercased()
@@ -302,7 +323,7 @@ package struct MCPDomainCanonicalWorkspaceService {
                 guard path.hasPrefix("/") else { return .relative(path) }
                 // Keep unresolved/unauthorized filters as nonmatches, not an empty filter list.
                 // The adapter owns canonicalization and the bound-workspace path fence.
-                let resolved = try? adapter.resolvePath(path, roots, false)
+                let resolved = try? resolve(path, roots, false)
                 return .absolute(resolved.flatMap {
                     AbsoluteSearchPathFilter(canonicalPath: $0.path, canonicalRoots: canonicalRoots)
                 })
@@ -370,7 +391,7 @@ package struct MCPDomainCanonicalWorkspaceService {
         pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
     }
 
-    private static func globMatches(_ pattern: String, _ path: String, caseInsensitive: Bool = true) -> Bool {
+    static func globMatches(_ pattern: String, _ path: String, caseInsensitive: Bool = true) -> Bool {
         let wildstar: UInt32 = 0x40
         let casefold: UInt32 = 0x10
         let flags = (pattern.contains("**") ? wildstar : 0) | (caseInsensitive ? casefold : 0)

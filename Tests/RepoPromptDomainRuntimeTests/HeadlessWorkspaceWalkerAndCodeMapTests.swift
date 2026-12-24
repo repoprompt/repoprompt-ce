@@ -31,16 +31,17 @@ final class HeadlessWorkspaceWalkerAndCodeMapTests: XCTestCase {
         try write("hidden\n", to: root.appendingPathComponent(".secret.swift"))
         try write("hidden dir\n", to: root.appendingPathComponent(".hidden/file.swift"))
 
-        let rootDescriptor = HeadlessWorkspaceWalker.RootDescriptor(url: root)
+        let rootDescriptor = try HeadlessWorkspaceWalker.RootDescriptor(url: root)
+        let cancellation = DomainBlockingCancellation()
 
-        let candidates = HeadlessWorkspaceWalker.searchCandidates(under: [rootDescriptor]) { _ in true }
+        let candidates = try HeadlessWorkspaceWalker.searchCandidates(under: [rootDescriptor], cancellation: cancellation) { _ in true }
         XCTAssertEqual(candidates.map(\.relativePath), ["docs/reviews/keep.md", "sub/live.swift"])
 
-        let limited = HeadlessWorkspaceWalker.regularFiles(under: [rootDescriptor], limit: 1)
+        let limited = try HeadlessWorkspaceWalker.regularFiles(under: [rootDescriptor], limit: 1, cancellation: cancellation)
         XCTAssertEqual(limited.count, 1)
-        XCTAssertEqual(limited[0].lastPathComponent, "keep.md")
+        XCTAssertEqual(try XCTUnwrap(limited.first).lastPathComponent, "keep.md")
 
-        let tree = HeadlessWorkspaceWalker.treeLines(root: root, maxDepth: 6).joined(separator: "\n")
+        let tree = try HeadlessWorkspaceWalker.treeLines(root: root, maxDepth: 6, cancellation: cancellation).joined(separator: "\n")
         XCTAssertTrue(tree.contains("keep.md"), tree)
         XCTAssertTrue(tree.contains("live.swift"), tree)
         XCTAssertTrue(tree.contains("Foo.xcframework/"), tree)
@@ -52,10 +53,10 @@ final class HeadlessWorkspaceWalkerAndCodeMapTests: XCTestCase {
         XCTAssertFalse(tree.contains(".secret.swift"), tree)
 
         // Subdirectory tree walk must still honor ancestor root `.gitignore` rules.
-        let docsTree = HeadlessWorkspaceWalker.treeLines(
+        let docsTree = try HeadlessWorkspaceWalker.treeLines(
             root: root.appendingPathComponent("docs", isDirectory: true),
             workspaceRoots: [rootDescriptor],
-            maxDepth: 4
+            maxDepth: 4, cancellation: cancellation
         ).joined(separator: "\n")
         XCTAssertTrue(docsTree.contains("keep.md"), docsTree)
         XCTAssertFalse(docsTree.contains("drop.md"), docsTree)
@@ -77,8 +78,8 @@ final class HeadlessWorkspaceWalkerAndCodeMapTests: XCTestCase {
         let cache = HeadlessCodeMapCache(maxEntries: 64)
         let first = try await cache.resolveAll(urls)
         XCTAssertEqual(first.count, 6)
-        for index in 0 ..< 6 {
-            let sig = first[index].objectValue?["signatures"]?.stringValue ?? ""
+        for (index, file) in first.enumerated() {
+            let sig = file.objectValue?["signatures"]?.stringValue ?? ""
             XCTAssertTrue(sig.contains("Symbol\(index)"), "index \(index): \(sig)")
         }
         XCTAssertEqual(cache.metrics(), HeadlessCodeMapCache.Metrics(hits: 0, misses: 6, entryCount: 6))
@@ -94,7 +95,7 @@ final class HeadlessWorkspaceWalkerAndCodeMapTests: XCTestCase {
         )
         let third = try await cache.resolveAll(urls)
         XCTAssertEqual(third.count, 6)
-        let updatedSig = third[2].objectValue?["signatures"]?.stringValue ?? ""
+        let updatedSig = try XCTUnwrap(third.dropFirst(2).first).objectValue?["signatures"]?.stringValue ?? ""
         XCTAssertTrue(updatedSig.contains("Symbol2Updated"), updatedSig)
         XCTAssertEqual(cache.metrics(), HeadlessCodeMapCache.Metrics(hits: 11, misses: 7, entryCount: 6))
 
@@ -122,19 +123,135 @@ final class HeadlessWorkspaceWalkerAndCodeMapTests: XCTestCase {
         )
         let matches = searchPayload.objectValue?["matches"]?.arrayValue ?? []
         XCTAssertEqual(matches.count, 1)
-        XCTAssertEqual(matches[0].objectValue?["path"]?.stringValue, "Sources/Visible.swift")
+        XCTAssertEqual(try XCTUnwrap(matches.first).objectValue?["path"]?.stringValue, "Sources/Visible.swift")
 
-        // 2. get_code_structure must skip node_modules/ and cache across calls
+        // Discovery and explicit paths must use the same public URL, even under /var.
         let firstRead = try await decodeJSON(service.inspectCodeStructure(makeReadRequest([:])))
         let firstFiles = firstRead.objectValue?["files"]?.arrayValue ?? []
         XCTAssertEqual(firstFiles.count, 1)
-        let firstSig = firstFiles[0].objectValue?["signatures"]?.stringValue ?? ""
+        let firstSig = try XCTUnwrap(firstFiles.first).objectValue?["signatures"]?.stringValue ?? ""
         XCTAssertTrue(firstSig.contains("VisibleType"), firstSig)
         XCTAssertEqual(service.codeMapCache.metrics(), HeadlessCodeMapCache.Metrics(hits: 0, misses: 1, entryCount: 1))
 
-        let secondRead = try await decodeJSON(service.inspectCodeStructure(makeReadRequest([:])))
+        let url = root.appendingPathComponent("Sources/Visible.swift")
+        XCTAssertEqual(firstFiles.first?.objectValue?["path"]?.stringValue, url.path)
+        let secondRead = try await decodeJSON(service.inspectCodeStructure(makeReadRequest([
+            "paths": .array([.string(url.path)])
+        ])))
         XCTAssertEqual(secondRead, firstRead)
         XCTAssertEqual(service.codeMapCache.metrics(), HeadlessCodeMapCache.Metrics(hits: 1, misses: 1, entryCount: 1))
+    }
+
+    func testEmptySuffixRuleAndMixedCaseUnicodeExtension() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try write("*.\n", to: root.appendingPathComponent(".gitignore"))
+        try write("ignore", to: root.appendingPathComponent("drop."))
+        try write("keep", to: root.appendingPathComponent("keep.AÉ"))
+        let files = try HeadlessWorkspaceWalker.regularFiles(
+            under: [.init(url: root)], cancellation: DomainBlockingCancellation()
+        ) { entry in
+            XCTAssertEqual(entry.lowercasedDotExtension, ".aé")
+            return true
+        }
+        XCTAssertEqual(files.map(\.lastPathComponent), ["keep.AÉ"])
+    }
+
+    func testAncestorPruningAndUnignoredDirectoriesApplyToRequestedSubtrees() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try write("build*\n!build/\nprivate/\n", to: root.appendingPathComponent(".gitignore"))
+        try write("struct Live {}", to: root.appendingPathComponent("build/Live.swift"))
+        let descriptor = try HeadlessWorkspaceWalker.RootDescriptor(url: root)
+        let token = DomainBlockingCancellation()
+        for path in ["private/inner", ".internal/sub", "Example.app/Contents", "Report.rtfd/sub"] {
+            let subtree = root.appendingPathComponent(path, isDirectory: true)
+            try write("struct Hidden {}", to: subtree.appendingPathComponent("Hidden.swift"))
+            let files = try HeadlessWorkspaceWalker.regularFiles(
+                under: [.init(url: subtree)], workspaceRoots: [descriptor], cancellation: token
+            )
+            XCTAssertEqual(files, [], path)
+            let tree = try HeadlessWorkspaceWalker.treeLines(
+                root: subtree, workspaceRoots: [descriptor], maxDepth: 3, cancellation: token
+            )
+            XCTAssertEqual(tree, [subtree.lastPathComponent + "/"], path)
+        }
+        let visible = try HeadlessWorkspaceWalker.regularFiles(under: [descriptor], cancellation: token)
+        XCTAssertEqual(visible.map(\.lastPathComponent), ["Live.swift"])
+    }
+
+    func testDiscoverySkipsHiddenAndRedirectedEntriesAndNeverFollowsIgnoreSymlinks() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let root = folder.appendingPathComponent("workspace", isDirectory: true)
+        let outside = folder.appendingPathComponent("outside", isDirectory: true)
+        try write("struct Visible {}", to: root.appendingPathComponent("Visible.swift"))
+        var hidden = root.appendingPathComponent("Hidden.swift")
+        try write("struct Secret {}", to: hidden)
+        var attributes = URLResourceValues()
+        attributes.isHidden = true
+        try hidden.setResourceValues(attributes)
+        try write("Visible.swift\n", to: outside.appendingPathComponent("rules"))
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent(".gitignore"), withDestinationURL: outside.appendingPathComponent("rules")
+        )
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: outside)
+        let token = DomainBlockingCancellation()
+        let descriptor = try HeadlessWorkspaceWalker.RootDescriptor(url: root)
+        let visible = try HeadlessWorkspaceWalker.searchCandidates(under: [descriptor], cancellation: token) { _ in true }
+        XCTAssertEqual(visible.map(\.relativePath), ["Visible.swift"])
+        try FileManager.default.moveItem(at: root, to: folder.appendingPathComponent("old"))
+        try FileManager.default.createSymbolicLink(at: root, withDestinationURL: outside)
+        XCTAssertTrue(try HeadlessWorkspaceWalker.regularFiles(under: [descriptor], cancellation: token).isEmpty)
+        token.cancel()
+        XCTAssertThrowsError(try HeadlessWorkspaceWalker.regularFiles(under: [descriptor], cancellation: token)) {
+            guard case DomainPersistenceError.cancelled = $0 else { return XCTFail("Unexpected error \($0)") }
+        }
+    }
+
+    func testPreservedTimestampReplacementInvalidatesCacheAndSymlinkCannotReuseIt() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("Source.swift")
+        let cache = HeadlessCodeMapCache()
+        let date = Date(timeIntervalSince1970: 1_710_000_000)
+        for name in ["OldType", "NewType"] {
+            try write("struct \(name) { func run() {} }\n", to: url)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+            let files = try await cache.resolveAll([url])
+            let signature = try XCTUnwrap(files.first?.objectValue?["signatures"]?.stringValue)
+            XCTAssertTrue(signature.contains(name), signature)
+        }
+        XCTAssertEqual(cache.metrics(), .init(hits: 0, misses: 2, entryCount: 1))
+        let moved = root.appendingPathComponent("Renamed.swift")
+        try FileManager.default.moveItem(at: url, to: moved)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: moved)
+        do {
+            _ = try await cache.resolveAll([url])
+            XCTFail("A replacement symlink must not expose a cached code map")
+        } catch is POSIXError {
+            XCTAssertEqual(cache.metrics().hits, 0)
+        }
+    }
+
+    func testOversizedCacheEntryIsReturnedWithoutRetention() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("Type.swift")
+        try write("struct Uncached { func run() {} }\n", to: file)
+        let cache = HeadlessCodeMapCache(maxBytes: 1)
+        let first = try await cache.resolveAll([file])
+        XCTAssertTrue(try XCTUnwrap(first.first?.objectValue?["signatures"]?.stringValue).contains("Uncached"))
+        let second = try await cache.resolveAll([file])
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(cache.metrics(), .init(hits: 0, misses: 2, entryCount: 0))
+    }
+
+    private func temporaryFolder() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("headless-tools-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
 
     // MARK: - Helpers

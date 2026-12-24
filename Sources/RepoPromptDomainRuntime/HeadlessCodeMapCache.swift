@@ -5,48 +5,65 @@ import MCP
 import os
 import RepoPromptCodeMapCore
 
-/// Bounded, thread-safe `(mtime, size)`-keyed in-memory cache and bounded parallel runner for
-/// headless `get_code_structure` (`CodeMapSyntaxArtifactBuilder`).
+/// Session-local code maps. Validate identity and freshness on an admitted descriptor before reuse.
 package final class HeadlessCodeMapCache: Sendable {
-    package struct Metrics: Equatable, Sendable {
+    package struct Metrics: Equatable {
         package let hits: Int
         package let misses: Int
         package let entryCount: Int
     }
 
-    private struct FileFingerprint: Equatable, Sendable {
-        let mtimeSeconds: Int
-        let mtimeNanoseconds: Int
+    private struct FileFingerprint: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let modified: Int
+        let modifiedNanos: Int
+        let changed: Int
+        let changedNanos: Int
         let fileSize: Int64
+
+        init(_ fd: Int32) throws {
+            var info = stat()
+            guard Darwin.fstat(fd, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard info.st_mode & S_IFMT == S_IFREG else { throw MCPDomainHeadlessFileReader.ReadError.notRegularFile }
+            device = info.st_dev
+            inode = info.st_ino
+            modified = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changed = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+            fileSize = info.st_size
+        }
     }
 
-    private struct CacheEntry: Sendable {
+    private struct CacheEntry {
         let fingerprint: FileFingerprint
         let value: Value
+        let byteCount: Int
         var lastAccessTick: UInt64
     }
 
-    private struct CacheState: Sendable {
+    private struct CacheState {
         var entries: [String: CacheEntry] = [:]
         var accessTick: UInt64 = 0
+        var byteCount = 0
         var hits = 0
         var misses = 0
     }
 
     private enum ReadOutcome {
-        case data(Data)
+        case hit(Value)
+        case source(Data, FileFingerprint)
         case oversize
     }
 
-    private static let defaultMaxEntries = 1024
-    private static let defaultMaxWorkers = 8
-
     private let maxEntries: Int
-    private let state: OSAllocatedUnfairLock<CacheState>
+    private let maxBytes: Int
+    private let state = OSAllocatedUnfairLock(initialState: CacheState())
 
-    package init(maxEntries: Int = HeadlessCodeMapCache.defaultMaxEntries) {
+    package init(maxEntries: Int = 1024, maxBytes: Int = 16 * 1024 * 1024) {
         self.maxEntries = max(1, maxEntries)
-        state = OSAllocatedUnfairLock(initialState: CacheState())
+        self.maxBytes = max(0, maxBytes)
     }
 
     package func metrics() -> Metrics {
@@ -55,88 +72,65 @@ package final class HeadlessCodeMapCache: Sendable {
         }
     }
 
-    /// Resolves code structures for `urls` in deterministic input order using bounded parallelism
-    /// and `(mtime, size)` caching.
-    package func resolveAll(_ urls: [URL], maxWorkers: Int? = nil) async throws -> [Value] {
-        guard !urls.isEmpty else { return [] }
+    /// Each child owns at most one file at a time. Never wait for CPU while holding an I/O permit.
+    package func resolveAll(_ urls: [URL], maxWorkers: Int = 8) async throws -> [Value] {
         try Task.checkCancellation()
-
-        if urls.count <= 2 {
-            return try await runOffCooperativePool {
-                try urls.map { url in
-                    try Task.checkCancellation()
-                    return try self.resolveOne(url)
+        guard !urls.isEmpty else { return [] }
+        let workers = min(urls.count, max(1, maxWorkers), 8, ContentReadConcurrencyCapacity.maximumConcurrentReads)
+        return try await withThrowingTaskGroup(of: (Int, Value).self) { group in
+            var ordered = [Value](repeating: .null, count: urls.count)
+            for i in 0 ..< workers {
+                group.addTask { try await (i, self.resolveOne(urls[i])) }
+            }
+            var next = workers
+            for try await (index, value) in group {
+                try Task.checkCancellation()
+                ordered[index] = value
+                if next < urls.count {
+                    let i = next
+                    group.addTask { try await (i, self.resolveOne(urls[i])) }
+                    next += 1
                 }
             }
+            return ordered
         }
-
-        let cpuCount = max(2, ProcessInfo.processInfo.activeProcessorCount)
-        let workerCount = min(urls.count, max(1, maxWorkers ?? min(Self.defaultMaxWorkers, cpuCount)))
-
-        // Partition indices into balanced slices so each worker parses a contiguous chunk.
-        let chunkSize = (urls.count + workerCount - 1) / workerCount
-        var slices: [ArraySlice<(Int, URL)>] = []
-        slices.reserveCapacity(workerCount)
-        let indexed = urls.enumerated().map { ($0.offset, $0.element) }
-        var start = 0
-        while start < indexed.count {
-            let end = min(start + chunkSize, indexed.count)
-            slices.append(indexed[start ..< end])
-            start = end
-        }
-
-        var ordered = [Value?](repeating: nil, count: urls.count)
-        try await withThrowingTaskGroup(of: [(Int, Value)].self) { group in
-            for slice in slices {
-                let items = Array(slice)
-                group.addTask {
-                    try await self.runOffCooperativePool {
-                        var batch: [(Int, Value)] = []
-                        batch.reserveCapacity(items.count)
-                        for (index, url) in items {
-                            try Task.checkCancellation()
-                            batch.append((index, try self.resolveOne(url)))
-                        }
-                        return batch
-                    }
-                }
-            }
-
-            for try await batch in group {
-                for (index, value) in batch {
-                    ordered[index] = value
-                }
-            }
-        }
-
-        return ordered.compactMap(\.self)
     }
 
-    package func resolveOne(_ url: URL) throws -> Value {
-        let path = url.path
-        let cacheKey = url.standardizedFileURL.path
-
-        var preStat = stat()
-        guard stat(path, &preStat) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+    private func resolveOne(_ url: URL) async throws -> Value {
+        let reservation = try await HostResourceBudget.shared.reserveContent()
+        defer { reservation.release() }
+        let result = try await DomainBlockingIO.runAdmitted(.io) { cancellation in
+            let path = try MCPDomainHeadlessFileReader.physicalPath(url)
+            let fd = try MCPDomainHeadlessFileReader.openWithoutSymlinks(path)
+            defer { close(fd) }
+            let fingerprint = try FileFingerprint(fd)
+            try cancellation.check()
+            if fingerprint.fileSize > CodeMapSyntaxEngine.parseUTF8Limit { return ReadOutcome.oversize }
+            if let value = self.lookup(key: url.path, fingerprint: fingerprint) { return .hit(value) }
+            let data = try MCPDomainHeadlessFileReader.readExactly(
+                fd, count: Int(fingerprint.fileSize), cancellation: cancellation
+            )
+            guard try FileFingerprint(fd) == fingerprint else {
+                throw MCPDomainHeadlessFileReader.ReadError.changedDuringRead
+            }
+            return .source(data, fingerprint)
         }
-        let preFingerprint = FileFingerprint(
-            mtimeSeconds: preStat.st_mtimespec.tv_sec,
-            mtimeNanoseconds: preStat.st_mtimespec.tv_nsec,
-            fileSize: Int64(preStat.st_size)
-        )
-
-        if let cached = lookup(key: cacheKey, fingerprint: preFingerprint) {
-            return cached
+        switch result {
+        case let .hit(value):
+            return value
+        case .oversize:
+            return .object(["path": .string(url.path), "diagnostic": .string("source_oversize")])
+        case let .source(data, fingerprint):
+            reservation.captured(utf8Bytes: data.count)
+            let value = try await DomainBlockingIO.runAdmitted(.cpu) { cancellation in
+                try cancellation.check()
+                return try self.buildCodeMapValue(url: url, data: data)
+            }
+            try Task.checkCancellation()
+            store(key: url.path, fingerprint: fingerprint, value: value)
+            return value
         }
-
-        let (readOutcome, exactFingerprint) = try readFileWithFingerprint(at: path)
-        let value = try buildCodeMapValue(url: url, readOutcome: readOutcome)
-        store(key: cacheKey, fingerprint: exactFingerprint, value: value)
-        return value
     }
-
-    // MARK: - Cache Operations
 
     private func lookup(key: String, fingerprint: FileFingerprint) -> Value? {
         state.withLock { current in
@@ -152,91 +146,31 @@ package final class HeadlessCodeMapCache: Sendable {
     }
 
     private func store(key: String, fingerprint: FileFingerprint, value: Value) {
+        // This DTO retains only a path, short diagnostic/language fields, and optional signatures.
+        let size = key.utf8.count * 2 + 256 + (value.objectValue?["signatures"]?.stringValue?.utf8.count ?? 0)
         state.withLock { current in
             current.misses += 1
-            if current.entries[key] == nil, current.entries.count >= maxEntries {
-                let evictCount = max(1, maxEntries / 8)
-                let oldestKeys = current.entries
-                    .sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }
-                    .prefix(evictCount)
-                    .map(\.key)
-                for oldKey in oldestKeys {
-                    current.entries.removeValue(forKey: oldKey)
+            if let old = current.entries.removeValue(forKey: key) {
+                current.byteCount -= old.byteCount
+            }
+            guard size <= maxBytes else { return }
+            if current.entries.count >= maxEntries || current.byteCount + size > maxBytes {
+                let oldest = current.entries.sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }
+                for entry in oldest {
+                    current.entries.removeValue(forKey: entry.key)
+                    current.byteCount -= entry.value.byteCount
+                    if current.entries.count < maxEntries, current.byteCount + size <= maxBytes { break }
                 }
             }
             current.accessTick &+= 1
             current.entries[key] = CacheEntry(
-                fingerprint: fingerprint,
-                value: value,
-                lastAccessTick: current.accessTick
+                fingerprint: fingerprint, value: value, byteCount: size, lastAccessTick: current.accessTick
             )
+            current.byteCount += size
         }
     }
 
-    // MARK: - File Read & Syntax Extraction
-
-    private func readFileWithFingerprint(at path: String) throws -> (ReadOutcome, FileFingerprint) {
-        let fd = open(path, O_RDONLY)
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        defer { close(fd) }
-
-        var statBuf = stat()
-        guard fstat(fd, &statBuf) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        let fingerprint = FileFingerprint(
-            mtimeSeconds: statBuf.st_mtimespec.tv_sec,
-            mtimeNanoseconds: statBuf.st_mtimespec.tv_nsec,
-            fileSize: Int64(statBuf.st_size)
-        )
-
-        let fileSize = Int(statBuf.st_size)
-        guard fileSize > 0 else {
-            return (.data(Data()), fingerprint)
-        }
-
-        // Preserve oversize diagnostic without reading huge files into memory unnecessarily.
-        if fileSize > CodeMapSyntaxEngine.parseUTF8Limit {
-            return (.oversize, fingerprint)
-        }
-
-        var data = Data(count: fileSize)
-        var totalRead = 0
-        let readError: Int32 = data.withUnsafeMutableBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return EIO }
-            while totalRead < fileSize {
-                let n = read(fd, base.advanced(by: totalRead), fileSize - totalRead)
-                if n > 0 {
-                    totalRead += n
-                } else if n == 0 {
-                    break
-                } else if errno == EINTR {
-                    continue
-                } else {
-                    return errno
-                }
-            }
-            return 0
-        }
-        if readError != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: readError) ?? .EIO)
-        }
-        if totalRead < fileSize {
-            data.removeSubrange(totalRead ..< fileSize)
-        }
-        return (.data(data), fingerprint)
-    }
-
-    private func buildCodeMapValue(url: URL, readOutcome: ReadOutcome) throws -> Value {
-        let data: Data
-        switch readOutcome {
-        case .oversize:
-            return .object(["path": .string(url.path), "diagnostic": .string("source_oversize")])
-        case let .data(bytes):
-            data = bytes
-        }
+    private func buildCodeMapValue(url: URL, data: Data) throws -> Value {
         guard let content = String(data: data, encoding: .utf8) else {
             return .object(["path": .string(url.path), "diagnostic": .string("undecodable_source")])
         }
@@ -273,18 +207,5 @@ package final class HeadlessCodeMapCache: Sendable {
         case .decodeFailed:
             return .object(["path": .string(url.path), "diagnostic": .string("decode_failed")])
         }
-    }
-
-    private func runOffCooperativePool<T: Sendable>(
-        _ operation: @escaping @Sendable () throws -> T
-    ) async throws -> T {
-        try Task.checkCancellation()
-        let value = try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                continuation.resume(with: Result { try operation() })
-            }
-        }
-        try Task.checkCancellation()
-        return value
     }
 }

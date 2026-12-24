@@ -1288,7 +1288,7 @@ extension PromptViewModel {
         let systemPrompt: String
         let metaForThisChat: [MetaInstruction]
         if let oraclePromptConfiguration {
-            systemPrompt = oraclePromptConfiguration.systemPrompt
+            systemPrompt = oraclePromptConfiguration.systemPromptForSections(order: promptSectionsOrder, disabled: disabledPromptSections)
             metaForThisChat = oraclePromptConfiguration.metaInstructions
         } else {
             let idsCandidate = activeConfig.storedPromptIds ?? preset.storedPromptIds
