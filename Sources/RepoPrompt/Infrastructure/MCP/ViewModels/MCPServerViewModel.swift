@@ -901,7 +901,7 @@ final class MCPServerViewModel {
         // Observe external client events from disk
         observeExternalEvents()
 
-        workspaceManager.$workspaces
+        workspaceManager.events.workspacesChanges
             .dropFirst()
             .sink { [weak self] workspaces in
                 self?.gitArtifactAdvertisementRegistry.retainWorkspaces(

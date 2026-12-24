@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import RepoPromptDesignSystem
 import RepoPromptInstrumentation
 import SwiftUI
@@ -371,13 +372,12 @@ struct AgentOraclePill: View {
             openRequestGeneration &+= 1
             reconcilePresentedSession()
         }
-        .onReceive(oracleViewModel.workspaceManager.$activeWorkspaceID) { _ in
+        // Invalidate an in-flight open even if the selection returns to the same ID before the next render.
+        .onReceive(oracleViewModel.workspaceManager.events.activeWorkspaceIDChanges.dropFirst()) { nextID in
+            // Delivery precedes assignment, so reconciling against the getter would reuse the old workspace.
+            guard nextID != oracleViewModel.workspaceManager.activeWorkspaceID else { return }
             openRequestGeneration &+= 1
-            if presentedPopover?.isExplicit == true {
-                presentedPopover = nil
-            } else {
-                reconcilePresentedSession()
-            }
+            presentedPopover = nil
         }
         .onChange(of: activeAgentSessionID) { _, _ in
             reconcilePresentedSession()

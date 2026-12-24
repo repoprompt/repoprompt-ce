@@ -1555,7 +1555,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
 
-        let observer = fixture.manager.$workspaces.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
+        let observer = fixture.manager.events.workspacesChanges.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
             MainActor.assumeIsolated {
                 guard let manager, manager.activeWorkspaceID == workspaceID,
                       let original = proposed.first(where: { $0.id == workspaceID }),
@@ -1599,7 +1599,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
         let edit = "Late publication edit"
-        let observer = fixture.manager.$workspaces.sink { [weak prompt = fixture.prompt] proposed in
+        let observer = fixture.manager.events.workspacesChanges.sink { [weak prompt = fixture.prompt] proposed in
             MainActor.assumeIsolated {
                 guard let original = proposed.first(where: { $0.id == workspaceID }),
                       original.composeTabs.map(\.id) == [neighbor.id],
@@ -1637,7 +1637,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
-        let observer = fixture.manager.$workspaces.sink { [weak vm = fixture.vm] proposed in
+        let observer = fixture.manager.events.workspacesChanges.sink { [weak vm = fixture.vm] proposed in
             MainActor.assumeIsolated {
                 guard let original = proposed.first(where: { $0.id == workspaceID }),
                       !original.composeTabs.contains(where: { $0.id == tabID }),
@@ -1666,7 +1666,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let saveListener = fixture.manager.addBeforeSaveListener { _ in saves.record("save") }
         defer { fixture.manager.removeBeforeSaveListener(saveListener) }
         let edit = "Late edit while selecting the new blank tab"
-        let observer = fixture.manager.$workspaces.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
+        let observer = fixture.manager.events.workspacesChanges.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
             MainActor.assumeIsolated {
                 guard let manager, let selected = proposed.first(where: { $0.id == workspaceID }),
                       let blank = selected.composeTabs.first, blank.id != tabID,

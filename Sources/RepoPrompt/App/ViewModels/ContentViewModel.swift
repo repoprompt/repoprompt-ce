@@ -98,7 +98,7 @@ class ContentViewModel {
 
         // Sync workspace changes to drive routing. The consumer deliberately rereads current
         // manager state after scheduling rather than trusting the emitted ID.
-        state.workspaceManager.$activeWorkspaceID
+        state.workspaceManager.events.activeWorkspaceIDChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }

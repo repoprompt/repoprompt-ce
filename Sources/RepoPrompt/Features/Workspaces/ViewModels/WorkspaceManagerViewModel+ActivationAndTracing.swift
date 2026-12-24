@@ -38,8 +38,11 @@ extension WorkspaceManagerViewModel {
     /// Returns the workspace with the given identifier, if loaded.
     /// Uses index-based lookup for O(1) performance without duplication.
     func workspace(withID id: UUID?) -> WorkspaceModel? {
-        guard let id, let idx = workspaceIndexMap[id], workspaces.indices.contains(idx) else { return nil }
-        return workspaces[idx]
+        guard let id else { return nil }
+        // Track membership even when the selected ID has no row yet.
+        let rows = workspaces
+        guard let idx = workspaceIndexMap[id], rows.indices.contains(idx) else { return nil }
+        return rows[idx]
     }
 
     /// Returns one canonical routing snapshot. Production callers read the runtime authority;

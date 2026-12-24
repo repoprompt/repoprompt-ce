@@ -40,7 +40,7 @@ final class AgentPeerSessionIndexObserver {
             if carrier.tab.activeAgentSessionID == nil, entry.parentSessionID != nil {
                 // A new carrier may be absent, but an existing empty tab must first confirm its
                 // binding. Keep only its latest receipt and wait for the indexed publication.
-                pendingPeerBindings[entry.tabID] = manager.$workspaces.dropFirst().map { _ in () }
+                pendingPeerBindings[entry.tabID] = manager.events.workspacesChanges.dropFirst().map { _ in () }
                     .receive(on: DispatchQueue.main)
                     .filter { [weak manager] in
                         guard let tab = manager?.uniqueSessionCarrier(tabID: entry.tabID)?.tab else { return true }

@@ -197,7 +197,7 @@ extension AgentModeViewModel {
         events.stateChanges.sink { _ in check() }.store(in: &operation.observations)
         let settingsObservation = modelRouterSettingsStore.observeChanges { [weak operation] _ in operation?.scheduleValidation() }
         AnyCancellable { settingsObservation.cancel() }.store(in: &operation.observations)
-        workspaceManager?.objectWillChange.sink { _ in check() }.store(in: &operation.observations)
+        workspaceManager?.events.workspaceSelectionOrSwitchChanges.sink { _ in check() }.store(in: &operation.observations)
         promptManager?.activeComposeTabIDChanges.dropFirst().sink { _ in check() }.store(in: &operation.observations)
         operation.start()
         ui.statusPills.update(makeStatusPillsSnapshot())

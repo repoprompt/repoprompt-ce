@@ -1,10 +1,13 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 @testable import RepoPromptFoundation
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -443,38 +446,58 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(refreshed.failedIDs, [corruptID])
         }
 
-        func testRecoveryBackupBlockObserverSuppressesNoOpEmissionsWhenUnblocked() {
-            let blocks = CurrentValueSubject<[UUID: WorkspaceRecoveryBackupBlock], Never>([:])
-            let activeID = CurrentValueSubject<UUID?, Never>(nil)
-            let observer = WorkspaceRecoveryBackupBlockObserver(
-                initialBlock: nil,
-                blocksPublisher: blocks,
-                activeWorkspaceIDPublisher: activeID
+        func testRecoveryBackupBlockBannerSuppressesNoOpInvalidationsWhenUnblocked() throws {
+            _ = try WorkspaceTestProcessSandbox.validate()
+            let files = WorkspaceFilesViewModel()
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let api = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys),
+                keyManager: keys,
+                loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { false },
+                antigravityCLIInstalledProvider: { false },
+                devinRuntimeInstalledProvider: { false }
             )
-            var emissions = 0
-            let cancellable = observer.objectWillChange.sink { _ in
-                emissions += 1
+            defer { api.prepareForWindowClose() }
+            let prompt = PromptViewModel(
+                fileManager: files,
+                apiSettingsViewModel: api,
+                windowID: -1,
+                settingsManager: WindowSettingsManager(windowID: -1)
+            )
+            let manager = WorkspaceManagerViewModel(
+                fileManager: files,
+                promptViewModel: prompt,
+                performInitialWorkspaceActivation: false
+            )
+            defer { manager.prepareForWindowClose() }
+
+            let invalidations = OSAllocatedUnfairLock(initialState: 0)
+            @MainActor func observeActiveBlock() -> WorkspaceRecoveryBackupBlock? {
+                withObservationTracking {
+                    WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager)
+                } onChange: {
+                    invalidations.withLock { $0 += 1 }
+                }
             }
-            defer { cancellable.cancel() }
 
-            XCTAssertNil(observer.block)
-            XCTAssertEqual(emissions, 0)
+            XCTAssertNil(observeActiveBlock())
+            XCTAssertEqual(invalidations.withLock { $0 }, 0)
 
-            // Active workspace changes while no recovery block exists must never republish nil.
+            // Active workspace changes while no recovery block exists must never invalidate the banner.
             let firstID = UUID()
             let secondID = UUID()
-            activeID.send(firstID)
-            activeID.send(secondID)
-            activeID.send(nil)
-            blocks.send([:])
-            XCTAssertNil(observer.block)
+            manager.setActiveWorkspaceID(firstID)
+            manager.setActiveWorkspaceID(secondID)
+            manager.setActiveWorkspaceID(nil)
+            XCTAssertNil(WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager))
             XCTAssertEqual(
-                emissions,
+                invalidations.withLock { $0 },
                 0,
-                "Recovery backup observer must not emit spurious updates when the active block stays nil"
+                "Recovery backup banner must not invalidate when the active block stays nil"
             )
 
-            // Setting a real block for the active workspace must emit exactly once; repeating it must not re-emit.
+            // Setting a real block for the active workspace must invalidate once; repeating it must not re-invalidate.
             let draft = WorkspaceModel(id: firstID, name: "Blocked", repoPaths: [])
             let block = WorkspaceRecoveryBackupBlock(
                 workspaceID: firstID,
@@ -484,16 +507,17 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
                 draftStateVersion: 1,
                 baseDigest: nil
             )
-            activeID.send(firstID)
-            blocks.send([firstID: block])
-            blocks.send([firstID: block])
-            XCTAssertEqual(observer.block, block)
-            XCTAssertEqual(emissions, 1)
+            manager.setActiveWorkspaceID(firstID)
+            manager.setRecoveryBackupBlock(block, for: firstID)
+            XCTAssertEqual(invalidations.withLock { $0 }, 1)
+            XCTAssertEqual(observeActiveBlock(), block)
+            manager.setRecoveryBackupBlock(block, for: firstID)
+            XCTAssertEqual(invalidations.withLock { $0 }, 1)
 
-            // Switching to an unblocked workspace clears the banner once.
-            activeID.send(secondID)
-            XCTAssertNil(observer.block)
-            XCTAssertEqual(emissions, 2)
+            // Switching to an unblocked workspace invalidates once and clears the banner.
+            manager.setActiveWorkspaceID(secondID)
+            XCTAssertNil(WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager))
+            XCTAssertEqual(invalidations.withLock { $0 }, 2)
         }
 
         /// Decode failures must not be cached: a later decode of the same bad

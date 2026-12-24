@@ -3,7 +3,7 @@ import SwiftUI
 struct ContextBuilderView: View {
     var availableWidth: CGFloat
     let windowID: Int
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
     @Bindable var promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel

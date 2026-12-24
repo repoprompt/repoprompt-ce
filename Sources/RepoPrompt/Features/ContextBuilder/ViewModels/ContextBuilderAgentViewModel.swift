@@ -738,7 +738,7 @@ final class ContextBuilderAgentViewModel {
             }
         }
 
-        workspaceManager.$workspaces
+        workspaceManager.events.workspacesChanges
             .sink { [weak self] workspaces in
                 self?.cancelMCPRunsWhoseTargetWasRemoved(workspaces)
             }
