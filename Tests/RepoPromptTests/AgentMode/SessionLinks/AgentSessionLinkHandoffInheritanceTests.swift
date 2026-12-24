@@ -2,6 +2,8 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -254,10 +256,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let chromeBodiesBefore = countersBefore["ui.body.providerSwitchChrome"] ?? 0
                     XCTAssertGreaterThan(presentationBodiesBefore, 0)
                     XCTAssertGreaterThan(chromeBodiesBefore, 0)
-                    var sidebarPublications = 0
-                    let sidebarObservation = vm.$sessionSidebarSearchText.dropFirst().sink { _ in sidebarPublications += 1 }
-                    defer { sidebarObservation.cancel() }
+                    let sidebarPublications = OSAllocatedUnfairLock(initialState: 0)
                     for publication in 0 ..< publicationCount {
+                        withObservationTracking {
+                            _ = vm.sessionSidebarSearchText
+                        } onChange: {
+                            sidebarPublications.withLock { $0 += 1 }
+                        }
                         vm.sessionSidebarSearchText = "unrelated sidebar search \(publication)"
                         let rendered = expectation(description: "Sidebar publication \(publication) reaches hosted render")
                         RunLoop.main.perform {
@@ -273,26 +278,39 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let countersAfter = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int] ?? [:]
                     let presentationBodiesAfter = countersAfter["ui.body.providerSwitchPresentation"] ?? 0
                     let chromeBodiesAfter = countersAfter["ui.body.providerSwitchChrome"] ?? 0
+                    let observedSidebarPublications = sidebarPublications.withLock { $0 }
                     // This pins the observation boundary even when SwiftUI's equality path happens
-                    // to suppress composer bodies. Re-observing the VM above content fails every time.
+                    // to suppress composer bodies. With @Observable, unrelated writes invalidate
+                    // neither the composer container nor the provider-switch chrome leaf.
                     XCTAssertEqual(presentationBodiesAfter, presentationBodiesBefore, "Unrelated VM writes must not resubmit the composer container.")
-                    XCTAssertGreaterThan(chromeBodiesAfter, chromeBodiesBefore, "The observed banner/sheet leaf must really receive the publications.")
-                    XCTAssertEqual(sidebarPublications, publicationCount, "Distinct writes must really publish on the observed VM.")
+                    XCTAssertEqual(chromeBodiesAfter, chromeBodiesBefore, "Unrelated VM writes must not re-render the observed banner/sheet leaf either.")
+                    XCTAssertEqual(observedSidebarPublications, publicationCount, "Distinct writes must really notify Observation on the VM.")
                     XCTAssertEqual(vm.ui.composer.revision, composerRevision, "Sidebar searches must not change composer inputs.")
-                    XCTContext.runActivity(named: "Unrelated VM publications: \(sidebarPublications); container: \(presentationBodiesBefore) → \(presentationBodiesAfter); chrome: \(chromeBodiesBefore) → \(chromeBodiesAfter); composer bodies: \(composerBodiesBefore) → \(composerBodiesAfter)") { _ in
+                    XCTContext.runActivity(named: "Unrelated VM publications: \(observedSidebarPublications); container: \(presentationBodiesBefore) → \(presentationBodiesAfter); chrome: \(chromeBodiesBefore) → \(chromeBodiesAfter); composer bodies: \(composerBodiesBefore) → \(composerBodiesAfter)") { _ in
                         XCTAssertEqual(composerBodiesAfter, composerBodiesBefore, "The observed presentation wrapper must preserve the equatable composer boundary.")
                     }
                     if !additionalWindow { await captureComposerLayoutsIfRequested(fixture: fixture, regular: makeInput) }
                     XCTAssertNil(window.attachedSheet)
-                    var previewEvents: [String] = []
-                    var previewWasInstalled = false
-                    let observation = vm.$providerSwitchPreview.sink { preview in
-                        if let preview {
-                            previewWasInstalled = true
-                            previewEvents.append(preview.building ? "building" : "ready")
-                        } else { previewEvents.append("nil") }
+                    let previewState = OSAllocatedUnfairLock(initialState: (events: [String](), installed: false, active: true))
+                    @MainActor
+                    func observePreview() {
+                        guard previewState.withLock({ $0.active }) else { return }
+                        let current = withObservationTracking {
+                            vm.providerSwitchPreview
+                        } onChange: {
+                            Task { @MainActor in observePreview() }
+                        }
+                        previewState.withLock { state in
+                            if let current {
+                                state.installed = true
+                                state.events.append(current.building ? "building" : "ready")
+                            } else {
+                                state.events.append("nil")
+                            }
+                        }
                     }
-                    defer { observation.cancel() }
+                    observePreview()
+                    defer { previewState.withLock { $0.active = false } }
                     XCTAssertEqual(vm.currentTabID, session.tabID)
                     XCTAssertFalse(vm.ui.composer.props.areModelControlsDisabled)
                     composer.actions.selectAgentModel(.codexExec, destinationModel)
@@ -311,8 +329,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         try await AsyncTestWait.waitUntil("production picker review sheet appears", timeout: 2) { window.attachedSheet != nil }
                         presented = true
                     } catch {}
-                    let productionEvents = previewEvents
-                    let installedInProduction = previewWasInstalled
+                    let (productionEvents, installedInProduction) = previewState.withLock { ($0.events, $0.installed) }
+                    let chromeBodiesAfterPreview = (AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int])?["ui.body.providerSwitchChrome"] ?? 0
+                    XCTAssertGreaterThan(chromeBodiesAfterPreview, chromeBodiesAfter, "The observed banner/sheet leaf must re-render when providerSwitchPreview changes.")
                     let ownerStillMatches = vm.sessions[session.tabID] === session
                         && session.currentRestorationBindingToken == binding
                         && fixture.window.workspaceManager.activeWorkspaceID == workspaceID
@@ -428,7 +447,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         }
 
         private struct PickerStablePresentationControl: View {
-            @ObservedObject var viewModel: AgentModeViewModel
+            let viewModel: AgentModeViewModel
             var session: AgentTabSession
 
             var body: some View {

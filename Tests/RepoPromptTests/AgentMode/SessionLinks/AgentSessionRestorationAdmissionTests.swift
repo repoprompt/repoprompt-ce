@@ -1245,7 +1245,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let bytes = try JSONEncoder().encode(session)
         let file = folder.appendingPathComponent("ChatSession-\(session.id.uuidString).json")
         var wrote = false
-        let observation = fixture.vm.objectWillChange.sink {
+        let observation = fixture.vm.events.sessionsWillChange.sink {
             guard !wrote else { return }
             do {
                 try bytes.write(to: file, options: .atomic)
@@ -1303,7 +1303,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         )
         defer { builder.cancelRunForTesting(record) }
         var didRegister = false
-        let observation = fixture.vm.objectWillChange.sink {
+        let observation = fixture.vm.events.sessionsWillChange.sink {
             guard !didRegister else { return }
             didRegister = builder.registerRunRecordForTesting(record, makeCurrent: true)
         }
@@ -1734,7 +1734,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         recovered.composeTabID = tabID
         let bytes = try JSONEncoder().encode(recovered)
         var restoredFile = false
-        let observation = fixture.vm.objectWillChange.sink {
+        let observation = fixture.vm.events.sessionsWillChange.sink {
             guard !restoredFile else { return }
             do {
                 try bytes.write(to: file, options: .atomic)
