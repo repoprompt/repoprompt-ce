@@ -3,9 +3,8 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import SwiftUI
 
-// Collapsible sidebar group sections (design §4.1). Sessions whose tab carries a `sidebarGroup` render
-// first, one section per group in group order; everything else keeps its date sections. Rows keep
-// their own ids, so grouping never changes row identity under the pointer.
+// Custom groups sit between ungrouped pins and date sections. A grouped thread stays in its
+// group even when pinned. Rows keep their own ids so grouping preserves row identity.
 //
 // SEARCH-HELPER: sidebar groups, group sections, collapsible group header.
 
@@ -25,19 +24,15 @@ extension AgentSidebarDateSectionBuilder {
         // Search temporarily expands groups without changing the user's saved collapse preference.
         // Rendering and selection/navigation all use this same effective set.
         let collapsedGroups = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? collapsedGroups : []
-        let threads = activeGroups(for: rows, now: now, calendar: calendar)
-        func groupName(_ thread: AgentSidebarActiveDateGroup) -> String? {
-            thread.rows.first?.searchFieldSource.sidebarGroup
-        }
-        guard threads.contains(where: { groupName($0) != nil }) else {
+        guard rows.contains(where: { $0.depth == 0 && $0.searchFieldSource.sidebarGroup != nil }) else {
             return renderedActiveRows(for: activeSections(for: rows, now: now, calendar: calendar, perfRecorder: perfRecorder))
         }
 
         var rowsByGroup: [String: [AgentModeViewModel.SidebarSession]] = [:]
         var orderEntries: [(group: String, order: Int?)] = []
         var ungrouped: [AgentModeViewModel.SidebarSession] = []
-        for thread in threads {
-            guard let name = groupName(thread) else {
+        for thread in activeGroups(for: rows, now: now, calendar: calendar) {
+            guard let name = thread.rows.first?.searchFieldSource.sidebarGroup else {
                 ungrouped.append(contentsOf: thread.rows)
                 continue
             }
@@ -45,8 +40,12 @@ extension AgentSidebarDateSectionBuilder {
             orderEntries.append((name, thread.rows.first?.searchFieldSource.sidebarGroupOrder))
         }
 
+        var sections = activeSections(for: ungrouped, now: now, calendar: calendar, perfRecorder: perfRecorder)
         var rendered: [AgentSidebarRenderedActiveRow] = []
-        for (index, name) in DomainAgentSessionSidebarGroup.orderedGroups(orderEntries).enumerated() {
+        if sections.first?.bucket == .pinned {
+            appendActiveRows(for: [sections.removeFirst()], to: &rendered)
+        }
+        for name in DomainAgentSessionSidebarGroup.orderedGroups(orderEntries) {
             let groupRows = rowsByGroup[name] ?? []
             let collapsed = collapsedGroups.contains(name)
             for (rowIndex, session) in groupRows.enumerated() {
@@ -54,7 +53,7 @@ extension AgentSidebarDateSectionBuilder {
                 rendered.append(AgentSidebarRenderedActiveRow(
                     session: session,
                     showsHeader: rowIndex == 0,
-                    isFirstHeader: rowIndex == 0 && index == 0,
+                    isFirstHeader: rendered.isEmpty,
                     headerTitle: name,
                     groupName: rowIndex == 0 ? name : nil,
                     isGroupCollapsed: collapsed,
@@ -63,15 +62,7 @@ extension AgentSidebarDateSectionBuilder {
                 ))
             }
         }
-        let dated = renderedActiveRows(for: activeSections(for: ungrouped, now: now, calendar: calendar, perfRecorder: perfRecorder))
-        rendered.append(contentsOf: dated.map { row in
-            AgentSidebarRenderedActiveRow(
-                session: row.session,
-                showsHeader: row.showsHeader,
-                isFirstHeader: false,
-                headerTitle: row.headerTitle
-            )
-        })
+        appendActiveRows(for: sections, to: &rendered)
         return rendered
     }
 }

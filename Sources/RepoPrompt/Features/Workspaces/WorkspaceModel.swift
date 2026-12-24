@@ -118,7 +118,7 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     var name: String
     var lastModified: Date
     var isPinned: Bool
-    /// Explicit order among pinned Agent sessions. nil preserves legacy activity sorting.
+    /// Explicitly ranked Agent pins precede unranked pins, which sort by display title.
     var pinnedOrder: Int?
     /// Optional sidebar group label for this tab's Agent session. nil means ungrouped.
     var sidebarGroup: String?

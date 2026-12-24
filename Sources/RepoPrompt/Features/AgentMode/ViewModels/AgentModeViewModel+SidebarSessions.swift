@@ -700,8 +700,7 @@ extension AgentModeViewModel {
         let pagedArchivedTabs = searchActive
             ? archivedSessionTabs.sortedTabs
             : Array(archivedSessionTabs.sortedTabs.prefix(sidebarSnapshot.archivedVisibleSessionCount))
-        // Selection (shift-range, Cmd-A, bulk targets) follows the displayed order: group sections
-        // first, and rows hidden inside a collapsed group are not selectable.
+        // Selection follows displayed pin, group and date sections, skipping collapsed rows.
         let displayedActiveRows = isOverseersTab ? pagedSessions : Self.sidebarDisplayOrder(
             pagedSessions,
             collapsedGroups: sidebarSnapshot.collapsedSidebarGroups,
@@ -1382,8 +1381,7 @@ extension AgentModeViewModel {
         )
     }
 
-    /// Active rows in displayed order: sidebar group sections first (rows of a collapsed group
-    /// omitted), then everything else. Row order never depends on the date sections.
+    /// Active rows in displayed order, omitting rows hidden by collapsed groups.
     static func sidebarDisplayOrder(
         _ rows: [SidebarSession],
         collapsedGroups: Set<String>,
