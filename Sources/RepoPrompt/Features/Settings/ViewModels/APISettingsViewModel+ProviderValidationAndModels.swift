@@ -139,8 +139,6 @@ extension APISettingsViewModel {
             isOllamaModelValid = false
         }
 
-        UserDefaults.standard.set(ollamaModel, forKey: "ollamaModel")
-
         Task {
             await updateAvailableModels()
         }

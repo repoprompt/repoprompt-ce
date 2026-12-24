@@ -14,6 +14,8 @@ import SwiftUI
 @Observable
 public final class APISettingsViewModel {
     @ObservationIgnored let events = APISettingsEventBus()
+    private static let sharedModelPreferences = ProviderModelPreferences(defaults: .standard)
+    private let modelPreferences: ProviderModelPreferences
 
     var openRouterConfig: OpenRouterConfiguration = ProviderConfigurationManager.shared.getOpenRouterConfiguration() {
         didSet {
@@ -78,10 +80,9 @@ public final class APISettingsViewModel {
     var isOllamaModelValid: Bool = false
     private(set) var availableModels: [AIModel] = []
     var availableLocalModels: [String] = []
-    var ollamaModel: String = UserDefaults.standard.string(forKey: "ollamaModel") ?? "" {
-        didSet {
-            if ollamaModel != oldValue { UserDefaults.standard.set(ollamaModel, forKey: "ollamaModel") }
-        }
+    var ollamaModel: String {
+        get { modelPreferences.ollamaModel }
+        set { modelPreferences.ollamaModel = newValue }
     }
 
     var deepSeekApiKey: String = ""
@@ -198,12 +199,9 @@ public final class APISettingsViewModel {
     var groqCustomModel: String = UserDefaults.standard.string(forKey: "customModelGroq") ?? ""
     var zaiCustomModel: String = UserDefaults.standard.string(forKey: "customModelZAI") ?? ""
     var isFetchingOpenRouterModels: Bool = false
-    var includeDefaultOpenRouterModels: Bool = UserDefaults.standard.object(forKey: "includeDefaultOpenRouterModels") as? Bool ?? true {
-        didSet {
-            if includeDefaultOpenRouterModels != oldValue {
-                UserDefaults.standard.set(includeDefaultOpenRouterModels, forKey: "includeDefaultOpenRouterModels")
-            }
-        }
+    var includeDefaultOpenRouterModels: Bool {
+        get { modelPreferences.includeDefaultOpenRouterModels }
+        set { modelPreferences.includeDefaultOpenRouterModels = newValue }
     }
 
     var isAddingCustomModel = false
@@ -634,6 +632,7 @@ public final class APISettingsViewModel {
         aiQueriesService: AIQueriesService,
         keyManager: KeyManager,
         loadStoredDataOnInit: Bool = true,
+        modelPreferences: ProviderModelPreferences? = nil,
         codexModelPollingService: CodexModelPollingService = .shared,
         cursorModelPollingService: CursorACPModelPollingService = .shared,
         codexManagedAuthRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
@@ -647,6 +646,7 @@ public final class APISettingsViewModel {
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
         devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil
     ) {
+        self.modelPreferences = modelPreferences ?? Self.sharedModelPreferences
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider

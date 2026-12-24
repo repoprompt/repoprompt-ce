@@ -211,21 +211,6 @@ struct APIKeychainAccessDiagnostic: Identifiable, Equatable {
 /// subscribers (ViewModels, routers, and tests) without re-introducing `ObservableObject` fan-out.
 @MainActor
 final class APISettingsEventBus {
-    private struct AvailabilityInputs: Equatable {
-        let isClaudeCodeConnected: Bool
-        let isCodexConnected: Bool
-        let isOpenCodeConnected: Bool
-        let isCursorConnected: Bool
-        let isGrokBuildConnected: Bool
-        let isAntigravityRuntimeInstalled: Bool
-        let isAntigravityCLIInstalled: Bool
-        let isAntigravityConnected: Bool
-        let isDevinRuntimeInstalled: Bool
-        let claudeCodeCLIStatus: ClaudeCodeCLIStatus
-        let compatibleBackendConfigs: [ClaudeCodeCompatibleBackendID: ClaudeCodeCompatibleBackendConfig]
-        let compatibleBackendSecretPresence: [ClaudeCodeCompatibleBackendID: Bool]
-    }
-
     private struct ReadinessInputs: Equatable {
         let isAnthropicKeyValid: Bool
         let isOpenAIKeyValid: Bool
@@ -269,7 +254,6 @@ final class APISettingsEventBus {
     }
 
     private struct WatchedSnapshot: Equatable {
-        let availability: AvailabilityInputs
         let readiness: ReadinessInputs
         let onboarding: OnboardingInputs
         let autoApply: AutoApplyInputs
@@ -278,7 +262,6 @@ final class APISettingsEventBus {
 
     private weak var owner: APISettingsViewModel?
     private var isActive = false
-    private var dispatchScheduled = false
     private var lastSnapshot: WatchedSnapshot?
 
     private let availableModelsSubject = CurrentValueSubject<[AIModel], Never>([])
@@ -345,7 +328,6 @@ final class APISettingsEventBus {
 
     func stop() {
         isActive = false
-        dispatchScheduled = false
         owner = nil
     }
 
@@ -379,35 +361,29 @@ final class APISettingsEventBus {
 
     private func armObservation(for owner: APISettingsViewModel) -> WatchedSnapshot {
         withObservationTracking {
-            Self.captureSnapshot(from: owner)
+            // Track the same inputs the availability cache actually uses.
+            _ = owner.agentModeAvailabilityContext
+            return Self.captureSnapshot(from: owner)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.scheduleDispatch()
+                self?.drainObservation()
             }
-        }
-    }
-
-    private func scheduleDispatch() {
-        guard isActive, !dispatchScheduled else { return }
-        dispatchScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            self?.drainObservation()
         }
     }
 
     private func drainObservation() {
         guard isActive, let owner else { return }
-        dispatchScheduled = false
         let previous = lastSnapshot
         // Re-arm before notifying subscribers so mutations triggered by sinks are observed.
         let next = armObservation(for: owner)
         lastSnapshot = next
         guard let previous else { return }
 
-        if next.availability != previous.availability {
-            owner.refreshDirectConnectedCLIProviders()
-            owner.refreshAgentAvailability()
-        }
+        // A synchronous refresh may have published an intermediate value even
+        // when the inputs returned to their starting values before this drain.
+        // Both refreshes compare against the actual published value.
+        owner.refreshDirectConnectedCLIProviders()
+        owner.refreshAgentAvailability()
         if next.readiness != previous.readiness {
             providerReadinessChangedSubject.send()
         }
@@ -424,20 +400,6 @@ final class APISettingsEventBus {
 
     private static func captureSnapshot(from owner: APISettingsViewModel) -> WatchedSnapshot {
         WatchedSnapshot(
-            availability: AvailabilityInputs(
-                isClaudeCodeConnected: owner.isClaudeCodeConnected,
-                isCodexConnected: owner.isCodexConnected,
-                isOpenCodeConnected: owner.isOpenCodeConnected,
-                isCursorConnected: owner.isCursorConnected,
-                isGrokBuildConnected: owner.isGrokBuildConnected,
-                isAntigravityRuntimeInstalled: owner.isAntigravityRuntimeInstalled,
-                isAntigravityCLIInstalled: owner.isAntigravityCLIInstalled,
-                isAntigravityConnected: owner.isAntigravityConnected,
-                isDevinRuntimeInstalled: owner.isDevinRuntimeInstalled,
-                claudeCodeCLIStatus: owner.claudeCodeCLIStatus,
-                compatibleBackendConfigs: owner.compatibleBackendConfigs,
-                compatibleBackendSecretPresence: owner.compatibleBackendSecretPresence
-            ),
             readiness: ReadinessInputs(
                 isAnthropicKeyValid: owner.isAnthropicKeyValid,
                 isOpenAIKeyValid: owner.isOpenAIKeyValid,

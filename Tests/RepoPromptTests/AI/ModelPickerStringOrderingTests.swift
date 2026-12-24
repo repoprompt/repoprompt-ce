@@ -7,6 +7,7 @@ import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 import XCTest
 
 final class ModelPickerStringOrderingTests: XCTestCase {
@@ -201,6 +202,7 @@ final class CLIPickerProjectionTests: XCTestCase {
             defer { subscription.cancel() }
             api.rebuildAvailableModels()
             let ids = api.availableModels
+            let before = ModelOverridesSettingsView.computeSections(from: ids)
             let captured = CLIPickerProjection.capture(codex: false, openCode: true, grokBuild: false)
             AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(
                 .init(options: [option("sample-1", "Updated"), option("sample-2", "Sample 2")], currentModelRaw: nil), for: .openCode
@@ -211,6 +213,12 @@ final class CLIPickerProjectionTests: XCTestCase {
             XCTAssertEqual(AgentModelOptionLabels(next.openCode ?? []).label(for: "sample-1"), "Updated")
             XCTAssertEqual(api.availableModels, ids)
             XCTAssertEqual(labels, ["Sample 1", "Updated"])
+            let after = ModelOverridesSettingsView.computeSections(from: api.availableModels)
+            let sampleIDs: Set<AIModel> = [.openCodeCustom(name: "sample-1"), .openCodeCustom(name: "sample-2")]
+            let original = before.first { $0.provider == .openCode }?.models.filter { sampleIDs.contains($0.model) }
+            let refreshed = after.first { $0.provider == .openCode }?.models.filter { sampleIDs.contains($0.model) }
+            XCTAssertEqual(original?.map(\.displayName), ["Sample 1", "Sample 2"])
+            XCTAssertEqual(refreshed?.map(\.displayName), ["Sample 2", "Updated"])
             api.isOpenCodeConnected = false
             api.rebuildAvailableModels()
             XCTAssertFalse(api.availableModels.contains { $0.providerType == .openCode })
@@ -292,112 +300,137 @@ final class CLIPickerProjectionTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testAPISettingsObservationTracksPropertiesIndependentlyAndBridgesCombine() async {
+    private func makeAPISettings(preferences: ProviderModelPreferences? = nil) -> APISettingsViewModel {
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
-        let defaults = UserDefaults.standard
-        let previousClaude = defaults.object(forKey: "ClaudeCodeConnected")
-        let previousOllamaModel = defaults.object(forKey: "ollamaModel")
-        let previousIncludeDefault = defaults.object(forKey: "includeDefaultOpenRouterModels")
-        defaults.set(false, forKey: "ClaudeCodeConnected")
-        defaults.removeObject(forKey: "ollamaModel")
-        defaults.removeObject(forKey: "includeDefaultOpenRouterModels")
-        defer {
-            if let previousClaude { defaults.set(previousClaude, forKey: "ClaudeCodeConnected") } else { defaults.removeObject(forKey: "ClaudeCodeConnected") }
-            if let previousOllamaModel { defaults.set(previousOllamaModel, forKey: "ollamaModel") } else { defaults.removeObject(forKey: "ollamaModel") }
-            if let previousIncludeDefault { defaults.set(previousIncludeDefault, forKey: "includeDefaultOpenRouterModels") } else { defaults.removeObject(forKey: "includeDefaultOpenRouterModels") }
-        }
-
-        let api = APISettingsViewModel(
+        return APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys),
             keyManager: keys,
             loadStoredDataOnInit: false,
+            modelPreferences: preferences,
             antigravityRuntimeInstalledProvider: { false },
             antigravityCLIInstalledProvider: { false },
             devinRuntimeInstalledProvider: { false }
         )
-        defer { api.prepareForWindowClose() }
+    }
 
-        func flushMainQueueTurn() async {
-            await Task.yield()
-            await withCheckedContinuation { continuation in
-                DispatchQueue.main.async { continuation.resume() }
-            }
+    func testProviderPickersShareSettingsAcrossWindowsAndResetTheCurrentSelection() throws {
+        let suite = "ProviderPickerWindows.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ProviderModelPreferences(defaults: defaults)
+        let first = makeAPISettings(preferences: preferences)
+        let second = makeAPISettings(preferences: preferences)
+        defer {
+            first.prepareForWindowClose()
+            second.prepareForWindowClose()
         }
+        second.loadNonSecretStoredData()
+        XCTAssertTrue(second.includeDefaultOpenRouterModels)
+        XCTAssertNil(defaults.object(forKey: "includeDefaultOpenRouterModels"))
 
+        let modelHits = OSAllocatedUnfairLock(initialState: 0)
+        let includeDefaultHits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = second.ollamaModel
+        } onChange: {
+            modelHits.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = second.includeDefaultOpenRouterModels
+        } onChange: {
+            includeDefaultHits.withLock { $0 += 1 }
+        }
+        first.ollamaModel = "qwen3:32b"
+        XCTAssertEqual(modelHits.withLock { $0 }, 1)
+        XCTAssertEqual(includeDefaultHits.withLock { $0 }, 0)
+        first.includeDefaultOpenRouterModels = false
+        XCTAssertEqual(includeDefaultHits.withLock { $0 }, 1)
+        XCTAssertFalse(second.includeDefaultOpenRouterModels)
+        XCTAssertEqual(second.ollamaModel, "qwen3:32b")
+        second.ollamaModel = ""
+        XCTAssertEqual(first.ollamaModel, "")
+        XCTAssertEqual(defaults.string(forKey: "ollamaModel"), "")
+    }
+
+    func testCoalescedCLIRefreshCorrectsIntermediateAvailabilityAndReplay() async {
+        let api = makeAPISettings()
+        defer { api.prepareForWindowClose() }
+        let initial = api.isCodexConnected
+        let corrected = expectation(description: "Subscribers see the final Codex state")
+        var availability: [Bool] = []
+        var direct: [Bool] = []
+        var subscriptions = Set<AnyCancellable>()
+        api.events.agentAvailabilityChanges.sink {
+            availability.append($0.codexAvailable)
+            if availability.count == 3 { corrected.fulfill() }
+        }.store(in: &subscriptions)
+        api.events.directConnectedCLIProvidersChanges.sink {
+            direct.append($0.contains(.codexExec))
+        }.store(in: &subscriptions)
+
+        api.isCodexConnected.toggle()
+        api.applyCLIAvailability(standalone: false, runtime: false, devin: false)
+        XCTAssertEqual(api.agentAvailability.codexAvailable, !initial)
+        api.isCodexConnected = initial
+        await fulfillment(of: [corrected], timeout: 2)
+        XCTAssertEqual(availability, [initial, !initial, initial])
+        XCTAssertEqual(direct, availability)
+        XCTAssertEqual(api.agentAvailability.codexAvailable, initial)
+        XCTAssertEqual(api.directConnectedCLIProviders.contains(.codexExec), initial)
+        var replay: Bool?
+        api.events.agentAvailabilityChanges.first().sink { replay = $0.codexAvailable }.store(in: &subscriptions)
+        XCTAssertEqual(replay, initial)
+    }
+
+    func testAPISettingsObservationTracksPropertiesIndependentlyAndBridgesCombine() async {
+        let api = makeAPISettings()
+        defer { api.prepareForWindowClose() }
+        let initial = api.isClaudeCodeConnected
+        let readiness = expectation(description: "Key validation changed")
+        let autoApply = expectation(description: "CLI connection changed")
         var initializedValues: [Bool] = []
         var availabilityValues: [Bool] = []
-        var directProvidersValues: [Set<AgentProviderKind>] = []
         var validationCount = 0
-        var readinessCount = 0
         var onboardingCount = 0
         var autoApplyCount = 0
         var cancellables = Set<AnyCancellable>()
         api.events.isCLIAvailabilityInitializedChanges.sink { initializedValues.append($0) }.store(in: &cancellables)
         api.events.agentAvailabilityChanges.sink { availabilityValues.append($0.claudeCodeAvailable) }.store(in: &cancellables)
-        api.events.directConnectedCLIProvidersChanges.sink { directProvidersValues.append($0) }.store(in: &cancellables)
         api.events.contextBuilderProviderValidationChanges.dropFirst().sink { _ in validationCount += 1 }.store(in: &cancellables)
-        api.events.providerReadinessChanges.sink { readinessCount += 1 }.store(in: &cancellables)
+        api.events.providerReadinessChanges.sink { readiness.fulfill() }.store(in: &cancellables)
         api.events.onboardingProviderStatusChanges.sink { onboardingCount += 1 }.store(in: &cancellables)
-        api.events.recommendationAutoApplyTriggerChanges.dropFirst().sink { autoApplyCount += 1 }.store(in: &cancellables)
+        api.events.recommendationAutoApplyTriggerChanges.dropFirst().sink {
+            autoApplyCount += 1
+            autoApply.fulfill()
+        }.store(in: &cancellables)
 
         XCTAssertEqual(initializedValues, [true])
-        XCTAssertEqual(availabilityValues, [false])
-        XCTAssertTrue(api.includeDefaultOpenRouterModels)
-
+        XCTAssertEqual(availabilityValues, [initial])
         let claudeHits = OSAllocatedUnfairLock(initialState: 0)
-        let ollamaHits = OSAllocatedUnfairLock(initialState: 0)
-        let includeDefaultHits = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = api.isClaudeCodeConnected
         } onChange: {
             claudeHits.withLock { $0 += 1 }
         }
-        withObservationTracking {
-            _ = api.ollamaModel
-        } onChange: {
-            ollamaHits.withLock { $0 += 1 }
-        }
-        withObservationTracking {
-            _ = api.includeDefaultOpenRouterModels
-        } onChange: {
-            includeDefaultHits.withLock { $0 += 1 }
-        }
 
-        // Unrelated property mutations do not invalidate Claude or AppStorage-backed readers.
         api.openRouterModelsSearchText = "claude"
         api.isAnthropicKeyValid = true
-        await flushMainQueueTurn()
+        await fulfillment(of: [readiness], timeout: 2)
         XCTAssertEqual(claudeHits.withLock { $0 }, 0)
-        XCTAssertEqual(ollamaHits.withLock { $0 }, 0)
-        XCTAssertEqual(includeDefaultHits.withLock { $0 }, 0)
-        XCTAssertEqual(readinessCount, 1)
         XCTAssertEqual(onboardingCount, 0)
         XCTAssertEqual(autoApplyCount, 0)
 
-        // Verification updates never trigger recommendation auto-apply.
         api.setContextBuilderProviderVerified(.codexExec, verified: true)
-        await flushMainQueueTurn()
         XCTAssertEqual(validationCount, 1)
         XCTAssertEqual(autoApplyCount, 0)
 
-        // Flipping a CLI connection updates tracked observation and coalesced availability events.
-        api.isClaudeCodeConnected = true
+        api.isClaudeCodeConnected.toggle()
         XCTAssertEqual(claudeHits.withLock { $0 }, 1)
-        await flushMainQueueTurn()
-        XCTAssertTrue(api.agentAvailability.claudeCodeAvailable)
-        XCTAssertTrue(api.directConnectedCLIProviders.contains(.claudeCode))
-        XCTAssertEqual(availabilityValues, [false, true])
-        XCTAssertEqual(directProvidersValues.last?.contains(.claudeCode), true)
+        await fulfillment(of: [autoApply], timeout: 2)
+        XCTAssertEqual(api.agentAvailability.claudeCodeAvailable, !initial)
+        XCTAssertEqual(api.directConnectedCLIProviders.contains(.claudeCode), !initial)
+        XCTAssertEqual(availabilityValues, [initial, !initial])
         XCTAssertEqual(onboardingCount, 1)
         XCTAssertEqual(autoApplyCount, 1)
-
-        // UserDefaults-synced properties remain observable and persist writes.
-        api.ollamaModel = "qwen3:32b"
-        api.includeDefaultOpenRouterModels = false
-        XCTAssertEqual(ollamaHits.withLock { $0 }, 1)
-        XCTAssertEqual(includeDefaultHits.withLock { $0 }, 1)
-        XCTAssertEqual(defaults.string(forKey: "ollamaModel"), "qwen3:32b")
-        XCTAssertEqual(defaults.object(forKey: "includeDefaultOpenRouterModels") as? Bool, false)
     }
 }
