@@ -1612,6 +1612,209 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
     }
 
+    func testActiveRunWithoutPhoneRebuildsOnlyWhenRunStateChanges() async throws {
+        let window = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let agent = window.agentModeViewModel
+        let sessionID = UUID()
+        let session = try installIndexedSession(sessionID: sessionID, runState: .running, in: agent)
+        defer { session.runState = .idle }
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        // Autosave rewrites the index entry throughout a run without changing its state.
+        for save in 1 ... 3 {
+            indexSession(sessionID, tabID: session.tabID, savedAt: Date().addingTimeInterval(Double(save)), runState: .running, in: agent)
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+        }
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        // The saves were deferred, so a reconnecting phone still gets a current snapshot.
+        let refreshed = await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+
+        session.runState = .completed
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 3)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+    }
+
+    func testSaveThatChangesTheOwningWindowUpdatesSleepDecision() async throws {
+        let first = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(first) }
+        let second = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(second) }
+        let sessionID = UUID()
+        let tabID = UUID()
+        let now = Date()
+        indexSession(sessionID, tabID: tabID, savedAt: now, runState: .running, in: first.agentModeViewModel)
+        indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(1), runState: .completed, in: second.agentModeViewModel)
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        // Only the timestamp moves, but it makes the other window authoritative.
+        indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(2), runState: .running, in: first.agentModeViewModel)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+    }
+
+    func testDetachedNotificationsWithoutPhoneDeferUntilRemoteRead() async throws {
+        let window = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let session = try installIndexedSession(sessionID: UUID(), runState: .running, in: window.agentModeViewModel)
+        defer { session.runState = .idle }
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+
+        for _ in 0 ..< 5 {
+            await gateway.test_publishDetachedObservation()
+        }
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        let refreshed = await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+    }
+
+    func testDetachedNotificationDuringRebuildReachesNextRemoteRead() async throws {
+        for peerWaits in [false, true] {
+            let window = try await makeWindow()
+            defer { WindowStatesManager.shared.unregisterWindowState(window) }
+            let session = try installIndexedSession(sessionID: UUID(), runState: .running, in: window.agentModeViewModel)
+            defer { session.runState = .idle }
+            let gateway = RemoteGatewayController()
+            gateway.configure(windowStatesManager: WindowStatesManager.shared)
+            defer { gateway.stop() }
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+
+            let entered = expectation(description: "Rebuild started")
+            var resume: CheckedContinuation<Void, Never>?
+            gateway.test_beforeLiveSnapshot = {
+                await withCheckedContinuation { continuation in
+                    resume = continuation
+                    entered.fulfill()
+                }
+            }
+            session.runState = .waitingForUser
+            let publisher = Task { await gateway.test_publishLiveStateChanges(timerPoll: true) }
+            await fulfillment(of: [entered], timeout: 5)
+            // Streaming keeps notifying through every later rebuild.
+            gateway.test_beforeLiveSnapshot = { [unowned gateway] in
+                if gateway.test_snapshotBuildCount < 10 { await gateway.test_publishDetachedObservation() }
+            }
+            await gateway.test_publishDetachedObservation()
+
+            if peerWaits {
+                let joined = expectation(description: "Peer waiting for rebuild")
+                gateway.test_baselineReaderWaiting = { joined.fulfill() }
+                let reader = Task { await gateway.test_refreshBeforeRemoteRead() }
+                await fulfillment(of: [joined], timeout: 5)
+                resume?.resume()
+                let ready = await reader.value
+                XCTAssertTrue(ready)
+                await publisher.value
+                XCTAssertEqual(gateway.test_snapshotBuildCount, 3, "A waiting peer needs exactly one more rebuild, however long streaming lasts")
+            } else {
+                resume?.resume()
+                await publisher.value
+                XCTAssertEqual(gateway.test_snapshotBuildCount, 2, "No peer needs a second rebuild yet")
+                let ready = await gateway.test_refreshBeforeRemoteRead()
+                XCTAssertTrue(ready)
+                XCTAssertEqual(gateway.test_snapshotBuildCount, 3)
+            }
+        }
+    }
+
+    func testReadStillSucceedsWhenDetachedChangeArrivesDuringItsOwnRefresh() async throws {
+        let window = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let session = try installIndexedSession(sessionID: UUID(), runState: .running, in: window.agentModeViewModel)
+        defer { session.runState = .idle }
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        await gateway.test_publishDetachedObservation()
+
+        gateway.test_beforeLiveSnapshot = { [unowned gateway] in await gateway.test_publishDetachedObservation() }
+        let ready = await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertTrue(ready)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+
+        gateway.test_beforeLiveSnapshot = nil
+        let next = await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertTrue(next)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 3, "The change that arrived mid-refresh belongs to the next read")
+    }
+
+    func testSleepDecisionIsNotReusedWhenOwnerChangesDuringRebuild() async throws {
+        let first = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(first) }
+        let second = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(second) }
+        let sessionID = UUID()
+        let tabID = UUID()
+        let now = Date()
+        indexSession(sessionID, tabID: tabID, savedAt: now, runState: .running, in: first.agentModeViewModel)
+        indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(1), runState: .completed, in: second.agentModeViewModel)
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+
+        gateway.test_beforeLiveSnapshot = { [unowned self] in
+            indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(2), runState: .running, in: first.agentModeViewModel)
+        }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        // Ownership returns to the state the poll saw before the snapshot was captured.
+        gateway.test_beforeLiveSnapshot = nil
+        indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(3), runState: .completed, in: second.agentModeViewModel)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+    }
+
+    private func installIndexedSession(
+        sessionID: UUID,
+        runState: AgentSessionRunState,
+        in agent: AgentModeViewModel
+    ) throws -> AgentModeViewModel.TabSession {
+        let session = try XCTUnwrap(agent.session(for: UUID(), createIfNeeded: true))
+        _ = agent.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+        session.runState = runState
+        indexSession(sessionID, tabID: session.tabID, savedAt: Date(), runState: runState, in: agent)
+        XCTAssertEqual(session.activeAgentSessionID, sessionID)
+        return session
+    }
+
+    private func indexSession(
+        _ sessionID: UUID,
+        tabID: UUID,
+        savedAt: Date,
+        runState: AgentSessionRunState,
+        in agent: AgentModeViewModel
+    ) {
+        agent.upsertSessionIndex(
+            sessionID: sessionID, tabID: tabID, name: "Remote poll", lastUserMessageAt: nil, savedAt: savedAt,
+            lastRunStateRaw: runState.rawValue, itemCount: 1, agentKindRaw: nil, agentModelRaw: nil,
+            agentReasoningEffortRaw: nil, autoEditEnabled: false
+        )
+        XCTAssertEqual(agent.sessionIndex[sessionID]?.savedAt, savedAt)
+    }
+
     func testCancelRejectsTerminalSessionWithoutChangingItsState() async throws {
         let window = try await makeWindow()
         defer { WindowStatesManager.shared.unregisterWindowState(window) }

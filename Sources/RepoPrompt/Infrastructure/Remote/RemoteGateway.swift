@@ -94,12 +94,17 @@ final class RemoteGatewayController: NSObject {
     @ObservationIgnored private var detachedObservationPublishTask: Task<Void, Never>?
     @ObservationIgnored private var detachedSessionObservations: [ObjectIdentifier: AgentRuntimeSubscription] = [:]
     @ObservationIgnored private var liveStatePublisherGeneration: UInt64?
-    @ObservationIgnored private var baselineReaders: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var baselineReaders: [BaselineReader] = []
+    /// Snapshot attempts, and the latest one that became `lastPublishedSnapshot`.
+    @ObservationIgnored private var publicationPass: UInt64 = 0
+    @ObservationIgnored private var committedPass: UInt64 = 0
+    @ObservationIgnored private var lastOutdatedPass: UInt64?
     @ObservationIgnored private var needsLiveStateRepublish = false
     @ObservationIgnored private var pairingExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var lastPublishedSnapshot: RemoteSnapshot?
     @ObservationIgnored private var lastIdleInputs: IdlePollInputs?
     @ObservationIgnored private var deferredIdleRefresh = false
+    @ObservationIgnored private var detachedChangeDuringPublication = false
     #if DEBUG
         @ObservationIgnored private(set) var test_snapshotBuildCount = 0
         @ObservationIgnored var test_beforeLiveSnapshot: (() async -> Void)?
@@ -298,6 +303,7 @@ final class RemoteGatewayController: NSObject {
         lastPublishedSnapshot = nil
         lastIdleInputs = nil
         deferredIdleRefresh = false
+        detachedChangeDuringPublication = false
         irohGeneration &+= 1
         isStarting = false
         irohAdapter.stop()
@@ -668,9 +674,11 @@ final class RemoteGatewayController: NSObject {
         )
     }
 
-    /// Only a disconnected timer tick may defer the catalog and transcript work.
-    /// Preserve every input to run-state selection, including persisted owners
-    /// and the timestamps used to choose between multiple windows.
+    /// While no phone is connected, only a change that can alter the sleep
+    /// decision needs a new snapshot; everything else waits for the refresh that
+    /// precedes a remote read. Preserve every input to run-state selection,
+    /// including persisted owners. Saves advance an entry's timestamps throughout
+    /// a run, so compare the window those timestamps select, not the timestamps.
     private struct IdlePollInputs: Equatable {
         struct Run: Equatable {
             let owner: ObjectIdentifier
@@ -690,17 +698,23 @@ final class RemoteGatewayController: NSObject {
         struct Window: Equatable {
             let windowID: Int
             let workspaceID: UUID?
-            let index: [UUID: AgentSessionIndexEntry]
             let live: [UUID: Run]
+        }
+
+        struct IndexedOwner: Equatable {
+            let windowID: Int
+            let tabID: UUID
+            let persistedRunState: String?
         }
 
         let authorization: RemoteAuthorizationState
         let windows: [Window]
+        let indexed: [UUID: IndexedOwner]
         let detached: [UUID: Run]
     }
 
     private var mayDeferIdlePoll: Bool {
-        irohDiagnostics.peers.isEmpty && pairingCode == nil && !availabilityController.preventsIdleSleepForActiveRun
+        irohDiagnostics.peers.isEmpty && pairingCode == nil
     }
 
     private func idlePollInputs() -> IdlePollInputs {
@@ -713,34 +727,95 @@ final class RemoteGatewayController: NSObject {
                 return IdlePollInputs.Window(
                     windowID: window.windowID,
                     workspaceID: agent.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID,
-                    index: agent.sessionIndex,
                     live: agent.sessions.mapValues { IdlePollInputs.Run($0) }
                 )
             },
+            indexed: indexedOwners(in: windows),
             detached: Dictionary(uniqueKeysWithValues: writers.map { ($0.sessionID, IdlePollInputs.Run($0.session)) })
         )
+    }
+
+    /// Selects the same window per session as `AgentModeRemoteSessionQueryService`:
+    /// the latest save or active-run start wins, and the earlier window wins a tie.
+    private func indexedOwners(in windows: [WindowState]) -> [UUID: IdlePollInputs.IndexedOwner] {
+        var owners: [UUID: IdlePollInputs.IndexedOwner] = [:]
+        var updatedAt: [UUID: Date] = [:]
+        for window in windows {
+            let agent = window.agentModeViewModel
+            guard agent.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID != nil else { continue }
+            let live = agent.sessions
+            for entry in agent.sessionIndex.values {
+                let session = AgentModeRemoteSessionQueryService.matchingLiveSession(
+                    entryID: entry.id,
+                    tabID: entry.tabID,
+                    liveByTabID: live
+                )
+                let candidate = max(entry.savedAt, session?.activeAgentRunStartedAt ?? .distantPast)
+                if let existing = updatedAt[entry.id], existing >= candidate { continue }
+                updatedAt[entry.id] = candidate
+                owners[entry.id] = IdlePollInputs.IndexedOwner(
+                    windowID: window.windowID,
+                    tabID: entry.tabID,
+                    persistedRunState: entry.lastRunStateRaw
+                )
+            }
+        }
+        return owners
     }
 
     /// A peer can bootstrap or replay before the timer notices the connection.
     /// Establish a full baseline first, and include changes deferred while offline.
     private func refreshBeforeRemoteRead(bypassRunningCheck: Bool = false) async -> Bool {
         let generation = irohGeneration
-        if lastPublishedSnapshot == nil || deferredIdleRefresh {
+        var isCurrent = true
+        if lastPublishedSnapshot == nil || deferredIdleRefresh || detachedChangeDuringPublication {
             // A notification can coalesce behind an active publisher. A peer
             // needs its baseline committed before returning a cursor.
             if liveStatePublisherGeneration == generation {
-                await withCheckedContinuation { continuation in
-                    baselineReaders.append(continuation)
+                isCurrent = await withCheckedContinuation { continuation in
+                    baselineReaders.append(BaselineReader(joinedPass: publicationPass, continuation: continuation))
                     #if DEBUG
                         test_baselineReaderWaiting?()
                     #endif
                 }
             } else {
+                let previousPass = publicationPass
                 await publishLiveStateChanges(bypassRunningCheck: bypassRunningCheck)
+                isCurrent = committedPass > previousPass
             }
         }
-        return generation == irohGeneration && (bypassRunningCheck || isRunning)
-            && !Task.isCancelled && lastPublishedSnapshot != nil && !deferredIdleRefresh
+        // A change after the committed snapshot belongs to the next read, so a
+        // refresh deferred meanwhile does not invalidate this one.
+        return isCurrent && generation == irohGeneration && (bypassRunningCheck || isRunning)
+            && !Task.isCancelled && lastPublishedSnapshot != nil
+    }
+
+    private struct BaselineReader {
+        /// The pass in flight when the read arrived.
+        let joinedPass: UInt64
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    /// A snapshot captured after the read arrived always satisfies it. The one already in
+    /// flight does too, unless a detached change arrived while it was being captured.
+    private func isSatisfied(_ reader: BaselineReader) -> Bool {
+        committedPass > reader.joinedPass
+            || (committedPass == reader.joinedPass && lastOutdatedPass != reader.joinedPass)
+    }
+
+    /// The snapshot just captured may predate a detached change. Republish only for reads
+    /// it cannot satisfy, so continuous streaming never holds a read for more than one
+    /// extra pass; without one, the refresh before the next remote read covers the change.
+    private func settleDetachedChange() {
+        detachedChangeDuringPublication = false
+        lastOutdatedPass = publicationPass
+        deferredIdleRefresh = true
+        let readers = baselineReaders
+        baselineReaders = readers.filter { !isSatisfied($0) }
+        for reader in readers where isSatisfied(reader) {
+            reader.continuation.resume(returning: true)
+        }
+        if !baselineReaders.isEmpty { needsLiveStateRepublish = true }
     }
 
     private func finishLivePublication() {
@@ -748,7 +823,7 @@ final class RemoteGatewayController: NSObject {
         let readers = baselineReaders
         baselineReaders.removeAll()
         for reader in readers {
-            reader.resume()
+            reader.continuation.resume(returning: isSatisfied(reader))
         }
     }
 
@@ -787,8 +862,12 @@ final class RemoteGatewayController: NSObject {
         var mayDefer = timerPoll
         repeat {
             needsLiveStateRepublish = false
+            publicationPass &+= 1
             await publishLiveStateChangesPass(bypassRunningCheck: bypassRunningCheck, timerPoll: mayDefer)
             mayDefer = false
+            if generation == irohGeneration, detachedChangeDuringPublication {
+                settleDetachedChange()
+            }
         } while generation == irohGeneration && needsLiveStateRepublish
             && (bypassRunningCheck || isRunning) && !Task.isCancelled
     }
@@ -811,9 +890,13 @@ final class RemoteGatewayController: NSObject {
         let current = await snapshot()
         guard generation == irohGeneration, !Task.isCancelled else { return }
         availabilityController.update(snapshot: current)
+        // Building the snapshot suspends. Reuse its sleep decision only if the inputs
+        // it was keyed by still held when it finished.
+        let settledInputs = inputs.flatMap { $0 == idlePollInputs() ? $0 : nil }
         guard let previous = lastPublishedSnapshot else {
             lastPublishedSnapshot = current
-            lastIdleInputs = inputs
+            committedPass = publicationPass
+            lastIdleInputs = settledInputs
             deferredIdleRefresh = false
             return
         }
@@ -931,7 +1014,8 @@ final class RemoteGatewayController: NSObject {
 
         guard generation == irohGeneration, !Task.isCancelled else { return }
         lastPublishedSnapshot = current
-        lastIdleInputs = inputs
+        committedPass = publicationPass
+        lastIdleInputs = settledInputs
         deferredIdleRefresh = false
     }
 
@@ -1022,7 +1106,21 @@ final class RemoteGatewayController: NSObject {
             guard let self, !Task.isCancelled else { return }
             detachedObservationPublishTask = nil
             guard isRunning, irohGeneration == generation else { return }
-            await publishLiveStateChanges()
+            await publishDetachedObservation()
+        }
+    }
+
+    /// Streaming output notifies continuously. With no phone connected, leave the
+    /// sleep decision to the timer tick instead of rebuilding for every notification.
+    private func publishDetachedObservation(bypassRunningCheck: Bool = false) async {
+        guard mayDeferIdlePoll, lastPublishedSnapshot != nil else {
+            await publishLiveStateChanges(bypassRunningCheck: bypassRunningCheck)
+            return
+        }
+        if liveStatePublisherGeneration == irohGeneration {
+            detachedChangeDuringPublication = true
+        } else {
+            deferredIdleRefresh = true
         }
     }
 
@@ -1096,6 +1194,10 @@ final class RemoteGatewayController: NSObject {
 
         func test_publishLiveStateChanges(timerPoll: Bool = false) async {
             await publishLiveStateChanges(bypassRunningCheck: true, timerPoll: timerPoll)
+        }
+
+        func test_publishDetachedObservation() async {
+            await publishDetachedObservation(bypassRunningCheck: true)
         }
 
         @discardableResult
