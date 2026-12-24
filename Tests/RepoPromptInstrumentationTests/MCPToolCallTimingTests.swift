@@ -33,6 +33,14 @@ final class MCPToolCallTimingTests: XCTestCase {
 
     private struct Failure: Error {}
 
+    /// The back-deployed TaskLocal.withValue path must bind a single reference (#1039).
+    func testTimingTaskLocalStoresOneOptionalClassReference() {
+        func checkReference(_ local: TaskLocal<(some AnyObject & Sendable)?>) {
+            XCTAssertEqual(MemoryLayout.size(ofValue: local.get()), MemoryLayout<UnsafeRawPointer>.size)
+        }
+        checkReference(MCPToolCallTiming.$current)
+    }
+
     func testStagesAreExclusiveAndSumToTotalWhenOneIsSkipped() throws {
         let harness = Harness()
         let timing = harness.timing()
