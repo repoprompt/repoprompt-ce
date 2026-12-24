@@ -3428,7 +3428,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             try await prepareNewChatReprompt(agent: agent, workspace: workspace, target: target, approved: prompt)
         }
         var selectionHistory: [UUID?] = []
-        let selections = window.promptManager.$activeComposeTabID.sink { selectionHistory.append($0) }
+        let selections = window.promptManager.activeComposeTabIDChanges.sink { selectionHistory.append($0) }
         defer { selections.cancel() }
         let saveGate = AutoWakeCatalogAuthorityGate()
         let originalSaver = host.scope.persistence.saver

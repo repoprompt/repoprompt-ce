@@ -44,7 +44,7 @@ extension AgentModelCatalog.TaskLabelKind {
 /// - Settings equivalent: /RepoPrompt/Views/Settings/AgentModelsSettingsView.swift
 /// - Role defaults:       /RepoPrompt/Services/MCP/Agent/MCPAgentRoleDefaultsService.swift
 struct AgentModelsPopoverView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     /// Not `@ObservedObject` — this popover only reads the derived
     /// `agentModeAvailabilityContext` when building role-default menus. Treating
     /// it as plain state avoids invalidating the popover on unrelated API

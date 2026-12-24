@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -231,6 +232,76 @@ final class ReviewPromptUpgradeTests: XCTestCase {
             XCTAssertTrue(joinFinished)
             XCTAssertTrue(backend.calls.isEmpty, "Closing at the boundary must prevent credential loading and downstream discovery.")
             XCTAssertFalse(api.test_hasFinishedInitialStoredDataLoad)
+        }
+
+        func testPromptViewModelIsolatesPropertyObservationAndTracksPackagingSettings() {
+            final class Counter: @unchecked Sendable {
+                var count = 0
+            }
+
+            let tempDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: tempDirectory) }
+            let settingsStore = GlobalSettingsStore(
+                fileStore: GlobalSettingsFileStore(fileURL: tempDirectory.appendingPathComponent("settings.json"))
+            )
+            let backend = TestSecureStorageBackend()
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: backend))
+            let queries = AIQueriesService(keyManager: keys)
+            let api = APISettingsViewModel(aiQueriesService: queries, keyManager: keys, loadStoredDataOnInit: false)
+            defer { api.prepareForWindowClose() }
+            let prompt = PromptViewModel(
+                fileManager: WorkspaceFilesViewModel(),
+                aiQueriesService: queries,
+                apiSettingsViewModel: api,
+                windowID: -9496,
+                settingsManager: WindowSettingsManager(windowID: -9496, store: settingsStore),
+                refreshAvailableModelsOnInit: false
+            )
+
+            let tabHits = Counter()
+            withObservationTracking {
+                _ = prompt.activeComposeTabID
+            } onChange: {
+                tabHits.count += 1
+            }
+            let packagingHits = Counter()
+            withObservationTracking {
+                _ = prompt.duplicateUserInstructionsAtTop
+            } onChange: {
+                packagingHits.count += 1
+            }
+            prompt.promptText = "Hello"
+            XCTAssertEqual(tabHits.count, 0)
+            XCTAssertEqual(packagingHits.count, 0)
+
+            var observedTabs: [UUID?] = []
+            let subscription = prompt.activeComposeTabIDChanges.sink { observedTabs.append($0) }
+            defer { subscription.cancel() }
+            let nextTabID = UUID()
+            prompt.setActiveComposeTabID(nextTabID)
+            XCTAssertEqual(tabHits.count, 1)
+            XCTAssertEqual(observedTabs, [nil, nextTabID])
+
+            let promptTextHits = Counter()
+            withObservationTracking {
+                _ = prompt.promptText
+            } onChange: {
+                promptTextHits.count += 1
+            }
+            prompt.duplicateUserInstructionsAtTop.toggle()
+            XCTAssertEqual(packagingHits.count, 1)
+            XCTAssertEqual(promptTextHits.count, 0)
+
+            let originalSpellCheck = prompt.spellCheckInstructions
+            defer { prompt.spellCheckInstructions = originalSpellCheck }
+            let spellCheckHits = Counter()
+            withObservationTracking {
+                _ = prompt.spellCheckInstructions
+            } onChange: {
+                spellCheckHits.count += 1
+            }
+            prompt.spellCheckInstructions.toggle()
+            XCTAssertEqual(spellCheckHits.count, 1)
         }
 
         @MainActor

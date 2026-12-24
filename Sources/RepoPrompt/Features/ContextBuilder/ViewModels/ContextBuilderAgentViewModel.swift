@@ -797,7 +797,7 @@ final class ContextBuilderAgentViewModel {
         }
 
         // Observe tab changes from promptManager (single source of truth)
-        promptManager.$activeComposeTabID
+        promptManager.activeComposeTabIDChanges
             .removeDuplicates()
             .sink { [weak self] tabID in
                 self?.onTabChanged(tabID)

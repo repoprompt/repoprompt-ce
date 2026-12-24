@@ -248,7 +248,7 @@ extension AgentModeViewModel {
 
     private var availableModelChanges: AnyPublisher<Void, Never> {
         guard let promptManager else { return Empty().eraseToAnyPublisher() }
-        let models = promptManager.$availableModels.map { _ in () }.eraseToAnyPublisher()
+        let models = promptManager.availableModelsChanges.map { _ in () }.eraseToAnyPublisher()
         guard let api = promptManager.apiSettingsViewModel else { return models }
         // Key validation can fail without publishing a new model list.
         let readiness = Publishers.MergeMany([

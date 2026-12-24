@@ -5,7 +5,7 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct ModelPresetsSheet: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     var presetsManager = ModelPresetsManager.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -319,7 +319,7 @@ struct ModelPresetRow: View {
 // MARK: - ModelPresetEditView
 
 struct ModelPresetEditView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     let preset: ModelPreset?
     let onSave: (ModelPreset) -> Void
 
@@ -648,7 +648,7 @@ struct ChatPresetSelectorButton: View {
     @Binding var selection: UUID?
     let mode: ChatPresetMode
     let chatPresetManager: ChatPresetManager
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     @State private var showPresetPicker = false
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 

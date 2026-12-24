@@ -281,7 +281,7 @@ struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
             .onChange(of: browseModel.isActive) { _, isActive in
                 previewCoordinator.reconcileVisibleRows(isActive ? [] : previewVisibleRows)
             }
-            .onReceive(exportContext.promptManager.$codeMapsGloballyDisabled) { disabled in
+            .onChange(of: exportContext.promptManager.codeMapsGloballyDisabled, initial: true) { _, disabled in
                 browseModel.setCodeMapsGloballyDisabled(disabled)
             }
             .onChange(of: fileRows.count) { _, _ in adjustActiveSubtab() }

@@ -6,7 +6,7 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
-    @ObservedObject var promptManager: PromptViewModel
+    @Bindable var promptManager: PromptViewModel
     let modelCoordinator: AgentSelectedFilesModelCoordinator
     let exportContext: AgentContextExportViewContext
     let renderSnapshot: AgentContextExportRenderSnapshot

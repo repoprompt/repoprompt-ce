@@ -4,7 +4,7 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct ModelPresetsSettingsView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     var presetsManager = ModelPresetsManager.shared
 
     @State private var showingAddPreset = false

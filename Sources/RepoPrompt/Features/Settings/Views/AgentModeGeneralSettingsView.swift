@@ -67,7 +67,7 @@ enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
 /// - CLI Providers:     /RepoPrompt/Views/Settings/CLIProvidersSettingsView.swift
 /// - Plan:              /docs/plans/settings-ui-agent-mode-progressive-disclosure-plan-2026-04-17.md
 struct AgentModeGeneralSettingsView: View {
-    @ObservedObject var promptVM: PromptViewModel
+    let promptVM: PromptViewModel
     @ObservedObject var apiSettingsVM: APISettingsViewModel
     var workspaceID: UUID?
     var onNavigate: ((SettingsTab) -> Void)?
