@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// A single conversation entry
@@ -281,5 +282,33 @@ package struct AIMessage {
         }
         flushWorkspaceContext()
         return blocks
+    }
+
+    /// Stable, privacy-safe cache routing key (<= 64 chars) derived from the cacheable prompt
+    /// prefix (`systemPrompt` + cacheable workspace context / git diff blocks).
+    ///
+    /// Returns `nil` when the cacheable prefix is below 2048 UTF-8 bytes (well under OpenAI's
+    /// 1024-token prompt caching threshold) so small test/ping prompts omit `prompt_cache_key`.
+    package func promptCacheKey() -> String? {
+        var hasher = SHA256()
+        var totalBytes = 0
+        let separator = Data([0x1F])
+
+        if !systemPrompt.isEmpty {
+            let bytes = Data(systemPrompt.utf8)
+            hasher.update(data: bytes)
+            hasher.update(data: separator)
+            totalBytes += bytes.count
+        }
+        for block in buildCacheableTailBlocks() where block.isCacheBreakpoint && !block.text.isEmpty {
+            let bytes = Data(block.text.utf8)
+            hasher.update(data: bytes)
+            hasher.update(data: separator)
+            totalBytes += bytes.count
+        }
+        guard totalBytes >= 2048 else { return nil }
+        let digest = hasher.finalize()
+        let hexPrefix = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return "rpce-v1-" + hexPrefix
     }
 }

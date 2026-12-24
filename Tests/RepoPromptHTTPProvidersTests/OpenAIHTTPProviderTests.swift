@@ -229,6 +229,69 @@ final class OpenAIMessageEncodingTests: XCTestCase {
 }
 
 final class OpenAIHTTPExecutionTests: XCTestCase {
+    func testOpenAIResponsesEmitsStablePromptCacheKeyAcrossModesAndTurnsAndSkipsNonOpenAIHosts() throws {
+        let host = HTTPTestHost()
+        let openAIProvider = OpenAIProvider(host: host)
+        let nonOpenAIURL = try XCTUnwrap(URL(string: "https://generativelanguage.googleapis.com"))
+        let nonOpenAIProvider = OpenAIProvider(host: host, baseURL: nonOpenAIURL)
+
+        // Small prompt below threshold omits prompt_cache_key.
+        let tiny = AIMessage(systemPrompt: "system", userMessage: "Say hello")
+        let tinyJSON = try json(openAIProvider.buildForegroundResponseParameters(tiny, model: .gpt41, maxTokens: 16, stream: false))
+        XCTAssertNil(tinyJSON["prompt_cache_key"])
+
+        // Large cacheable workspace context emits a stable key across Plan/Review modes and multi-turn follow-ups.
+        let largeBody = String(repeating: "func compute(_ value: Int) -> Int { value + 1 }\n", count: 80)
+        let planTurn1 = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Plan mode instructions"],
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\n\(largeBody)\n```"],
+            conversationMessages: [.init(role: .user, content: "Make a plan")],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+        let reviewTurn2 = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Review mode instructions"],
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\n\(largeBody)\n```"],
+            conversationMessages: [
+                .init(role: .user, content: "Make a plan"),
+                .init(role: .assistant, content: "Here is the plan"),
+                .init(role: .user, content: "Now review it")
+            ],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+        let differentWorkspace = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Plan mode instructions"],
+            fileTree: "Sources/Other.swift",
+            fileBlocks: ["File: Sources/Other.swift\n```swift\n\(largeBody)// changed\n```"],
+            conversationMessages: [.init(role: .user, content: "Make a plan")],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+
+        let planFG = try json(openAIProvider.buildForegroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64, stream: true))
+        let reviewFG = try json(openAIProvider.buildForegroundResponseParameters(reviewTurn2, model: .gpt41, maxTokens: 64, stream: true))
+        let planBG = try json(openAIProvider.buildBackgroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64))
+        let otherFG = try json(openAIProvider.buildForegroundResponseParameters(differentWorkspace, model: .gpt41, maxTokens: 64, stream: true))
+        let nonOpenAIFG = try json(nonOpenAIProvider.buildForegroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64, stream: true))
+
+        let planKey = try XCTUnwrap(planFG["prompt_cache_key"] as? String)
+        XCTAssertTrue(planKey.hasPrefix("rpce-v1-"))
+        XCTAssertLessThanOrEqual(planKey.count, 64)
+        XCTAssertEqual(reviewFG["prompt_cache_key"] as? String, planKey)
+        XCTAssertEqual(planBG["prompt_cache_key"] as? String, planKey)
+        XCTAssertNotEqual(otherFG["prompt_cache_key"] as? String, planKey)
+        XCTAssertNil(nonOpenAIFG["prompt_cache_key"])
+    }
+
     func testResponseBuildersReadCurrentHostAtEachExistingPolicySite() throws {
         let host = HTTPTestHost()
         let provider = OpenAIProvider(host: host)

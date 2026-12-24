@@ -263,11 +263,36 @@ package class AnthropicProvider: AIProvider {
                 do {
                     // Track current thinking content
                     var currentThinking = ""
-                    // Track token counts
+                    // Track token counts across message_start, message_delta, and message_stop.
+                    // Anthropic sends input + cache usage on message_start and output usage on
+                    // message_delta; never overwrite previously captured input/cache counts with nil.
+                    var uncachedInputTokens: Int? = nil
+                    var cacheCreationTokens: Int? = nil
+                    var cacheReadTokens: Int? = nil
                     var promptTokens: Int? = nil
                     var completionTokens: Int? = nil
                     var observedStopReason: String?
                     var didObserveMessageStop = false
+
+                    func mergeUsage(_ usage: MessageResponse.Usage?) {
+                        guard let usage else { return }
+                        if let input = usage.inputTokens {
+                            uncachedInputTokens = input
+                        }
+                        if let created = usage.cacheCreationInputTokens {
+                            cacheCreationTokens = created
+                        }
+                        if let read = usage.cacheReadInputTokens {
+                            cacheReadTokens = read
+                        }
+                        if uncachedInputTokens != nil || cacheCreationTokens != nil || cacheReadTokens != nil {
+                            promptTokens = (uncachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) + (cacheReadTokens ?? 0)
+                        }
+                        let output = usage.outputTokens + (usage.thinkingTokens ?? 0)
+                        if output > 0 || completionTokens == nil {
+                            completionTokens = output
+                        }
+                    }
 
                     for try await result in stream {
                         var reasoning: String? = nil
@@ -275,6 +300,9 @@ package class AnthropicProvider: AIProvider {
 
                         // Handle different stream events
                         switch result.streamEvent {
+                        case .messageStart:
+                            mergeUsage(result.message?.usage)
+
                         case .contentBlockStart:
                             // Check if this is a thinking block starting
                             if let contentBlock = result.contentBlock, contentBlock.type == "thinking" {
@@ -305,22 +333,12 @@ package class AnthropicProvider: AIProvider {
                             {
                                 observedStopReason = stopReason
                             }
-                            if let usage = result.usage {
-                                promptTokens = usage.inputTokens
-                                completionTokens = usage.outputTokens + (usage.thinkingTokens ?? 0)
-                            }
+                            mergeUsage(result.usage)
 
                         case .messageStop:
                             didObserveMessageStop = true
                             shouldYieldEvent = false
-                            // Extract token usage from the end of stream
-                            if let usage = result.usage {
-                                promptTokens = usage.inputTokens
-                                // Combine outputTokens and thinkingTokens for completion tokens
-                                let outputTokens = usage.outputTokens
-                                let thinkingTokens = usage.thinkingTokens ?? 0
-                                completionTokens = outputTokens + thinkingTokens
-                            }
+                            mergeUsage(result.usage)
 
                         default:
                             break
@@ -332,7 +350,10 @@ package class AnthropicProvider: AIProvider {
                             text: result.contentBlock?.text ?? result.delta?.text,
                             reasoning: reasoning,
                             promptTokens: promptTokens,
-                            completionTokens: completionTokens
+                            completionTokens: completionTokens,
+                            cacheReadTokens: cacheReadTokens,
+                            cacheCreationTokens: cacheCreationTokens,
+                            contextUsedTokens: promptTokens
                         )
 
                         if shouldYieldEvent {
@@ -351,7 +372,10 @@ package class AnthropicProvider: AIProvider {
                             reasoning: nil,
                             promptTokens: promptTokens,
                             completionTokens: completionTokens,
-                            stopReason: stopReason
+                            cacheReadTokens: cacheReadTokens,
+                            cacheCreationTokens: cacheCreationTokens,
+                            stopReason: stopReason,
+                            contextUsedTokens: promptTokens
                         ))
                     }
 
@@ -459,8 +483,16 @@ package class AnthropicProvider: AIProvider {
             }
         }.joined()
 
-        // Extract token counts from the response
-        let promptTokens = response.usage.inputTokens
+        // Extract token counts from the response (Anthropic reports uncached input,
+        // cache creation, and cache read tokens separately).
+        let uncachedInputTokens = response.usage.inputTokens
+        let cacheCreationTokens = response.usage.cacheCreationInputTokens
+        let cacheReadTokens = response.usage.cacheReadInputTokens
+        let promptTokens: Int? = if uncachedInputTokens != nil || cacheCreationTokens != nil || cacheReadTokens != nil {
+            (uncachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) + (cacheReadTokens ?? 0)
+        } else {
+            nil
+        }
         // Combine outputTokens and thinkingTokens for completion tokens
         let outputTokens = response.usage.outputTokens
         let thinkingTokens = response.usage.thinkingTokens ?? 0
@@ -475,6 +507,8 @@ package class AnthropicProvider: AIProvider {
             text: text,
             promptTokens: promptTokens,
             completionTokens: completionTokens,
+            cacheReadTokens: cacheReadTokens,
+            cacheCreationTokens: cacheCreationTokens,
             completionOutcome: completionOutcome
         )
     }

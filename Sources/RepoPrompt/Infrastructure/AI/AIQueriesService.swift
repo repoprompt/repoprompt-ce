@@ -21,6 +21,8 @@ struct PartialBuffer {
     // Token & cost tracking
     var promptTokens: Int?
     var completionTokens: Int?
+    var cacheReadTokens: Int?
+    var cacheCreationTokens: Int?
     var cost: Double? // NEW: track cost
 }
 
@@ -111,6 +113,8 @@ actor TaskManager {
         isReasoning: Bool = false,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil // NEW parameter
     ) -> Bool {
         guard var buffer = partialBuffers[id] else { return false }
@@ -126,6 +130,8 @@ actor TaskManager {
         // Keep the latest non-nil token counts and cost
         if let p = promptTokens { buffer.promptTokens = p }
         if let c = completionTokens { buffer.completionTokens = c }
+        if let cr = cacheReadTokens { buffer.cacheReadTokens = cr }
+        if let cc = cacheCreationTokens { buffer.cacheCreationTokens = cc }
         if let costValue = cost { buffer.cost = costValue } // NEW
 
         let now = Date()
@@ -149,11 +155,13 @@ actor TaskManager {
         let combinedReasoning = buffer.reasoningChunks.joined()
 
         // Include cost in token info if available
-        let hasTokenInfo = buffer.promptTokens != nil || buffer.completionTokens != nil || buffer.cost != nil
+        let hasTokenInfo = buffer.promptTokens != nil || buffer.completionTokens != nil || buffer.cacheReadTokens != nil || buffer.cacheCreationTokens != nil || buffer.cost != nil
         let tokenInfo: ChatTokenInfo? = hasTokenInfo
             ? ChatTokenInfo(
                 promptTokens: buffer.promptTokens,
                 completionTokens: buffer.completionTokens,
+                cacheReadTokens: buffer.cacheReadTokens,
+                cacheCreationTokens: buffer.cacheCreationTokens,
                 cost: buffer.cost // NEW
             )
             : nil
@@ -165,6 +173,8 @@ actor TaskManager {
         buffer.reasoningCharCount = 0
         buffer.promptTokens = nil
         buffer.completionTokens = nil
+        buffer.cacheReadTokens = nil
+        buffer.cacheCreationTokens = nil
         buffer.cost = nil // NEW reset cost
         buffer.lastFlushTime = Date()
 
@@ -415,6 +425,8 @@ public class AIQueriesService {
                                 isReasoning: false,
                                 promptTokens: result.promptTokens,
                                 completionTokens: result.completionTokens,
+                                cacheReadTokens: result.cacheReadTokens,
+                                cacheCreationTokens: result.cacheCreationTokens,
                                 cost: result.cost
                             )
                             shouldYield = shouldYield || yieldText
@@ -429,6 +441,8 @@ public class AIQueriesService {
                                 isReasoning: true,
                                 promptTokens: result.promptTokens,
                                 completionTokens: result.completionTokens,
+                                cacheReadTokens: result.cacheReadTokens,
+                                cacheCreationTokens: result.cacheCreationTokens,
                                 cost: result.cost
                             )
                             shouldYield = shouldYield || yieldReasoning
@@ -445,9 +459,11 @@ public class AIQueriesService {
                         let chunkTokenInfo = ChatTokenInfo(
                             promptTokens: result.promptTokens,
                             completionTokens: result.completionTokens,
+                            cacheReadTokens: result.cacheReadTokens,
+                            cacheCreationTokens: result.cacheCreationTokens,
                             cost: result.cost
                         )
-                        if result.promptTokens != nil || result.completionTokens != nil || result.cost != nil {
+                        if result.promptTokens != nil || result.completionTokens != nil || result.cacheReadTokens != nil || result.cacheCreationTokens != nil || result.cost != nil {
                             lastTokenInfo = chunkTokenInfo
                         }
 

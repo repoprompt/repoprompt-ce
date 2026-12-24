@@ -178,6 +178,19 @@ package class OpenAIProvider: AIProvider {
         host.usesResponsesAPI(for: model)
     }
 
+    /// OpenAI Responses `prompt_cache_key` improves prefix-cache shard affinity across follow-up
+    /// turns and mode switches; only emit for OpenAI-hosted endpoints (never subclass endpoints
+    /// such as Gemini/Grok/DeepSeek).
+    private func resolvedPromptCacheKey(for aiMessage: RepoPromptDomainRuntime.AIMessage) -> String? {
+        guard isOpenAIHostedEndpoint else { return nil }
+        return aiMessage.promptCacheKey()
+    }
+
+    private var isOpenAIHostedEndpoint: Bool {
+        guard let hostName = cachedBaseURL?.host?.lowercased() else { return true }
+        return hostName == "api.openai.com" || hostName.hasSuffix(".openai.com")
+    }
+
     func buildForegroundResponseParameters(
         _ aiMessage: RepoPromptDomainRuntime.AIMessage,
         model: AIModel,
@@ -193,6 +206,10 @@ package class OpenAIProvider: AIProvider {
 
         if !aiMessage.systemPrompt.isEmpty {
             parameters.instructions = aiMessage.systemPrompt
+        }
+
+        if let cacheKey = resolvedPromptCacheKey(for: aiMessage) {
+            parameters.promptCacheKey = cacheKey
         }
 
         if !shouldOmitMaxOutputTokens(for: model) {
@@ -320,9 +337,9 @@ package class OpenAIProvider: AIProvider {
                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: result.text, reasoning: nil, promptTokens: nil, completionTokens: result.completionTokens))
                 switch result.completionOutcome {
                 case .completed:
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens))
                 case let .incomplete(reason):
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, stopReason: reason))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, stopReason: reason))
                 }
                 continuation.finish()
             }
@@ -423,6 +440,7 @@ package class OpenAIProvider: AIProvider {
                 do {
                     var promptTokens: Int? = nil
                     var completionTokens: Int? = nil
+                    var cacheReadTokens: Int? = nil
                     var observedCompletionOutcome: RepoPromptDomainRuntime.AIProviderCompletionOutcome?
                     var diagnostics = ProviderStreamEndDiagnosticsRecorder(startedAt: startedAt)
                     var events = ProviderSSEEventState()
@@ -467,12 +485,15 @@ package class OpenAIProvider: AIProvider {
                         if let usage = result.usage {
                             promptTokens = usage.promptTokens
                             completionTokens = usage.completionTokens
+                            if let cached = usage.promptTokensDetails?.cachedTokens {
+                                cacheReadTokens = cached
+                            }
                         }
 
                         if !content.isEmpty || !reasoning.isEmpty {
                             diagnostics.noteContent()
                             continuation.yield(
-                                RepoPromptDomainRuntime.AIStreamResult(type: "content", text: content, reasoning: reasoning, promptTokens: promptTokens, completionTokens: completionTokens)
+                                RepoPromptDomainRuntime.AIStreamResult(type: "content", text: content, reasoning: reasoning, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens)
                             )
                         }
                         if let completionOutcome = openAIChatCompletionOutcome(finishReason) {
@@ -485,9 +506,9 @@ package class OpenAIProvider: AIProvider {
                     }
                     switch observedCompletionOutcome {
                     case .completed:
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens))
+                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens))
                     case let .incomplete(reason):
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, stopReason: reason))
+                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens, stopReason: reason))
                     case nil:
                         // No outcome is invented; callers keep their own completion policy.
                         if !Task.isCancelled {
@@ -552,16 +573,19 @@ package class OpenAIProvider: AIProvider {
 
             var promptTokens: Int? = nil
             var completionTokens: Int? = nil
+            var cacheReadTokens: Int? = nil
 
             if let usage = response.usage {
                 promptTokens = usage.inputTokens
                 completionTokens = usage.outputTokens
+                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
             }
 
             return RepoPromptDomainRuntime.AICompletionResult(
                 text: responseText,
                 promptTokens: promptTokens,
                 completionTokens: completionTokens,
+                cacheReadTokens: cacheReadTokens,
                 completionOutcome: completionOutcome
             )
 
@@ -666,6 +690,7 @@ package class OpenAIProvider: AIProvider {
         // Extract token usage if available
         let promptTokens = response.usage?.promptTokens
         let completionTokens = response.usage?.completionTokens
+        let cacheReadTokens = response.usage?.promptTokensDetails?.cachedTokens
 
         let choice = response.choices?.first
         let content = choice?.message?.content ?? ""
@@ -677,6 +702,7 @@ package class OpenAIProvider: AIProvider {
             text: content,
             promptTokens: promptTokens,
             completionTokens: completionTokens,
+            cacheReadTokens: cacheReadTokens,
             completionOutcome: completionOutcome
         )
     }
@@ -717,6 +743,7 @@ package class OpenAIProvider: AIProvider {
                 do {
                     var promptTokens: Int?
                     var completionTokens: Int?
+                    var cacheReadTokens: Int?
                     var observedCompletionOutcome: RepoPromptDomainRuntime.AIProviderCompletionOutcome?
                     var activityThrottle = ProviderTransportActivityThrottle()
 
@@ -754,6 +781,7 @@ package class OpenAIProvider: AIProvider {
                             if let usage = completed.response.usage {
                                 promptTokens = usage.inputTokens
                                 completionTokens = usage.outputTokens
+                                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
                             }
                         case let .responseFailed(failed):
                             let message = failed.response.error?.message ?? "Responses API returned a failure."
@@ -781,6 +809,7 @@ package class OpenAIProvider: AIProvider {
                                 reasoning: nil,
                                 promptTokens: promptTokens,
                                 completionTokens: completionTokens,
+                                cacheReadTokens: cacheReadTokens,
                                 cost: nil
                             )
                         )
@@ -791,6 +820,7 @@ package class OpenAIProvider: AIProvider {
                                 text: nil,
                                 promptTokens: promptTokens,
                                 completionTokens: completionTokens,
+                                cacheReadTokens: cacheReadTokens,
                                 stopReason: reason
                             )
                         )
@@ -820,6 +850,10 @@ package class OpenAIProvider: AIProvider {
 
         if !aiMessage.systemPrompt.isEmpty {
             parameters.instructions = aiMessage.systemPrompt
+        }
+
+        if let cacheKey = resolvedPromptCacheKey(for: aiMessage) {
+            parameters.promptCacheKey = cacheKey
         }
 
         // Don't pass max_output_tokens for Pro models — the API rejects it.
@@ -1087,6 +1121,7 @@ extension OpenAIProvider: ResponsesJobProvider {
                                     reasoning: nil,
                                     promptTokens: response.usage?.inputTokens,
                                     completionTokens: response.usage?.outputTokens,
+                                    cacheReadTokens: response.usage?.inputTokensDetails?.cachedTokens,
                                     cost: nil,
                                     stopReason: didComplete ? nil : response.incompleteDetails?.reason ?? "unknown"
                                 )

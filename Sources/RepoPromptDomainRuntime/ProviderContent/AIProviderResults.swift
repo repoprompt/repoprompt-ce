@@ -133,6 +133,8 @@ package struct AIStreamResult {
     package let reasoning: String? // optional reasoning content
     package let promptTokens: Int? // token usage
     package let completionTokens: Int? // token usage
+    package let cacheReadTokens: Int?
+    package let cacheCreationTokens: Int?
     package let cost: Double?
 
     // Tool-specific metadata (for type: "tool_call" or "tool_result")
@@ -170,6 +172,8 @@ package struct AIStreamResult {
         reasoning: String? = nil,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil,
         toolName: String? = nil,
         toolArgs: String? = nil,
@@ -193,6 +197,8 @@ package struct AIStreamResult {
         self.reasoning = reasoning
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
         self.toolName = toolName
         self.toolArgs = toolArgs
@@ -222,6 +228,8 @@ package struct AICompletionResult {
     package let text: String
     package let promptTokens: Int?
     package let completionTokens: Int?
+    package let cacheReadTokens: Int?
+    package let cacheCreationTokens: Int?
     package let cost: Double?
     package let completionOutcome: AIProviderCompletionOutcome
 
@@ -229,12 +237,16 @@ package struct AICompletionResult {
         text: String,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil,
         completionOutcome: AIProviderCompletionOutcome = .completed
     ) {
         self.text = text
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
         self.completionOutcome = completionOutcome
     }
@@ -244,15 +256,21 @@ package struct AICompletionResult {
 public struct ChatTokenInfo: Codable, Equatable, Sendable {
     public let promptTokens: Int?
     public let completionTokens: Int?
+    public let cacheReadTokens: Int?
+    public let cacheCreationTokens: Int?
     public let cost: Double?
 
     public init(
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil
     ) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
     }
 }
