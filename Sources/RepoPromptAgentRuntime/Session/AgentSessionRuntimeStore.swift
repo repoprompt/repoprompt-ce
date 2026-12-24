@@ -951,16 +951,22 @@ package final class AgentSessionRuntimeStore {
                     }
                 }
             }
+            var changedTabs: [UUID] = []
             for (tabID, session) in previous where sessions[tabID] !== session {
+                if sessions[tabID] == nil { changedTabs.append(tabID) }
                 store.refreshBindingObservation(for: session)
                 updateLiveSessionBindingIndex(tabID: tabID)
             }
             for (tabID, session) in sessions where previous[tabID] !== session {
+                changedTabs.append(tabID)
                 store.refreshBindingObservation(for: session)
                 updateLiveSessionBindingIndex(tabID: tabID)
             }
             presentation.refreshDetachedState()
             noteSettlementChanged()
+            for tabID in changedTabs {
+                observation.membershipDidChange(for: tabID)
+            }
         }
 
         fileprivate func holdsSlot(session: AgentTabSession, incarnationID: UUID, binding: AgentPersistentSessionBindingIdentity?) -> Bool {

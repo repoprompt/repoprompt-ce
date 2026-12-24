@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -6,6 +7,7 @@ import RepoPromptDomainRuntime
 /// Owns resume-recovery staging and ordinary handoff consumption. Workspace context is supplied
 /// as a value by the host; neither a presentation nor its lifetime is delivery authority.
 @MainActor
+@Observable
 final class AgentSessionHandoffRuntime {
     enum RecoveryResult {
         case unchanged, staged(AgentPendingHandoffState), refused
@@ -128,7 +130,7 @@ final class AgentSessionHandoffRuntime {
         }
     }
 
-    private var summaryBySessionID: [UUID: SummaryGeneration] = [:]
+    @ObservationIgnored private var summaryBySessionID: [UUID: SummaryGeneration] = [:]
 
     struct ProviderSwitchSummaryContext: Equatable {
         let interviewPreference: Bool
@@ -334,7 +336,7 @@ final class AgentSessionHandoffRuntime {
         return generation
     }
 
-    weak var scope: AgentSessionRuntimeStore.Scope?
+    @ObservationIgnored weak var scope: AgentSessionRuntimeStore.Scope?
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
