@@ -813,6 +813,9 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             )
         }
 
+        let timing = MCPToolCallTiming.current
+        timing?.begin(.fileSearchReply)
+        defer { timing?.end(.fileSearchReply) }
         let dtoBuildState = EditFlowPerf.begin(EditFlowPerf.Stage.Search.dtoBuild, dtoBuildDimensions())
         var dtoBuildOutcome = "completed"
         var dtoBuildLimitHit = false
@@ -889,6 +892,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 )
             }
             endDTOBuildIfNeeded()
+            timing?.end(.fileSearchReply)
             EditFlowPerf.lifecycleEvent(
                 EditFlowPerf.Lifecycle.Search.providerDTOReady,
                 EditFlowPerf.Dimensions(
@@ -1012,6 +1016,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             )
         }
         endDTOBuildIfNeeded()
+        timing?.end(.fileSearchReply)
         var physicalPathsByLogicalPath: [String: Set<String>] = [:]
         for (logicalMatch, physicalMatch) in zip(
             includedContentMatches,
@@ -1042,8 +1047,10 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             EditFlowPerf.Dimensions(searchMode: mode.rawValue, contextLines: contextLines)
         ) {
             if !authority.isRunlessOneShotHint {
-                try await sideEffects.submitAndWait(fingerprint: "file_search_auto_selection") { [select = authority.selectSearch] in
-                    try await select(mode, contextLines, reply, autoSelectionResolvedPhysicalPaths)
+                try await MCPToolCallTiming.measure(.fileSearchAutoSelection) {
+                    try await sideEffects.submitAndWait(fingerprint: "file_search_auto_selection") { [select = authority.selectSearch] in
+                        try await select(mode, contextLines, reply, autoSelectionResolvedPhysicalPaths)
+                    }
                 }
             }
         }

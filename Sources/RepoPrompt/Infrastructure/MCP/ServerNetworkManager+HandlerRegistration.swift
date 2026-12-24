@@ -269,7 +269,7 @@ extension ServerNetworkManager {
                 )
             }
 
-            return await handleCallTool(params, connectionID: connectionID)
+            return await MCPToolCallTiming.withCall(loggingEveryCall: MCPToolExecutionTracer.successTracingEnabled) { await self.handleCallTool(params, connectionID: connectionID) }
         }
     }
 

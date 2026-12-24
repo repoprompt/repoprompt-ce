@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 
 @MainActor
 enum AgentExternalMCPRunStarter {
@@ -43,15 +44,21 @@ enum AgentExternalMCPRunStarter {
             }
         }
         try actions.requireAuthority()
-        try await actions.configure()
-        try await actions.prepareRequestBinding()
+        try await MCPToolCallTiming.measure(.agentRunStartConfigure) {
+            try await actions.configure()
+            try await actions.prepareRequestBinding()
+        }
         try Task.checkCancellation()
         try requirePendingStart()
         if let expiry, expiry.expiredBeforeActivation { throw expiry.timeoutError }
-        try await actions.commitConfiguration()
+        try await MCPToolCallTiming.measure(.agentRunStartCommit) {
+            try await actions.commitConfiguration()
+        }
         try Task.checkCancellation()
         try requirePendingStart()
-        let delivery = try await actions.dispatch(requirePendingStart)
+        let delivery = try await MCPToolCallTiming.measure(.agentRunStartDispatch) {
+            try await actions.dispatch(requirePendingStart)
+        }
         return await .init(snapshot: actions.snapshot(), delivery: delivery)
     }
 

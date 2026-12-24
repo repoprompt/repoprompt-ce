@@ -265,10 +265,10 @@ extension ServerNetworkManager {
                 for: responseDeliveryRequestToken
             )
         }
-        let evidenceOperationIdentity = MCPToolAdmissionPolicy.operationIdentity(
-            forCanonicalToolName: toolName,
-            arguments: cleanedArguments
-        )
+        let evidenceOperationIdentity = MCPToolAdmissionPolicy.operationIdentity(forCanonicalToolName: toolName, arguments: cleanedArguments)
+        MCPToolCallTiming.current?.identify(.init(
+            tool: evidenceOperationIdentity.canonicalTool, operation: evidenceOperationIdentity.normalizedOperation, connectionID: connectionID, invocationID: invocationID
+        ))
         defer {
             MCPToolConcurrencyEvidenceRecorder.shared.recordCallCompleted(
                 classKey: evidenceClass,

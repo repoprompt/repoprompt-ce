@@ -399,7 +399,7 @@ struct AgentRunMCPToolService {
         if request.detached || !result.running || request.timeoutSeconds <= 0 {
             return result.value
         }
-        return try await awaitStartedRun(result)
+        return try await MCPToolCallTiming.measure(.agentRunStartedWait) { try await awaitStartedRun(result) }
     }
 
     func waitForStartedRun(_ request: StartRequest, result: StartResult, read: RunReadAccess) async throws -> Value {
@@ -554,18 +554,17 @@ struct AgentRunMCPToolService {
 
         let startSelection: AgentRunStartSelection
         do {
-            startSelection = try await Self.resolveStartSelection(
-                requestedModelID: normalizedString(args["model_id"]),
-                hasExplicitModelParameters: args["model_parameters"] != nil,
-                resolvedTabID: resolvedTabID,
-                message: message,
-                workspaceID: workspace.id,
-                availability: { targetWindow.apiSettingsViewModel.agentModeAvailabilityContext },
-                usageBalancingEnabled: { agentModeVM.modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled }
-            ) { task, baseline, allowUsageBalance in
-                try await agentModeVM.routeSubagentTargetIfEnabled(
-                    task: task, surface: .general, baseline: baseline, allowUsageBalance: allowUsageBalance
-                )
+            startSelection = try await MCPToolCallTiming.measure(.agentRunStartSelection) {
+                try await Self.resolveStartSelection(
+                    requestedModelID: normalizedString(args["model_id"]), hasExplicitModelParameters: args["model_parameters"] != nil,
+                    resolvedTabID: resolvedTabID, message: message, workspaceID: workspace.id,
+                    availability: { targetWindow.apiSettingsViewModel.agentModeAvailabilityContext },
+                    usageBalancingEnabled: { agentModeVM.modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled }
+                ) { task, baseline, allowUsageBalance in
+                    try await agentModeVM.routeSubagentTargetIfEnabled(
+                        task: task, surface: .general, baseline: baseline, allowUsageBalance: allowUsageBalance
+                    )
+                }
             }
         } catch {
             throw MCPError.invalidParams(error.localizedDescription)
@@ -634,17 +633,17 @@ struct AgentRunMCPToolService {
             )
         defer { DelegationSpawnAdmission.finish(spawnAdmission) }
         try requireWorkflow(selection.taskLabelKind)
-        let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
-            tabID: resolvedTabID,
-            sessionID: nil,
-            createIfNeeded: true,
-            sessionName: sessionName,
-            parentSessionID: spawnParentSessionID,
-            inheritWorktreeBindings: usesRoutedParentSource
-                ? false
-                : worktreeStartRequest.inheritsParentWorktreeBindings(for: resolvedTabID == nil ? .newSession : .existingSession),
-            expectedWorkspaceID: workspace.id
-        )
+        let target = try await MCPToolCallTiming.measure(.agentRunStartTarget) {
+            try await agentModeVM.mcpResolveOrCreateSessionTarget(
+                tabID: resolvedTabID, sessionID: nil, createIfNeeded: true,
+                sessionName: sessionName,
+                parentSessionID: spawnParentSessionID,
+                inheritWorktreeBindings: usesRoutedParentSource
+                    ? false
+                    : worktreeStartRequest.inheritsParentWorktreeBindings(for: resolvedTabID == nil ? .newSession : .existingSession),
+                expectedWorkspaceID: workspace.id
+            )
+        }
         guard let targetSessionID = target.sessionID else {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw MCPError.internalError("agent_run.start target did not resolve a session ID.")
@@ -870,9 +869,9 @@ struct AgentRunMCPToolService {
             runParameterWorkspacePath = try agentModeVM.session(for: target.tabID, createIfNeeded: false)
                 .flatMap { try agentModeVM.effectiveWorkspacePath(for: $0) }
                 ?? workspace.repoPaths.first
-            modelParameterSelections = try await startSelection.resolveParameters(
-                args["model_parameters"], workspacePath: runParameterWorkspacePath
-            )
+            modelParameterSelections = try await MCPToolCallTiming.measure(.agentRunStartParameters) {
+                try await startSelection.resolveParameters(args["model_parameters"], workspacePath: runParameterWorkspacePath)
+            }
         } catch {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw error

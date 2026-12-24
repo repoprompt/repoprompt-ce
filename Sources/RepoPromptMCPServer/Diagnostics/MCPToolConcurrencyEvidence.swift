@@ -217,6 +217,7 @@ package final class MCPToolConcurrencyEvidenceRecorder: @unchecked Sendable {
     // MARK: Lane (per-connection limiter) admission
 
     package func recordLaneWaitBegan(classKey: MCPToolConcurrencyEvidenceClass) {
+        MCPToolCallTiming.current?.enter(.laneWait)
         withClassState(classKey) { state in
             state.laneWaiting += 1
             state.laneWaitingHighWater = max(state.laneWaitingHighWater, state.laneWaiting)
@@ -228,6 +229,7 @@ package final class MCPToolConcurrencyEvidenceRecorder: @unchecked Sendable {
         operationIdentity: MCPDomainToolOperationIdentity? = nil,
         waitMilliseconds: Double
     ) {
+        MCPToolCallTiming.current?.enter(.routing)
         lock.lock()
         classStates[classKey, default: ClassState()].laneWaiting = max(
             0,
@@ -251,12 +253,14 @@ package final class MCPToolConcurrencyEvidenceRecorder: @unchecked Sendable {
     }
 
     package func recordLanePermitReleased(classKey: MCPToolConcurrencyEvidenceClass) {
+        MCPToolCallTiming.current?.enter(.publish)
         withClassState(classKey) { state in
             state.laneHeld = max(0, state.laneHeld - 1)
         }
     }
 
     package func recordLaneWaitAbandoned(classKey: MCPToolConcurrencyEvidenceClass) {
+        MCPToolCallTiming.current?.enter(.publish)
         withClassState(classKey) { state in
             state.laneWaiting = max(0, state.laneWaiting - 1)
             state.laneWaitAbandonedCount += 1

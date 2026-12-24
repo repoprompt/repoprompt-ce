@@ -58,7 +58,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
         self.codeStructureSettlementRegistry = codeStructureSettlementRegistry
         self.executionWatchdogEnvironment = executionWatchdogEnvironment
         self.executionSink = executionSink
-        self.handlerPhaseRecorder = handlerPhaseRecorder
+        self.handlerPhaseRecorder = MCPToolCallTiming.current?.observing(handlerPhaseRecorder) ?? handlerPhaseRecorder
         self.executionTraceOrigin = executionTraceOrigin
         self.evidenceOperationIdentity = evidenceOperationIdentity
         self.observerRunIDForCallbacksFinal = observerRunIDForCallbacksFinal
@@ -71,6 +71,8 @@ package struct MCPToolExecutionSupervisor: Sendable {
         _ operation: @escaping @Sendable (PromptExportProviderEntryBridge?, ToolInvocationContext) async throws -> Value,
         invocationContext: ToolInvocationContext
     ) async throws -> Value {
+        MCPToolCallTiming.current?.enter(.provider)
+        defer { MCPToolCallTiming.current?.enter(.publish) }
         try await fence.validate(invocationContext.dispatchAuthorization)
         guard let contract = selectedExecutionContract else {
             throw MCPToolExecutionDispatchError.missingContract(toolName: toolName)
