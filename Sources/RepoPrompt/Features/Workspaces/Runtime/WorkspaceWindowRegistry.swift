@@ -93,10 +93,7 @@ final class WorkspaceWindowRegistryState {
             _ = revision
             return registry?.startupRestorePolicy ?? .workspaceChooser
         }
-        set {
-            registry?.startupRestorePolicy = newValue
-            revision &+= 1
-        }
+        set { registry?.startupRestorePolicy = newValue }
     }
 
     var autoRestoreWorkspacesEnabled: Bool {
@@ -104,10 +101,7 @@ final class WorkspaceWindowRegistryState {
             _ = revision
             return registry?.autoRestoreWorkspacesEnabled ?? false
         }
-        set {
-            registry?.autoRestoreWorkspacesEnabled = newValue
-            revision &+= 1
-        }
+        set { registry?.autoRestoreWorkspacesEnabled = newValue }
     }
 
     var activeWorkspaceIDs: Set<UUID> {

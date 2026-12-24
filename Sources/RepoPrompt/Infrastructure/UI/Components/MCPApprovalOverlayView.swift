@@ -20,7 +20,7 @@ struct MCPApprovalOverlayView: View {
     let clientID: String
     let generation: UInt64
     let executablePath: String?
-    @ObservedObject var windowStatesManager: WindowStatesManager
+    let windowStatesManager: WindowStatesManager
 
     private var alwaysAllow: Bool {
         windowStatesManager.mcpApprovalSessionOnlyGeneration != generation

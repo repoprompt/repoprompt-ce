@@ -16,6 +16,7 @@ import RepoPromptShared
 import Combine
 import Foundation
 import KeyboardShortcuts
+import Observation
 import os
 import RepoPromptDomainRuntime
 import SwiftUI
@@ -279,7 +280,8 @@ actor WindowSessionDiskWriter {
 /// Manages all the open WindowState objects, letting you easily
 /// find the "latest" one or broadcast to all windows if needed.
 @MainActor
-class WindowStatesManager: ObservableObject {
+@Observable
+final class WindowStatesManager {
     private final class WeakWindowState {
         weak var value: WindowState?
 
@@ -299,7 +301,7 @@ class WindowStatesManager: ObservableObject {
     /// One gateway per application window catalog. Truly lazy backing keeps Remote
     /// Keychain and ServiceManagement work out of cold launch, ordinary tests, and
     /// shutdown paths whenever Remote is disabled.
-    private var _remoteGatewayController: RemoteGatewayController?
+    @ObservationIgnored private var _remoteGatewayController: RemoteGatewayController?
     var remoteGatewayController: RemoteGatewayController {
         if let existing = _remoteGatewayController {
             return existing
@@ -330,7 +332,7 @@ class WindowStatesManager: ObservableObject {
     /// Flag indicating the app is terminating. When true, observation-triggering
     /// operations should be skipped to prevent EXC_BAD_ACCESS crashes during shutdown.
     /// This is checked by views and view models before triggering updates.
-    private(set) var isTerminating = false
+    @ObservationIgnored private(set) var isTerminating = false
 
     /// Prevent accidental secondary instances
     let agentRuntimeStore: AgentSessionRuntimeStore
@@ -400,13 +402,11 @@ class WindowStatesManager: ObservableObject {
         }
     }
 
-    // ──────────────────────────────────────────────────────────────
-    // Existing stored properties follow (unchanged)
-    // ──────────────────────────────────────────────────────────────
-
     nonisolated let routingSnapshotStore: WindowRoutingSnapshotStore
+    @ObservationIgnored private let allWindowsSubject = CurrentValueSubject<[WindowState], Never>([])
+    @ObservationIgnored private let registryChangesSubject = PassthroughSubject<Void, Never>()
     /// Only selected peer transcripts subscribe. Each resolver uses the carrier index for its own session.
-    lazy var sessionCarrierChanges: AnyPublisher<Void, Never> = $allWindows.map { windows in
+    @ObservationIgnored lazy var sessionCarrierChanges: AnyPublisher<Void, Never> = allWindowsSubject.map { windows in
         Publishers.MergeMany(windows.map { window in
             window.workspaceManager.$workspaces.dropFirst().map { _ in () }
         }).prepend(())
@@ -417,22 +417,24 @@ class WindowStatesManager: ObservableObject {
     .eraseToAnyPublisher()
 
     /// All active windows in the order they were created
-    @Published var allWindows: [WindowState] = [] {
+    var allWindows: [WindowState] = [] {
         didSet {
             routingSnapshotStore.update(windows: allWindows)
             modelRoutingWindowIndexes = Dictionary(
                 allWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }
             )
+            allWindowsSubject.send(allWindows)
+            registryChangesSubject.send()
             scheduleMCPApprovalHostUpdate()
         }
     }
 
-    @Published private(set) var mcpApprovalHostWindowID: Int?
-    private var mcpApprovalHostUpdateScheduled = false
+    private(set) var mcpApprovalHostWindowID: Int?
+    @ObservationIgnored private var mcpApprovalHostUpdateScheduled = false
     // The same request can outlive its overlay. Carry only the opt-out to its next host.
-    @Published private(set) var mcpApprovalSessionOnlyGeneration: UInt64?
-    private var lastAnnouncedMCPApprovalGeneration: UInt64 = 0
+    private(set) var mcpApprovalSessionOnlyGeneration: UInt64?
+    @ObservationIgnored private var lastAnnouncedMCPApprovalGeneration: UInt64 = 0
 
     func setMCPApprovalAlwaysAllow(_ alwaysAllow: Bool, generation: UInt64) {
         if alwaysAllow {
@@ -499,13 +501,13 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// Owns cross-window session-link routing, observation, lane management, and prepared saved hosts.
-    private(set) lazy var sessionLinkHost = AppAgentSessionLinkHost(
+    @ObservationIgnored private(set) lazy var sessionLinkHost = AppAgentSessionLinkHost(
         windowManager: self,
         agentRuntimeStore: agentRuntimeStore,
         workspaceActivityCoordinator: workspaceActivityCoordinator
     )
 
-    private var modelRoutingWindowIndexes: [Int: Int] = [:]
+    @ObservationIgnored private var modelRoutingWindowIndexes: [Int: Int] = [:]
 
     /// Read-only exact lookup for configuration-only routing. Never falls back to discovery.
     func modelRoutingWindow(withID id: Int) -> WindowState? {
@@ -538,12 +540,11 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// Any incoming URLs that arrived before a window was ready
-    @Published var pendingURLs: [URL] = []
-    @Published var startupRestorePolicy: WindowStartupRestorePolicy = .workspaceChooser {
+    var pendingURLs: [URL] = []
+    var startupRestorePolicy: WindowStartupRestorePolicy = .workspaceChooser {
         didSet {
             guard !isSyncingRestorePreference else { return }
             isSyncingRestorePreference = true
-            defer { isSyncingRestorePreference = false }
             let enabled = startupRestorePolicy.restoresSavedWindows
             if autoRestoreWorkspacesEnabled != enabled {
                 autoRestoreWorkspacesEnabled = enabled
@@ -552,14 +553,17 @@ class WindowStatesManager: ObservableObject {
                 UserDefaults.standard.set(startupRestorePolicy.rawValue, forKey: WindowStatesManager.startupRestorePolicyDefaultsKey)
                 UserDefaults.standard.set(enabled, forKey: WindowStatesManager.autoRestoreDefaultsKey)
             }
+            isSyncingRestorePreference = false
+            if startupRestorePolicy != oldValue {
+                registryChangesSubject.send()
+            }
         }
     }
 
-    @Published var autoRestoreWorkspacesEnabled: Bool = false {
+    var autoRestoreWorkspacesEnabled: Bool = false {
         didSet {
             guard !isSyncingRestorePreference else { return }
             isSyncingRestorePreference = true
-            defer { isSyncingRestorePreference = false }
             let nextPolicy: WindowStartupRestorePolicy = if autoRestoreWorkspacesEnabled {
                 startupRestorePolicy == .lastActiveWindow ? .lastActiveWindow : .allSavedWindows
             } else {
@@ -572,14 +576,17 @@ class WindowStatesManager: ObservableObject {
                 UserDefaults.standard.set(nextPolicy.rawValue, forKey: WindowStatesManager.startupRestorePolicyDefaultsKey)
                 UserDefaults.standard.set(autoRestoreWorkspacesEnabled, forKey: WindowStatesManager.autoRestoreDefaultsKey)
             }
+            isSyncingRestorePreference = false
+            if autoRestoreWorkspacesEnabled != oldValue {
+                registryChangesSubject.send()
+            }
         }
     }
 
-    private var isSyncingRestorePreference = false
-
-    /// We keep references to the focus-change cancellables (if we needed direct Combine usage),
-    /// but in this example we rely on a callback approach from each WindowState.
-    private var focusCancellables = Set<AnyCancellable>()
+    // Synchronize the two representations before publishing. A synchronous
+    // registry subscriber may initiate its own independent preference change.
+    @ObservationIgnored private var isSyncingRestorePreference = false
+    @ObservationIgnored private var focusCancellables = Set<AnyCancellable>()
 
     private static let autoRestoreDefaultsKey = "autoRestoreWorkspacesEnabled_v2"
     private static let startupRestorePolicyDefaultsKey = "startupRestorePolicy_v1"
@@ -605,22 +612,22 @@ class WindowStatesManager: ObservableObject {
 
     /// Monotonically-increasing "next instance number" per workspace ID.
     /// This value only ever increases within the app lifetime; we do not reuse numbers.
-    private var nextInstanceNumberByWorkspace: [UUID: Int] = [:]
+    @ObservationIgnored private var nextInstanceNumberByWorkspace: [UUID: Int] = [:]
 
     /// Current assigned instance number per window ID.
     /// Tuple stores the workspace ID and the assigned instance number for that window.
-    private var assignedInstanceByWindowID: [Int: (workspaceID: UUID, number: Int)] = [:]
+    @ObservationIgnored private var assignedInstanceByWindowID: [Int: (workspaceID: UUID, number: Int)] = [:]
 
     /// Remembers a window's previously assigned number per workspace
     /// to support reclaiming the same number when it returns.
-    private var windowWorkspaceNumberHistory: [Int: [UUID: Int]] = [:]
+    @ObservationIgnored private var windowWorkspaceNumberHistory: [Int: [UUID: Int]] = [:]
 
     /// Saved numbers not yet reserved by a specific restored window.
-    private var restoredInstanceNumbersByWorkspace: [UUID: [Int]] = [:]
+    @ObservationIgnored private var restoredInstanceNumbersByWorkspace: [UUID: [Int]] = [:]
 
     /// An exact saved workspace and number belongs to its receiving window, even while a
     /// different window finishes activation first.
-    private var restoredInstanceClaimsByWindowID: [Int: WorkspaceInstanceAssignment] = [:]
+    @ObservationIgnored private var restoredInstanceClaimsByWindowID: [Int: WorkspaceInstanceAssignment] = [:]
 
     let workspaceNavigation = WorkspaceWindowNavigation()
 
@@ -635,7 +642,7 @@ class WindowStatesManager: ObservableObject {
         let continuation: CheckedContinuation<WindowState, Error>
     }
 
-    private var windowOpenWaiters: [WindowOpenWaiter] = []
+    @ObservationIgnored private var windowOpenWaiters: [WindowOpenWaiter] = []
 
     private let windowSessionWriter: WindowSessionDiskWriter
     private let restoreCoordinator: WindowRestoreCoordinator
@@ -644,30 +651,30 @@ class WindowStatesManager: ObservableObject {
     private let customDiscardPendingIntent: ((MainWindowOpenIntent) -> Void)?
     private let customIsOpenerAvailable: (() -> Bool)?
     private let openMainWindowTimeout: Duration
-    private var placementPlanner = WindowRestorePlacementPlanner()
-    private var suppressSessionWritesForRun = false
-    private(set) var lastUserFocusedWindowID: Int?
-    private var lastUserFocusedAtByWindowID: [Int: Date] = [:]
-    private var keyboardShortcutsUpdateScheduled = false
+    @ObservationIgnored private var placementPlanner = WindowRestorePlacementPlanner()
+    @ObservationIgnored private var suppressSessionWritesForRun = false
+    @ObservationIgnored private(set) var lastUserFocusedWindowID: Int?
+    @ObservationIgnored private var lastUserFocusedAtByWindowID: [Int: Date] = [:]
+    @ObservationIgnored private var keyboardShortcutsUpdateScheduled = false
     #if DEBUG
-        private var legacyTestUnclaimedRestoreEntries: [WindowSessionEntry]?
+        @ObservationIgnored private var legacyTestUnclaimedRestoreEntries: [WindowSessionEntry]?
     #endif
-    private var explicitlyClosingWindowIDs: Set<Int> = []
+    @ObservationIgnored private var explicitlyClosingWindowIDs: Set<Int> = []
     /// A closing window may leave `allWindows` before app termination starts. Weak retention
     /// lets termination join any still-live teardown without extending the window's lifetime.
-    private var closingWindowReferences: [WeakWindowState] = []
+    @ObservationIgnored private var closingWindowReferences: [WeakWindowState] = []
     // AppKit can unregister and release windows before the asynchronous termination task starts.
     // Capture participants at the synchronous termination fence so their process owners survive
     // until Context Builder and Agent Mode teardown have both joined.
-    private var terminationWindowSnapshot: [WindowState] = []
-    private var hasLoadedRestoreSession = false
+    @ObservationIgnored private var terminationWindowSnapshot: [WindowState] = []
+    @ObservationIgnored private var hasLoadedRestoreSession = false
     private struct WorkspaceLinkRestoreWaiter {
         let workspaceID: UUID
         let openedWindowID: Int?
         let continuation: CheckedContinuation<Void, Never>
     }
 
-    private var workspaceLinkRestoreWaiters: [UUID: WorkspaceLinkRestoreWaiter] = [:]
+    @ObservationIgnored private var workspaceLinkRestoreWaiters: [UUID: WorkspaceLinkRestoreWaiter] = [:]
 
     var isLoadingWindowRestoreSnapshot: Bool {
         restoreCoordinator.isLoadingSnapshot
@@ -754,8 +761,8 @@ class WindowStatesManager: ObservableObject {
     /// the expected window topology was actually observed, so a saved session that is nowhere to be
     /// found is genuinely gone. "Leftovers abandoned" means windows never came back, and absence
     /// proves nothing — an oversight intent in that state must survive rather than be deleted.
-    private(set) var agentSessionOversightRestoreTopologyState: AgentSessionOversightRestoreTopologyState = .pending
-    private var didBootstrapAgentSessionOversightIntentStore = false
+    @ObservationIgnored private(set) var agentSessionOversightRestoreTopologyState: AgentSessionOversightRestoreTopologyState = .pending
+    @ObservationIgnored private var didBootstrapAgentSessionOversightIntentStore = false
 
     /// Installs the durable oversight store for this launch.
     ///
@@ -1211,8 +1218,7 @@ class WindowStatesManager: ObservableObject {
         // If we have pending URLs that arrived *before* any windows,
         // route them through the app router so scoped routes are parsed before
         // choosing a target window. Drain once and preserve ordering.
-        // Only drain when non-empty: assigning the @Published array publishes objectWillChange even
-        // for an empty removeAll, which would invalidate every manager observer a second time.
+        // Skip empty removeAll so Observation does not notify pendingURLs readers.
         let urlsToRoute = pendingURLs
         if !urlsToRoute.isEmpty {
             pendingURLs.removeAll()
@@ -1889,7 +1895,7 @@ extension WindowStatesManager: WorkspaceWindowRegistry {
     }
 
     var registryWillChange: AnyPublisher<Void, Never> {
-        objectWillChange.eraseToAnyPublisher()
+        registryChangesSubject.eraseToAnyPublisher()
     }
 }
 

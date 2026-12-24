@@ -88,7 +88,6 @@ struct MainWindowRoot: View {
                 await AppDeepLinkRouter.shared.routeLoadedAgentSession(sessionID: sessionID)
             }
             .environment(versionManager)
-            .environmentObject(WindowStatesManager.shared)
             .toolbarRole(.automatic)
             .frame(minWidth: 948, idealWidth: 1080, minHeight: 600)
             .environment(\.font, fontScale.preset.font)
