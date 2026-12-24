@@ -410,7 +410,9 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 )
                 try Task.checkCancellation()
                 try await authority.validate()
-                return try Value(reply)
+                let result = try Value(reply)
+                MCPToolCallTiming.current?.completeCodeStructureQuery()
+                return result
             }
         }
     }

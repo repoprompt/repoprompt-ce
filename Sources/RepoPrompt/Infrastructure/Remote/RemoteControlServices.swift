@@ -652,8 +652,7 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                     tabID: entry.tabID,
                     liveByTabID: liveByTabID
                 )
-                let runState = live.map { Self.mapRunState($0.runState) }
-                    ?? Self.mapPersistedRunState(entry.lastRunStateRaw)
+                let runState = Self.indexedRunState(for: entry, live: live)
                 let transcriptRevision: UInt64? = if let live {
                     {
                         let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: live)
@@ -721,7 +720,7 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                     worktreeSummary: entry.worktreeBindingSummaries.isEmpty ? nil : "Worktree configured",
                     mergeAttention: entry.activeWorktreeMergeSummaries.isEmpty ? nil : "Merge review available",
                     failureSummary: runState == .failed ? "Agent run failed" : nil,
-                    lastUpdatedAt: max(entry.savedAt, live?.activeAgentRunStartedAt ?? .distantPast),
+                    lastUpdatedAt: Self.indexedUpdateTime(for: entry, live: live),
                     isLive: live != nil,
                     workflowID: live?.originWorkflowID ?? entry.originWorkflowID,
                     runStartedAt: live?.lastRunStartedAt ?? entry.lastRunStartedAt,
@@ -795,6 +794,14 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
             records[sessionID] = record
         }
         return Array(records.values)
+    }
+
+    static func indexedRunState(for entry: AgentSessionIndexEntry, live: AgentModeViewModel.TabSession?) -> RemoteRunState {
+        live.map { mapRunState($0.runState) } ?? mapPersistedRunState(entry.lastRunStateRaw)
+    }
+
+    static func indexedUpdateTime(for entry: AgentSessionIndexEntry, live: AgentModeViewModel.TabSession?) -> Date {
+        max(entry.savedAt, live?.activeAgentRunStartedAt ?? .distantPast)
     }
 
     static func matchingLiveSession(

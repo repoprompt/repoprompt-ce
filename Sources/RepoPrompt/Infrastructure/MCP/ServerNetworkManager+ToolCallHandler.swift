@@ -22,6 +22,17 @@ import SwiftUI
 
 private let log = mcpConnectionManagerLog
 
+private extension MCPToolCallTiming {
+    /// Derive labels from the same catalog identity the admission counters use.
+    static func identifyOperation(_ toolName: String, arguments: [String: Value], connectionID: UUID, invocationID: UUID) -> MCPToolOperationIdentity {
+        let identity = MCPToolAdmissionPolicy.operationIdentity(forCanonicalToolName: toolName, arguments: arguments)
+        current?.identify(.init(
+            tool: identity.canonicalTool, operation: identity.normalizedOperation, connectionID: connectionID, invocationID: invocationID
+        ))
+        return identity
+    }
+}
+
 extension ServerNetworkManager {
     /// A refused request may never produce a tool card. Enqueue its veto on the current
     /// attempt's mailbox before any suspension can replace that run's observers.
@@ -208,6 +219,7 @@ extension ServerNetworkManager {
         // A self patch has no selector or nested args syntax. The generic normalizer
         // would otherwise strip extras before the strict tool body could reject them.
         if toolName == MCPWindowToolName.selfConfigureWake, AgentSelfMCPToolService.parseWakePatch(transportAnnotatedArguments) == nil {
+            _ = MCPToolCallTiming.identifyOperation(toolName, arguments: [:], connectionID: connectionID, invocationID: invocationID)
             return Self.toolErrorResult(rawJSON: false, message: AgentSelfMCPToolService.invalidWakePatchDetail)
         }
         // Normalize arguments using shared module
@@ -229,6 +241,9 @@ extension ServerNetworkManager {
         let extractedWorkingDirs = normalized.workingDirs
         let extractedRawJSON = normalized.rawJSON
         let cleanedArguments = normalized.payload
+        let evidenceOperationIdentity = MCPToolCallTiming.identifyOperation(
+            toolName, arguments: cleanedArguments, connectionID: connectionID, invocationID: invocationID
+        )
         let capturedRawJSON = extractedRawJSON
         let preparation = MCPToolCallPreparation(toolName: toolName, invocationID: invocationID, normalized: normalized)
         let isPromptExport = preparation.isPromptExport
@@ -265,10 +280,6 @@ extension ServerNetworkManager {
                 for: responseDeliveryRequestToken
             )
         }
-        let evidenceOperationIdentity = MCPToolAdmissionPolicy.operationIdentity(forCanonicalToolName: toolName, arguments: cleanedArguments)
-        MCPToolCallTiming.current?.identify(.init(
-            tool: evidenceOperationIdentity.canonicalTool, operation: evidenceOperationIdentity.normalizedOperation, connectionID: connectionID, invocationID: invocationID
-        ))
         defer {
             MCPToolConcurrencyEvidenceRecorder.shared.recordCallCompleted(
                 classKey: evidenceClass,

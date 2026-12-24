@@ -1092,6 +1092,33 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertFalse(reopened.allowsWorkspaceVoiceDataSharing(deviceID: second.deviceID))
     }
 
+    func testSyncingPeerDoesNotWaitForStreamingToEndBeforeReading() async throws {
+        let defaultsName = "RemoteGatewaySyncing.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let gateway = RemoteGatewayController(pairingManager: makeManager(clock: TestClock(Date())), defaults: defaults)
+        defer { gateway.stop() }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        await gateway.test_publishDetachedObservation()
+        var diagnostics = RemoteIrohGatewayDiagnostics()
+        diagnostics.peers["phone"] = .init(readiness: .syncing, path: .relay, lastSyncedActivityAt: nil)
+        gateway.test_setIrohDiagnostics(diagnostics)
+        gateway.test_beforeLiveSnapshot = { [unowned gateway] in
+            // Bound the notification sequence so a regression fails instead of hanging the test.
+            if gateway.test_snapshotBuildCount < 8 { await gateway.test_publishDetachedObservation() }
+        }
+        let ready = await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertTrue(ready)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+
+        gateway.test_beforeLiveSnapshot = nil
+        let next = await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertTrue(next)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 3)
+        await gateway.test_publishDetachedObservation()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 4, "A visible peer still receives live updates")
+    }
+
     func testFirstPeerJoinsBaselineInProgressAndStopRejectsWaitingPeer() async throws {
         let suiteName = "RemoteIrohSecurityTests.baseline.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -1785,6 +1812,35 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(3), runState: .completed, in: second.agentModeViewModel)
         await gateway.test_publishLiveStateChanges(timerPoll: true)
         XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+    }
+
+    func testIdlePollChecksCapturedRunStateWhenTheOriginalOwnerWinsAgainBeforeCommit() async throws {
+        let first = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(first) }
+        let second = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(second) }
+        let sessionID = UUID()
+        let tabID = UUID()
+        let now = Date()
+        indexSession(sessionID, tabID: tabID, savedAt: now, runState: .running, in: first.agentModeViewModel)
+        indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(1), runState: .completed, in: second.agentModeViewModel)
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+        gateway.test_beforeLiveSnapshot = { [unowned self] in
+            indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(2), runState: .running, in: first.agentModeViewModel)
+        }
+        gateway.test_afterLiveSnapshot = { [unowned self] in
+            indexSession(sessionID, tabID: tabID, savedAt: now.addingTimeInterval(3), runState: .completed, in: second.agentModeViewModel)
+        }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        gateway.test_beforeLiveSnapshot = nil
+        gateway.test_afterLiveSnapshot = nil
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2, "Only a matching snapshot can be reused")
     }
 
     private func installIndexedSession(

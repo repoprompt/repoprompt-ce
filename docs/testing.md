@@ -145,7 +145,7 @@ Managed settings can override the probe. Zero invocations are inconclusive witho
 
 ## MCP tool-call timing
 
-Every `tools/call` that takes at least one second emits one `event=mcpToolCall.timing`
+Each production `tools/call` that takes at least one second emits one `event=mcpToolCall.timing`
 line through the `MCPToolCallTiming` OSLog category, in release builds too. To log every
 call, enable execution tracing:
 `defaults write <bundle-id> enableMCPToolExecutionTrace -bool YES`. Read the lines with:
@@ -172,7 +172,8 @@ fields, and most phases other tools report to the watchdog, are sections of `pro
 formatting and publication belong to `publish`. Provider time that no section covers is
 unattributed, not free. `agent_run.started_wait` is time spent waiting for the child after it
 started; exclude it when judging start latency. `unfinished=` names a section that started and
-never completed.
+never completed. Each `get_code_structure` interval ends at the next checkpoint or a successful
+return. Timing these checkpoints leaves the watchdog reports unchanged.
 
 Durations are elapsed time, not CPU time, and executor contention can inflate any stage.
 Response encoding and the socket write happen after the handler returns and are not covered;

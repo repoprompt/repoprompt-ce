@@ -31,6 +31,46 @@ import XCTest
             try await assertCreatedFileUsesLatestBoundSelection(toolName: MCPWindowToolName.applyEdits)
         }
 
+        func testEarlyRejectionsHaveCatalogTimingWithoutReachingTheProvider() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                do {
+                    let endpoint = try fixture.endpointA()
+                    let connectionID = endpoint.connectionID
+                    let reports = LockedTimingReports()
+                    MCPToolCallTiming.setTestSink { report in
+                        if report.identity.connectionID == connectionID { reports.append(report) }
+                    }
+                    defer { MCPToolCallTiming.setTestSink(nil) }
+                    let marker = UUID().uuidString
+                    let wake = try await endpoint.callTool(name: MCPWindowToolName.selfConfigureWake, arguments: ["unexpected": marker])
+                    XCTAssertTrue(wake.rawJSON.contains(AgentSelfMCPToolService.invalidWakePatchDetail))
+                    let invalid = try await endpoint.callTool(
+                        name: MCPWindowToolName.prompt,
+                        arguments: [
+                            "op": "export", "operation_id": marker, "_rawJSON": true,
+                            MCPTimeoutPolicy.promptExportReservedEnvelopeArgumentKey: "malformed"
+                        ]
+                    )
+                    XCTAssertTrue(invalid.rawJSON.contains("tool_execution_invalid_envelope"))
+                    let calls = reports.snapshot()
+                    XCTAssertEqual(calls.map(\.identity.tool), [MCPWindowToolName.selfConfigureWake, MCPWindowToolName.prompt])
+                    XCTAssertEqual(calls.last?.identity.operation, "export")
+                    for call in calls {
+                        XCTAssertFalse(call.logMessage.contains(marker))
+                        XCTAssertEqual(call.stageMilliseconds[MCPToolCallTiming.Stage.provider.rawValue], 0)
+                    }
+                    await fixture.cleanup()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    await fixture.cleanup()
+                    throw error
+                }
+            }
+        }
+
         func testFileSearchTimingAttributesProviderSectionsWithoutLoggingArguments() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(

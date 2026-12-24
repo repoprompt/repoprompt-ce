@@ -142,6 +142,8 @@ package final class MCPToolCallTiming: @unchecked Sendable {
     private var stageDurations = Array(repeating: Duration.zero, count: Stage.allCases.count)
     private var sectionOrder: [String] = []
     private var sectionStates: [String: SectionState] = [:]
+    private var openSections: [String] = []
+    private var codeStructureCheckpoint: String?
     private var finished = false
 
     package init(
@@ -190,7 +192,7 @@ package final class MCPToolCallTiming: @unchecked Sendable {
                     guard let state = sectionStates[name], state.count > 0 else { return nil }
                     return SectionReport(name: name, milliseconds: state.duration.mcpMilliseconds, count: state.count)
                 },
-                unfinishedSection: sectionOrder.last { sectionStates[$0]?.startedAt != nil }
+                unfinishedSection: openSections.last
             )
         }
         guard let completed else { return }
@@ -237,21 +239,45 @@ package final class MCPToolCallTiming: @unchecked Sendable {
         end(name: section.rawValue)
     }
 
-    private func begin(name: String) {
+    private func begin(name: String, isCheckpoint: Bool = false) {
         lock.withLock {
             guard !finished else { return }
+            let instant = now()
+            if isCheckpoint {
+                if let previous = codeStructureCheckpoint { close(previous, at: instant) }
+                codeStructureCheckpoint = name
+            }
             if sectionStates[name] == nil { sectionOrder.append(name) }
-            sectionStates[name, default: SectionState()].startedAt = now()
+            guard sectionStates[name]?.startedAt == nil else { return }
+            openSections.append(name)
+            sectionStates[name, default: SectionState()].startedAt = instant
         }
     }
 
     private func end(name: String) {
         lock.withLock {
-            guard !finished, let startedAt = sectionStates[name]?.startedAt else { return }
-            sectionStates[name]?.duration += max(.zero, now() - startedAt)
-            sectionStates[name]?.count += 1
-            sectionStates[name]?.startedAt = nil
+            guard !finished else { return }
+            close(name, at: now())
         }
+    }
+
+    /// The code structure query reports each stage only on entry. A successful
+    /// result ends the last interval. An abort leaves its name visible.
+    package func completeCodeStructureQuery() {
+        lock.withLock {
+            guard !finished, let name = codeStructureCheckpoint else { return }
+            close(name, at: now())
+        }
+    }
+
+    /// Requires the timing lock. This never writes to the watchdog recorder.
+    private func close(_ name: String, at instant: Duration) {
+        guard let startedAt = sectionStates[name]?.startedAt else { return }
+        sectionStates[name]?.duration += max(.zero, instant - startedAt)
+        sectionStates[name]?.count += 1
+        sectionStates[name]?.startedAt = nil
+        openSections.removeAll { $0 == name }
+        if codeStructureCheckpoint == name { codeStructureCheckpoint = nil }
     }
 
     /// Observes phase reports on their way to `recorder`, which stays the watchdog's source.
@@ -277,7 +303,15 @@ package final class MCPToolCallTiming: @unchecked Sendable {
             transition: MCPToolExecutionHandlerPhaseTransition
         ) async -> MCPToolExecutionHandlerPhaseSnapshot {
             switch transition {
-            case .started: timing.begin(name: phase.rawValue)
+            case .started:
+                switch phase {
+                case .getCodeStructureSeedResolution, .getCodeStructureGraphSnapshot, .getCodeStructureGraphTraversal,
+                     .getCodeStructureGraphRevalidation, .getCodeStructureRenderDemand, .getCodeStructureFreeze,
+                     .getCodeStructureRender, .getCodeStructureAssembly:
+                    timing.begin(name: phase.rawValue, isCheckpoint: true)
+                default:
+                    timing.begin(name: phase.rawValue)
+                }
             case .completed: timing.end(name: phase.rawValue)
             }
             return await recorder.report(phase, transition: transition)

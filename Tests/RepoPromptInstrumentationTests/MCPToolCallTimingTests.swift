@@ -8,10 +8,21 @@ final class MCPToolCallTimingTests: XCTestCase {
         private var time = Duration.zero
         private var emitted: [MCPToolCallTiming.Report] = []
 
-        var reports: [MCPToolCallTiming.Report] { lock.withLock { emitted } }
-        func now() -> Duration { lock.withLock { time } }
-        func advance(_ milliseconds: Int) { lock.withLock { time += .milliseconds(milliseconds) } }
-        func emit(_ report: MCPToolCallTiming.Report) { lock.withLock { emitted.append(report) } }
+        var reports: [MCPToolCallTiming.Report] {
+            lock.withLock { emitted }
+        }
+
+        func now() -> Duration {
+            lock.withLock { time }
+        }
+
+        func advance(_ milliseconds: Int) {
+            lock.withLock { time += .milliseconds(milliseconds) }
+        }
+
+        func emit(_ report: MCPToolCallTiming.Report) {
+            lock.withLock { emitted.append(report) }
+        }
 
         func timing(threshold: Duration = .zero) -> MCPToolCallTiming {
             let timing = MCPToolCallTiming(threshold: threshold, now: { self.now() }, emit: { self.emit($0) })
@@ -90,6 +101,43 @@ final class MCPToolCallTimingTests: XCTestCase {
             .init(name: "read_file.content_read", milliseconds: 4, count: 1)
         ])
         XCTAssertEqual(report.unfinishedSection, "read_file.auto_selection")
+    }
+
+    func testCodeStructureCheckpointsEndAtTheNextStageAndSuccessfulReturn() async throws {
+        let harness = Harness()
+        let timing = harness.timing()
+        let recorder = timing.observing(NoopMCPToolExecutionHandlerPhaseRecorder())
+        await MCPToolExecutionHandlerPhaseContext.report(.getCodeStructureSeedResolution, using: recorder)
+        harness.advance(3)
+        await MCPToolExecutionHandlerPhaseContext.report(.getCodeStructureGraphSnapshot, using: recorder)
+        harness.advance(8)
+        let snapshot = await MCPToolExecutionHandlerPhaseContext.report(.getCodeStructureAssembly, using: recorder)
+        XCTAssertEqual(snapshot.transition, .started)
+        harness.advance(5)
+        timing.completeCodeStructureQuery()
+        harness.advance(20)
+        timing.finish()
+        let report = try XCTUnwrap(harness.reports.first)
+        XCTAssertNil(report.unfinishedSection)
+        XCTAssertEqual(report.sections, [
+            .init(name: "get_code_structure.seed_resolution", milliseconds: 3, count: 1),
+            .init(name: "get_code_structure.graph_snapshot", milliseconds: 8, count: 1),
+            .init(name: "get_code_structure.assembly", milliseconds: 5, count: 1)
+        ])
+    }
+
+    func testCodeStructureAbortKeepsTheLastCheckpointAndIgnoresLateReturn() async throws {
+        let harness = Harness()
+        let timing = harness.timing()
+        let recorder = timing.observing(NoopMCPToolExecutionHandlerPhaseRecorder())
+        await MCPToolExecutionHandlerPhaseContext.report(.getCodeStructureGraphSnapshot, using: recorder)
+        harness.advance(6)
+        await MCPToolExecutionHandlerPhaseContext.report(.getCodeStructureGraphTraversal, using: recorder)
+        timing.finish()
+        timing.completeCodeStructureQuery()
+        let report = try XCTUnwrap(harness.reports.first)
+        XCTAssertEqual(report.unfinishedSection, "get_code_structure.graph_traversal")
+        XCTAssertEqual(report.sections, [.init(name: "get_code_structure.graph_snapshot", milliseconds: 6, count: 1)])
     }
 
     func testMeasureRunsUntimedOutsideAToolCall() async {
