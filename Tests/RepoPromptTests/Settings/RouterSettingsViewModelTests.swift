@@ -221,9 +221,11 @@ final class RouterSettingsViewModelTests: XCTestCase {
         await drainMainRunLoop()
         forwardedChanges = 0
 
-        fixture.runtime.sendReadinessChangeForTesting()
-        await drainMainRunLoop()
-        XCTAssertEqual(forwardedChanges, 0)
+        #if DEBUG
+            fixture.runtime.sendReadinessChangeForTesting()
+            await drainMainRunLoop()
+            XCTAssertEqual(forwardedChanges, 0)
+        #endif
 
         await controller.waitUntilObserved()
         let readinessChanged = expectation(description: "Changed runtime readiness forwarded")
