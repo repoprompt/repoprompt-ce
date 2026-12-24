@@ -278,12 +278,7 @@ struct AgentSidebarActiveRow: View, Equatable {
         let copySessionIDAction: (() -> Bool)? = model.oversight.copySessionIDTarget.map { target in
             { actions.agentModeVM?.copyAgentSessionID(target: target) ?? false }
         }
-        // Resolvers stay lazy: menus and endpoint revalidation read fresh state at activation.
-        // `model.oversight.summary`/`targetEndpoint` resolve through the same VM calls; they are in
-        // the model so a change re-renders this row, which then re-reads them here.
-        let resolveSummary: (@MainActor () -> AgentSidebarOversightSummary?)? = session.sessionID.map { sessionID in
-            { @MainActor in actions.agentModeVM?.agentSidebarOversightSummary(tabID: session.tabID, expectedSessionID: sessionID) }
-        }
+        // Render the projected facts. Only menu activation and actions need live ownership checks.
         let resolveMenu: (@MainActor () -> AgentSidebarOversightMenuProps?)? = session.sessionID.map { sessionID in
             { @MainActor in actions.agentModeVM?.agentSidebarOversightMenuProps(tabID: session.tabID, expectedSessionID: sessionID) }
         }
@@ -381,7 +376,8 @@ struct AgentSidebarActiveRow: View, Equatable {
                 }
                 : nil,
             onCopySessionID: copySessionIDAction,
-            resolveSidebarOversightSummary: resolveSummary,
+            sidebarOversightSummary: model.oversight.summary,
+            sidebarOversightTargetEndpoint: model.oversight.targetEndpoint,
             resolveSidebarOversightMenu: resolveMenu,
             prepareSidebarOversightMenu: { actions.prepareOversight(model) },
             sidebarOversightUnavailableReason: session.sessionID == nil
