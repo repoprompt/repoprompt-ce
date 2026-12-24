@@ -5,7 +5,7 @@ import SwiftUI
 
 struct RouterSettingsView: View {
     let viewModel: RouterSettingsViewModel
-    @ObservedObject private var settingsWindowCoordinator = SettingsWindowCoordinator.shared
+    private let settingsWindowCoordinator = SettingsWindowCoordinator.shared
     @State private var viewState = RouterSettingsViewState()
     var onNavigate: ((SettingsTab) -> Void)?
 

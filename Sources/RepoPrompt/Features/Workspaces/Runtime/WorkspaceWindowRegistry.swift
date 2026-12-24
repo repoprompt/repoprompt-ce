@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import SwiftUI
 
 /// User-configurable policy controlling what windows RepoPrompt opens on app launch.
@@ -66,12 +67,16 @@ enum WorkspaceWindowRegistryAccess {
 /// `startupRestorePolicy`, `autoRestoreWorkspacesEnabled`, and open-window active workspace IDs
 /// without importing `WindowStatesManager`.
 @MainActor
-final class WorkspaceWindowRegistryState: ObservableObject {
-    private var cancellable: AnyCancellable?
-    private weak var observedRegistry: (any WorkspaceWindowRegistry)?
+@Observable
+final class WorkspaceWindowRegistryState {
+    private var revision: UInt64 = 0
+    @ObservationIgnored private var cancellable: AnyCancellable?
+    @ObservationIgnored private weak var observedRegistry: (any WorkspaceWindowRegistry)?
 
     init(registry: (any WorkspaceWindowRegistry)? = nil) {
-        bind(registry ?? WorkspaceWindowRegistryAccess.current)
+        if let registry {
+            bind(registry)
+        }
     }
 
     var registry: (any WorkspaceWindowRegistry)? {
@@ -84,17 +89,24 @@ final class WorkspaceWindowRegistryState: ObservableObject {
     }
 
     var startupRestorePolicy: WindowStartupRestorePolicy {
-        get { registry?.startupRestorePolicy ?? .workspaceChooser }
+        get {
+            _ = revision
+            return registry?.startupRestorePolicy ?? .workspaceChooser
+        }
         set { registry?.startupRestorePolicy = newValue }
     }
 
     var autoRestoreWorkspacesEnabled: Bool {
-        get { registry?.autoRestoreWorkspacesEnabled ?? false }
+        get {
+            _ = revision
+            return registry?.autoRestoreWorkspacesEnabled ?? false
+        }
         set { registry?.autoRestoreWorkspacesEnabled = newValue }
     }
 
     var activeWorkspaceIDs: Set<UUID> {
-        Set((registry?.workspaceWindowHosts ?? []).compactMap { $0.workspaceManager.activeWorkspace?.id })
+        _ = revision
+        return Set((registry?.workspaceWindowHosts ?? []).compactMap { $0.workspaceManager.activeWorkspace?.id })
     }
 
     private func bind(_ candidate: (any WorkspaceWindowRegistry)?) {
@@ -104,7 +116,7 @@ final class WorkspaceWindowRegistryState: ObservableObject {
         }
         observedRegistry = candidate
         cancellable = candidate.registryWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+            self?.revision &+= 1
         }
     }
 }

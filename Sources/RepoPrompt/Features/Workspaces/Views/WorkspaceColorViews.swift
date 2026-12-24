@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import RepoPromptDesignSystem
 import RepoPromptWorkspaceCore
 import SwiftUI
@@ -67,14 +68,15 @@ extension View {
 
 /// Observed by the title dot and title menu only. A colour change need not redraw the session list.
 @MainActor
-final class WorkspaceAccentModel: ObservableObject {
+@Observable
+final class WorkspaceAccentModel {
     struct State: Equatable {
         var workspaceID: UUID?
         var color: WorkspaceColor?
     }
 
-    @Published private(set) var state = State()
-    private var activation: UInt64?
+    private(set) var state = State()
+    @ObservationIgnored private var activation: UInt64?
     private(set) var menuAction: ((WorkspaceColor?) -> Void)?
 
     func update(
@@ -96,7 +98,7 @@ final class WorkspaceAccentModel: ObservableObject {
 /// The window (workspace) colour: a dot before the title, shown only when a colour is set. Clicking
 /// it opens the Window Color menu (also under the title's `…` menu).
 struct WorkspaceTitleColorDot: View {
-    @ObservedObject var model: WorkspaceAccentModel
+    let model: WorkspaceAccentModel
 
     var body: some View {
         if let color = model.state.color {
@@ -133,7 +135,7 @@ struct WorkspaceTitleColorDot: View {
 /// Right-click on the window title opens the Window Color menu. Uses the AppKit-backed context
 /// region (as sidebar rows do): a SwiftUI `.contextMenu` never receives right-clicks in the titlebar.
 struct WorkspaceTitleColorMenu: ViewModifier {
-    @ObservedObject var model: WorkspaceAccentModel
+    let model: WorkspaceAccentModel
     @StateObject private var anchor = StableMenuAnchor()
 
     func body(content: Content) -> some View {

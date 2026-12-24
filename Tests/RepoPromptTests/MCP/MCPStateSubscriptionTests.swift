@@ -1,6 +1,8 @@
+import Combine
 import Darwin
 import Foundation
 import MCP
+import Observation
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -1555,6 +1557,91 @@ final class MCPExternalEventsCleanupTests: XCTestCase {
         // Missing directories remain a best-effort no-op.
         MCPExternalEventsMonitor.cleanupOldEvents(in: directory.appendingPathComponent("missing"), now: now)
     }
+
+    @MainActor
+    func testExternalEventObservationPublishesLoadedAndClearedEventsAndReplaysToLateSubscribers() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let monitor = MCPExternalEventsMonitor(eventsDirectory: directory) { _ in }
+        var received: [UUID?] = []
+        let changes = monitor.latestEventChanges.sink { received.append($0?.id) }
+        defer { changes.cancel() }
+        let latestEventHits = ExecutionCounter()
+        withObservationTracking {
+            _ = monitor.latestEvent
+        } onChange: {
+            latestEventHits.increment()
+        }
+        monitor.clearEventForClient("cursor")
+        XCTAssertEqual(monitor.lastConnectedClientProtocolName, "cursor")
+        XCTAssertEqual(latestEventHits.value, 0)
+        XCTAssertEqual(received, [nil])
+
+        let event = MCPExternalClientEvent(
+            source: .repopromptCLI, kind: .discoveryError, code: .timeoutNoServices,
+            humanMessage: "No service found", clientName: "cursor"
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(event).write(to: directory.appendingPathComponent("cli-test.json"))
+        monitor.loadLatestRecent()
+        XCTAssertEqual(latestEventHits.value, 1)
+        XCTAssertEqual(received, [nil, event.id])
+
+        var replay: [UUID?] = []
+        let late = monitor.latestEventChanges.sink { replay.append($0?.id) }
+        defer { late.cancel() }
+        XCTAssertEqual(replay, [event.id])
+        monitor.clearEventForClient("cursor")
+        XCTAssertNil(monitor.latestEvent)
+        XCTAssertEqual(replay, [event.id, nil])
+        XCTAssertEqual(received, [nil, event.id, nil])
+    }
+
+    @MainActor
+    func testAuthenticationOnlyInvalidatesTheFenceUntilAnotherLogoutBegins() {
+        let fence = CodexManagedSessionFence()
+        let logoutToken = fence.beginLogout()
+        fence.finishLogout(token: logoutToken, succeeded: true)
+        let logoutInProgressHits = ExecutionCounter()
+        withObservationTracking {
+            _ = fence.isLogoutInProgress
+        } onChange: {
+            logoutInProgressHits.increment()
+        }
+        let fencedHits = ExecutionCounter()
+        withObservationTracking {
+            _ = fence.isFenced
+        } onChange: {
+            fencedHits.increment()
+        }
+        let authToken = fence.capturePublicationToken()
+        XCTAssertTrue(fence.finishAuthentication(token: authToken))
+        XCTAssertEqual(logoutInProgressHits.value, 0)
+        XCTAssertEqual(fencedHits.value, 1)
+        let next = fence.beginLogout()
+        XCTAssertEqual(logoutInProgressHits.value, 1)
+        fence.finishLogout(token: next, succeeded: false)
+    }
+
+    #if DEBUG
+        @MainActor
+        func testWindowOpenerSeparatesDockAndURLRequests() {
+            let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener())
+            let urlRequestHits = ExecutionCounter()
+            withObservationTracking {
+                _ = opener.pendingURLWindowRequest
+            } onChange: {
+                urlRequestHits.increment()
+            }
+            opener.requestEmptyMainWindow()
+            XCTAssertEqual(opener.pendingDockWindowRequestCount, 1)
+            XCTAssertEqual(urlRequestHits.value, 0)
+            opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+            XCTAssertTrue(opener.pendingURLWindowRequest)
+            XCTAssertEqual(urlRequestHits.value, 1)
+        }
+    #endif
 }
 
 private final class ExecutionCounter: @unchecked Sendable {

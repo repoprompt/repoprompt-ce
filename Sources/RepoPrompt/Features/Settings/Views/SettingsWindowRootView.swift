@@ -3,9 +3,9 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct SettingsWindowRootView: View {
-    @ObservedObject var model: SettingsWindowModel
+    @Bindable var model: SettingsWindowModel
     let windowState: WindowState
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    private let fontScale = FontScaleManager.shared
 
     var body: some View {
         SettingsView(
@@ -24,7 +24,6 @@ struct SettingsWindowRootView: View {
         .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: false) }
         .environmentObject(windowState)
         .environmentObject(windowState.workspaceManager)
-        .environmentObject(FontScaleManager.shared)
         .environment(\.font, fontScale.preset.font)
         .environment(\.repoPromptFontScalePreset, fontScale.preset)
     }

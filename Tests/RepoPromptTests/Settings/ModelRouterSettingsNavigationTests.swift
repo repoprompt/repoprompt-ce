@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import SwiftUI
@@ -23,6 +25,78 @@ final class ModelRouterSettingsNavigationTests: XCTestCase {
         XCTAssertEqual(coordinator.consumeAgentDecisionsSectionRequest(token: latest.token), .autoEffort)
         XCTAssertNil(coordinator.pendingAgentDecisionsSectionRequest)
         XCTAssertNil(coordinator.consumeAgentDecisionsSectionRequest(token: latest.token))
+    }
+
+    #if DEBUG
+        @MainActor
+        func testWorkspaceRegistryBindsOnFirstReadAndTracksExternalRestorePolicyChanges() {
+            let registry = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).json"),
+                startupRestorePolicy: .workspaceChooser
+            )
+            let previous = WorkspaceWindowRegistryAccess.currentProvider
+            defer { WorkspaceWindowRegistryAccess.currentProvider = previous }
+            var resolutions = 0
+            WorkspaceWindowRegistryAccess.currentProvider = {
+                resolutions += 1
+                return registry
+            }
+
+            let state = WorkspaceWindowRegistryState()
+            XCTAssertEqual(resolutions, 0)
+            let hits = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                XCTAssertEqual(state.startupRestorePolicy, .workspaceChooser)
+            } onChange: {
+                hits.withLock { $0 += 1 }
+            }
+            registry.startupRestorePolicy = .lastActiveWindow
+            XCTAssertEqual(hits.withLock { $0 }, 1)
+            XCTAssertEqual(state.startupRestorePolicy, .lastActiveWindow)
+            XCTAssertTrue(state.autoRestoreWorkspacesEnabled)
+            XCTAssertEqual(resolutions, 1)
+            state.autoRestoreWorkspacesEnabled = false
+            XCTAssertEqual(registry.startupRestorePolicy, .workspaceChooser)
+        }
+    #endif
+
+    @MainActor
+    func testMigratedSettingsAndWorkspaceStoresIsolatePropertyObservation() {
+        let settingsModel = SettingsWindowModel(selectedTab: .appearance)
+        var callbackTabs: [SettingsTab] = []
+        settingsModel.onSelectedTabChanged = { callbackTabs.append($0) }
+        let tabHits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = settingsModel.selectedTab
+        } onChange: {
+            tabHits.withLock { $0 += 1 }
+        }
+        settingsModel.selectedTab = .modelRouter
+        settingsModel.selectedTab = .modelRouter
+        XCTAssertEqual(tabHits.withLock { $0 }, 1)
+        XCTAssertEqual(callbackTabs, [.modelRouter])
+
+        let setupAction = ClaudeUsageSetupAction()
+        let scriptHits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = setupAction.script
+        } onChange: {
+            scriptHits.withLock { $0 += 1 }
+        }
+        setupAction.error = "Failed"
+        XCTAssertEqual(scriptHits.withLock { $0 }, 0)
+        setupAction.script = URL(fileURLWithPath: "/tmp/setup.sh")
+        XCTAssertEqual(scriptHits.withLock { $0 }, 1)
+
+        let accent = WorkspaceAccentModel()
+        let colorHits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = accent.state
+        } onChange: {
+            colorHits.withLock { $0 += 1 }
+        }
+        accent.update(workspaceID: UUID(), color: .teal, activation: 1, menuAction: nil)
+        XCTAssertEqual(colorHits.withLock { $0 }, 1)
     }
 }
 

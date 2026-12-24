@@ -1416,7 +1416,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         setupObservers()
         observeSessionWriters()
         observeRepromptModelCatalog()
-        modelRouterRuntime?.objectWillChange
+        modelRouterRuntime?.readinessChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.handleModelRouterRuntimeChanged() }
             .store(in: &cancellables)

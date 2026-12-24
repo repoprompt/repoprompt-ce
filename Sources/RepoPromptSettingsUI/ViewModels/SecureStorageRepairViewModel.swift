@@ -1,15 +1,16 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptSecureStorage
 
 @MainActor
-package final class SecureStorageRepairViewModel: ObservableObject {
-    @Published package private(set) var records: [SecureStorageRepairRecord] = []
-    @Published package private(set) var hasScanned = false
-    @Published package private(set) var isScanning = false
-    @Published package private(set) var activeAccount: SecureStorageAccount?
+@Observable
+package final class SecureStorageRepairViewModel {
+    package private(set) var records: [SecureStorageRepairRecord] = []
+    package private(set) var hasScanned = false
+    package private(set) var isScanning = false
+    package private(set) var activeAccount: SecureStorageAccount?
 
-    private let service: SecureStorageRepairService?
+    @ObservationIgnored private let service: SecureStorageRepairService?
 
     package init(service: SecureStorageRepairService? = SecureStorageRepairService.makeForCurrentRuntime()) {
         self.service = service

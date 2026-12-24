@@ -960,7 +960,7 @@ final class MCPServerViewModel {
         monitor.start()
 
         // Subscribe to event updates
-        monitor.$latestEvent
+        monitor.latestEventChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] event in
                 self?.lastExternalClientEvent = event
@@ -968,7 +968,7 @@ final class MCPServerViewModel {
             .store(in: &cancellables)
 
         // Subscribe to error count updates
-        monitor.$recentErrorCount
+        monitor.recentErrorCountChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] count in
                 self?.externalClientErrorCount = count

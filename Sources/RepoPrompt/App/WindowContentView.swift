@@ -80,7 +80,7 @@ struct MainWindowRoot: View {
     let content: WindowContentView
     let versionManager: VersionManager
     let sparkleManager: SparkleUpdaterManager
-    @ObservedObject var fontScale: FontScaleManager
+    let fontScale: FontScaleManager
 
     var body: some View {
         content
@@ -88,7 +88,6 @@ struct MainWindowRoot: View {
                 await AppDeepLinkRouter.shared.routeLoadedAgentSession(sessionID: sessionID)
             }
             .environment(versionManager)
-            .environmentObject(fontScale)
             .toolbarRole(.automatic)
             .frame(minWidth: 948, idealWidth: 1080, minHeight: 600)
             .environment(\.font, fontScale.preset.font)

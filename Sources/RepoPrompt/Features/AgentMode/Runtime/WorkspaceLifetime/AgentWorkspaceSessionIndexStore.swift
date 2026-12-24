@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
@@ -260,7 +261,7 @@ protocol AgentWorkspaceSessionIndexStoreDelegate: AnyObject {
 /// (~500 lines, 107 references). The store owns the DATA and OWNER VALIDATION;
 /// the view model owns the REFRESH FLOW that populates the data.
 @MainActor
-final class AgentWorkspaceSessionIndexStore: ObservableObject {
+final class AgentWorkspaceSessionIndexStore {
     private let perfRecorder: any AgentModePerfRecording
 
     private let restorationDeadlineWait: @Sendable () async throws -> Void
@@ -293,9 +294,14 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         var test_metadataRowsVisited = 0
     #endif
 
-    // MARK: - Published data (formerly @Published on AgentModeViewModel)
+    // MARK: - Indexed session data (formerly @Published on AgentModeViewModel)
 
-    @Published private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
+    private let censusIndexChangesSubject = PassthroughSubject<Void, Never>()
+    var censusIndexChanges: AnyPublisher<Void, Never> {
+        censusIndexChangesSubject.eraseToAnyPublisher()
+    }
+
+    private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
         didSet {
             if !isApplyingSessionIndexDelta {
                 sessionIDsByTabID.removeAll(keepingCapacity: true)
@@ -303,21 +309,23 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
                     sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
                 }
             }
+            censusIndexChangesSubject.send()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
         }
     }
 
-    @Published private(set) var sessionListSortDates: [UUID: Date] = [:] {
+    private(set) var sessionListSortDates: [UUID: Date] = [:] {
         didSet {
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sortDates)
         }
     }
 
-    @Published private(set) var sessionListCacheReady: Bool = false {
+    private(set) var sessionListCacheReady: Bool = false {
         didSet {
             guard sessionListCacheReady != oldValue else { return }
+            censusIndexChangesSubject.send()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionList)
         }

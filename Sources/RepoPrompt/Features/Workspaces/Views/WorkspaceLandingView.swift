@@ -25,7 +25,7 @@ struct WorkspaceLandingView: View {
     @State private var searchText = ""
     @State private var showTemporaryWorkspaces = false
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
-    @StateObject private var windowRegistry = WorkspaceWindowRegistryState()
+    @State private var windowRegistry = WorkspaceWindowRegistryState()
 
     var body: some View {
         Group {
@@ -63,7 +63,8 @@ struct WorkspaceLandingView: View {
     // MARK: - Expanded Stacked Layout
 
     private var expandedContent: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        @Bindable var windowRegistry = windowRegistry
+        return VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Workspaces")
