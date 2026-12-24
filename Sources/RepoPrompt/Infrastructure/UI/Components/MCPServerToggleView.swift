@@ -116,7 +116,7 @@ struct MCPServerToggleView: View {
 struct MCPServerPopoverContent: View {
     @Binding var isProcessing: Bool
     let toggleServer: () -> Void
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     let windowID: Int
     var onDismiss: (() -> Void)?
 

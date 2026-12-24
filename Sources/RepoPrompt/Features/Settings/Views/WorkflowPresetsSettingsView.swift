@@ -21,7 +21,7 @@ import SwiftUI
 ///
 /// SEARCH-HELPER: Workflow Presets, unified presets, copy chat preset merge, settings tab
 struct WorkflowPresetsSettingsView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
 
     @State private var scope: Scope
 

@@ -18,7 +18,7 @@ struct PromptOrderSettingsView: View {
     // `duplicateUserInstructionsAtTop` is owned by PromptViewModel, which now
     // persists the value through the JSON-backed GlobalSettingsStore. Binding
     // through the view model preserves packaging-invalidation side effects.
-    @ObservedObject var promptViewModel: PromptViewModel
+    @Bindable var promptViewModel: PromptViewModel
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     // MARK: - Hover state

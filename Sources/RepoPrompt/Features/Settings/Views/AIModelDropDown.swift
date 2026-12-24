@@ -5,7 +5,7 @@ import RepoPromptDesignSystem
 import SwiftUI
 
 struct AIModelDropdown: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     @Binding var showSettingsPopover: Bool
     var windowID: Int?
     var useBorderlessStyle: Bool = true

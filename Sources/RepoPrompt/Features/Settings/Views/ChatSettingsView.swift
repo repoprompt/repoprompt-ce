@@ -11,7 +11,7 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct ChatSettingsView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    @Bindable var promptViewModel: PromptViewModel
     let windowID: Int
     var closeAction: (() -> Void)?
     @State private var editingPlanningPrompt: String = ""

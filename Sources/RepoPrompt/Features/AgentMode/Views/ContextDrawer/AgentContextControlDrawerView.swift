@@ -79,7 +79,7 @@ struct AgentContextControlDrawerView: View {
     let drawerStore: AgentContextDrawerUIStore
     let detailStore: AgentContextDrawerDetailStore
     let isPresented: Bool
-    @ObservedObject var promptManager: PromptViewModel
+    @Bindable var promptManager: PromptViewModel
     let runtimeVM: AgentRuntimeSidebarViewModel
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let oracleViewModel: OracleViewModel

@@ -186,7 +186,7 @@ struct AgentModeView: View {
         } action: { bucket in
             containerWidthBucket = bucket
         }
-        .onReceive(promptManager.$activeComposeTabID.removeDuplicates()) { tabID in
+        .onChange(of: promptManager.activeComposeTabID, initial: true) { _, tabID in
             if currentTabID != tabID {
                 currentTabID = tabID
             }

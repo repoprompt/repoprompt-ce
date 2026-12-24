@@ -1441,7 +1441,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertNotNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
         XCTAssertNil(fixture.vm.sessions[healthy.id])
         var activated: [UUID] = []
-        let observer = fixture.prompt.$activeComposeTabID.sink { id in
+        let observer = fixture.prompt.activeComposeTabIDChanges.sink { id in
             if let id {
                 activated.append(id)
             }

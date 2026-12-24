@@ -5,7 +5,7 @@ import SwiftUI
 
 struct MCPSettingsView: View {
     let vm: MCPServerViewModel
-    @ObservedObject var promptVM: PromptViewModel
+    let promptVM: PromptViewModel
     let windowID: Int
     var onNavigate: ((SettingsTab) -> Void)?
     var closeAction: (() -> Void)?

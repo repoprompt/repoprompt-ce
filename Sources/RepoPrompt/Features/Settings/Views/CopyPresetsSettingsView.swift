@@ -4,7 +4,7 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct CopyPresetsSettingsView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     private let presetManager = CopyPresetManager.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
@@ -509,7 +509,7 @@ private struct CopyPresetEditView: View {
         case builtInOverrides
     }
 
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     private let presetManager = CopyPresetManager.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 

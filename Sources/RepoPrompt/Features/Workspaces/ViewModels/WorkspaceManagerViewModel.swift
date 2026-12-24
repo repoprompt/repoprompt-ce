@@ -858,7 +858,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        promptViewModel.$promptText
+        promptViewModel.promptTextChanges
             .removeDuplicates()
             .compactMap { [weak self] promptText in
                 self?.captureDeferredWorkspaceObservation(promptText)

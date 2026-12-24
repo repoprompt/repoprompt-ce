@@ -5,7 +5,7 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct ChatPresetsSettingsView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     private let presetManager = ChatPresetManager.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
@@ -623,7 +623,7 @@ private struct ChatPresetEditView: View {
         case builtInOverrides
     }
 
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     private let presetManager = ChatPresetManager.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 

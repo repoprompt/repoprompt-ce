@@ -27,7 +27,7 @@ struct AdvancedSettingsView: View {
     // MARK: - View Models
 
     @ObservedObject var fileManager: WorkspaceFilesViewModel
-    @ObservedObject var promptViewModel: PromptViewModel
+    @Bindable var promptViewModel: PromptViewModel
     private let globalSettings = GlobalSettingsStore.shared
     let windowID: Int
 

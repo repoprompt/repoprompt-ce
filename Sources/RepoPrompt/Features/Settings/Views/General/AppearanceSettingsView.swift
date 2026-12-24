@@ -18,7 +18,7 @@ struct AppearanceSettingsView: View {
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Prompt view model for spell checking
-    @ObservedObject var promptViewModel: PromptViewModel
+    @Bindable var promptViewModel: PromptViewModel
 
     private var appearanceModeBinding: Binding<AppearanceMode.RawValue> {
         Binding(

@@ -34,7 +34,7 @@ extension AgentModeViewModel {
             tracker.observedSessionIdentities[tabID] = ObjectIdentifier(session)
         }
         if tracker.activeTabObserver == nil, let promptManager {
-            tracker.activeTabObserver = promptManager.$activeComposeTabID
+            tracker.activeTabObserver = promptManager.activeComposeTabIDChanges
                 .removeDuplicates()
                 .receive(on: DispatchQueue.main)
                 .sink { _ in

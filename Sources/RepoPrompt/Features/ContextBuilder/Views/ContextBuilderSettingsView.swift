@@ -22,7 +22,7 @@ import SwiftUI
 /// - Plan:                               /docs/plans/settings-ui-agent-mode-progressive-disclosure-plan-2026-04-17.md
 struct ContextBuilderSettingsView: View {
     let contextBuilderVM: ContextBuilderAgentViewModel
-    @ObservedObject var promptVM: PromptViewModel
+    let promptVM: PromptViewModel
     @ObservedObject var apiSettingsVM: APISettingsViewModel
     let windowID: Int
     var onNavigate: ((SettingsTab) -> Void)?

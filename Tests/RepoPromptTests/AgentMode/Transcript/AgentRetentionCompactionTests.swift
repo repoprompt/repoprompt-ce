@@ -825,7 +825,7 @@ import RepoPromptAgentRuntime
 
         private struct HostedAgentModeRootView: View {
             let composition: WindowStateComposition
-            @ObservedObject var promptManager: PromptViewModel
+            let promptManager: PromptViewModel
             let windowID: Int
             let login: CodexManagedLoginAction
 

@@ -12,7 +12,7 @@ import SwiftUI
 /// Always-visible pill showing context usage wheel + file/token info.
 struct AgentContextPill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var promptManager: PromptViewModel
+    let promptManager: PromptViewModel
     let openContextDrawerFiles: () -> Void
     let selectionCoordinator: WorkspaceSelectionCoordinator
     let runtimeVM: AgentRuntimeSidebarViewModel

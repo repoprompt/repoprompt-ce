@@ -190,10 +190,8 @@ private struct AgentSidebarCollapseAllToolbarButton: View {
     let sidebarUI: AgentSessionSidebarUIStore
     let promptManager: PromptViewModel
     let currentTabID: UUID?
-    @State private var composeTabsTick: UInt64 = 0
 
     var body: some View {
-        let _ = composeTabsTick
         let searchText = sidebarUI.snapshot.searchText
         AgentSidebarCollapseAllButton(
             state: agentModeVM.sidebarCollapseAllState(
@@ -206,9 +204,6 @@ private struct AgentSidebarCollapseAllToolbarButton: View {
             isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             action: toggleAllThreads
         )
-        .onReceive(promptManager.$currentComposeTabs.dropFirst()) { _ in
-            composeTabsTick &+= 1
-        }
     }
 
     private func toggleAllThreads() {
@@ -800,7 +795,7 @@ struct AgentModeSessionsListView: View, Equatable {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             dateSectionNow = AgentSidebarDayClock.now()
         }
-        .onReceive(promptManager.$sidebarWorkspaceSnapshot.removeDuplicates()) { next in
+        .onChange(of: promptManager.sidebarWorkspaceSnapshot, initial: true) { _, next in
             guard next != workspaceSnapshot else { return }
             workspaceSnapshot = next
         }
@@ -1371,7 +1366,7 @@ struct ArchivedSessionsList: View {
     let creatorDisplayNames: [UUID: String]
     /// Day anchor for Today/Yesterday buckets; owned by the list and refreshed at midnight.
     let dateSectionNow: Date
-    @ObservedObject var promptManager: PromptViewModel
+    let promptManager: PromptViewModel
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private func deleteArchived(_ stashed: StashedTab) {

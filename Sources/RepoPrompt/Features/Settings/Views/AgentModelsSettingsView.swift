@@ -29,7 +29,7 @@ import SwiftUI
 /// override. Recommendations from `AutoRecommendationEngine` are shown
 /// inline with row-level and bulk Apply controls.
 struct AgentModelsSettingsView: View {
-    @ObservedObject var promptVM: PromptViewModel
+    let promptVM: PromptViewModel
     @ObservedObject var apiSettingsVM: APISettingsViewModel
     let windowID: Int
     let workspaceID: UUID?

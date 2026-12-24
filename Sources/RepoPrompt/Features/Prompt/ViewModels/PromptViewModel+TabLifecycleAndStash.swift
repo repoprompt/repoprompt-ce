@@ -1242,7 +1242,7 @@ extension PromptViewModel {
 
     func handlePromptPackagingSettingChanged() {
         guard !suppressPromptPackagingSettingInvalidation else { return }
-        objectWillChange.send()
+        bumpPromptPackagingSettingsRevision()
         isDirty = true
         // Prompt packaging settings affect assembled prompt text and token baselines.
         tokenCountingViewModel.markDirty(.settings)
