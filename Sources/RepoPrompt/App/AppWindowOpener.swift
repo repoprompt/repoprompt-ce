@@ -8,6 +8,7 @@
 //  window creation from non-SwiftUI contexts like WindowStatesManager.
 //
 
+import Observation
 import RepoPromptDesignSystem
 import SwiftUI
 
@@ -50,7 +51,8 @@ final class RestoredWorkspaceWindow: NSWindow {
 /// 1. A SwiftUI view calls `install(openMainWindow:)` to register the action
 /// 2. Non-SwiftUI code calls `openMainWindow(intent:)` to trigger window creation
 @MainActor
-final class AppWindowOpener: ObservableObject {
+@Observable
+final class AppWindowOpener {
     static let shared = AppWindowOpener()
     let commandCenter: CommandCenterWindowOpener
 
@@ -62,9 +64,9 @@ final class AppWindowOpener: ObservableObject {
         let expiresAt: ContinuousClock.Instant
     }
 
-    private var openMainWindowImpl: ((UUID) -> Void)?
-    private var restoreContent: (@MainActor (WindowState) -> MainWindowRoot)?
-    private var restoredWindows: [Int: NSWindow] = [:]
+    @ObservationIgnored private var openMainWindowImpl: ((UUID) -> Void)?
+    @ObservationIgnored private var restoreContent: (@MainActor (WindowState) -> MainWindowRoot)?
+    @ObservationIgnored private var restoredWindows: [Int: NSWindow] = [:]
 
     var canRestoreWindows: Bool {
         restoreContent != nil
@@ -117,11 +119,11 @@ final class AppWindowOpener: ObservableObject {
         }
     }
 
-    @Published private(set) var pendingDockWindowRequestCount = 0
-    private var queuedURLWindowInFlight = false
-    @Published private(set) var pendingURLWindowRequest = false
-    private var pendingIntents: [UUID: PendingIntent] = [:]
-    private let clock = ContinuousClock()
+    private(set) var pendingDockWindowRequestCount = 0
+    @ObservationIgnored private var queuedURLWindowInFlight = false
+    private(set) var pendingURLWindowRequest = false
+    @ObservationIgnored private var pendingIntents: [UUID: PendingIntent] = [:]
+    @ObservationIgnored private let clock = ContinuousClock()
 
     private init() {
         commandCenter = CommandCenterWindowOpener()

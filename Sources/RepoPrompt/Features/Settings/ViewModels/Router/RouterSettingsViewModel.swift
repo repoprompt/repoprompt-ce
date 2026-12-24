@@ -167,7 +167,7 @@ final class RouterSettingsViewModel {
             RunLoop.main.perform { MainActor.assumeIsolated { self?.settingsStoreDidChange() } }
         }
         AnyCancellable { settingsObservation.cancel() }.store(in: &cancellables)
-        runtime.objectWillChange
+        runtime.readinessChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.forwardReadinessChangeIfNeeded() }
             .store(in: &cancellables)

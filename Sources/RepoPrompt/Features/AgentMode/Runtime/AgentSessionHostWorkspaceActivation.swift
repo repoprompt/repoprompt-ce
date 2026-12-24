@@ -781,18 +781,16 @@ final class AgentSessionLinkCensusObservation {
                     index.titles[id] = activation.oversightTitle(tabID: session.tabID, sessionID: id)
                 }
                 if reconcile {
-                    observe(source.$sessionIndex)
-                    observe(source.$sessionListCacheReady.removeDuplicates())
+                    source.censusIndexChanges
+                        .receive(on: DispatchQueue.main)
+                        .sink { [weak self] in
+                            MainActor.assumeIsolated { self?.rebuild() }
+                        }
+                        .store(in: &subscriptions)
                 }
             }
         }
         let parents = store.rebuild(index: index, sessions: sessions, isDeleted: { runtime.deletionStatus($0) == .deleted })
         if let parents { changed.send(parents) }
-    }
-
-    private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
-        publisher.dropFirst().map { _ in () }.receive(on: DispatchQueue.main).sink { [weak self] in
-            MainActor.assumeIsolated { self?.rebuild() }
-        }.store(in: &subscriptions)
     }
 }
