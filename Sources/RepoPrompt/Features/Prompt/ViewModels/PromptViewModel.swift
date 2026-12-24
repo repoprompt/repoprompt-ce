@@ -1367,17 +1367,11 @@ class PromptViewModel: ObservableObject {
             .store(in: &cancellables)
 
         // Observe git diff inclusion mode changes
-        gitViewModel.$gitDiffInclusionMode
-            // Workspace settings sync can reassign the current mode while a save is
-            // being prepared. Only a changed mode may invalidate that capture.
-            // Keep the initial value as the comparison baseline before dropping it.
-            .removeDuplicates()
-            .dropFirst()
+        gitViewModel.gitDiffInclusionModeDidChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.isDirty = true
-                // ⬇️ Only git diff tokens change (light recalculation)
-                self?.tokenCountingViewModel.markGitDiffDirty()
+                // The token counter observes the same change through diffInputsDidChange.
                 self?.workspaceManager?.markWorkspaceDirty()
                 self?.updateActiveTabDirtyState()
             }

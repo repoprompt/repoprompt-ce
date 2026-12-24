@@ -3,7 +3,7 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 struct AgentContextDrawerTokenEstimatePill: View {
-    @ObservedObject var tokenCounter: TokenCountingViewModel
+    let tokenCounter: TokenCountingViewModel
     let runtimeVM: AgentRuntimeSidebarViewModel
     let fontPreset: FontScalePreset
     let tokenBlankingSelection: StoredSelection?

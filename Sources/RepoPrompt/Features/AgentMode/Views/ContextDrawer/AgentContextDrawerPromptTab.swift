@@ -838,7 +838,7 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
 }
 
 private struct AgentContextDrawerGitPopover: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    @Bindable var gitViewModel: GitViewModel
     let currentInclusion: GitInclusion
     let fontPreset: FontScalePreset
     let onInclusionChange: (GitInclusion) -> Void
@@ -1135,7 +1135,7 @@ private struct AgentContextDrawerGitPopover: View {
 }
 
 private struct GitSearchField: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    @Bindable var gitViewModel: GitViewModel
     let fontPreset: FontScalePreset
 
     var body: some View {
@@ -1165,7 +1165,7 @@ private struct GitSearchField: View {
 }
 
 private struct AgentContextDrawerGitFileRow: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    let gitViewModel: GitViewModel
     let file: VCSUncommittedFile
     let fontPreset: FontScalePreset
 
