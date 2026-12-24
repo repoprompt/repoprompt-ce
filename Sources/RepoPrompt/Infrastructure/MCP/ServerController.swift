@@ -32,7 +32,7 @@ private let log = Logger(label: "com.repoprompt.mcp.servercontroller")
 ///  SwiftUI facing controller – own instance lives at the app level
 /// ---------------------------------------------------------------------
 /// Controller visible from SwiftUI
-final actor ServerController: ObservableObject {
+final actor ServerController {
     /// ──────────  Singleton  ──────────
     static let shared = ServerController()
 
