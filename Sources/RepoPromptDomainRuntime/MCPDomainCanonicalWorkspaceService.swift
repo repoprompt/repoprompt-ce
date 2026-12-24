@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import MCP
 import RepoPromptC
@@ -82,10 +81,16 @@ package struct DomainCanonicalWorkspaceAdapter {
 package struct MCPDomainCanonicalWorkspaceService {
     private let adapter: DomainCanonicalWorkspaceAdapter
     private let fileReadSlotDirectory: URL?
+    package let codeMapCache: HeadlessCodeMapCache
 
-    package init(adapter: DomainCanonicalWorkspaceAdapter, fileReadSlotDirectory: URL? = nil) {
+    package init(
+        adapter: DomainCanonicalWorkspaceAdapter,
+        fileReadSlotDirectory: URL? = nil,
+        codeMapCache: HeadlessCodeMapCache = HeadlessCodeMapCache()
+    ) {
         self.adapter = adapter
         self.fileReadSlotDirectory = fileReadSlotDirectory
+        self.codeMapCache = codeMapCache
     }
 
     package func mutateSelection(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
@@ -127,26 +132,39 @@ package struct MCPDomainCanonicalWorkspaceService {
         let args = try request.request.mcpArguments()
         let snapshot = try await adapter.readSnapshot(request)
         let requested = args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? snapshot.selection
-        let candidates: [URL] = if requested.isEmpty {
-            Self.files(under: snapshot.roots).filter {
-                CodeMapSyntaxEngine.supportsCodeMap(fileExtension: $0.pathExtension)
+        let rootDescriptors = snapshot.roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
+        let maxFiles = 256
+        let limited: [URL]
+        if requested.isEmpty {
+            limited = HeadlessWorkspaceWalker.regularFiles(under: rootDescriptors, limit: maxFiles) { entry in
+                guard !entry.lowercasedDotExtension.isEmpty else { return false }
+                return CodeMapSyntaxEngine.supportsCodeMap(fileExtension: String(entry.lowercasedDotExtension.dropFirst()))
             }
         } else {
-            try requested.prefix(256).flatMap { raw -> [URL] in
+            var collected: [URL] = []
+            collected.reserveCapacity(min(requested.count, maxFiles))
+            for raw in requested.prefix(maxFiles) {
+                guard collected.count < maxFiles else { break }
                 let resolved = try adapter.resolvePath(raw, snapshot.roots, false)
                 var isDirectory: ObjCBool = false
                 if FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                    return Self.files(under: [resolved])
+                    let remaining = maxFiles - collected.count
+                    let dirFiles = HeadlessWorkspaceWalker.regularFiles(
+                        under: [HeadlessWorkspaceWalker.RootDescriptor(url: resolved)],
+                        workspaceRoots: rootDescriptors,
+                        limit: remaining
+                    ) { entry in
+                        guard !entry.lowercasedDotExtension.isEmpty else { return false }
+                        return CodeMapSyntaxEngine.supportsCodeMap(fileExtension: String(entry.lowercasedDotExtension.dropFirst()))
+                    }
+                    collected.append(contentsOf: dirFiles)
+                } else if CodeMapSyntaxEngine.supportsCodeMap(fileExtension: resolved.pathExtension) {
+                    collected.append(resolved)
                 }
-                return [resolved]
             }
+            limited = collected
         }
-        let limited = Array(candidates.filter {
-            CodeMapSyntaxEngine.supportsCodeMap(fileExtension: $0.pathExtension)
-        }.prefix(256))
-        let files = try await Self.runBlocking {
-            try limited.map(Self.codeMapResult)
-        }
+        let files = try await codeMapCache.resolveAll(limited)
         return try .object([
             "files": .array(files),
             "updates_pending": .bool(false),
@@ -166,7 +184,10 @@ package struct MCPDomainCanonicalWorkspaceService {
         } else {
             snapshot.roots
         }
-        let lines = roots.flatMap { root in Self.treeLines(root: root, maxDepth: maxDepth) }
+        let workspaceDescriptors = snapshot.roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
+        let lines = roots.flatMap { root in
+            HeadlessWorkspaceWalker.treeLines(root: root, workspaceRoots: workspaceDescriptors, maxDepth: maxDepth)
+        }
         return try .mcp(.string(lines.joined(separator: "\n")))
     }
 
@@ -204,11 +225,13 @@ package struct MCPDomainCanonicalWorkspaceService {
         guard ["auto", "path", "content", "both"].contains(mode) else {
             throw MCPError.invalidParams("mode must be auto, path, content, or both")
         }
-        let relativeRoots = Self.relativeRoots(snapshot.roots)
-        let filter = searchFilter(args, roots: snapshot.roots, canonicalRoots: relativeRoots.map(\.canonicalPath))
+        let rootDescriptors = snapshot.roots.map(HeadlessWorkspaceWalker.RootDescriptor.init(url:))
+        let filter = searchFilter(args, roots: snapshot.roots, canonicalRoots: rootDescriptors.map(\.canonicalPath))
         let searchesPaths = mode == "path" || mode == "both" || (mode == "auto" && pattern.contains("*"))
         let searchesContent = mode == "content" || mode == "both" || (mode == "auto" && !searchesPaths)
-        let candidates = Self.searchCandidates(under: snapshot.roots, relativeRoots: relativeRoots, filter: filter)
+        let candidates = HeadlessWorkspaceWalker.searchCandidates(under: rootDescriptors) { entry in
+            Self.includes(entry: entry, filter: filter)
+        }
         let matchedEntries = try await HeadlessFileSearchEngine.search(
             candidates: candidates,
             pattern: pattern,
@@ -304,33 +327,35 @@ package struct MCPDomainCanonicalWorkspaceService {
         }
     }
 
-    private static func includes(relativePath: String, file: URL, filter: SearchFilter) -> Bool {
+    private static func includes(entry: HeadlessWorkspaceWalker.VisitedEntry, filter: SearchFilter) -> Bool {
         if !filter.extensions.isEmpty {
-            let fileExtension = file.pathExtension.isEmpty ? "" : "." + file.pathExtension.lowercased()
-            guard filter.extensions.contains(fileExtension) else { return false }
+            guard filter.extensions.contains(entry.lowercasedDotExtension) else { return false }
         }
         if !filter.paths.isEmpty,
-           !filter.paths.contains(where: { matchesPathFilter($0, relativePath: relativePath, file: file) })
+           !filter.paths.contains(where: { matchesPathFilter($0, entry: entry) })
         {
             return false
         }
-        return !filter.excludes.contains(where: { matchesExclude($0, relativePath: relativePath) })
+        return !filter.excludes.contains(where: { matchesExclude($0, relativePath: entry.relativePath) })
     }
 
-    private static func matchesPathFilter(_ filter: SearchPathFilter, relativePath: String, file: URL) -> Bool {
+    private static func matchesPathFilter(_ filter: SearchPathFilter, entry: HeadlessWorkspaceWalker.VisitedEntry) -> Bool {
         switch filter {
         case let .relative(rawPattern):
             let pattern = rawPattern.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !pattern.isEmpty else { return true }
             if containsWildcard(pattern) {
-                return globMatches(pattern, relativePath)
+                return globMatches(pattern, entry.relativePath)
             }
             let candidate = pattern.lowercased()
-            let path = relativePath.lowercased()
+            let path = entry.relativePath.lowercased()
             return path == candidate || path.hasPrefix(candidate + "/")
         case let .absolute(absolute):
             guard let absolute else { return false }
-            return absolute.matches(canonicalFilePath: file.standardizedFileURL.resolvingSymlinksInPath().path)
+            let canonicalFilePath = entry.canonicalRootPath == "/"
+                ? ("/" + entry.relativePath)
+                : (entry.canonicalRootPath + "/" + entry.relativePath)
+            return absolute.matches(canonicalFilePath: canonicalFilePath)
         }
     }
 
@@ -460,158 +485,6 @@ package struct MCPDomainCanonicalWorkspaceService {
         )
         try await MCPDomainMutationCommitContext.willCommit()
         return capability
-    }
-
-    private static func codeMapResult(_ url: URL) throws -> Value {
-        let data = try Data(contentsOf: url)
-        guard let content = String(data: data, encoding: .utf8) else {
-            return .object(["path": .string(url.path), "diagnostic": .string("undecodable_source")])
-        }
-        guard let language = CodeMapSyntaxEngine.shared.language(forFileExtension: url.pathExtension) else {
-            return .object(["path": .string(url.path), "diagnostic": .string("unsupported_language")])
-        }
-        let snapshot = CodeMapCoreSourceSnapshot(
-            rawByteCount: data.count,
-            rawSHA256: CodeMapRawSourceDigest(bytes: Data(SHA256.hash(data: data))),
-            decoderPolicy: .workspaceAutomaticV1,
-            decodeResult: .decoded(
-                CodeMapDecodedSource(text: content, detectedEncodingRawValue: String.Encoding.utf8.rawValue)
-            )
-        )
-        let outcome = try CodeMapSyntaxArtifactBuilder.build(source: snapshot, language: language)
-        switch outcome {
-        case let .ready(artifact):
-            return .object([
-                "path": .string(url.path),
-                "language": .string(language.rawValue),
-                "signatures": .string(artifact.apiDescription)
-            ])
-        case .readyNoSymbols:
-            return .object([
-                "path": .string(url.path),
-                "language": .string(language.rawValue),
-                "signatures": .string(""),
-                "diagnostic": .string("no_symbols")
-            ])
-        case .oversize:
-            return .object(["path": .string(url.path), "diagnostic": .string("source_oversize")])
-        case .parseFailed:
-            return .object(["path": .string(url.path), "diagnostic": .string("parse_failed")])
-        case .decodeFailed:
-            return .object(["path": .string(url.path), "diagnostic": .string("decode_failed")])
-        }
-    }
-
-    private static func runBlocking<T: Sendable>(
-        _ operation: @escaping @Sendable () throws -> T
-    ) async throws -> T {
-        try Task.checkCancellation()
-        let value = try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                continuation.resume(with: Result { try operation() })
-            }
-        }
-        try Task.checkCancellation()
-        return value
-    }
-
-    private static func files(under roots: [URL]) -> [URL] {
-        roots.flatMap { root -> [URL] in
-            autoreleasepool {
-                guard let enumerator = FileManager.default.enumerator(
-                    at: root,
-                    includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
-                ) else { return [] }
-                return enumerator.compactMap { item -> URL? in
-                    guard let url = item as? URL,
-                          (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-                    else { return nil }
-                    return url
-                }
-            }
-        }
-    }
-
-    private static func searchCandidates(
-        under roots: [URL],
-        relativeRoots: [RelativeRoot],
-        filter: SearchFilter
-    ) -> [HeadlessFileSearchEngine.CandidateFile] {
-        var candidates: [HeadlessFileSearchEngine.CandidateFile] = []
-        var nextIndex = 0
-        for root in roots {
-            autoreleasepool {
-                guard let enumerator = FileManager.default.enumerator(
-                    at: root,
-                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
-                ) else { return }
-                while let item = enumerator.nextObject() {
-                    autoreleasepool {
-                        guard let url = item as? URL,
-                              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                              values.isRegularFile == true
-                        else { return }
-                        let relative = relativePath(url, roots: relativeRoots)
-                        guard includes(relativePath: relative, file: url, filter: filter) else { return }
-                        candidates.append(HeadlessFileSearchEngine.CandidateFile(
-                            index: nextIndex,
-                            url: url,
-                            relativePath: relative,
-                            fileSize: values.fileSize.map(Int64.init)
-                        ))
-                        nextIndex += 1
-                    }
-                }
-            }
-        }
-        return candidates
-    }
-
-    private static func treeLines(root: URL, maxDepth: Int) -> [String] {
-        var lines = [root.lastPathComponent + "/"]
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return lines }
-        for case let url as URL in enumerator {
-            let relative = url.path.replacingOccurrences(of: root.path + "/", with: "")
-            let depth = relative.split(separator: "/").count
-            if depth > maxDepth {
-                enumerator.skipDescendants()
-                continue
-            }
-            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-            lines.append(String(repeating: "  ", count: depth) + url.lastPathComponent + (isDirectory ? "/" : ""))
-        }
-        return lines
-    }
-
-    private struct RelativeRoot {
-        let rawPath: String
-        let canonicalPath: String
-    }
-
-    private static func relativeRoots(_ roots: [URL]) -> [RelativeRoot] {
-        roots.map {
-            RelativeRoot(
-                rawPath: $0.standardizedFileURL.path,
-                canonicalPath: $0.resolvingSymlinksInPath().standardizedFileURL.path
-            )
-        }
-    }
-
-    private static func relativePath(_ url: URL, roots: [RelativeRoot]) -> String {
-        let path = url.standardizedFileURL.path
-        for root in roots {
-            for rootPath in [root.rawPath, root.canonicalPath] {
-                guard path.hasPrefix(rootPath + "/") else { continue }
-                return String(path.dropFirst(rootPath.count + 1))
-            }
-        }
-        return path
     }
 
     private static func looksLikeRegex(_ pattern: String) -> Bool {
