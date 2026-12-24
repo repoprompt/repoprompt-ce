@@ -85,18 +85,12 @@ final class WorkspaceWindowRegistryState: ObservableObject {
 
     var startupRestorePolicy: WindowStartupRestorePolicy {
         get { registry?.startupRestorePolicy ?? .workspaceChooser }
-        set {
-            objectWillChange.send()
-            registry?.startupRestorePolicy = newValue
-        }
+        set { registry?.startupRestorePolicy = newValue }
     }
 
     var autoRestoreWorkspacesEnabled: Bool {
         get { registry?.autoRestoreWorkspacesEnabled ?? false }
-        set {
-            objectWillChange.send()
-            registry?.autoRestoreWorkspacesEnabled = newValue
-        }
+        set { registry?.autoRestoreWorkspacesEnabled = newValue }
     }
 
     var activeWorkspaceIDs: Set<UUID> {

@@ -545,7 +545,6 @@ final class WindowStatesManager {
         didSet {
             guard !isSyncingRestorePreference else { return }
             isSyncingRestorePreference = true
-            defer { isSyncingRestorePreference = false }
             let enabled = startupRestorePolicy.restoresSavedWindows
             if autoRestoreWorkspacesEnabled != enabled {
                 autoRestoreWorkspacesEnabled = enabled
@@ -554,6 +553,7 @@ final class WindowStatesManager {
                 UserDefaults.standard.set(startupRestorePolicy.rawValue, forKey: WindowStatesManager.startupRestorePolicyDefaultsKey)
                 UserDefaults.standard.set(enabled, forKey: WindowStatesManager.autoRestoreDefaultsKey)
             }
+            isSyncingRestorePreference = false
             if startupRestorePolicy != oldValue {
                 registryChangesSubject.send()
             }
@@ -564,7 +564,6 @@ final class WindowStatesManager {
         didSet {
             guard !isSyncingRestorePreference else { return }
             isSyncingRestorePreference = true
-            defer { isSyncingRestorePreference = false }
             let nextPolicy: WindowStartupRestorePolicy = if autoRestoreWorkspacesEnabled {
                 startupRestorePolicy == .lastActiveWindow ? .lastActiveWindow : .allSavedWindows
             } else {
@@ -577,12 +576,15 @@ final class WindowStatesManager {
                 UserDefaults.standard.set(nextPolicy.rawValue, forKey: WindowStatesManager.startupRestorePolicyDefaultsKey)
                 UserDefaults.standard.set(autoRestoreWorkspacesEnabled, forKey: WindowStatesManager.autoRestoreDefaultsKey)
             }
+            isSyncingRestorePreference = false
             if autoRestoreWorkspacesEnabled != oldValue {
                 registryChangesSubject.send()
             }
         }
     }
 
+    // Synchronize the two representations before publishing. A synchronous
+    // registry subscriber may initiate its own independent preference change.
     @ObservationIgnored private var isSyncingRestorePreference = false
     @ObservationIgnored private var focusCancellables = Set<AnyCancellable>()
 

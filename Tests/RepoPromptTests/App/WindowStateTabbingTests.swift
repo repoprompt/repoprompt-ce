@@ -268,58 +268,154 @@ final class WindowStateTabbingTests: XCTestCase {
 /// registry mutation.
 @MainActor
 final class WindowStatesManagerObservationScopeTests: XCTestCase {
-    func testObservationTracksPropertiesIndependently() {
-        let tempSessionURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("observation-isolation-\(UUID().uuidString).json")
-        let manager = WindowStatesManager.makeForTesting(
-            windowSessionFileURL: tempSessionURL,
-            startupRestorePolicy: .workspaceChooser
-        )
-        defer { try? FileManager.default.removeItem(at: tempSessionURL) }
+    #if DEBUG
+        func testObservationTracksPropertiesIndependently() {
+            let tempSessionURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("observation-isolation-\(UUID().uuidString).json")
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: tempSessionURL,
+                startupRestorePolicy: .workspaceChooser
+            )
+            defer { try? FileManager.default.removeItem(at: tempSessionURL) }
 
-        let allWindowsHits = OSAllocatedUnfairLock(initialState: 0)
-        let pendingURLsHits = OSAllocatedUnfairLock(initialState: 0)
-        let approvalSessionHits = OSAllocatedUnfairLock(initialState: 0)
-        withObservationTracking {
-            _ = manager.allWindows.count
-        } onChange: {
-            allWindowsHits.withLock { $0 += 1 }
+            let allWindowsHits = OSAllocatedUnfairLock(initialState: 0)
+            let pendingURLsHits = OSAllocatedUnfairLock(initialState: 0)
+            let approvalSessionHits = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = manager.allWindows.count
+            } onChange: {
+                allWindowsHits.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = manager.pendingURLs.count
+            } onChange: {
+                pendingURLsHits.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = manager.mcpApprovalSessionOnlyGeneration
+            } onChange: {
+                approvalSessionHits.withLock { $0 += 1 }
+            }
+
+            let registryEmissions = EmissionCounter()
+            let subscription = manager.registryWillChange.sink { _ in registryEmissions.count += 1 }
+            defer { subscription.cancel() }
+
+            manager.setMCPApprovalHostForTesting(42)
+            manager.setMCPApprovalAlwaysAllow(false, generation: 7)
+            XCTAssertEqual(allWindowsHits.withLock { $0 }, 0)
+            XCTAssertEqual(pendingURLsHits.withLock { $0 }, 0)
+            XCTAssertEqual(approvalSessionHits.withLock { $0 }, 1)
+            XCTAssertEqual(registryEmissions.count, 0)
+
+            manager.startupRestorePolicy = .allSavedWindows
+            XCTAssertEqual(allWindowsHits.withLock { $0 }, 0)
+            XCTAssertEqual(pendingURLsHits.withLock { $0 }, 0)
+            XCTAssertEqual(registryEmissions.count, 1)
+
+            // Setting the same policy again does not republish registry changes.
+            manager.startupRestorePolicy = .allSavedWindows
+            XCTAssertEqual(registryEmissions.count, 1)
+
+            manager.autoRestoreWorkspacesEnabled = false
+            XCTAssertEqual(manager.startupRestorePolicy, .workspaceChooser)
+            XCTAssertEqual(registryEmissions.count, 2)
         }
-        withObservationTracking {
-            _ = manager.pendingURLs.count
-        } onChange: {
-            pendingURLsHits.withLock { $0 += 1 }
+
+        func testPendingURLInvalidatesItsReadersWithoutBroadcastingARegistryChange() {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Pending-\(UUID()).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+            let hits = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = manager.pendingURLs.count
+            } onChange: {
+                hits.withLock { $0 += 1 }
+            }
+            let registry = EmissionCounter()
+            let subscription = manager.registryWillChange.sink { _ in registry.count += 1 }
+            defer { subscription.cancel() }
+
+            manager.pendingURLs.append(url)
+            XCTAssertEqual(hits.withLock { $0 }, 1)
+            XCTAssertEqual(manager.pendingURLs, [url])
+            XCTAssertEqual(registry.count, 0)
         }
-        withObservationTracking {
-            _ = manager.mcpApprovalSessionOnlyGeneration
-        } onChange: {
-            approvalSessionHits.withLock { $0 += 1 }
+
+        func testCarrierSubscriptionUsesCurrentWindowsAndDetachesRemovedWindows() async {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Carriers-\(UUID()).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+            let window = WindowState(
+                windowStatesManager: manager,
+                loadStoredAPISettingsDataOnInit: false,
+                automaticProviderModelDiscoveryEnabled: false
+            )
+            await window.workspaceManager.awaitInitialized()
+            manager.allWindows = [window]
+
+            /// Wait for the preceding carrier events on the main queue.
+            func drainCarriers() async {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
+
+            let events = EmissionCounter()
+            let subscription = manager.sessionCarrierChanges.sink { _ in events.count += 1 }
+            await drainCarriers()
+            XCTAssertEqual(events.count, 1)
+            window.workspaceManager.workspaces = [WorkspaceModel(name: "Carrier", repoPaths: [])]
+            await drainCarriers()
+            XCTAssertEqual(events.count, 2)
+
+            manager.allWindows = []
+            await drainCarriers()
+            XCTAssertEqual(events.count, 3)
+            window.workspaceManager.workspaces = []
+            await drainCarriers()
+            XCTAssertEqual(events.count, 3)
+            subscription.cancel()
+            window.beginClose()
+            await window.tearDown()
         }
 
-        let registryEmissions = EmissionCounter()
-        let subscription = manager.registryWillChange.sink { _ in registryEmissions.count += 1 }
-        defer { subscription.cancel() }
+        func testRegistryObserverCanChangeTheRestorePreferenceDuringDelivery() {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Policy-\(UUID()).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: url,
+                startupRestorePolicy: .workspaceChooser
+            )
+            let picker = WorkspaceWindowRegistryState(registry: manager)
+            var policies: [WindowStartupRestorePolicy] = []
+            let subscription = manager.registryWillChange.sink { _ in
+                policies.append(picker.startupRestorePolicy)
+                if policies.count == 1 {
+                    XCTAssertTrue(picker.autoRestoreWorkspacesEnabled)
+                    picker.autoRestoreWorkspacesEnabled = false
+                }
+            }
+            defer { subscription.cancel() }
+            picker.startupRestorePolicy = .lastActiveWindow
+            XCTAssertEqual(policies, [.lastActiveWindow, .workspaceChooser])
+            XCTAssertEqual(picker.startupRestorePolicy, .workspaceChooser)
+            XCTAssertFalse(picker.autoRestoreWorkspacesEnabled)
 
-        manager.setMCPApprovalHostForTesting(42)
-        manager.setMCPApprovalAlwaysAllow(false, generation: 7)
-        XCTAssertEqual(allWindowsHits.withLock { $0 }, 0)
-        XCTAssertEqual(pendingURLsHits.withLock { $0 }, 0)
-        XCTAssertEqual(approvalSessionHits.withLock { $0 }, 1)
-        XCTAssertEqual(registryEmissions.count, 0)
-
-        manager.startupRestorePolicy = .allSavedWindows
-        XCTAssertEqual(allWindowsHits.withLock { $0 }, 0)
-        XCTAssertEqual(pendingURLsHits.withLock { $0 }, 0)
-        XCTAssertEqual(registryEmissions.count, 1)
-
-        // Setting the same policy again does not republish registry changes.
-        manager.startupRestorePolicy = .allSavedWindows
-        XCTAssertEqual(registryEmissions.count, 1)
-
-        manager.autoRestoreWorkspacesEnabled = false
-        XCTAssertEqual(manager.startupRestorePolicy, .workspaceChooser)
-        XCTAssertEqual(registryEmissions.count, 2)
-    }
+            let hits = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = picker.startupRestorePolicy
+            } onChange: {
+                hits.withLock { $0 += 1 }
+            }
+            picker.autoRestoreWorkspacesEnabled = false
+            XCTAssertEqual(hits.withLock { $0 }, 0)
+            XCTAssertEqual(policies.count, 2)
+            picker.autoRestoreWorkspacesEnabled = true
+            XCTAssertEqual(hits.withLock { $0 }, 1)
+            XCTAssertEqual(policies, [.lastActiveWindow, .workspaceChooser, .allSavedWindows])
+        }
+    #endif
 
     func testWindowNotificationRouterDeliversTargetedNotificationsAndCleansUpOnUninstall() async {
         let tempSessionURL = FileManager.default.temporaryDirectory
