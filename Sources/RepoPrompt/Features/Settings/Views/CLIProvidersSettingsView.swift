@@ -24,7 +24,7 @@ struct CLIProvidersSettingsView: View {
         )
     }
 
-    @ObservedObject var viewModel: APISettingsViewModel
+    @Bindable var viewModel: APISettingsViewModel
     let promptViewModel: PromptViewModel
     let codexSessionFence = CodexManagedSessionFence.shared
     let windowID: Int

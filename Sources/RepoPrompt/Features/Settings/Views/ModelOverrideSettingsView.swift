@@ -5,7 +5,7 @@ import SwiftUI
 
 struct ModelOverridesSettingsView: View {
     var overrides = GlobalSettingsStore.shared
-    @ObservedObject var apiSettingsViewModel: APISettingsViewModel
+    let apiSettingsViewModel: APISettingsViewModel
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     // 1️⃣  Add right after existing @ObservedObject declarations
@@ -114,7 +114,7 @@ struct ModelOverridesSettingsView: View {
         .onAppear {
             scheduleRecomputeSections(updateExpanded: true, immediate: true)
         }
-        .onReceive(apiSettingsViewModel.$availableModels) { _ in
+        .onChange(of: apiSettingsViewModel.availableModels) { _, _ in
             scheduleRecomputeSections(updateExpanded: false)
         }
     }

@@ -133,23 +133,10 @@ final class AgentOnboardingWizardViewModel {
 
     private func setupSubscriptions() {
         guard let api = apiSettingsViewModel else { return }
-        /// The initial snapshot was read during setup. Ignore each publisher's initial replay.
-        func changes(_ source: Published<some Equatable>.Publisher) -> AnyPublisher<Void, Never> {
-            source.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher()
-        }
-        Publishers.MergeMany([
-            changes(api.$isClaudeCodeConnected), changes(api.$claudeCodeError),
-            changes(api.$isCodexConnected), changes(api.$codexError),
-            changes(api.$isOpenCodeConnected), changes(api.$openCodeError),
-            changes(api.$isCursorConnected), changes(api.$cursorError),
-            changes(api.$isGrokBuildConnected), changes(api.$grokBuildError),
-            changes(api.$isAntigravityConnected), changes(api.$isAntigravityRuntimeInstalled),
-            changes(api.$isTestingAntigravity), changes(api.$antigravityError),
-            changes(api.$isOpenAIKeyValid)
-        ])
-        .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
-        .sink { [weak self] _ in self?.refreshProviderStatus() }
-        .store(in: &cancellables)
+        api.events.onboardingProviderStatusChanges
+            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshProviderStatus() }
+            .store(in: &cancellables)
     }
 
     // MARK: - Refresh
@@ -208,11 +195,9 @@ final class AgentOnboardingWizardViewModel {
 
     // MARK: - Inline Provider Testing
 
-    /// The rows read live CLI state from API settings. Its Combine changes are forwarded
-    /// through the same refresh as the provider snapshot, including error-only changes.
+    /// The rows read live CLI state directly from `@Observable` API settings.
     private var inlineProviderSettings: APISettingsViewModel? {
-        _ = providerStatus
-        return apiSettingsViewModel
+        apiSettingsViewModel
     }
 
     var claudeCodeConnected: Bool {

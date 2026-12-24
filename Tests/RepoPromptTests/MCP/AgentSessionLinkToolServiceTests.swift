@@ -5002,7 +5002,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                       reservation: reservation, initialSnapshot: host.agentSessionLinkObservationSnapshot(for: candidate), sourcePublicationSequence: 1
                   ) else { return XCTFail("Expected managed link") }
             let available = expectation(description: "Cached Claude availability")
-            let subscription = window.apiSettingsViewModel.$agentAvailability.first { $0.claudeCodeAvailable }.sink { _ in available.fulfill() }
+            let subscription = window.apiSettingsViewModel.events.agentAvailabilityChanges.first { $0.claudeCodeAvailable }.sink { _ in available.fulfill() }
             window.apiSettingsViewModel.isClaudeCodeConnected = true
             await fulfillment(of: [available], timeout: 2)
             subscription.cancel()

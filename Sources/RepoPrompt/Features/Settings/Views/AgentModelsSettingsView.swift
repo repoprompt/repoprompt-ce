@@ -30,7 +30,7 @@ import SwiftUI
 /// inline with row-level and bulk Apply controls.
 struct AgentModelsSettingsView: View {
     let promptVM: PromptViewModel
-    @ObservedObject var apiSettingsVM: APISettingsViewModel
+    let apiSettingsVM: APISettingsViewModel
     let windowID: Int
     let workspaceID: UUID?
     let workspaceName: String?

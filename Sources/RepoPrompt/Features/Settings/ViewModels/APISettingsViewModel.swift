@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
@@ -10,15 +11,18 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 @MainActor
-public class APISettingsViewModel: ObservableObject {
-    @Published var openRouterConfig: OpenRouterConfiguration = ProviderConfigurationManager.shared.getOpenRouterConfiguration() {
+@Observable
+public final class APISettingsViewModel {
+    @ObservationIgnored let events = APISettingsEventBus()
+
+    var openRouterConfig: OpenRouterConfiguration = ProviderConfigurationManager.shared.getOpenRouterConfiguration() {
         didSet {
             ProviderConfigurationManager.shared.saveOpenRouterConfiguration(openRouterConfig)
         }
     }
 
-    @Published var azureHTTPConsentEndpoint: String?
-    @Published var azureBaseURL: String = "" {
+    var azureHTTPConsentEndpoint: String?
+    var azureBaseURL: String = "" {
         didSet {
             if azureHTTPConsentEndpoint != ProviderEndpointConsent.endpointIdentity(azureConsentURL) {
                 azureHTTPConsentEndpoint = nil
@@ -26,16 +30,16 @@ public class APISettingsViewModel: ObservableObject {
         }
     }
 
-    @Published var azureApiKey: String = ""
-    @Published var azureApiVersion: String = "2025-04-01-preview"
-    @Published private(set) var availableAzureModels: [AzureOpenAIConfiguration.ModelDescriptor] = AzureOpenAIProvider.defaultModelDescriptors
-    @Published var isAzureKeyValid: Bool = false
-    @Published var azureCustomModel: String = UserDefaults.standard.string(forKey: "customModelAzure") ?? ""
-    @Published var anthropicApiKey: String = ""
-    @Published var openAIApiKey: String = ""
-    @Published var openAIHTTPConsentEndpoint: String? = UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint")
+    var azureApiKey: String = ""
+    var azureApiVersion: String = "2025-04-01-preview"
+    private(set) var availableAzureModels: [AzureOpenAIConfiguration.ModelDescriptor] = AzureOpenAIProvider.defaultModelDescriptors
+    var isAzureKeyValid: Bool = false
+    var azureCustomModel: String = UserDefaults.standard.string(forKey: "customModelAzure") ?? ""
+    var anthropicApiKey: String = ""
+    var openAIApiKey: String = ""
+    var openAIHTTPConsentEndpoint: String? = UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint")
 
-    @Published var openAIBaseURL: String = UserDefaults.standard.string(forKey: "customBaseURLOpenAI") ?? "" {
+    var openAIBaseURL: String = UserDefaults.standard.string(forKey: "customBaseURLOpenAI") ?? "" {
         didSet {
             if openAIHTTPConsentEndpoint != ProviderEndpointConsent.endpointIdentity(openAIConsentURL) {
                 openAIHTTPConsentEndpoint = nil
@@ -43,12 +47,12 @@ public class APISettingsViewModel: ObservableObject {
         }
     }
 
-    @Published var isOpenAIBaseURLValid: Bool = false
-    @Published var openAIServiceTier: String = UserDefaults.standard.string(forKey: "openAIServiceTier") ?? "auto"
-    @Published var openAIShowServiceTierVariants: Bool = UserDefaults.standard.bool(forKey: "openAIShowServiceTierVariants")
-    @Published var ollamaURL: String = "http://localhost:11434"
-    @Published var customProviderHTTPConsentEndpoint: String?
-    @Published var customProviderURL: String = "" {
+    var isOpenAIBaseURLValid: Bool = false
+    var openAIServiceTier: String = UserDefaults.standard.string(forKey: "openAIServiceTier") ?? "auto"
+    var openAIShowServiceTierVariants: Bool = UserDefaults.standard.bool(forKey: "openAIShowServiceTierVariants")
+    var ollamaURL: String = "http://localhost:11434"
+    var customProviderHTTPConsentEndpoint: String?
+    var customProviderURL: String = "" {
         didSet {
             if customProviderHTTPConsentEndpoint != ProviderEndpointConsent.endpointIdentity(customProviderConsentURL) {
                 customProviderHTTPConsentEndpoint = nil
@@ -56,51 +60,46 @@ public class APISettingsViewModel: ObservableObject {
         }
     }
 
-    @Published var customProviderApiKey: String = ""
-    @Published var isCustomProviderValid: Bool = false
-    @Published private(set) var keychainAccessDiagnostics: [APIKeychainAccessDiagnostic] = []
-    @Published var availableCustomModels: [String] = []
+    var customProviderApiKey: String = ""
+    var isCustomProviderValid: Bool = false
+    private(set) var keychainAccessDiagnostics: [APIKeychainAccessDiagnostic] = []
+    var availableCustomModels: [String] = []
     // Cached set for quick lookup – avoids repeated UserDefaults decoding
-    @Published private(set) var customEnabledModelSet: Set<String> = []
-    @Published var customProviderMaxTokensString: String = "8192" // Add the missing property with default
-    @Published var customProviderUserModel: String = UserDefaults.standard.string(forKey: "customProviderUserModel") ?? ""
-    @Published var customProviderIncludeContentType: Bool = false
+    private(set) var customEnabledModelSet: Set<String> = []
+    var customProviderMaxTokensString: String = "8192" // Add the missing property with default
+    var customProviderUserModel: String = UserDefaults.standard.string(forKey: "customProviderUserModel") ?? ""
+    var customProviderIncludeContentType: Bool = false
 
-    @Published var geminiApiKey: String = ""
-    @Published var isGeminiKeyValid: Bool = false
-    @Published var isAnthropicKeyValid: Bool = false
-    @Published var isOpenAIKeyValid: Bool = false
-    @Published var isOllamaURLValid: Bool = false
-    @Published var isOllamaModelValid: Bool = false
-    @Published private(set) var availableModels: [AIModel] = []
-    @Published var availableLocalModels: [String] = []
-    @AppStorage("ollamaModel") var ollamaModel: String = ""
+    var geminiApiKey: String = ""
+    var isGeminiKeyValid: Bool = false
+    var isAnthropicKeyValid: Bool = false
+    var isOpenAIKeyValid: Bool = false
+    var isOllamaURLValid: Bool = false
+    var isOllamaModelValid: Bool = false
+    private(set) var availableModels: [AIModel] = []
+    var availableLocalModels: [String] = []
+    var ollamaModel: String = UserDefaults.standard.string(forKey: "ollamaModel") ?? "" {
+        didSet {
+            if ollamaModel != oldValue { UserDefaults.standard.set(ollamaModel, forKey: "ollamaModel") }
+        }
+    }
 
-    // NEW:
-    @Published var deepSeekApiKey: String = ""
-    @Published var isDeepSeekKeyValid: Bool = false
-
-    // NEW: Fireworks
-    @Published var fireworksApiKey: String = ""
-    @Published var isFireworksKeyValid: Bool = false
-
-    // NEW: Grok
-    @Published var grokApiKey: String = ""
-    @Published var isGrokKeyValid: Bool = false
-
-    // NEW: Groq
-    @Published var groqApiKey: String = ""
-    @Published var isGroqKeyValid: Bool = false
-
-    // NEW: Z.AI
-    @Published var zaiApiKey: String = ""
-    @Published var isZaiKeyValid: Bool = false
+    var deepSeekApiKey: String = ""
+    var isDeepSeekKeyValid: Bool = false
+    var fireworksApiKey: String = ""
+    var isFireworksKeyValid: Bool = false
+    var grokApiKey: String = ""
+    var isGrokKeyValid: Bool = false
+    var groqApiKey: String = ""
+    var isGroqKeyValid: Bool = false
+    var zaiApiKey: String = ""
+    var isZaiKeyValid: Bool = false
 
     // Claude Code
-    @Published var isClaudeCodeConnected: Bool = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected")
-    @Published private(set) var claudeCodeCLIStatus: ClaudeCodeCLIStatus = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected") ? .binaryPresent : .unknown
-    @Published var claudeCodeError: String? = nil
-    var claudeCodeLogCollector: CLIProcessLogCollector?
+    var isClaudeCodeConnected: Bool = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected")
+    private(set) var claudeCodeCLIStatus: ClaudeCodeCLIStatus = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected") ? .binaryPresent : .unknown
+    var claudeCodeError: String?
+    @ObservationIgnored var claudeCodeLogCollector: CLIProcessLogCollector?
 
     var showsClaudeCodeConnectedBadge: Bool {
         isClaudeCodeConnected && claudeCodeError == nil
@@ -126,38 +125,38 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     // Codex CLI
-    @Published var isCodexConnected: Bool = UserDefaults.standard.bool(forKey: "CodexCLIConnected")
-    @Published var codexError: String? = nil
-    @Published private(set) var codexConnectionPhase: CodexConnectionPhase = UserDefaults.standard.bool(forKey: "CodexCLIConnected") ? .connected(resolvedExecutable: nil) : .idle
-    @Published private(set) var codexManagedLoginFlow: CodexManagedLoginFlow?
-    @Published private(set) var managedCodexAccount: CodexManagedAccount?
-    @Published private(set) var availableCodexModels: [CodexAppServerClient.RemoteModel] = []
-    var codexLogCollector: CLIProcessLogCollector?
-    var codexManagedLoginOperationID: UUID?
+    var isCodexConnected: Bool = UserDefaults.standard.bool(forKey: "CodexCLIConnected")
+    var codexError: String?
+    private(set) var codexConnectionPhase: CodexConnectionPhase = UserDefaults.standard.bool(forKey: "CodexCLIConnected") ? .connected(resolvedExecutable: nil) : .idle
+    private(set) var codexManagedLoginFlow: CodexManagedLoginFlow?
+    private(set) var managedCodexAccount: CodexManagedAccount?
+    private(set) var availableCodexModels: [CodexAppServerClient.RemoteModel] = []
+    @ObservationIgnored var codexLogCollector: CLIProcessLogCollector?
+    @ObservationIgnored var codexManagedLoginOperationID: UUID?
     // OpenCode CLI / ACP
-    @Published var isOpenCodeConnected: Bool = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected")
-    @Published var openCodeError: String? = nil
-    @Published private(set) var availableOpenCodeModelOptions: [AgentModelOption] = []
-    var openCodeLogCollector: CLIProcessLogCollector?
+    var isOpenCodeConnected: Bool = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected")
+    var openCodeError: String?
+    private(set) var availableOpenCodeModelOptions: [AgentModelOption] = []
+    @ObservationIgnored var openCodeLogCollector: CLIProcessLogCollector?
     // Cursor Agent CLI / ACP
-    @Published var isCursorConnected: Bool = UserDefaults.standard.bool(forKey: "CursorCLIConnected")
-    @Published var cursorError: String? = nil
-    @Published private(set) var availableCursorModelOptions: [AgentModelOption] = []
-    var cursorLogCollector: CLIProcessLogCollector?
+    var isCursorConnected: Bool = UserDefaults.standard.bool(forKey: "CursorCLIConnected")
+    var cursorError: String?
+    private(set) var availableCursorModelOptions: [AgentModelOption] = []
+    @ObservationIgnored var cursorLogCollector: CLIProcessLogCollector?
     // Grok Build CLI / ACP
-    @Published var isGrokBuildConnected: Bool = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected")
-    @Published var grokBuildError: String? = nil
-    @Published private(set) var availableGrokBuildModelOptions: [AgentModelOption] = []
-    var grokBuildLogCollector: CLIProcessLogCollector?
+    var isGrokBuildConnected: Bool = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected")
+    var grokBuildError: String?
+    private(set) var availableGrokBuildModelOptions: [AgentModelOption] = []
+    @ObservationIgnored var grokBuildLogCollector: CLIProcessLogCollector?
 
     /// Installed-runtime inputs are refreshed when CLI Providers or Agent Decisions is shown.
     /// They intentionally remain separate from current-process Router verification.
-    @Published private(set) var isAntigravityRuntimeInstalled = false
-    @Published private(set) var isAntigravityCLIInstalled = false
-    @Published private(set) var isAntigravityConnected = false
-    @Published private(set) var isTestingAntigravity = false
-    @Published private(set) var antigravityError: String?
-    var antigravityModelsTask: Task<Void, Never>?
+    private(set) var isAntigravityRuntimeInstalled = false
+    private(set) var isAntigravityCLIInstalled = false
+    private(set) var isAntigravityConnected = false
+    private(set) var isTestingAntigravity = false
+    private(set) var antigravityError: String?
+    @ObservationIgnored var antigravityModelsTask: Task<Void, Never>?
 
     enum AntigravitySetupStatus: String {
         case notInstalled = "Not Installed"
@@ -170,84 +169,89 @@ public class APISettingsViewModel: ObservableObject {
         return isAntigravityConnected ? .connected : .installed
     }
 
-    @Published private(set) var isDevinRuntimeInstalled = false
-    @Published private(set) var directConnectedCLIProviders: Set<AgentProviderKind> = []
+    private(set) var isDevinRuntimeInstalled = false
+    private(set) var directConnectedCLIProviders: Set<AgentProviderKind> = []
 
     /// CLI connection flags are persisted configuration hints, not proof that the provider is
     /// usable in the current process. Context Builder restoration waits for this validation pass
     /// before accepting or replacing a saved provider/model selection.
-    @Published private(set) var isContextBuilderProviderValidationComplete = false
-    @Published private(set) var contextBuilderVerifiedCLIProviders: Set<AgentProviderKind> = []
-    var contextBuilderProviderValidationTask: Task<Void, Never>?
+    private(set) var isContextBuilderProviderValidationComplete = false
+    private(set) var contextBuilderVerifiedCLIProviders: Set<AgentProviderKind> = []
+    @ObservationIgnored var contextBuilderProviderValidationTask: Task<Void, Never>?
 
-    @Published var openRouterApiKey: String = ""
-    @Published var isOpenRouterKeyValid: Bool = false
-    @Published var customOpenRouterModels: [String] = []
-    @Published var validOpenRouterModels: Set<String> = []
+    var openRouterApiKey: String = ""
+    var isOpenRouterKeyValid: Bool = false
+    var customOpenRouterModels: [String] = []
+    var validOpenRouterModels: Set<String> = []
 
     // New properties for fetched OpenRouter models
-    @Published var fetchedOpenRouterModels: [String] = []
-    @Published var openRouterModelsSearchText: String = ""
+    var fetchedOpenRouterModels: [String] = []
+    var openRouterModelsSearchText: String = ""
 
     // Per-provider custom model strings (persisted to UserDefaults)
-    @Published var openAICustomModel: String = UserDefaults.standard.string(forKey: "customModelOpenAI") ?? ""
-    @Published var anthropicCustomModel: String = UserDefaults.standard.string(forKey: "customModelAnthropic") ?? ""
-    @Published var geminiCustomModel: String = UserDefaults.standard.string(forKey: "customModelGemini") ?? ""
-    @Published var deepSeekCustomModel: String = UserDefaults.standard.string(forKey: "customModelDeepSeek") ?? ""
-    @Published var fireworksCustomModel: String = UserDefaults.standard.string(forKey: "customModelFireworks") ?? ""
-    @Published var grokCustomModel: String = UserDefaults.standard.string(forKey: "customModelGrok") ?? "" // NEW
-    @Published var groqCustomModel: String = UserDefaults.standard.string(forKey: "customModelGroq") ?? "" // NEW
-    @Published var zaiCustomModel: String = UserDefaults.standard.string(forKey: "customModelZAI") ?? ""
-    @Published var isFetchingOpenRouterModels: Bool = false
-    @AppStorage("includeDefaultOpenRouterModels") var includeDefaultOpenRouterModels: Bool = true
+    var openAICustomModel: String = UserDefaults.standard.string(forKey: "customModelOpenAI") ?? ""
+    var anthropicCustomModel: String = UserDefaults.standard.string(forKey: "customModelAnthropic") ?? ""
+    var geminiCustomModel: String = UserDefaults.standard.string(forKey: "customModelGemini") ?? ""
+    var deepSeekCustomModel: String = UserDefaults.standard.string(forKey: "customModelDeepSeek") ?? ""
+    var fireworksCustomModel: String = UserDefaults.standard.string(forKey: "customModelFireworks") ?? ""
+    var grokCustomModel: String = UserDefaults.standard.string(forKey: "customModelGrok") ?? ""
+    var groqCustomModel: String = UserDefaults.standard.string(forKey: "customModelGroq") ?? ""
+    var zaiCustomModel: String = UserDefaults.standard.string(forKey: "customModelZAI") ?? ""
+    var isFetchingOpenRouterModels: Bool = false
+    var includeDefaultOpenRouterModels: Bool = UserDefaults.standard.object(forKey: "includeDefaultOpenRouterModels") as? Bool ?? true {
+        didSet {
+            if includeDefaultOpenRouterModels != oldValue {
+                UserDefaults.standard.set(includeDefaultOpenRouterModels, forKey: "includeDefaultOpenRouterModels")
+            }
+        }
+    }
 
-    @Published var isAddingCustomModel = false
-    @Published var lastErrorMessage: String?
+    var isAddingCustomModel = false
+    var lastErrorMessage: String?
 
-    // NEW – fetched model lists per provider
-    @Published var availableOpenAIModels: [String] = []
-    @Published var availableDeepSeekModels: [String] = []
-    @Published var availableFireworksModels: [String] = []
-    @Published var availableGrokModels: [String] = [] // NEW
-    @Published var availableGroqModels: [String] = [] // NEW
-    @Published var availableZAIModels: [String] = []
+    // Fetched model lists per provider
+    var availableOpenAIModels: [String] = []
+    var availableDeepSeekModels: [String] = []
+    var availableFireworksModels: [String] = []
+    var availableGrokModels: [String] = []
+    var availableGroqModels: [String] = []
+    var availableZAIModels: [String] = []
 
     // ── Model-list fetch tasks (one per provider) ───────────────────────────
-    var openAIModelsTask: Task<Void, Never>?
-    var deepSeekModelsTask: Task<Void, Never>?
-    var fireworksModelsTask: Task<Void, Never>?
-    var grokModelsTask: Task<Void, Never>? // NEW
-    var groqModelsTask: Task<Void, Never>? // NEW
-    var codexModelsTask: Task<Void, Never>?
-    var openCodeModelsTask: Task<Void, Never>?
-    var cursorModelsTask: Task<Void, Never>?
-    var cursorModelsRefreshTask: Task<Void, Never>?
-    @Published private(set) var isDiscoveringCursorModels = false
-    @Published private(set) var cursorModelDiscoveryMessage: String?
-    var grokBuildModelsTask: Task<Void, Never>?
-    var devinModelsTask: Task<Void, Never>?
-    @Published private(set) var isDiscoveringDevinModels = false
-    @Published private(set) var devinModelDiscoveryMessage: String?
-    var openRouterModelsTask: Task<Void, Never>?
-    var customModelsTask: Task<Void, Never>?
-    var initialLoadTask: Task<Void, Never>?
-    var cliConnectionCancellables = Set<AnyCancellable>()
-    var hasLoadedStoredData = false
-    var isLoadingStoredData = false
-    var hasStoredZAIKey = false
-    var agentAvailabilityCancellable: AnyCancellable?
+    @ObservationIgnored var openAIModelsTask: Task<Void, Never>?
+    @ObservationIgnored var deepSeekModelsTask: Task<Void, Never>?
+    @ObservationIgnored var fireworksModelsTask: Task<Void, Never>?
+    @ObservationIgnored var grokModelsTask: Task<Void, Never>?
+    @ObservationIgnored var groqModelsTask: Task<Void, Never>?
+    @ObservationIgnored var codexModelsTask: Task<Void, Never>?
+    @ObservationIgnored var openCodeModelsTask: Task<Void, Never>?
+    @ObservationIgnored var cursorModelsTask: Task<Void, Never>?
+    @ObservationIgnored var cursorModelsRefreshTask: Task<Void, Never>?
+    private(set) var isDiscoveringCursorModels = false
+    private(set) var cursorModelDiscoveryMessage: String?
+    @ObservationIgnored var grokBuildModelsTask: Task<Void, Never>?
+    @ObservationIgnored var devinModelsTask: Task<Void, Never>?
+    private(set) var isDiscoveringDevinModels = false
+    private(set) var devinModelDiscoveryMessage: String?
+    @ObservationIgnored var openRouterModelsTask: Task<Void, Never>?
+    @ObservationIgnored var customModelsTask: Task<Void, Never>?
+    @ObservationIgnored var initialLoadTask: Task<Void, Never>?
+    @ObservationIgnored var cliConnectionCancellables = Set<AnyCancellable>()
+    @ObservationIgnored var hasLoadedStoredData = false
+    @ObservationIgnored var isLoadingStoredData = false
+    @ObservationIgnored var hasStoredZAIKey = false
 
     /// Current Claude Code-compatible backend configurations (GLM/Z.ai, Kimi, Custom), keyed by backend ID.
     ///
     /// SEARCH-HELPER: Claude-Compatible Backends settings state, compatibleBackendConfigs,
     /// Claude Code GLM mapping edits, Kimi Code settings, Custom Claude-compatible backend
-    @Published var compatibleBackendConfigs: [ClaudeCodeCompatibleBackendID: ClaudeCodeCompatibleBackendConfig] = [:]
+    var compatibleBackendConfigs: [ClaudeCodeCompatibleBackendID: ClaudeCodeCompatibleBackendConfig] = [:]
 
     /// Whether each Claude Code-compatible backend has a stored API secret. For `.glmZAI`
     /// this mirrors the shared Z.ai API provider key; for other backends it reflects
     /// the backend-specific secret in `ClaudeCodeCompatibleBackendStore`.
-    @Published var compatibleBackendSecretPresence: [ClaudeCodeCompatibleBackendID: Bool] = [:]
-    @Published private(set) var compatibleBackendLastTestResult: [ClaudeCodeCompatibleBackendID: ClaudeCompatibleBackendTestResult] = [:]
+    var compatibleBackendSecretPresence: [ClaudeCodeCompatibleBackendID: Bool] = [:]
+    private(set) var compatibleBackendLastTestResult: [ClaudeCodeCompatibleBackendID: ClaudeCompatibleBackendTestResult] = [:]
 
     let compatibleBackendStore: ClaudeCodeCompatibleBackendStore = .shared
 
@@ -269,18 +273,15 @@ public class APISettingsViewModel: ObservableObject {
         )
     }
 
-    /// Published mirror of `agentModeAvailabilityContext`. Consumers subscribe to this
-    /// instead of listening for change notifications: `@Published` replays the current
-    /// value on subscription, so observers constructed after a state change still
-    /// initialize correctly, and duplicate emissions are filtered by value with
-    /// `removeDuplicates()` rather than by guessing on the producer side whether a
-    /// notification is "needed".
-    @Published private(set) var agentAvailability: AgentModelCatalog.AvailabilityContext = .none
+    /// Cached mirror of `agentModeAvailabilityContext`, also replayed via
+    /// `events.agentAvailabilityChanges` for non-view subscribers constructed after a state change.
+    private(set) var agentAvailability: AgentModelCatalog.AvailabilityContext = .none
 
     func refreshAgentAvailability() {
         let next = agentModeAvailabilityContext
         guard next != agentAvailability else { return }
         agentAvailability = next
+        events.sendAgentAvailability(next)
     }
 
     /// Refreshes the availability used by provider cards and model pickers. Launches
@@ -296,8 +297,8 @@ public class APISettingsViewModel: ObservableObject {
         return !Task.isCancelled && !hasPreparedForWindowClose
     }
 
-    @Published private(set) var isCLIAvailabilityInitialized = false
-    var cliAvailabilityRefresh: (task: Task<Bool, Never>, forced: Bool)?
+    private(set) var isCLIAvailabilityInitialized = false
+    @ObservationIgnored var cliAvailabilityRefresh: (task: Task<Bool, Never>, forced: Bool)?
 
     /// Async consumers can join startup before treating a cached absence as authoritative.
     func awaitInitialCLIAvailability() async throws {
@@ -348,14 +349,17 @@ public class APISettingsViewModel: ObservableObject {
             let modelsChanged = standalone != isAntigravityCLIInstalled || devin != isDevinRuntimeInstalled
             applyCLIAvailability(standalone: standalone, runtime: runtime, devin: devin)
             if modelsChanged { rebuildAvailableModels() }
-            if !isCLIAvailabilityInitialized { isCLIAvailabilityInitialized = true }
+            if !isCLIAvailabilityInitialized {
+                isCLIAvailabilityInitialized = true
+                events.sendCLIAvailabilityInitialized(true)
+            }
             return modelsChanged
         }
         cliAvailabilityRefresh = (task, forceDevinRefresh)
         return await task.value
     }
 
-    var settingsCLIStatusRefresh: Task<Void, Never>?
+    @ObservationIgnored var settingsCLIStatusRefresh: Task<Void, Never>?
 
     func refreshSettingsCLIStatus() {
         guard !hasPreparedForWindowClose, settingsCLIStatusRefresh == nil else { return }
@@ -398,31 +402,7 @@ public class APISettingsViewModel: ObservableObject {
         if isDevinRuntimeInstalled { providers.insert(.devin) }
         guard providers != directConnectedCLIProviders else { return }
         directConnectedCLIProviders = providers
-    }
-
-    /// Safety net behind the explicit `refreshAgentAvailability()` calls: recompute
-    /// whenever any published input of the availability context changes, so mutation
-    /// paths without an explicit refresh still converge. The main-queue hop defers the
-    /// recompute past `@Published`'s willSet emission, when the new value is readable.
-    func installAgentAvailabilityObservers() {
-        agentAvailabilityCancellable = Publishers.MergeMany([
-            $isClaudeCodeConnected.map { _ in () }.eraseToAnyPublisher(),
-            $isCodexConnected.map { _ in () }.eraseToAnyPublisher(),
-            $isOpenCodeConnected.map { _ in () }.eraseToAnyPublisher(),
-            $isCursorConnected.map { _ in () }.eraseToAnyPublisher(),
-            $isGrokBuildConnected.map { _ in () }.eraseToAnyPublisher(),
-            $isAntigravityRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
-            $isAntigravityConnected.map { _ in () }.eraseToAnyPublisher(),
-            $isDevinRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
-            $claudeCodeCLIStatus.map { _ in () }.eraseToAnyPublisher(),
-            $compatibleBackendConfigs.map { _ in () }.eraseToAnyPublisher(),
-            $compatibleBackendSecretPresence.map { _ in () }.eraseToAnyPublisher()
-        ])
-        .receive(on: DispatchQueue.main)
-        .sink { [weak self] _ in
-            self?.refreshDirectConnectedCLIProviders()
-            self?.refreshAgentAvailability()
-        }
+        events.sendDirectConnectedCLIProviders(providers)
     }
 
     /// Availability safe for restoring persisted Context Builder selections. A persisted
@@ -491,6 +471,7 @@ public class APISettingsViewModel: ObservableObject {
         }
         guard updated != contextBuilderVerifiedCLIProviders else { return }
         contextBuilderVerifiedCLIProviders = updated
+        events.sendContextBuilderValidation(verified: updated, isComplete: isContextBuilderProviderValidationComplete)
     }
 
     func contextBuilderProviderIsConnected(_ provider: AgentProviderKind) -> Bool {
@@ -585,6 +566,7 @@ public class APISettingsViewModel: ObservableObject {
         codexError = nil
         stopCodexModelsSubscription()
         availableCodexModels = []
+        events.sendCodexModelsChanged()
     }
 
     func refreshManagedCodexAccountSnapshotIfConnected() async {
@@ -646,7 +628,7 @@ public class APISettingsViewModel: ObservableObject {
     let codexExecutablePreflight: @MainActor @Sendable (CLIProcessLogCollector?) async -> CodexProviderHelpers.CodexExecutableResolution
     let storedDataLoadBoundary: (@MainActor @Sendable () async -> Void)?
     let contextBuilderProviderValidationWillBegin: (@MainActor @Sendable () async -> Void)?
-    var hasPreparedForWindowClose = false
+    @ObservationIgnored var hasPreparedForWindowClose = false
 
     init(
         aiQueriesService: AIQueriesService,
@@ -684,10 +666,12 @@ public class APISettingsViewModel: ObservableObject {
             applyCLIAvailability(standalone: standalone, runtime: antigravityRuntimeInstalledProvider?() ?? standalone, devin: devin)
             if standalone || devin { rebuildAvailableModels() }
         }
-        installAgentAvailabilityObservers()
+        refreshDirectConnectedCLIProviders()
         refreshAgentAvailability()
         let hasCompleteOverride = antigravityCLIInstalledProvider != nil && antigravityRuntimeInstalledProvider != nil && devinRuntimeInstalledProvider != nil
         isCLIAvailabilityInitialized = hasCompleteOverride
+        events.sendCLIAvailabilityInitialized(hasCompleteOverride)
+        events.start(observing: self)
         if !loadStoredDataOnInit, !hasCompleteOverride {
             Task { [weak self] in _ = await self?.refreshCLIAvailability() }
         }
@@ -735,8 +719,8 @@ public class APISettingsViewModel: ObservableObject {
 
     // Leases keep the exact captured settings owner active. Closing a window releases its UI
     // ownership, but subscriptions remain active while a runtime holds a lease.
-    private(set) var managedRuntimeLeaseCount = 0
-    var windowCloseRequested = false
+    @ObservationIgnored private(set) var managedRuntimeLeaseCount = 0
+    @ObservationIgnored var windowCloseRequested = false
 
     var canAcquireManagedRuntimeLease: Bool {
         !hasPreparedForWindowClose
@@ -787,8 +771,7 @@ public class APISettingsViewModel: ObservableObject {
         contextBuilderProviderValidationTask?.cancel()
         contextBuilderProviderValidationTask = nil
         cliConnectionCancellables.removeAll()
-        agentAvailabilityCancellable?.cancel()
-        agentAvailabilityCancellable = nil
+        events.stop()
     }
 
     deinit {
@@ -837,6 +820,7 @@ public class APISettingsViewModel: ObservableObject {
 
     func setAvailableModels(_ models: [AIModel]) {
         availableModels = models
+        events.sendAvailableModels(models)
     }
 
     func setClaudeCodeCLIStatus(_ status: ClaudeCodeCLIStatus) {
@@ -857,14 +841,17 @@ public class APISettingsViewModel: ObservableObject {
 
     func setAvailableCodexModels(_ models: [CodexAppServerClient.RemoteModel]) {
         availableCodexModels = models
+        events.sendCodexModelsChanged()
     }
 
     func setAvailableOpenCodeModelOptions(_ options: [AgentModelOption]) {
         availableOpenCodeModelOptions = options
+        events.sendACPModelOptionsChanged()
     }
 
     func setAvailableCursorModelOptions(_ options: [AgentModelOption]) {
         availableCursorModelOptions = options
+        events.sendACPModelOptionsChanged()
     }
 
     func setAvailableGrokBuildModelOptions(_ options: [AgentModelOption]) {
@@ -884,11 +871,15 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func setIsContextBuilderProviderValidationComplete(_ complete: Bool) {
+        guard complete != isContextBuilderProviderValidationComplete else { return }
         isContextBuilderProviderValidationComplete = complete
+        events.sendContextBuilderValidation(verified: contextBuilderVerifiedCLIProviders, isComplete: complete)
     }
 
     func setContextBuilderVerifiedCLIProviders(_ providers: Set<AgentProviderKind>) {
+        guard providers != contextBuilderVerifiedCLIProviders else { return }
         contextBuilderVerifiedCLIProviders = providers
+        events.sendContextBuilderValidation(verified: providers, isComplete: isContextBuilderProviderValidationComplete)
     }
 
     func setIsDiscoveringCursorModels(_ discovering: Bool) {

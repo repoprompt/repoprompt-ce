@@ -1199,22 +1199,20 @@ extension PromptViewModel {
         apiSettingsCancellables.removeAll()
         guard let apiSettingsViewModel else { return }
 
-        apiSettingsObserver = apiSettingsViewModel.$availableModels
+        apiSettingsObserver = apiSettingsViewModel.events.availableModelsChanges
             .sink { [weak self] models in
                 self?.setAvailableModels(models)
             }
 
-        // Level-triggered: `agentAvailability` replays the current provider
+        // Level-triggered: `agentAvailabilityChanges` replays the current provider
         // availability on subscription, so a PromptViewModel wired after startup key
         // load still initializes correctly. The remaining publishers cover Context
         // Builder verification/model-option state that is intentionally outside that
         // availability value.
         Publishers.MergeMany([
-            apiSettingsViewModel.$agentAvailability.map { _ in () }.eraseToAnyPublisher(),
-            apiSettingsViewModel.$isContextBuilderProviderValidationComplete.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            apiSettingsViewModel.$contextBuilderVerifiedCLIProviders.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            apiSettingsViewModel.$availableOpenCodeModelOptions.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            apiSettingsViewModel.$availableCursorModelOptions.dropFirst().map { _ in () }.eraseToAnyPublisher()
+            apiSettingsViewModel.events.agentAvailabilityChanges.map { _ in () }.eraseToAnyPublisher(),
+            apiSettingsViewModel.events.contextBuilderProviderValidationChanges.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            apiSettingsViewModel.events.acpModelOptionsChanges
         ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _ in

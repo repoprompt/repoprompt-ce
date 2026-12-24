@@ -5,7 +5,7 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct APISettingsView: View {
-    @ObservedObject var viewModel: APISettingsViewModel
+    @Bindable var viewModel: APISettingsViewModel
     let windowID: Int
     var onAPIKeyUpdated: (() -> Void)?
     var closeAction: (() -> Void)?

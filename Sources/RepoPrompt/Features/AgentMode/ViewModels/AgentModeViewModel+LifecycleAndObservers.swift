@@ -534,8 +534,8 @@ extension AgentModeViewModel {
         if let apiSettingsViewModel = promptManager.apiSettingsViewModel {
             // Level-triggered: the current availability is replayed on subscription and
             // later changes arrive deduplicated by value.
-            apiSettingsViewModel.$agentAvailability
-                .combineLatest(apiSettingsViewModel.$isCLIAvailabilityInitialized)
+            apiSettingsViewModel.events.agentAvailabilityChanges
+                .combineLatest(apiSettingsViewModel.events.isCLIAvailabilityInitializedChanges)
                 .filter(\.1)
                 .map(\.0)
                 .removeDuplicates()
@@ -544,15 +544,12 @@ extension AgentModeViewModel {
                     self?.handleAgentProviderAvailabilityChanged()
                 }
                 .store(in: &cancellables)
-            Publishers.CombineLatest(
-                apiSettingsViewModel.$contextBuilderVerifiedCLIProviders,
-                apiSettingsViewModel.$isContextBuilderProviderValidationComplete
-            )
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.handleModelRouterAvailabilityChanged()
-            }
-            .store(in: &cancellables)
+            apiSettingsViewModel.events.contextBuilderProviderValidationChanges
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.handleModelRouterAvailabilityChanged()
+                }
+                .store(in: &cancellables)
         }
 
         // Observe workspace file-system deltas and invalidate the skill catalog

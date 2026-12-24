@@ -23,7 +23,7 @@ import SwiftUI
 struct ContextBuilderSettingsView: View {
     let contextBuilderVM: ContextBuilderAgentViewModel
     let promptVM: PromptViewModel
-    @ObservedObject var apiSettingsVM: APISettingsViewModel
+    let apiSettingsVM: APISettingsViewModel
     let windowID: Int
     var onNavigate: ((SettingsTab) -> Void)?
 
