@@ -269,21 +269,118 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
         let session = vm.runtimeHost.scope.makeSession(tabID: UUID())
         let sessionID = UUID()
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID))
+        let tabID = session.tabID
         var observedPresence: [Bool] = []
-        let subscription = vm.objectWillChange.sink {
-            observedPresence.append(vm.sessions[session.tabID] != nil)
+        let subscription = vm.events.sessionsWillChange.sink {
+            observedPresence.append(vm.sessions[tabID] != nil)
         }
         defer { subscription.cancel() }
+        let observationPresence = OSAllocatedUnfairLock(initialState: [Bool]())
+        withObservationTracking {
+            _ = vm.observedSession(for: tabID)
+        } onChange: {
+            MainActor.assumeIsolated {
+                let isPresent = vm.sessions[tabID] != nil
+                observationPresence.withLock { $0.append(isPresent) }
+            }
+        }
         vm.test_installLiveSession(session)
-        XCTAssertEqual(observedPresence.first, false, "Preserve @Published will-change ordering.")
-        XCTAssertTrue(vm.sessions[session.tabID] === session)
-        XCTAssertEqual(vm.runtimeSessionStore.liveSessionTabIDs(for: sessionID), [session.tabID])
+        XCTAssertEqual(observedPresence.first, false, "Preserve will-change ordering on event bus.")
+        XCTAssertEqual(observationPresence.withLock { $0 }, [true], "The derived lookup must see the installed session.")
+        XCTAssertTrue(vm.sessions[tabID] === session)
+        XCTAssertEqual(vm.runtimeSessionStore.liveSessionTabIDs(for: sessionID), [tabID])
         observedPresence.removeAll()
-        vm.test_removeSession(tabID: session.tabID)
+        observationPresence.withLock { $0.removeAll() }
+        withObservationTracking {
+            _ = vm.observedSession(for: tabID)
+        } onChange: {
+            MainActor.assumeIsolated {
+                let isPresent = vm.sessions[tabID] != nil
+                observationPresence.withLock { $0.append(isPresent) }
+            }
+        }
+        vm.test_removeSession(tabID: tabID)
         XCTAssertEqual(observedPresence.first, true)
+        XCTAssertEqual(observationPresence.withLock { $0 }, [false], "SwiftUI must see the completed removal.")
         XCTAssertNil(vm.sessions[session.tabID])
         XCTAssertTrue(vm.runtimeSessionStore.liveSessionTabIDs(for: sessionID).isEmpty)
         XCTAssertNil(session.persistentSessionBindingDidChange)
+    }
+
+    func testAgentModeViewModelObservationTracksPropertiesIndependentlyAndIgnoresInternalState() {
+        let vm = AgentModeViewModel(
+            testWindowID: -1407,
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Observation test must not launch a provider") }
+        )
+
+        let previewChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = vm.providerSwitchPreview
+        } onChange: {
+            previewChanges.withLock { $0 += 1 }
+        }
+
+        let searchChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = vm.sessionSidebarSearchText
+        } onChange: {
+            searchChanges.withLock { $0 += 1 }
+        }
+
+        let mutationChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = vm.providerSwitchMutation
+        } onChange: {
+            mutationChanges.withLock { $0 += 1 }
+        }
+
+        let tabID = UUID()
+        let lookupChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = vm.observedSession(for: tabID)
+        } onChange: {
+            lookupChanges.withLock { $0 += 1 }
+        }
+        let untrackedSessionsRead = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = vm.sessions
+        } onChange: {
+            untrackedSessionsRead.withLock { $0 += 1 }
+        }
+
+        let internalChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = vm.workspaceSwitchInFlight
+            _ = vm.isAgentModeActive
+            _ = vm.runState
+        } onChange: {
+            internalChanges.withLock { $0 += 1 }
+        }
+        vm.workspaceSwitchInFlight = true
+        vm.isAgentModeActive = true
+        vm.runState = .running
+        XCTAssertEqual(internalChanges.withLock { $0 }, 0)
+        XCTAssertEqual(previewChanges.withLock { $0 }, 0)
+        XCTAssertEqual(searchChanges.withLock { $0 }, 0)
+        XCTAssertEqual(mutationChanges.withLock { $0 }, 0)
+
+        // Sidebar search updates only sidebar search observers, never providerSwitchPreview or providerSwitchMutation.
+        vm.sessionSidebarSearchText = "filter"
+        XCTAssertEqual(searchChanges.withLock { $0 }, 1)
+        XCTAssertEqual(previewChanges.withLock { $0 }, 0)
+        XCTAssertEqual(mutationChanges.withLock { $0 }, 0)
+
+        // Installing a session must not invalidate callers that read untracked `vm.sessions`.
+        let session = vm.runtimeHost.scope.makeSession(tabID: UUID())
+        vm.test_installLiveSession(session)
+        XCTAssertEqual(lookupChanges.withLock { $0 }, 0)
+        let target = vm.runtimeSessionStore.makeSession(tabID: tabID)
+        vm.runtimeSessionStore.installSession(target)
+        XCTAssertTrue(vm.observedSession(for: tabID) === target)
+        XCTAssertEqual(lookupChanges.withLock { $0 }, 1)
+        XCTAssertEqual(mutationChanges.withLock { $0 }, 0)
+        XCTAssertEqual(untrackedSessionsRead.withLock { $0 }, 0)
+        XCTAssertEqual(previewChanges.withLock { $0 }, 0)
     }
 }
 

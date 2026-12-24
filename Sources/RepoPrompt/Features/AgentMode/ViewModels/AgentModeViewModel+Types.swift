@@ -1,9 +1,68 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
+
+/// Narrow Combine event bus owned by `AgentModeViewModel` for non-SwiftUI observers
+/// (such as Reprompt invalidation and pre-validation hooks) without broad `ObservableObject` fan-out.
+@MainActor
+final class AgentModeEventBus {
+    let sessionsWillChange = PassthroughSubject<Void, Never>()
+    let stateChanges = PassthroughSubject<Void, Never>()
+
+    func sendSessionsWillChange() {
+        sessionsWillChange.send()
+        stateChanges.send()
+    }
+
+    func sendStateChange() {
+        stateChanges.send()
+    }
+}
+
+enum NormalizedMCPSessionSelector {
+    case exact(tabID: UUID, sessionID: UUID)
+    case session(UUID)
+    case tab(tabID: UUID, sessionID: UUID?, creation: AgentSessionCreationClaim?)
+    case fresh(AgentSessionCreationClaim)
+
+    var intendedSessionID: UUID? {
+        switch self {
+        case let .exact(_, sessionID), let .session(sessionID):
+            sessionID
+        case let .fresh(creation):
+            creation.sessionID
+        case let .tab(_, sessionID, _):
+            sessionID
+        }
+    }
+}
+
+struct PendingMCPSessionTargetDiscard {
+    let target: AgentModeViewModel.MCPSessionTarget
+    let provisionalIndexEntry: AgentSessionIndexEntry?
+    var worktreeOwnershipToken: WorkspaceSessionWorktreeOwnershipToken?
+    var attempt: (id: UUID, task: Task<AgentModeViewModel.MCPSessionTargetDiscardResult, Never>)?
+    var automaticRetryStarted = false
+}
+
+struct ProvisionalRuntimeTargetIdentity {
+    let sessionObjectIdentifier: ObjectIdentifier
+    let lifecycleIdentity: AgentSessionLifecycleAuthority.Identity
+}
+
+/// The most recent active workspace ID emission observed from the workspace manager.
+struct ActiveWorkspaceEmission {
+    let workspaceID: UUID?
+    /// Emitted while the manager was switching workspaces.
+    let duringSwitch: Bool
+    /// The workspace switch operation the ID was emitted inside, if any.
+    let switchOperationID: UUID?
+}
 
 enum AgentSidebarThreadKey: Hashable, Equatable {
     case session(UUID)

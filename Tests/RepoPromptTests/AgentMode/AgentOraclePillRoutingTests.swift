@@ -3530,6 +3530,37 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         XCTAssertFalse(controller.isOverlayVisible)
     }
 
+    func testAttachmentDropControllerObservationTracksOverlayStateIndependently() {
+        let controller = AgentAttachmentDropController()
+        let paneChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = controller.isPaneHighlighted
+        } onChange: {
+            paneChanges.withLock { $0 += 1 }
+        }
+
+        let textViewChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = controller.isTextViewAttachmentDragActive
+        } onChange: {
+            textViewChanges.withLock { $0 += 1 }
+        }
+
+        // No-op write must not invalidate either tracker.
+        controller.setTextViewAttachmentDragActive(false)
+        XCTAssertEqual(paneChanges.withLock { $0 }, 0)
+        XCTAssertEqual(textViewChanges.withLock { $0 }, 0)
+
+        // Text-view drag invalidates only text-view observers.
+        controller.setTextViewAttachmentDragActive(true)
+        XCTAssertEqual(textViewChanges.withLock { $0 }, 1)
+        XCTAssertEqual(paneChanges.withLock { $0 }, 0)
+
+        // Pane highlight invalidates pane observers independently.
+        controller.paneDragEntered(typeIdentifiers: ["public.file-url"], currentTabID: UUID())
+        XCTAssertEqual(paneChanges.withLock { $0 }, 1)
+    }
+
     // MARK: - Helpers
 
     private func compactedTranscript(for request: AgentChatItem) -> AgentTranscript {

@@ -41,11 +41,11 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
     }
 }
 
-/// The sheet anchor is unconditional even when no session/banner exists. Broad VM
-/// publications may update this leaf, but must not resubmit its composer sibling.
+/// The sheet anchor is unconditional even when no session/banner exists. Fine-grained
+/// `@Observable` tracking updates this leaf without resubmitting its composer sibling.
 private struct AgentProviderSwitchChrome: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var viewModel: AgentModeViewModel
+    let viewModel: AgentModeViewModel
     let tabID: UUID?
 
     var body: some View {
@@ -53,7 +53,7 @@ private struct AgentProviderSwitchChrome: View {
             let _ = perfRecorder.increment("ui.body.providerSwitchChrome")
         #endif
         VStack(spacing: 0) {
-            if let tabID, let session = viewModel.sessions[tabID] {
+            if let tabID, let session = viewModel.observedSession(for: tabID) {
                 AgentProviderSwitchBanner(viewModel: viewModel, session: session)
                 ClaudeOverflowRecoveryBanner(viewModel: viewModel, session: session)
                     .id(session.currentRestorationBindingToken)
@@ -61,7 +61,7 @@ private struct AgentProviderSwitchChrome: View {
         }
         .sheet(isPresented: Binding(
             get: {
-                guard let tabID, let session = viewModel.sessions[tabID],
+                guard let tabID, let session = viewModel.observedSession(for: tabID),
                       let preview = viewModel.providerSwitchPreview else { return false }
                 return preview.matches(session)
             },
@@ -120,7 +120,7 @@ private struct ClaudeOverflowRecoveryBanner: View {
 }
 
 private struct AgentProviderSwitchBanner: View {
-    @ObservedObject var viewModel: AgentModeViewModel
+    let viewModel: AgentModeViewModel
     var session: AgentTabSession
 
     var body: some View {
@@ -164,7 +164,7 @@ private struct AgentProviderSwitchBanner: View {
 }
 
 struct AgentProviderSwitchPreview: View {
-    @ObservedObject var viewModel: AgentModeViewModel
+    let viewModel: AgentModeViewModel
     @State private var showsPayload = false
     @State private var payload = ""
     /// Local arm state only — never persisted. Keyed on switch identity so a same-identity

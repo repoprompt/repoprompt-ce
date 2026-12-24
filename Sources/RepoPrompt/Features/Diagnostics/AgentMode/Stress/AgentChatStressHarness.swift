@@ -1,6 +1,7 @@
 #if DEBUG
     import Foundation
     import MCP
+    import Observation
     import RepoPromptAIContracts
     import RepoPromptCodexProvider
     import RepoPromptDomainRuntime
@@ -303,7 +304,8 @@
     /// (`positionShiftWhileReadingCount`, `snapBackWhileReadingCount`) and streaming frame-interval
     /// percentiles sampled from a display link.
     @MainActor
-    final class AgentChatStressHarness: ObservableObject {
+    @Observable
+    final class AgentChatStressHarness {
         static let forceDetachRequestedNotification = Notification.Name("AgentChatStressHarness.forceDetachRequested")
         enum Status: Equatable {
             case idle
@@ -421,18 +423,18 @@
         let readingProbe: AgentChatStressReadingProbe?
         let frameIntervalSampler = AgentChatStressFrameIntervalSampler()
 
-        @Published private(set) var status: Status = .idle
-        @Published private(set) var telemetry: AgentChatStressTelemetrySnapshot = .empty
-        @Published private(set) var grouping: AgentChatStressGroupingSnapshot = .empty
-        @Published private(set) var recentEvents: [String] = []
+        private(set) var status: Status = .idle
+        private(set) var telemetry: AgentChatStressTelemetrySnapshot = .empty
+        private(set) var grouping: AgentChatStressGroupingSnapshot = .empty
+        private(set) var recentEvents: [String] = []
 
-        var targetTabID: UUID?
-        var persistedReplaySessionID: UUID?
-        var scenarioTask: Task<Void, Never>?
-        var scenarioCursor = 0
-        var autoStarted = false
-        var hasLoggedComposeTabWait = false
-        var hasLoggedWorkspaceWait = false
+        @ObservationIgnored var targetTabID: UUID?
+        @ObservationIgnored var persistedReplaySessionID: UUID?
+        @ObservationIgnored var scenarioTask: Task<Void, Never>?
+        @ObservationIgnored var scenarioCursor = 0
+        @ObservationIgnored var autoStarted = false
+        @ObservationIgnored var hasLoggedComposeTabWait = false
+        @ObservationIgnored var hasLoggedWorkspaceWait = false
 
         var usesUrgentMutationRefresh: Bool {
             configuration.mutationRefreshPolicy == .urgentPerMutation
