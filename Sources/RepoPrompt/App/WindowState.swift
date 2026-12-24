@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
 import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -12,7 +13,8 @@ import SwiftUI
 /// Holds all of the per-window managers/services.
 /// Each new window in the app gets a fresh instance of WindowState.
 @MainActor
-class WindowState: ObservableObject {
+@Observable
+final class WindowState {
     // MARK: - Shared Services
 
     /// Single shared MCP service instance across all windows
@@ -51,24 +53,24 @@ class WindowState: ObservableObject {
     }
 
     /// Pending frame/tab-group restoration applied as soon as `nsWindow` (and any tab host) attaches.
-    var pendingRestorePlacement: WindowRestorePlacementPlanner.Placement?
+    @ObservationIgnored var pendingRestorePlacement: WindowRestorePlacementPlanner.Placement?
 
     /// Snapshot-relative tab order recorded when restoring into a native tab group.
-    var restoredTabOrderIndex: Int?
+    @ObservationIgnored var restoredTabOrderIndex: Int?
 
-    @Published var kind: WindowKind = .standard
+    var kind: WindowKind = .standard
 
     // MARK: - Focus Tracking
 
-    /// Narrow `@Observable` chrome state; keeps focus/occlusion/title off `WindowState.objectWillChange`.
+    /// Narrow `@Observable` chrome state; keeps focus/occlusion/title off `WindowState` tracked properties.
     let chromePresentation = WindowChromePresentation()
     var isCurrentlyFocused: Bool {
         get { chromePresentation.isCurrentlyFocused }
         set { chromePresentation.isCurrentlyFocused = newValue }
     }
 
-    /// Per-window teardown guard. Not @Published (we don't want SwiftUI updates during teardown).
-    private(set) var isClosing: Bool = false {
+    /// Per-window teardown guard. Ignored by Observation (we don't want SwiftUI updates during teardown).
+    @ObservationIgnored private(set) var isClosing: Bool = false {
         didSet {
             guard oldValue != isClosing else { return }
             // Exact candidate lookup excludes this window only after the flag changes.
@@ -77,14 +79,14 @@ class WindowState: ObservableObject {
         }
     }
 
-    var focusCancellables = Set<AnyCancellable>()
-    weak var focusObservedWindow: NSWindow?
+    @ObservationIgnored var focusCancellables = Set<AnyCancellable>()
+    @ObservationIgnored weak var focusObservedWindow: NSWindow?
 
     /// Holds Combine subscriptions local to this window state
-    var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored var cancellables = Set<AnyCancellable>()
 
     /// Called whenever `isCurrentlyFocused` changes.
-    var onFocusChanged: ((Bool) -> Void)?
+    @ObservationIgnored var onFocusChanged: ((Bool) -> Void)?
 
     // MARK: - Presentation Visibility
 
@@ -92,8 +94,8 @@ class WindowState: ObservableObject {
         chromePresentation.isPresentationVisible
     }
 
-    var presentationVisibilityCancellables = Set<AnyCancellable>()
-    weak var presentationVisibilityObservedWindow: NSWindow?
+    @ObservationIgnored var presentationVisibilityCancellables = Set<AnyCancellable>()
+    @ObservationIgnored weak var presentationVisibilityObservedWindow: NSWindow?
 
     // MARK: - Per-Window View Models
 
@@ -117,7 +119,7 @@ class WindowState: ObservableObject {
     let promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let apiSettingsViewModel: APISettingsViewModel
-    @DeferredRouterSettingsPresentation var routerSettingsViewModel: RouterSettingsViewModel
+    @ObservationIgnored @DeferredRouterSettingsPresentation var routerSettingsViewModel: RouterSettingsViewModel
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
     #if DEBUG
@@ -140,26 +142,26 @@ class WindowState: ObservableObject {
     let workspaceManager: WorkspaceManagerViewModel
     let workspaceCatalogStore: WorkspaceCatalogStore?
     let workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?
-    @Published private(set) var activeWorkspaceRuntime: WorkspaceRuntime?
-    var activeWorkspaceRuntimeLease: WorkspaceRuntimeLease?
-    var workspaceRuntimeSyncGeneration: UInt64 = 0
-    var workspaceRuntimeSyncTask: Task<Void, Never>?
+    private(set) var activeWorkspaceRuntime: WorkspaceRuntime?
+    @ObservationIgnored var activeWorkspaceRuntimeLease: WorkspaceRuntimeLease?
+    @ObservationIgnored var workspaceRuntimeSyncGeneration: UInt64 = 0
+    @ObservationIgnored var workspaceRuntimeSyncTask: Task<Void, Never>?
     let domainWorkspacePresentationBridge: DomainWorkspacePresentationBridge?
-    weak var windowStatesManager: WindowStatesManager?
+    @ObservationIgnored weak var windowStatesManager: WindowStatesManager?
 
     /// Reference to the NSWindow this state is associated with
-    weak var nsWindow: NSWindow?
-    var windowDelegateProxy: InterceptingWindowDelegateProxy?
+    @ObservationIgnored weak var nsWindow: NSWindow?
+    @ObservationIgnored var windowDelegateProxy: InterceptingWindowDelegateProxy?
 
     // MARK: - Agent Mode Titlebar Accessory
 
     /// Native titlebar edge accessory controller for the Agent mode New Session button
-    weak var agentTitlebarAccessory: AgentModeTitlebarAccessoryViewController?
+    @ObservationIgnored weak var agentTitlebarAccessory: AgentModeTitlebarAccessoryViewController?
     /// Whether Agent mode has requested the titlebar accessory be visible
-    var wantsAgentTitlebarAccessory: Bool = false
+    @ObservationIgnored var wantsAgentTitlebarAccessory: Bool = false
     /// Action to call when the "New Session" button is tapped
-    var agentNewSessionAction: (() -> Void)?
-    var isAgentSidebarCollapsed = false
+    @ObservationIgnored var agentNewSessionAction: (() -> Void)?
+    @ObservationIgnored var isAgentSidebarCollapsed = false
     /// Narrow titlebar state observed only by the principal toolbar title cluster.
     let agentChatTitleCluster = AgentChatTitleClusterModel(title: WindowTitleFormatter.defaultTitle)
     /// Isolate workspace colour changes from window-wide observation.
@@ -167,16 +169,16 @@ class WindowState: ObservableObject {
 
     /// The sticky instance number assigned for this window's workspace, qualified by that workspace.
     /// Installed only by `setWorkspaceInstanceAssignment(_:)`; never allocated here.
-    @Published private(set) var workspaceInstanceAssignment: WorkspaceInstanceAssignment?
+    private(set) var workspaceInstanceAssignment: WorkspaceInstanceAssignment?
 
     /// Durable restorable identity is separate from the fail-closed live routing pair. Never mix
     /// an incoming workspace's metadata with an outgoing assignment during publication/listener gaps.
-    var lastCoherentSessionEntry: WindowSessionEntry?
+    @ObservationIgnored var lastCoherentSessionEntry: WindowSessionEntry?
 
     /// This window's MCP tools request as it stood when the app began terminating (#143). Quit
     /// teardown (`stopAllServers`) clears the live request, which is not the user's choice, so
     /// every capture after the termination fence records this value instead.
-    var terminationMCPToolsPreference: Bool?
+    @ObservationIgnored var terminationMCPToolsPreference: Bool?
 
     /// The instance number for the current workspace; nil while the assignment belongs to another.
     var workspaceInstanceNumber: Int? {
@@ -199,7 +201,9 @@ class WindowState: ObservableObject {
                 || (windowStatesManager ?? WindowStatesManager.shared).isTerminating
             else { return }
         }
-        workspaceInstanceAssignment = assignment
+        if workspaceInstanceAssignment != assignment {
+            workspaceInstanceAssignment = assignment
+        }
         refreshCoherentSessionEntry()
         requestWindowTitleUpdate(reason: .workspaceChanged)
     }
@@ -216,12 +220,12 @@ class WindowState: ObservableObject {
 
     /// The last complete title resolution. Retained, never partially updated, while the active
     /// workspace model is unresolved or a real switch has not yet assigned the target's number.
-    var coherentTitlePresentation = CoherentWindowTitlePresentation.appDefault
-    var lastAppliedWindowTitle: String?
+    @ObservationIgnored var coherentTitlePresentation = CoherentWindowTitlePresentation.appDefault
+    @ObservationIgnored var lastAppliedWindowTitle: String?
     /// Workspace ID published by a real switch, with the switching flag and that switch's operation as
     /// observed at publication, not at the deferred title hop, so authority-only adoption or a later
     /// switch that has not yet published is never mistaken for the pending switch of this ID.
-    var titleSwitchPublication: (workspaceID: UUID, wasSwitching: Bool, operationID: UUID?)?
+    @ObservationIgnored var titleSwitchPublication: (workspaceID: UUID, wasSwitching: Bool, operationID: UUID?)?
 
     func noteActiveWorkspacePublishedForTitle(_ workspaceID: UUID?) {
         let wasSwitching = workspaceManager.isSwitchingWorkspace
@@ -349,11 +353,11 @@ class WindowState: ObservableObject {
     }
 
     /// Command queue to store all pending commands
-    var commandQueue: [AppCommandLifetime] = []
-    var isProcessingCommandQueue = false
+    @ObservationIgnored var commandQueue: [AppCommandLifetime] = []
+    @ObservationIgnored var isProcessingCommandQueue = false
     #if DEBUG
-        var automaticallyProcessesEnqueuedCommands = true
-        var persistentFolderCreationCommitDidRecordHandlerForTesting: ((UUID) -> Void)?
+        @ObservationIgnored var automaticallyProcessesEnqueuedCommands = true
+        @ObservationIgnored var persistentFolderCreationCommitDidRecordHandlerForTesting: ((UUID) -> Void)?
 
         func setAutomaticCommandProcessingForTesting(_ enabled: Bool) {
             automaticallyProcessesEnqueuedCommands = enabled
@@ -375,31 +379,31 @@ class WindowState: ObservableObject {
     #endif
 
     /// Lazily scheduled task to coalesce window title updates outside of mutation scopes.
-    var pendingWindowTitleUpdateTask: Task<Void, Never>?
+    @ObservationIgnored var pendingWindowTitleUpdateTask: Task<Void, Never>?
     #if DEBUG
         /// Passive checkpoint after each deferred title resolution, including deduplicated ones.
-        var windowTitleResolutionDidCompleteHandlerForTesting: (@MainActor () -> Void)?
+        @ObservationIgnored var windowTitleResolutionDidCompleteHandlerForTesting: (@MainActor () -> Void)?
 
         func setWindowTitleResolutionDidCompleteHandlerForTesting(_ handler: (@MainActor () -> Void)?) {
             windowTitleResolutionDidCompleteHandlerForTesting = handler
         }
     #endif
     /// Lazily scheduled task to coalesce focus updates outside of mutation scopes.
-    var pendingFocusUpdateTask: Task<Void, Never>?
+    @ObservationIgnored var pendingFocusUpdateTask: Task<Void, Never>?
     /// Lazily scheduled task to coalesce focus side-effects outside of mutation scopes.
-    var pendingFocusSideEffectsTask: Task<Void, Never>?
+    @ObservationIgnored var pendingFocusSideEffectsTask: Task<Void, Never>?
     /// Lazily scheduled task to coalesce presentation-visibility samples outside of mutation scopes.
-    var pendingPresentationVisibilityTask: Task<Void, Never>?
+    @ObservationIgnored var pendingPresentationVisibilityTask: Task<Void, Never>?
 
     var shouldSuppressObservationSideEffects: Bool {
         // Avoid SwiftUI observation churn during teardown/termination.
         isClosing || WindowStatesManager.shared.isTerminating
     }
 
-    var detachedAgentExecutionAtClose: (
+    @ObservationIgnored var detachedAgentExecutionAtClose: (
         host: AgentSessionRuntimeHost, switchProvider: AgentModeWorkspaceSwitchSessionProvider?
     )?
-    var isRequestingWorkspaceDeletionClose = false
+    @ObservationIgnored var isRequestingWorkspaceDeletionClose = false
 
     func beginClose(preservingOversightIntent: Bool = true) {
         guard !isClosing else { return }
@@ -450,8 +454,8 @@ class WindowState: ObservableObject {
 
     /// Accepted restore execution and the protection session capture relies on. See
     /// `WindowRestoreLifetime` for why the two lifetimes stay independent.
-    var unusedNavigationRequest: UUID?
-    var restoreLifetime = WindowRestoreLifetime()
+    @ObservationIgnored var unusedNavigationRequest: UUID?
+    @ObservationIgnored var restoreLifetime = WindowRestoreLifetime()
     var hasUnfinishedRestoreExecution: Bool {
         restoreLifetime.hasUnfinishedExecution
     }
@@ -934,17 +938,18 @@ class WindowState: ObservableObject {
     let directCLIFocusRefresh = DirectCLIFocusRefreshScheduler()
 
     /// At most one dispatch task is queued; it rechecks readiness when it runs.
-    var isRestoreDispatchScheduled = false
+    @ObservationIgnored var isRestoreDispatchScheduled = false
 
     #if DEBUG
         /// Receives the entry session capture would record each time an MCP tools intent change
         /// requests persistence, so tests can write it through the real session writer.
-        var mcpToolsPersistRequestObserverForTesting: ((WindowSessionEntry?) -> Void)?
+        @ObservationIgnored var mcpToolsPersistRequestObserverForTesting: ((WindowSessionEntry?) -> Void)?
     #endif
 
     // MARK: - Internal State Mutators (preserve private(set) encapsulation)
 
     func setActiveWorkspaceRuntime(_ runtime: WorkspaceRuntime?) {
+        guard activeWorkspaceRuntime !== runtime else { return }
         activeWorkspaceRuntime = runtime
     }
 

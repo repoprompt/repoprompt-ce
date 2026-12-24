@@ -1516,9 +1516,14 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "titleColorSticker")
         await resolveTitle(window)
 
-        var windowPublishes = 0
-        let subscription = window.objectWillChange.sink { windowPublishes += 1 }
-        defer { subscription.cancel() }
+        let windowPublishes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.kind
+            _ = window.activeWorkspaceRuntime
+            _ = window.workspaceInstanceAssignment
+        } onChange: {
+            windowPublishes.withLock { $0 += 1 }
+        }
         let titlePublishes = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = window.agentChatTitleCluster.state
@@ -1535,8 +1540,59 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         choose(.violet)
         await fulfillment(of: [repainted], timeout: 5)
         XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: .violet))
-        XCTAssertEqual(windowPublishes, 0)
+        XCTAssertEqual(windowPublishes.withLock { $0 }, 0)
         XCTAssertEqual(titlePublishes.withLock { $0 }, 0, "the title cluster carries no colour")
+    }
+
+    func testWindowStateObservationTracksPropertiesIndependentlyAndIgnoresInternalState() async throws {
+        let fixture = try await makeFixture(systemNumber: 6)
+        let window = fixture.window
+        let target = window.workspaceManager.createWorkspace(
+            name: "Obs \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
+        )
+        _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "windowObs")
+        await resolveTitle(window)
+
+        let initialAssignment = WorkspaceInstanceAssignment(workspaceID: target.id, number: 1)
+        window.setWorkspaceInstanceAssignment(initialAssignment)
+
+        let kindChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.kind
+        } onChange: {
+            kindChanges.withLock { $0 += 1 }
+        }
+
+        let assignmentChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.workspaceInstanceAssignment
+        } onChange: {
+            assignmentChanges.withLock { $0 += 1 }
+        }
+
+        // Internal @ObservationIgnored mutations and duplicate assignment installs must not invalidate observers.
+        window.wantsAgentTitlebarAccessory.toggle()
+        window.isAgentSidebarCollapsed.toggle()
+        window.lastAppliedWindowTitle = "Transient"
+        window.setWorkspaceInstanceAssignment(initialAssignment)
+        XCTAssertEqual(kindChanges.withLock { $0 }, 0)
+        XCTAssertEqual(assignmentChanges.withLock { $0 }, 0)
+
+        // Mutating kind invalidates only kind observers.
+        window.kind = .contextBuilder
+        XCTAssertEqual(kindChanges.withLock { $0 }, 1)
+        XCTAssertEqual(assignmentChanges.withLock { $0 }, 0)
+
+        // Mutating workspaceInstanceAssignment invalidates assignment observers independently.
+        let rearmedKindChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.kind
+        } onChange: {
+            rearmedKindChanges.withLock { $0 += 1 }
+        }
+        window.setWorkspaceInstanceAssignment(WorkspaceInstanceAssignment(workspaceID: target.id, number: 2))
+        XCTAssertEqual(assignmentChanges.withLock { $0 }, 1)
+        XCTAssertEqual(rearmedKindChanges.withLock { $0 }, 0)
     }
 
     func testTitleWorkspaceColorWithStaleExpectedWorkspaceWritesNothing() async throws {

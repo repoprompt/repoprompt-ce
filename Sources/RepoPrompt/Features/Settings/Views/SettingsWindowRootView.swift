@@ -22,7 +22,7 @@ struct SettingsWindowRootView: View {
             closeAction: nil
         )
         .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: false) }
-        .environmentObject(windowState)
+        .environment(windowState)
         .environmentObject(windowState.workspaceManager)
         .environment(\.font, fontScale.preset.font)
         .environment(\.repoPromptFontScalePreset, fontScale.preset)
