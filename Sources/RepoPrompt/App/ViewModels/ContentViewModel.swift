@@ -35,11 +35,10 @@ class ContentViewModel {
 
     var workspaceEntryTab: WorkspaceEntryTab = .workspaces
     var onboardingViewModel: AgentOnboardingWizardViewModel?
-    private var approvalHostWindowID: Int?
 
     var mcpApproval: PendingMCPClient? {
         guard !state.isClosing,
-              approvalHostWindowID == state.windowID,
+              windowStatesManager.mcpApprovalHostWindowID == state.windowID,
               let client = state.mcpServer.pendingClient,
               client.generation != nil
         else { return nil }
@@ -110,15 +109,6 @@ class ContentViewModel {
                     _ = readID
                 #endif
             }
-            .store(in: &cancellables)
-
-        // Both inputs update on the main actor. Mirror the host window ID synchronously while
-        // reading `state.mcpServer.pendingClient` directly via `@Observable` so a shortcut cannot
-        // slip past a new request while the view waits for its next render.
-        approvalHostWindowID = windowStatesManager.mcpApprovalHostWindowID
-        windowStatesManager.$mcpApprovalHostWindowID
-            .removeDuplicates()
-            .sink { [weak self] in self?.approvalHostWindowID = $0 }
             .store(in: &cancellables)
     }
 
