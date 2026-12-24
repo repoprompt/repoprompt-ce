@@ -106,8 +106,8 @@ extension MCPServerViewModel {
         runPurpose: MCPRunPurpose? = nil,
         startMirroring: Bool = true
     ) throws -> MCPTabContextResolution {
-        // Prefer network-provided window ID, but if it's missing and we've
-        // already learned the mapping for this connection, use our mapping.
+        try MCPToolEffectAdmission.checkCurrent()
+        // Prefer the network's window, then the connection's existing mapping.
         var resolvedWindowID = providedWindowID
         if resolvedWindowID == nil, let cid = connectionID, let mapped = routeResources.runRouteBindings.presentationWindowByConnection[cid] {
             resolvedWindowID = mapped

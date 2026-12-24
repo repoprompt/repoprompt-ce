@@ -41,6 +41,8 @@ package enum MCPToolExecutionWatchdogError: Error, Equatable, Sendable {
     case admissionEnvelopeExpired
     case executionTimedOut(settlement: MCPToolExecutionSettlement)
     case executionDetached
+    /// The deadline and grace elapsed before the tool body was admitted, and it can no longer run.
+    case executionNotStarted
     case cleanupUnresponsive
 }
 
@@ -255,6 +257,7 @@ package enum MCPToolExecutionWatchdog {
         cleanupNotAfter: Duration? = nil,
         cleanupDisposition: MCPToolExecutionCleanupDisposition = .forceDisconnect,
         settlementSlot: MCPCodeStructureSettlementRegistry.Slot? = nil,
+        effectAdmission: MCPToolEffectAdmission? = nil,
         environment: MCPToolExecutionWatchdogEnvironment = .continuous(),
         onEvent: @escaping @Sendable (MCPToolExecutionWatchdogEvent) async -> Void = { _ in },
         onSynchronousSettlement: @escaping @Sendable (MCPToolExecutionSettlement) async -> Void = { _ in },
@@ -496,7 +499,10 @@ package enum MCPToolExecutionWatchdog {
                         }
                     }
 
-                    switch cleanupDisposition {
+                    // Expiry atomically revokes the body's right to take effect, so an unstarted
+                    // call is safe to leave behind whatever its tool would have mutated.
+                    let neverStarted = effectAdmission?.expireIfUnclaimed() ?? false
+                    switch neverStarted ? .detachAndSettle : cleanupDisposition {
                     case .forceDisconnect:
                         let completed = operationState?.forceDisconnect()
                         tasks.cancelAll()
@@ -533,7 +539,9 @@ package enum MCPToolExecutionWatchdog {
                             }
                             tasks.cancelAll()
                             continuation.finish()
-                            throw MCPToolExecutionWatchdogError.executionDetached
+                            throw neverStarted
+                                ? MCPToolExecutionWatchdogError.executionNotStarted
+                                : MCPToolExecutionWatchdogError.executionDetached
                         }
                     }
                 }
@@ -542,6 +550,7 @@ package enum MCPToolExecutionWatchdog {
             tasks.cancelAll()
             throw CancellationError()
         } onCancel: {
+            effectAdmission?.revokeForRequestCancellation()
             Task {
                 await onEvent(.cancellationRequested(origin: .requestCancellation))
             }

@@ -13,6 +13,15 @@ enum MCPToolFreshnessPolicy {
     case allLoadedAggressive
 }
 
+/// Where a window tool's own effects begin. Everything before that point is route validation,
+/// registration and actor hops that an expired call may abandon without severing its connection.
+enum MCPToolEffectBoundary {
+    /// Entering the implementation counts as taking effect.
+    case implementation
+    /// The implementation calls `MCPToolEffectAdmission.claimCurrent()` before its first effect.
+    case claimedByImplementation
+}
+
 @MainActor
 final class MCPAppToolBinder {
     typealias ProviderImplementation = @Sendable (MCPAppToolInvocation, [String: Value]) async throws -> Value
@@ -38,6 +47,7 @@ final class MCPAppToolBinder {
         annotations: MCP.Tool.Annotations = .init(),
         inputSchema: JSONSchema,
         isEnabledByDefault: Bool = true,
+        effectBoundary: MCPToolEffectBoundary = .implementation,
         implementation: @escaping ProviderImplementation
     ) -> Tool {
         Tool(
@@ -49,7 +59,15 @@ final class MCPAppToolBinder {
             // A captured registration retains its exact invocation executor, not the catalog
             // wrapper's liveness. The executor still validates its original route at dispatch.
             returnsValue: { [executeTool] args in
-                try await executeTool(name, freshnessPolicy, args, implementation)
+                // No suspension separates host entry from this line, and the only path to the
+                // implementation is the closure below, so the deferred boundary cannot be skipped.
+                MCPToolEffectAdmission.current?.deferToClaim()
+                return try await executeTool(name, freshnessPolicy, args) { invocation, args in
+                    if case .implementation = effectBoundary {
+                        try MCPToolEffectAdmission.claimCurrent()
+                    }
+                    return try await implementation(invocation, args)
+                }
             }
         )
     }
@@ -57,6 +75,7 @@ final class MCPAppToolBinder {
     func canonicalTool(
         name: String,
         freshnessPolicy: MCPToolFreshnessPolicy,
+        effectBoundary: MCPToolEffectBoundary = .implementation,
         implementation: @escaping ProviderImplementation
     ) -> Tool {
         let (definition, schema) = MCPCanonicalToolSchemaCache.canonicalDefinitionAndSchema(named: name)
@@ -67,6 +86,7 @@ final class MCPAppToolBinder {
             annotations: definition.annotations.mcpAnnotations,
             inputSchema: schema,
             isEnabledByDefault: definition.isEnabledByDefault,
+            effectBoundary: effectBoundary,
             implementation: implementation
         )
     }

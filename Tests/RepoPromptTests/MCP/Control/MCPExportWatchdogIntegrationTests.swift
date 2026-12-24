@@ -1081,6 +1081,157 @@ import XCTest
             }
         }
 
+        /// A severed helper cannot reconnect as itself: its provider launches another process with
+        /// another token. That replacement must rejoin the same run and tab, exactly once.
+        func testHelperRelaunchedAfterWatchdogAbortRejoinsItsRunAndTabOnce() async throws {
+            for presentsTicket in [true, false] {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let clientName = agent.endpoint.clientName
+                    await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: agent.runID, registration: receipt)
+                    func relaunch() async throws -> PersistentMCPTestEndpoint {
+                        try await PersistentMCPTestEndpoint.make(
+                            label: "watchdog-replacement", networkManager: manager, clientName: clientName,
+                            useProductionAgentAdmission: true, verifyHelper: true,
+                            runBindingTicket: presentsTicket ? receipt.runBindingTicket : nil,
+                            requiredToolNames: [MCPWindowToolName.manageSelection]
+                        )
+                    }
+                    await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+                    let replacement = try await relaunch()
+                    let runID = await manager.runIDForConnection(replacement.connectionID)
+                    XCTAssertEqual(runID, agent.runID, "ticket=\(presentsTicket)")
+                    let tabID = await MainActor.run {
+                        agent.host.route.runRouteBindings.tabContextByConnectionID[replacement.connectionID]?.tabID
+                    }
+                    XCTAssertEqual(tabID, agent.context.tabID)
+                    let selection = try await Self.toolResultText(replacement.callTool(
+                        name: MCPWindowToolName.manageSelection, arguments: ["op": "get"]
+                    ))
+                    XCTAssertFalse(selection.contains("No tab context is bound"), selection)
+
+                    let remaining = await manager.pendingPoliciesByClient.values.joined().filter { $0.runID == agent.runID }
+                    XCTAssertTrue(remaining.isEmpty, "The replacement policy is single use")
+                    try await Self.assertNewHelperStaysUnbound(
+                        agent, manager: manager, ticket: presentsTicket ? receipt.runBindingTicket : nil, "second helper"
+                    )
+                    let owner = await manager.runIDForConnection(replacement.connectionID)
+                    XCTAssertEqual(owner, agent.runID, "A refused peer must not displace the replacement")
+                    await Self.cleanupEndpoint(replacement, manager: manager)
+                }
+            }
+        }
+
+        func testWatchdogReplacementIgnoresReportedPIDAndRollsBackIfProviderLeavesDuringCommit() async throws {
+            for presentsTicket in [true, false] {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let client = agent.endpoint.clientName
+                    let ticket = presentsTicket ? try XCTUnwrap(receipt.runBindingTicket) : nil
+                    await manager.registerExpectedAgentPID(getpid(), for: client, runID: agent.runID, registration: receipt)
+                    await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+
+                    // A matching handshake PID alone must neither select a purpose nor spend the policy.
+                    let claimed = UUID()
+                    await manager.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: claimed)
+                    let purpose = await manager.purposeForNewBootstrapConnection(
+                        clientName: client, sessionToken: UUID().uuidString, runBindingTicket: ticket, observedKernelPeerPID: nil
+                    )
+                    XCTAssertEqual(purpose, .unknown)
+                    let attempt = await manager.debugApplyPendingPolicy(
+                        clientName: client, connectionID: claimed, clientPid: Int(getpid()), sessionKey: UUID().uuidString
+                    )
+                    XCTAssertEqual(attempt.outcome, presentsTicket ? "rejected:invalid_run_binding_ticket" : "fallback")
+                    XCTAssertNil(attempt.runID)
+                    await manager.removeConnection(claimed)
+
+                    // A kernel-identified helper reaches the actual route commit. Revoke the
+                    // provider while it waits, without retiring the run or changing its ticket.
+                    await manager.debugSuspendNextPendingPolicyCommit()
+                    let replacement = Task {
+                        try await Self.assertNewHelperStaysUnbound(agent, manager: manager, ticket: ticket, "provider revoked")
+                    }
+                    let suspended = await Self.waitUntil { await manager.debugIsPendingPolicyCommitSuspended() }
+                    await manager.clearExpectedAgentPID(getpid(), for: client, runID: agent.runID, registration: receipt)
+                    await manager.debugResumePendingPolicyCommit()
+                    try await replacement.value
+                    XCTAssertTrue(suspended)
+                    let policies = await manager.pendingPoliciesByClient.values.joined().filter { $0.runID == agent.runID }
+                    XCTAssertEqual(policies.count, 1)
+                    let pending = try XCTUnwrap(policies.first)
+                    XCTAssertTrue(pending.isWatchdogReplacement)
+                    XCTAssertNil(pending.reservationConnectionID)
+                }
+            }
+        }
+
+        func testWatchdogReplacementIsNeverIssuedWithoutLiveVerifiableOwnership() async throws {
+            enum Scenario: CaseIterable { case noRegisteredProcess, unrelatedProcess, endedRun, ordinaryRemoval, registeredAgain }
+            for scenario in Scenario.allCases {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let clientName = agent.endpoint.clientName
+                    if scenario != .noRegisteredProcess {
+                        // No process has this PID, so it cannot be an ancestor of the peer.
+                        let pid = scenario == .unrelatedProcess ? pid_t.max - 1 : getpid()
+                        await manager.registerExpectedAgentPID(pid, for: clientName, runID: agent.runID, registration: receipt)
+                    }
+                    if scenario == .ordinaryRemoval {
+                        await manager.removeConnection(agent.endpoint.connectionID)
+                    } else {
+                        await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+                    }
+                    if scenario == .endedRun { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+                    if scenario == .registeredAgain {
+                        // The same run moves to another window, with no route owner to fence it.
+                        _ = await manager.installClientConnectionPolicy(
+                            for: "another-client", windowID: agent.host.routeID + 1000, restrictedTools: [],
+                            runID: agent.runID, purpose: .agentModeRun, requiresExpectedAgentPID: true
+                        )
+                    }
+                    await manager.pruneExpiredPolicies(for: clientName)
+                    let queued = await manager.pendingPoliciesByClient.values.joined().contains {
+                        $0.runID == agent.runID && $0.isWatchdogReplacement
+                    }
+                    XCTAssertEqual(queued, scenario == .unrelatedProcess, "\(scenario)")
+                    if scenario == .unrelatedProcess {
+                        let mustWait = await manager.hasPIDGatedPendingPolicy(for: clientName)
+                        XCTAssertFalse(mustWait, "Recovery must not hold unrelated clients")
+                        let id = UUID()
+                        let attempted = await manager.debugApplyPendingPolicy(
+                            clientName: clientName, connectionID: id, clientPid: Int(getpid()), pidGateTimeout: 0
+                        )
+                        XCTAssertEqual(attempted.outcome, "fallback")
+                        await manager.removeConnection(id)
+                    }
+                    // The original ticket was spent at launch, so holding it proves nothing here.
+                    for ticket in [nil, receipt.runBindingTicket] {
+                        try await Self.assertNewHelperStaysUnbound(agent, manager: manager, ticket: ticket, "\(scenario)")
+                    }
+                }
+            }
+        }
+
+        /// Ordinary client approval can still admit an unknown helper. It must not acquire the run.
+        private static func assertNewHelperStaysUnbound(
+            _ agent: QueuedSessionAdminAgent, manager: ServerNetworkManager, ticket: String?, _ message: String
+        ) async throws {
+            let stranger = try await PersistentMCPTestEndpoint.make(
+                label: "watchdog-stranger", networkManager: manager, clientName: agent.endpoint.clientName,
+                runBindingTicket: ticket, requiredToolNames: []
+            )
+            let runID = await manager.runIDForConnection(stranger.connectionID)
+            XCTAssertNil(runID, message)
+            let context = await MainActor.run { agent.host.route.runRouteBindings.tabContextByConnectionID[stranger.connectionID] }
+            XCTAssertNil(context, message)
+            await cleanupEndpoint(stranger, manager: manager)
+        }
+
+        private static func abortForWatchdog(_ connectionID: UUID, manager: ServerNetworkManager) async {
+            await manager.abortConnectionForExecutionWatchdog(
+                connectionID, toolName: MCPWindowToolName.setStatus, invocationID: UUID(), elapsedMilliseconds: 36000,
+                handlerPhase: nil, handlerPhaseAgeMilliseconds: nil,
+                executionDeadlineMilliseconds: 30000, cleanupGraceMilliseconds: 5000
+            )
+        }
+
         func testAntigravityWarmLinkUsesFreshPolicyOnOriginalSocket() async throws {
             try await checkWarmLink(.verified)
         }
@@ -4046,6 +4197,76 @@ import XCTest
                     XCTAssertEqual(freshness["suggestion"] as? String, MCPMutationRetryableFailure.workspaceFreshnessUnavailable().suggestion)
 
                     pending.removeAll()
+                    await cleanUp()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    await cleanUp()
+                    throw error
+                }
+            }
+        }
+
+        /// The reported outage: a selection change stalled before its body, and the watchdog severed
+        /// the connection, so every later call on it failed with "Transport closed".
+        func testCallStalledBeforeItsBodyFailsAloneAndItsConnectionStaysUsable() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease)
+                let clock = MCPExportWatchdogManualClock()
+                let gate = MCPExecutionIgnoringCancellationGate()
+                let manager = fixture.networkManager
+                let host = AppDomainRuntimeComposition.shared.runtime.domainHost
+                var endpoint: PersistentMCPTestEndpoint?
+                func cleanUp() async {
+                    await host.debugSetBeforeProviderActivationForTesting(nil)
+                    await gate.release()
+                    await manager.debugResetToolExecutionWatchdogEnvironment()
+                    if let endpoint { await Self.cleanupEndpoint(endpoint, manager: manager) }
+                    await fixture.cleanup()
+                }
+                do {
+                    let connected = try await PersistentMCPTestEndpoint.make(
+                        label: "stalled-before-body", networkManager: manager,
+                        clientName: "stalled-before-body-\(UUID().uuidString)",
+                        requiredToolNames: [MCPWindowToolName.manageSelection]
+                    )
+                    endpoint = connected
+                    try await fixture.registerDomainWorkspace(fixture.contextA)
+                    try await Self.activateWorkspace(for: fixture.contextA)
+                    _ = try await connected.callTool(
+                        name: "bind_context", arguments: ["op": "bind", "context_id": fixture.contextA.tabID.uuidString]
+                    )
+                    let fileName = fixture.contextA.fileURL.lastPathComponent
+                    @Sendable func selection(_ arguments: [String: Any]) async throws -> String {
+                        try await Self.toolResultText(connected.callTool(name: MCPWindowToolName.manageSelection, arguments: arguments))
+                    }
+                    let selected = try await selection(["op": "set", "paths": [fixture.contextA.fileURL.path], "view": "files"])
+                    XCTAssertTrue(selected.contains(fileName), selected)
+
+                    await manager.debugSetToolExecutionWatchdogEnvironment(clock.environment)
+                    await host.debugSetBeforeProviderActivationForTesting { _, tool, _ in
+                        if tool == MCPWindowToolName.manageSelection { await gate.enterAndWait() }
+                    }
+                    let stalled = Task { try await selection(["op": "clear"]) }
+                    try await gate.waitUntilEntered(count: 1)
+                    await host.debugSetBeforeProviderActivationForTesting(nil)
+                    try await clock.waitForSleeperCount(1)
+                    try await clock.advanceNext(expected: MCPTimeoutPolicy.boundedToolExecutionDeadline)
+                    try await clock.waitForSleeperCount(1)
+                    try await clock.advanceNext(expected: MCPTimeoutPolicy.boundedToolCancellationCleanupGrace)
+
+                    let failure = try await stalled.value
+                    XCTAssertTrue(failure.contains("tool_execution_not_started"), failure)
+                    XCTAssertTrue(failure.contains("withdrawn before making any change"), failure)
+                    let isTerminal = await manager.debugIsExecutionWatchdogTerminal(connectionID: connected.connectionID)
+                    XCTAssertFalse(isTerminal)
+                    let whileUnwinding = try await selection(["op": "get", "view": "files"])
+                    XCTAssertTrue(whileUnwinding.contains(fileName), whileUnwinding)
+
+                    await gate.release()
+                    let didSettle = await Self.waitUntil { MCPWithdrawnCallLedger.shared.unsettledCount(connected.connectionID) == 0 }
+                    XCTAssertTrue(didSettle)
+                    let afterRelease = try await selection(["op": "get", "view": "files"])
+                    XCTAssertTrue(afterRelease.contains(fileName), "The withdrawn clear must never apply: \(afterRelease)")
                     await cleanUp()
                     try await fixture.assertCleanedUp()
                 } catch {

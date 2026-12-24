@@ -887,12 +887,12 @@ extension AgentSessionLinkExecutionRuntime {
               owner.sessions[tabID] === liveSession, commands.isAvailable()
         else {
             releaseComposerSubmitClaim(claim)
-            return .delivered(persistedOnly)
+            return .delivered(persistedOnly.withholdingStart(.ownerUnavailable))
         }
         defer { withExtendedLifetime(owner) {} }
         if Task.isCancelled {
             releaseComposerSubmitClaim(claim)
-            return .delivered(persistedOnly)
+            return .delivered(persistedOnly.withholdingStart(.requestCancelled))
         }
 
         // A canonical external session start must re-read its originating carrier after the
@@ -902,7 +902,9 @@ extension AgentSessionLinkExecutionRuntime {
             try Task.checkCancellation()
         } catch {
             releaseComposerSubmitClaim(claim)
-            return .delivered(persistedOnly)
+            return .delivered(persistedOnly.withholdingStart(
+                error is CancellationError ? .requestCancelled : .admissionRevoked(error.localizedDescription)
+            ))
         }
 
         // The flush awaited, so every admission fact must be re-proven before a provider is started.
@@ -927,7 +929,7 @@ extension AgentSessionLinkExecutionRuntime {
               managedStart?.isRevoked != true, dispatchIsCurrent()
         else {
             releaseComposerSubmitClaim(claim)
-            return .delivered(persistedOnly)
+            return .delivered(persistedOnly.withholdingStart(.targetChanged))
         }
 
         // 8. Provider dispatch. `startAgentRun` is used directly rather than `submitUserTurn` so the
@@ -987,7 +989,9 @@ extension AgentSessionLinkExecutionRuntime {
             scheduleSave(for: tabID)
         }
 
-        if managedStart?.isRevoked == true, managedStart?.ownership == nil { return .delivered(persistedOnly) }
+        if managedStart?.isRevoked == true, managedStart?.ownership == nil {
+            return .delivered(persistedOnly.withholdingStart(.linkRevoked))
+        }
         let physicalDispatch: AgentRunDispatchObservation.Outcome?
         if externalInputFence == nil {
             physicalDispatch = nil

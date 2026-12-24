@@ -909,14 +909,12 @@ extension MCPServerViewModel {
             )
         }
 
-        let runToolSetupState = EditFlowPerf.begin(
-            EditFlowPerf.Stage.MCPToolCall.runToolSetup,
-            EditFlowPerf.Dimensions(toolName: name)
-        )
+        // Even non-tab-scoped tools can consume or transfer a binding here.
+        try MCPToolEffectAdmission.checkCurrent()
+        let setupStage = EditFlowPerf.Stage.MCPToolCall.runToolSetup
+        var setup = EditFlowPerf.begin(setupStage, .init(toolName: name))
+        defer { if let setup { EditFlowPerf.end(setupStage, setup) } }
 
-        // Eagerly attempt to bind any queued tab context for this connection
-        // This ensures non-tab-scoped tools (like get_file_tree, file_search) can
-        // trigger context binding, preventing "live mode" drift in parallel runs
         let metadata = invocationContext.metadata
         let modelRoute: ServerNetworkManager.CachedModelRunRoute?
         if modelOnly {
@@ -975,11 +973,10 @@ extension MCPServerViewModel {
         let routingSnapshot: MCPConnectionExecutionRoutingSnapshot? = if let connectionID = metadata.connectionID {
             await ServerNetworkManager.shared.connectionExecutionRoutingSnapshot(for: connectionID)
         } else { nil }
+        try MCPToolEffectAdmission.checkCurrent()
         let shouldTrackActiveTool = routingSnapshot.map { $0.purpose != .agentModeRun } ?? true
         let executionRunID = modelOnly ? modelRoute?.runID : await resolveRunIDForExecution(route: routeResources, metadata: metadata, resolvedContext: resolvedContext, prefetchedRoutingSnapshot: routingSnapshot)
-        let indexedRunID = shouldRegisterRunToolExecution(toolName: name)
-            ? executionRunID
-            : nil
+        let indexedRunID = shouldRegisterRunToolExecution(toolName: name) ? executionRunID : nil
         // Capture the exact self caller at registration, before the tool body can suspend. Neither
         // request metadata nor a later live tab lookup may substitute a successor run attempt.
         // `manage_worktree` uses the same proof to defer a session's own worktree switch to the
@@ -1016,7 +1013,8 @@ extension MCPServerViewModel {
             }
         ) : nil
 
-        EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.runToolSetup, runToolSetupState)
+        EditFlowPerf.end(setupStage, setup)
+        setup = nil
         return try await routeResources.toolExecutionRuntime.execute(
             .init(toolName: name, windowID: routeResources.identity.routeID, context: invocationContext),
             ownerIdentity: routeResources.identity.kind == .independent ? ObjectIdentifier(routeResources) : ObjectIdentifier(self),

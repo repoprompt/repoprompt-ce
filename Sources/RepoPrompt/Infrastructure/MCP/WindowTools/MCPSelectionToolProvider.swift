@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptMCPServer
@@ -41,7 +42,7 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
 
     func buildTools() -> [Tool] {
         [
-            runtime.canonicalTool(name: MCPWindowToolName.manageSelection, freshnessPolicy: .providerManaged) { [self] invocation, args in
+            runtime.canonicalTool(name: MCPWindowToolName.manageSelection, freshnessPolicy: .providerManaged, effectBoundary: .claimedByImplementation) { [self] invocation, args in
                 try await Value(executeManageSelection(args: args, invocationContext: invocation.context))
             }
         ]
@@ -246,6 +247,8 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         resolvedContext.snapshot.selection = selection
         await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionConstruction, transition: .completed)
         try Task.checkCancellation()
+        // Resolution and construction only read. The canonical selection changes from here on.
+        try MCPToolEffectAdmission.claimCurrent()
         await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionPersistence)
         let canonicalSelection: StoredSelection
         if let artifactFence {

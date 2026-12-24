@@ -1041,6 +1041,47 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(f.events.contains(.providerControllerCreated))
     }
 
+    func testSavedInstructionReportsWhyItsProviderStartWasWithheld() async throws {
+        struct CarrierMoved: LocalizedError {
+            var errorDescription: String? {
+                "The originating carrier moved."
+            }
+        }
+        let cases: [(revalidate: @MainActor () async throws -> Void, isCurrent: Bool, expected: AgentPersistedStartRefusal)] = [
+            ({ throw CarrierMoved() }, true, .admissionRevoked("The originating carrier moved.")),
+            ({ throw CancellationError() }, true, .requestCancelled),
+            ({}, false, .targetChanged)
+        ]
+        for (revalidate, isCurrent, expected) in cases {
+            let f = try makeFixture()
+            f.session.runState = .failed
+            let target = try XCTUnwrap(f.viewModel.makeComposerSubmitTarget(tabID: f.tabID, session: f.session))
+            let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "")
+            guard case let .claimed(claim) = f.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
+                return XCTFail("Expected a claim")
+            }
+            let outcome = await f.viewModel.linkExecutionRuntime.persistAndStartNoncomposerTurn(
+                session: f.session, tabID: f.tabID, workspaceID: f.workspaceID, claim: claim,
+                displayText: "task", providerMessage: "task", workflow: nil, attribution: nil,
+                stopFence: AgentRunStartStopFence(session: f.session),
+                revalidateBeforeDispatch: revalidate, dispatchIsCurrent: { isCurrent }
+            )
+            guard case let .delivered(delivery) = outcome else { return XCTFail("Expected a saved row, got \(outcome)") }
+            XCTAssertEqual(delivery.deliveryState, .persisted)
+            XCTAssertEqual(delivery.startRefusal, expected)
+            XCTAssertEqual(f.session.runState, .failed)
+            XCTAssertFalse(delivery.confirmsRunAttempt(sessionState: f.session.runState))
+            XCTAssertNil(f.session.activeComposerSubmitAttempt)
+            XCTAssertFalse(f.events.contains(.providerControllerCreated))
+            if case let .admissionRevoked(reason) = expected {
+                XCTAssertEqual(
+                    delivery.notStartedMessage(subject: "The instruction"),
+                    "The instruction was saved, but the originating run did not start: \(reason)"
+                )
+            }
+        }
+    }
+
     func testReadOnlySubscriptionRefusesLinkedSendBeforeTranscriptMutation() async throws {
         for changesDuringAuthorization in [false, true] {
             let fixture = try makeFixture()
@@ -1070,6 +1111,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             return XCTFail("Expected a delivered outcome, got \(outcome)")
         }
         XCTAssertEqual(delivery.deliveryState, .runStarted)
+        XCTAssertTrue(delivery.confirmsRunAttempt(sessionState: fixture.session.runState))
 
         let userRows = fixture.session.items.filter { $0.kind == .user }
         XCTAssertEqual(userRows.count, 1)
@@ -1154,6 +1196,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             .runStartFailed,
             "A non-Codex run rejected before provider startup must not be reported as started"
         )
+        XCTAssertTrue(delivery.confirmsRunAttempt(sessionState: .failed))
+        XCTAssertFalse(delivery.confirmsRunAttempt(sessionState: .idle))
         XCTAssertFalse(
             fixture.events.contains(.providerControllerCreated),
             "No provider should have been created"

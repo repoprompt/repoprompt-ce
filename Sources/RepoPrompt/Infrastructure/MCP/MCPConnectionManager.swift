@@ -800,7 +800,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct AutomaticAgentAdmission {
         enum Source {
             case pendingPolicy(key: String, id: UUID)
-            case pendingTicket(key: String, id: UUID, ticket: String)
+            case pendingTicket(key: String, id: UUID, ticket: String, replacement: Bool)
             case liveToken(String)
         }
 
@@ -987,6 +987,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         /// Optional one-time run-binding ticket for deterministic app-managed child binding (v3).
         var runBindingTicket: String?
         var cleanupReceipt: MCPRunRoutingCleanupReceipt?
+        var isWatchdogReplacement = false
     }
 
     /// Run-scoped policy state captured when the first connection for a run is admitted.
