@@ -958,7 +958,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             ) else { return XCTFail("Expected activated link") }
             let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
             let available = expectation(description: "Cached Claude availability")
-            let subscription = window.apiSettingsViewModel.$agentAvailability.first { $0.claudeCodeAvailable }.sink { _ in available.fulfill() }
+            let subscription = window.apiSettingsViewModel.events.agentAvailabilityChanges.first { $0.claudeCodeAvailable }.sink { _ in available.fulfill() }
             window.apiSettingsViewModel.isClaudeCodeConnected = true
             await fulfillment(of: [available], timeout: 2)
             subscription.cancel()

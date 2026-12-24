@@ -12,7 +12,6 @@ import SwiftUI
 extension APISettingsViewModel {
     @MainActor
     func loadNonSecretStoredData() {
-        includeDefaultOpenRouterModels = UserDefaults.standard.bool(forKey: "includeDefaultOpenRouterModels")
         openRouterConfig = ProviderConfigurationManager.shared.getOpenRouterConfiguration()
 
         let storedCustomModels = UserDefaults.standard.stringArray(forKey: "CustomOpenRouterModels") ?? []

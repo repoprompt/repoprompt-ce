@@ -255,14 +255,10 @@ extension AgentModeViewModel {
         let models = promptManager.availableModelsChanges.map { _ in () }.eraseToAnyPublisher()
         guard let api = promptManager.apiSettingsViewModel else { return models }
         // Key validation can fail without publishing a new model list.
-        let readiness = Publishers.MergeMany([
-            api.$isAnthropicKeyValid, api.$isOpenAIKeyValid, api.$isGeminiKeyValid,
-            api.$isAzureKeyValid, api.$isOpenRouterKeyValid, api.$isOllamaURLValid,
-            api.$isOllamaModelValid, api.$isDeepSeekKeyValid, api.$isFireworksKeyValid,
-            api.$isCustomProviderValid, api.$isGrokKeyValid, api.$isGroqKeyValid,
-            api.$isZaiKeyValid, api.$isAntigravityCLIInstalled
-        ].map { $0.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher() })
-        return models.merge(with: api.$agentAvailability.dropFirst().map { _ in () }, readiness)
-            .eraseToAnyPublisher()
+        return models.merge(
+            with: api.events.agentAvailabilityChanges.dropFirst().map { _ in () },
+            api.events.providerReadinessChanges
+        )
+        .eraseToAnyPublisher()
     }
 }

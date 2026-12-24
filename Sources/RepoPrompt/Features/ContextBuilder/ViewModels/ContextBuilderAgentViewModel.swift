@@ -784,11 +784,10 @@ final class ContextBuilderAgentViewModel {
             // Level-triggered: `agentAvailability` replays the current provider
             // availability on subscription, while the Context Builder validation publishers
             // cover startup verification state that is intentionally not part of that value.
-            Publishers.MergeMany([
-                apiSettingsViewModel.$agentAvailability.map { _ in () }.eraseToAnyPublisher(),
-                apiSettingsViewModel.$isContextBuilderProviderValidationComplete.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-                apiSettingsViewModel.$contextBuilderVerifiedCLIProviders.dropFirst().map { _ in () }.eraseToAnyPublisher()
-            ])
+            Publishers.Merge(
+                apiSettingsViewModel.events.agentAvailabilityChanges.map { _ in () },
+                apiSettingsViewModel.events.contextBuilderProviderValidationChanges.dropFirst().map { _ in () }
+            )
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.handleAgentProviderAvailabilityChanged()

@@ -68,7 +68,7 @@ enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
 /// - Plan:              /docs/plans/settings-ui-agent-mode-progressive-disclosure-plan-2026-04-17.md
 struct AgentModeGeneralSettingsView: View {
     let promptVM: PromptViewModel
-    @ObservedObject var apiSettingsVM: APISettingsViewModel
+    let apiSettingsVM: APISettingsViewModel
     var workspaceID: UUID?
     var onNavigate: ((SettingsTab) -> Void)?
 

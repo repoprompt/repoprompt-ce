@@ -312,25 +312,19 @@ final class RecommendationWizardViewModel {
         // Preserve current step if possible when provider status changes
         // Also attempt auto-apply for workspaces that haven't been auto-applied yet
         if let api = engine.apiSettingsViewModel {
-            Publishers.MergeMany([
-                api.$isClaudeCodeConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isCodexConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isCursorConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isOpenAIKeyValid.map { _ in () }.eraseToAnyPublisher()
-            ])
-            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.tryAutoApplyOnProviderChange()
-                self?.refresh(navigation: .preserveCurrentStep)
-            }
-            .store(in: &cancellables)
+            api.events.recommendationAutoApplyTriggerChanges
+                .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.tryAutoApplyOnProviderChange()
+                    self?.refresh(navigation: .preserveCurrentStep)
+                }
+                .store(in: &cancellables)
 
             // Startup verification changes effective readiness, but must never auto-apply a
             // transient fallback into persisted recommendation settings.
-            Publishers.MergeMany(
-                api.$isContextBuilderProviderValidationComplete.map { _ in () }.eraseToAnyPublisher(),
-                api.$contextBuilderVerifiedCLIProviders.map { _ in () }.eraseToAnyPublisher(),
-                api.$isAntigravityConnected.map { _ in () }.eraseToAnyPublisher()
+            Publishers.Merge(
+                api.events.contextBuilderProviderValidationChanges.map { _ in () },
+                api.events.antigravityConnectionChanges
             )
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] _ in

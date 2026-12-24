@@ -171,32 +171,28 @@ final class RouterSettingsViewModel {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.forwardReadinessChangeIfNeeded() }
             .store(in: &cancellables)
-        apiSettingsViewModel.$directConnectedCLIProviders
+        apiSettingsViewModel.events.directConnectedCLIProvidersChanges
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.scheduleRefresh() }
             .store(in: &cancellables)
-        apiSettingsViewModel.$agentAvailability
+        apiSettingsViewModel.events.agentAvailabilityChanges
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.scheduleRefresh() }
             .store(in: &cancellables)
-        apiSettingsViewModel.$availableCodexModels
-            .dropFirst()
+        apiSettingsViewModel.events.availableCodexModelsChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in _ = self?.agentExecutionCatalogDidChange() }
             .store(in: &cancellables)
-        Publishers.CombineLatest(
-            apiSettingsViewModel.$contextBuilderVerifiedCLIProviders,
-            apiSettingsViewModel.$isContextBuilderProviderValidationComplete
-        )
-        .map { providers, isComplete in
-            VerifiedProviderValidationSnapshot(providers: providers, isValidationComplete: isComplete)
-        }
-        .removeDuplicates()
-        .receive(on: RunLoop.main)
-        .sink { [weak self] _ in self?.scheduleRefresh() }
-        .store(in: &cancellables)
+        apiSettingsViewModel.events.contextBuilderProviderValidationChanges
+            .map { providers, isComplete in
+                VerifiedProviderValidationSnapshot(providers: providers, isValidationComplete: isComplete)
+            }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleRefresh() }
+            .store(in: &cancellables)
         workspaceManager.$activeWorkspaceID
             .removeDuplicates()
             .receive(on: RunLoop.main)

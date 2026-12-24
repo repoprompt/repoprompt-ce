@@ -75,7 +75,7 @@ struct AgentModelsPopoverView: View {
     }
 
     var roleAvailabilityChanges: AnyPublisher<AgentModelCatalog.AvailabilityContext, Never> {
-        apiSettingsVM.$agentAvailability.removeDuplicates().dropFirst().eraseToAnyPublisher()
+        apiSettingsVM.events.agentAvailabilityChanges.removeDuplicates().dropFirst().eraseToAnyPublisher()
     }
 
     private var roleResolutions: [MCPAgentRoleDefaultsService.RoleDefaultResolution] {

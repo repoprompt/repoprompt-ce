@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
@@ -201,5 +202,244 @@ struct APIKeychainAccessDiagnostic: Identifiable, Equatable {
     var message: String {
         let providerName = provider?.displayName ?? "Provider"
         return "\(providerName): \(reason.displayMessage)"
+    }
+}
+
+// MARK: - Combine Event Bridge
+
+/// Bridges `@Observable` mutations on `APISettingsViewModel` to Combine publishers for non-view
+/// subscribers (ViewModels, routers, and tests) without re-introducing `ObservableObject` fan-out.
+@MainActor
+final class APISettingsEventBus {
+    private struct ReadinessInputs: Equatable {
+        let isAnthropicKeyValid: Bool
+        let isOpenAIKeyValid: Bool
+        let isGeminiKeyValid: Bool
+        let isAzureKeyValid: Bool
+        let isOpenRouterKeyValid: Bool
+        let isOllamaURLValid: Bool
+        let isOllamaModelValid: Bool
+        let isDeepSeekKeyValid: Bool
+        let isFireworksKeyValid: Bool
+        let isCustomProviderValid: Bool
+        let isGrokKeyValid: Bool
+        let isGroqKeyValid: Bool
+        let isZaiKeyValid: Bool
+        let isAntigravityCLIInstalled: Bool
+    }
+
+    private struct OnboardingInputs: Equatable {
+        let isClaudeCodeConnected: Bool
+        let claudeCodeError: String?
+        let isCodexConnected: Bool
+        let codexError: String?
+        let isOpenCodeConnected: Bool
+        let openCodeError: String?
+        let isCursorConnected: Bool
+        let cursorError: String?
+        let isGrokBuildConnected: Bool
+        let grokBuildError: String?
+        let isAntigravityConnected: Bool
+        let isAntigravityRuntimeInstalled: Bool
+        let isTestingAntigravity: Bool
+        let antigravityError: String?
+        let isOpenAIKeyValid: Bool
+    }
+
+    private struct AutoApplyInputs: Equatable {
+        let isClaudeCodeConnected: Bool
+        let isCodexConnected: Bool
+        let isCursorConnected: Bool
+        let isOpenAIKeyValid: Bool
+    }
+
+    private struct WatchedSnapshot: Equatable {
+        let readiness: ReadinessInputs
+        let onboarding: OnboardingInputs
+        let autoApply: AutoApplyInputs
+        let isAntigravityConnected: Bool
+    }
+
+    private weak var owner: APISettingsViewModel?
+    private var isActive = false
+    private var lastSnapshot: WatchedSnapshot?
+
+    private let availableModelsSubject = CurrentValueSubject<[AIModel], Never>([])
+    private let agentAvailabilitySubject = CurrentValueSubject<AgentModelCatalog.AvailabilityContext, Never>(.none)
+    private let isCLIAvailabilityInitializedSubject = CurrentValueSubject<Bool, Never>(false)
+    private let directConnectedCLIProvidersSubject = CurrentValueSubject<Set<AgentProviderKind>, Never>([])
+    private let contextBuilderProviderValidationSubject = CurrentValueSubject<(verifiedProviders: Set<AgentProviderKind>, isComplete: Bool), Never>(([], false))
+    private let codexModelsChangedSubject = PassthroughSubject<Void, Never>()
+    private let acpModelOptionsChangedSubject = PassthroughSubject<Void, Never>()
+    private let providerReadinessChangedSubject = PassthroughSubject<Void, Never>()
+    private let onboardingProviderStatusChangedSubject = PassthroughSubject<Void, Never>()
+    private let recommendationAutoApplyTriggerSubject = PassthroughSubject<Void, Never>()
+    private let antigravityConnectionChangedSubject = PassthroughSubject<Void, Never>()
+
+    var availableModelsChanges: AnyPublisher<[AIModel], Never> {
+        availableModelsSubject.eraseToAnyPublisher()
+    }
+
+    var agentAvailabilityChanges: AnyPublisher<AgentModelCatalog.AvailabilityContext, Never> {
+        agentAvailabilitySubject.eraseToAnyPublisher()
+    }
+
+    var isCLIAvailabilityInitializedChanges: AnyPublisher<Bool, Never> {
+        isCLIAvailabilityInitializedSubject.eraseToAnyPublisher()
+    }
+
+    var directConnectedCLIProvidersChanges: AnyPublisher<Set<AgentProviderKind>, Never> {
+        directConnectedCLIProvidersSubject.eraseToAnyPublisher()
+    }
+
+    var contextBuilderProviderValidationChanges: AnyPublisher<(verifiedProviders: Set<AgentProviderKind>, isComplete: Bool), Never> {
+        contextBuilderProviderValidationSubject.eraseToAnyPublisher()
+    }
+
+    var availableCodexModelsChanges: AnyPublisher<Void, Never> {
+        codexModelsChangedSubject.eraseToAnyPublisher()
+    }
+
+    var acpModelOptionsChanges: AnyPublisher<Void, Never> {
+        acpModelOptionsChangedSubject.eraseToAnyPublisher()
+    }
+
+    var providerReadinessChanges: AnyPublisher<Void, Never> {
+        providerReadinessChangedSubject.eraseToAnyPublisher()
+    }
+
+    var onboardingProviderStatusChanges: AnyPublisher<Void, Never> {
+        onboardingProviderStatusChangedSubject.eraseToAnyPublisher()
+    }
+
+    var recommendationAutoApplyTriggerChanges: AnyPublisher<Void, Never> {
+        recommendationAutoApplyTriggerSubject.prepend(()).eraseToAnyPublisher()
+    }
+
+    var antigravityConnectionChanges: AnyPublisher<Void, Never> {
+        antigravityConnectionChangedSubject.eraseToAnyPublisher()
+    }
+
+    func start(observing owner: APISettingsViewModel) {
+        self.owner = owner
+        isActive = true
+        lastSnapshot = armObservation(for: owner)
+    }
+
+    func stop() {
+        isActive = false
+        owner = nil
+    }
+
+    func sendAvailableModels(_ models: [AIModel]) {
+        availableModelsSubject.send(models)
+    }
+
+    func sendAgentAvailability(_ availability: AgentModelCatalog.AvailabilityContext) {
+        agentAvailabilitySubject.send(availability)
+    }
+
+    func sendCLIAvailabilityInitialized(_ initialized: Bool) {
+        isCLIAvailabilityInitializedSubject.send(initialized)
+    }
+
+    func sendDirectConnectedCLIProviders(_ providers: Set<AgentProviderKind>) {
+        directConnectedCLIProvidersSubject.send(providers)
+    }
+
+    func sendContextBuilderValidation(verified: Set<AgentProviderKind>, isComplete: Bool) {
+        contextBuilderProviderValidationSubject.send((verified, isComplete))
+    }
+
+    func sendCodexModelsChanged() {
+        codexModelsChangedSubject.send()
+    }
+
+    func sendACPModelOptionsChanged() {
+        acpModelOptionsChangedSubject.send()
+    }
+
+    private func armObservation(for owner: APISettingsViewModel) -> WatchedSnapshot {
+        withObservationTracking {
+            // Track the same inputs the availability cache actually uses.
+            _ = owner.agentModeAvailabilityContext
+            return Self.captureSnapshot(from: owner)
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.drainObservation()
+            }
+        }
+    }
+
+    private func drainObservation() {
+        guard isActive, let owner else { return }
+        let previous = lastSnapshot
+        // Re-arm before notifying subscribers so mutations triggered by sinks are observed.
+        let next = armObservation(for: owner)
+        lastSnapshot = next
+        guard let previous else { return }
+
+        // A synchronous refresh may have published an intermediate value even
+        // when the inputs returned to their starting values before this drain.
+        // Both refreshes compare against the actual published value.
+        owner.refreshDirectConnectedCLIProviders()
+        owner.refreshAgentAvailability()
+        if next.readiness != previous.readiness {
+            providerReadinessChangedSubject.send()
+        }
+        if next.onboarding != previous.onboarding {
+            onboardingProviderStatusChangedSubject.send()
+        }
+        if next.autoApply != previous.autoApply {
+            recommendationAutoApplyTriggerSubject.send()
+        }
+        if next.isAntigravityConnected != previous.isAntigravityConnected {
+            antigravityConnectionChangedSubject.send()
+        }
+    }
+
+    private static func captureSnapshot(from owner: APISettingsViewModel) -> WatchedSnapshot {
+        WatchedSnapshot(
+            readiness: ReadinessInputs(
+                isAnthropicKeyValid: owner.isAnthropicKeyValid,
+                isOpenAIKeyValid: owner.isOpenAIKeyValid,
+                isGeminiKeyValid: owner.isGeminiKeyValid,
+                isAzureKeyValid: owner.isAzureKeyValid,
+                isOpenRouterKeyValid: owner.isOpenRouterKeyValid,
+                isOllamaURLValid: owner.isOllamaURLValid,
+                isOllamaModelValid: owner.isOllamaModelValid,
+                isDeepSeekKeyValid: owner.isDeepSeekKeyValid,
+                isFireworksKeyValid: owner.isFireworksKeyValid,
+                isCustomProviderValid: owner.isCustomProviderValid,
+                isGrokKeyValid: owner.isGrokKeyValid,
+                isGroqKeyValid: owner.isGroqKeyValid,
+                isZaiKeyValid: owner.isZaiKeyValid,
+                isAntigravityCLIInstalled: owner.isAntigravityCLIInstalled
+            ),
+            onboarding: OnboardingInputs(
+                isClaudeCodeConnected: owner.isClaudeCodeConnected,
+                claudeCodeError: owner.claudeCodeError,
+                isCodexConnected: owner.isCodexConnected,
+                codexError: owner.codexError,
+                isOpenCodeConnected: owner.isOpenCodeConnected,
+                openCodeError: owner.openCodeError,
+                isCursorConnected: owner.isCursorConnected,
+                cursorError: owner.cursorError,
+                isGrokBuildConnected: owner.isGrokBuildConnected,
+                grokBuildError: owner.grokBuildError,
+                isAntigravityConnected: owner.isAntigravityConnected,
+                isAntigravityRuntimeInstalled: owner.isAntigravityRuntimeInstalled,
+                isTestingAntigravity: owner.isTestingAntigravity,
+                antigravityError: owner.antigravityError,
+                isOpenAIKeyValid: owner.isOpenAIKeyValid
+            ),
+            autoApply: AutoApplyInputs(
+                isClaudeCodeConnected: owner.isClaudeCodeConnected,
+                isCodexConnected: owner.isCodexConnected,
+                isCursorConnected: owner.isCursorConnected,
+                isOpenAIKeyValid: owner.isOpenAIKeyValid
+            ),
+            isAntigravityConnected: owner.isAntigravityConnected
+        )
     }
 }

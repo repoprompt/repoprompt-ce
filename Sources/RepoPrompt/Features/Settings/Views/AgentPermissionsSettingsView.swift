@@ -38,7 +38,7 @@ struct AgentPermissionsSettingsView: View {
     @State private var providerVM: AgentProviderPermissionsSettingsViewModel
     @State private var subagentVM: AgentSubagentPermissionsSettingsViewModel
     @State private var diagnosticsVM: AgentPermissionStorageDiagnosticsViewModel
-    @ObservedObject var apiSettingsVM: APISettingsViewModel
+    let apiSettingsVM: APISettingsViewModel
     var onNavigate: ((SettingsTab) -> Void)?
 
     @State private var scope: AgentPermissionSettingsScope = .directAgents
