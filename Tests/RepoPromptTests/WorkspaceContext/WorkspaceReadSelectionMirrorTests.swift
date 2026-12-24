@@ -1,7 +1,11 @@
 import Combine
 import Foundation
+import Observation
+import os
 @testable import RepoPromptApp
+import RepoPromptFileSystem
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 #if DEBUG
@@ -88,7 +92,7 @@ import XCTest
                 var observedMirror = false
                 var capture: ComposeTabState?
                 // Observe the first physical change synchronously, before the file UI settles.
-                let observation = fixture.files.$codemapAutoEnabled.dropFirst().sink { _ in
+                let observation = fixture.files.events.codemapAutoEnabledChanges.dropFirst().sink { _ in
                     guard coordinator.isApplyingSelectionMirror, !observedMirror else { return }
                     observedMirror = true
                     manager.promptViewModel.promptText = text
@@ -191,6 +195,73 @@ import XCTest
                     withExtendedLifetime(coordinator) {}
                 }
             }
+        }
+
+        func testWorkspaceFilesObservationTracksPropertiesIndependentlyAndBridgesCombine() {
+            let defaults = UserDefaults.standard
+            let previousSortMethod = defaults.object(forKey: "fileTreeSortMethod")
+            defaults.set(SortMethod.nameAscending.rawValue, forKey: "fileTreeSortMethod")
+            defer {
+                if let previousSortMethod {
+                    defaults.set(previousSortMethod, forKey: "fileTreeSortMethod")
+                } else {
+                    defaults.removeObject(forKey: "fileTreeSortMethod")
+                }
+            }
+
+            let files = WorkspaceFilesViewModel()
+            var loadingEvents: [Bool] = []
+            var codemapAutoEvents: [Bool] = []
+            var rootFolderCounts: [Int] = []
+            var cancellables = Set<AnyCancellable>()
+            files.events.isLoadingChanges.sink { loadingEvents.append($0) }.store(in: &cancellables)
+            files.events.codemapAutoEnabledChanges.sink { codemapAutoEvents.append($0) }.store(in: &cancellables)
+            files.events.rootFoldersChanges.sink { rootFolderCounts.append($0.count) }.store(in: &cancellables)
+
+            XCTAssertEqual(loadingEvents, [false])
+            XCTAssertEqual(codemapAutoEvents, [true])
+            XCTAssertEqual(rootFolderCounts, [0])
+
+            let selectionRevisionHits = OSAllocatedUnfairLock(initialState: 0)
+            let isLoadingHits = OSAllocatedUnfairLock(initialState: 0)
+            let sortMethodHits = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = files.selectionStateRevision
+            } onChange: {
+                selectionRevisionHits.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = files.isLoading
+            } onChange: {
+                isLoadingHits.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = files.currentSortMethod
+            } onChange: {
+                sortMethodHits.withLock { $0 += 1 }
+            }
+
+            files.setIsLoading(true)
+            XCTAssertEqual(isLoadingHits.withLock { $0 }, 1)
+            XCTAssertEqual(selectionRevisionHits.withLock { $0 }, 0)
+            XCTAssertEqual(sortMethodHits.withLock { $0 }, 0)
+            XCTAssertEqual(loadingEvents, [false, true])
+
+            files.setFileTreeSortMethod(.nameDescending)
+            XCTAssertEqual(sortMethodHits.withLock { $0 }, 1)
+            XCTAssertEqual(selectionRevisionHits.withLock { $0 }, 0)
+            XCTAssertEqual(defaults.string(forKey: "fileTreeSortMethod"), SortMethod.nameDescending.rawValue)
+
+            files.codemapAutoEnabled = false
+            XCTAssertEqual(selectionRevisionHits.withLock { $0 }, 1)
+            XCTAssertEqual(codemapAutoEvents, [true, false])
+
+            let folder = FolderViewModel(
+                folder: Folder(name: "Root", path: "/tmp/obs-root", modificationDate: Date()),
+                rootPath: "/tmp/obs-root"
+            )
+            files.appendRootFolder(folder)
+            XCTAssertEqual(rootFolderCounts, [0, 1])
         }
     }
 #endif

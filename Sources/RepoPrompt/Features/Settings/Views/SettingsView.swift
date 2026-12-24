@@ -545,7 +545,7 @@ struct SettingsDetailViewport<Content: View>: View {
 }
 
 private struct SettingsObservingContent<Content: View>: View {
-    @ObservedObject private var fileManager: WorkspaceFilesViewModel
+    private let fileManager: WorkspaceFilesViewModel
     private let promptViewModel: PromptViewModel
     @ObservedObject private var apiSettingsViewModel: APISettingsViewModel
     private let content: () -> Content
@@ -556,7 +556,7 @@ private struct SettingsObservingContent<Content: View>: View {
         apiSettingsViewModel: APISettingsViewModel,
         @ViewBuilder content: @escaping () -> Content
     ) {
-        _fileManager = ObservedObject(wrappedValue: fileManager)
+        self.fileManager = fileManager
         self.promptViewModel = promptViewModel
         _apiSettingsViewModel = ObservedObject(wrappedValue: apiSettingsViewModel)
         self.content = content

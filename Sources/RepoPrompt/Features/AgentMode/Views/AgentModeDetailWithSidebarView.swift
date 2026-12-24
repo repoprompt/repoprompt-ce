@@ -91,7 +91,7 @@ struct AgentModeDetailWithSidebarView: View {
         .onChange(of: contextBuilderAgentVM.pendingAskUser(for: currentTabID)?.id, initial: true) { _, _ in
             syncContextBuilderQuestionPresentation()
         }
-        .onReceive(promptManager.fileManager.$selectionStateRevision.removeDuplicates()) { _ in
+        .onChange(of: promptManager.fileManager.selectionStateRevision) { _, _ in
             syncRuntimeMetricsSelectionCountFromActiveUIIfCurrent()
         }
         .onReceive(promptManager.fileManager.selectionChanges.publisher(for: selectionCoordinator)) { change in

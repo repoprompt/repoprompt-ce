@@ -26,7 +26,7 @@ import SwiftUI
 struct AdvancedSettingsView: View {
     // MARK: - View Models
 
-    @ObservedObject var fileManager: WorkspaceFilesViewModel
+    let fileManager: WorkspaceFilesViewModel
     @Bindable var promptViewModel: PromptViewModel
     private let globalSettings = GlobalSettingsStore.shared
     let windowID: Int

@@ -831,7 +831,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         // Track when the file selection changes to detect if active preset is dirty
-        fileManager.$selectedFiles
+        fileManager.events.selectedFilesChanges
             .compactMap { [weak self] selection in
                 self?.captureDeferredWorkspaceObservation(selection)
             }
@@ -848,7 +848,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        fileManager.$codemapAutoEnabled
+        fileManager.events.codemapAutoEnabledChanges
             .removeDuplicates()
             .sink { [weak self] _ in
                 guard let self, !self.isSwitchingWorkspace else { return }
@@ -886,7 +886,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Track slice changes so run-scoped MCP "get" sees cleared/updated slices.
         // Without this, clearing slices in the UI wouldn't propagate to the compose-tab
         // snapshot, causing stale slices to reappear in mirrored tab contexts.
-        fileManager.$selectionSlicesByFileID
+        fileManager.events.selectionSlicesByFileIDChanges
             .removeDuplicates()
             .compactMap { [weak self] slices in
                 self?.captureDeferredWorkspaceObservation(slices)

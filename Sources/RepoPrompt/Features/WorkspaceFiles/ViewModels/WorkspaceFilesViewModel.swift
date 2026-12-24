@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
@@ -15,16 +16,18 @@ import SwiftUI
 #endif
 
 @MainActor
-class WorkspaceFilesViewModel: ObservableObject {
+@Observable
+final class WorkspaceFilesViewModel {
+    @ObservationIgnored let events = WorkspaceFilesEventBus()
     let allFoldersUnloadedPublisher = PassthroughSubject<Void, Never>()
 
     /// New: O(1) lookup cache
-    var fileHierarchyIndex = FileHierarchyIndex()
+    @ObservationIgnored var fileHierarchyIndex = FileHierarchyIndex()
 
     // Track window focus
-    var isWindowFocused: Bool = true
+    @ObservationIgnored var isWindowFocused: Bool = true
     let deferredReplay = DeferredReplayBufferActor()
-    var deferredReplayRoutingVersion: UInt64 = 0
+    @ObservationIgnored var deferredReplayRoutingVersion: UInt64 = 0
 
     // ─────────────────────────────────────────────────────────────
     // MARK: ‑ Deferred replay routing
@@ -43,9 +46,9 @@ class WorkspaceFilesViewModel: ObservableObject {
     /// Bumped whenever all in-flight root loads should become obsolete (workspace unload,
     /// explicit load cancellation). Per-root generations let one root be invalidated without
     /// making independent root loads stale.
-    var rootLoadLifecycleGeneration: UInt64 = 0
-    var rootLoadGenerationByRootKey: [RootKey: UInt64] = [:]
-    var rootReplayIngressGenerationByRoot: [RootKey: UInt64] = [:]
+    @ObservationIgnored var rootLoadLifecycleGeneration: UInt64 = 0
+    @ObservationIgnored var rootLoadGenerationByRootKey: [RootKey: UInt64] = [:]
+    @ObservationIgnored var rootReplayIngressGenerationByRoot: [RootKey: UInt64] = [:]
 
     /// Result of an identity-pinned root teardown. `superseded` means a different lifetime owns
     /// the path; its selections, load token and state were left untouched.
@@ -62,25 +65,25 @@ class WorkspaceFilesViewModel: ObservableObject {
         let task: Task<RootUnloadOutcome, Never>
     }
 
-    var rootTeardownsByRootKey: [RootKey: RootTeardownFlight] = [:]
+    @ObservationIgnored var rootTeardownsByRootKey: [RootKey: RootTeardownFlight] = [:]
     /// Same-key loads that claimed a load token and have not returned. Teardown admission treats
     /// one as a possibly unpublished successor when the expected root is already absent.
-    var activeRootLoadCountByRootKey: [RootKey: Int] = [:]
+    @ObservationIgnored var activeRootLoadCountByRootKey: [RootKey: Int] = [:]
     #if DEBUG
-        var rootLoadDidAttachRootShellHandler: (@Sendable (_ standardizedRootPath: String, _ rootID: UUID) async -> Void)?
-        var rootTeardownWillUnloadStoreRootHandler: (@Sendable (_ standardizedRootPath: String, _ rootID: UUID) async -> Void)?
+        @ObservationIgnored var rootLoadDidAttachRootShellHandler: (@Sendable (_ standardizedRootPath: String, _ rootID: UUID) async -> Void)?
+        @ObservationIgnored var rootTeardownWillUnloadStoreRootHandler: (@Sendable (_ standardizedRootPath: String, _ rootID: UUID) async -> Void)?
     #endif
 
     /// True while `flushPendingDeltas()` is actively replaying queued bursts.
     /// Incoming live FSEvents are re-queued when this is set, guaranteeing that
     /// only a single writer mutates the file-tree at any given time.
-    var isReplayingDeltas = false
+    @ObservationIgnored var isReplayingDeltas = false
 
     /// The currently running delta replay task, if any. Used to await completion
     /// instead of spin-waiting with Task.yield().
-    var deltaReplayTask: Task<Void, Never>?
+    @ObservationIgnored var deltaReplayTask: Task<Void, Never>?
     /// Run ID to safely clear deltaReplayTask only if it matches the current run.
-    var deltaReplayRunID: UUID?
+    @ObservationIgnored var deltaReplayRunID: UUID?
 
     // ─────────────────────────────────────────────────────────────
     // MARK: - Child insertion coalescer (same-tick batching)
@@ -88,14 +91,14 @@ class WorkspaceFilesViewModel: ObservableObject {
     /// ─────────────────────────────────────────────────────────────
     /// Coalesces repeated child insertions (typically bursts of `.fileAdded`)
     /// into a single `addChildrenBatch` per parent folder.
-    @MainActor var pendingChildInserts: [UUID: [FileSystemItemType]] = [:]
+    @ObservationIgnored @MainActor var pendingChildInserts: [UUID: [FileSystemItemType]] = [:]
     /// Stores the actual parent instances to avoid re-walking the tree / index by UUID.
-    @MainActor var pendingInsertParents: [UUID: FolderViewModel] = [:]
-    @MainActor var isInsertFlushScheduled: Bool = false
+    @ObservationIgnored @MainActor var pendingInsertParents: [UUID: FolderViewModel] = [:]
+    @ObservationIgnored @MainActor var isInsertFlushScheduled: Bool = false
 
     let fileTogglePublisher = PassthroughSubject<FileViewModel, Never>()
     let folderDidFinishLoadingPublisher = PassthroughSubject<FolderViewModel, Never>()
-    var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored var cancellables = Set<AnyCancellable>()
     let folderRefreshPublisher = PassthroughSubject<FolderViewModel, Never>()
     let selectionClearedPublisher = PassthroughSubject<Void, Never>()
     let fileSystemChangedPublisher = PassthroughSubject<Void, Never>() // Publisher for file system changes
@@ -131,11 +134,11 @@ class WorkspaceFilesViewModel: ObservableObject {
     }
 
     /// Monotonic signature for "any root changed".
-    var hierarchyGenerationSignature: UInt64 = 0
+    @ObservationIgnored var hierarchyGenerationSignature: UInt64 = 0
 
     /// Per-root hierarchy generations, keyed by standardized root path.
     /// Only topology changes for that root bump its generation.
-    @MainActor
+    @ObservationIgnored @MainActor
     var rootHierarchyGenerations: [String: UInt64] = [:]
 
     /// Snapshot of per-root generation values keyed by standardized root full path.
@@ -150,20 +153,24 @@ class WorkspaceFilesViewModel: ObservableObject {
         hierarchyGenerationSignature
     }
 
-    var newlyCreatedFilePaths = Set<String>()
-    weak var workspaceManager: WorkspaceManagerViewModel?
-    private(set) var currentWorkspaceID: UUID?
-    var currentTabID: UUID?
+    @ObservationIgnored var newlyCreatedFilePaths = Set<String>()
+    @ObservationIgnored weak var workspaceManager: WorkspaceManagerViewModel?
+    @ObservationIgnored private(set) var currentWorkspaceID: UUID?
+    @ObservationIgnored var currentTabID: UUID?
 
     /// Tracks root shells currently attached in `rootFolders`; descendants remain store-owned.
-    var rootShellLoadedPaths = Set<String>()
+    @ObservationIgnored var rootShellLoadedPaths = Set<String>()
 
     /// A simple computed property to check if *any* folder is being loaded
     var isAnyFolderLoading: Bool {
         isLoading
     }
 
-    @Published private(set) var rootFolders: [FolderViewModel] = []
+    private(set) var rootFolders: [FolderViewModel] = [] {
+        didSet {
+            events.sendRootFolders(rootFolders)
+        }
+    }
 
     enum RootKind {
         case user
@@ -196,20 +203,16 @@ class WorkspaceFilesViewModel: ObservableObject {
     typealias LookupRootScope = WorkspaceLookupRootScope
 
     // Cache expanded folder paths to avoid recursive traversal
-    var expandedFolderPaths: Set<String> = []
-    var isApplyingExpansionState = false
+    @ObservationIgnored var expandedFolderPaths: Set<String> = []
+    @ObservationIgnored var isApplyingExpansionState = false
 
-    // No longer using ExpansionManager - expansion state is stored directly in FolderViewModel
-
-    @AppStorage("fileTreeSortMethod") private var storedSortMethod: String = SortMethod.nameAscending.rawValue
-
-    /// Use a published property that syncs with the AppStorage value.
-    @Published var currentSortMethod: SortMethod = .nameAscending {
+    /// Tracked sort method synced to `UserDefaults.standard`.
+    var currentSortMethod: SortMethod = .nameAscending {
         didSet {
             // Guard against redundant UserDefaults writes (and cross-window ping-pong)
             let raw = currentSortMethod.rawValue
-            if storedSortMethod != raw {
-                storedSortMethod = raw
+            if UserDefaults.standard.string(forKey: "fileTreeSortMethod") != raw {
+                UserDefaults.standard.set(raw, forKey: "fileTreeSortMethod")
             }
         }
     }
@@ -269,34 +272,38 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var selectionStateRevision: UInt64 = 0
-    @Published private(set) var codemapMarkerReadinessRevision: UInt64 = 0
+    private(set) var selectionStateRevision: UInt64 = 0
+    private(set) var codemapMarkerReadinessRevision: UInt64 = 0
 
-    @Published private(set) var selectedFiles: [FileViewModel] = [] {
+    private(set) var selectedFiles: [FileViewModel] = [] {
         didSet {
+            events.sendSelectedFiles(selectedFiles)
             guard selectedFiles.map(\.id) != oldValue.map(\.id) else { return }
             selectionStateRevision &+= 1
         }
     }
 
-    @Published private(set) var autoCodemapFiles: [FileViewModel] = [] {
+    private(set) var autoCodemapFiles: [FileViewModel] = [] {
         didSet {
+            events.sendAutoCodemapFiles(autoCodemapFiles)
             guard autoCodemapFiles.map(\.id) != oldValue.map(\.id) else { return }
             selectionStateRevision &+= 1
         }
     }
 
-    @Published private(set) var manualCodemapFiles: [FileViewModel] = [] {
+    private(set) var manualCodemapFiles: [FileViewModel] = [] {
         didSet {
+            events.sendManualCodemapFiles(manualCodemapFiles)
             guard manualCodemapFiles.map(\.id) != oldValue.map(\.id) else { return }
             selectionStateRevision &+= 1
         }
     }
 
-    var autoCodemapFileIDs: Set<UUID> = []
-    var manualCodemapFileIDs: Set<UUID> = []
-    @Published var codemapAutoEnabled: Bool = true {
+    @ObservationIgnored var autoCodemapFileIDs: Set<UUID> = []
+    @ObservationIgnored var manualCodemapFileIDs: Set<UUID> = []
+    var codemapAutoEnabled: Bool = true {
         didSet {
+            events.sendCodemapAutoEnabled(codemapAutoEnabled)
             guard codemapAutoEnabled != oldValue else { return }
             selectionStateRevision &+= 1
             invalidateAutomaticCodemapSelection()
@@ -316,30 +323,30 @@ class WorkspaceFilesViewModel: ObservableObject {
         let requestGeneration: UInt64
     }
 
-    var autoCodemapSyncTask: Task<Void, Never>?
-    var autoCodemapReadinessRetryTask: Task<Void, Never>?
-    var autoCodemapSelectionGeneration: UInt64 = 0
-    var autoCodemapReadinessRetryAvailable = false
-    var autoCodemapReadinessRetryPending = false
-    var autoCodemapPendingMarkers: Set<AutomaticCodemapPendingMarker> = []
-    private var autoCodemapVisibleRootIDs: Set<UUID> = []
+    @ObservationIgnored var autoCodemapSyncTask: Task<Void, Never>?
+    @ObservationIgnored var autoCodemapReadinessRetryTask: Task<Void, Never>?
+    @ObservationIgnored var autoCodemapSelectionGeneration: UInt64 = 0
+    @ObservationIgnored var autoCodemapReadinessRetryAvailable = false
+    @ObservationIgnored var autoCodemapReadinessRetryPending = false
+    @ObservationIgnored var autoCodemapPendingMarkers: Set<AutomaticCodemapPendingMarker> = []
+    @ObservationIgnored private var autoCodemapVisibleRootIDs: Set<UUID> = []
 
-    @Published private(set) var isLoading: Bool = false
-    @Published private(set) var error: FileManagerError?
+    private(set) var isLoading: Bool = false
+    private(set) var error: FileManagerError?
 
-    var showEmptyFolders: Bool = false
-    var skipSymlinks: Bool = true
-    var respectRepoIgnore: Bool = true
-    var respectCursorignore: Bool = true
-    var enableHierarchicalIgnores: Bool = true
+    @ObservationIgnored var showEmptyFolders: Bool = false
+    @ObservationIgnored var skipSymlinks: Bool = true
+    @ObservationIgnored var respectRepoIgnore: Bool = true
+    @ObservationIgnored var respectCursorignore: Bool = true
+    @ObservationIgnored var enableHierarchicalIgnores: Bool = true
 
-    var onRootFoldersChanged: (() -> Void)?
+    @ObservationIgnored var onRootFoldersChanged: (() -> Void)?
     private let rootShellProjectionsChangedSubject = PassthroughSubject<Void, Never>()
     let codemapRootStatusesChangedSubject = PassthroughSubject<Void, Never>()
-    var codemapRootStatusesByRootID: [UUID: WorkspaceCodemapRootStatusSnapshot] = [:]
-    var acceptedCodemapRootStatusRevision: UInt64?
-    private var rootShellProjectionChangeBatchDepth = 0
-    private var hasPendingRootShellProjectionChange = false
+    @ObservationIgnored var codemapRootStatusesByRootID: [UUID: WorkspaceCodemapRootStatusSnapshot] = [:]
+    @ObservationIgnored var acceptedCodemapRootStatusRevision: UInt64?
+    @ObservationIgnored private var rootShellProjectionChangeBatchDepth = 0
+    @ObservationIgnored private var hasPendingRootShellProjectionChange = false
 
     var rootShellProjectionsChangedPublisher: AnyPublisher<Void, Never> {
         rootShellProjectionsChangedSubject.eraseToAnyPublisher()
@@ -413,14 +420,14 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    @Published var selectedFileIDs: Set<UUID> = []
-    var isSelectionBatching = false
-    var pendingSelectionAdds = [FileViewModel]()
-    var pendingSelectionRemoves = [FileViewModel]()
-    @Published var folderBeingAdded: FolderViewModel?
+    var selectedFileIDs: Set<UUID> = []
+    @ObservationIgnored var isSelectionBatching = false
+    @ObservationIgnored var pendingSelectionAdds = [FileViewModel]()
+    @ObservationIgnored var pendingSelectionRemoves = [FileViewModel]()
+    var folderBeingAdded: FolderViewModel?
 
-    private(set) var workspaceFileContextStore: WorkspaceFileContextStore
-    private(set) var runtimeViewportID: DomainWorkspaceViewportID?
+    @ObservationIgnored private(set) var workspaceFileContextStore: WorkspaceFileContextStore
+    @ObservationIgnored private(set) var runtimeViewportID: DomainWorkspaceViewportID?
 
     @discardableResult
     func bindFileStore(_ store: WorkspaceFileContextStore, viewportID: DomainWorkspaceViewportID?) -> [Task<Void, Never>] {
@@ -448,46 +455,47 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    private(set) lazy var selectionChanges = WorkspaceSelectionChangeRelay(files: self)
-    private var pendingPresentationTasks: [UUID: Task<Void, Never>] = [:]
-    var workspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
-    var preloadedWorkspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
-    var rootShellPersistenceKeysByRootKey: [RootKey: WorkspaceRootShellPersistenceKey] = [:]
-    var partitionStoreSaveCancellable: AnyCancellable?
-    var fileSystemSettingsCancellable: AnyCancellable?
-    var nonGitCodeMapsSettingCancellable: SettingsSubscription?
-    var globalCodeMapsSettingCancellable: SettingsSubscription?
-    var forceReloadOnNextFileSystemSettingsRefresh = false
+    @ObservationIgnored private(set) lazy var selectionChanges = WorkspaceSelectionChangeRelay(files: self)
+    @ObservationIgnored private var pendingPresentationTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var workspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
+    @ObservationIgnored var preloadedWorkspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
+    @ObservationIgnored var rootShellPersistenceKeysByRootKey: [RootKey: WorkspaceRootShellPersistenceKey] = [:]
+    @ObservationIgnored var partitionStoreSaveCancellable: AnyCancellable?
+    @ObservationIgnored var fileSystemSettingsCancellable: AnyCancellable?
+    @ObservationIgnored var nonGitCodeMapsSettingCancellable: SettingsSubscription?
+    @ObservationIgnored var globalCodeMapsSettingCancellable: SettingsSubscription?
+    @ObservationIgnored var forceReloadOnNextFileSystemSettingsRefresh = false
 
     let selectionSliceCoordinator = SelectionSliceCoordinator()
-    var currentSlicesByRoot: [String: [String: PartitionStore.StoredSlices]] = [:]
-    @Published private(set) var selectionSlicesByFileID: [UUID: [LineRange]] = [:] {
+    @ObservationIgnored var currentSlicesByRoot: [String: [String: PartitionStore.StoredSlices]] = [:]
+    private(set) var selectionSlicesByFileID: [UUID: [LineRange]] = [:] {
         didSet {
+            events.sendSelectionSlicesByFileID(selectionSlicesByFileID)
             guard selectionSlicesByFileID != oldValue else { return }
             selectionStateRevision &+= 1
         }
     }
 
-    var sliceSnapshotRebuildDeferralDepth = 0
-    var sliceSnapshotRebuildPending = false
+    @ObservationIgnored var sliceSnapshotRebuildDeferralDepth = 0
+    @ObservationIgnored var sliceSnapshotRebuildPending = false
     #if DEBUG
-        var sliceSnapshotRebuildPendingReasons = Set<String>()
+        @ObservationIgnored var sliceSnapshotRebuildPendingReasons = Set<String>()
     #endif
-    var sliceRebaseTasksByFullPath: [String: Task<Void, Never>] = [:]
-    var sliceRebaseTaskIDsByFullPath: [String: UUID] = [:]
-    var sliceRebaseRegistrationGenerationByFullPath: [String: UInt64] = [:]
-    var sliceRebaseSourceSnapshotByFullPath: [String: SliceRebaseSourceSnapshot] = [:]
-    var sliceRebaseCommitTasksByFullPath: [String: Task<Void, Never>] = [:]
-    var sliceRebaseCommitIDsByFullPath: [String: UUID] = [:]
-    var sessionWorktreeBindingStatesProvider: (@MainActor (Set<UUID>) -> [UUID: AgentSessionWorktreeBindingState])?
-    var hiddenSessionHandledGenerationByRootLifetime: [HiddenSessionRootLifetimeKey: UInt64] = [:]
-    var hiddenSessionRootLifetimeByPhysicalPath: [String: HiddenSessionRootLifetimeKey] = [:]
+    @ObservationIgnored var sliceRebaseTasksByFullPath: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var sliceRebaseTaskIDsByFullPath: [String: UUID] = [:]
+    @ObservationIgnored var sliceRebaseRegistrationGenerationByFullPath: [String: UInt64] = [:]
+    @ObservationIgnored var sliceRebaseSourceSnapshotByFullPath: [String: SliceRebaseSourceSnapshot] = [:]
+    @ObservationIgnored var sliceRebaseCommitTasksByFullPath: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var sliceRebaseCommitIDsByFullPath: [String: UUID] = [:]
+    @ObservationIgnored var sessionWorktreeBindingStatesProvider: (@MainActor (Set<UUID>) -> [UUID: AgentSessionWorktreeBindingState])?
+    @ObservationIgnored var hiddenSessionHandledGenerationByRootLifetime: [HiddenSessionRootLifetimeKey: UInt64] = [:]
+    @ObservationIgnored var hiddenSessionRootLifetimeByPhysicalPath: [String: HiddenSessionRootLifetimeKey] = [:]
     /// Monotonic revision incremented for any partition save seen in the current workspace.
     /// Used to avoid re-checking files already confirmed as "no slices" until new saves occur.
-    var partitionSliceSaveRevision: UInt64 = 0
+    @ObservationIgnored var partitionSliceSaveRevision: UInt64 = 0
     /// Cache of files confirmed to have no slices at `partitionSliceSaveRevision`.
-    var noSlicesKnownRevisionByFullPath: [String: UInt64] = [:]
-    var workspaceSaveDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var noSlicesKnownRevisionByFullPath: [String: UInt64] = [:]
+    @ObservationIgnored var workspaceSaveDebounceTask: Task<Void, Never>?
 
     // MARK: - Path Search Caches
 
@@ -496,9 +504,9 @@ class WorkspaceFilesViewModel: ObservableObject {
         let fileFullPath: String
     }
 
-    var markdownPathSearchIndex: PathSearchIndex?
-    var markdownPathSearchEntries: [MarkdownPathSearchEntry] = []
-    var markdownPathSearchGeneration: UInt64?
+    @ObservationIgnored var markdownPathSearchIndex: PathSearchIndex?
+    @ObservationIgnored var markdownPathSearchEntries: [MarkdownPathSearchEntry] = []
+    @ObservationIgnored var markdownPathSearchGeneration: UInt64?
 
     @MainActor
     private func bumpHierarchyGeneration(forRootFullPath rootFullPath: String?) {
@@ -629,16 +637,14 @@ class WorkspaceFilesViewModel: ObservableObject {
     let fileSearchActor = FileSearchActor()
     let deltaReplayPreparationActor = DeltaReplayPreparationActor()
 
-    // We'll keep your existing references to isLoading, selectedFiles, etc.
-    // If you don't need these placeholders, remove them.
-    var currentFolderLoadingTask: Task<Void, Error>?
-    var currentFolderLoadingTaskID: UUID?
+    @ObservationIgnored var currentFolderLoadingTask: Task<Void, Error>?
+    @ObservationIgnored var currentFolderLoadingTaskID: UUID?
 
     #if !DEBUG
         typealias RootReplayPassPerfSample = Never
     #endif
 
-    var appliedIndexProjectionHandledGenerationByRootID: [UUID: UInt64] = [:]
+    @ObservationIgnored var appliedIndexProjectionHandledGenerationByRootID: [UUID: UInt64] = [:]
 
     #if DEBUG
         struct IndexRebuildPerfSample: Equatable {
@@ -788,13 +794,13 @@ class WorkspaceFilesViewModel: ObservableObject {
             let entryCountForRoot: Int
         }
 
-        var lastIndexRebuildPerfSample: IndexRebuildPerfSample?
-        var lastDeltaReplayPerfSample: DeltaReplayPerfSample?
-        var lastImmediateReplayPerfSample: ImmediateReplayPerfSample?
-        var currentRootReplayPerfSample: RootReplayPerfSample?
-        var currentReplayParentLookupCount = 0
-        var deltaReplayChunkSizeOverride: Int?
-        var deltaReplayInterChunkDelayNanosecondsOverride: UInt64?
+        @ObservationIgnored var lastIndexRebuildPerfSample: IndexRebuildPerfSample?
+        @ObservationIgnored var lastDeltaReplayPerfSample: DeltaReplayPerfSample?
+        @ObservationIgnored var lastImmediateReplayPerfSample: ImmediateReplayPerfSample?
+        @ObservationIgnored var currentRootReplayPerfSample: RootReplayPerfSample?
+        @ObservationIgnored var currentReplayParentLookupCount = 0
+        @ObservationIgnored var deltaReplayChunkSizeOverride: Int?
+        @ObservationIgnored var deltaReplayInterChunkDelayNanosecondsOverride: UInt64?
 
         struct AppliedIndexProjectionDiagnosticsSnapshot: Equatable {
             let handledEventCount: Int
@@ -816,19 +822,19 @@ class WorkspaceFilesViewModel: ObservableObject {
             let hasPendingRebaseTask: Bool
         }
 
-        var appliedIndexProjectionHandledEventCount = 0
-        var appliedIndexProjectionDirectFileIDLookupCount = 0
-        var appliedIndexProjectionDirectFolderIDLookupCount = 0
-        var appliedIndexProjectionDirectIDLookupMissCount = 0
-        var appliedIndexProjectionCanonicalResyncCount = 0
-        var appliedIndexProjectionIndexRebuildCount = 0
-        var appliedIndexProjectionIndexRebuildTotalDurationMS: Double = 0
-        var appliedIndexProjectionIndexRebuildTraversalDurationMS: Double = 0
-        var appliedIndexProjectionIndexRebuildVisitedFolderCount = 0
-        var appliedIndexProjectionIndexRebuildVisitedFileCount = 0
-        var appliedIndexProjectionWillHandleHandler: (@Sendable (UUID, UInt64) async -> Void)?
-        var hiddenSessionSliceRebaseWillCommitHandler: (@Sendable (String) async -> Void)?
-        private var appliedIndexProjectionStateObserver: ((AppliedIndexProjectionDiagnosticsSnapshot) -> Void)?
+        @ObservationIgnored var appliedIndexProjectionHandledEventCount = 0
+        @ObservationIgnored var appliedIndexProjectionDirectFileIDLookupCount = 0
+        @ObservationIgnored var appliedIndexProjectionDirectFolderIDLookupCount = 0
+        @ObservationIgnored var appliedIndexProjectionDirectIDLookupMissCount = 0
+        @ObservationIgnored var appliedIndexProjectionCanonicalResyncCount = 0
+        @ObservationIgnored var appliedIndexProjectionIndexRebuildCount = 0
+        @ObservationIgnored var appliedIndexProjectionIndexRebuildTotalDurationMS: Double = 0
+        @ObservationIgnored var appliedIndexProjectionIndexRebuildTraversalDurationMS: Double = 0
+        @ObservationIgnored var appliedIndexProjectionIndexRebuildVisitedFolderCount = 0
+        @ObservationIgnored var appliedIndexProjectionIndexRebuildVisitedFileCount = 0
+        @ObservationIgnored var appliedIndexProjectionWillHandleHandler: (@Sendable (UUID, UInt64) async -> Void)?
+        @ObservationIgnored var hiddenSessionSliceRebaseWillCommitHandler: (@Sendable (String) async -> Void)?
+        @ObservationIgnored private var appliedIndexProjectionStateObserver: ((AppliedIndexProjectionDiagnosticsSnapshot) -> Void)?
 
         func setAppliedIndexProjectionWillHandleHandlerForTesting(
             _ handler: (@Sendable (UUID, UInt64) async -> Void)?
@@ -903,9 +909,9 @@ class WorkspaceFilesViewModel: ObservableObject {
             appliedIndexProjectionDirectIDLookupMissCount = 0
         }
     #endif
-    var workspaceStoreDeltaBridgeTask: Task<Void, Never>?
-    var codemapMarkerReadinessTask: Task<Void, Never>?
-    var codemapRootStatusTask: Task<Void, Never>?
+    @ObservationIgnored var workspaceStoreDeltaBridgeTask: Task<Void, Never>?
+    @ObservationIgnored var codemapMarkerReadinessTask: Task<Void, Never>?
+    @ObservationIgnored var codemapRootStatusTask: Task<Void, Never>?
     let automaticCodemapSelectionRequestPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy
     let automaticCodemapReadinessRetryPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy
     let automaticCodemapSelectionWaiter: WorkspaceCodemapAutomaticSelectionWaiter
@@ -937,12 +943,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         self.automaticCodemapSelectionWaiter = automaticCodemapSelectionWaiter
         self.automaticCodemapReadinessRetryDelay = automaticCodemapReadinessRetryDelay
         self.defaultApplicationOpener = defaultApplicationOpener
-        // If you store sortMethod in user defaults, do that here
-        if let loaded = SortMethod(rawValue: storedSortMethod) {
-            currentSortMethod = loaded
-        } else {
-            currentSortMethod = .nameAscending
-        }
+        currentSortMethod = UserDefaults.standard.string(forKey: "fileTreeSortMethod").flatMap(SortMethod.init(rawValue:)) ?? .nameAscending
 
         // Initialize runtime file-system flags from the JSON-backed source of truth
         // before any FileSystemService instances can be created for loaded folders.
@@ -1143,8 +1144,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     #endif
 
-    /// Place this property along with other publishers near the top of the class
-    var onRequestRefresh: (() -> Void)?
+    @ObservationIgnored var onRequestRefresh: (() -> Void)?
 
     // MARK: - Encapsulated State Mutators (preserving private(set) boundaries)
 
@@ -1194,6 +1194,7 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     func setIsLoading(_ loading: Bool) {
         isLoading = loading
+        events.sendIsLoading(loading)
     }
 
     func setError(_ newError: FileManagerError?) {

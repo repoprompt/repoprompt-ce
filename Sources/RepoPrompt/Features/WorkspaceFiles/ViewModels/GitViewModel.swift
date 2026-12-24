@@ -395,7 +395,7 @@ final class GitViewModel {
     private func setupFileManagerObservers(_ fileManager: WorkspaceFilesViewModel?) {
         guard let fileManager else { return }
 
-        fileManager.$selectedFiles
+        fileManager.events.selectedFilesChanges
             .dropFirst()
             .sink { [weak self] selectedFiles in
                 guard let self else { return }
@@ -405,7 +405,7 @@ final class GitViewModel {
             .store(in: &cancellables)
 
         // Observe file manager selection changes only when popover is visible
-        fileManager.$selectedFiles
+        fileManager.events.selectedFilesChanges
             .combineLatest(isPopoverVisibleSubject)
             .receive(on: RunLoop.main)
             .filter { _, isVisible in isVisible }

@@ -902,7 +902,7 @@ import XCTest
                 fixture.manager.setSnapshotsSuspended(true, forTabID: tabID)
                 defer { fixture.manager.setSnapshotsSuspended(false, forTabID: tabID) }
                 let schedule = SaveSchedule(fixture: fixture)
-                let selectionObserver = fixture.files.$selectedFiles.dropFirst().sink { _ in
+                let selectionObserver = fixture.files.events.selectedFilesChanges.dropFirst().sink { _ in
                     schedule.record("selection-emission")
                 }
                 defer { selectionObserver.cancel() }
@@ -1128,7 +1128,7 @@ import XCTest
                         selectionCommitted.fulfill()
                     }
                 }
-                let selectionObserver = fixture.files.$selectedFiles.dropFirst().sink { _ in schedule.record("selection-emission") }
+                let selectionObserver = fixture.files.events.selectedFilesChanges.dropFirst().sink { _ in schedule.record("selection-emission") }
                 defer {
                     fixture.manager.selectionObservationDidFinish = nil
                     selectionObserver.cancel()
