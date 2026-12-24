@@ -251,6 +251,42 @@ final class MCPStateSubscriptionTests: XCTestCase {
     }
 
     @MainActor
+    func testWithdrawnWindowCallCannotReleaseATabBindingDuringRoutePreparation() async throws {
+        let server = makeServerViewModel(service: makeService(), validation: { _, _, _ in true })
+        let route = server.routeResources
+        let connectionID = UUID()
+        let tabID = UUID()
+        let windowID = route.identity.routeID
+        let bindings = route.runRouteBindings
+        bindings.tabContextByConnectionID[connectionID] = MCPTabContextSnapshot(
+            tabID: tabID, windowID: windowID, workspaceID: UUID(), promptText: "",
+            selection: .init(), selectedMetaPromptIDs: [], tabName: "Pending", runID: nil, explicitlyBound: false
+        )
+        let metadata = MCPRequestMetadata(connectionID: connectionID, clientName: nil, windowID: windowID)
+        let name = MCPWindowToolName.setStatus
+        let invocation = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+        let admission = MCPToolEffectAdmission(ledger: .init(), connectionID: connectionID)
+        defer { admission.operationDidSettle() }
+        try admission.enterHost()
+        admission.deferToClaim()
+        XCTAssertTrue(admission.expireIfUnclaimed())
+        do {
+            try await MCPToolEffectAdmission.$current.withValue(admission) {
+                try await server.runTool(route: route, name, freshnessPolicy: .none, invocationContext: invocation) {
+                    XCTFail("A withdrawn call must not reach the provider")
+                }
+            }
+            XCTFail("A withdrawn call must be rejected")
+        } catch {
+            XCTAssertTrue(MCPToolExecutionCancelledError.matches(error), "\(error)")
+        }
+        XCTAssertEqual(bindings.tabContextByConnectionID[connectionID]?.tabID, tabID)
+        // Exercise the same binding outside the withdrawn call to prove normal resolution releases it.
+        _ = try? server.resolveTabContextSnapshot(route: route, from: metadata, toolName: name)
+        XCTAssertNil(bindings.tabContextByConnectionID[connectionID])
+    }
+
+    @MainActor
     func testModelEndpointRefusesWriterReacquisitionOnTheSameBinding() async throws {
         let server = makeServerViewModel(service: makeService())
         let manager = try XCTUnwrap(server.workspaceManager)

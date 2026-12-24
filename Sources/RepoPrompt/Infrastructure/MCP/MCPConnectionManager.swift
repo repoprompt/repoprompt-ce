@@ -800,7 +800,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct AutomaticAgentAdmission {
         enum Source {
             case pendingPolicy(key: String, id: UUID)
-            case pendingTicket(key: String, id: UUID, ticket: String)
+            case pendingTicket(key: String, id: UUID, ticket: String, replacement: Bool)
             case liveToken(String)
         }
 

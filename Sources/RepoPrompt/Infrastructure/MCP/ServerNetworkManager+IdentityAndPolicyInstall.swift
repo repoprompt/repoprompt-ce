@@ -393,9 +393,7 @@ extension ServerNetworkManager {
                   let authorityGeneration = runRoutingAuthorityGenerationByRunID[runID],
                   revocationFenceGenerationByRunID[runID] != authorityGeneration
             else { return false }
-            let expectedPIDs = expectedAgentPIDs(for: clientName)
-                .intersection(expectedAgentPIDs(for: clientName, runID: runID))
-            return !expectedPIDs.isEmpty && isAncestor(expectedPIDs: expectedPIDs, ofPid: pid_t(verifiedBundledHelperPID))
+            return MCPWatchdogReplacementAdmission.hasLiveAncestry(runID, client: clientName, observedPID: verifiedBundledHelperPID, in: self)
         }
 
         // Deterministic v3 run-binding ticket proof: if the helper presented a ticket,
@@ -428,7 +426,7 @@ extension ServerNetworkManager {
             automaticAgentAdmissions[connectionID] = AutomaticAgentAdmission(
                 runID: runID, authorityGeneration: authorityGeneration,
                 observedHelperPID: verifiedBundledHelperPID,
-                source: .pendingTicket(key: entry.key, id: entry.policy.id, ticket: ticket)
+                source: .pendingTicket(key: entry.key, id: entry.policy.id, ticket: ticket, replacement: entry.policy.isWatchdogReplacement)
             )
             return true
         }
@@ -487,7 +485,7 @@ extension ServerNetworkManager {
         else { return false }
         switch proof.source {
         case let .pendingPolicy(key, id):
-            guard isExpectedAgentDescendant(clientName: clientName, clientPid: proof.observedHelperPID, runID: proof.runID) == true else {
+            guard MCPWatchdogReplacementAdmission.hasLiveAncestry(proof.runID, client: clientName, observedPID: proof.observedHelperPID, in: self) else {
                 return false
             }
             guard requiresPendingPolicy else { return true }
@@ -495,8 +493,10 @@ extension ServerNetworkManager {
             return pendingPoliciesByClient[key]?.contains {
                 $0.id == id && $0.runID == proof.runID && $0.reservationConnectionID == nil
             } == true
-        case let .pendingTicket(key, id, ticket):
-            guard bootstrapRunBindingTicketByConnectionID[connectionID] == ticket else {
+        case let .pendingTicket(key, id, ticket, replacement):
+            guard bootstrapRunBindingTicketByConnectionID[connectionID] == ticket,
+                  !replacement || MCPWatchdogReplacementAdmission.hasLiveAncestry(proof.runID, client: clientName, observedPID: proof.observedHelperPID, in: self)
+            else {
                 return false
             }
             guard requiresPendingPolicy else { return true }

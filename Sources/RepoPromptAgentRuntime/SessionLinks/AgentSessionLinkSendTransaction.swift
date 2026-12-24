@@ -402,8 +402,6 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
     }
 }
 
-/// A delivery that durably committed. `deliveryState` distinguishes a persisted-but-unstarted row
-/// from a started turn and from a turn whose provider start failed after the row was committed.
 /// Why a durably saved instruction was not handed to a provider. The row stays saved in every case.
 package enum AgentPersistedStartRefusal: Equatable {
     case ownerUnavailable
@@ -423,6 +421,8 @@ package enum AgentPersistedStartRefusal: Equatable {
     }
 }
 
+/// A delivery that durably committed. `deliveryState` distinguishes a persisted-but-unstarted row
+/// from a started turn and from a turn whose provider start failed after the row was committed.
 package struct AgentSessionLinkSendDelivery: Equatable {
     package let targetItemID: UUID
     package let acceptedAt: Date
@@ -441,6 +441,12 @@ package struct AgentSessionLinkSendDelivery: Equatable {
         var copy = self
         copy.startRefusal = refusal
         return copy
+    }
+
+    /// An attempted start can fail immediately. A previous failure cannot turn a
+    /// saved instruction withheld before dispatch into a new run attempt.
+    package func confirmsRunAttempt(sessionState: AgentSessionRunState) -> Bool {
+        deliveryState == .runStarted || (deliveryState == .runStartFailed && sessionState == .failed)
     }
 
     /// Caller-facing detail for a saved instruction whose run is not active.

@@ -22,7 +22,7 @@ enum MCPWatchdogReplacementAdmission {
               let receipt = state.cleanupReceipt, isCurrent(receipt, in: manager),
               manager.runCleanupOwnershipByConnectionID[connectionID]?.policyID == receipt.policyID,
               // Without a registered provider process there is no ancestry to verify. Fail closed.
-              !manager.expectedAgentPIDs(for: clientName, runID: runID).isEmpty
+              !manager.expectedAgentPIDs(for: clientName).isDisjoint(with: manager.expectedAgentPIDs(for: clientName, runID: runID))
         else { return }
         manager.pruneExpiredPolicies(for: clientName)
         let key = ServerNetworkManager.clientStorageKey(clientName)
@@ -38,6 +38,26 @@ enum MCPWatchdogReplacementAdmission {
         policy.isWatchdogReplacement = true
         queue.append(policy)
         manager.pendingPoliciesByClient[key] = queue
+    }
+
+    /// A launch ticket is spent and a handshake PID may be supplied by the client. Only a
+    /// kernel-observed helper can prove descent from a provider still registered for both keys.
+    static func hasLiveAncestry(
+        _ runID: UUID?, client: String, observedPID: Int?, in manager: isolated ServerNetworkManager
+    ) -> Bool {
+        guard let runID, let observedPID, let pid = pid_t(exactly: observedPID), pid > 1 else { return false }
+        let providers = manager.expectedAgentPIDs(for: client)
+            .intersection(manager.expectedAgentPIDs(for: client, runID: runID))
+        return !providers.isEmpty && manager.isAncestor(expectedPIDs: providers, ofPid: pid)
+    }
+
+    static func acceptsPeer(
+        _ policy: ServerNetworkManager.ClientConnectionPolicy, client: String,
+        observedPID: Int?, in manager: isolated ServerNetworkManager
+    ) -> Bool {
+        guard policy.isWatchdogReplacement else { return true }
+        return isCurrent(policy, in: manager)
+            && hasLiveAncestry(policy.runID, client: client, observedPID: observedPID, in: manager)
     }
 
     /// A run ID can be registered again, even for another window, while a replacement is queued.

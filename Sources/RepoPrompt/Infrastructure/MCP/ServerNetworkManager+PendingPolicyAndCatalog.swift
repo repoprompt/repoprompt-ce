@@ -327,7 +327,7 @@ extension ServerNetworkManager {
     ) -> (key: String, index: Int, policy: ClientConnectionPolicy)? {
         oldestPendingPolicyEntry(for: clientName) { policy in
             policy.runBindingTicket == ticket && self.isCurrentTicket(ticket, receipt: policy.cleanupReceipt)
-                && (!policy.isWatchdogReplacement || self.canConsumePendingPolicy(policy, clientName: clientName, clientPid: peerPID))
+                && MCPWatchdogReplacementAdmission.acceptsPeer(policy, client: clientName, observedPID: peerPID, in: self)
         }
     }
 
@@ -469,6 +469,17 @@ extension ServerNetworkManager {
         deferredPolicyID: UUID? = nil,
         onDeferredReservation: (@Sendable () async -> Void)? = nil
     ) async -> PendingPolicyApplicationOutcome {
+        /// Recheck after each actor hop because a provider can exit without changing the run's routing generation.
+        func registrationIsCurrent(_ policy: ClientConnectionPolicy) -> Bool {
+            deferredRegistrationIsCurrent(policy, client: clientName)
+                && MCPWatchdogReplacementAdmission.acceptsPeer(
+                    policy, client: clientName, observedPID: bootstrapObservedPeerPIDByConnectionID[connectionID], in: self
+                )
+        }
+        func canSelect(_ policy: ClientConnectionPolicy) -> Bool {
+            if policy.isWatchdogReplacement { return registrationIsCurrent(policy) }
+            return canConsumePendingPolicy(policy, clientName: clientName, clientPid: clientPid)
+        }
         // Only an internal re-arm can retain an already verified socket. The old
         // bootstrap ticket belongs to the completed turn, never to its successor.
         let connectionRunBindingTicket = deferredPolicyID == nil ? bootstrapRunBindingTicketByConnectionID[connectionID] : nil
@@ -503,7 +514,9 @@ extension ServerNetworkManager {
             if let boundRunID, let liveAffinity, boundRunID != liveAffinity.runID {
                 return .rejected(runID: boundRunID, reason: "session_token_bound_to_other_run")
             }
-            matchedQueueEntry = pendingPolicyEntry(matchingRunBindingTicket: connectionRunBindingTicket, for: clientName, peerPID: clientPid)
+            matchedQueueEntry = pendingPolicyEntry(
+                matchingRunBindingTicket: connectionRunBindingTicket, for: clientName, peerPID: bootstrapObservedPeerPIDByConnectionID[connectionID]
+            )
             if matchedQueueEntry == nil {
                 reconnectPolicy = ticketReconnectPolicy(for: clientName, connectionID: connectionID, ticket: connectionRunBindingTicket)
             }
@@ -520,7 +533,7 @@ extension ServerNetworkManager {
             if let reservedEntry = oldestPendingPolicyEntry(for: clientName, where: {
                 $0.reservationConnectionID != nil
                     && (initialRunID == nil || $0.runID == initialRunID)
-                    && canConsumePendingPolicy($0, clientName: clientName, clientPid: clientPid)
+                    && canSelect($0)
             }) {
                 mcpPolicyLog(
                     "pending policy route installation already reserved client=\(clientName) connection=\(connectionID) reservedConnection=\(reservedEntry.policy.reservationConnectionID?.uuidString ?? "nil") runID=\(reservedEntry.policy.runID?.uuidString ?? "nil")"
@@ -654,7 +667,7 @@ extension ServerNetworkManager {
             let eligible: (ClientConnectionPolicy) -> Bool = { policy in
                 policy.reservationConnectionID == nil
                     && (!hasPIDGatedPolicy || policy.requiresExpectedAgentPID)
-                    && self.canConsumePendingPolicy(policy, clientName: clientName, clientPid: clientPid)
+                    && canSelect(policy)
                     && (exactRunID == nil || policy.runID == exactRunID)
             }
             if exactRunID == nil,
@@ -822,7 +835,7 @@ extension ServerNetworkManager {
 
         // Both the socket and run are exclusively reserved before releasing the global gate.
         if deferredPolicyID != nil { await onDeferredReservation?() }
-        guard deferredRegistrationIsCurrent(policy, client: clientName), isPendingPolicyApplicationOwner(
+        guard registrationIsCurrent(policy), isPendingPolicyApplicationOwner(
             pendingPolicyApplicationID,
             connectionID: connectionID,
             runID: policy.runID,
@@ -1036,7 +1049,7 @@ extension ServerNetworkManager {
                 }
             }
             guard routeMappingIsCurrent,
-                  deferredRegistrationIsCurrent(policy, client: clientName),
+                  registrationIsCurrent(policy),
                   (policy.cleanupReceipt.map { $0.routeOwner == nil || ownsRunRegistration($0) } ?? true),
                   isPendingPolicyApplicationOwner(
                       pendingPolicyApplicationID,
@@ -1106,7 +1119,7 @@ extension ServerNetworkManager {
         } else {
             true
         }
-        guard finalRouteIsCurrent, deferredRegistrationIsCurrent(policy, client: clientName),
+        guard finalRouteIsCurrent, registrationIsCurrent(policy),
               isPendingPolicyApplicationOwner(
                   pendingPolicyApplicationID,
                   connectionID: connectionID,
@@ -1155,12 +1168,9 @@ extension ServerNetworkManager {
         let committedRoutingGeneration = policy.runID.flatMap { runRoutingAuthorityGenerationByRunID[$0] }
         let committedRegistration = policy.runID.flatMap { runPolicyStateByRunID[$0]?.cleanupReceipt }
         func committedPolicyIsCurrent() -> Bool {
-            if let connectionRunBindingTicket,
-               !isCurrentTicket(connectionRunBindingTicket, receipt: policy.cleanupReceipt)
-            {
-                return false
-            }
-            guard runIDByConnectionID[connectionID] == policy.runID,
+            guard connectionRunBindingTicket.map({ isCurrentTicket($0, receipt: policy.cleanupReceipt) }) ?? true,
+                  !policy.isWatchdogReplacement || registrationIsCurrent(policy),
+                  runIDByConnectionID[connectionID] == policy.runID,
                   policy.runID.flatMap({ runRoutingAuthorityGenerationByRunID[$0] }) == committedRoutingGeneration,
                   policy.runID.flatMap({ runPolicyStateByRunID[$0]?.cleanupReceipt }) == committedRegistration
             else { return false }

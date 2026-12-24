@@ -28,7 +28,7 @@ final class MCPToolEffectAdmissionTests: XCTestCase {
         XCTAssertEqual(effects, 0)
     }
 
-    func testClaimedBodyStillForcesDisconnect() async throws {
+    func testClaimedBodyStillForcesDisconnect() async {
         let admission = makeAdmission()
         let probe = EffectProbe()
         await assertForcesDisconnect(admission, probe: probe) {
@@ -39,7 +39,7 @@ final class MCPToolEffectAdmissionTests: XCTestCase {
         }
     }
 
-    func testBindingWithoutDeclaredBoundaryStillForcesDisconnect() async throws {
+    func testBindingWithoutDeclaredBoundaryStillForcesDisconnect() async {
         let admission = makeAdmission()
         let probe = EffectProbe()
         await assertForcesDisconnect(admission, probe: probe) {
@@ -65,6 +65,15 @@ final class MCPToolEffectAdmissionTests: XCTestCase {
         XCTAssertNoThrow(try claimed.claim())
     }
 
+    func testCancellationBetweenHostEntryAndDeferralCannotReopenAdmission() throws {
+        let admission = makeAdmission()
+        try admission.enterHost()
+        admission.revokeForRequestCancellation()
+        admission.deferToClaim()
+        XCTAssertThrowsError(try admission.claim())
+        XCTAssertFalse(admission.expireIfUnclaimed())
+    }
+
     func testConcurrentClaimAndExpiryHaveExactlyOneWinner() async {
         for _ in 0 ..< 500 {
             let admission = makeAdmission()
@@ -75,7 +84,7 @@ final class MCPToolEffectAdmissionTests: XCTestCase {
         }
     }
 
-    func testRequestCancellationRevokesAnUnclaimedBody() async throws {
+    func testRequestCancellationRevokesAnUnclaimedBody() async {
         let admission = makeAdmission()
         let probe = EffectProbe()
         let settled = expectation(description: "cancelled operation settled")
@@ -110,14 +119,19 @@ final class MCPToolEffectAdmissionTests: XCTestCase {
 
         let overLimit = MCPToolEffectAdmission(ledger: ledger, connectionID: connection)
         XCTAssertFalse(overLimit.expireIfUnclaimed(), "Past the limit the connection is severed as before")
-        XCTAssertTrue(MCPToolEffectAdmission(ledger: ledger, connectionID: UUID()).expireIfUnclaimed())
+        XCTAssertThrowsError(try overLimit.claim())
+        let other = MCPToolEffectAdmission(ledger: ledger, connectionID: UUID())
+        XCTAssertTrue(other.expireIfUnclaimed())
+        other.operationDidSettle()
 
         withdrawn[0].operationDidSettle()
         withdrawn[0].operationDidSettle()
         XCTAssertEqual(ledger.unsettledCount(connection), 1)
-        XCTAssertTrue(overLimit.expireIfUnclaimed())
+        XCTAssertFalse(overLimit.expireIfUnclaimed(), "A disconnected call cannot re-enter after capacity recovers")
+        let next = MCPToolEffectAdmission(ledger: ledger, connectionID: connection)
+        XCTAssertTrue(next.expireIfUnclaimed())
         withdrawn[1].operationDidSettle()
-        overLimit.operationDidSettle()
+        next.operationDidSettle()
         XCTAssertEqual(ledger.unsettledCount(connection), 0)
     }
 
@@ -169,7 +183,9 @@ private actor EffectProbe {
     private var heldWaiters: [CheckedContinuation<Void, Never>] = []
     private var holder: CheckedContinuation<Void, Never>?
 
-    func recordEffect() { effects += 1 }
+    func recordEffect() {
+        effects += 1
+    }
 
     func hold() async {
         isHeld = true

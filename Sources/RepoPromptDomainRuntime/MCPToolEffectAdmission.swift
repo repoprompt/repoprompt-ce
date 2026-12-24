@@ -55,6 +55,9 @@ package final class MCPToolEffectAdmission: @unchecked Sendable {
         case claimed
         /// The watchdog won. No later claim may succeed.
         case expired
+        /// Cancellation or a forced disconnect also prevents later effects, without reserving
+        /// a slot or promising the peer that its connection can stay open.
+        case revoked
     }
 
     @TaskLocal package static var current: MCPToolEffectAdmission?
@@ -75,11 +78,8 @@ package final class MCPToolEffectAdmission: @unchecked Sendable {
     /// The host is entering a binding. Throws when the watchdog already expired the call.
     package func enterHost() throws {
         try lock.withLock {
-            switch state {
-            case .pending: state = .hostEntered
-            case .hostEntered, .claimed: break
-            case .expired: throw MCPToolExecutionCancelledError()
-            }
+            try checkActive()
+            if state == .pending { state = .hostEntered }
         }
     }
 
@@ -93,10 +93,23 @@ package final class MCPToolEffectAdmission: @unchecked Sendable {
         }
     }
 
+    /// Caller holds the lock. A claimed body retains responsibility for its own cleanup.
+    private func checkActive() throws {
+        guard state != .claimed else { return }
+        guard state != .expired, state != .revoked, !Task.isCancelled else { throw MCPToolExecutionCancelledError() }
+    }
+
+    /// Check again on the destination actor before resolving a route. Preparation can still
+    /// suspend before the tool reaches its definitive effect claim.
+    package static func checkCurrent() throws {
+        guard let current else { return }
+        try current.lock.withLock { try current.checkActive() }
+    }
+
     /// The caller is about to take effect. Idempotent for the winning body.
     package func claim() throws {
         try lock.withLock {
-            guard state != .expired else { throw MCPToolExecutionCancelledError() }
+            try checkActive()
             state = .claimed
         }
     }
@@ -108,14 +121,20 @@ package final class MCPToolEffectAdmission: @unchecked Sendable {
             switch state {
             case .pending:
                 if !didSettle {
-                    guard ledger.reserve(connectionID) else { return false }
+                    guard ledger.reserve(connectionID) else {
+                        state = .revoked
+                        return false
+                    }
                     holdsReservation = true
                 }
                 state = .expired
                 return true
             case .expired:
                 return true
-            case .hostEntered, .claimed:
+            case .hostEntered:
+                state = .revoked
+                return false
+            case .claimed, .revoked:
                 return false
             }
         }
@@ -124,7 +143,7 @@ package final class MCPToolEffectAdmission: @unchecked Sendable {
     /// The requester is gone. A body that has not claimed must not take effect on its behalf.
     package func revokeForRequestCancellation() {
         lock.withLock {
-            if case .pending = state { state = .expired }
+            if state == .pending || state == .hostEntered { state = .revoked }
         }
     }
 

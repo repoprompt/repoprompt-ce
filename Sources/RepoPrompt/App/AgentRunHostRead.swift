@@ -567,7 +567,7 @@ extension AgentRunHostAdmission {
             switch outcome {
             case let .blocked(failure): throw MCPError.invalidParams(failure.message)
             case let .delivered(delivery):
-                guard delivery.deliveryState == .runStarted || session.runState == .failed else {
+                guard delivery.confirmsRunAttempt(sessionState: session.runState) else {
                     throw MCPError.invalidParams(delivery.notStartedMessage(subject: "The instruction"))
                 }
                 if delivery.deliveryState == .runStarted, let selection = effort?.selection {

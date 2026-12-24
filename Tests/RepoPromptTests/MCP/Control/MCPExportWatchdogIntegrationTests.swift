@@ -1121,6 +1121,48 @@ import XCTest
             }
         }
 
+        func testWatchdogReplacementIgnoresReportedPIDAndRollsBackIfProviderLeavesDuringCommit() async throws {
+            for presentsTicket in [true, false] {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let client = agent.endpoint.clientName
+                    let ticket = presentsTicket ? try XCTUnwrap(receipt.runBindingTicket) : nil
+                    await manager.registerExpectedAgentPID(getpid(), for: client, runID: agent.runID, registration: receipt)
+                    await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+
+                    // A matching handshake PID alone must neither select a purpose nor spend the policy.
+                    let claimed = UUID()
+                    await manager.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: claimed)
+                    let purpose = await manager.purposeForNewBootstrapConnection(
+                        clientName: client, sessionToken: UUID().uuidString, runBindingTicket: ticket, observedKernelPeerPID: nil
+                    )
+                    XCTAssertEqual(purpose, .unknown)
+                    let attempt = await manager.debugApplyPendingPolicy(
+                        clientName: client, connectionID: claimed, clientPid: Int(getpid()), sessionKey: UUID().uuidString
+                    )
+                    XCTAssertEqual(attempt.outcome, presentsTicket ? "rejected:invalid_run_binding_ticket" : "fallback")
+                    XCTAssertNil(attempt.runID)
+                    await manager.removeConnection(claimed)
+
+                    // A kernel-identified helper reaches the actual route commit. Revoke the
+                    // provider while it waits, without retiring the run or changing its ticket.
+                    await manager.debugSuspendNextPendingPolicyCommit()
+                    let replacement = Task {
+                        try await Self.assertNewHelperStaysUnbound(agent, manager: manager, ticket: ticket, "provider revoked")
+                    }
+                    let suspended = await Self.waitUntil { await manager.debugIsPendingPolicyCommitSuspended() }
+                    await manager.clearExpectedAgentPID(getpid(), for: client, runID: agent.runID, registration: receipt)
+                    await manager.debugResumePendingPolicyCommit()
+                    try await replacement.value
+                    XCTAssertTrue(suspended)
+                    let policies = await manager.pendingPoliciesByClient.values.joined().filter { $0.runID == agent.runID }
+                    XCTAssertEqual(policies.count, 1)
+                    let pending = try XCTUnwrap(policies.first)
+                    XCTAssertTrue(pending.isWatchdogReplacement)
+                    XCTAssertNil(pending.reservationConnectionID)
+                }
+            }
+        }
+
         func testWatchdogReplacementIsNeverIssuedWithoutLiveVerifiableOwnership() async throws {
             enum Scenario: CaseIterable { case noRegisteredProcess, unrelatedProcess, endedRun, ordinaryRemoval, registeredAgain }
             for scenario in Scenario.allCases {
@@ -1149,13 +1191,19 @@ import XCTest
                         $0.runID == agent.runID && $0.isWatchdogReplacement
                     }
                     XCTAssertEqual(queued, scenario == .unrelatedProcess, "\(scenario)")
+                    if scenario == .unrelatedProcess {
+                        let mustWait = await manager.hasPIDGatedPendingPolicy(for: clientName)
+                        XCTAssertFalse(mustWait, "Recovery must not hold unrelated clients")
+                        let id = UUID()
+                        let attempted = await manager.debugApplyPendingPolicy(
+                            clientName: clientName, connectionID: id, clientPid: Int(getpid()), pidGateTimeout: 0
+                        )
+                        XCTAssertEqual(attempted.outcome, "fallback")
+                        await manager.removeConnection(id)
+                    }
                     // The original ticket was spent at launch, so holding it proves nothing here.
                     for ticket in [nil, receipt.runBindingTicket] {
-                        let started = ContinuousClock.now
                         try await Self.assertNewHelperStaysUnbound(agent, manager: manager, ticket: ticket, "\(scenario)")
-                        if scenario == .unrelatedProcess {
-                            XCTAssertLessThan(ContinuousClock.now - started, .seconds(1.5), "Recovery must not hold unrelated clients")
-                        }
                     }
                 }
             }

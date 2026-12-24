@@ -515,22 +515,10 @@ extension ServerNetworkManager {
             return .unknown
         }
 
-        pruneExpiredPolicies(for: clientName)
-        let matchingKeys = matchingClientKeys(for: clientName, in: Array(pendingPoliciesByClient.keys))
-        let pendingPurpose = matchingKeys
-            .compactMap { key -> (key: String, createdAt: Date, purpose: MCPRunPurpose)? in
-                guard let policy = pendingPoliciesByClient[key]?.first else { return nil }
-                return (key: key, createdAt: policy.createdAt, purpose: policy.purpose)
-            }
-            .min { lhs, rhs in
-                if lhs.createdAt == rhs.createdAt {
-                    return lhs.key < rhs.key
-                }
-                return lhs.createdAt < rhs.createdAt
-            }?
-            .purpose
-        if let pendingPurpose {
-            return pendingPurpose
+        if let entry = oldestPendingPolicyEntry(for: clientName, where: {
+            MCPWatchdogReplacementAdmission.acceptsPeer($0, client: clientName, observedPID: observedKernelPeerPID, in: self)
+        }) {
+            return entry.policy.purpose
         }
 
         if let livePurpose = preferredLiveRunAffinity(for: clientName, sessionKey: sessionToken)?.purpose {
