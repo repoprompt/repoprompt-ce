@@ -10,7 +10,7 @@ package extension RepoPromptDomainRuntime.AIMessage {
     /// providers).
     func openAIChatMessages(embedSystemPrompt: Bool) throws -> [ChatCompletionParameters.Message] {
         let planned = try AttachmentEncoding.plan(attachments, route: .openAIChat)
-        let tail = buildTail(embedSystemPrompt: embedSystemPrompt)
+        let tail = conversationTail(embedSystemPrompt: embedSystemPrompt)
 
         var msgs: [ChatCompletionParameters.Message] = []
 
@@ -18,23 +18,35 @@ package extension RepoPromptDomainRuntime.AIMessage {
             msgs.append(.init(role: .system, content: .text(systemPrompt)))
         }
 
+        let firstUserIndex = conversationMessages.firstIndex { $0.role == .user }
         let lastUserIndex = conversationMessages.lastIndex { $0.role == .user }
 
         for (idx, entry) in conversationMessages.enumerated() {
             let role: ChatCompletionParameters.Message.Role = (entry.role == .user)
                 ? .user
                 : .assistant
-            guard entry.role == .user, idx == lastUserIndex else {
-                msgs.append(.init(role: role, content: .text(entry.content)))
-                continue
+            let isFirstUser = entry.role == .user && idx == firstUserIndex
+            let isLastUser = entry.role == .user && idx == lastUserIndex
+            var body = isLastUser
+                ? AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
+                : entry.content
+            if isFirstUser || isLastUser {
+                let blocks = (isFirstUser ? tail.prefix : []) + (isLastUser ? tail.turn : [])
+                let prompt = blocks.map(\.text).joined(separator: "\n\n")
+                if !prompt.isEmpty {
+                    body = body.isEmpty ? prompt : prompt + "\n" + body
+                }
             }
-            let body = AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
-            let text = tail.isEmpty ? body : tail + "\n" + body
-            try msgs.append(.init(role: role, content: openAIChatContent(text: text, planned: planned)))
+            if isLastUser {
+                try msgs.append(.init(role: role, content: openAIChatContent(text: body, planned: planned)))
+            } else {
+                msgs.append(.init(role: role, content: .text(body)))
+            }
         }
 
-        if lastUserIndex == nil, !planned.isEmpty {
-            let text = AttachmentEncoding.prependingInlineText(of: planned, to: tail)
+        if lastUserIndex == nil, !planned.isEmpty || (conversationMessages.isEmpty && (!tail.prefix.isEmpty || !tail.turn.isEmpty)) {
+            let prompt = (tail.prefix + tail.turn).map(\.text).joined(separator: "\n\n")
+            let text = AttachmentEncoding.prependingInlineText(of: planned, to: prompt)
             try msgs.append(.init(role: .user, content: openAIChatContent(text: text, planned: planned)))
         }
 
@@ -42,18 +54,14 @@ package extension RepoPromptDomainRuntime.AIMessage {
     }
 
     /// Generates the full array of `InputItem`s for the Responses-API,
-    /// applying the **same** "tail-on-last-user" logic that
-    /// `openAIChatMessages(_:)` uses.
+    /// keeping the same workspace prefix and current-turn instructions as Chat.
     ///
     /// All assistant turns are encoded as normal `message` objects
     /// (role = "assistant").  This avoids the need for the `msg_…` ids that
     /// `output_message` objects require.
     func openAIResponsesInput() throws -> SwiftOpenAI.InputType {
         let planned = try AttachmentEncoding.plan(attachments, route: .openAIResponses)
-        // 1. Build the XML / meta tail that must be prepended to the *first*
-        //    user message.
-        let tail = buildTail(embedSystemPrompt: false)
-        let additions = tail.isEmpty ? "" : tail + "\n\n"
+        let tail = conversationTail()
 
         var items: [SwiftOpenAI.InputItem] = []
         var firstUser = true
@@ -66,10 +74,11 @@ package extension RepoPromptDomainRuntime.AIMessage {
                 var text = index == lastUserIndex
                     ? AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
                     : entry.content
-                if firstUser {
-                    text = additions + text // prepend only once
-                    firstUser = false
+                let blocks = (firstUser ? tail.prefix : []) + (index == lastUserIndex ? tail.turn : [])
+                if !blocks.isEmpty {
+                    text = blocks.map(\.text).joined(separator: "\n\n") + "\n\n" + text
                 }
+                firstUser = false
 
                 let content = if index == lastUserIndex {
                     try openAIResponsesContent(text: text, planned: planned)
@@ -94,10 +103,9 @@ package extension RepoPromptDomainRuntime.AIMessage {
 
         // 3. Edge-case: no user message yet. Preserve the text-only behavior of
         // adding context only when there are no existing conversation items.
-        if lastUserIndex == nil,
-           !planned.isEmpty || items.isEmpty && !additions.isEmpty
-        {
-            let text = AttachmentEncoding.prependingInlineText(of: planned, to: additions)
+        if lastUserIndex == nil, !planned.isEmpty || (items.isEmpty && (!tail.prefix.isEmpty || !tail.turn.isEmpty)) {
+            let prompt = (tail.prefix + tail.turn).map(\.text).joined(separator: "\n\n")
+            let text = AttachmentEncoding.prependingInlineText(of: planned, to: prompt)
             let msg = try SwiftOpenAI.InputMessage(
                 role: "user",
                 content: openAIResponsesContent(text: text, planned: planned)

@@ -65,6 +65,17 @@ struct OraclePromptConfiguration {
     let promptContext: PromptContextResolved
     let systemPrompt: String
     let metaInstructions: [MetaInstruction]
+    var hasBuiltInModePrefix = false
+
+    /// A mode is mandatory even when the user hides optional saved prompts.
+    func systemPromptForSections(order: [PromptSection], disabled: Set<PromptSection>) -> String {
+        if hasBuiltInModePrefix, disabled.contains(.metaPrompts) || !order.contains(.metaPrompts),
+           let mode = metaInstructions.first
+        {
+            return mode.content
+        }
+        return systemPrompt
+    }
 
     var chatPresetID: UUID {
         chatPreset.id
@@ -586,6 +597,7 @@ struct OracleExecutionResolver {
 }
 
 extension OraclePromptConfiguration {
+    @MainActor
     static func capture(chatPreset: ChatPreset, mode: OracleMode, activeConfig: PromptContextResolved, storedPrompts: [StoredPromptRecord], planningPrompt: String, chatPrompt: String, metaInstructionsForChat: [MetaInstruction]) -> Self {
         let idsCandidate = activeConfig.storedPromptIds ?? chatPreset.storedPromptIds
         let systemStoredPrompt: StoredPromptRecord? = if chatPreset.useStoredPromptsAsSystem ?? false,
@@ -597,36 +609,54 @@ extension OraclePromptConfiguration {
         } else {
             nil
         }
+        let markdownModeSuffix = "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
         let systemPrompt: String
+        var builtInModeInstructions: [MetaInstruction] = []
+        // Built-in IDs survive user overrides. Only stock instructions can share
+        // Chat's system prefix. Configured system prompts must retain their role.
+        let canShare = chatPreset.isBuiltIn && activeConfig.includeMetaPrompts
         switch mode {
-        case .plan:
-            var prompt = planningPrompt
-            prompt += "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-            prompt += "\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
-            systemPrompt = prompt
-        case .chat, .review:
-            if let systemStoredPrompt {
-                var prompt = systemStoredPrompt.content
-                prompt += "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-                prompt += "\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
-                systemPrompt = prompt
+        case .plan where systemStoredPrompt == nil:
+            let directive = planningPrompt + markdownModeSuffix
+            if canShare, chatPreset.id == ChatPreset.BuiltIn.plan.id,
+               planningPrompt == PromptViewModel.defaultArchitectPrompt.content
+            {
+                systemPrompt = chatPrompt
+                builtInModeInstructions.append(MetaInstruction(title: "Plan Mode", content: directive))
+            } else {
+                systemPrompt = directive
+            }
+        case .plan, .chat, .review:
+            if let saved = systemStoredPrompt {
+                let directive = saved.content + markdownModeSuffix
+                if canShare, mode == .review, chatPreset.id == ChatPreset.BuiltIn.review.id,
+                   !saved.isUserEdited, saved.id == PromptViewModel.defaultReviewPrompt.id,
+                   saved.content == PromptViewModel.defaultReviewPrompt.content
+                {
+                    systemPrompt = chatPrompt
+                    builtInModeInstructions.append(MetaInstruction(title: saved.title, content: directive))
+                } else {
+                    systemPrompt = directive
+                }
             } else {
                 systemPrompt = chatPrompt
             }
         }
-        let metaInstructions: [MetaInstruction] = if let ids = idsCandidate, !ids.isEmpty {
+        let extraMetaInstructions: [MetaInstruction] = if let ids = idsCandidate, !ids.isEmpty {
             storedPrompts
                 .filter { ids.contains($0.id) && $0.id != systemStoredPrompt?.id }
                 .map { MetaInstruction(title: $0.title, content: $0.content) }
         } else {
             metaInstructionsForChat
         }
+        let metaInstructions = builtInModeInstructions + extraMetaInstructions
         return OraclePromptConfiguration(
             chatPreset: chatPreset,
             mode: mode,
             promptContext: activeConfig,
             systemPrompt: systemPrompt,
-            metaInstructions: metaInstructions
+            metaInstructions: metaInstructions,
+            hasBuiltInModePrefix: !builtInModeInstructions.isEmpty
         )
     }
 }
