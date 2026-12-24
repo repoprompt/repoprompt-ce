@@ -597,30 +597,49 @@ extension OraclePromptConfiguration {
         } else {
             nil
         }
+        let markdownModeSuffix = "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
         let systemPrompt: String
-        switch mode {
-        case .plan:
-            var prompt = planningPrompt
-            prompt += "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-            prompt += "\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
-            systemPrompt = prompt
-        case .chat, .review:
-            if let systemStoredPrompt {
-                var prompt = systemStoredPrompt.content
-                prompt += "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-                prompt += "\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
-                systemPrompt = prompt
-            } else {
-                systemPrompt = chatPrompt
+        var builtInModeInstructions: [MetaInstruction] = []
+        if chatPreset.isBuiltIn {
+            // Keep the system prompt mode-invariant across built-in Chat / Plan / Review presets
+            // so LLM KV caches reuse the entire <file_tree> + <file_contents> prefix across modes.
+            systemPrompt = chatPrompt
+            switch mode {
+            case .plan:
+                builtInModeInstructions.append(MetaInstruction(
+                    title: "Plan Mode",
+                    content: planningPrompt + markdownModeSuffix
+                ))
+            case .review:
+                if let systemStoredPrompt {
+                    builtInModeInstructions.append(MetaInstruction(
+                        title: systemStoredPrompt.title,
+                        content: systemStoredPrompt.content + markdownModeSuffix
+                    ))
+                }
+            case .chat:
+                break
+            }
+        } else {
+            switch mode {
+            case .plan:
+                systemPrompt = planningPrompt + markdownModeSuffix
+            case .chat, .review:
+                if let systemStoredPrompt {
+                    systemPrompt = systemStoredPrompt.content + markdownModeSuffix
+                } else {
+                    systemPrompt = chatPrompt
+                }
             }
         }
-        let metaInstructions: [MetaInstruction] = if let ids = idsCandidate, !ids.isEmpty {
+        let extraMetaInstructions: [MetaInstruction] = if let ids = idsCandidate, !ids.isEmpty {
             storedPrompts
                 .filter { ids.contains($0.id) && $0.id != systemStoredPrompt?.id }
                 .map { MetaInstruction(title: $0.title, content: $0.content) }
         } else {
             metaInstructionsForChat
         }
+        let metaInstructions = builtInModeInstructions + extraMetaInstructions
         return OraclePromptConfiguration(
             chatPreset: chatPreset,
             mode: mode,

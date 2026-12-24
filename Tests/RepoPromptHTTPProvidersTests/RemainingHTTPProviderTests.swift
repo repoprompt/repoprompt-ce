@@ -71,6 +71,86 @@ final class RemainingHTTPEncodingTests: XCTestCase {
         XCTAssertEqual(countObjects(type: "image", in: json), 1)
     }
 
+    func testAnthropicCachesWorkspaceContextAndGitDiffSeparatelyFromMetaAndUserTurn() throws {
+        func encoded(modeDirective: String, gitDiff: String?, question: String) throws -> [[String: Any]] {
+            let message = AIMessage(
+                systemPrompt: "shared-system",
+                metaPrompts: ["<meta prompt \"Mode\">\n\(modeDirective)\n</meta prompt>"],
+                fileTree: "Sources/App.swift",
+                fileBlocks: ["File: Sources/App.swift\n```swift\nstruct App {}\n```"],
+                gitDiff: gitDiff,
+                conversationMessages: [.init(role: .user, content: "<user_instructions>\n\(question)\n</user_instructions>")],
+                temperature: nil,
+                promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+                disabledPromptSections: []
+            )
+            let json = try jsonObject(AnthropicProvider.makeMessages(for: message))
+            let messages = try XCTUnwrap(json as? [[String: Any]])
+            return try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
+        }
+
+        let chatBlocks = try encoded(modeDirective: "Chat", gitDiff: nil, question: "Explain App")
+        let planBlocks = try encoded(modeDirective: "Plan", gitDiff: nil, question: "Plan refactor")
+        let reviewBlocks = try encoded(modeDirective: "Review", gitDiff: "diff --git a/App.swift b/App.swift", question: "Review diff")
+
+        // Block 0 is the cached <file_tree> + <file_contents> prefix and is byte-for-byte identical
+        // across chat, plan, and review modes.
+        XCTAssertEqual(chatBlocks[0]["text"] as? String, planBlocks[0]["text"] as? String)
+        XCTAssertEqual(chatBlocks[0]["text"] as? String, reviewBlocks[0]["text"] as? String)
+        XCTAssertEqual((chatBlocks[0]["cache_control"] as? [String: Any])?["type"] as? String, "ephemeral")
+        XCTAssertEqual((reviewBlocks[0]["cache_control"] as? [String: Any])?["type"] as? String, "ephemeral")
+
+        // Review places <git_diff> in its own cached block 1; mode meta prompt and user question stay uncached after it.
+        XCTAssertTrue((reviewBlocks[1]["text"] as? String)?.contains("<git_diff>") == true)
+        XCTAssertEqual((reviewBlocks[1]["cache_control"] as? [String: Any])?["type"] as? String, "ephemeral")
+        XCTAssertNil(reviewBlocks[2]["cache_control"])
+        XCTAssertTrue((reviewBlocks[2]["text"] as? String)?.contains("Review") == true)
+        XCTAssertNil(reviewBlocks[3]["cache_control"])
+        XCTAssertTrue((reviewBlocks[3]["text"] as? String)?.contains("Review diff") == true)
+    }
+
+    func testAnthropicMultiTurnAnchorsContextOnFirstUserAndCachesPriorTurnWithinBreakpointLimit() throws {
+        let turn1 = AIMessage(
+            systemPrompt: "shared-system",
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\nstruct App {}\n```"],
+            gitDiff: "diff --git a/App.swift b/App.swift",
+            conversationMessages: [.init(role: .user, content: "First question")],
+            temperature: nil,
+            promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+            disabledPromptSections: []
+        )
+        let turn2 = AIMessage(
+            systemPrompt: "shared-system",
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\nstruct App {}\n```"],
+            gitDiff: "diff --git a/App.swift b/App.swift",
+            conversationMessages: [
+                .init(role: .user, content: "First question"),
+                .init(role: .assistant, content: "First answer"),
+                .init(role: .user, content: "Follow-up question")
+            ],
+            attachments: [.init(payload: .image(.png, Data([1, 2, 3])), fileName: "shot.png", title: "Shot")],
+            temperature: nil,
+            promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+            disabledPromptSections: []
+        )
+
+        let turn1Messages = try XCTUnwrap(try jsonObject(AnthropicProvider.makeMessages(for: turn1)) as? [[String: Any]])
+        let turn2Messages = try XCTUnwrap(try jsonObject(AnthropicProvider.makeMessages(for: turn2)) as? [[String: Any]])
+
+        // Message 0 is identical between turn 1 and turn 2 so the full repo context prefix stays cached.
+        XCTAssertEqual(try jsonText(turn1Messages[0]), try jsonText(turn2Messages[0]))
+        // Prior assistant message gets the 3rd message cache breakpoint (4th total including system).
+        let assistantBlocks = try XCTUnwrap(turn2Messages[1]["content"] as? [[String: Any]])
+        XCTAssertEqual((assistantBlocks.first?["cache_control"] as? [String: Any])?["type"] as? String, "ephemeral")
+        // Final user turn carries only the follow-up text and image attachment (no duplicated context).
+        let finalUserText = try jsonText(turn2Messages[2])
+        XCTAssertTrue(finalUserText.contains("Follow-up question"))
+        XCTAssertTrue(finalUserText.contains("AQID"))
+        XCTAssertFalse(finalUserText.contains("<file_contents>"))
+    }
+
     func testCustomOpenAITextOnlyMessagesRemainScalar() throws {
         let message = AIMessage(systemPrompt: "system", userMessage: "plain")
         let provider = CustomOpenAIProvider(

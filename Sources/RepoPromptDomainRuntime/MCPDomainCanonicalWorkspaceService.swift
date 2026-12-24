@@ -200,8 +200,6 @@ package struct MCPDomainCanonicalWorkspaceService {
         let maxResults = max(1, min(args["max_results"]?.intValue ?? 50, 1000))
         let regexEnabled = args["regex"]?.boolValue ?? Self.looksLikeRegex(pattern)
         let wholeWord = args["whole_word"]?.boolValue ?? false
-        let regexPattern = wholeWord ? "\\b(?:\(pattern))\\b" : pattern
-        let regex = regexEnabled ? try NSRegularExpression(pattern: regexPattern) : nil
         let mode = (args["mode"]?.stringValue ?? "auto").lowercased()
         guard ["auto", "path", "content", "both"].contains(mode) else {
             throw MCPError.invalidParams("mode must be auto, path, content, or both")
@@ -210,37 +208,23 @@ package struct MCPDomainCanonicalWorkspaceService {
         let filter = searchFilter(args, roots: snapshot.roots, canonicalRoots: relativeRoots.map(\.canonicalPath))
         let searchesPaths = mode == "path" || mode == "both" || (mode == "auto" && pattern.contains("*"))
         let searchesContent = mode == "content" || mode == "both" || (mode == "auto" && !searchesPaths)
-        var results: [Value] = []
-        for file in Self.files(under: snapshot.roots) {
-            try Task.checkCancellation()
-            if results.count >= maxResults { break }
-            let relative = Self.relativePath(file, roots: relativeRoots)
-            guard Self.includes(relativePath: relative, file: file, filter: filter) else {
-                continue
-            }
-            if searchesPaths,
-               Self.matches(pattern, value: relative, regex: regex, wholeWord: wholeWord)
-            {
-                results.append(.object(["path": .string(relative)]))
-                if results.count >= maxResults { break }
-            }
-            guard searchesContent else { continue }
-            guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
-            for (index, line) in text.components(separatedBy: .newlines).enumerated() {
-                if Self.matches(pattern, value: line, regex: regex, wholeWord: wholeWord) {
-                    results.append(.object([
-                        "path": .string(relative),
-                        "line": .int(index + 1),
-                        "text": .string(line)
-                    ]))
-                    if results.count >= maxResults { break }
-                }
-            }
-        }
+        let candidates = Self.searchCandidates(under: snapshot.roots, relativeRoots: relativeRoots, filter: filter)
+        let matchedEntries = try await HeadlessFileSearchEngine.search(
+            candidates: candidates,
+            pattern: pattern,
+            searchesPaths: searchesPaths,
+            searchesContent: searchesContent,
+            regexEnabled: regexEnabled,
+            wholeWord: wholeWord,
+            maxResults: maxResults
+        )
         if args["count_only"]?.boolValue == true {
-            return try .object(["count": .int(results.count)])
+            return try .object(["count": .int(matchedEntries.count)])
         }
-        return try .object(["matches": .array(results), "count": .int(results.count)])
+        return try .object([
+            "matches": .array(matchedEntries.map(\.mcpValue)),
+            "count": .int(matchedEntries.count)
+        ])
     }
 
     private enum SearchPathFilter {
@@ -533,18 +517,56 @@ package struct MCPDomainCanonicalWorkspaceService {
 
     private static func files(under roots: [URL]) -> [URL] {
         roots.flatMap { root -> [URL] in
-            guard let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { return [] }
-            return enumerator.compactMap { item -> URL? in
-                guard let url = item as? URL,
-                      (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-                else { return nil }
-                return url
+            autoreleasepool {
+                guard let enumerator = FileManager.default.enumerator(
+                    at: root,
+                    includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                ) else { return [] }
+                return enumerator.compactMap { item -> URL? in
+                    guard let url = item as? URL,
+                          (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                    else { return nil }
+                    return url
+                }
             }
         }
+    }
+
+    private static func searchCandidates(
+        under roots: [URL],
+        relativeRoots: [RelativeRoot],
+        filter: SearchFilter
+    ) -> [HeadlessFileSearchEngine.CandidateFile] {
+        var candidates: [HeadlessFileSearchEngine.CandidateFile] = []
+        var nextIndex = 0
+        for root in roots {
+            autoreleasepool {
+                guard let enumerator = FileManager.default.enumerator(
+                    at: root,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                ) else { return }
+                while let item = enumerator.nextObject() {
+                    autoreleasepool {
+                        guard let url = item as? URL,
+                              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                              values.isRegularFile == true
+                        else { return }
+                        let relative = relativePath(url, roots: relativeRoots)
+                        guard includes(relativePath: relative, file: url, filter: filter) else { return }
+                        candidates.append(HeadlessFileSearchEngine.CandidateFile(
+                            index: nextIndex,
+                            url: url,
+                            relativePath: relative,
+                            fileSize: values.fileSize.map(Int64.init)
+                        ))
+                        nextIndex += 1
+                    }
+                }
+            }
+        }
+        return candidates
     }
 
     private static func treeLines(root: URL, maxDepth: Int) -> [String] {
@@ -590,24 +612,6 @@ package struct MCPDomainCanonicalWorkspaceService {
             }
         }
         return path
-    }
-
-    private static func matches(
-        _ pattern: String,
-        value: String,
-        regex: NSRegularExpression?,
-        wholeWord: Bool
-    ) -> Bool {
-        if let regex {
-            return regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
-        }
-        if containsWildcard(pattern) {
-            return globMatches(pattern, value)
-        }
-        guard wholeWord else { return value.localizedCaseInsensitiveContains(pattern) }
-        let escaped = NSRegularExpression.escapedPattern(for: pattern)
-        return (try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: .caseInsensitive))?
-            .firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
     }
 
     private static func looksLikeRegex(_ pattern: String) -> Bool {

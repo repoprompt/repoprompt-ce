@@ -145,6 +145,39 @@ final class OpenAIMessageEncodingTests: XCTestCase {
         XCTAssertTrue(try jsonText(XCTUnwrap(messages.last)).contains("AQID"))
     }
 
+    func testOpenAIChatMultiTurnKeepsContextAnchoredOnFirstUserTurn() throws {
+        let turn1 = AIMessage(
+            systemPrompt: "shared-system",
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\nstruct App {}\n```"],
+            conversationMessages: [.init(role: .user, content: "First question")],
+            temperature: nil,
+            promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+            disabledPromptSections: []
+        )
+        let turn2 = AIMessage(
+            systemPrompt: "shared-system",
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\nstruct App {}\n```"],
+            conversationMessages: [
+                .init(role: .user, content: "First question"),
+                .init(role: .assistant, content: "First answer"),
+                .init(role: .user, content: "Second question")
+            ],
+            temperature: nil,
+            promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+            disabledPromptSections: []
+        )
+
+        let m1 = try XCTUnwrap(try jsonObject(turn1.openAIChatMessages(embedSystemPrompt: false)) as? [[String: Any]])
+        let m2 = try XCTUnwrap(try jsonObject(turn2.openAIChatMessages(embedSystemPrompt: false)) as? [[String: Any]])
+
+        // System (index 0) and first user turn with repo context (index 1) remain byte-for-byte identical across turns.
+        XCTAssertEqual(try jsonText(m1[0]), try jsonText(m2[0]))
+        XCTAssertEqual(try jsonText(m1[1]), try jsonText(m2[1]))
+        XCTAssertEqual(m2[3]["content"] as? String, "Second question")
+    }
+
     func testOpenAIResponsesAttachesOnlyToFinalUserTurn() throws {
         let json = try jsonObject(makeMessage().openAIResponsesInput())
         let text = try jsonText(json)

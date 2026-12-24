@@ -18,19 +18,26 @@ package extension RepoPromptDomainRuntime.AIMessage {
             msgs.append(.init(role: .system, content: .text(systemPrompt)))
         }
 
+        let firstUserIndex = conversationMessages.firstIndex { $0.role == .user }
         let lastUserIndex = conversationMessages.lastIndex { $0.role == .user }
 
         for (idx, entry) in conversationMessages.enumerated() {
             let role: ChatCompletionParameters.Message.Role = (entry.role == .user)
                 ? .user
                 : .assistant
-            guard entry.role == .user, idx == lastUserIndex else {
-                msgs.append(.init(role: role, content: .text(entry.content)))
-                continue
+            let isFirstUser = entry.role == .user && idx == firstUserIndex
+            let isLastUser = entry.role == .user && idx == lastUserIndex
+            var body = isLastUser
+                ? AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
+                : entry.content
+            if isFirstUser, !tail.isEmpty {
+                body = body.isEmpty ? tail : tail + "\n" + body
             }
-            let body = AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
-            let text = tail.isEmpty ? body : tail + "\n" + body
-            try msgs.append(.init(role: role, content: openAIChatContent(text: text, planned: planned)))
+            if isLastUser {
+                try msgs.append(.init(role: role, content: openAIChatContent(text: body, planned: planned)))
+            } else {
+                msgs.append(.init(role: role, content: .text(body)))
+            }
         }
 
         if lastUserIndex == nil, !planned.isEmpty {

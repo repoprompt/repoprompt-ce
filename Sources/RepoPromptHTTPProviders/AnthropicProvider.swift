@@ -24,39 +24,91 @@ package class AnthropicProvider: AIProvider {
 
     package static func makeMessages(for aiMessage: RepoPromptDomainRuntime.AIMessage) throws -> [MessageParameter.Message] {
         let planned = try AttachmentEncoding.plan(aiMessage.attachments, route: .anthropicMessages)
-        let tail = aiMessage.buildTail(embedSystemPrompt: false)
+        let tailBlocks = aiMessage.buildCacheableTailBlocks()
+        let firstUserIndex = aiMessage.conversationMessages.firstIndex { $0.role == .user }
         let lastUserIndex = aiMessage.conversationMessages.lastIndex { $0.role == .user }
+        // Anthropic enforces at most 4 cache_control breakpoints per request. The system prompt
+        // consumes 1 breakpoint when non-empty, leaving up to 3 for message content blocks.
+        var remainingBreakpoints = aiMessage.systemPrompt.isEmpty ? 4 : 3
+        let priorTurnCacheIndex: Int? = if let firstUserIndex, let lastUserIndex, lastUserIndex > firstUserIndex {
+            lastUserIndex - 1
+        } else {
+            nil
+        }
+
         var messages: [MessageParameter.Message] = []
+        messages.reserveCapacity(aiMessage.conversationMessages.count + 1)
 
         for (idx, entry) in aiMessage.conversationMessages.enumerated() {
+            let role: MessageParameter.Message.Role = (entry.role == .user) ? .user : .assistant
+            let isFirstUser = entry.role == .user && idx == firstUserIndex
             let isLastUser = entry.role == .user && idx == lastUserIndex
             let body = isLastUser
                 ? AttachmentEncoding.prependingInlineText(of: planned, to: entry.content)
                 : entry.content
-            let contentText = isLastUser && !tail.isEmpty ? "\(tail)\n\n\(body)" : body
 
-            let role: MessageParameter.Message.Role = (entry.role == .user) ? .user : .assistant
-            let content: MessageParameter.Message.Content = if isLastUser {
-                try Self.userContent(text: contentText, planned: planned)
-            } else {
-                .text(contentText)
-            }
-            messages.append(
-                MessageParameter.Message(
+            if isFirstUser, !tailBlocks.isEmpty {
+                var objects: [MessageParameter.Message.Content.ContentObject] = []
+                objects.reserveCapacity(tailBlocks.count + 1 + planned.count)
+                for block in tailBlocks where !block.text.isEmpty {
+                    if block.isCacheBreakpoint, remainingBreakpoints > 0 {
+                        remainingBreakpoints -= 1
+                        objects.append(.cache(MessageParameter.Cache(
+                            type: .text,
+                            text: block.text,
+                            cacheControl: MessageParameter.CacheControl(type: .ephemeral)
+                        )))
+                    } else {
+                        objects.append(.text(block.text))
+                    }
+                }
+                if !body.isEmpty {
+                    objects.append(.text(body))
+                }
+                if isLastUser {
+                    try Self.appendNativeAttachments(of: planned, to: &objects)
+                }
+                messages.append(MessageParameter.Message(role: role, content: .list(objects)))
+            } else if isLastUser {
+                let content = try Self.userContent(text: body, planned: planned)
+                messages.append(MessageParameter.Message(role: role, content: content))
+            } else if idx == priorTurnCacheIndex, remainingBreakpoints > 0, !body.isEmpty {
+                remainingBreakpoints -= 1
+                messages.append(MessageParameter.Message(
                     role: role,
-                    content: content
-                )
-            )
+                    content: .list([
+                        .cache(MessageParameter.Cache(
+                            type: .text,
+                            text: body,
+                            cacheControl: MessageParameter.CacheControl(type: .ephemeral)
+                        ))
+                    ])
+                ))
+            } else {
+                messages.append(MessageParameter.Message(role: role, content: .text(body)))
+            }
         }
 
-        if lastUserIndex == nil, !planned.isEmpty {
-            try messages.append(MessageParameter.Message(
-                role: .user,
-                content: Self.userContent(
-                    text: AttachmentEncoding.prependingInlineText(of: planned, to: tail),
-                    planned: planned
-                )
-            ))
+        if lastUserIndex == nil, !planned.isEmpty || (!tailBlocks.isEmpty && messages.isEmpty) {
+            var objects: [MessageParameter.Message.Content.ContentObject] = []
+            for block in tailBlocks where !block.text.isEmpty {
+                if block.isCacheBreakpoint, remainingBreakpoints > 0 {
+                    remainingBreakpoints -= 1
+                    objects.append(.cache(MessageParameter.Cache(
+                        type: .text,
+                        text: block.text,
+                        cacheControl: MessageParameter.CacheControl(type: .ephemeral)
+                    )))
+                } else {
+                    objects.append(.text(block.text))
+                }
+            }
+            let inlineText = AttachmentEncoding.prependingInlineText(of: planned, to: "")
+            if !inlineText.isEmpty {
+                objects.append(.text(inlineText))
+            }
+            try Self.appendNativeAttachments(of: planned, to: &objects)
+            messages.append(MessageParameter.Message(role: .user, content: .list(objects)))
         }
 
         return messages
@@ -71,6 +123,15 @@ package class AnthropicProvider: AIProvider {
         if !text.isEmpty {
             blocks.append(.text(text))
         }
+        let nativeCount = try Self.appendNativeAttachments(of: planned, to: &blocks)
+        return nativeCount == 0 ? .text(text) : .list(blocks)
+    }
+
+    @discardableResult
+    private static func appendNativeAttachments(
+        of planned: [PlannedAttachment],
+        to blocks: inout [MessageParameter.Message.Content.ContentObject]
+    ) throws -> Int {
         var nativeCount = 0
         for item in planned {
             switch item.delivery {
@@ -100,7 +161,7 @@ package class AnthropicProvider: AIProvider {
                 break
             }
         }
-        return nativeCount == 0 ? .text(text) : .list(blocks)
+        return nativeCount
     }
 
     private func createSystemParameter(systemPrompt: String) -> MessageParameter.System {

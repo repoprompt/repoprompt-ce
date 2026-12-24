@@ -16,6 +16,19 @@ package struct ConversationEntry {
     }
 }
 
+/// A single ordered block produced from `AIMessage` context sections, annotated with whether
+/// providers that support explicit prompt caching (e.g. Anthropic) should place a cache
+/// breakpoint at the end of the block.
+package struct PromptTailBlock: Equatable, Sendable {
+    package let text: String
+    package let isCacheBreakpoint: Bool
+
+    package init(text: String, isCacheBreakpoint: Bool) {
+        self.text = text
+        self.isCacheBreakpoint = isCacheBreakpoint
+    }
+}
+
 /// Keep each piece separate. We also provide "XML getters" for certain fields.
 package struct AIMessage {
     /// The main system prompt
@@ -210,5 +223,63 @@ package struct AIMessage {
         }
 
         return parts.joined(separator: "\n\n")
+    }
+
+    /// Splits the non-conversation prompt sections into cache-aligned blocks while honoring
+    /// `promptSectionsOrder` and `disabledPromptSections`.
+    ///
+    /// Contiguous stable repository-context sections (`.fileMap`, `.fileContents`) are grouped into
+    /// a single cacheable block, `.gitDiff` forms its own cacheable breakpoint so `<workspace_context>`
+    /// stays cached across diff-free (`chat`/`plan`) and diff-bearing (`review`) turns, and
+    /// mode/per-turn `.metaPrompts` stay uncached at the tail.
+    package func buildCacheableTailBlocks() -> [PromptTailBlock] {
+        var blocks: [PromptTailBlock] = []
+
+        if duplicateUserInstructionsAtTop,
+           let userBlock = conversationMessages.last(where: { $0.role == .user })?.content,
+           !userBlock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            blocks.append(PromptTailBlock(text: userBlock, isCacheBreakpoint: false))
+        }
+
+        var pendingWorkspaceParts: [String] = []
+        func flushWorkspaceContext() {
+            guard !pendingWorkspaceParts.isEmpty else { return }
+            blocks.append(PromptTailBlock(
+                text: pendingWorkspaceParts.joined(separator: "\n\n"),
+                isCacheBreakpoint: true
+            ))
+            pendingWorkspaceParts.removeAll(keepingCapacity: true)
+        }
+
+        for section in promptSectionsOrder where !disabledPromptSections.contains(section) {
+            switch section {
+            case .fileMap:
+                if !fileTree.isEmpty {
+                    pendingWorkspaceParts.append(fileTreeXML)
+                }
+            case .fileContents:
+                if !fileBlocks.isEmpty {
+                    pendingWorkspaceParts.append(fileBlocksXML)
+                }
+            case .gitDiff:
+                flushWorkspaceContext()
+                if let diff = gitDiff, !diff.isEmpty {
+                    blocks.append(PromptTailBlock(text: gitDiffXML, isCacheBreakpoint: true))
+                }
+            case .metaPrompts:
+                flushWorkspaceContext()
+                if !metaPrompts.isEmpty {
+                    blocks.append(PromptTailBlock(
+                        text: metaPrompts.joined(separator: "\n"),
+                        isCacheBreakpoint: false
+                    ))
+                }
+            case .userInstructions:
+                continue
+            }
+        }
+        flushWorkspaceContext()
+        return blocks
     }
 }

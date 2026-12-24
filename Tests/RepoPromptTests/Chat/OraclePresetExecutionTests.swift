@@ -121,6 +121,54 @@ final class OraclePresetExecutionTests: XCTestCase {
         XCTAssertTrue(system.metaPrompts.isEmpty)
     }
 
+    func testBuiltInChatPlanReviewShareModeInvariantSystemPromptForKVCaching() {
+        let defaults = [PromptViewModel.defaultArchitectPrompt, PromptViewModel.defaultReviewPrompt]
+        let sharedChatPrompt = PromptViewModel.chatPrompt(hasRoots: true)
+        let activeConfig = PromptContextResolved(
+            includeFiles: true,
+            includeUserPrompt: true,
+            includeMetaPrompts: true,
+            includeFileTree: true,
+            fileTreeMode: .auto,
+            codeMapUsage: .auto,
+            gitInclusion: .none,
+            storedPromptIds: nil
+        )
+        let chatConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.chat,
+            mode: .chat,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+        let planConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.plan,
+            mode: .plan,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+        let reviewConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.review,
+            mode: .review,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+
+        XCTAssertEqual(chatConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertEqual(planConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertEqual(reviewConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertTrue(planConfig.metaInstructions.contains { $0.content.contains(PromptViewModel.defaultArchitectPrompt.content) })
+        XCTAssertTrue(reviewConfig.metaInstructions.contains { $0.content.contains(PromptViewModel.defaultReviewPrompt.content) })
+    }
+
     func testBackgroundFlatSchemaSurvivesCanonicalCallerProjection() async throws {
         let canonical = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.askOracle))
         var schema = try XCTUnwrap(canonical.inputSchema.objectValue)
