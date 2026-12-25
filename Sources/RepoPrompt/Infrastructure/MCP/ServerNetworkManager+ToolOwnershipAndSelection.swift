@@ -1092,13 +1092,13 @@ extension ServerNetworkManager {
         }
     }
 
-    func liveSessionLinkGrantSnapshot(connectionID: UUID, modelOnly: Bool = false) async -> LiveSessionLinkGrantSnapshot? {
+    func liveSessionLinkGrantSnapshot(connectionID: UUID, modelOnly: Bool = false, startup: MCPStartupCatalog? = nil) async -> LiveSessionLinkGrantSnapshot? {
         #if DEBUG
             return await AgentSessionLinkCatalogReadScope.isRoleLookupTaskLocal.withValue(true) {
-                await readLiveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: modelOnly)
+                await readLiveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: modelOnly, startup: startup)
             }
         #else
-            return await readLiveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: modelOnly)
+            return await readLiveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: modelOnly, startup: startup)
         #endif
     }
 
@@ -1107,22 +1107,22 @@ extension ServerNetworkManager {
         AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: sessionID)
     }
 
-    private func readLiveSessionLinkGrantSnapshot(connectionID: UUID, modelOnly: Bool) async -> LiveSessionLinkGrantSnapshot? {
+    private func readLiveSessionLinkGrantSnapshot(connectionID: UUID, modelOnly: Bool, startup: MCPStartupCatalog?) async -> LiveSessionLinkGrantSnapshot? {
         let advertisementRevision = Self.catalogAdvertisementRevision
         guard let incarnation = runCatalogSocketIncarnation(for: connectionID),
               let runID = runIDByConnectionID[connectionID],
               let runState = runPolicyStateByRunID[runID],
               runState.purpose == .agentModeRun,
-              let tabID = runState.tabID,
-              let routeToken = await (
-                  modelOnly
-                      ? cachedModelCatalogRouteToken(connectionID: connectionID)
-                      : authoritativeRunCatalogRouteToken(runID: runID, windowID: runState.windowID, tabID: tabID)
-              ),
-              routeToken.connectionID == connectionID
-        else {
-            return nil
+              let tabID = runState.tabID else { return nil }
+        func currentRoute() async -> AgentSessionLinkRunCatalogRouteToken? {
+            if let startup {
+                guard !modelOnly, MCPStartupCatalog.current(for: incarnation, in: self) === startup else { return nil }
+                return startup.route
+            }
+            if modelOnly { return await cachedModelCatalogRouteToken(connectionID: connectionID) }
+            return await authoritativeRunCatalogRouteToken(runID: runID, windowID: runState.windowID, tabID: tabID)
         }
+        guard let routeToken = await currentRoute(), routeToken.connectionID == connectionID else { return nil }
         // The bridge's two predicates only forward to this exact canonical authority.
         // Read it directly: no presentation/MainActor state participates in membership.
         let linkAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
@@ -1156,40 +1156,33 @@ extension ServerNetworkManager {
         // One immutable, request-local sample from the owning actor; never a capability cache.
         // Scope discovery is read-only. Collecting it alongside the other role facts removes
         // an intermediate route fence, not the final fence after all owner reads below.
-        let (bootstrapState, transientRefusal, oversightEnabled, globalOverseer, holdsLiveScope, canConfigureOwnWake) = await MainActor.run {
-            let bridge = AgentSessionLinkRuntimeBridge.shared
-            let canConfigureOwnWake = WindowStatesManager.canListSelfConfigureWake(for: routeToken.observerEndpoint, runID: runID)
-            return (
-                bridge.overseerBootstrapState(for: routeToken.observerEndpoint),
-                bridge.overseerBootstrapRefusal(for: routeToken.observerEndpoint)?.isPermanent == false,
-                ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
-                OverseerAuthorizationEngine.current.listsFullOversightSurface,
-                bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: routeToken.observerEndpoint.sessionID),
-                canConfigureOwnWake
-            )
+        let roles = if let startup {
+            startup.roles
+        } else {
+            await MCPCatalogRoleInputs(endpoint: routeToken.observerEndpoint, runID: runID)
         }
         // Still qualify the complete sample against the exact current run/endpoint and bootstrap
         // incarnation after suspension. A tab rebind or activation change must fail closed.
-        guard let revalidatedRouteToken = await (
-            modelOnly
-                ? cachedModelCatalogRouteToken(connectionID: connectionID)
-                : authoritativeRunCatalogRouteToken(runID: routeToken.runID, windowID: runState.windowID, tabID: tabID)
-        ), revalidatedRouteToken == routeToken,
-        await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) == bootstrapState,
-        await linkAuthority.observerLinkSetRevision(routeToken.observerEndpoint.sessionID) == outboundRevision,
-        await linkAuthority.targetLinkSetRevision(routeToken.observerEndpoint.sessionID) == inboundRevision,
-        Self.catalogAdvertisementRevision == advertisementRevision,
-        runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
-        runPolicyStateByRunID[runID]?.admissionRevision == runState.admissionRevision,
-        pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
-        isCurrentCatalogRouteToken(routeToken) else {
+        guard await currentRoute() == routeToken else { return nil }
+        if startup == nil, await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) != roles.bootstrapState {
+            return nil
+        }
+        guard await linkAuthority.observerLinkSetRevision(routeToken.observerEndpoint.sessionID) == outboundRevision,
+              await linkAuthority.targetLinkSetRevision(routeToken.observerEndpoint.sessionID) == inboundRevision,
+              Self.catalogAdvertisementRevision == advertisementRevision,
+              runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
+              runPolicyStateByRunID[runID]?.admissionRevision == runState.admissionRevision,
+              pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
+              isCurrentCatalogRouteToken(routeToken)
+        else {
             return nil
         }
         // Global Overseer full access (read above) lists the full oversight surface for every eligible
         // session from its first turn, as if activated; each operation still authorizes when it runs.
-        let eligible = runState.taskLabelKind != .explore && bootstrapState != nil
-        let transientlyIneligible = runState.taskLabelKind != .explore && bootstrapState == nil && transientRefusal
-        let activated = eligible && (bootstrapState?.activation != nil || (globalOverseer && oversightEnabled))
+        let eligible = runState.taskLabelKind != .explore && roles.bootstrapState != nil
+        let transientlyIneligible = runState.taskLabelKind != .explore && roles.bootstrapState == nil && roles.transientRefusal
+        let oversightEnabled = roles.oversightEnabled
+        let activated = eligible && (roles.bootstrapState?.activation != nil || (roles.globalOverseer && oversightEnabled))
         var snapshot = LiveSessionLinkGrantSnapshot(
             routeToken: routeToken,
             hasAnyActiveLink: hasAnyActiveLink,
@@ -1202,12 +1195,12 @@ extension ServerNetworkManager {
         // Explicit incarnation-local overseer opt-in can request a scope, but grants no scope
         // authority. Keep durable scope eligibility independent of activation retirement.
         snapshot.canListBecomeOverseer = isEnabledState && oversightEnabled && (eligible || transientlyIneligible)
-        snapshot.canConfigureOwnWake = canConfigureOwnWake
+        snapshot.canConfigureOwnWake = roles.canConfigureOwnWake
         // Every session that can become an overseer also sees session_admin from its first turn,
         // so it can request a scope without waiting for a catalog refresh some providers (Codex)
         // never perform mid-thread. Listing grants nothing: each op re-authorizes at execution.
         snapshot.isSessionAdminEligible = snapshot.canListBecomeOverseer
-            || holdsLiveScope
+            || roles.holdsLiveScope
             || runState.allowsAgentExternalControlTools
             || hasActiveOutboundLink
             || (activated && oversightEnabled)

@@ -728,7 +728,8 @@ extension ServerNetworkManager {
                 guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
                 let ready = await MCPToolCatalogReadiness.shared.awaitReady(
                     windowID: windowID,
-                    timeout: MCPToolCatalogReadiness.defaultTimeout
+                    timeout: MCPToolCatalogReadiness.defaultTimeout,
+                    startup: runCatalogSocketIncarnation(for: connectionID).flatMap { MCPStartupCatalog.current(for: $0, in: self) }
                 )
                 guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
                 if !ready {

@@ -249,6 +249,12 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
+    func withdrawStartupCatalog() {
+        if let activeAgentSessionID {
+            writerStore?.withdrawStartupCatalog(sessionID: activeAgentSessionID)
+        }
+    }
+
     package var onRunStateChanged: ((AgentTabSession) -> Void)?
     package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
@@ -770,7 +776,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     /// Persisted logical-root to worktree bindings for this Agent session.
-    package var worktreeBindings: [AgentSessionWorktreeBinding] = []
+    package var worktreeBindings: [AgentSessionWorktreeBinding] = [] {
+        willSet { if newValue != worktreeBindings { withdrawStartupCatalog() } }
+    }
+
     /// Persisted resumable worktree-merge operations for this Agent session.
     package var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation] = []
     /// Permission profile for the current session. Set to `.mcpSafeDefaults`
@@ -1243,6 +1252,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         didSet {
             // Usage recorded under another provider must never be reported as this provider's load.
             if selectedAgent != oldValue {
+                withdrawStartupCatalog()
                 withdrawDirectSends()
                 selectedClaudeEffortRaw = nil
                 // The cap came from the previous provider's process; the next process reports its own.
@@ -1855,6 +1865,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         codexTurnState.onMonitorObservationInputsChanged = { [weak self] in
             self?.noteMonitorObservationInputsChanged()
         }
+        runLifecycle.onIdentityChange = { [weak self] in self?.withdrawStartupCatalog() }
         // The lifecycle facade owns terminal-commit phase state, so bridge it into the explicit
         // oversight change channel from that authority.
         runLifecycle.onTerminalCommitPhaseChange = { [weak self] in

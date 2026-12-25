@@ -670,6 +670,7 @@ final class AgentSessionHostWorkspaceActivation {
     /// request releases resources still captured by another originating request.
     func release() async {
         guard !isReleased else { return }
+        hostBinding?.scope?.executableHost?.route.runRouteBindings.withdrawStartupCatalog()
         isReleased = true
         let lease = workspaceLease
         let gitRetentions = advertisedGitRootRetentions

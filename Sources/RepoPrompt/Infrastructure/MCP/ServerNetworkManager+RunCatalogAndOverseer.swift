@@ -286,7 +286,7 @@ extension ServerNetworkManager {
         return proof
     }
 
-    func resolvedRouteToolSupport(forConnection connectionID: UUID, windowID: Int?) async -> MCPRouteToolSupport {
+    func resolvedRouteToolSupport(forConnection connectionID: UUID, windowID: Int?, startup: MCPStartupCatalog? = nil) async -> MCPRouteToolSupport {
         let runState = runIDByConnectionID[connectionID].flatMap { runPolicyStateByRunID[$0] }
         let effectiveWindowID: Int?
         if let runWindowID = runState?.windowID {
@@ -296,6 +296,9 @@ extension ServerNetworkManager {
             effectiveWindowID = windowID
         }
         guard let effectiveWindowID else { return .unrestricted }
+        if let startup {
+            return await startup.resolvedRouteToolSupport(forConnection: connectionID, windowID: effectiveWindowID, in: self)
+        }
         let host = domainHost
         let origin = runState?.cleanupReceipt?.routeOwner
         let runtime = AppDomainRuntimeComposition.shared.runtime
@@ -316,21 +319,19 @@ extension ServerNetworkManager {
     /// discovery, persistence, provider lookup, or session census is performed here.
     func expectedSessionLinkCatalogSurface(
         connectionID: UUID,
-        snapshot: LiveSessionLinkGrantSnapshot?
+        snapshot: LiveSessionLinkGrantSnapshot?,
+        startup: MCPStartupCatalog? = nil
     ) async -> Data? {
         guard let snapshot, let windowID = runPolicyStateByRunID[snapshot.routeToken.runID]?.windowID else { return nil }
         let policy = effectivePolicyState(for: connectionID)
-        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
+        let disabled = startup?.disabled ?? ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
-            restricted: policy.restricted,
-            additional: policy.additional.union(snapshot.additionalGrants),
-            taskLabelKind: policy.taskLabelKind,
-            allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
+            restricted: policy.restricted, additional: policy.additional.union(snapshot.additionalGrants),
+            taskLabelKind: policy.taskLabelKind, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
             hasExactAgentSessionLinkGrant: snapshot.hasAnyActiveLink,
-            canBecomeOverseer: snapshot.canListBecomeOverseer,
-            hasActivatedOverseer: snapshot.hasActivatedOverseer
+            canBecomeOverseer: snapshot.canListBecomeOverseer, hasActivatedOverseer: snapshot.hasActivatedOverseer
         )
-        let routeSupport = await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID)
+        let routeSupport = await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID, startup: startup)
         let catalog = await domainHost.advertisedCatalog(.init(
             isGloballyEnabled: isEnabledState,
             disabledToolNames: disabled,
@@ -393,16 +394,12 @@ extension ServerNetworkManager {
 
     @discardableResult
     func completeRunCatalogObservation(
-        connectionID: UUID,
-        incarnation capturedIncarnation: MCPRunCatalogSocketIncarnation? = nil,
-        initialRouteToken: AgentSessionLinkRunCatalogRouteToken?,
-        returnedSessionLinkPresence: Bool,
-        returnedSurface: Data? = nil,
-        returnedCatalog: [String: [MCP.Tool]]? = nil,
-        offerInputs: MCPRunCatalogOfferInputs? = nil,
-        offerExpiresAt: Date? = nil,
-        catalogStartWatermark: UInt64? = nil,
-        catalogStartProjectionRevision: UInt64? = nil
+        connectionID: UUID, incarnation capturedIncarnation: MCPRunCatalogSocketIncarnation? = nil,
+        initialRouteToken: AgentSessionLinkRunCatalogRouteToken?, returnedSessionLinkPresence: Bool,
+        returnedSurface: Data? = nil, returnedCatalog: [String: [MCP.Tool]]? = nil,
+        offerInputs: MCPRunCatalogOfferInputs? = nil, offerExpiresAt: Date? = nil, firstList: Bool = false,
+        catalogStartWatermark: UInt64? = nil, catalogStartProjectionRevision: UInt64? = nil,
+        startup: MCPStartupCatalog? = nil
     ) async -> RunCatalogListCompletion {
         guard let incarnation = capturedIncarnation ?? runCatalogSocketIncarnation(for: connectionID),
               runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
@@ -416,18 +413,20 @@ extension ServerNetworkManager {
         }
 
         let initialRevision = runCatalogObservationByRunID[runID]?.projectionRevision ?? 0
-        // Advertisement crossed other owners above. This fresh read is intentional: reusing its
-        // initial role sample could qualify a catalog after revocation, rebind or activation change.
-        let finalSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
+        // Reread the link authority and requalify the host inputs. A revocation, rebind or
+        // activation change must not qualify an earlier sample.
+        let finalSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID, startup: startup)
+        let computedSurface = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: finalSnapshot, startup: startup)
+        #if DEBUG
+            await debugAfterExpectedCatalogSurfaceForTesting?()
+        #endif
+        // Check authority after shaping: MainActor publication can lag an unlink even
+        // when the oversight surface fingerprint is unchanged.
         let currentOfferInputs: MCPRunCatalogOfferInputs? = if let route = finalSnapshot?.routeToken {
             await runCatalogOfferInputs(route: route)
         } else {
             nil
         }
-        let computedSurface = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: finalSnapshot)
-        #if DEBUG
-            await debugAfterExpectedCatalogSurfaceForTesting?()
-        #endif
         guard runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
         guard runIDByConnectionID[connectionID] == runID else {
             return .init(needsRelist: false, requiresRetry: !synthetic)
@@ -479,6 +478,14 @@ extension ServerNetworkManager {
         let liveCatalogPresence = liveAnyLinkPresence == true || finalSnapshot?.hasActivatedOverseer == true
         let membershipAgrees = returnedSurface.map { $0 == expectedSurface }
             ?? (liveCatalogPresence == returnedSessionLinkPresence)
+        if firstList {
+            let current = MCPStartupCatalog.firstListIsCurrent(
+                catalogIsCurrent: catalogIsCurrent, membershipAgrees: membershipAgrees,
+                returnedSurface: returnedSurface, computedSurface: computedSurface,
+                offerInputs: offerInputs, currentOfferInputs: currentOfferInputs
+            )
+            guard current else { return .init(needsRelist: false, requiresRetry: true) }
+        }
         // The currently authoritative successor may replace a preserved unready predecessor.
         // A late predecessor completion still fails `routeIsCurrent` and cannot overwrite a
         // successor observation it does not own.
@@ -528,8 +535,8 @@ extension ServerNetworkManager {
             let repairPolicy = runPolicyStateByRunID[runID]?.admissionRevision
             let repairAdvertisement = Self.catalogAdvertisementRevision
             let repairEnabled = isEnabledState
-            let freshSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
-            let freshExpected = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: freshSnapshot)
+            let freshSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID, startup: startup)
+            let freshExpected = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: freshSnapshot, startup: startup)
             if let freshExpected, freshExpected != actual, freshSnapshot?.routeToken == initialRouteToken,
                runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
                isCurrentCatalogRouteToken(initialRouteToken), runCatalogCausalWatermarkByRunID[runID] == repairWatermark,
@@ -1216,6 +1223,9 @@ extension ServerNetworkManager {
     /// 6. If multi-window mode is not effectively active → bind to first MCP-enabled window
     /// 7. Otherwise → nil (multi-window ambiguous, caller should fail closed or prompt selection)
     func ensureWindowBindingIfUnambiguous(connectionID: UUID, reason: String) async -> Int? {
+        // An admitted run already owns its mapping. Persisted affinity cannot override it.
+        if let route = cachedModelRunRoute(connectionID: connectionID) { return route.windowID }
+
         // Resolve persisted stable affinity before considering any inferred binding.
         // A live-run affinity is checked separately below and remains its own authority.
         let persistedResolution = await persistedRoutingResolution(for: connectionID)
@@ -1439,8 +1449,8 @@ extension ServerNetworkManager {
                       let runID = Self.validatedLiveRunID(
                           candidateRunID: candidateRunID,
                           connectionID: connectionID,
-                          connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID,
-                          connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID
+                          connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID.snapshot,
+                          connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID.snapshot
                       ),
                       owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
                 else {

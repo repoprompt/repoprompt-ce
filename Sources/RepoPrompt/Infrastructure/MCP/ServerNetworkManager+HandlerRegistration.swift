@@ -274,6 +274,7 @@ extension ServerNetworkManager {
     }
 
     private struct CompletedCatalogList {
+        let startup: MCPStartupCatalog?
         let result: ListTools.Result
         let completion: RunCatalogListCompletion
         let hydrated: Bool
@@ -391,6 +392,7 @@ extension ServerNetworkManager {
         }
         func responseIsCurrent() -> Bool {
             resampleIsCurrent() && runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
+                && (completed.startup.map { MCPStartupCatalog.current(for: incarnation, in: self) === $0 } ?? true)
                 && Self.catalogAdvertisementRevision == completed.advertisementRevision
                 && (completed.offerExpiresAt.map { Date() < $0 } ?? true)
                 && (completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute))
@@ -436,6 +438,9 @@ extension ServerNetworkManager {
         }
         if let route = completed.shapingRoute {
             runCatalogListSuccessByConnectionID[incarnation.connectionID] = .init(socket: incarnation, runID: route.runID)
+            if let startup = completed.startup {
+                runPolicyStateByRunID[route.runID]?.cleanupReceipt?.routeOwner?.runRouteBindings.withdraw(startup)
+            }
         }
         return completed.result
     }
@@ -452,15 +457,15 @@ extension ServerNetworkManager {
         connectionLog("Handling ListTools request for \(connectionID)")
         let clientIdentifier = clientIdentifier(forConnection: connectionID)
 
-        // Safety net: ensure tool catalog is ready before returning list.
-        // The primary readiness wait happens during handshake, but this catches edge cases.
+        // Handshake warmup is opportunistic; always prove readiness for this response.
         // Use ensureWindowBindingIfUnambiguous to treat nil as single-window fallback,
         // preventing failures for clients that call tools/list before explicit window selection.
         let windowID = await ensureWindowBindingIfUnambiguous(connectionID: connectionID, reason: "tools/list")
         guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let timeout = readinessDeadline.map { ContinuousClock.now.duration(to: $0) / Duration.seconds(1) } ?? Self.listReadinessTimeout
         guard timeout > 0 else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        let isReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: windowID, timeout: timeout)
+        let startup = MCPStartupCatalog.current(for: incarnation, in: self)
+        let isReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: windowID, timeout: timeout, startup: startup)
         if readinessDeadline != nil { try Task.checkCancellation() }
         guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         guard isReady, readinessDeadline.map({ ContinuousClock.now < $0 }) ?? true else {
@@ -488,13 +493,16 @@ extension ServerNetworkManager {
         func listOwnerIsCurrent() -> Bool {
             runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[connectionID] == offerRunID
         }
-        let resolvedOfferRoute: AgentSessionLinkRunCatalogRouteToken? = if let offerRunID {
+        let resolvedOfferRoute: AgentSessionLinkRunCatalogRouteToken? = if let startup {
+            startup.route
+        } else if let offerRunID {
             await authoritativeRunCatalogRouteToken(for: offerRunID)
         } else {
             nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         // Earlier readiness and hydration hops completed before we sampled the catalog.
+        let firstList = offerRunID.map { runCatalogListSuccessByConnectionID[connectionID] != .init(socket: incarnation, runID: $0) } ?? false
         let catalogStartWatermark = offerRunID.map { currentOrInitializeRunCatalogCausalWatermark(for: $0) }
         let catalogStartProjectionRevision = offerRunID.map { runCatalogObservationByRunID[$0]?.projectionRevision ?? 0 }
         #if DEBUG
@@ -514,11 +522,11 @@ extension ServerNetworkManager {
             nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
-        let scopeExpiry: Date? = if let offerRoute {
-            await MainActor.run {
-                Self.runCatalogScopeOfferExpiry(grantedTo: offerRoute.observerEndpoint.sessionID)
-            }
+        let disabled = startup?.disabled ?? ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
+        let scopeExpiry: Date? = if let startup {
+            startup.scopeExpiry
+        } else if let offerRoute {
+            await MainActor.run { Self.runCatalogScopeOfferExpiry(grantedTo: offerRoute.observerEndpoint.sessionID) }
         } else {
             nil
         }
@@ -531,31 +539,27 @@ extension ServerNetworkManager {
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let offerExpiresAt = [scopeExpiry, linkExpiry].compactMap(\.self).min()
         // Sample expiry and revision barriers before any grant/role facts used for shaping.
-        let sessionLinkGrantSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
+        let sessionLinkGrantSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID, startup: startup)
         guard listOwnerIsCurrent(), resolvedOfferRoute == nil || sessionLinkGrantSnapshot?.routeToken == resolvedOfferRoute else {
             throw catalogSampleRejected("grant_snapshot", incarnation: incarnation, runID: offerRunID)
         }
         let policy = effectivePolicyState(for: connectionID)
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
-            restricted: policy.restricted,
-            additional: policy.additional.union(
-                sessionLinkGrantSnapshot?.additionalGrants ?? []
-            ),
-            taskLabelKind: policy.taskLabelKind,
-            allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
+            restricted: policy.restricted, additional: policy.additional.union(sessionLinkGrantSnapshot?.additionalGrants ?? []),
+            taskLabelKind: policy.taskLabelKind, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
             hasExactAgentSessionLinkGrant: sessionLinkGrantSnapshot?.hasAnyActiveLink == true,
             canBecomeOverseer: sessionLinkGrantSnapshot?.canListBecomeOverseer == true,
             hasActivatedOverseer: sessionLinkGrantSnapshot?.hasActivatedOverseer == true
         )
         // The domain host owns canonical filtering; this app shell retains only
         // purpose-specific schema/description and client annotation projection.
-        let routeSupport = await resolvedRouteToolSupport(forConnection: connectionID, windowID: presentationWindowByConnection[connectionID] ?? windowID)
+        let routeSupport = await resolvedRouteToolSupport(
+            forConnection: connectionID, windowID: presentationWindowByConnection[connectionID] ?? windowID, startup: startup
+        )
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let advertisement = await domainHost.advertisedCatalog(
             MCPDomainCatalogAdvertisementRequest(
-                isGloballyEnabled: isEnabledState,
-                disabledToolNames: disabled,
-                policy: domainPolicy,
+                isGloballyEnabled: isEnabledState, disabledToolNames: disabled, policy: domainPolicy,
                 agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport,
                 hasActiveAgentRoute: isCurrentCatalogRouteToken(sessionLinkGrantSnapshot?.routeToken)
             )
@@ -575,29 +579,15 @@ extension ServerNetworkManager {
         tools.reserveCapacity(advertisement.definitions.count)
         for definition in advertisement.definitions {
             let schemaValue = try await cachedSchema(
-                for: definition.name,
-                schema: definition.inputSchema,
-                purpose: policy.purpose,
+                for: definition.name, schema: definition.inputSchema, purpose: policy.purpose,
                 agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport
             )
             guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-            let description = advertisedToolDescription(
-                for: definition.name,
-                baseDescription: definition.description,
-                purpose: policy.purpose
-            )
-
-            tools.append(
-                .init(
-                    name: definition.name,
-                    description: description,
-                    inputSchema: schemaValue,
-                    annotations: CodexMCPToolAnnotationProjection.project(
-                        definition.annotations.mcpAnnotations,
-                        clientIdentifier: clientIdentifier
-                    )
-                )
-            )
+            let description = advertisedToolDescription(for: definition.name, baseDescription: definition.description, purpose: policy.purpose)
+            tools.append(.init(
+                name: definition.name, description: description, inputSchema: schemaValue,
+                annotations: CodexMCPToolAnnotationProjection.project(definition.annotations.mcpAnnotations, clientIdentifier: clientIdentifier)
+            ))
         }
 
         #if DEBUG
@@ -616,18 +606,20 @@ extension ServerNetworkManager {
         let returnedSessionLinkPresence = tools.contains { $0.name == MCPWindowToolName.agentSessionLink }
         let qualifiedOfferExpiry = offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil
         let completion = try await completeRunCatalogObservation(
-            connectionID: connectionID,
-            incarnation: incarnation,
+            connectionID: connectionID, incarnation: incarnation,
             initialRouteToken: sessionLinkGrantSnapshot?.routeToken,
             returnedSessionLinkPresence: returnedSessionLinkPresence,
             returnedSurface: AgentSessionLinkCatalogSurface.fingerprint(tools),
             returnedCatalog: Dictionary(grouping: tools, by: \.name),
             // Capture barriers and deadlines must belong to the exact route used for shaping.
             offerInputs: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerInputs : nil,
-            offerExpiresAt: qualifiedOfferExpiry,
+            offerExpiresAt: qualifiedOfferExpiry, firstList: firstList,
             catalogStartWatermark: catalogStartWatermark,
-            catalogStartProjectionRevision: catalogStartProjectionRevision
+            catalogStartProjectionRevision: catalogStartProjectionRevision, startup: startup
         )
+        if let startup, await !(startup.hasActiveCatalog()) {
+            throw catalogSampleRejected("startup_registration", incarnation: incarnation, runID: offerRunID)
+        }
         #if DEBUG
             if completion.commitList != nil, let beforeCommit = debugBeforeCatalogResponseCommitForTesting {
                 debugBeforeCatalogResponseCommitForTesting = nil
@@ -636,13 +628,9 @@ extension ServerNetworkManager {
         #endif
         connectionLog("Returning \(tools.count) available tools for \(connectionID)")
         return CompletedCatalogList(
-            result: ListTools.Result(tools: tools),
-            completion: completion,
-            hydrated: hydrated,
-            runID: offerRunID,
-            shapingRoute: sessionLinkGrantSnapshot?.routeToken,
-            advertisementRevision: advertisementRevision,
-            offerExpiresAt: qualifiedOfferExpiry
+            startup: startup, result: ListTools.Result(tools: tools), completion: completion,
+            hydrated: hydrated, runID: offerRunID, shapingRoute: sessionLinkGrantSnapshot?.routeToken,
+            advertisementRevision: advertisementRevision, offerExpiresAt: qualifiedOfferExpiry
         )
     }
 
