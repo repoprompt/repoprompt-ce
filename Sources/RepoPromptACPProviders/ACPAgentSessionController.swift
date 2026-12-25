@@ -459,7 +459,7 @@ package actor ACPAgentSessionController {
         return claim
     }
 
-    package enum ToolInventory: Equatable, Sendable {
+    package enum ToolInventory: Equatable {
         case empty, open, uncertain
     }
 
