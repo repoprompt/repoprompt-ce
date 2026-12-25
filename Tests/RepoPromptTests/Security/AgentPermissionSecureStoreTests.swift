@@ -502,6 +502,122 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testProviderPermissionSummariesReadSecureStoreOffMainThread() async throws {
+        let secureStrings = FakeSecurePlainStringStore()
+        secureStrings.plainValues[AgentPermissionSecureDomain.claude.storageKey] = try encode(
+            SecureClaudePermissionDocument(permissionModeRaw: ClaudeAgentToolPreferences.PermissionLevel.fullAccess.permissionMode)
+        )
+        secureStrings.beforePlainRead = { _ in XCTAssertFalse(Thread.isMainThread) }
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: secureStrings))
+
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
+        XCTAssertTrue(secureStrings.plainGetAccessModes.isEmpty)
+
+        await viewModel.refreshSummaries(availability: .none)
+
+        XCTAssertEqual(viewModel.cachedSummaries(availability: .none)?.map(\.providerID), AgentProviderBindingID.allCases)
+        XCTAssertEqual(secureStrings.plainGetAccessModes.count, AgentProviderBindingID.allCases.count)
+        XCTAssertEqual(
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .claude }?.warnings,
+            ["Permission mode is Full Access — tools run without approval."]
+        )
+    }
+
+    @MainActor
+    func testSupersededProviderSummaryRefreshNeverReplacesNewestAvailability() async throws {
+        let secureStrings = FakeSecurePlainStringStore()
+        let store = makeStore(secureStrings: secureStrings)
+        let viewModel = try makeProviderSettings(store: store)
+        func codexIsAvailable() -> Bool? {
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .codex }?.isAvailable
+        }
+        await viewModel.refreshSummaries(availability: .none)
+        XCTAssertEqual(codexIsAvailable(), false)
+
+        let entered = expectation(description: "Superseded secure read entered")
+        let unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+        secureStrings.beforePlainRead = { account in
+            guard account == .agentPermissionCodexDocument else { return }
+            entered.fulfill()
+            XCTAssertEqual(unblock.wait(timeout: .now() + 5), .success)
+        }
+        store.clearCachedDocuments()
+        let superseded = Task {
+            await viewModel.refreshSummaries(availability: .init(codexAvailable: true))
+            return codexIsAvailable()
+        }
+        await fulfillment(of: [entered], timeout: 3)
+
+        // Availability returns to its original value while the other load is still blocked.
+        // This main-actor task cannot run until the newest refresh has been requested.
+        Task { unblock.signal() }
+        await viewModel.refreshSummaries(availability: .none)
+
+        let publishedBySuperseded = await superseded.value
+        XCTAssertEqual(publishedBySuperseded, false)
+        XCTAssertEqual(codexIsAvailable(), false)
+    }
+
+    @MainActor
+    func testProviderSummariesHideDisconnectedControlsAndInvalidatedPermissionsBeforeReload() async throws {
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: FakeSecurePlainStringStore()))
+        let connected = AgentModelCatalog.AvailabilityContext(codexAvailable: true)
+        await viewModel.refreshSummaries(availability: connected)
+        let loaded = try XCTUnwrap(viewModel.cachedSummaries(availability: connected))
+        XCTAssertEqual(loaded.first { $0.providerID == .codex }?.isAvailable, true)
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
+
+        viewModel.setPermissionLevel(.claude(.fullAccess))
+        XCTAssertNil(viewModel.cachedSummaries(availability: connected))
+        await viewModel.refreshSummaries(availability: .none)
+        let current = try XCTUnwrap(viewModel.cachedSummaries(availability: .none))
+        XCTAssertEqual(current.first { $0.providerID == .codex }?.isAvailable, false)
+        XCTAssertEqual(current.first { $0.providerID == .claude }?.warnings, ["Permission mode is Full Access — tools run without approval."])
+    }
+
+    @MainActor
+    func testCancelledProviderSummaryReadCannotPublishAfterLeavingSettings() async throws {
+        let secureStrings = FakeSecurePlainStringStore()
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: secureStrings))
+        let entered = expectation(description: "Permission read entered")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        secureStrings.beforePlainRead = { account in
+            guard account == .agentPermissionCodexDocument else { return }
+            entered.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let load = Task { await viewModel.refreshSummaries(availability: .none) }
+        await fulfillment(of: [entered], timeout: 3)
+        load.cancel()
+        release.signal()
+        await load.value
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
+
+        await viewModel.refreshSummaries(availability: .none)
+        XCTAssertNotNil(viewModel.cachedSummaries(availability: .none))
+    }
+
+    @MainActor
+    func testProviderSummaryRefreshPicksUpDefaultsChangedWithoutRevisionBump() async throws {
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: FakeSecurePlainStringStore()))
+        func codexSearch() -> String? {
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .codex }?.search
+        }
+        await viewModel.refreshSummaries(availability: .none)
+        XCTAssertEqual(codexSearch(), "Web search allowed")
+        let key = viewModel.summariesKey(availability: .none)
+
+        // The composer edits this preference without notifying the settings view model.
+        CodexAgentToolPreferences.setSearchToolEnabled(false, defaults: viewModel.defaults)
+        XCTAssertEqual(viewModel.summariesKey(availability: .none), key)
+        await viewModel.refreshSummaries(availability: .none)
+
+        XCTAssertEqual(codexSearch(), "Web search disabled")
+    }
+
+    @MainActor
     func testCodexStartupConfigAwaitsAuthoritativeReadAndFailsClosedOnDenial() async {
         let secureStrings = FakeSecurePlainStringStore(plainGetError: KeychainService.KeychainError.interactionNotAllowed)
         let entered = expectation(description: "Codex secure read entered")
@@ -613,6 +729,18 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
             secureStrings: secureStrings,
             notificationCenter: notificationCenter,
             now: { Date(timeIntervalSince1970: 1234) }
+        )
+    }
+
+    @MainActor
+    private func makeProviderSettings(store: AgentPermissionSecureStore) throws -> AgentProviderPermissionsSettingsViewModel {
+        let suiteName = "AgentPermissionSecureStoreTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        return AgentProviderPermissionsSettingsViewModel(
+            defaults: defaults,
+            securePermissions: store,
+            notificationCenter: NotificationCenter()
         )
     }
 
