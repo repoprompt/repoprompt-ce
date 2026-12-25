@@ -667,6 +667,9 @@ extension CodexAgentModeCoordinator {
         // here while running, but must keep the current controller until a new turn starts.
         let reconnectForWindow = session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults)
             && (startingNewTurn || preserveFallbackQueueForReconnect || isQuiescentForControllerReplacement(session))
+        // A new send may already have published .running. The response to an
+        // outstanding approval or input request still belongs to this controller.
+        if reconnectForWindow, hasPendingCodexInteraction(for: session) { return }
         if session.codexNeedsReconnect || reconnectAfterCompaction || reconnectForWindow,
            let activeController = session.codexController,
            activeController.hasActiveThread || reconnectForWindow
@@ -1532,11 +1535,11 @@ extension CodexAgentModeCoordinator {
                     && session.runID == runID && session.activeRunAttemptID == runAttemptIDAtEntry
                     && session.codexControllerGeneration == failedGeneration
             }
-            func mayRecoverHandover() -> Bool {
-                guard let handoverStartup else { return true }
-                return ownsFailedStart() && handoverStartup.isCurrent()
+            func mayRecoverStart() -> Bool {
+                // Even without a handover, a refresh can outlive its controller.
+                ownsFailedStart() && handoverStartup?.isCurrent() != false
             }
-            guard mayRecoverHandover() else {
+            guard mayRecoverStart() else {
                 handoverStartup?.failed = true
                 return
             }
@@ -1549,7 +1552,7 @@ extension CodexAgentModeCoordinator {
                 presentationRuntime.requestUIRefresh(for: session, urgent: true)
                 let recovery = await authRecovery.refreshManagedAccount()
                 // Refresh can outlive the writer or controller that requested it.
-                guard mayRecoverHandover() else {
+                guard mayRecoverStart() else {
                     handoverStartup?.failed = true
                     return
                 }
@@ -1625,7 +1628,7 @@ extension CodexAgentModeCoordinator {
                 }
             }
             handoverStartup?.failed = true
-            guard mayRecoverHandover() else { return }
+            guard mayRecoverStart() else { return }
             let freshStartFallbackFailure = effectiveError as? CodexFreshStartFallbackFailure
             if let freshStartFallbackFailure {
                 effectiveError = freshStartFallbackFailure.underlyingError
@@ -1682,7 +1685,7 @@ extension CodexAgentModeCoordinator {
                    case let CodexAppServerClient.ClientError.requestFailed(failure) = startupError,
                    failure.method == "thread/start", failure.code != nil, !CodexAppServerClient.isTimeoutError(startupError)
                 {
-                    guard mayRecoverHandover() else { return }
+                    guard mayRecoverStart() else { return }
                     await handoverStartup.reject(failureMessage)
                     guard ownsFailedStart(), providerLaunchInput?.isCurrent(for: session) != false else { return }
                 }

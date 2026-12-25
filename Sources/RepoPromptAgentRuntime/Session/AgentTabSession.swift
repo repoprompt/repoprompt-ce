@@ -1617,6 +1617,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     package var codexWindowResumeCandidateThreadID: String? {
+        // A prior change may already have retired the live controller. A second
+        // edit or a cold restore must not discard its mandatory resume.
+        if let required = matchingCodexWindowResumeThreadID(codexWindowResumeThreadID) { return required }
         guard let threadID = codexConversationID,
               !threadID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               (codexControllerHandle as? any CodexSessionControlling)?.hasActiveThread == true || hasResumeEligibleCodexHistory
@@ -1653,7 +1656,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package func prepareCodexWindowChange(defaults: UserDefaults) -> Bool {
         guard codexControllerHandle == nil || codexContextWindowRequiresReconnect(defaults: defaults) else {
-            codexWindowResumeThreadID = nil
+            if (codexControllerHandle as? any CodexSessionControlling)?.hasActiveThread == true {
+                codexWindowResumeThreadID = nil
+            }
             return false
         }
         codexWindowResumeThreadID = codexWindowResumeCandidateThreadID

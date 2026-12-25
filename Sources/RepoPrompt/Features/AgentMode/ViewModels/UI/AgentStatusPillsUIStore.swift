@@ -57,8 +57,13 @@ struct AgentKeepAlivePillProps: Equatable {
 struct AgentCodexWindowProps: Equatable {
     let sessionIdentity: ObjectIdentifier
     let binding: AgentPersistentSessionBindingIdentity?
-    let selection: CodexContextWindowPreferences.Selection?
+    private let selectionRaw: String?
+    private let threadID: String?
     let isBusy: Bool
+
+    var selection: CodexContextWindowPreferences.Selection? {
+        selectionRaw.flatMap(CodexContextWindowPreferences.Selection.init(rawValue:))
+    }
 
     @MainActor
     init?(_ session: AgentTabSession) {
@@ -66,7 +71,8 @@ struct AgentCodexWindowProps: Equatable {
               session.operationAdmissionFailureMessage == nil else { return nil }
         sessionIdentity = ObjectIdentifier(session)
         binding = session.persistentSessionBindingIdentity
-        selection = session.codexContextWindowSelection
+        selectionRaw = session.codexContextWindowSelectionRaw
+        threadID = session.codexConversationID
         isBusy = session.runState.isActive
     }
 }
