@@ -2236,12 +2236,12 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         )
     }
 
-    func testOracleConversationHistoryLogPreservesFullMessagesAcrossBoundariesAndUnicode() throws {
-        func sizedMessage(length: Int, tail: String, fill: Character = "a") -> String {
-            precondition(length >= tail.count)
-            return String(repeating: fill, count: length - tail.count) + tail
-        }
+    private func sizedMessage(length: Int, tail: String, fill: Character = "a") -> String {
+        precondition(length >= tail.count)
+        return String(repeating: fill, count: length - tail.count) + tail
+    }
 
+    func testOracleConversationHistoryLogPreservesFullMessagesAcrossBoundariesAndUnicode() throws {
         let tabID = UUID()
         let sessionID = UUID()
         let runID = UUID()
@@ -2296,7 +2296,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         // Explicit include_user preserves full trimmed user text past 8,000 characters.
         let withUser = OracleConversationHistory.log(chat, args: ["include_user": .bool(true), "limit": .int(6)], tabID: tabID)
         let withUserRows = try XCTUnwrap(withUser["messages"]?.arrayValue)
-        XCTAssertEqual(withUserRows.count, 6)
+        guard withUserRows.count == 6 else { return XCTFail("Expected 6 messages including the user, received \(withUserRows.count)") }
         XCTAssertEqual(withUserRows[0].objectValue?["role"], .string("user"))
         XCTAssertEqual(withUserRows[0].objectValue?["text"], .string(longUser))
         XCTAssertEqual(withUserRows[3].objectValue?["text"], .string(len8001))
@@ -2345,12 +2345,6 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
     }
 
     func testBackgroundGroupCollectPreservesUntruncatedLiveSiblingsPartialsAndTerminalReload() async throws {
-        func sized(_ length: Int, tail: String, fill: Character = "b") -> String {
-            precondition(length >= tail.count)
-            return String(repeating: fill, count: length - tail.count) + tail
-        }
-
-        // Part 1: Real 3-lane live background group through MCPPhysicalOracleToolService.
         let fixture = try await AgentRunMCPControlledSessionContext.make(
             workspaceNamePrefix: "Untruncated Background Oracle",
             workspaceSwitchReason: "untruncated background fixture",
@@ -2365,10 +2359,8 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let settings = GlobalSettingsStore.shared
         let priorAdditional = settings.additionalOracleModelRaws()
         try settings.setAdditionalOracleModelRaws([AIModel.gpt54.rawValue, AIModel.gpt54Nano.rawValue], commit: false)
-        defer {
-            try? settings.setAdditionalOracleModelRaws(priorAdditional, commit: false)
-            window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil)
-        }
+        addTeardownBlock { @MainActor in try settings.setAdditionalOracleModelRaws(priorAdditional, commit: false) }
+        defer { window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil) }
         window.apiSettingsViewModel.openAIApiKey = "test-key"
         window.apiSettingsViewModel.isOpenAIKeyValid = true
 
@@ -2455,14 +2447,26 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
 
         let owner = try XCTUnwrap(session.oracleBackgroundOwner)
         let live = try XCTUnwrap(registry.snapshot(for: owner).invocations.first { $0.phase.isLive })
+        let store = AppDomainRuntimeComposition.shared.oracleConversationStore
+        let canonicalOwner = try OracleViewModel.oracleGroupOwner(workspaceID: workspaceID, tabID: session.tabID)
+        let groupID = try XCTUnwrap(live.reference.groupID)
+        addTeardownBlock { @MainActor in
+            if registry.snapshot(for: owner).epoch != nil {
+                await registry.close(owner).value
+                try registry.remove(owner)
+            }
+            if let saved = try await store.load(groupID: groupID, owner: canonicalOwner) {
+                try await store.delete(groupID: groupID, owner: canonicalOwner, expectedRevision: saved.revision)
+            }
+        }
         let handle: [String: Value] = try [
             "oracle_group_id": XCTUnwrap(receipt.objectValue?["oracle_group_id"]),
             "oracle_turn_id": XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
         ]
 
         let lane0Text = String(repeating: "👨‍👩‍👧‍👦e\u{0301}", count: 4050) + "-lane0-tail-past-8000"
-        let lane1Text = sized(8001, tail: "-lane1-tail-8001", fill: "c")
-        let lane2Partial = sized(8050, tail: "-lane2-cancelled-partial-tail", fill: "p")
+        let lane1Text = sizedMessage(length: 8001, tail: "-lane1-tail-8001", fill: "c")
+        let lane2Partial = sizedMessage(length: 8050, tail: "-lane2-cancelled-partial-tail", fill: "p")
         let lane2Query = try XCTUnwrap(live.queries[2])
         let lane2ProgressObserved = expectation(description: "lane 2 partial observed before cancellation")
         var observedLane2Progress = false
@@ -2498,7 +2502,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let liveCollect = try await collect(handle)
         XCTAssertEqual(liveCollect.objectValue?["status"], .string("running"))
         let liveLanes = try XCTUnwrap(liveCollect.objectValue?["lanes"]?.arrayValue)
-        XCTAssertEqual(liveLanes.count, 3)
+        guard liveLanes.count == 3 else { return XCTFail("Expected 3 live lanes, received \(liveLanes.count)") }
 
         XCTAssertEqual(liveLanes[0].objectValue?["status"], .string("completed"))
         XCTAssertEqual(liveLanes[0].objectValue?["answer_ready"], .bool(true))
@@ -2557,14 +2561,16 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             args: handle.merging(["op": .string("cancel")]) { _, new in new },
             invocationContext: invocation()
         )
-        XCTAssertEqual(cancelled.objectValue?["status"], .string("cancelling"))
-        try await registry.join(owner: owner, reference: live.reference)
+        guard cancelled.objectValue?["status"] == .string("cancelling") else { return XCTFail("Expected the third lane to start cancelling") }
         await fulfillment(of: [thirdCancelled], timeout: 3)
+        // If cancellation times out, release the controlled stream before joining its worker.
+        streams[.gpt54Nano]?.finish()
+        try await registry.join(owner: owner, reference: live.reference)
 
         let terminal = try await collect(handle)
         XCTAssertEqual(terminal.objectValue?["response"], .string(lane0Text))
         let terminalResults = try XCTUnwrap(terminal.objectValue?["oracle_results"]?.arrayValue)
-        XCTAssertEqual(terminalResults.count, 3)
+        guard terminalResults.count == 3 else { return XCTFail("Expected 3 terminal results, received \(terminalResults.count)") }
         XCTAssertEqual(terminalResults[0].objectValue?["status"], .string("completed"))
         XCTAssertEqual(terminalResults[0].objectValue?["response"], .string(lane0Text))
         XCTAssertEqual(terminalResults[1].objectValue?["status"], .string("completed"))
@@ -2604,31 +2610,34 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let coldReload = try await collect(handle)
         XCTAssertEqual(coldReload.objectValue?["oracle_results"], terminal.objectValue?["oracle_results"])
         XCTAssertEqual(coldReload.objectValue?["response"], .string(lane0Text))
+    }
 
+    func testLiveCollectPreservesBoundaryAnswersAndLongFailureAndCancellationPartials() async throws {
+        let registry = OracleBackgroundInvocationRegistry.shared
         let store = AppDomainRuntimeComposition.shared.oracleConversationStore
-        let canonicalOwner = try OracleViewModel.oracleGroupOwner(workspaceID: workspaceID, tabID: session.tabID)
-        if let saved = try await store.load(groupID: XCTUnwrap(live.reference.groupID), owner: canonicalOwner) {
-            try await store.delete(groupID: saved.group.id, owner: canonicalOwner, expectedRevision: saved.revision)
-        }
-
-        // Part 2: Direct OracleBackgroundControl live snapshot coverage for exact 7,999 / 8,000 boundaries
-        // and both failure and cancellation partials past 8,000 characters while a sibling is still running.
         let controlOwner = registryOwner()
         let controlRunID = UUID()
         let controlCanonicalOwner = try OracleViewModel.oracleGroupOwner(
             workspaceID: controlOwner.workspaceID,
             tabID: controlOwner.binding.tabID
         )
-        let boundary7999 = sized(7999, tail: "-live-7999", fill: "d")
-        let boundary8000 = sized(8000, tail: "-live-8000", fill: "e")
+        let boundary7999 = sizedMessage(length: 7999, tail: "-live-7999", fill: "d")
+        let boundary8000 = sizedMessage(length: 8000, tail: "-live-8000", fill: "e")
         let failedPartial = String(repeating: "e\u{0301}👨‍👩‍👧‍👦", count: 4050) + "-failed-partial-tail"
-        let cancelledPartial = sized(8060, tail: "-cancelled-partial-tail", fill: "f")
+        let cancelledPartial = sizedMessage(length: 8060, tail: "-cancelled-partial-tail", fill: "f")
         let releaseGate = OracleFoundationGate()
-        defer { releaseGate.release() }
 
         let laneQueryIDs = (0 ..< 5).map { _ in UUID() }
         let queriesRegistered = expectation(description: "all boundary lane queries registered")
         var preparedDoc: OracleGroupDocument?
+        addTeardownBlock { @MainActor in
+            releaseGate.release()
+            await registry.close(controlOwner).value
+            try registry.remove(controlOwner)
+            if let doc = preparedDoc, let loaded = try await store.load(groupID: doc.group.id, owner: controlCanonicalOwner) {
+                try await store.delete(groupID: loaded.group.id, owner: controlCanonicalOwner, expectedRevision: loaded.revision)
+            }
+        }
         let controlRef = try await registry.start(
             owner: controlOwner,
             runID: controlRunID,
@@ -2663,15 +2672,6 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             queriesRegistered.fulfill()
             await releaseGate.wait()
         }
-        addTeardownBlock { @MainActor in
-            releaseGate.release()
-            try? await registry.join(owner: controlOwner, reference: controlRef)
-            await registry.close(controlOwner).value
-            try? registry.remove(controlOwner)
-            if let doc = preparedDoc, let loaded = try? await store.load(groupID: doc.group.id, owner: controlCanonicalOwner) {
-                try? await store.delete(groupID: loaded.group.id, owner: controlCanonicalOwner, expectedRevision: loaded.revision)
-            }
-        }
         await fulfillment(of: [queriesRegistered], timeout: 3)
 
         let controlSnapshots: [UUID: OracleBackgroundControl.QuerySnapshot] = [
@@ -2702,7 +2702,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         )
         XCTAssertEqual(boundaryCollect.objectValue?["status"], .string("running"))
         let boundaryLanes = try XCTUnwrap(boundaryCollect.objectValue?["lanes"]?.arrayValue)
-        XCTAssertEqual(boundaryLanes.count, 5)
+        guard boundaryLanes.count == 5 else { return XCTFail("Expected 5 boundary lanes, received \(boundaryLanes.count)") }
 
         XCTAssertEqual(boundaryLanes[0].objectValue?["status"], .string("completed"))
         XCTAssertEqual(boundaryLanes[0].objectValue?["answer_ready"], .bool(true))
@@ -2761,14 +2761,6 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(boundaryFormatted.contains("-live-8000"))
         XCTAssertTrue(boundaryFormatted.contains("-failed-partial-tail"))
         XCTAssertTrue(boundaryFormatted.contains("-cancelled-partial-tail"))
-
-        releaseGate.release()
-        try await registry.join(owner: controlOwner, reference: controlRef)
-        await registry.close(controlOwner).value
-        try registry.remove(controlOwner)
-        if let loaded = try await store.load(groupID: doc.group.id, owner: controlCanonicalOwner) {
-            try await store.delete(groupID: loaded.group.id, owner: controlCanonicalOwner, expectedRevision: loaded.revision)
-        }
     }
 }
 
