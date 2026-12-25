@@ -331,6 +331,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
+                withdrawStartupCatalog()
                 noteMonitorObservationInputsChanged()
             }
         }

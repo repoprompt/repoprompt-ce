@@ -599,6 +599,17 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
             }
         }
 
+        func testManagedStopWithdrawsStartupInputs() async throws {
+            try await withRestoredAgent(outbound: false) { _, bindings, session, _ in
+                let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
+                let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+                let stopID = UUID()
+                XCTAssertTrue(session.stopState.claimManagedStop(id: stopID, binding: binding))
+                defer { _ = session.stopState.releaseManagedStop(id: stopID, binding: binding) }
+                XCTAssertNil(bindings.startupCatalogs.withLock { $0[sample.socket.connectionID] }, "A stopping session may not list its wake tool from the earlier sample")
+            }
+        }
+
         func testEndingOriginalAttemptWithdrawsStartupInputsBeforeRelist() async throws {
             try await withRestoredAgent(outbound: false) { client, bindings, session, _ in
                 let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })

@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptMCPServer
 
 /// Completed deferred turns normally consume their policy and remove their mapping. Neither
@@ -30,6 +31,11 @@ enum ACPDeferredRouteRecovery {
     struct Probe {
         let droppedRunID: UUID?
         let retirement: ACPAgentSessionController.IdleRetirementClaim?
+    }
+
+    /// The dropped route cannot serve this turn, and its busy process cannot be replaced for it.
+    static func busyRefusal(for agent: AgentProviderKind) -> String {
+        "\(agent.displayName) lost its connection to RepoPrompt's tools and still has work in progress, so it wasn't restarted. Your message wasn't sent. Try again when that work finishes."
     }
 
     static func droppedTransport(runID: UUID) async -> Evidence? {
@@ -79,17 +85,18 @@ enum ACPDeferredRouteRecovery {
 
     /// Recheck the exact process after all probes. This turn has not sent anything;
     /// callers fall through to ordinary replacement with the original resume request once.
+    /// Call only while the session is reusable: a process that ended during the probe has no
+    /// work to protect and takes that ordinary replacement without a commit.
     @MainActor
     static func commitDroppedRouteReplacement(
         runID: UUID,
-        hasReusableSession: Bool,
         session: AgentTabSession,
         runRequest: ACPRunRequest,
         origin: AgentSessionRuntimeStore.Command,
         antigravityHostIsDrained: (UUID) -> Bool,
         retirement: ACPAgentSessionController.IdleRetirementClaim?
     ) -> Bool {
-        guard hasReusableSession, session.runID == runID, session.providerSessionID == runRequest.resumeSessionID,
+        guard session.runID == runID, session.providerSessionID == runRequest.resumeSessionID,
               let route = origin.writer.scope.executableHost?.route, !route.isClosing,
               route.runRouteBindings.connectionID(forRunID: runID) == nil,
               session.pendingACPSteeringInstructions.isEmpty, session.acpSteeringFlushTask == nil,

@@ -411,6 +411,7 @@ package actor ACPAgentSessionController {
             switch state {
             case .failed, .closing, .closed:
                 clearAdvertisedCommands()
+                resetAntigravityToolInventory()
             case .idle, .launching, .initialized, .openingSession, .sessionOpen, .promptRunning:
                 break
             }
@@ -468,6 +469,13 @@ package actor ACPAgentSessionController {
     /// Tool IDs are opaque. Canonically equivalent Unicode spellings can name different calls.
     var antigravityOpenToolIDs: Set<Data> = []
     var antigravityToolInventoryUncertain = false
+
+    /// Native tools run inside this controller's process, so none is open before its first prompt
+    /// or after it can no longer run turns.
+    func resetAntigravityToolInventory() {
+        antigravityOpenToolIDs.removeAll()
+        antigravityToolInventoryUncertain = false
+    }
 
     package var antigravityToolInventory: ToolInventory {
         antigravityToolInventoryUncertain ? .uncertain : antigravityOpenToolIDs.isEmpty ? .empty : .open

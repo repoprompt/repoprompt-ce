@@ -63,7 +63,10 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 XCTAssertNil(duringPrompt, "An acknowledged prompt has not reached terminal settlement yet")
             }
             XCTAssertFalse(priorClaim.commit(), "A new prompt superseded the idle probe")
-            for await _ in stream {}
+            // A completed turn ends at its terminal event; the warm session keeps its stream open.
+            for await event in stream {
+                if case .terminal = event { break }
+            }
 
             let pending = await controller.claimIdleRetirement()
             let claim = try XCTUnwrap(pending)
@@ -145,6 +148,53 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             let whileUncertain = await controller.claimIdleRetirement()
             XCTAssertNil(whileUncertain)
             await controller.shutdown()
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    func testLoadedHistoryAndEndedProcessLeaveNoOpenAntigravityTools() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPLoadedInventory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("provider.py")
+        // The replayed call was interrupted in an earlier process, so no terminal update follows.
+        try #"""
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request.get("method")
+            result = {"agentCapabilities": {"loadSession": True}} if method == "initialize" else {}
+            if method == "session/load":
+                update = {"sessionUpdate": "tool_call", "toolCallId": "interrupted", "status": "in_progress"}
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "restored", "update": update}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let loaded = await controller.antigravityToolInventory
+            XCTAssertEqual(loaded, .empty, "Replayed history cannot be running in this process")
+            let claim = await controller.claimIdleRetirement()
+            XCTAssertNotNil(claim)
+
+            // A call made by this process still counts, and its status is matched like the tool policy's.
+            for (sequence, status) in ["In_Progress", "Completed", "in_progress"].enumerated() {
+                await controller.handleNotification(method: "session/update", params: [
+                    "sessionId": "restored",
+                    "update": ["sessionUpdate": "tool_call", "toolCallId": "live", "status": status]
+                ], inboundSequence: UInt64(100 + sequence))
+                let inventory = await controller.antigravityToolInventory
+                XCTAssertEqual(inventory, status == "Completed" ? .empty : .open, status)
+            }
+            await controller.shutdown()
+            let ended = await controller.antigravityToolInventory
+            XCTAssertEqual(ended, .empty, "No native tool outlives the process that ran it")
         } catch {
             await controller.shutdown()
             throw error

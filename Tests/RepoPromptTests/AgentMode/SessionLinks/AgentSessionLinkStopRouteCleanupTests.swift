@@ -277,9 +277,11 @@ final class ACPDeferredRouteRecoveryTests: XCTestCase {
             }
         )
         var leases: [UUID] = []
+        let startOutcome = AgentRunStartOutcomeRecorder()
         let prepared = await runner.prepareRun(
             tabID: session.tabID, session: session, origin: command, workspace: harness.workspace,
             initialUserMessage: "next", initialMessageForRun: "next", attachments: [], runRequest: request(resumeID),
+            startOutcome: startOutcome,
             makeLease: { id in
                 leases.append(id)
                 return harness.makeLease(runID: id, tabID: session.tabID)
@@ -295,6 +297,10 @@ final class ACPDeferredRouteRecoveryTests: XCTestCase {
             XCTAssertTrue(session.acpController === controller)
             XCTAssertEqual(session.runID, runID)
             XCTAssertTrue(provider.promptedMessages.isEmpty)
+            if scenario == .openTool {
+                XCTAssertEqual(startOutcome.outcome, .startFailed(message: ACPDeferredRouteRecovery.busyRefusal(for: .antigravity)))
+                XCTAssertFalse(session.runState.isActive)
+            }
             return
         case .absent, .wrongPolicy:
             XCTAssertNil(prepared)

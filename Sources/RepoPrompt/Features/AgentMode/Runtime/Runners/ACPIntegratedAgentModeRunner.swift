@@ -212,17 +212,17 @@ final class ACPIntegratedAgentModeRunner {
                 )
                 return nil
             }
-            if let runID = recovery.droppedRunID {
-                let replaced = ACPDeferredRouteRecovery.commitDroppedRouteReplacement(
-                    runID: runID, hasReusableSession: hasReusableSession, session: session, runRequest: runRequest,
-                    origin: origin, antigravityHostIsDrained: antigravityHostIsDrained, retirement: recovery.retirement
+            if let runID = recovery.droppedRunID, hasReusableSession,
+               !ACPDeferredRouteRecovery.commitDroppedRouteReplacement(
+                   runID: runID, session: session, runRequest: runRequest,
+                   origin: origin, antigravityHostIsDrained: antigravityHostIsDrained, retirement: recovery.retirement
+               )
+            {
+                startOutcome?.recordStartFailure(message: ACPDeferredRouteRecovery.busyRefusal(for: runRequest.agentKind))
+                await cancelExistingControllerStartupBeforeSend(
+                    session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
                 )
-                guard replaced else {
-                    await cancelExistingControllerStartupBeforeSend(
-                        session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
-                    )
-                    return nil
-                }
+                return nil
             }
             if isCompatible, hasReusableSession, recovery.droppedRunID == nil,
                let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)

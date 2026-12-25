@@ -436,24 +436,13 @@ extension ACPAgentSessionController {
     }
 
     private func noteAntigravityToolInventory(_ update: [String: Any], incomingSessionID: String?) {
-        let status = update["status"] as? String
-        // session/load already names its target, even before bootstrap publishes the live ID.
-        // Preserve the live identity fence for configuration and other session-scoped events.
-        let loadingSessionID: String? = if suppressSessionLoadReplayUpdates, case let .load(existingSessionID) = sessionConfiguration.mode {
-            existingSessionID
-        } else {
-            nil
-        }
-        guard let inventorySessionID = sessionID ?? loadingSessionID else {
+        // Same case-insensitive match as the Antigravity tool policy.
+        let status = (update["status"] as? String)?.lowercased()
+        guard let sessionID else {
             antigravityToolInventoryUncertain = true
             return
         }
-        if let incomingSessionID, incomingSessionID != inventorySessionID {
-            if loadingSessionID != nil {
-                antigravityToolInventoryUncertain = true
-            }
-            return
-        }
+        if let incomingSessionID, incomingSessionID != sessionID { return }
         guard incomingSessionID != nil, let id = update["toolCallId"] as? String,
               ["tool_call", "tool_call_update"].contains(update["sessionUpdate"] as? String ?? ""),
               !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -745,7 +734,11 @@ extension ACPAgentSessionController {
             }
             do {
                 suppressSessionLoadReplayUpdates = true
-                defer { suppressSessionLoadReplayUpdates = false }
+                defer {
+                    suppressSessionLoadReplayUpdates = false
+                    // Replayed calls ran in an earlier process and may never report an end.
+                    resetAntigravityToolInventory()
+                }
                 beginOpeningSessionConfiguration()
                 log("Starting ACP session/load mcpServers=\(sessionConfiguration.mcpServers.count)")
                 diagnose(.phaseStarted("session/load"))
@@ -777,9 +770,6 @@ extension ACPAgentSessionController {
                 suppressSessionLoadReplayUpdates = false
                 log("ACP session/load failed for \(existingSessionID): \(error.localizedDescription)")
                 if shouldFallbackToNewSessionAfterLoadFailure(error, existingSessionID: existingSessionID) {
-                    // The failed load and fresh session are different inventory authorities.
-                    antigravityOpenToolIDs.removeAll()
-                    antigravityToolInventoryUncertain = false
                     fallbackResumeSessionIDForPromptClearing = existingSessionID
                     log("Falling back to ACP session/new after missing \(provider.providerID.rawValue) session \(existingSessionID)")
                     diagnose(.info("ACP session/load could not find \(provider.providerID.rawValue) session \(existingSessionID); opening a fresh session."))
