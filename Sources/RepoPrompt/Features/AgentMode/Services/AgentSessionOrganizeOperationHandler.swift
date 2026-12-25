@@ -442,10 +442,16 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         guard let workspaceID, let current = backend.pinnedSessionOrder(workspaceID: workspaceID) else {
             return Self.workspaceNotLoaded(workspaceID)
         }
+        guard Set(current).count == current.count else {
+            throw AgentSessionAdminArguments.invalid("Pinned sessions contain duplicate identities.")
+        }
         // CAS on the named pins' current relative order.
-        if case let .failure(error) = DomainAgentSessionOrdering.permute(
+        let permuted: [UUID]
+        switch DomainAgentSessionOrdering.permute(
             current: current, expected: expected, desired: order, describe: \.uuidString
         ) {
+        case let .success(result): permuted = result
+        case let .failure(error):
             return Self.orderingFailure(error, operation: context.batch.request.operation.adminOperationName, arguments: args, scopeID: context.batch.scope.id)
         }
         // Only the named pins are ever written (see `DomainAgentSessionPinRanks`): they swap their own
@@ -456,12 +462,28 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             current: current.map { ($0, rankBefore[$0] ?? nil) },
             desired: order
         )
+        let named = Set(order)
+        var tabRanks: [UUID: Int] = [:]
+        for (id, rank) in planned.ranks {
+            guard let tabID = states[id]?.tabID, tabRanks.updateValue(rank, forKey: tabID) == nil else {
+                throw AgentSessionAdminArguments.invalid("Pinned sessions must have distinct tabs.")
+            }
+        }
+        guard let projected = backend.pinnedSessionOrder(workspaceID: workspaceID, applyingTabRanks: tabRanks) else {
+            return Self.workspaceNotLoaded(workspaceID)
+        }
+        let preservesOrder = planned.keptSlots
+            ? projected == permuted
+            : projected.filter(named.contains) == order
+            && projected.filter { !named.contains($0) } == current.filter { !named.contains($0) }
+        guard preservesOrder else {
+            throw AgentSessionAdminArguments.invalid("Sidebar groups or threads prevent the requested pinned order from being displayed.")
+        }
         let writes = planned.ranks.filter { rankBefore[$0.key] ?? nil != $0.value }
         guard order.allSatisfy(context.isCurrent) else {
             return Self.scopeNoLongerCurrent(context.batch.request.operation)
         }
         let changed = writes.isEmpty ? [] : metadata.setPinnedRanks(writes.mapValues { Optional($0) })
-        let named = Set(order)
         for id in order {
             context.add(id, changed.contains(id) ? .changed : .unchanged)
         }

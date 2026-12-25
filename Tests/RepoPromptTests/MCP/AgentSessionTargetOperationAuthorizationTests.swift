@@ -821,6 +821,41 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
     }
 
+    func testAdministrativePinsFollowSectionsAndRejectImpossibleOrdersBeforeWriting() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let first = try XCTUnwrap(workspace.activeComposeTabID)
+        let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank, name: "Second")
+        let second = try XCTUnwrap(created).id
+        let model = window.agentModeViewModel
+        let grouped = try XCTUnwrap(model.test_ensureSessionBoundToTab(model.session(for: first)))
+        let ungrouped = try XCTUnwrap(model.test_ensureSessionBoundToTab(model.session(for: second)))
+        let organizer = OpenWindowsAgentSessionOrganizer { [window] }
+        XCTAssertEqual(organizer.setPinned(true, sessionIDs: [grouped, ungrouped]), [grouped, ungrouped])
+        XCTAssertEqual(organizer.setPinnedRanks([grouped: 7, ungrouped: 9]), [grouped, ungrouped])
+        XCTAssertEqual(organizer.setGroup("Team", order: 0, sessionIDs: [grouped]), [grouped])
+        model.toggleSidebarGroupCollapsed("Team")
+
+        let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        let listing = try await admin.execute(args: ["op": .string("list_pinned_sessions")])
+        let displayed = [ungrouped, grouped]
+        XCTAssertEqual(try pinnedSessionIDs(in: listing), displayed)
+        XCTAssertEqual(organizer.pinnedSessionOrder(workspaceID: workspace.id), displayed)
+        do {
+            _ = try await admin.execute(args: [
+                "op": .string("reorder_pinned_sessions"),
+                "expected_session_ids": .array(displayed.map { .string($0.uuidString) }),
+                "session_ids": .array(displayed.reversed().map { .string($0.uuidString) })
+            ])
+            XCTFail("The Team section cannot lead ungrouped pins")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertTrue(message?.contains("groups or threads") == true)
+        }
+        XCTAssertEqual(organizer.state(of: grouped)?.pinnedOrder, 7)
+        XCTAssertEqual(organizer.state(of: ungrouped)?.pinnedOrder, 9)
+    }
+
     private func pinnedSessionIDs(in value: Value) throws -> [UUID] {
         let sessions = try XCTUnwrap(value.objectValue?["sessions"]?.arrayValue)
         return try sessions.map { item in

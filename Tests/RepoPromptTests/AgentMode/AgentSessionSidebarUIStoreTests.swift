@@ -1111,6 +1111,36 @@ final class AgentSidebarOverseerSectionBuilderTests: XCTestCase {
         XCTAssertEqual(layout(rows, links([(1, 2), (1, 3)]), search: [2], collapsed: folded).rows, ["[Overseers]1:0", "2:1"])
     }
 
+    func testParentShortcutsVisitOverseerThatAlsoAppearsAsAChild() {
+        let viewModel = AgentModeViewModel(
+            testWindowID: -1419,
+            testWorkspacePath: FileManager.default.currentDirectoryPath,
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("no provider") },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            mcpServerEnabler: { true }
+        )
+        let tabs = (1 ... 3).map { ComposeTabState(id: id($0), name: "Session \($0)", lastModified: base, activeAgentSessionID: id(100 + $0)) }
+        for (offset, tab) in tabs.enumerated() {
+            let session = AgentModeViewModel.TabSession(tabID: tab.id)
+            session.hasLoadedPersistedState = true
+            session.lastActivityAt = base.addingTimeInterval(TimeInterval(-offset * 60))
+            if offset > 0 { session.createdByOverseerSessionID = id(100 + offset) }
+            XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session))
+            viewModel.test_installLiveSession(session)
+        }
+        viewModel.ui.sessionSidebar.refresh()
+        viewModel.ui.sessionSidebar.setSidebarTab(.overseers)
+        func next(_ index: Int) -> UUID? {
+            viewModel.adjacentSidebarSessionTabID(
+                from: id(index), forward: true, in: tabs, currentTabID: id(index), parentsOnly: true
+            )
+        }
+        XCTAssertEqual(next(1), id(2))
+        XCTAssertEqual(next(2), id(1))
+        XCTAssertEqual(next(3), id(1))
+        XCTAssertEqual(viewModel.sessionSidebarShortcutTabID(at: 2, in: tabs, currentTabID: nil), id(3))
+    }
+
     func testOverseersTabProjectionUsesOccurrencesAndAllTabIsUntouched() {
         let viewModel = AgentModeViewModel(
             testWindowID: -1409,

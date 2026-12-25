@@ -612,6 +612,28 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertEqual(AgentModeViewModel.sidebarDisplayOrder(result.pagedSessions, collapsedGroups: ["Team"]).map(\.tabID), [id(3), id(1)])
     }
 
+    func testParentShortcutsFollowPinnedSectionsAndEffectiveGroupVisibility() {
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Gamma", activeAgentSessionID: id(101)),
+            ComposeTabState(id: id(2), name: "Alpha", isPinned: true, sidebarGroup: "Team", activeAgentSessionID: id(102)),
+            ComposeTabState(id: id(3), name: "Beta", isPinned: true, activeAgentSessionID: id(103))
+        ]
+        func nextParent(_ from: UUID, forward: Bool = true) -> UUID? {
+            viewModel.adjacentSidebarSessionTabID(
+                from: from, forward: forward, in: tabs, currentTabID: from, parentsOnly: true
+            )
+        }
+        XCTAssertEqual(nextParent(id(3)), id(2))
+        XCTAssertEqual(nextParent(id(2), forward: false), id(3))
+        viewModel.toggleSidebarGroupCollapsed("Team")
+        XCTAssertEqual(nextParent(id(3)), id(1))
+        viewModel.setSessionSidebarSearchText("a")
+        XCTAssertEqual(nextParent(id(3)), id(2))
+        viewModel.setSessionSidebarSearchText("Beta")
+        XCTAssertNil(nextParent(id(3)), "the only visible parent is already active")
+    }
+
     func testPinnedSectionLeadsActiveAndPinnedTabs() {
         let viewModel = makeViewModel()
         let tabs = [

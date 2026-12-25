@@ -101,8 +101,8 @@ protocol AgentSessionOrganizingReadBackend: AnyObject {
     func state(of sessionID: UUID) -> AgentSessionOrganizeState?
     /// Fresh values for one synchronous read region, never an authority cache.
     func states(of sessionIDs: [UUID]) -> [UUID: AgentSessionOrganizeState]
-    /// Displayed pinned order (sidebar order) for one loaded workspace.
-    func pinnedSessionOrder(workspaceID: UUID) -> [UUID]?
+    /// Workspace order with all sections expanded, optionally previewing a rank change without writing.
+    func pinnedSessionOrder(workspaceID: UUID, applyingTabRanks: [UUID: Int]) -> [UUID]?
     /// Group mirrors for every active tab in one loaded workspace.
     func groupEntries(workspaceID: UUID) -> [(sessionID: UUID, group: String, order: Int?)]?
     /// Run state aggregated across every open window: `running` if any window runs the session,
@@ -172,6 +172,10 @@ extension AgentSessionOrganizingMetadataBackend {
 }
 
 extension AgentSessionOrganizingReadBackend {
+    func pinnedSessionOrder(workspaceID: UUID) -> [UUID]? {
+        pinnedSessionOrder(workspaceID: workspaceID, applyingTabRanks: [:])
+    }
+
     func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState] {
         Dictionary(Set(sessionIDs).map { ($0, runState(of: $0)) }, uniquingKeysWith: { first, _ in first })
     }
@@ -284,11 +288,28 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingReadBackend,
         return result
     }
 
-    func pinnedSessionOrder(workspaceID: UUID) -> [UUID]? {
+    func pinnedSessionOrder(workspaceID: UUID, applyingTabRanks: [UUID: Int]) -> [UUID]? {
         guard let (window, workspace) = loadedWorkspace(workspaceID) else { return nil }
-        return window.agentModeViewModel.sidebarSessions(for: workspace.composeTabs)
-            .filter { $0.isPinned && $0.sessionID != nil }
+        return Self.pinnedSessionRows(targetWindow: window, workspace: workspace, applyingTabRanks: applyingTabRanks)
             .compactMap(\.sessionID)
+    }
+
+    /// Both administration tools read and preview the same full sidebar. A user's temporary
+    /// search, paging or collapsed sections must never hide a pin from the ordering check.
+    static func pinnedSessionRows(
+        targetWindow: WindowState,
+        workspace: WorkspaceModel,
+        applyingTabRanks ranks: [UUID: Int] = [:]
+    ) -> [AgentModeViewModel.SidebarSession] {
+        var tabs = workspace.composeTabs
+        if !ranks.isEmpty {
+            for index in tabs.indices {
+                if let rank = ranks[tabs[index].id] { tabs[index].pinnedOrder = rank }
+            }
+        }
+        let rows = targetWindow.agentModeViewModel.sidebarSessions(for: tabs)
+        return AgentModeViewModel.sidebarDisplayOrder(rows, collapsedGroups: [])
+            .filter { $0.isPinned && $0.sessionID != nil }
     }
 
     func groupEntries(workspaceID: UUID) -> [(sessionID: UUID, group: String, order: Int?)]? {
