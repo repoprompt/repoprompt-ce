@@ -802,15 +802,12 @@ extension WorkspaceFileContextStore {
                 ]
             )
         #endif
-        if root.kind == .sessionWorktree {
-            sessionRootLifetimeClock.advance()
-        }
+        rootLifetimeTokensByID.updateValue(WorkspaceContextRootLifetimeToken(), forKey: root.id)?.revoke()
         rootIDsByStandardizedPath[root.standardizedFullPath] = root.id
         rootStatesByID[root.id] = state
         unfinalizedLoadedRootIDs.insert(root.id)
         let lifetime = RetainedRootLifetime(rootID: root.id, lifetimeID: state.lifetimeID)
         rootPresentations[lifetime, default: .init()].deliveryWaiters = waiterTracker
-        rootLifetimeTokensByID.updateValue(WorkspaceContextRootLifetimeToken(), forKey: root.id)?.revoke()
         completion.record(rootID: root.id, lifetimeID: state.lifetimeID, presentationDelivery: 0)
         rootLoadOrder.append(root.id)
         appliedIndexGenerationsByRootID[root.id] = 0
@@ -1222,9 +1219,10 @@ extension WorkspaceFileContextStore {
                 watcherInfrastructureFlightsByKey.removeValue(forKey: watcherKey)?.task.cancel()
             }
             publisherIngressCoordinator.closePublisherIngress(rootID: rootID)
-            if rootStatesByID[rootID]?.root.kind == .sessionWorktree {
-                sessionRootLifetimeClock.advance()
-            }
+            #if DEBUG
+                rootLifetimeTokenWillRevokeHandlerForTesting?(rootID, rootStatesByID[rootID] != nil)
+            #endif
+            rootLifetimeTokensByID.removeValue(forKey: rootID)?.revoke()
             guard let state = rootStatesByID.removeValue(forKey: rootID) else { continue }
             // Close admission before teardown suspends. The load task can have
             // delivered its result while its independent cleanup is still pending.
@@ -1236,7 +1234,6 @@ extension WorkspaceFileContextStore {
             {
                 removeRootLoadFlight(standardizedPath: path, expectedFlightID: flight.id)
             }
-            rootLifetimeTokensByID.removeValue(forKey: rootID)?.revoke()
             #if DEBUG
                 automaticReusableSnapshotAdmissionResultsByRootIDForTesting.removeValue(forKey: rootID)
             #endif

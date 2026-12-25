@@ -122,52 +122,17 @@ package struct WorkspaceDisplayRootRefsSnapshot: Equatable {
     package let allRoots: [WorkspaceRootRef]
 }
 
-final class WorkspaceSessionRootLifetimeClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var generation: UInt64 = 0
-
-    func advance() {
-        lock.lock()
-        generation &+= 1
-        lock.unlock()
-    }
-
-    func snapshot(physicalRootPaths: [String]) -> WorkspaceSessionRootLifetimeSnapshot {
-        lock.lock()
-        let capturedGeneration = generation
-        lock.unlock()
-        return WorkspaceSessionRootLifetimeSnapshot(
-            clock: self,
-            generation: capturedGeneration,
-            physicalRootPaths: physicalRootPaths
-        )
-    }
-
-    func performIfGenerationCurrent(
-        generation expectedGeneration: UInt64,
-        operation: () -> Void
-    ) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == expectedGeneration else { return false }
-        operation()
-        return true
-    }
-}
-
 package struct WorkspaceSessionRootLifetimeSnapshot: @unchecked Sendable {
-    fileprivate let clock: WorkspaceSessionRootLifetimeClock
-    fileprivate let generation: UInt64
-    fileprivate let physicalRootPaths: [String]
+    let tokens: [WorkspaceContextRootLifetimeToken]
+    let physicalRootPaths: [String]
 
     package func isGenerationCurrent() -> Bool {
-        clock.performIfGenerationCurrent(
-            generation: generation,
-            operation: {}
-        )
+        guard !tokens.isEmpty else { return false }
+        return WorkspaceContextRootLifetimeToken.performIfAllCurrent(tokens, operation: {})
     }
 
     package func isCurrent() async -> Bool {
+        guard !tokens.isEmpty else { return false }
         let physicalRootPaths = physicalRootPaths
         let rootsExist = await Task.detached(priority: .userInitiated) {
             physicalRootPaths.allSatisfy { path in
@@ -182,8 +147,9 @@ package struct WorkspaceSessionRootLifetimeSnapshot: @unchecked Sendable {
 
     @discardableResult
     package func performIfGenerationCurrent(_ operation: () -> Void) -> Bool {
-        clock.performIfGenerationCurrent(
-            generation: generation,
+        guard !tokens.isEmpty else { return false }
+        return WorkspaceContextRootLifetimeToken.performIfAllCurrent(
+            tokens,
             operation: operation
         )
     }

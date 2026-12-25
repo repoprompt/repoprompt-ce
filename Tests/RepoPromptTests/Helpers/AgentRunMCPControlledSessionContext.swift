@@ -3,7 +3,9 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 
 @MainActor
 final class AgentRunMCPControlledSessionContext {
@@ -28,7 +30,9 @@ final class AgentRunMCPControlledSessionContext {
         workspaceNamePrefix: String,
         workspaceSwitchReason: String,
         clientName: String,
-        unusedStartRunMessage: String
+        unusedStartRunMessage: String,
+        repoPaths: [String]? = nil,
+        initialSelection: StoredSelection? = nil
     ) async throws -> AgentRunMCPControlledSessionContext {
         let settings = GlobalSettingsStore.shared
         let previousAutoStart = settings.mcpAutoStart()
@@ -43,12 +47,14 @@ final class AgentRunMCPControlledSessionContext {
             let tabID = UUID()
             var workspace = WorkspaceModel(
                 name: "\(workspaceNamePrefix) \(UUID().uuidString.prefix(8))",
-                repoPaths: [FileManager.default.currentDirectoryPath]
+                repoPaths: repoPaths ?? [FileManager.default.currentDirectoryPath]
             )
             workspace.isEphemeral = true
-            workspace.composeTabs = [
-                ComposeTabState(id: tabID, name: "Controlled approval session", activeAgentSessionID: sessionID)
-            ]
+            var initialTab = ComposeTabState(id: tabID, name: "Controlled approval session", activeAgentSessionID: sessionID)
+            if let initialSelection {
+                initialTab.selection = initialSelection
+            }
+            workspace.composeTabs = [initialTab]
             workspace.activeComposeTabID = tabID
             let payload = AgentSession(
                 id: sessionID, workspaceID: workspace.id, composeTabID: tabID,

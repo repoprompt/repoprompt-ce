@@ -49,6 +49,9 @@ enum MCPOracleToolService {
         } catch is CancellationError {
             guard request.groupResult != nil else { throw CancellationError() }
             result["oracle_export_error"] = cancellationNotice
+        } catch let failure as MCPFileToolAuthorityFailure {
+            // A revoked caller cannot receive a settled response or recovery handles.
+            throw failure
         } catch {
             // Export may have written output before failing. Keep response truth and
             // recovery handles without exposing arbitrary exporter error details.

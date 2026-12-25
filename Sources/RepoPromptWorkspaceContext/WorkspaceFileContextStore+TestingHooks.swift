@@ -736,6 +736,12 @@ extension WorkspaceFileContextStore {
             explicitMaterializationDidAcquireCodemapFenceHandler = handler
         }
 
+        func setRootLifetimeTokenWillRevokeHandlerForTesting(
+            _ handler: (@Sendable (UUID, Bool) -> Void)?
+        ) {
+            rootLifetimeTokenWillRevokeHandlerForTesting = handler
+        }
+
         func replaceRootLifetimeForTesting(rootID: UUID) throws {
             guard let state = rootStatesByID[rootID] else {
                 throw WorkspaceFileContextStoreError.rootNotLoaded(rootID)

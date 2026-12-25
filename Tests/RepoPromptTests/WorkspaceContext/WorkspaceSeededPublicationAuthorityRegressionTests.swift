@@ -246,6 +246,21 @@ import XCTest
                 guard firstRoots.count == 1, let firstRoot = firstRoots.first else {
                     throw testFailure("The first seeded publication did not install exactly one root.")
                 }
+                let firstRef = WorkspaceRootRef(
+                    id: firstRoot.rootID,
+                    name: URL(fileURLWithPath: firstRoot.standardizedPhysicalPath).lastPathComponent,
+                    fullPath: firstRoot.standardizedPhysicalPath
+                )
+                let firstScope = WorkspaceLookupRootScope.validatedSessionBoundWorkspace(
+                    canonicalRoots: [],
+                    physicalRoots: [firstRef]
+                )
+                guard let snapshotA = await store.sessionBoundRootScopeValidationSnapshot(
+                    firstScope,
+                    expectedPhysicalRoots: [firstRef]
+                ), snapshotA.isGenerationCurrent(), await snapshotA.isCurrent() else {
+                    throw testFailure("Failed to capture live lifetime snapshot for first seeded root A.")
+                }
 
                 phase = "static cache priming"
                 _ = await store.lookupPath("Alpha.swift", profile: .uiAssisted, rootScope: .allLoaded)
@@ -264,7 +279,7 @@ import XCTest
 
                 phase = "second seeded publication"
                 let secondRoots = try await store.commitSessionWorktreeOwnership(second.preparation)
-                guard secondRoots.count == 1 else {
+                guard secondRoots.count == 1, let secondRoot = secondRoots.first else {
                     throw testFailure("The second seeded publication did not install exactly one root.")
                 }
 
@@ -272,10 +287,42 @@ import XCTest
                 guard ownership.installedOwnerCount == 2, ownership.rootClaimCount == 2 else {
                     throw testFailure("Both independently published seeded roots must retain ownership.")
                 }
+                guard snapshotA.isGenerationCurrent(), await snapshotA.isCurrent() else {
+                    throw testFailure("Committing sibling seeded root B must not revoke A's lifetime snapshot.")
+                }
+                let secondRef = WorkspaceRootRef(
+                    id: secondRoot.rootID,
+                    name: URL(fileURLWithPath: secondRoot.standardizedPhysicalPath).lastPathComponent,
+                    fullPath: secondRoot.standardizedPhysicalPath
+                )
+                let secondScope = WorkspaceLookupRootScope.validatedSessionBoundWorkspace(
+                    canonicalRoots: [],
+                    physicalRoots: [secondRef]
+                )
+                guard let snapshotB = await store.sessionBoundRootScopeValidationSnapshot(
+                    secondScope,
+                    expectedPhysicalRoots: [secondRef]
+                ), snapshotB.isGenerationCurrent() else {
+                    throw testFailure("Failed to capture live lifetime snapshot for second seeded root B.")
+                }
                 try Self.completionMarker.write(to: completionMarkerURL, atomically: true, encoding: .utf8)
 
-                await store.releaseSessionWorktreeOwnership(ownerID: first.ownerID)
+                // Release B first, prove B unloaded, and verify A stays current.
                 await store.releaseSessionWorktreeOwnership(ownerID: second.ownerID)
+                let unloadedBRef = await store.exactRootRef(
+                    path: secondRoot.standardizedPhysicalPath,
+                    kind: .sessionWorktree
+                )
+                guard unloadedBRef == nil, !snapshotB.isGenerationCurrent() else {
+                    throw testFailure("Releasing sole owner B must unload B and revoke B's lifetime snapshot.")
+                }
+                guard snapshotA.isGenerationCurrent(), await snapshotA.isCurrent() else {
+                    throw testFailure("Unloading sibling seeded root B must not revoke A's lifetime snapshot.")
+                }
+                await store.releaseSessionWorktreeOwnership(ownerID: first.ownerID)
+                guard !snapshotA.isGenerationCurrent() else {
+                    throw testFailure("Releasing sole owner A must revoke A's lifetime snapshot.")
+                }
                 await store.unloadRoots(ids: [loadedA.id, loadedB.id])
             } catch {
                 func sourceDescription(_ source: URL?) -> String {

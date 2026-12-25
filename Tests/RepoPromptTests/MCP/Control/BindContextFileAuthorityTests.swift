@@ -912,6 +912,94 @@ import XCTest
         }
 
         @MainActor
+        func testAutoSelectionFinalCommitSurvivesSiblingPhysicalRootChurn() async throws {
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
+            let server = fixture.window.mcpServer
+            let canonical = try await server.resolveFileToolAuthority(
+                route: server.routeResources,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id
+            )
+            let store = fixture.window.workspaceFileContextStore
+            let physicalAURL = try makeTemporaryRoot()
+            let physicalBURL = try makeTemporaryRoot()
+            let sentinelA = physicalAURL.appendingPathComponent("SentinelA.swift")
+            try "// A\n".write(to: sentinelA, atomically: true, encoding: .utf8)
+            let physicalARecord = try await store.loadRoot(path: physicalAURL.path, kind: .sessionWorktree)
+            let physicalAValue = await store.exactRootRef(path: physicalAURL.path, kind: .sessionWorktree)
+            let physicalA = try XCTUnwrap(physicalAValue)
+            let logical = try XCTUnwrap(canonical.canonicalRoots.first)
+            let projection = WorkspaceRootBindingProjection(
+                sessionID: UUID(),
+                boundRoots: [.init(
+                    logicalRoot: logical, physicalRoot: physicalA,
+                    binding: AgentSessionWorktreeBinding(
+                        id: "lifetime-a", repositoryID: "repo", repoKey: "repo", logicalRootPath: logical.fullPath,
+                        worktreeID: "worktree-a", worktreeRootPath: physicalA.fullPath, source: "test"
+                    )
+                )]
+            )
+            let context = WorkspaceLookupContext(rootScope: projection.lookupRootScope, bindingProjection: projection)
+            let authority = try await MCPFrozenFileToolAuthority.capture(
+                lookupContext: context, rootCatalogSnapshot: canonical.rootCatalogSnapshot,
+                store: store, sourceIdentity: canonical.sourceIdentity
+            )
+            try server.bindTabForConnection(
+                route: server.routeResources,
+                connectionID: fixture.connectionID,
+                clientName: nil,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id,
+                windowID: fixture.window.windowID,
+                frozenFileToolAuthority: authority
+            )
+            let bound = try XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
+            let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
+                windowID: fixture.window.windowID, workspaceID: fixture.workspace.id, tabID: fixture.contextID,
+                route: .bound(connectionID: fixture.connectionID, runID: nil),
+                bindingGeneration: bound.readFileAutoSelectionGeneration
+            )
+            let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID)
+            let prior = try XCTUnwrap(fixture.window.workspaceManager.composeTab(for: identity)).selection
+            let gate = RootHydrationSuspensionGate()
+            let coordinator = try XCTUnwrap(server.selectionCoordinator)
+            coordinator.beforeAuthorizedCommitForTesting = { await gate.hold() }
+            addTeardownBlock { @MainActor in
+                await gate.release()
+                coordinator.beforeAuthorizedCommitForTesting = nil
+                await store.unloadRoot(id: physicalARecord.id)
+            }
+            let intendedSelection = StoredSelection(
+                selectedPaths: prior.selectedPaths + [sentinelA.path],
+                manualCodemapPaths: prior.manualCodemapPaths,
+                slices: prior.slices,
+                codemapAutoEnabled: false
+            )
+            let apply = Task { @MainActor in
+                await server.acceptReadFileAutoSelection(
+                    route: server.routeResources,
+                    selection: intendedSelection,
+                    lookupContext: context,
+                    contextKey: key,
+                    expectedBaseSelection: prior,
+                    automaticCodemapDisposition: .disableAutomaticPreservingManual,
+                    authority: authority
+                )
+            }
+            await gate.waitUntilHeld()
+            let siblingRecord = try await store.loadRoot(path: physicalBURL.path, kind: .sessionWorktree)
+            await store.unloadRoot(id: siblingRecord.id)
+            await gate.release()
+            let result = await apply.value
+            XCTAssertNotNil(result)
+            let expectedLogicalPath = logical.standardizedFullPath + "/SentinelA.swift"
+            XCTAssertEqual(
+                fixture.window.workspaceManager.composeTab(for: identity)?.selection.selectedPaths,
+                prior.selectedPaths + [expectedLogicalPath]
+            )
+        }
+
+        @MainActor
         func testDiscoveryKeepsFrozenPrimaryRootsAndAuthorizedGitArtifactsOnly() async throws {
             let root = try makeTemporaryRoot()
             let artifactRoot = try makeTemporaryRoot()

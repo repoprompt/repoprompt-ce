@@ -106,50 +106,76 @@ extension WorkspaceFileContextStore {
         sessionRootAuthorizationMismatch(authorization)
     }
 
-    func sessionRootAuthorizationMismatch(
-        _ authorization: WorkspaceSessionRootAuthorization
+    package func validateSessionRootAuthorizations(
+        _ authorizations: [WorkspaceSessionRootAuthorization],
+        requireOpenWatcherIngress: Bool = true,
+        expectedVisibleRoots: Set<WorkspaceRootRef>? = nil
     ) -> WorkspaceSessionRootAuthorizationMismatch? {
-        guard let token = installedSessionWorktreeOwnershipTokenByOwnerID[authorization.sessionID] else {
+        if let expectedVisibleRoots, Set(rootRefs(scope: .visibleWorkspace)) != expectedVisibleRoots {
+            return .rootClaim
+        }
+        guard let first = authorizations.first else {
             return .token
         }
-        guard token.generation == authorization.ownershipGeneration else {
+        let ownerID = first.sessionID
+        let expectedGeneration = first.ownershipGeneration
+        for authorization in authorizations {
+            guard authorization.sessionID == ownerID else { return .token }
+            guard authorization.ownershipGeneration == expectedGeneration else { return .generation }
+        }
+        guard let token = installedSessionWorktreeOwnershipTokenByOwnerID[ownerID] else {
+            return .token
+        }
+        guard token.generation == expectedGeneration else {
             return .generation
         }
         guard let record = sessionWorktreeOwnershipRecordsByToken[token] else {
             return .token
         }
-        guard sessionWorktreeOwnershipRecordIsCurrent(record) else {
+        guard sessionWorktreeOwnershipRecordIsCurrent(
+            record,
+            ownedBy: token,
+            requireOpenWatcherIngress: requireOpenWatcherIngress
+        ) else {
             return .rootClaim
         }
-        guard let ownedRoot = record.roots.first(where: { $0.rootID == authorization.root.id }) else {
-            return .rootID
-        }
-        guard ownedRoot.lifetimeID == authorization.lifetimeID else {
-            return .lifetime
-        }
-        guard ownedRoot.standardizedPhysicalPath == authorization.root.standardizedFullPath else {
-            return .path
-        }
-        guard let state = rootStatesByID[authorization.root.id] else {
-            return .rootID
-        }
-        guard state.lifetimeID == authorization.lifetimeID else {
-            return .lifetime
-        }
-        guard state.root.kind == .sessionWorktree else {
-            return .kind
-        }
-        guard state.root.standardizedFullPath == authorization.root.standardizedFullPath else {
-            return .path
-        }
-        let lifetimeKey = SessionWorktreeRootLifetimeKey(
-            rootID: authorization.root.id,
-            lifetimeID: authorization.lifetimeID
-        )
-        guard sessionWorktreeOwnershipTokensByRootLifetime[lifetimeKey]?.contains(token) == true else {
-            return .rootClaim
+        for authorization in authorizations {
+            guard let ownedRoot = record.roots.first(where: { $0.rootID == authorization.root.id }) else {
+                return .rootID
+            }
+            guard ownedRoot.lifetimeID == authorization.lifetimeID else {
+                return .lifetime
+            }
+            guard ownedRoot.standardizedPhysicalPath == authorization.root.standardizedFullPath else {
+                return .path
+            }
+            guard let state = rootStatesByID[authorization.root.id] else {
+                return .rootID
+            }
+            guard state.lifetimeID == authorization.lifetimeID else {
+                return .lifetime
+            }
+            guard state.root.kind == .sessionWorktree else {
+                return .kind
+            }
+            guard state.root.standardizedFullPath == authorization.root.standardizedFullPath else {
+                return .path
+            }
+            let lifetimeKey = SessionWorktreeRootLifetimeKey(
+                rootID: authorization.root.id,
+                lifetimeID: authorization.lifetimeID
+            )
+            guard sessionWorktreeOwnershipTokensByRootLifetime[lifetimeKey]?.contains(token) == true else {
+                return .rootClaim
+            }
         }
         return nil
+    }
+
+    func sessionRootAuthorizationMismatch(
+        _ authorization: WorkspaceSessionRootAuthorization
+    ) -> WorkspaceSessionRootAuthorizationMismatch? {
+        validateSessionRootAuthorizations([authorization], requireOpenWatcherIngress: true)
     }
 
     #if DEBUG
@@ -328,25 +354,44 @@ extension WorkspaceFileContextStore {
         }
     #endif
 
-    func sessionWorktreeOwnershipRecordIsCurrent(_ record: SessionWorktreeOwnershipRecord) -> Bool {
+    func sessionWorktreeOwnershipRecordIsCurrent(
+        _ record: SessionWorktreeOwnershipRecord,
+        ownedBy token: WorkspaceSessionWorktreeOwnershipToken? = nil,
+        requireOpenWatcherIngress: Bool = true
+    ) -> Bool {
         guard record.pendingSeededRootIDs.isEmpty else { return false }
-        return sessionWorktreeVisibleRootsAreCurrent(record.roots)
+        return sessionWorktreeVisibleRootsAreCurrent(
+            record.roots,
+            ownedBy: token,
+            requireOpenWatcherIngress: requireOpenWatcherIngress
+        )
     }
 
     func sessionWorktreeVisibleRootsAreCurrent(
-        _ roots: [WorkspaceSessionWorktreeOwnedRoot]
+        _ roots: [WorkspaceSessionWorktreeOwnedRoot],
+        ownedBy token: WorkspaceSessionWorktreeOwnershipToken? = nil,
+        requireOpenWatcherIngress: Bool = true
     ) -> Bool {
         roots.allSatisfy { root in
-            let watcherKey = WatcherInfrastructureKey(rootID: root.rootID, lifetimeID: root.lifetimeID)
             guard let state = rootStatesByID[root.rootID],
                   state.lifetimeID == root.lifetimeID,
                   state.root.kind == .sessionWorktree,
-                  state.root.standardizedFullPath == root.standardizedPhysicalPath,
-                  let attachment = watcherPublisherAttachmentsByKey[watcherKey],
-                  publisherIngressCoordinator.isPublisherIngressOpen(attachment.subscription)
+                  state.root.standardizedFullPath == root.standardizedPhysicalPath
             else { return false }
+            if requireOpenWatcherIngress {
+                let watcherKey = WatcherInfrastructureKey(rootID: root.rootID, lifetimeID: root.lifetimeID)
+                guard let attachment = watcherPublisherAttachmentsByKey[watcherKey],
+                      publisherIngressCoordinator.isPublisherIngressOpen(attachment.subscription)
+                else { return false }
+            }
             let key = SessionWorktreeRootLifetimeKey(rootID: root.rootID, lifetimeID: root.lifetimeID)
-            return sessionWorktreeOwnershipTokensByRootLifetime[key]?.isEmpty == false
+            guard let owners = sessionWorktreeOwnershipTokensByRootLifetime[key], !owners.isEmpty else {
+                return false
+            }
+            if let token, !owners.contains(token) {
+                return false
+            }
+            return true
         }
     }
 
@@ -1533,7 +1578,25 @@ extension WorkspaceFileContextStore {
         expectedPhysicalRoots: [WorkspaceRootRef]
     ) -> WorkspaceSessionRootLifetimeSnapshot? {
         guard !expectedPhysicalRoots.isEmpty else { return nil }
-        let expectedPaths = Set(expectedPhysicalRoots.map(\.standardizedFullPath))
+        var expectedPathByID: [UUID: String] = [:]
+        var expectedIDByPath: [String: UUID] = [:]
+        for expectedRoot in expectedPhysicalRoots {
+            let path = expectedRoot.standardizedFullPath
+            if let existingPath = expectedPathByID[expectedRoot.id], existingPath != path {
+                return nil
+            }
+            if let existingID = expectedIDByPath[path], existingID != expectedRoot.id {
+                return nil
+            }
+            guard let currentRoot = rootStatesByID[expectedRoot.id]?.root,
+                  currentRoot.kind == .sessionWorktree,
+                  currentRoot.standardizedFullPath == path,
+                  rootIDsByStandardizedPath[path] == expectedRoot.id
+            else { return nil }
+            expectedPathByID[expectedRoot.id] = path
+            expectedIDByPath[path] = expectedRoot.id
+        }
+        let expectedPaths = Set(expectedIDByPath.keys)
         let requestedMatches: Bool
         switch rootScope {
         case let .sessionBoundWorkspace(_, requestedPhysicalRootPaths):
@@ -1560,16 +1623,26 @@ extension WorkspaceFileContextStore {
         case .visibleWorkspace, .visibleWorkspacePlusGitData, .allLoaded, .allLoadedExcludingGitData:
             requestedMatches = false
         }
-        guard requestedMatches,
-              expectedPhysicalRoots.allSatisfy({ expectedRoot in
-                  guard let currentRoot = rootStatesByID[expectedRoot.id]?.root else { return false }
-                  return currentRoot.kind == .sessionWorktree
-                      && currentRoot.standardizedFullPath == expectedRoot.standardizedFullPath
-              })
-        else { return nil }
+        guard requestedMatches else { return nil }
         guard rootScopeAvailability(rootScope) == .available else { return nil }
 
-        return sessionRootLifetimeClock.snapshot(physicalRootPaths: expectedPaths.sorted())
+        let distinctRootIDs = expectedPathByID.keys.sorted { $0.uuidString < $1.uuidString }
+        var tokens: [WorkspaceContextRootLifetimeToken] = []
+        tokens.reserveCapacity(distinctRootIDs.count)
+        var seenTokenIDs = Set<ObjectIdentifier>()
+        for rootID in distinctRootIDs {
+            guard let token = rootLifetimeTokensByID[rootID],
+                  token.isCurrent,
+                  seenTokenIDs.insert(ObjectIdentifier(token)).inserted
+            else { return nil }
+            tokens.append(token)
+        }
+        guard !tokens.isEmpty else { return nil }
+
+        return WorkspaceSessionRootLifetimeSnapshot(
+            tokens: tokens,
+            physicalRootPaths: expectedPaths.sorted()
+        )
     }
 
     package func primaryRootReadinessObservation(orderedPaths: [String]) -> WorkspacePrimaryRootReadinessObservation {
