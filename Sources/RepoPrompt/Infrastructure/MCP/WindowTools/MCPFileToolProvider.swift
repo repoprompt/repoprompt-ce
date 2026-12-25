@@ -231,15 +231,19 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func withActiveWorktreeStartupBenchmarkTag<T>(
+    private nonisolated static func withActiveWorktreeStartupBenchmarkTag<T>(
         lookupContext: WorkspaceLookupContext,
         _ operation: () async throws -> T
     ) async rethrows -> T {
         #if DEBUG
-            let tag = lookupContext.bindingProjection.map(\.sessionID).flatMap {
-                WorktreeStartupBenchmarkDiagnostics.shared.activeBenchmarkMetricTag(
-                    agentSessionID: $0
-                )
+            let tag: WorktreeStartupInstrumentation.BenchmarkMetricTag? = if let sessionID = lookupContext.bindingProjection?.sessionID {
+                await MainActor.run {
+                    WorktreeStartupBenchmarkDiagnostics.shared.activeBenchmarkMetricTag(
+                        agentSessionID: sessionID
+                    )
+                }
+            } else {
+                nil
             }
             return try await WorktreeStartupInstrumentation.currentBenchmarkMetricTagTaskLocal
                 .withValue(tag, operation: operation)
@@ -353,7 +357,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         )
     }
 
-    static func executeGetCodeStructure(args: [String: Value], authority: CodeStructureAuthority) async throws -> Value {
+    nonisolated static func executeGetCodeStructure(args: [String: Value], authority: CodeStructureAuthority) async throws -> Value {
         try await withActiveWorktreeStartupBenchmarkTag(lookupContext: authority.lookupContext) {
             try await MCPToolWorkCountDiagnostics.withGitInvocation(operation: MCPWindowToolName.getCodeStructure) {
                 try Task.checkCancellation()
@@ -429,7 +433,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         let build: MCPAppPhysicalCapabilityAdapters.BuildStoreBackedFileTreeResult
     }
 
-    static func executeDomainRead(args: [String: Value], tree authority: FileTreeAuthority) async throws -> Value {
+    nonisolated static func executeDomainRead(args: [String: Value], tree authority: FileTreeAuthority) async throws -> Value {
         do {
             try await authority.validate()
             let result = try await executeGetFileTree(args: args, authority: authority)
@@ -443,7 +447,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func executeGetFileTree(
+    private nonisolated static func executeGetFileTree(
         args: [String: Value],
         authority: FileTreeAuthority
     ) async throws -> Value {
@@ -529,7 +533,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    static func executeContentRead(
+    nonisolated static func executeContentRead(
         toolName: String, args: [String: Value], authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
     ) async throws -> Value {
@@ -543,7 +547,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func executeReadFileBody(
+    private nonisolated static func executeReadFileBody(
         args: [String: Value],
         authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
@@ -649,7 +653,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         return value
     }
 
-    private static func readFileFreshnessTimeoutDTO(
+    private nonisolated static func readFileFreshnessTimeoutDTO(
         path: String,
         worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) -> ToolResultDTOs.ReadFileReply {
@@ -668,7 +672,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         )
     }
 
-    private static func executeFileSearchToolValue(
+    private nonisolated static func executeFileSearchToolValue(
         args: [String: Value],
         authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
@@ -691,7 +695,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         return value
     }
 
-    private static func executeFileSearch(
+    private nonisolated static func executeFileSearch(
         args: [String: Value],
         authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
@@ -1060,7 +1064,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         return reply
     }
 
-    static func searchRetryableFailureDTO(
+    nonisolated static func searchRetryableFailureDTO(
         for error: StoreBackedWorkspaceSearchError,
         worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) -> ToolResultDTOs.SearchResultDTO {
@@ -1094,7 +1098,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         )
     }
 
-    static func searchBackpressureDTO(
+    nonisolated static func searchBackpressureDTO(
         for error: StoreBackedWorkspaceSearchAdmissionError,
         worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) -> ToolResultDTOs.SearchResultDTO {

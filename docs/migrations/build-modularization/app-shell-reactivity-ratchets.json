@@ -16,9 +16,6 @@
     "Sources/RepoPrompt/App/AppDelegate.swift": {
       "app_observable_object": 1
     },
-    "Sources/RepoPrompt/App/AppWindowOpener.swift": {
-      "app_observable_object": 1
-    },
     "Sources/RepoPrompt/App/Notifications/NotificationService.swift": {
       "did_become_active_observer": 1
     },
@@ -34,11 +31,7 @@
     "Sources/RepoPrompt/App/WindowState+WindowAndTitlebar.swift": {
       "did_become_active_observer": 1
     },
-    "Sources/RepoPrompt/App/WindowState.swift": {
-      "app_observable_object": 1
-    },
     "Sources/RepoPrompt/App/WindowStateManager.swift": {
-      "app_observable_object": 1,
       "did_become_active_observer": 2
     }
   }
