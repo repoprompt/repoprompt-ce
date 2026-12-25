@@ -212,7 +212,7 @@ final class ACPIntegratedAgentModeRunner {
                 )
                 return nil
             }
-            if let runID = recovery.droppedRunID, hasReusableSession,
+            if let runID = recovery.droppedRunID,
                !ACPDeferredRouteRecovery.commitDroppedRouteReplacement(
                    runID: runID, session: session, runRequest: runRequest,
                    origin: origin, antigravityHostIsDrained: antigravityHostIsDrained, retirement: recovery.retirement

@@ -22,6 +22,26 @@ import SwiftUI
 
 private let log = mcpConnectionManagerLog
 
+private struct CompletedCatalogList {
+    let startup: MCPStartupCatalog?
+    let firstListInputs: MCPRunCatalogOfferInputs?
+    let result: ListTools.Result
+    let completion: ServerNetworkManager.RunCatalogListCompletion
+    let hydrated: Bool
+    let runID: UUID?
+    let shapingRoute: AgentSessionLinkRunCatalogRouteToken?
+    let advertisementRevision: UInt64
+    let offerExpiresAt: Date?
+
+    func isCurrent(for socket: MCPRunCatalogSocketIncarnation, in network: isolated ServerNetworkManager) -> Bool {
+        network.runCatalogSocketIsCurrent(socket) && network.runIDByConnectionID[socket.connectionID] == runID
+            && (startup.map { MCPStartupCatalog.current(for: socket, in: network) === $0 } ?? true)
+            && ServerNetworkManager.catalogAdvertisementRevision == advertisementRevision
+            && (offerExpiresAt.map { Date() < $0 } ?? true)
+            && (shapingRoute == nil || network.isCurrentCatalogRouteToken(shapingRoute))
+    }
+}
+
 extension ServerNetworkManager {
     private enum AgentsMapSendMethod: MCP.Method {
         static let name = AgentsMapDirectSend.method
@@ -273,17 +293,6 @@ extension ServerNetworkManager {
         }
     }
 
-    private struct CompletedCatalogList {
-        let startup: MCPStartupCatalog?
-        let result: ListTools.Result
-        let completion: RunCatalogListCompletion
-        let hydrated: Bool
-        let runID: UUID?
-        let shapingRoute: AgentSessionLinkRunCatalogRouteToken?
-        let advertisementRevision: UInt64
-        let offerExpiresAt: Date?
-    }
-
     private static let runCatalogNotReadyDetail = "Tool catalog not ready. Please retry."
 
     private struct CatalogSampleRejected: Error {}
@@ -391,13 +400,16 @@ extension ServerNetworkManager {
             (readinessDeadline.map { ContinuousClock.now < $0 } ?? true) && admissionIsCurrent()
         }
         func responseIsCurrent() -> Bool {
-            resampleIsCurrent() && runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
-                && (completed.startup.map { MCPStartupCatalog.current(for: incarnation, in: self) === $0 } ?? true)
-                && Self.catalogAdvertisementRevision == completed.advertisementRevision
-                && (completed.offerExpiresAt.map { Date() < $0 } ?? true)
-                && (completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute))
+            resampleIsCurrent() && completed.isCurrent(for: incarnation, in: self)
         }
         if let commitList = completed.completion.commitList {
+            if let inputs = completed.firstListInputs, let route = completed.shapingRoute {
+                let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
+                guard await inputs.matchesMembership(for: route.observerEndpoint.sessionID, in: authority) else {
+                    throw catalogSampleRejected("membership", incarnation: incarnation, runID: completed.runID)
+                }
+                try Task.checkCancellation()
+            }
             guard responseIsCurrent() else {
                 throw catalogSampleRejected("response", incarnation: incarnation, runID: completed.runID)
             }
@@ -628,7 +640,8 @@ extension ServerNetworkManager {
         #endif
         connectionLog("Returning \(tools.count) available tools for \(connectionID)")
         return CompletedCatalogList(
-            startup: startup, result: ListTools.Result(tools: tools), completion: completion,
+            startup: startup, firstListInputs: firstList ? offerInputs : nil,
+            result: ListTools.Result(tools: tools), completion: completion,
             hydrated: hydrated, runID: offerRunID, shapingRoute: sessionLinkGrantSnapshot?.routeToken,
             advertisementRevision: advertisementRevision, offerExpiresAt: qualifiedOfferExpiry
         )

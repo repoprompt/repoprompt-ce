@@ -5909,6 +5909,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     }
 
     func setTurnInFlight(_ value: Bool) {
+        guard idleRetirement.admitWork() else { return }
         turnInFlight = value
     }
 
@@ -5969,6 +5970,13 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         }
         try await routeInstallation?.value
         return NativeAgentRuntimeSessionRef(sessionID: existingSessionID ?? "monitor-native-session")
+    }
+
+    private var idleRetirement = AgentIdleRetirement()
+
+    func claimIdleRetirement() async -> (claim: AgentIdleRetirement.Claim, sessionID: String?)? {
+        guard !turnInFlight, let claim = idleRetirement.claim() else { return nil }
+        return (claim, "monitor-native-session")
     }
 
     func currentSessionRef() async -> NativeAgentRuntimeSessionRef {

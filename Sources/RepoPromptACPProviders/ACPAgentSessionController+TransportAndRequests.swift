@@ -302,7 +302,7 @@ extension ACPAgentSessionController {
     }
 
     func handleNotification(method: String, params: [String: Any], inboundSequence: UInt64) {
-        guard antigravityHeadlessTools?.violation == nil, admitUnlessRetiring() else { return }
+        guard antigravityHeadlessTools?.violation == nil, idleRetirement.admitWork() else { return }
         guard method == "session/update" else { return }
         #if DEBUG
             captureRawACPEvent(
@@ -523,7 +523,7 @@ extension ACPAgentSessionController {
     }
 
     func handlePermissionRequest(id: JSONRPCID, params: [String: Any]) {
-        guard admitUnlessRetiring() else { return }
+        guard idleRetirement.admitWork() else { return }
         switch state {
         case .failed, .closing, .closed:
             return

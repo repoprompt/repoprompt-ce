@@ -520,6 +520,14 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
         }
 
         func testActivatedOverseerFirstListResamplesBeforeUnlinkPublication() async throws {
+            try await assertFirstListResamplesOnUnlink(atResponseCommit: false)
+        }
+
+        func testActivatedOverseerFirstListRechecksUnlinkAtResponseCommit() async throws {
+            try await assertFirstListResamplesOnUnlink(atResponseCommit: true)
+        }
+
+        private func assertFirstListResamplesOnUnlink(atResponseCommit: Bool) async throws {
             try await withRestoredAgent(outbound: true, activateOverseer: true) { client, bindings, _, reference in
                 let grant = try XCTUnwrap(reference)
                 let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
@@ -532,15 +540,20 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                     observedOutbound.withLock { $0.append(outbound) }
                     return tools
                 }
-                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.arriveAndWait() }
+                if atResponseCommit {
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting { await gate.arriveAndWait() }
+                } else {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.arriveAndWait() }
+                }
                 let request = Task.detached { try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5) }
                 let entered = await gate.waitUntilEntered(timeout: .seconds(3))
                 await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
                 guard entered else {
                     await manager.debugSetReturnedCatalogToolsForTesting(nil)
                     await gate.release()
                     request.cancel()
-                    return XCTFail("Expected tools/list to reach expected-surface checkpoint")
+                    return XCTFail("Expected tools/list to reach the requested first-list checkpoint")
                 }
 
                 // Revoke at the authority while the MainActor change feed and bridge

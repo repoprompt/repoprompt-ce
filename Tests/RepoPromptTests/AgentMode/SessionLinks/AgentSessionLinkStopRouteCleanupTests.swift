@@ -185,7 +185,11 @@ private actor StopRoutePolicyStore {
 
 @MainActor
 final class ACPDeferredRouteRecoveryTests: XCTestCase {
-    private enum Scenario { case dropped, absent, wrongPolicy, superseded, stoppedWithoutEvidence, openTool }
+    private enum Scenario { case dropped, absent, wrongPolicy, superseded, stoppedWithoutEvidence, openTool, promptInFlight }
+
+    func testDroppedRouteCannotRetireControllerDuringPromptSettlement() async throws {
+        try await exercise(.promptInFlight)
+    }
 
     func testDroppedRouteCannotRetireControllerWithOpenNativeTool() async throws {
         try await exercise(.openTool)
@@ -254,6 +258,9 @@ final class ACPDeferredRouteRecoveryTests: XCTestCase {
         )
         let barrier = AgentRunTerminalCommitBarrier()
         var probes = 0
+        let settlement = TestReleaseFence()
+        defer { settlement.release() }
+        var prompt: Task<Void, Error>?
         let runner = ACPIntegratedAgentModeRunner(
             hooks: harness.hooks, terminalCommitBarrier: barrier, toolTrackingHooks: .noOp,
             antigravityHostIsDrained: { $0 == runID }, droppedTransport: { id in
@@ -265,6 +272,15 @@ final class ACPDeferredRouteRecoveryTests: XCTestCase {
                 }
                 if scenario == .superseded { _ = session.beginRunAttempt(source: "successor") }
                 if scenario == .absent { return await ACPDeferredRouteRecovery.droppedTransport(runID: id) }
+                if scenario == .promptInFlight {
+                    prompt = Task {
+                        try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "prior turn")) {
+                            await settlement.enterAndWait()
+                        }
+                    }
+                    let reached = await settlement.waitUntilEntered()
+                    XCTAssertTrue(reached)
+                }
                 if scenario == .openTool {
                     await controller.handleNotification(method: "session/update", params: [
                         "sessionId": resumeID,
@@ -289,6 +305,21 @@ final class ACPDeferredRouteRecoveryTests: XCTestCase {
         )
         XCTAssertEqual(probes, 1)
         switch scenario {
+        case .promptInFlight:
+            XCTAssertNil(prepared)
+            XCTAssertTrue(leases.isEmpty)
+            XCTAssertTrue(session.acpController === controller)
+            XCTAssertEqual(session.runID, runID)
+            XCTAssertEqual(startOutcome.outcome, .startFailed(message: ACPDeferredRouteRecovery.busyRefusal(for: .antigravity)))
+            let live = await controller.hasLiveProviderSession
+            XCTAssertTrue(live)
+            settlement.release()
+            let pending = try XCTUnwrap(prompt)
+            try await pending.value
+            let reusable = await controller.hasReusableSession
+            XCTAssertTrue(reusable)
+            XCTAssertEqual(provider.promptedMessages.count, 1)
+            return
         case .superseded, .stoppedWithoutEvidence, .openTool:
             XCTAssertNil(prepared)
             let reusable = await controller.hasReusableSession

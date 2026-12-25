@@ -136,6 +136,17 @@ final class MCPStartupCatalog: @unchecked Sendable {
     }
 }
 
+extension MCPRunCatalogOfferInputs {
+    /// Read both directions in one authority turn. The presentation feed can still be
+    /// waiting for MainActor even though a link has already been revoked.
+    func matchesMembership(
+        for sessionID: UUID, in authority: isolated DomainAgentSessionLinkAuthority
+    ) -> Bool {
+        outboundRevision == authority.observerLinkSetRevision(sessionID)
+            && inboundRevision == authority.targetLinkSetRevision(sessionID)
+    }
+}
+
 extension MCPHostRouteResources {
     func publishStartupCatalog(
         receipt: MCPRunRoutingCleanupReceipt,

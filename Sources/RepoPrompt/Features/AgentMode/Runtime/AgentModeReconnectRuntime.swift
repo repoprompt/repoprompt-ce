@@ -57,6 +57,7 @@ enum AgentModeReconnectRuntime {
               session.pendingSupersedingTurnCompletions == 0, session.claudeSteeringFlushTask == nil,
               session.acpSteeringFlushTask == nil, !session.hasActiveClaudeCooperativeSettlementHolds(),
               session.codexNativeToolLiveness.inFlight.isEmpty, session.codexPendingTurnKind == nil,
+              !runService.dependencies.codexCoordinator.hasCodexStartupClaim(for: session),
               runService.dependencies.codexCoordinator.pendingCodexStartsByTabID[session.tabID] == nil,
               session.codexAuthoritativeActiveTurn == nil, session.codexAnonymousActiveTurn == nil,
               session.codexPendingSteerLifecycleReconciliation == nil, session.codexPendingAuthRetryTurn == nil,
@@ -69,7 +70,7 @@ enum AgentModeReconnectRuntime {
             return false
         }
         if let listener = runService.dependencies.claudeCoordinator.controllerListeners[session.tabID],
-           listener.pendingProviderTurnID != nil || !listener.pendingApprovalIDs.isEmpty { return false }
+           listener.isBusy || listener.adoptionTask != nil || !listener.pendingApprovalIDs.isEmpty { return false }
         guard let claim else { return !session.isComposerSubmissionInFlight }
         return claim.command?.identity == target.writer && scope.submissions.isCurrent(claim)
     }
@@ -97,26 +98,37 @@ enum AgentModeReconnectRuntime {
             await controller.shutdown()
             return true
         }
-        let claudeRef = await session.claudeController?.currentSessionRef()
-        guard current() else { return false }
-        do {
-            try await AgentSessionWorktreeRuntime.requireIdleProvider(session)
-        } catch {
-            // Unverified provider state (including an unreadable Codex thread) is not idle.
-            return false
-        }
-        guard current() else { return false }
-        // From here through detachment there is no suspension. Never clear tab state after await.
         if let controller = session.claudeController {
+            guard let idle = await controller.claimIdleRetirement(), current(),
+                  session.claudeController === controller, idle.claim.commit() else { return false }
             let claude = runService.dependencies.claudeCoordinator
             guard let detached = claude.detachClaudeController(
                 controller, from: session, removeToolTracking: true, preservingAttemptEvents: false
             ) else { return false }
             AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-            _ = claude.updateProviderSessionIDIfNeeded(claudeRef?.sessionID, for: session)
+            _ = claude.updateProviderSessionIDIfNeeded(idle.sessionID, for: session)
             await claude.retireClaudeController(detached, for: session, captureProviderSessionID: false)
         } else if let controller = session.codexController {
+            do {
+                try await AgentSessionWorktreeRuntime.requireIdleProvider(session)
+            } catch {
+                // An unreadable Codex thread cannot be proven idle.
+                return false
+            }
+            guard current(), session.codexController === controller else { return false }
             let codex = runService.dependencies.codexCoordinator
+            // A stopped first turn may have a live thread but no assistant rows.
+            // Use the same mandatory resume as a context-window edit.
+            let required = session.codexWindowResumeCandidateThreadID
+            guard !controller.hasActiveThread || required != nil else { return false }
+            if let required, session.codexWindowResumeThreadID != required {
+                session.codexWindowResumeThreadID = required
+                // Invalidation schedules the save when it first sets the reconnect flag.
+                if session.codexNeedsReconnect {
+                    session.isDirty = true
+                    codex.persistenceRuntime?.scheduleSave(for: session)
+                }
+            }
             codex.cancelCodexThreadNameSync(for: session.tabID)
             let tracking = codex.toolTrackingByTabID.removeValue(forKey: session.tabID)
             guard codex.invalidateCodexControllerForReconnect(

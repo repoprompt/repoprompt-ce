@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptMCPServer
@@ -30,7 +31,7 @@ enum ACPDeferredRouteRecovery {
 
     struct Probe {
         let droppedRunID: UUID?
-        let retirement: ACPAgentSessionController.IdleRetirementClaim?
+        let retirement: AgentIdleRetirement.Claim?
     }
 
     /// The dropped route cannot serve this turn, and its busy process cannot be replaced for it.
@@ -79,14 +80,15 @@ enum ACPDeferredRouteRecovery {
         {
             droppedRunID = runID
         }
-        let retirement = droppedRunID == nil ? nil : await controller.claimIdleRetirement()
+        guard let droppedRunID, await !controller.isRetired else { return Probe(droppedRunID: nil, retirement: nil) }
+        let retirement = await controller.claimIdleRetirement()
         return Probe(droppedRunID: droppedRunID, retirement: retirement)
     }
 
     /// Recheck the exact process after all probes. This turn has not sent anything;
     /// callers fall through to ordinary replacement with the original resume request once.
-    /// Call only while the session is reusable: a process that ended during the probe has no
-    /// work to protect and takes that ordinary replacement without a commit.
+    /// Only a retired process can skip this commit. A prompt that is still settling also
+    /// makes a controller non-reusable, but it must retain its process and route.
     @MainActor
     static func commitDroppedRouteReplacement(
         runID: UUID,
@@ -94,7 +96,7 @@ enum ACPDeferredRouteRecovery {
         runRequest: ACPRunRequest,
         origin: AgentSessionRuntimeStore.Command,
         antigravityHostIsDrained: (UUID) -> Bool,
-        retirement: ACPAgentSessionController.IdleRetirementClaim?
+        retirement: AgentIdleRetirement.Claim?
     ) -> Bool {
         guard session.runID == runID, session.providerSessionID == runRequest.resumeSessionID,
               let route = origin.writer.scope.executableHost?.route, !route.isClosing,
