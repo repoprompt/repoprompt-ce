@@ -9,7 +9,9 @@ import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptTestSupport
+import RepoPromptVCS
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 private actor SavedHostListenerProbe {
@@ -337,6 +339,860 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
 
     func testTopLevelDelegatesBuildToEngineerAndReadsCompletedArtifact() async throws {
         try await exerciseSavedHost(.delegatedArtifact)
+    }
+
+    func testBoundOracleSurvivesSiblingWorktreeChanges() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("OracleWorktreeScope-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let git = try ReviewGitRepositoryFixture(name: "OracleWorktreeScope", parentDirectory: directory)
+        let mainRoot = try git.makeRepository(named: "repo", files: [
+            "Witness.swift": "let witnessMarker = \"MAIN_CHECKOUT_MARKER\"\n"
+        ])
+        let secondaryRepo = try git.makeRepository(named: "repo-two", files: [
+            "Secondary.swift": "let secondaryMarker = \"REPO2_CANONICAL_MARKER\"\n"
+        ])
+        let worktreeA = git.sandbox.appendingPathComponent("wt-a", isDirectory: true)
+        let worktreeB1 = git.sandbox.appendingPathComponent("wt-b1", isDirectory: true)
+        let worktreeB2 = git.sandbox.appendingPathComponent("wt-b2", isDirectory: true)
+        let unboundWorktree = git.sandbox.appendingPathComponent("wt-unbound", isDirectory: true)
+        try git.runGit(["worktree", "add", "-b", "branch-a", worktreeA.path], at: mainRoot)
+        try git.runGit(["worktree", "add", "-b", "branch-b1", worktreeB1.path], at: mainRoot)
+        try git.runGit(["worktree", "add", "-b", "branch-b2", worktreeB2.path], at: mainRoot)
+        try "let witnessMarker = \"WORKTREE_A_MARKER\"\n".write(
+            to: worktreeA.appendingPathComponent("Witness.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "let witnessMarker = \"WORKTREE_B1_MARKER\"\n".write(
+            to: worktreeB1.appendingPathComponent("Witness.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "let witnessMarker = \"WORKTREE_B2_MARKER\"\n".write(
+            to: worktreeB2.appendingPathComponent("Witness.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+        func makeBinding(id: String, logical: URL, worktree: URL) throws -> AgentSessionWorktreeBinding {
+            let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: worktree))
+            return AgentSessionWorktreeBinding(
+                id: id,
+                repositoryID: identity.repository.repositoryID,
+                repoKey: identity.repository.repoKey,
+                logicalRootPath: logical.path,
+                logicalRootName: logical.lastPathComponent,
+                worktreeID: identity.worktreeID,
+                worktreeRootPath: identity.worktreeRootPath,
+                commonGitDir: identity.repository.commonGitDir,
+                isMainWorktree: identity.isMain,
+                source: "test"
+            )
+        }
+        let bindingA = try makeBinding(id: "binding-a", logical: mainRoot, worktree: worktreeA)
+        let bindingB1 = try makeBinding(id: "binding-b1", logical: mainRoot, worktree: worktreeB1)
+        let bindingB2 = try makeBinding(id: "binding-b2", logical: mainRoot, worktree: worktreeB2)
+
+        let keys = KeyManager()
+        let oracleTransport = ControlledHostOracleTransport()
+        await oracleTransport.registerHeldTag("SIBLING_GROUP_A")
+        await oracleTransport.registerHeldTag("SIBLING_MAIN_ONLY")
+        await oracleTransport.registerHeldTag("SIBLING_MIXED_ROOT")
+        let preferences = GlobalSettingsStore.shared
+        let priorAdditional = preferences.additionalOracleModelRaws()
+        try preferences.setAdditionalOracleModelRaws([AIModel.gpt54.rawValue], commit: false)
+        defer { try? preferences.setAdditionalOracleModelRaws(priorAdditional, commit: false) }
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys, sendPromptOverride: { await oracleTransport.send($0, model: $1) }),
+            keyManager: keys,
+            loadStoredDataOnInit: false
+        )
+        settings.isOpenAIKeyValid = true
+        let transport = MCPService(
+            controller: ServerController(),
+            hostBootstrapOperation: {},
+            controllerStartOperation: {},
+            controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerEnvironment = AppSavedAgentSessionExecution.ProviderEnvironment(
+            resources: .init(
+                headless: { _, _ in preconditionFailure("unused") },
+                acp: { _, _ in preconditionFailure("unused") },
+                controller: { _, _ in preconditionFailure("unused") }
+            ),
+            settings: settings,
+            mcpTransport: transport
+        )
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app,
+            profileIdentifier: "oracle-scope-\(UUID())",
+            storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+
+        do {
+            try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+                let parentSessionID = UUID()
+                let sessionA = UUID()
+                let sessionMainOnly = UUID()
+                let sessionMixed = UUID()
+                var tabA = ComposeTabState(activeAgentSessionID: sessionA)
+                tabA.selection = StoredSelection(selectedPaths: [mainRoot.appendingPathComponent("Witness.swift").path])
+                var tabMainOnly = ComposeTabState(activeAgentSessionID: sessionMainOnly)
+                tabMainOnly.selection = StoredSelection(selectedPaths: [mainRoot.appendingPathComponent("Witness.swift").path])
+                var tabMixed = ComposeTabState(activeAgentSessionID: sessionMixed)
+                tabMixed.selection = StoredSelection(selectedPaths: [
+                    mainRoot.appendingPathComponent("Witness.swift").path,
+                    secondaryRepo.appendingPathComponent("Secondary.swift").path
+                ])
+                let workspaceStorage = directory.appendingPathComponent("workspace-storage", isDirectory: true)
+                try FileManager.default.createDirectory(at: workspaceStorage, withIntermediateDirectories: true)
+                let workspace = WorkspaceModel(
+                    name: "Oracle Scope Workspace",
+                    repoPaths: [mainRoot.path, secondaryRepo.path],
+                    customStoragePath: workspaceStorage,
+                    composeTabs: [tabA, tabMainOnly, tabMixed]
+                )
+                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 201)
+                let created = try await authority.create(workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace))
+                XCTAssertEqual(created.disposition, .applied)
+
+                let sessionService = AgentSessionDataService()
+                _ = try await sessionService.saveAgentSession(
+                    AgentSession(
+                        id: sessionA,
+                        workspaceID: workspace.id,
+                        composeTabID: tabA.id,
+                        name: "Linked Child A",
+                        items: [],
+                        parentSessionID: parentSessionID,
+                        worktreeBindings: [bindingA]
+                    ),
+                    for: workspace
+                )
+                _ = try await sessionService.saveAgentSession(
+                    AgentSession(
+                        id: sessionMainOnly,
+                        workspaceID: workspace.id,
+                        composeTabID: tabMainOnly.id,
+                        name: "Main Only Control",
+                        items: [],
+                        worktreeBindings: []
+                    ),
+                    for: workspace
+                )
+                _ = try await sessionService.saveAgentSession(
+                    AgentSession(
+                        id: sessionMixed,
+                        workspaceID: workspace.id,
+                        composeTabID: tabMixed.id,
+                        name: "Mixed Root Control",
+                        items: [],
+                        worktreeBindings: [bindingA]
+                    ),
+                    for: workspace
+                )
+
+                let windows = WindowStatesManager.shared
+                let manager = ServerNetworkManager.shared
+                let baseline = await manager.debugTransportState()
+                var registeredConnections: [UUID] = []
+                addTeardownBlock {
+                    for connectionID in registeredConnections {
+                        await manager.debugRemoveConnection(connectionID)
+                    }
+                    if !baseline.isRunning { await manager.stop() }
+                    await manager.setEnabled(baseline.isEnabled)
+                }
+
+                @MainActor
+                func prepareBoundRoute(
+                    for targetSessionID: UUID
+                ) async throws -> (host: AgentSessionRuntimeHost, writer: AgentSessionRuntimeStore.Writer, runID: UUID, connectionID: UUID) {
+                    windows.sessionLinkHost.beginPreparedOversightPreparation(targetSessionID)
+                    let writer = try await windows.sessionLinkHost.prepareSavedOversightTarget(
+                        targetSessionID,
+                        providerEnvironment: providerEnvironment,
+                        isStillAuthorized: { true }
+                    ).get()
+                    let host = try XCTUnwrap(writer.scope.executableHost)
+                    let session = writer.session
+                    let runID = UUID()
+                    let connectionID = UUID()
+                    registeredConnections.append(connectionID)
+                    session.installRunID(runID)
+                    _ = session.beginRunAttempt(source: "oracle-scope-test")
+                    await manager.debugInstallDirectAdmissionConnectionForTesting(
+                        connectionID: connectionID,
+                        connection: TestMCPServerConnection()
+                    )
+                    let resolve = try XCTUnwrap(host.captureProviderContext(runID: runID, tabID: session.tabID))
+                    let receipt = MCPRunRoutingCleanupReceipt(
+                        managerIdentity: ObjectIdentifier(windows),
+                        policyID: UUID(),
+                        runID: runID,
+                        routeID: host.routeID,
+                        routingAuthorityGeneration: 1,
+                        routingWaitGeneration: nil,
+                        routeOwner: host.route,
+                        providerContextResolver: resolve,
+                        usesExplicitProviderContext: true
+                    )
+                    let installed = await host.route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: session.tabID)
+                    let token = try XCTUnwrap(installed?.token)
+                    let committed = await host.route.canCommitPendingPolicy(receipt, token: token)
+                    XCTAssertTrue(committed)
+                    await manager.debugSeedConnectionRunRouting(
+                        connectionID: connectionID,
+                        runID: runID,
+                        purpose: .agentModeRun,
+                        windowID: host.routeID,
+                        registration: receipt
+                    )
+                    return (host, writer, runID, connectionID)
+                }
+
+                let routeA = try await prepareBoundRoute(for: sessionA)
+                defer {
+                    routeA.writer.session.endCurrentRunAttempt(source: "cleanup-a")
+                    routeA.writer.session.clearRunID(ifCurrent: routeA.runID)
+                    windows.sessionLinkHost.endPreparedOversightPreparation(sessionA)
+                }
+                let store = try XCTUnwrap(routeA.host.workspaceActivation?.catalogFileLease?.resources.files)
+                let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+                let ownerB = UUID()
+                XCTAssertNotEqual(sessionA, ownerB)
+                let materializer = WorkspaceRootBindingProjectionMaterializer(store: store)
+                let otherStore = WorkspaceFileContextStore()
+
+                // 1. Linked child A runs a 2-member group ask_oracle with export_response=true while B churns in the same store.
+                let invocationA = ToolInvocationContext.trustedLocal(
+                    toolName: MCPWindowToolName.askOracle,
+                    metadata: .init(connectionID: routeA.connectionID, clientName: nil, windowID: routeA.host.routeID, invocationID: UUID())
+                )
+                let groupTaskA = Task { @MainActor in
+                    try await routeA.host.executeHostOracle(
+                        name: MCPWindowToolName.askOracle,
+                        args: [
+                            "message": .string("SIBLING_GROUP_A"),
+                            "model": .string(AIModel.gpt54Mini.rawValue),
+                            "additional_oracles": .array([.string(AIModel.gpt54.rawValue)]),
+                            "export_response": .bool(true)
+                        ],
+                        invocation: invocationA
+                    )
+                }
+                do {
+                    try await AsyncTestWait.waitUntil("both group lanes for A reached the provider", timeout: 10) {
+                        await oracleTransport.calls(matching: "SIBLING_GROUP_A").count == 2
+                    }
+
+                    // Control: create a worktree without binding it in the store.
+                    try git.runGit(["worktree", "add", "-b", "branch-unbound", unboundWorktree.path], at: mainRoot)
+
+                    // B creates and binds worktree B1 in the shared store.
+                    let projectionB1 = await materializer.materialize(sessionID: ownerB, bindings: [bindingB1], visibleRoots: visibleRoots)
+                    XCTAssertNotNil(projectionB1)
+                    let loadedB1 = await store.exactRootRef(path: bindingB1.worktreeRootPath, kind: .sessionWorktree)
+                    XCTAssertNotNil(loadedB1)
+
+                    // B rebinds to worktree B2 -> prove B1 actually unloaded (last owner released).
+                    let projectionB2 = await materializer.materialize(sessionID: ownerB, bindings: [bindingB2], visibleRoots: visibleRoots)
+                    XCTAssertNotNil(projectionB2)
+                    let unloadedB1 = await store.exactRootRef(path: bindingB1.worktreeRootPath, kind: .sessionWorktree)
+                    XCTAssertNil(unloadedB1, "Rebinding B must unload B1 when B was its last owner")
+
+                    // Control: aborted preparation on B (deferred/refused change).
+                    let abortedPrep = try await materializer.prepare(
+                        sessionID: ownerB,
+                        bindings: [bindingB1],
+                        visibleRoots: visibleRoots,
+                        startupContext: nil,
+                        initializationHintsByBindingID: [:]
+                    )
+                    await materializer.abort(abortedPrep)
+
+                    // B unbinds and retires -> prove B2 actually unloaded.
+                    await materializer.release(sessionID: ownerB)
+                    let unloadedB2 = await store.exactRootRef(path: bindingB2.worktreeRootPath, kind: .sessionWorktree)
+                    XCTAssertNil(unloadedB2, "Retiring B must unload B2 when B was its last owner")
+
+                    // Control: another independent store loads and unloads a worktree.
+                    let otherRoot = try await otherStore.loadRoot(path: bindingB1.worktreeRootPath, kind: .sessionWorktree)
+                    await otherStore.unloadRoot(id: otherRoot.id)
+
+                    // Wait past one 2-second watchdog check in OracleConversationExecution.
+                    try await Task.sleep(for: .milliseconds(2400))
+
+                    let callsA = await oracleTransport.calls(matching: "SIBLING_GROUP_A")
+                    XCTAssertEqual(callsA.count, 2, "Must dispatch exactly once per member")
+                    for call in callsA {
+                        XCTAssertTrue(call.combinedXML.contains("WORKTREE_A_MARKER"))
+                        XCTAssertFalse(call.combinedXML.contains("WORKTREE_B1_MARKER"))
+                        XCTAssertFalse(call.combinedXML.contains("WORKTREE_B2_MARKER"))
+                        XCTAssertFalse(call.combinedXML.contains("MAIN_CHECKOUT_MARKER"))
+                        await oracleTransport.complete(callID: call.id, text: "Answer A from \(call.model.rawValue)")
+                    }
+
+                    let resultA = try await groupTaskA.value
+                    XCTAssertEqual(resultA.objectValue?["context_id"]?.stringValue, tabA.id.uuidString)
+                    XCTAssertEqual(resultA.objectValue?["agent_session_id"]?.stringValue, sessionA.uuidString)
+                    XCTAssertEqual(resultA.objectValue?["agent_run_id"]?.stringValue, routeA.runID.uuidString)
+                    let lanesA = try XCTUnwrap(resultA.objectValue?["oracle_results"]?.arrayValue)
+                    XCTAssertEqual(lanesA.compactMap { $0.objectValue?["status"]?.stringValue }, ["completed", "completed"])
+                    for lane in lanesA {
+                        let chatID = try XCTUnwrap(lane.objectValue?["chat_id"])
+                        let log = try await routeA.host.executeHostOracle(
+                            name: MCPWindowToolName.oracleChatLog,
+                            args: ["chat_id": chatID],
+                            invocation: .trustedLocal(
+                                toolName: MCPWindowToolName.oracleChatLog,
+                                metadata: .init(connectionID: routeA.connectionID, clientName: nil, windowID: routeA.host.routeID, invocationID: UUID())
+                            )
+                        )
+                        XCTAssertEqual(log.objectValue?["messages"]?.arrayValue?.count, 1)
+                    }
+                    // Verify export exists ONLY under worktree A, never under main or B.
+                    let logicalExportPath = try XCTUnwrap(resultA.objectValue?["oracle_export_path"]?.stringValue)
+                    let resolvedMainRoot = mainRoot.resolvingSymlinksInPath().standardizedFileURL
+                    let resolvedLogicalExport = URL(fileURLWithPath: logicalExportPath).resolvingSymlinksInPath().standardizedFileURL.path
+                    let relativeExport = resolvedLogicalExport.replacingOccurrences(of: resolvedMainRoot.path + "/", with: "")
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: worktreeA.appendingPathComponent(relativeExport).path))
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: mainRoot.appendingPathComponent(relativeExport).path))
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: worktreeB1.appendingPathComponent(relativeExport).path))
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: worktreeB2.appendingPathComponent(relativeExport).path))
+                } catch {
+                    XCTFail("Phase 1 (group A) failed: \(type(of: error)): \(error)")
+                    groupTaskA.cancel()
+                    await oracleTransport.finishAllHeld()
+                    _ = try? await groupTaskA.value
+                    await materializer.release(sessionID: ownerB)
+                    await materializer.release(sessionID: sessionA)
+                    throw error
+                }
+
+                // 2. Control: main-only (unbound) A survives sibling B churn in the same store.
+                let routeMain = try await prepareBoundRoute(for: sessionMainOnly)
+                defer {
+                    routeMain.writer.session.endCurrentRunAttempt(source: "cleanup-main")
+                    routeMain.writer.session.clearRunID(ifCurrent: routeMain.runID)
+                    windows.sessionLinkHost.endPreparedOversightPreparation(sessionMainOnly)
+                }
+                let mainStore = try XCTUnwrap(routeMain.host.workspaceActivation?.catalogFileLease?.resources.files)
+                XCTAssertTrue(mainStore === store, "Main-only session shares the workspace store")
+                let mainTask = Task { @MainActor in
+                    try await routeMain.host.executeHostOracle(
+                        name: MCPWindowToolName.askOracle,
+                        args: [
+                            "message": .string("SIBLING_MAIN_ONLY"),
+                            "model": .string(AIModel.gpt54Mini.rawValue),
+                            "additional_oracles": .array([])
+                        ],
+                        invocation: .trustedLocal(
+                            toolName: MCPWindowToolName.askOracle,
+                            metadata: .init(connectionID: routeMain.connectionID, clientName: nil, windowID: routeMain.host.routeID, invocationID: UUID())
+                        )
+                    )
+                }
+                do {
+                    try await AsyncTestWait.waitUntil("main-only ask_oracle reached provider", timeout: 10) {
+                        await oracleTransport.calls(matching: "SIBLING_MAIN_ONLY").count == 1
+                    }
+                    _ = await materializer.materialize(sessionID: ownerB, bindings: [bindingB1], visibleRoots: visibleRoots)
+                    await materializer.release(sessionID: ownerB)
+                    let mainCalls = await oracleTransport.calls(matching: "SIBLING_MAIN_ONLY")
+                    let mainCall = try XCTUnwrap(mainCalls.first)
+                    XCTAssertTrue(mainCall.combinedXML.contains("MAIN_CHECKOUT_MARKER"))
+                    XCTAssertFalse(mainCall.combinedXML.contains("WORKTREE_A_MARKER"))
+                    await oracleTransport.complete(callID: mainCall.id, text: "Main-only OK")
+                    let mainResult = try await mainTask.value
+                    XCTAssertEqual(mainResult.objectValue?["response"]?.stringValue, "Main-only OK")
+                } catch {
+                    XCTFail("Phase 2 (main-only) failed: \(type(of: error)): \(error)")
+                    mainTask.cancel()
+                    await oracleTransport.finishAllHeld()
+                    _ = try? await mainTask.value
+                    await materializer.release(sessionID: ownerB)
+                    throw error
+                }
+
+                // 3. Control: mixed-root A (repo bound to wt-a + secondaryRepo canonical) survives sibling B churn.
+                let routeMixed = try await prepareBoundRoute(for: sessionMixed)
+                defer {
+                    routeMixed.writer.session.endCurrentRunAttempt(source: "cleanup-mixed")
+                    routeMixed.writer.session.clearRunID(ifCurrent: routeMixed.runID)
+                    windows.sessionLinkHost.endPreparedOversightPreparation(sessionMixed)
+                }
+                let mixedTask = Task { @MainActor in
+                    try await routeMixed.host.executeHostOracle(
+                        name: MCPWindowToolName.askOracle,
+                        args: [
+                            "message": .string("SIBLING_MIXED_ROOT"),
+                            "model": .string(AIModel.gpt54Mini.rawValue),
+                            "additional_oracles": .array([])
+                        ],
+                        invocation: .trustedLocal(
+                            toolName: MCPWindowToolName.askOracle,
+                            metadata: .init(connectionID: routeMixed.connectionID, clientName: nil, windowID: routeMixed.host.routeID, invocationID: UUID())
+                        )
+                    )
+                }
+                do {
+                    try await AsyncTestWait.waitUntil("mixed-root ask_oracle reached provider", timeout: 10) {
+                        await oracleTransport.calls(matching: "SIBLING_MIXED_ROOT").count == 1
+                    }
+                    _ = await materializer.materialize(sessionID: ownerB, bindings: [bindingB1], visibleRoots: visibleRoots)
+                    await materializer.release(sessionID: ownerB)
+                    let mixedCalls = await oracleTransport.calls(matching: "SIBLING_MIXED_ROOT")
+                    let mixedCall = try XCTUnwrap(mixedCalls.first)
+                    XCTAssertTrue(mixedCall.combinedXML.contains("WORKTREE_A_MARKER"))
+                    XCTAssertTrue(mixedCall.combinedXML.contains("REPO2_CANONICAL_MARKER"))
+                    XCTAssertFalse(mixedCall.combinedXML.contains("MAIN_CHECKOUT_MARKER"))
+                    await oracleTransport.complete(callID: mixedCall.id, text: "Mixed-root OK")
+                    let mixedResult = try await mixedTask.value
+                    XCTAssertEqual(mixedResult.objectValue?["response"]?.stringValue, "Mixed-root OK")
+                } catch {
+                    XCTFail("Phase 3 (mixed-root) failed: \(type(of: error)): \(error)")
+                    mixedTask.cancel()
+                    await oracleTransport.finishAllHeld()
+                    _ = try? await mixedTask.value
+                    await materializer.release(sessionID: ownerB)
+                    throw error
+                }
+
+                await materializer.release(sessionID: ownerB)
+                await materializer.release(sessionID: sessionA)
+                await materializer.release(sessionID: sessionMixed)
+            }
+            _ = await runtime.shutdown()
+        } catch {
+            _ = await runtime.shutdown()
+            throw error
+        }
+    }
+
+    func testBoundOracleRejectsOwnScopeLoss() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("OracleOwnScopeLoss-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let git = try ReviewGitRepositoryFixture(name: "OracleOwnScopeLoss", parentDirectory: directory)
+        let repo1 = try git.makeRepository(named: "repo1", files: ["Witness1.swift": "let r1 = \"MAIN_1\"\n"])
+        let repo2 = try git.makeRepository(named: "repo2", files: ["Witness2.swift": "let r2 = \"MAIN_2\"\n"])
+        let wt1A = git.sandbox.appendingPathComponent("wt1-a", isDirectory: true)
+        let wt1Alt = git.sandbox.appendingPathComponent("wt1-alt", isDirectory: true)
+        let wt2A = git.sandbox.appendingPathComponent("wt2-a", isDirectory: true)
+        try git.runGit(["worktree", "add", "-b", "branch-1a", wt1A.path], at: repo1)
+        try git.runGit(["worktree", "add", "-b", "branch-1alt", wt1Alt.path], at: repo1)
+        try git.runGit(["worktree", "add", "-b", "branch-2a", wt2A.path], at: repo2)
+        try "let r1 = \"WT1_A\"\n".write(to: wt1A.appendingPathComponent("Witness1.swift"), atomically: true, encoding: .utf8)
+        try "let r2 = \"WT2_A\"\n".write(to: wt2A.appendingPathComponent("Witness2.swift"), atomically: true, encoding: .utf8)
+
+        func makeBinding(id: String, logical: URL, worktree: URL) throws -> AgentSessionWorktreeBinding {
+            let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: worktree))
+            return AgentSessionWorktreeBinding(
+                id: id,
+                repositoryID: identity.repository.repositoryID,
+                repoKey: identity.repository.repoKey,
+                logicalRootPath: logical.path,
+                logicalRootName: logical.lastPathComponent,
+                worktreeID: identity.worktreeID,
+                worktreeRootPath: identity.worktreeRootPath,
+                commonGitDir: identity.repository.commonGitDir,
+                isMainWorktree: identity.isMain,
+                source: "test"
+            )
+        }
+        let binding1A = try makeBinding(id: "b1a", logical: repo1, worktree: wt1A)
+        let binding1Alt = try makeBinding(id: "b1alt", logical: repo1, worktree: wt1Alt)
+        let binding2A = try makeBinding(id: "b2a", logical: repo2, worktree: wt2A)
+
+        let keys = KeyManager()
+        let oracleTransport = ControlledHostOracleTransport()
+        for tag in [
+            "LOSS_UNBIND_WATCHDOG", "LOSS_REBIND_IMMEDIATE", "LOSS_SECONDARY_ROOT",
+            "LOSS_DELETE_DIR", "LOSS_CANONICAL_LEASE", "LOSS_BG_STANDALONE"
+        ] {
+            await oracleTransport.registerHeldTag(tag)
+        }
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys, sendPromptOverride: { await oracleTransport.send($0, model: $1) }),
+            keyManager: keys,
+            loadStoredDataOnInit: false
+        )
+        settings.isOpenAIKeyValid = true
+        let transport = MCPService(
+            controller: ServerController(),
+            hostBootstrapOperation: {},
+            controllerStartOperation: {},
+            controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerEnvironment = AppSavedAgentSessionExecution.ProviderEnvironment(
+            resources: .init(
+                headless: { _, _ in preconditionFailure("unused") },
+                acp: { _, _ in preconditionFailure("unused") },
+                controller: { _, _ in preconditionFailure("unused") }
+            ),
+            settings: settings,
+            mcpTransport: transport
+        )
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app,
+            profileIdentifier: "oracle-own-loss-\(UUID())",
+            storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+
+        do {
+            try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+                let sessionID = UUID()
+                var tab = ComposeTabState(activeAgentSessionID: sessionID)
+                tab.selection = StoredSelection(selectedPaths: [
+                    repo1.appendingPathComponent("Witness1.swift").path,
+                    repo2.appendingPathComponent("Witness2.swift").path
+                ])
+                let workspaceStorage = directory.appendingPathComponent("workspace-storage", isDirectory: true)
+                try FileManager.default.createDirectory(at: workspaceStorage, withIntermediateDirectories: true)
+                let workspace = WorkspaceModel(
+                    name: "Own Scope Loss Workspace",
+                    repoPaths: [repo1.path, repo2.path],
+                    customStoragePath: workspaceStorage,
+                    composeTabs: [tab]
+                )
+                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 202)
+                let created = try await authority.create(workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace))
+                XCTAssertEqual(created.disposition, .applied)
+                _ = try await AgentSessionDataService().saveAgentSession(
+                    AgentSession(
+                        id: sessionID,
+                        workspaceID: workspace.id,
+                        composeTabID: tab.id,
+                        name: "Own Loss Session",
+                        items: [],
+                        worktreeBindings: [binding1A, binding2A]
+                    ),
+                    for: workspace
+                )
+
+                let windows = WindowStatesManager.shared
+                windows.sessionLinkHost.beginPreparedOversightPreparation(sessionID)
+                defer { windows.sessionLinkHost.endPreparedOversightPreparation(sessionID) }
+                let writer = try await windows.sessionLinkHost.prepareSavedOversightTarget(
+                    sessionID,
+                    providerEnvironment: providerEnvironment,
+                    isStillAuthorized: { true }
+                ).get()
+                let host = try XCTUnwrap(writer.scope.executableHost)
+                let session = writer.session
+                let runID = UUID()
+                let connectionID = UUID()
+                session.installRunID(runID)
+                _ = session.beginRunAttempt(source: "own-loss-test")
+                session.runState = .running
+                defer {
+                    session.runState = .idle
+                    session.endCurrentRunAttempt(source: "own-loss-cleanup")
+                    session.clearRunID(ifCurrent: runID)
+                }
+                let manager = ServerNetworkManager.shared
+                let baseline = await manager.debugTransportState()
+                addTeardownBlock {
+                    await manager.debugRemoveConnection(connectionID)
+                    if !baseline.isRunning { await manager.stop() }
+                    await manager.setEnabled(baseline.isEnabled)
+                }
+                await manager.debugInstallDirectAdmissionConnectionForTesting(
+                    connectionID: connectionID,
+                    connection: TestMCPServerConnection()
+                )
+
+                @MainActor
+                func bindCurrentPolicy() async throws {
+                    let resolve = try XCTUnwrap(host.captureProviderContext(runID: runID, tabID: session.tabID))
+                    let receipt = MCPRunRoutingCleanupReceipt(
+                        managerIdentity: ObjectIdentifier(windows),
+                        policyID: UUID(),
+                        runID: runID,
+                        routeID: host.routeID,
+                        routingAuthorityGeneration: 1,
+                        routingWaitGeneration: nil,
+                        routeOwner: host.route,
+                        providerContextResolver: resolve,
+                        usesExplicitProviderContext: true
+                    )
+                    let installed = await host.route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: session.tabID)
+                    let token = try XCTUnwrap(installed?.token)
+                    let committed = await host.route.canCommitPendingPolicy(receipt, token: token)
+                    XCTAssertTrue(committed)
+                    await manager.debugSeedConnectionRunRouting(
+                        connectionID: connectionID,
+                        runID: runID,
+                        purpose: .agentModeRun,
+                        windowID: host.routeID,
+                        registration: receipt
+                    )
+                }
+                try await bindCurrentPolicy()
+
+                let store = try XCTUnwrap(host.workspaceActivation?.catalogFileLease?.resources.files)
+                let chatData = ChatDataService(workspaceStorageDirectory: host.route.workspaceStorageDirectory)
+
+                func askArgs(_ tag: String, extra: [String: Value] = [:]) -> [String: Value] {
+                    [
+                        "message": .string(tag),
+                        "model": .string(AIModel.gpt54Mini.rawValue),
+                        "additional_oracles": .array([])
+                    ].merging(extra) { _, new in new }
+                }
+
+                @MainActor
+                func makeInvocation(_ name: String = MCPWindowToolName.askOracle) -> ToolInvocationContext {
+                    .trustedLocal(
+                        toolName: name,
+                        metadata: .init(connectionID: connectionID, clientName: nil, windowID: host.routeID, invocationID: UUID())
+                    )
+                }
+
+                // 1. Own unbind during streaming -> caught by 2-second watchdog with worktreeScopeUnavailable (not superseded), no saved history or export.
+                do {
+                    let beforeChats = try await chatData.chatSessionFiles(for: workspace)
+                    let task = Task { @MainActor in
+                        try await host.executeHostOracle(
+                            name: MCPWindowToolName.askOracle,
+                            args: askArgs("LOSS_UNBIND_WATCHDOG", extra: ["export_response": .bool(true)]),
+                            invocation: makeInvocation()
+                        )
+                    }
+                    try await AsyncTestWait.waitUntil("unbind watchdog call reached provider", timeout: 10) {
+                        await oracleTransport.calls(matching: "LOSS_UNBIND_WATCHDOG").count == 1
+                    }
+                    session.worktreeBindings = []
+                    do {
+                        _ = try await task.value
+                        XCTFail("Unbinding own worktree must fail closed with worktreeScopeUnavailable")
+                    } catch let failure as MCPFileToolAuthorityFailure {
+                        XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                    } catch {
+                        XCTFail("Sub-test 1 (unbind watchdog) threw unexpected error: \(type(of: error)): \(error)")
+                    }
+                    let afterChats = try await chatData.chatSessionFiles(for: workspace)
+                    XCTAssertEqual(Set(beforeChats), Set(afterChats), "Revoked turn must not save unauthorized chat history")
+                    session.worktreeBindings = [binding1A, binding2A]
+                }
+
+                // 2. Own rebind during streaming with immediate provider release -> post-provider check rejects with worktreeScopeUnavailable.
+                do {
+                    let task = Task { @MainActor in
+                        try await host.executeHostOracle(
+                            name: MCPWindowToolName.askOracle,
+                            args: askArgs("LOSS_REBIND_IMMEDIATE"),
+                            invocation: makeInvocation()
+                        )
+                    }
+                    try await AsyncTestWait.waitUntil("rebind immediate call reached provider", timeout: 10) {
+                        await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE").count == 1
+                    }
+                    let calls = await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE")
+                    let call = try XCTUnwrap(calls.first)
+                    session.worktreeBindings = [binding1Alt, binding2A]
+                    await oracleTransport.complete(callID: call.id, text: "Should never be published")
+                    do {
+                        _ = try await task.value
+                        XCTFail("Rebinding own worktree must fail closed on immediate post-provider check")
+                    } catch let failure as MCPFileToolAuthorityFailure {
+                        XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                    } catch {
+                        XCTFail("Sub-test 2 (rebind immediate) threw unexpected error: \(type(of: error)): \(error)")
+                    }
+                    session.worktreeBindings = [binding1A, binding2A]
+                }
+
+                // 3. Secondary-root loss (keep primary wt1A, unload secondary wt2A) -> fails closed with worktreeScopeUnavailable.
+                do {
+                    let task = Task { @MainActor in
+                        try await host.executeHostOracle(
+                            name: MCPWindowToolName.askOracle,
+                            args: askArgs("LOSS_SECONDARY_ROOT"),
+                            invocation: makeInvocation()
+                        )
+                    }
+                    try await AsyncTestWait.waitUntil("secondary root loss call reached provider", timeout: 10) {
+                        await oracleTransport.calls(matching: "LOSS_SECONDARY_ROOT").count == 1
+                    }
+                    let calls = await oracleTransport.calls(matching: "LOSS_SECONDARY_ROOT")
+                    let call = try XCTUnwrap(calls.first)
+                    let secRef = await store.exactRootRef(path: binding2A.worktreeRootPath, kind: .sessionWorktree)
+                    let secRoot = try XCTUnwrap(secRef)
+                    await store.unloadRoot(id: secRoot.id)
+                    await oracleTransport.complete(callID: call.id, text: "Secondary lost")
+                    do {
+                        _ = try await task.value
+                        XCTFail("Losing a secondary bound root must fail closed")
+                    } catch let failure as MCPFileToolAuthorityFailure {
+                        XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                    } catch {
+                        XCTFail("Sub-test 3 (secondary root loss) threw unexpected error: \(type(of: error)): \(error)")
+                    }
+                }
+
+                // 4. Retained background standalone: revoke scope during streaming -> collect returns unavailable + answer_ready=false,
+                // and cold exact-handle re-collect after registry eviction also has answer_ready=false.
+                do {
+                    let receipt = try await host.executeHostOracle(
+                        name: MCPWindowToolName.askOracle,
+                        args: askArgs("LOSS_BG_STANDALONE", extra: ["background": .bool(true)]),
+                        invocation: makeInvocation()
+                    )
+                    XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
+                    let chatID = try XCTUnwrap(receipt.objectValue?["chat_id"])
+                    let turnID = try XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+                    try await AsyncTestWait.waitUntil("background standalone reached provider", timeout: 10) {
+                        await oracleTransport.calls(matching: "LOSS_BG_STANDALONE").count == 1
+                    }
+                    let calls = await oracleTransport.calls(matching: "LOSS_BG_STANDALONE")
+                    let call = try XCTUnwrap(calls.first)
+                    let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+                    let ref = try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: owner).invocations.first?.reference)
+
+                    // Revoke by replacing the checkout directory at the same path (inode/identity replacement).
+                    let backup = directory.appendingPathComponent("wt2-backup", isDirectory: true)
+                    try FileManager.default.moveItem(at: wt2A, to: backup)
+                    try FileManager.default.createDirectory(at: wt2A, withIntermediateDirectories: true)
+                    await oracleTransport.complete(callID: call.id, text: "Unauthorized standalone bg answer")
+                    try await OracleBackgroundInvocationRegistry.shared.join(owner: owner, reference: ref)
+
+                    // Restore wt2A and release the replaced root's ownership before collecting so the
+                    // original owner's oracle_chat_log(collect) hydrates cleanly on the restored checkout.
+                    try FileManager.default.removeItem(at: wt2A)
+                    try FileManager.default.moveItem(at: backup, to: wt2A)
+                    await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
+
+                    let collected = try await host.executeHostOracle(
+                        name: MCPWindowToolName.oracleChatLog,
+                        args: ["op": .string("collect"), "chat_id": chatID, "oracle_turn_id": turnID],
+                        invocation: makeInvocation(MCPWindowToolName.oracleChatLog)
+                    )
+                    XCTAssertEqual(collected.objectValue?["status"], .string("unavailable"))
+                    XCTAssertEqual(collected.objectValue?["answer_ready"], .bool(false))
+                    XCTAssertNil(collected.objectValue?["answer"])
+
+                    // Evict registry entry and re-collect by exact handle.
+                    await OracleBackgroundInvocationRegistry.shared.close(owner).value
+                    try OracleBackgroundInvocationRegistry.shared.remove(owner)
+                    let coldCollected = try await host.executeHostOracle(
+                        name: MCPWindowToolName.oracleChatLog,
+                        args: ["op": .string("collect"), "chat_id": chatID, "oracle_turn_id": turnID],
+                        invocation: makeInvocation(MCPWindowToolName.oracleChatLog)
+                    )
+                    XCTAssertEqual(coldCollected.objectValue?["answer_ready"], .bool(false))
+                    XCTAssertNil(coldCollected.objectValue?["answer"])
+                }
+
+                // 5. Same-path retarget & directory deletion pre-dispatch -> zero provider calls.
+                do {
+                    let countBefore = await oracleTransport.count
+                    await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
+                    let backup = directory.appendingPathComponent("wt1-deleted", isDirectory: true)
+                    try FileManager.default.moveItem(at: wt1A, to: backup)
+                    defer {
+                        if FileManager.default.fileExists(atPath: backup.path) {
+                            try? FileManager.default.removeItem(at: wt1A)
+                            try? FileManager.default.moveItem(at: backup, to: wt1A)
+                        }
+                    }
+                    do {
+                        _ = try await host.executeHostOracle(
+                            name: MCPWindowToolName.askOracle,
+                            args: askArgs("LOSS_DELETE_DIR"),
+                            invocation: makeInvocation()
+                        )
+                        XCTFail("Deleted checkout directory must fail before provider dispatch")
+                    } catch let failure as MCPFileToolAuthorityFailure {
+                        XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                    } catch {
+                        XCTFail("Pre-dispatch directory deletion threw unexpected error: \(type(of: error)): \(error)")
+                    }
+                    let countAfterDelete = await oracleTransport.count
+                    XCTAssertEqual(countAfterDelete, countBefore, "Pre-dispatch directory deletion must not call provider")
+                }
+
+                // 6. Canonical lease loss during streaming -> cancels and joins, throws worktreeScopeUnavailable.
+                do {
+                    await store.releaseSessionWorktreeOwnership(ownerID: sessionID)
+                    let task = Task { @MainActor in
+                        try await host.executeHostOracle(
+                            name: MCPWindowToolName.askOracle,
+                            args: askArgs("LOSS_CANONICAL_LEASE"),
+                            invocation: makeInvocation()
+                        )
+                    }
+                    defer {
+                        task.cancel()
+                        Task { await oracleTransport.finishAllHeld() }
+                    }
+                    try await AsyncTestWait.waitUntil("canonical lease loss call reached provider", timeout: 10) {
+                        await oracleTransport.calls(matching: "LOSS_CANONICAL_LEASE").count == 1
+                    }
+                    let calls = await oracleTransport.calls(matching: "LOSS_CANONICAL_LEASE")
+                    let call = try XCTUnwrap(calls.first)
+                    let primaryRef = await store.exactRootRef(path: repo1.path, kind: .primaryWorkspace)
+                    let primaryRoot = try XCTUnwrap(primaryRef)
+                    await store.unloadRoot(id: primaryRoot.id)
+                    await oracleTransport.complete(callID: call.id, text: "Should fail after canonical lease unload")
+                    do {
+                        _ = try await task.value
+                        XCTFail("Canonical root unload must fail closed with worktreeScopeUnavailable")
+                    } catch let failure as MCPFileToolAuthorityFailure {
+                        XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                    } catch {
+                        XCTFail("Sub-test 6 (canonical lease loss) threw unexpected error: \(type(of: error)): \(error)")
+                    }
+                }
+
+                // 7. Fresh store hydrates fresh authority cleanly.
+                do {
+                    let freshStore = WorkspaceFileContextStore()
+                    let loadedFresh1 = try await freshStore.loadRoot(path: repo1.path, kind: .primaryWorkspace)
+                    let loadedFresh2 = try await freshStore.loadRoot(path: repo2.path, kind: .primaryWorkspace)
+                    let freshVisible = [
+                        WorkspaceRootRef(id: loadedFresh1.id, name: loadedFresh1.name, fullPath: loadedFresh1.standardizedFullPath),
+                        WorkspaceRootRef(id: loadedFresh2.id, name: loadedFresh2.name, fullPath: loadedFresh2.standardizedFullPath)
+                    ]
+                    let freshLookup = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+                        source: AgentWorkspaceLookupContextSource(
+                            activeAgentSessionID: sessionID,
+                            worktreeBindings: [binding1A, binding2A]
+                        ),
+                        visibleRoots: freshVisible,
+                        store: freshStore
+                    )
+                    let freshProof = try await OracleBoundWorktreeScopeProof.capture(
+                        lookup: freshLookup,
+                        expectedSessionID: sessionID,
+                        expectedBindings: [binding1A, binding2A],
+                        store: freshStore
+                    )
+                    let unwrappedProof = try XCTUnwrap(freshProof)
+                    let valid = await unwrappedProof.isScopeCurrent(requireOpenWatcherIngress: true)
+                    XCTAssertTrue(valid)
+                    await freshStore.releaseSessionWorktreeOwnership(ownerID: sessionID)
+                    await freshStore.unloadRoots(ids: [loadedFresh1.id, loadedFresh2.id])
+                }
+            }
+            _ = await runtime.shutdown()
+        } catch {
+            _ = await runtime.shutdown()
+            throw error
+        }
     }
 
     private enum SavedHostScenario { case restoration, linkedWorktree, delegatedArtifact }
@@ -2401,25 +3257,88 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
 actor ControlledHostOracleTransport {
     static let longReplySuffix = String(repeating: "x", count: 8100) + "-tail-past-8000"
 
+    struct CapturedCall {
+        let id: UUID
+        let model: AIModel
+        let tag: String
+        let fileBlocks: [String]
+        let combinedXML: String
+    }
+
     private(set) var count = 0
     private(set) var lastPromptEvidence = ""
     private(set) var reviewBlocks: [String] = []
     private(set) var lastAttachmentNames: [String] = []
     private(set) var heldCount = 0
     private(set) var abortedStreams: [String: Int] = [:]
+    private(set) var capturedCalls: [CapturedCall] = []
+    private(set) var cancelledCallIDs: Set<UUID> = []
     var isWaitingForSwitch: Bool {
         switchStream != nil
     }
 
     private var switchStream: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation?
+    private var heldTags: [String] = []
+    private var heldContinuations: [UUID: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
+
+    func registerHeldTag(_ tag: String) {
+        if !heldTags.contains(tag) {
+            heldTags.append(tag)
+        }
+    }
+
+    func calls(matching tag: String) -> [CapturedCall] {
+        capturedCalls.filter { $0.tag == tag }
+    }
+
+    func yieldPartial(_ text: String, callID: UUID) {
+        heldContinuations[callID]?.yield(.init(text: text, reasoning: nil, tokens: .init()))
+    }
+
+    func complete(callID: UUID, text: String) {
+        guard let continuation = heldContinuations.removeValue(forKey: callID) else { return }
+        continuation.yield(.init(text: text, reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+        continuation.finish()
+    }
+
+    func fail(callID: UUID, error: Error) {
+        guard let continuation = heldContinuations.removeValue(forKey: callID) else { return }
+        continuation.finish(throwing: error)
+    }
+
+    func finishAllHeld() {
+        let pending = heldContinuations
+        heldContinuations.removeAll()
+        for continuation in pending.values {
+            continuation.finish()
+        }
+    }
 
     func send(_ prompt: AIMessage, model: AIModel) -> (id: UUID, stream: AsyncThrowingStream<ChatStreamOutput, Error>) {
         count += 1
         lastPromptEvidence = prompt.combinedXML
         lastAttachmentNames = prompt.attachments.map(\.fileName)
+        let callID = UUID()
         let (stream, output) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
-        let instruction = prompt.conversationMessages.last?.content.split(separator: "\n").dropFirst().first.map(String.init)
+        let lastContent = prompt.conversationMessages.last?.content ?? ""
+        let instruction = lastContent.split(separator: "\n").dropFirst().first.map(String.init)
         if instruction == "Review the captured parent selection" { reviewBlocks = prompt.fileBlocks }
+        if let matchedTag = heldTags.first(where: { lastContent.contains($0) }) {
+            capturedCalls.append(.init(
+                id: callID,
+                model: model,
+                tag: matchedTag,
+                fileBlocks: prompt.fileBlocks,
+                combinedXML: prompt.combinedXML
+            ))
+            heldContinuations[callID] = output
+            output.onTermination = { [weak self] termination in
+                if case .cancelled = termination {
+                    Task { await self?.recordHeldCancellation(callID: callID, tag: matchedTag) }
+                }
+            }
+            return (callID, stream)
+        }
         output.onTermination = { [weak self] termination in
             if case .cancelled = termination, let instruction {
                 Task { await self?.recordCancellation(instruction) }
@@ -2468,6 +3387,12 @@ actor ControlledHostOracleTransport {
 
     private func recordCancellation(_ instruction: String) {
         abortedStreams[instruction, default: 0] += 1
+    }
+
+    private func recordHeldCancellation(callID: UUID, tag: String) {
+        cancelledCallIDs.insert(callID)
+        heldContinuations.removeValue(forKey: callID)
+        abortedStreams[tag, default: 0] += 1
     }
 
     func finishSwitch() {

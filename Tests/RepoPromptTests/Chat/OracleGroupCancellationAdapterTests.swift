@@ -580,6 +580,155 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertEqual(remaining?.id, unrelated.id)
     }
 
+    func testBoundOracleRejectsOwnScopeLoss() async throws {
+        // 1. Watchdog cancel after lane 0 commits while authorized & lane 1 streams partial text:
+        // lane 0 commit survives, lane 1 revoked partial is discarded, claim is released, live reply throws worktreeScopeUnavailable.
+        do {
+            let (oracle, initialContext, workspace) = try await conversationFixture()
+            var context = initialContext
+            var scopeCurrent = true
+            context.worktreeScopeIsCurrent = { scopeCurrent }
+            var outputs: [AIModel: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
+                let stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+                outputs[model] = stream.continuation
+                return (UUID(), stream.stream)
+            }
+            defer {
+                oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+                outputs.values.forEach { $0.finish() }
+            }
+            let execution = try oracle.agentOracleExecution(context: context) {
+                guard scopeCurrent else { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
+            }
+            var committedPrimary: ChatSession?
+            let subscription = OracleConversationHistory.changes.sink { workspaceID, change in
+                guard workspaceID == workspace.id, case let .saved(member) = change,
+                      member.oracleLaneIndex == 0, member.messages.last?.isUser == false else { return }
+                committedPrimary = member
+                scopeCurrent = false
+            }
+            defer { subscription.cancel() }
+
+            let task = Task {
+                try await execution.send([
+                    "model": .string(AIModel.gpt54Mini.rawValue),
+                    "message": .string("scope-loss-watchdog"),
+                    "additional_oracles": .array([.string(AIModel.gpt54.rawValue)])
+                ], context: context)
+            }
+            try await AsyncTestWait.waitUntil("both group lanes started", timeout: 5) { outputs.count == 2 }
+            outputs[.gpt54]?.yield(.init(text: "REVOKED_PARTIAL_SHOULD_BE_DISCARDED", reasoning: nil, tokens: .init()))
+            outputs[.gpt54Mini]?.yield(.init(text: "COMMITTED_AUTHORIZED_LANE_0", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            outputs[.gpt54Mini]?.finish()
+
+            do {
+                _ = try await task.value
+                XCTFail("Revoked group must fail closed with worktreeScopeUnavailable")
+            } catch let failure as MCPFileToolAuthorityFailure {
+                XCTAssertEqual(failure, .worktreeScopeUnavailable)
+            }
+
+            let member0 = try XCTUnwrap(committedPrimary)
+            let groupID = try OracleGroupID(rawValue: XCTUnwrap(member0.oracleGroupID))
+            let owner = try OracleConversationOwner.appTab(workspaceID: workspace.id, tabID: context.tabID)
+            let loadedDocument = try await execution.store.load(groupID: groupID, owner: owner)
+            let document = try XCTUnwrap(loadedDocument)
+            let terminalTurn = try XCTUnwrap(document.turns.last)
+            XCTAssertEqual(terminalTurn.state, .terminal)
+            XCTAssertEqual(terminalTurn.results.first?.status, .completed)
+            XCTAssertEqual(terminalTurn.results.first?.response, "COMMITTED_AUTHORIZED_LANE_0")
+            XCTAssertEqual(terminalTurn.results.last?.status, .failed)
+            XCTAssertNil(terminalTurn.results.last?.error?.partialResponse, "Revoked partial must be discarded on watchdog cancel")
+            // Deleting the group proves runtime claim cleanup completed.
+            try await execution.store.delete(groupID: groupID, owner: owner, expectedRevision: document.revision)
+        }
+
+        // 2. Late provider failure with partial text after scope revocation discards revoked partial;
+        // ordinary Stop (scope still current) preserves partial text.
+        for (revokeScope, expectPartial) in [(true, false), (false, true)] {
+            let (oracle, initialContext, workspace) = try await conversationFixture()
+            var context = initialContext
+            var scopeCurrent = true
+            context.worktreeScopeIsCurrent = { scopeCurrent }
+            var outputs: [AIModel: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
+                let stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+                outputs[model] = stream.continuation
+                return (UUID(), stream.stream)
+            }
+            defer {
+                oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+                outputs.values.forEach { $0.finish() }
+            }
+            let execution = try oracle.agentOracleExecution(context: context) {
+                try Task.checkCancellation()
+                guard scopeCurrent else { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
+            }
+            var capturedGroupID: UUID?
+            var observedPartials = Set<String>()
+            let expectedPartials = Set(["PARTIAL_WITNESS_TEXT", "PARTIAL_ADVISER_TEXT"])
+            let subscription = OracleConversationHistory.changes.sink { workspaceID, change in
+                guard workspaceID == workspace.id else { return }
+                switch change {
+                case let .group(doc, _):
+                    capturedGroupID = doc.group.id.rawValue
+                case let .turnProgress(_, _, text, _):
+                    observedPartials.insert(text)
+                default:
+                    break
+                }
+            }
+            defer { subscription.cancel() }
+
+            let task = Task {
+                try await execution.send([
+                    "model": .string(AIModel.gpt54Mini.rawValue),
+                    "message": .string("partial-check-\(revokeScope)"),
+                    "additional_oracles": .array([.string(AIModel.gpt54.rawValue)])
+                ], context: context)
+            }
+            try await AsyncTestWait.waitUntil("both lanes started for partial check", timeout: 5) { outputs.count == 2 }
+            outputs[.gpt54Mini]?.yield(.init(text: "PARTIAL_WITNESS_TEXT", reasoning: nil, tokens: .init()))
+            outputs[.gpt54]?.yield(.init(text: "PARTIAL_ADVISER_TEXT", reasoning: nil, tokens: .init()))
+            try await AsyncTestWait.waitUntil("both lanes delivered partials", timeout: 5) {
+                expectedPartials.isSubset(of: observedPartials)
+            }
+
+            if revokeScope {
+                scopeCurrent = false
+                outputs[.gpt54Mini]?.finish(throwing: ChatToolError.internalError("late provider failure"))
+                outputs[.gpt54]?.finish(throwing: ChatToolError.internalError("late provider failure"))
+                do {
+                    _ = try await task.value
+                    XCTFail("Late provider failure after scope revocation must fail closed")
+                } catch let failure as MCPFileToolAuthorityFailure {
+                    XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                }
+            } else {
+                task.cancel()
+                do {
+                    _ = try await task.value
+                    XCTFail("Cancelled ordinary Stop must not return a live reply")
+                } catch is CancellationError {}
+            }
+
+            let rawGroupID = try XCTUnwrap(capturedGroupID)
+            let owner = try OracleConversationOwner.appTab(workspaceID: workspace.id, tabID: context.tabID)
+            let loadedDocument = try await execution.store.load(groupID: .init(rawValue: rawGroupID), owner: owner)
+            let document = try XCTUnwrap(loadedDocument)
+            let results = try XCTUnwrap(document.turns.last?.results)
+            if expectPartial {
+                XCTAssertEqual(results.map(\.status), [.cancelled, .cancelled])
+                XCTAssertEqual(results.first?.error?.partialResponse, "PARTIAL_WITNESS_TEXT")
+            } else {
+                XCTAssertEqual(results.map(\.status), [.failed, .failed])
+                XCTAssertTrue(results.allSatisfy { $0.error?.partialResponse == nil }, "Revoked partials must be discarded on late provider failure")
+            }
+            try await execution.store.delete(groupID: .init(rawValue: rawGroupID), owner: owner, expectedRevision: document.revision)
+        }
+    }
+
     func testWorkspaceDeletionClosesBackgroundOwnersAcrossWindowsWithoutActiveChat() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("OracleDeletion-\(UUID().uuidString)")
         let runtime = MCPDomainRuntime(configuration: .init(

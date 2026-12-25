@@ -1,8 +1,14 @@
 import Darwin
 import Dispatch
 import Foundation
+import MCP
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
+import RepoPromptTestSupport
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
@@ -256,6 +262,301 @@ import XCTest
             )
             XCTAssertTrue(scoped.hasPrefix("No Oracle chats from this Agent session's current run"), scoped)
             XCTAssertTrue(scoped.contains("oracle_chat_log cannot read chats from an earlier run"), scoped)
+        }
+
+        func testBoundOracleRejectsOwnScopeLoss() async throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("WindowOracleScope-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let git = try ReviewGitRepositoryFixture(name: "WindowOracleScope", parentDirectory: directory)
+            let mainRootRaw = try git.makeRepository(named: "repo", files: [
+                "Witness.swift": "let windowMarker = \"MAIN_MARKER\"\n"
+            ])
+            let mainRoot = mainRootRaw.resolvingSymlinksInPath().standardizedFileURL
+            let wtA = git.sandbox.appendingPathComponent("wt-a", isDirectory: true)
+            let wtB = git.sandbox.appendingPathComponent("wt-b", isDirectory: true)
+            try git.runGit(["worktree", "add", "-b", "win-a", wtA.path], at: mainRoot)
+            try git.runGit(["worktree", "add", "-b", "win-b", wtB.path], at: mainRoot)
+            try "let windowMarker = \"WT_A_MARKER\"\n".write(
+                to: wtA.appendingPathComponent("Witness.swift"),
+                atomically: true,
+                encoding: .utf8
+            )
+            try "let windowMarker = \"WT_B_MARKER\"\n".write(
+                to: wtB.appendingPathComponent("Witness.swift"),
+                atomically: true,
+                encoding: .utf8
+            )
+            let identityA = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: wtA))
+            let identityB = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: wtB))
+            let bindingA = AgentSessionWorktreeBinding(
+                id: "win-a",
+                repositoryID: identityA.repository.repositoryID,
+                repoKey: identityA.repository.repoKey,
+                logicalRootPath: mainRoot.path,
+                logicalRootName: mainRoot.lastPathComponent,
+                worktreeID: identityA.worktreeID,
+                worktreeRootPath: identityA.worktreeRootPath,
+                commonGitDir: identityA.repository.commonGitDir,
+                isMainWorktree: identityA.isMain,
+                source: "test"
+            )
+            let bindingB = AgentSessionWorktreeBinding(
+                id: "win-b",
+                repositoryID: identityB.repository.repositoryID,
+                repoKey: identityB.repository.repoKey,
+                logicalRootPath: mainRoot.path,
+                logicalRootName: mainRoot.lastPathComponent,
+                worktreeID: identityB.worktreeID,
+                worktreeRootPath: identityB.worktreeRootPath,
+                commonGitDir: identityB.repository.commonGitDir,
+                isMainWorktree: identityB.isMain,
+                source: "test"
+            )
+
+            let witnessPath = mainRoot.appendingPathComponent("Witness.swift").path
+            let standardizedWitnessPath = StandardizedPath.absolute(witnessPath)
+            let fixture = try await AgentRunMCPControlledSessionContext.make(
+                workspaceNamePrefix: "Window Oracle Scope",
+                workspaceSwitchReason: "window oracle scope",
+                clientName: "window-oracle-scope",
+                unusedStartRunMessage: "unused",
+                repoPaths: [mainRoot.path],
+                initialSelection: StoredSelection(selectedPaths: [standardizedWitnessPath])
+            )
+            addTeardownBlock {
+                await fixture.cleanup()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let window = fixture.window
+            let session = fixture.session
+            let store = window.promptManager.workspaceFileContextStore
+            let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+            let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+            window.apiSettingsViewModel.openAIApiKey = "test-key"
+            window.apiSettingsViewModel.isOpenAIKeyValid = true
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "window-oracle-scope")
+            session.runState = .running
+            session.worktreeBindings = [bindingA]
+
+            let ownerB = UUID()
+            let materializer = WorkspaceRootBindingProjectionMaterializer(store: store)
+            defer {
+                window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil)
+                Task {
+                    await materializer.release(sessionID: ownerB)
+                    await materializer.release(sessionID: fixture.sessionID)
+                }
+            }
+
+            let connectionID = UUID()
+            var provideVirtualContext = true
+            var latestStream: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation?
+            var lastPromptXML = ""
+            var dispatchCount = 0
+            window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { message, _ in
+                dispatchCount += 1
+                lastPromptXML = message.combinedXML
+                let (stream, continuation) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+                latestStream = continuation
+                return (UUID(), stream)
+            }
+
+            func makeService() -> MCPPhysicalOracleToolService {
+                MCPPhysicalOracleToolService(
+                    askOracleToolName: MCPWindowToolName.askOracle,
+                    oracleSendToolName: MCPWindowToolName.oracleSend,
+                    oracleChatLogToolName: MCPWindowToolName.oracleChatLog,
+                    promptVM: window.promptManager,
+                    oracleVM: window.oracleViewModel,
+                    liveRunPurpose: { id in id == connectionID ? .agentModeRun : .unknown },
+                    resolveTabContextSnapshot: { _ in
+                        .init(snapshot: MCPTabContextSnapshot(
+                            tabID: session.tabID, windowID: window.windowID, workspaceID: workspaceID,
+                            promptText: "", selection: StoredSelection(selectedPaths: [witnessPath]),
+                            selectedMetaPromptIDs: [], tabName: "Window Scope", runID: session.runID,
+                            activeAgentSessionID: fixture.sessionID,
+                            worktreeBindingState: .hydrated(session.worktreeBindings),
+                            explicitlyBound: true
+                        ))
+                    },
+                    requireCurrentTabContext: { _ in
+                        guard provideVirtualContext else {
+                            throw MCPError.invalidParams("No virtual context for fallback branch")
+                        }
+                        return MCPTabContextSnapshot(
+                            tabID: session.tabID, windowID: window.windowID, workspaceID: workspaceID,
+                            promptText: "", selection: StoredSelection(selectedPaths: [witnessPath]),
+                            selectedMetaPromptIDs: [], tabName: "Window Scope", runID: session.runID,
+                            activeAgentSessionID: fixture.sessionID,
+                            worktreeBindingState: .hydrated(session.worktreeBindings),
+                            explicitlyBound: true
+                        )
+                    },
+                    stabilizedVirtualContext: { $0 },
+                    resolveDelegatedReviewPackaging: { _, _, _, _ in nil },
+                    rebindChatSessionIfNeeded: { _, _ in },
+                    resolveTabIDForAgentMode: { _, _ in session.tabID },
+                    requireTargetWindow: { window },
+                    rawExplicitTabID: { _ in nil },
+                    sendStageProgress: { _, _, _, _ in },
+                    withHeartbeat: { _, _, _, _, operation in try await operation() },
+                    sendChat: { args, _, tabContext in
+                        let context = try XCTUnwrap(tabContext)
+                        return try await MCPPhysicalOracleToolService.sendWindowAskOracle(
+                            args: args,
+                            context: context,
+                            oracleVM: window.oracleViewModel,
+                            window: window,
+                            requireCaller: {}
+                        )
+                    },
+                    exportOracleResponse: { request in
+                        try await GeneratedOracleExportFileWriter(store: store).exportOracleResponse(request)
+                    }
+                )
+            }
+
+            func makeInvocation() -> ToolInvocationContext {
+                .trustedLocal(
+                    toolName: MCPWindowToolName.askOracle,
+                    metadata: .init(connectionID: connectionID, clientName: "window-oracle-scope", windowID: window.windowID, invocationID: UUID())
+                )
+            }
+
+            // 1. Both captureAskOracle branches survive sibling B churn with only A's marker.
+            for usesVirtual in [true, false] {
+                provideVirtualContext = usesVirtual
+                let service = makeService()
+                let beforeCount = dispatchCount
+                let task = Task { @MainActor in
+                    try await service.executeAskOracle(
+                        args: [
+                            "message": .string("Window sibling \(usesVirtual)"),
+                            "model": .string(AIModel.gpt54Mini.rawValue),
+                            "additional_oracles": .array([])
+                        ],
+                        invocationContext: makeInvocation()
+                    )
+                }
+                try await AsyncTestWait.waitUntil("window ask_oracle dispatched", timeout: 10) {
+                    dispatchCount == beforeCount + 1
+                }
+                _ = await materializer.materialize(sessionID: ownerB, bindings: [bindingB], visibleRoots: visibleRoots)
+                await materializer.release(sessionID: ownerB)
+                latestStream?.yield(.init(text: "Window A OK", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+                latestStream?.finish()
+                let reply = try await task.value
+                XCTAssertEqual(reply.objectValue?["response"]?.stringValue, "Window A OK")
+                XCTAssertTrue(lastPromptXML.contains("WT_A_MARKER"), "Missing WT_A_MARKER (usesVirtual=\(usesVirtual)): \(lastPromptXML.prefix(600))")
+                XCTAssertFalse(lastPromptXML.contains("WT_B_MARKER"))
+                XCTAssertFalse(lastPromptXML.contains("MAIN_MARKER"))
+            }
+
+            // 2. Both branches fail closed with worktreeScopeUnavailable on own unbind during streaming.
+            for usesVirtual in [true, false] {
+                provideVirtualContext = usesVirtual
+                let service = makeService()
+                let beforeCount = dispatchCount
+                let task = Task { @MainActor in
+                    try await service.executeAskOracle(
+                        args: [
+                            "message": .string("Window own unbind \(usesVirtual)"),
+                            "model": .string(AIModel.gpt54Mini.rawValue),
+                            "additional_oracles": .array([])
+                        ],
+                        invocationContext: makeInvocation()
+                    )
+                }
+                try await AsyncTestWait.waitUntil("window own unbind dispatched", timeout: 10) {
+                    dispatchCount == beforeCount + 1
+                }
+                session.worktreeBindings = []
+                latestStream?.yield(.init(text: "Unauthorized window answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+                latestStream?.finish()
+                do {
+                    _ = try await task.value
+                    XCTFail("Window route must reject own unbind with worktreeScopeUnavailable")
+                } catch let failure as MCPFileToolAuthorityFailure {
+                    XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                }
+                session.worktreeBindings = [bindingA]
+            }
+
+            // 3. Retained background standalone on Window route fails closed when checkout dir is replaced at same path.
+            do {
+                provideVirtualContext = true
+                let service = makeService()
+                let beforeCount = dispatchCount
+                let receipt = try await service.executeAskOracle(
+                    args: [
+                        "message": .string("Window background own loss"),
+                        "model": .string(AIModel.gpt54Mini.rawValue),
+                        "additional_oracles": .array([]),
+                        "background": .bool(true)
+                    ],
+                    invocationContext: makeInvocation()
+                )
+                XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
+                let chatID = try XCTUnwrap(receipt.objectValue?["chat_id"])
+                let turnID = try XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+                try await AsyncTestWait.waitUntil("window background dispatched", timeout: 10) {
+                    dispatchCount == beforeCount + 1
+                }
+                let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+                let ref = try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: owner).invocations.first?.reference)
+
+                let backup = directory.appendingPathComponent("wtA-backup", isDirectory: true)
+                try FileManager.default.moveItem(at: wtA, to: backup)
+                try FileManager.default.createDirectory(at: wtA, withIntermediateDirectories: true)
+                latestStream?.yield(.init(text: "Unauthorized window bg answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+                latestStream?.finish()
+                try await OracleBackgroundInvocationRegistry.shared.join(owner: owner, reference: ref)
+
+                try FileManager.default.removeItem(at: wtA)
+                try FileManager.default.moveItem(at: backup, to: wtA)
+
+                let collected = try await service.executeOracleChatLog(
+                    args: ["op": .string("collect"), "chat_id": chatID, "oracle_turn_id": turnID],
+                    invocationContext: makeInvocation()
+                )
+                XCTAssertEqual(collected.objectValue?["status"], .string("unavailable"))
+                XCTAssertEqual(collected.objectValue?["answer_ready"], .bool(false))
+                XCTAssertNil(collected.objectValue?["answer"])
+            }
+
+            // 4. Reject missing/mismatched sessionRootAuthorization in OracleBoundWorktreeScopeProof.capture.
+            do {
+                let logicalRef = try XCTUnwrap(visibleRoots.first)
+                let wtARecord = try await store.loadRoot(path: wtA.path, kind: .sessionWorktree)
+                let physicalRef = WorkspaceRootRef(id: wtARecord.id, name: wtARecord.name, fullPath: wtARecord.standardizedFullPath)
+                let missingAuthProjection = WorkspaceRootBindingProjection(
+                    sessionID: fixture.sessionID,
+                    boundRoots: [.init(
+                        logicalRoot: logicalRef,
+                        physicalRoot: physicalRef,
+                        binding: bindingA,
+                        sessionRootAuthorization: nil
+                    )],
+                    visibleLogicalRoots: visibleRoots
+                )
+                let missingAuthLookup = WorkspaceLookupContext(
+                    rootScope: missingAuthProjection.lookupRootScope,
+                    bindingProjection: missingAuthProjection
+                )
+                do {
+                    _ = try await OracleBoundWorktreeScopeProof.capture(
+                        lookup: missingAuthLookup,
+                        expectedSessionID: fixture.sessionID,
+                        expectedBindings: [bindingA],
+                        store: store
+                    )
+                    XCTFail("Missing sessionRootAuthorization must fail closed for bound Oracle sends")
+                } catch let failure as MCPFileToolAuthorityFailure {
+                    XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                }
+            }
         }
     }
 #endif

@@ -214,13 +214,13 @@ extension MCPServerViewModel {
                     }
                 #endif
                 if let context = tabContext, context.origin == .askOracle {
-                    let window = try requireTargetWindow()
-                    let execution = try oracleVM.agentOracleExecution(context: context) {
-                        try await requireCaller()
-                        try Task.checkCancellation()
-                        guard !window.isClosing, window.workspaceManager.activeWorkspaceID == context.workspaceID else { throw MCPFileToolAuthorityFailure.superseded }
-                    }
-                    return try await execution.send(args, context: context)
+                    return try await MCPPhysicalOracleToolService.sendWindowAskOracle(
+                        args: args,
+                        context: context,
+                        oracleVM: oracleVM,
+                        window: try requireTargetWindow(),
+                        requireCaller: requireCaller
+                    )
                 }
                 return try await oracleVM.tool_chatSendWithConfiguredRoster(
                     args: args,

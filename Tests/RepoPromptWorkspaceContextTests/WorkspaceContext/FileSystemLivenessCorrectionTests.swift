@@ -3,6 +3,7 @@ import Dispatch
 import Foundation
 import RepoPromptFileSystem
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 final class FileSystemLivenessCorrectionTests: XCTestCase {
@@ -987,6 +988,234 @@ final class FileSystemLivenessCorrectionTests: XCTestCase {
                 id: eventID
             )
         ])
+    }
+
+    func testWrappedWatcherRecoveryOnBoundSessionWorktreePreservesAdmittedLifetimeAndIdentity() async throws {
+        let rootURL = try makeTestDirectory(name: "BoundSessionWorktreeWatcherRecovery")
+        try write("bound-marker", to: rootURL.appendingPathComponent("Witness.swift"))
+        let store = WorkspaceFileContextStore()
+        let ownerID = UUID()
+        let (publisherOpenings, publisherOpeningContinuation) = AsyncStream<Void>.makeStream()
+        var publisherOpeningIterator = publisherOpenings.makeAsyncIterator()
+        await store.setWatcherPublisherIngressDidOpenHandler { _, _ in
+            publisherOpeningContinuation.yield(())
+        }
+        let preparation = try await store.prepareSessionWorktreeOwnership(
+            ownerID: ownerID,
+            bindingFingerprint: "bound-recovery-fp",
+            physicalRootPaths: [rootURL.path]
+        )
+        let ownedRoots = try await store.commitSessionWorktreeOwnership(preparation)
+        let ownedRoot = try XCTUnwrap(ownedRoots.first)
+        let physicalRef = WorkspaceRootRef(
+            id: ownedRoot.rootID,
+            name: rootURL.lastPathComponent,
+            fullPath: ownedRoot.standardizedPhysicalPath
+        )
+        let authorization = WorkspaceSessionRootAuthorization(
+            sessionID: ownerID,
+            ownershipGeneration: preparation.token.generation,
+            root: physicalRef,
+            lifetimeID: ownedRoot.lifetimeID
+        )
+        let scope = WorkspaceLookupRootScope.validatedSessionBoundWorkspace(
+            canonicalRoots: [],
+            physicalRoots: [physicalRef]
+        )
+        let snapshotValue = await store.sessionBoundRootScopeValidationSnapshot(
+            scope,
+            expectedPhysicalRoots: [physicalRef]
+        )
+        let snapshot = try XCTUnwrap(snapshotValue)
+        XCTAssertTrue(snapshot.isGenerationCurrent())
+        let initialValidation = await store.validateSessionRootAuthorizations([authorization], requireOpenWatcherIngress: true)
+        XCTAssertNil(initialValidation)
+
+        guard await publisherOpeningIterator.next() != nil else {
+            return XCTFail("Expected bound session worktree publisher ingress to open")
+        }
+        let oldServiceValue = await store.fileSystemServiceForTesting(rootID: ownedRoot.rootID)
+        let oldService = try XCTUnwrap(oldServiceValue)
+        let deliveryGeneration = oldService.fseventDeliveryBarrier.currentGeneration
+        let streamGeneration = await oldService.fseventStreamGenerationForTesting()
+        let ingressGeneration = await oldService.watcherIngressGenerationForTesting()
+
+        try await withManagedOnlyRecoverySnapshotSuspension(store: store) { suspension in
+            let wrapTask = Task {
+                await oldService.handleFSEventIDsWrappedForTesting(
+                    streamGeneration: streamGeneration,
+                    ingressGeneration: ingressGeneration,
+                    deliveryGeneration: deliveryGeneration
+                )
+            }
+            let reached = await suspension.waitUntilReached()
+            XCTAssertTrue(reached, "Expected wrapped watcher recovery to pause at the recovery gate")
+
+            // During recovery, publisher ingress is temporarily closed, but root lifetime and
+            // dispatched-turn identity remain intact.
+            XCTAssertTrue(snapshot.isGenerationCurrent())
+            let asyncDuringRecovery = await snapshot.isCurrent()
+            XCTAssertTrue(asyncDuringRecovery)
+            let identityDuringRecovery = await store.validateSessionRootAuthorizations(
+                [authorization],
+                requireOpenWatcherIngress: false
+            )
+            XCTAssertNil(identityDuringRecovery)
+
+            suspension.release()
+            await wrapTask.value
+        }
+
+        guard await publisherOpeningIterator.next() != nil else {
+            return XCTFail("Expected wrapped watcher recovery to reopen publisher ingress")
+        }
+        let recoveredServiceValue = await store.fileSystemServiceForTesting(rootID: ownedRoot.rootID)
+        let recoveredService = try XCTUnwrap(recoveredServiceValue)
+        XCTAssertFalse(oldService === recoveredService)
+        XCTAssertTrue(snapshot.isGenerationCurrent())
+        let asyncAfterRecovery = await snapshot.isCurrent()
+        XCTAssertTrue(asyncAfterRecovery)
+        let identityAfterRecovery = await store.validateSessionRootAuthorizations(
+            [authorization],
+            requireOpenWatcherIngress: true
+        )
+        XCTAssertNil(identityAfterRecovery)
+
+        await store.releaseSessionWorktreeOwnership(ownerID: ownerID)
+        XCTAssertFalse(snapshot.isGenerationCurrent())
+    }
+
+    func testConcurrentSameOwnerLookupDuringWrappedWatcherRecoveryPreservesAdmittedOwnershipGeneration() async throws {
+        let rootURL = try makeTestDirectory(name: "BoundSessionWorktreeConcurrentRecoveryLookup")
+        try write("bound-marker", to: rootURL.appendingPathComponent("Witness.swift"))
+        let store = WorkspaceFileContextStore()
+        let ownerID = UUID()
+        let fingerprint = "bound-recovery-concurrent-fp"
+        let (publisherOpenings, publisherOpeningContinuation) = AsyncStream<Void>.makeStream()
+        var publisherOpeningIterator = publisherOpenings.makeAsyncIterator()
+        await store.setWatcherPublisherIngressDidOpenHandler { _, _ in
+            publisherOpeningContinuation.yield(())
+        }
+        let (flightJoins, flightJoinContinuation) = AsyncStream<UUID>.makeStream()
+        var flightJoinIterator = flightJoins.makeAsyncIterator()
+        await store.setWatcherInfrastructureDidJoinFlightHandler { rootID, _ in
+            flightJoinContinuation.yield(rootID)
+        }
+        defer {
+            publisherOpeningContinuation.finish()
+            flightJoinContinuation.finish()
+        }
+
+        let initialPreparation = try await store.prepareSessionWorktreeOwnership(
+            ownerID: ownerID,
+            bindingFingerprint: fingerprint,
+            physicalRootPaths: [rootURL.path]
+        )
+        let ownedRoots = try await store.commitSessionWorktreeOwnership(initialPreparation)
+        let ownedRoot = try XCTUnwrap(ownedRoots.first)
+        let physicalRef = WorkspaceRootRef(
+            id: ownedRoot.rootID,
+            name: rootURL.lastPathComponent,
+            fullPath: ownedRoot.standardizedPhysicalPath
+        )
+        let authorization = WorkspaceSessionRootAuthorization(
+            sessionID: ownerID,
+            ownershipGeneration: initialPreparation.token.generation,
+            root: physicalRef,
+            lifetimeID: ownedRoot.lifetimeID
+        )
+        let scope = WorkspaceLookupRootScope.validatedSessionBoundWorkspace(
+            canonicalRoots: [],
+            physicalRoots: [physicalRef]
+        )
+        let snapshotValue = await store.sessionBoundRootScopeValidationSnapshot(
+            scope,
+            expectedPhysicalRoots: [physicalRef]
+        )
+        let snapshot = try XCTUnwrap(snapshotValue)
+
+        guard await publisherOpeningIterator.next() != nil else {
+            return XCTFail("Expected initial publisher ingress to open")
+        }
+        let oldServiceValue = await store.fileSystemServiceForTesting(rootID: ownedRoot.rootID)
+        let oldService = try XCTUnwrap(oldServiceValue)
+        let deliveryGeneration = oldService.fseventDeliveryBarrier.currentGeneration
+        let streamGeneration = await oldService.fseventStreamGenerationForTesting()
+        let ingressGeneration = await oldService.watcherIngressGenerationForTesting()
+
+        let concurrentPreparation: WorkspaceSessionWorktreeOwnershipPreparation
+        let concurrentCommittedRoots: [WorkspaceSessionWorktreeOwnedRoot]
+        (concurrentPreparation, concurrentCommittedRoots) = try await withManagedOnlyRecoverySnapshotSuspension(
+            store: store
+        ) { suspension in
+            let wrapTask = Task {
+                await oldService.handleFSEventIDsWrappedForTesting(
+                    streamGeneration: streamGeneration,
+                    ingressGeneration: ingressGeneration,
+                    deliveryGeneration: deliveryGeneration
+                )
+            }
+            let reached = await suspension.waitUntilReached()
+            XCTAssertTrue(reached, "Expected wrapped watcher recovery to pause at the recovery gate")
+
+            // Trigger a second same-owner lookup/materialization while wrapped watcher recovery
+            // has temporarily closed publisher ingress.
+            let lookupTask = Task {
+                let prep = try await store.prepareSessionWorktreeOwnership(
+                    ownerID: ownerID,
+                    bindingFingerprint: fingerprint,
+                    physicalRootPaths: [rootURL.path]
+                )
+                let roots = try await store.commitSessionWorktreeOwnership(prep)
+                return (prep, roots)
+            }
+
+            let joinedRootID = await flightJoinIterator.next()
+            XCTAssertEqual(joinedRootID, ownedRoot.rootID, "Expected same-owner lookup to join active recovery flight")
+
+            // Admitted authorization and snapshot remain valid while recovery + join are in flight.
+            let midRecoveryValidation = await store.validateSessionRootAuthorizations(
+                [authorization],
+                requireOpenWatcherIngress: false
+            )
+            XCTAssertNil(midRecoveryValidation)
+            XCTAssertTrue(snapshot.isGenerationCurrent())
+
+            suspension.release()
+            await wrapTask.value
+            return try await lookupTask.value
+        }
+
+        // The concurrent lookup reused installed ownership without advancing the generation, so
+        // the already-admitted turn authorization and snapshot survive intact.
+        XCTAssertTrue(concurrentPreparation.reusesInstalledOwnership)
+        XCTAssertEqual(concurrentPreparation.token, initialPreparation.token)
+        XCTAssertEqual(concurrentCommittedRoots, ownedRoots)
+        let postRecoveryValidation = await store.validateSessionRootAuthorizations(
+            [authorization],
+            requireOpenWatcherIngress: true
+        )
+        XCTAssertNil(postRecoveryValidation)
+        XCTAssertTrue(snapshot.isGenerationCurrent())
+        let asyncAfterRecovery = await snapshot.isCurrent()
+        XCTAssertTrue(asyncAfterRecovery)
+
+        // Genuine root replacement invalidates the admitted authorization and snapshot.
+        try await store.replaceRootLifetimeForTesting(rootID: ownedRoot.rootID)
+        let validationAfterReplacement = await store.validateSessionRootAuthorizations(
+            [authorization],
+            requireOpenWatcherIngress: false
+        )
+        XCTAssertNotNil(validationAfterReplacement)
+        XCTAssertFalse(snapshot.isGenerationCurrent())
+
+        // Genuine ownership release also invalidates and fails closed.
+        await store.releaseSessionWorktreeOwnership(ownerID: ownerID)
+        let validationAfterRelease = await store.validateSessionRootAuthorizations(
+            [authorization],
+            requireOpenWatcherIngress: false
+        )
+        XCTAssertEqual(validationAfterRelease, .token)
     }
 
     private func write(_ content: String, to url: URL) throws {

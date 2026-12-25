@@ -653,6 +653,117 @@ final class WorkspaceRootBindingProjectionTests: XCTestCase {
         await store.unloadRoot(id: loadedLogicalRoot.id)
     }
 
+    func testSharedRootOwnershipValidationDistinguishesOwnersAndPreparations() async throws {
+        let git = try ReviewGitRepositoryFixture(name: "SharedRootOwnership")
+        defer { git.cleanup() }
+        let logicalRootURL = try git.makeRepository(named: "logical", files: ["Witness.swift": "main\n"])
+        let sharedWorktreeURL = git.sandbox.appendingPathComponent("shared-wt", isDirectory: true)
+        try git.runGit(["worktree", "add", "--detach", sharedWorktreeURL.path, "HEAD"], at: logicalRootURL)
+        let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: sharedWorktreeURL))
+
+        let store = WorkspaceFileContextStore()
+        let loadedLogical = try await store.loadRoot(path: logicalRootURL.path)
+        let logicalRoot = WorkspaceRootRef(
+            id: loadedLogical.id,
+            name: loadedLogical.name,
+            fullPath: loadedLogical.standardizedFullPath
+        )
+        let binding = AgentSessionWorktreeBinding(
+            id: "shared-binding",
+            repositoryID: identity.repository.repositoryID,
+            repoKey: identity.repository.repoKey,
+            logicalRootPath: logicalRoot.fullPath,
+            logicalRootName: logicalRoot.name,
+            worktreeID: identity.worktreeID,
+            worktreeRootPath: identity.worktreeRootPath,
+            commonGitDir: identity.repository.commonGitDir,
+            isMainWorktree: identity.isMain,
+            source: "test"
+        )
+        let sessionA = UUID()
+        let sessionB = UUID()
+        let sourceA = AgentWorkspaceLookupContextSource(activeAgentSessionID: sessionA, worktreeBindings: [binding])
+        let sourceB = AgentWorkspaceLookupContextSource(activeAgentSessionID: sessionB, worktreeBindings: [binding])
+
+        let lookupA = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+            source: sourceA,
+            visibleRoots: [logicalRoot],
+            store: store
+        )
+        let lookupB = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+            source: sourceB,
+            visibleRoots: [logicalRoot],
+            store: store
+        )
+        let projectionA = try XCTUnwrap(lookupA.bindingProjection)
+        let projectionB = try XCTUnwrap(lookupB.bindingProjection)
+        let authsA = try projectionA.boundRootsForMetadata.map { try XCTUnwrap($0.sessionRootAuthorization) }
+        let authsB = try projectionB.boundRootsForMetadata.map { try XCTUnwrap($0.sessionRootAuthorization) }
+        XCTAssertEqual(projectionA.physicalRootRefs, projectionB.physicalRootRefs)
+        let snapshotAValue = await store.sessionBoundRootScopeValidationSnapshot(
+            projectionA.lookupRootScope,
+            expectedPhysicalRoots: projectionA.physicalRootRefs
+        )
+        let snapshotA = try XCTUnwrap(snapshotAValue)
+
+        // 1. B releases the shared root -> A remains current.
+        await store.releaseSessionWorktreeOwnership(ownerID: sessionB)
+        let mismatchAfterBRelease = await store.validateSessionRootAuthorizations(authsA, requireOpenWatcherIngress: true)
+        XCTAssertNil(mismatchAfterBRelease)
+        let reuseAAfterBRelease = await AgentWorkspaceLookupContextResolver.canReuseAuthoritativeLookupContext(
+            lookupA, source: sourceA, visibleRoots: [logicalRoot], store: store
+        )
+        XCTAssertTrue(reuseAAfterBRelease)
+        let mismatchB = await store.validateSessionRootAuthorizations(authsB, requireOpenWatcherIngress: true)
+        XCTAssertEqual(mismatchB, .token)
+
+        // 2. A starts a new preparation that aborts -> advances latest generation, not installed ownership -> A stays current.
+        let abortedPrep = try await store.prepareSessionWorktreeOwnership(
+            ownerID: sessionA,
+            bindingFingerprint: "aborted-prep",
+            physicalRootPaths: [identity.worktreeRootPath]
+        )
+        await store.abortSessionWorktreeOwnership(abortedPrep)
+        let mismatchAfterAbort = await store.validateSessionRootAuthorizations(authsA, requireOpenWatcherIngress: true)
+        XCTAssertNil(mismatchAfterAbort)
+        let reuseAAfterAbort = await AgentWorkspaceLookupContextResolver.canReuseAuthoritativeLookupContext(
+            lookupA, source: sourceA, visibleRoots: [logicalRoot], store: store
+        )
+        XCTAssertTrue(reuseAAfterAbort)
+
+        // 3. Reacquire B, release A while B holds the root -> physical token stays live, but A's old ownership is rejected.
+        _ = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+            source: sourceB,
+            visibleRoots: [logicalRoot],
+            store: store
+        )
+        await store.releaseSessionWorktreeOwnership(ownerID: sessionA)
+        XCTAssertTrue(snapshotA.isGenerationCurrent(), "Shared physical root remains loaded for B")
+        let mismatchAfterARelease = await store.validateSessionRootAuthorizations(authsA, requireOpenWatcherIngress: false)
+        XCTAssertEqual(mismatchAfterARelease, .token)
+        let reuseAAfterARelease = await AgentWorkspaceLookupContextResolver.canReuseAuthoritativeLookupContext(
+            lookupA, source: sourceA, visibleRoots: [logicalRoot], store: store
+        )
+        XCTAssertFalse(reuseAAfterARelease, "Resolver must discard stale cached projection after A releases ownership")
+
+        // 4. Reinstall A -> old A authority is still rejected (.generation), fresh A request is accepted.
+        let freshLookupA = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+            source: sourceA,
+            visibleRoots: [logicalRoot],
+            store: store
+        )
+        let freshProjectionA = try XCTUnwrap(freshLookupA.bindingProjection)
+        let freshAuthsA = try freshProjectionA.boundRootsForMetadata.map { try XCTUnwrap($0.sessionRootAuthorization) }
+        let oldMismatchAfterReinstall = await store.validateSessionRootAuthorizations(authsA, requireOpenWatcherIngress: false)
+        XCTAssertEqual(oldMismatchAfterReinstall, .generation)
+        let freshMismatch = await store.validateSessionRootAuthorizations(freshAuthsA, requireOpenWatcherIngress: true)
+        XCTAssertNil(freshMismatch)
+
+        await store.releaseSessionWorktreeOwnership(ownerID: sessionA)
+        await store.releaseSessionWorktreeOwnership(ownerID: sessionB)
+        await store.unloadRoot(id: loadedLogical.id)
+    }
+
     private static func binding(
         logicalRoot: WorkspaceRootRef,
         physicalRoot: WorkspaceRootRef,

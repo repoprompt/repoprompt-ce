@@ -284,6 +284,23 @@ enum AgentWorkspaceLookupContextResolver {
             return false
         }
 
+        var authorizations: [WorkspaceSessionRootAuthorization] = []
+        authorizations.reserveCapacity(projection.boundRootsForMetadata.count)
+        for boundRoot in projection.boundRootsForMetadata {
+            guard let authorization = boundRoot.sessionRootAuthorization,
+                  authorization.sessionID == sessionID,
+                  authorization.root == boundRoot.physicalRoot
+            else { return false }
+            authorizations.append(authorization)
+        }
+        guard !authorizations.isEmpty,
+              await store.validateSessionRootAuthorizations(
+                  authorizations,
+                  requireOpenWatcherIngress: true
+              ) == nil,
+              !Task.isCancelled
+        else { return false }
+
         let sessionRootSnapshot = await store.sessionBoundRootScopeValidationSnapshot(
             projection.lookupRootScope,
             expectedPhysicalRoots: projection.physicalRootRefs
