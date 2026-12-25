@@ -1,18 +1,31 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext
 
 struct WorkspaceFileEditHost: FileEditHost {
-    @MainActor
-    final class WriteReceipt {
-        private(set) var file: WorkspaceFileRecord?
+    final class WriteReceipt: Sendable {
+        private struct State {
+            var file: WorkspaceFileRecord?
+            var destination: WorkspaceFileWriteDestination?
+        }
 
-        private(set) var destination: WorkspaceFileWriteDestination?
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        var file: WorkspaceFileRecord? {
+            state.withLock(\.file)
+        }
+
+        var destination: WorkspaceFileWriteDestination? {
+            state.withLock(\.destination)
+        }
 
         func record(_ result: WorkspaceFileMutationWriteResult, file: WorkspaceFileRecord?) {
-            destination = result.destination
-            self.file = file
+            state.withLock {
+                $0.destination = result.destination
+                $0.file = file
+            }
         }
     }
 
@@ -110,20 +123,27 @@ struct WorkspaceFileEditHost: FileEditHost {
                 content: content,
                 mutationRootMappings: mutationRootMappings
             )
-            await writeReceipt?.record(result, file: file)
+            writeReceipt?.record(result, file: file)
 
         case let .create(path):
             try Task.checkCancellation()
+            let selectedPaths: Set<String> = if (path as NSString).expandingTildeInPath.hasPrefix("/") {
+                []
+            } else if let capturedSelectedPaths {
+                capturedSelectedPaths
+            } else {
+                await selectedFileFullPathsFromCoordinator()
+            }
             let writeResult = try await mutationService.createFileWithPostcondition(
                 userPath: path,
                 content: content,
                 overwrite: overwrite,
                 rootScope: lookupRootScope,
-                selectedFileFullPaths: (path as NSString).expandingTildeInPath.hasPrefix("/") ? [] : selectedFileFullPaths(),
+                selectedFileFullPaths: selectedPaths,
                 pathResolutionPolicy: createPathResolutionPolicy,
                 mutationRootMappings: mutationRootMappings
             )
-            await writeReceipt?.record(writeResult, file: writeResult.materializedFile)
+            writeReceipt?.record(writeResult, file: writeResult.materializedFile)
             if selectCreatedFiles, let selectionCoordinator, let created = writeResult.materializedFile {
                 _ = await selectionCoordinator.addPathsToActiveSelection(
                     paths: [created.standardizedFullPath],
@@ -157,8 +177,7 @@ struct WorkspaceFileEditHost: FileEditHost {
     }
 
     @MainActor
-    private func selectedFileFullPaths() -> Set<String> {
-        if let capturedSelectedPaths { return capturedSelectedPaths }
+    private func selectedFileFullPathsFromCoordinator() -> Set<String> {
         guard let selectionCoordinator else { return [] }
         let snapshot = selectionCoordinator.activeSelectionSnapshot(flushPendingUI: true)
         return Set(StoredSelectionPathNormalization.standardizedPaths(snapshot.selection.selectedPaths))

@@ -13,10 +13,16 @@ extension AgentSessionRuntimeHost {
                   let outer = MCPDomainMutationCommitContext.controller else { throw MCPFileToolAuthorityFailure.unavailable }
 
             let origin = try await captureHostFileInvocation(invocation)
-            let selection = origin.lookup.physicalizeSelection(origin.tab.selection)
-            let execution = MCPFileActionExecution(store: origin.lease.resources.files, capturedSelectedPaths: Set(selection.selectedPaths))
-            return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(origin.mutationController(outer)) {
-                try await execution.perform(action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID, lookupContext: origin.lookup) { change in
+            let (lookup, selection, execution, controller) = await MainActor.run {
+                let selection = origin.lookup.physicalizeSelection(origin.tab.selection)
+                let execution = MCPFileActionExecution(
+                    store: origin.lease.resources.files,
+                    capturedSelectedPaths: Set(selection.selectedPaths)
+                )
+                return (origin.lookup, selection, execution, origin.mutationController(outer))
+            }
+            return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
+                try await execution.perform(action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID, lookupContext: lookup) { change in
                     let next: StoredSelection
                     switch change {
                     case let .created(file):
@@ -32,17 +38,24 @@ extension AgentSessionRuntimeHost {
                         next = selection.updatingFileActionPaths { $0 == from ? to : $0 }
                     }
                     guard next != selection else { return nil }
-                    do {
-                        let snapshot = try await origin.currentWorkspace()
-                        _ = try await commitToolSelection(origin.lookup.logicalizeSelection(next), origin: origin, in: snapshot) {
-                            await (try? origin.requireCurrent()) != nil
-                        }
-                        return nil
-                    } catch {
-                        return "The filesystem change was applied, but the originating selection could not be updated."
-                    }
+                    return await self.commitHostFileActionSelection(lookup.logicalizeSelection(next), origin: origin)
                 }
             }
+        }
+    }
+
+    private func commitHostFileActionSelection(
+        _ logicalSelection: StoredSelection,
+        origin: HostFileInvocation
+    ) async -> String? {
+        do {
+            let snapshot = try await origin.currentWorkspace()
+            _ = try await commitToolSelection(logicalSelection, origin: origin, in: snapshot) {
+                await (try? origin.requireCurrent()) != nil
+            }
+            return nil
+        } catch {
+            return "The filesystem change was applied, but the originating selection could not be updated."
         }
     }
 }

@@ -9,7 +9,6 @@ import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-@MainActor
 struct MCPFileActionExecution {
     enum Change {
         case created(WorkspaceFileRecord?)
@@ -20,7 +19,7 @@ struct MCPFileActionExecution {
     let store: WorkspaceFileContextStore
     var selectionCoordinator: WorkspaceSelectionCoordinator?
     var capturedSelectedPaths: Set<String>?
-    var mapError: (FileManagerError, String, String) async -> MCPError = { error, _, _ in
+    var mapError: @Sendable (FileManagerError, String, String) async -> MCPError = { error, _, _ in
         .invalidParams(error.localizedDescription)
     }
 
@@ -83,7 +82,7 @@ struct MCPFileActionExecution {
 
     func perform(
         action: String, path: String, content: String?, newPath: String?, ifExists: String?, operationID: String,
-        lookupContext: WorkspaceLookupContext, updateSelection: (Change) async -> String?
+        lookupContext: WorkspaceLookupContext, updateSelection: @Sendable (Change) async -> String?
     ) async throws -> MCPFileActionMutationAcknowledgement {
         if let failure = await MCPMutationRetryableFailure.mutationScopeFailure(
             for: lookupContext,
