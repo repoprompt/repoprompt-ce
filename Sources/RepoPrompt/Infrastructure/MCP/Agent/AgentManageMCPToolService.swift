@@ -919,14 +919,6 @@ struct AgentManageMCPToolService {
         }
     }
 
-    func pinnedSessionRows(
-        targetWindow: WindowState,
-        workspace: WorkspaceModel
-    ) -> [AgentModeViewModel.SidebarSession] {
-        targetWindow.agentModeViewModel.sidebarSessions(for: workspace.composeTabs)
-            .filter { $0.isPinned && $0.sessionID != nil }
-    }
-
     func executeListPinnedSessions() async throws -> Value {
         let targetWindow = try requireTargetWindow()
         try await requireAdministrativePinCaller(targetWindow: targetWindow)
@@ -934,7 +926,7 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("No active workspace available for agent_manage.list_pinned_sessions.")
         }
         let tabsByID = Dictionary(uniqueKeysWithValues: workspace.composeTabs.map { ($0.id, $0) })
-        let rows = pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
+        let rows = OpenWindowsAgentSessionOrganizer.pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
         return .object([
             "workspace_id": .string(workspace.id.uuidString),
             "session_ids": .array(rows.compactMap { $0.sessionID.map { .string($0.uuidString) } }),
@@ -993,7 +985,7 @@ struct AgentManageMCPToolService {
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.reorder_pinned_sessions.")
         }
-        let rows = pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
+        let rows = OpenWindowsAgentSessionOrganizer.pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
         let currentIDs = rows.compactMap(\.sessionID)
         guard currentIDs == expectedIDs else {
             throw MCPError.invalidParams("Pinned session order changed; call list_pinned_sessions and retry with its current order.")
@@ -1009,18 +1001,11 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("The pinned session set changed before reordering.")
         }
         let rankByTabID = Dictionary(uniqueKeysWithValues: orderedTabIDs.enumerated().map { ($0.element, $0.offset) })
-        let previewTabs = workspace.composeTabs.map { tab -> ComposeTabState in
-            var preview = tab
-            if let rank = rankByTabID[tab.id] {
-                preview.pinnedOrder = rank
-            }
-            return preview
-        }
-        let projectedIDs = targetWindow.agentModeViewModel.sidebarSessions(for: previewTabs)
-            .filter(\.isPinned)
-            .compactMap(\.sessionID)
+        let projectedIDs = OpenWindowsAgentSessionOrganizer.pinnedSessionRows(
+            targetWindow: targetWindow, workspace: workspace, applyingTabRanks: rankByTabID
+        ).compactMap(\.sessionID)
         guard projectedIDs == desiredIDs else {
-            throw MCPError.invalidParams("Thread grouping prevents the requested pinned order from being displayed.")
+            throw MCPError.invalidParams("Sidebar groups or threads prevent the requested pinned order from being displayed.")
         }
         guard targetWindow.promptManager.setPinnedComposeTabOrder(orderedTabIDs, workspaceID: workspace.id) else {
             throw MCPError.invalidParams("The active workspace or pinned sessions changed before reordering.")

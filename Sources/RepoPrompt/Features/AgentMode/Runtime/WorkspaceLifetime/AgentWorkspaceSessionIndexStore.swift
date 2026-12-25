@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
 enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
+    case pinned
     case today
     case yesterday
     case previous
@@ -14,6 +15,8 @@ enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
 
     var title: String {
         switch self {
+        case .pinned:
+            "Pinned"
         case .today:
             "Today"
         case .yesterday:
@@ -45,10 +48,11 @@ enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
     /// Model identity for one contiguous run of this bucket.
     ///
     /// The sidebar list does not use this as a `ForEach` key. Each row is keyed
-    /// by its own id. `ordinal` keeps a second run of the same day (a pinned
-    /// group separated from later unpinned rows) distinct from the first.
+    /// by its own id. `ordinal` keeps repeated runs of a day distinct during restoration.
     func sectionID(ordinal: Int) -> UUID {
         let bucketByte: UInt8 = switch self {
+        case .pinned:
+            0
         case .today:
             1
         case .yesterday:
@@ -87,8 +91,8 @@ enum AgentSelectedRestorationSettlement: Equatable {
 }
 
 /// Store-owned sidebar restoration baseline (§5.2): captured once per index owner from persisted
-/// metadata only, then extended by admission. While it exists it alone decides row placement and date
-/// headings; it is never persisted and holds no session or live/index dates.
+/// metadata only, then extended by admission. It stabilizes unpinned placement and date headings
+/// and is never persisted. Pins retain their explicit order or sort by display title.
 struct AgentSidebarRestoreBaseline: Equatable {
     struct Entry: Equatable {
         let ordinal: Int

@@ -431,10 +431,12 @@ final class GlobalKeyboardShortcutsCoordinator {
         guard let win = guardedFocusedWindowState() else { return }
         let tabs = win.promptManager.currentComposeTabs
         let activeTabID = win.promptManager.activeComposeTabID
-        guard let targetTabID = AgentModeViewModel.adjacentParentSidebarSessionTabID(
+        guard let targetTabID = win.agentModeViewModel.adjacentSidebarSessionTabID(
             from: activeTabID,
             forward: forward,
-            rows: win.agentModeViewModel.sidebarSessions(for: tabs)
+            in: tabs,
+            currentTabID: activeTabID,
+            parentsOnly: true
         ) else {
             return
         }

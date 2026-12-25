@@ -577,6 +577,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         let groupA = collapsed.filter { $0.headerTitle == "A" }
         XCTAssertEqual(groupA.count, 1, "a collapsed group keeps one header carrier")
         XCTAssertEqual(groupA.first?.hidesRow, true)
+        XCTAssertEqual(collapsed.filter(\.isFirstHeader).map(\.headerTitle), ["A"])
 
         let ungroupedOnly = [rows.first { $0.tabID == id(1) }].compactMap(\.self)
         XCTAssertEqual(
@@ -586,6 +587,71 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
             ).map(\.id),
             "without groups the list is unchanged"
         )
+    }
+
+    func testUngroupedPinsLeadWithoutDuplicatingGroupedPinsDuringSearch() {
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Ordinary"),
+            ComposeTabState(id: id(2), name: "Alpha", isPinned: true, sidebarGroup: "Team"),
+            ComposeTabState(id: id(3), name: "Beta", isPinned: true),
+            ComposeTabState(id: id(4), name: "Other")
+        ]
+        let store = viewModel.ui.sessionSidebar
+        store.toggleGroupCollapsed("Team")
+        viewModel.setSessionSidebarSearchText("a")
+        let result = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+            for: result.pagedSessions, collapsedGroups: store.snapshot.collapsedSidebarGroups,
+            searchText: store.snapshot.searchText, now: tabs[0].lastModified
+        )
+        XCTAssertEqual(rendered.map(\.session.tabID), [id(3), id(2), id(1)])
+        XCTAssertEqual(rendered.map(\.headerTitle), ["Pinned", "Team", "Today"])
+        XCTAssertEqual(rendered.map(\.isFirstHeader), [true, false, false])
+        XCTAssertEqual(result.renderedSelectionOrder, rendered.map { .active(tabID: $0.session.tabID) })
+        XCTAssertEqual(AgentModeViewModel.sidebarDisplayOrder(result.pagedSessions, collapsedGroups: ["Team"]).map(\.tabID), [id(3), id(1)])
+    }
+
+    func testParentShortcutsFollowPinnedSectionsAndEffectiveGroupVisibility() {
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Gamma", activeAgentSessionID: id(101)),
+            ComposeTabState(id: id(2), name: "Alpha", isPinned: true, sidebarGroup: "Team", activeAgentSessionID: id(102)),
+            ComposeTabState(id: id(3), name: "Beta", isPinned: true, activeAgentSessionID: id(103))
+        ]
+        func nextParent(_ from: UUID, forward: Bool = true) -> UUID? {
+            viewModel.adjacentSidebarSessionTabID(
+                from: from, forward: forward, in: tabs, currentTabID: from, parentsOnly: true
+            )
+        }
+        XCTAssertEqual(nextParent(id(3)), id(2))
+        XCTAssertEqual(nextParent(id(2), forward: false), id(3))
+        viewModel.toggleSidebarGroupCollapsed("Team")
+        XCTAssertEqual(nextParent(id(3)), id(1))
+        viewModel.setSessionSidebarSearchText("a")
+        XCTAssertEqual(nextParent(id(3)), id(2))
+        viewModel.setSessionSidebarSearchText("Beta")
+        XCTAssertNil(nextParent(id(3)), "the only visible parent is already active")
+    }
+
+    func testPinnedSectionLeadsActiveAndPinnedTabs() {
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Ordinary"),
+            ComposeTabState(id: id(2), name: "Important", isPinned: true)
+        ]
+        let store = viewModel.ui.sessionSidebar
+        store.markRunStateAttention(tabID: id(1), state: .failed)
+        store.markRunStateAttention(tabID: id(2), state: .failed)
+        for tab in [AgentSidebarTab.active, .pinned] {
+            store.setSidebarTab(tab)
+            let rows = projection(viewModel, tabs: tabs, snapshot: store.snapshot).pagedSessions
+            let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+                for: rows, collapsedGroups: [], now: tabs[0].lastModified
+            )
+            XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), tab == .active ? ["Pinned", "Today"] : ["Pinned"])
+            XCTAssertEqual(rendered.first?.session.tabID, id(2))
+        }
     }
 
     func testSelectionOrderFollowsGroupedVisibleRowsAndSkipsCollapsedGroups() {
@@ -755,12 +821,12 @@ final class AgentSidebarRunningTapTests: XCTestCase {
 
     func testRenderedRowIdentitySurvivesASectionOrdinalChange() throws {
         let yesterday = Self.now.addingTimeInterval(-86400)
-        let pinned = Self.session(index: 0, activity: yesterday, isPinned: true)
+        let earlier = Self.session(index: 0, activity: yesterday)
         let today = Self.session(index: 1, activity: Self.now)
         let pressed = Self.session(index: 2, activity: yesterday.addingTimeInterval(-60))
-        let rows = [pinned, today, pressed]
+        let rows = [earlier, today, pressed]
         let updated = [
-            Self.session(index: 0, activity: Self.now.addingTimeInterval(5), isPinned: true),
+            Self.session(index: 0, activity: Self.now.addingTimeInterval(5)),
             today,
             pressed
         ]
@@ -824,7 +890,7 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         let now = Self.now
         let yesterday = try XCTUnwrap(Self.calendar.date(byAdding: .day, value: -1, to: now))
         let rows = [
-            Self.session(index: 0, activity: yesterday, isPinned: true),
+            Self.session(index: 0, activity: yesterday),
             Self.session(index: 1, activity: now),
             Self.session(index: 2, activity: yesterday.addingTimeInterval(-60))
         ]
@@ -891,7 +957,7 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         )
         XCTAssertEqual(rendered.map(\.showsHeader), [true, true, false, true])
         XCTAssertEqual(rendered.map(\.isFirstHeader), [true, false, false, false])
-        XCTAssertEqual(rendered.map(\.headerTitle), ["Yesterday", "Today", "Today", "Previous"])
+        XCTAssertEqual(rendered.map(\.headerTitle), ["Pinned", "Today", "Today", "Previous"])
         XCTAssertEqual(rendered.map(\.session.depth), [0, 0, 1, 0])
         XCTAssertEqual(rendered.map(\.session.isPinned), [true, false, false, false])
     }
@@ -1388,6 +1454,8 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     /// row model, so only the calendar day-change notification can relabel "Today" as "Yesterday".
     func testCalendarDayChangeRelabelsDateHeadersWithoutOtherUpdates() async throws {
         let fixture = try await makeFixture()
+        fixture.state.promptManager.setComposeTabPinned(false, for: fixture.tabs[0].id)
+        try await settle(fixture)
         var headers: [String] = []
         AgentSidebarRowRenderProbe.onActiveRowsRendered = { rows in
             headers = rows.filter(\.showsHeader).map(\.headerTitle)
@@ -1398,7 +1466,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         }
         fixture.vm.ui.sessionSidebar.refresh()
         await render(fixture, currentTabID: fixture.tabs[0].id)
-        XCTAssertEqual(headers.first, "Today", "Precondition: fixture rows were active today")
+        XCTAssertEqual(headers, ["Pinned", "Today"])
 
         let calendar = Calendar.current
         let tomorrow = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: Date())))
@@ -1407,12 +1475,12 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         // A list re-render after midnight still buckets against the held anchor, not the wall clock.
         fixture.vm.ui.sessionSidebar.refresh()
         await render(fixture, currentTabID: fixture.tabs[0].id)
-        XCTAssertEqual(headers.first, "Today", "Without the day-change signal the list keeps its day anchor")
+        XCTAssertEqual(headers, ["Pinned", "Today"], "Without the day-change signal the list keeps its day anchor")
         headers = []
 
         NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
         await render(fixture, currentTabID: fixture.tabs[0].id)
-        XCTAssertEqual(headers.first, "Yesterday", "The day-change notification must relabel the headers")
+        XCTAssertEqual(headers, ["Pinned", "Yesterday"], "Only the date header changes at midnight")
     }
 
     /// Continuity diagnostics do not replace live eligibility or recorded relationship facts.
