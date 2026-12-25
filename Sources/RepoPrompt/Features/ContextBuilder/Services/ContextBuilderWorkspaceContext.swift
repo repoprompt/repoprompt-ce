@@ -33,9 +33,7 @@ struct ContextBuilderWorkspaceContext {
     ) async throws -> ContextBuilderWorkspaceContext {
         var phase: ContextBuilderWorkspaceReadinessDiagnosticEvent.Phase? = .admission
         var primaryRootSnapshot: WorkspacePrimaryRootSnapshot?
-        let expectedCount = WorkspacePrimaryRootManifest(normalizedPaths: workspaceRepoPaths.map {
-            workspaceManager.fileManager.workspaceRootIdentity(for: $0)
-        }).orderedPaths.count
+        let expectedCount = workspaceManager.rootManifest(workspaceRepoPaths).orderedPaths.count
         do {
             try Task.checkCancellation()
             guard let parentAgentSessionID = snapshot.activeAgentSessionID else {

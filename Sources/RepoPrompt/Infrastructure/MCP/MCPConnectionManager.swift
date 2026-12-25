@@ -125,7 +125,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     @MainActor
     static func liveRouteOwners() async -> [MCPHostRouteResources] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
-        return WindowStatesManager.shared.allWindows.map(\.mcpServer.routeResources) + independent
+        let windows = WindowStatesManager.shared.allWindows
+        let windowOwners = windows.map(\.mcpServer.routeResources)
+        return windowOwners + independent
     }
 
     /// Resolve the window currently associated with a run ID.
