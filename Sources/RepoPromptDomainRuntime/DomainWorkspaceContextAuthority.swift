@@ -3987,12 +3987,13 @@ actor DomainWorkspaceContextAuthority {
         to next: DomainWorkspaceDocument
     ) -> Set<UUID> {
         guard let previous else { return [] }
-        let old = Dictionary(uniqueKeysWithValues: previous.metadata.contexts.map {
-            ($0.identity.contextID, $0.contentDigest)
-        })
-        let new = Dictionary(uniqueKeysWithValues: next.metadata.contexts.map {
-            ($0.identity.contextID, $0.contentDigest)
-        })
+        if previous.contentDigest == next.contentDigest,
+           previous.documentBytes == next.documentBytes
+        {
+            return []
+        }
+        let old = previous.contextDigests()
+        let new = next.contextDigests()
         return Set(old.keys).union(new.keys).filter { old[$0] != new[$0] }
     }
 
@@ -4002,12 +4003,28 @@ actor DomainWorkspaceContextAuthority {
         previousRevisions: [UUID: DomainRevisionState],
         workspaceRevision: DomainRevisionState
     ) -> (revisions: [UUID: DomainRevisionState], tombstones: [UUID: UInt64]) {
-        let old = Dictionary(uniqueKeysWithValues: previousDocument.metadata.contexts.map {
-            ($0.identity.contextID, $0.contentDigest)
-        })
-        let new = Dictionary(uniqueKeysWithValues: nextDocument.metadata.contexts.map {
-            ($0.identity.contextID, $0.contentDigest)
-        })
+        if previousDocument.contentDigest == nextDocument.contentDigest,
+           previousDocument.documentBytes == nextDocument.documentBytes
+        {
+            var revisions: [UUID: DomainRevisionState] = [:]
+            revisions.reserveCapacity(nextDocument.metadata.contexts.count)
+            for context in nextDocument.metadata.contexts {
+                let contextID = context.identity.contextID
+                if let existing = previousRevisions[contextID] {
+                    revisions[contextID] = existing
+                } else {
+                    let nextWorking = DomainRevisionState.initial.workingRevision &+ 1
+                    revisions[contextID] = DomainRevisionState(
+                        workingRevision: nextWorking,
+                        savedRevision: DomainRevisionState.initial.savedRevision,
+                        dirtyRevision: nextWorking
+                    )
+                }
+            }
+            return (revisions, [:])
+        }
+        let old = previousDocument.contextDigests()
+        let new = nextDocument.contextDigests()
         var revisions: [UUID: DomainRevisionState] = [:]
         for (contextID, digest) in new {
             if old[contextID] == digest, let existing = previousRevisions[contextID] {

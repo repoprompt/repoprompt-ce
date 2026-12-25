@@ -42,6 +42,132 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(DomainWorkspaceDocument.self, from: encoded), document)
     }
 
+    #if DEBUG
+        func testLazyContextPayloadExtractsSingleTabAndEvictsLosslessly() throws {
+            let savedLimits = DomainContextCacheDiagnosticsForTesting.limits()
+            DomainContextCacheDiagnosticsForTesting.reset()
+            defer {
+                DomainContextCacheDiagnosticsForTesting.setLimits(savedLimits)
+                DomainContextCacheDiagnosticsForTesting.reset()
+            }
+            DomainContextCacheDiagnosticsForTesting.setLimits(.init(
+                maxPayloadEntries: 2,
+                maxPayloadBytes: 1024 * 1024,
+                maxDigestTableEntries: 2,
+                maxDigestTableEstimatedBytes: 1024 * 1024
+            ))
+
+            let workspaceID = UUID()
+            let tabIDs = (0 ..< 12).map { _ in UUID() }
+            let tabs: [[String: Any]] = tabIDs.enumerated().map { index, id in
+                ["id": id.uuidString, "name": "Tab \(index)", "promptText": String(repeating: "p", count: 256 + index)]
+            }
+            let input = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabs])
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+            let document = try DomainWorkspaceDocument.decode(documentBytes: input, fileURL: file)
+
+            // Reading one context's bytes must materialize only that single tab, never all 12.
+            let firstBytes = try document.metadata.contexts[0].documentBytes
+            let expectedFirst = try JSONSerialization.data(withJSONObject: tabs[0], options: [.sortedKeys])
+            XCTAssertEqual(firstBytes, expectedFirst)
+            var stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadEntries, 1)
+            XCTAssertEqual(stats.payloadExtractions, 1)
+            XCTAssertEqual(stats.digestTableEntries, 0)
+
+            // Reading two more tabs evicts tab 0 from the 2-entry payload LRU.
+            _ = try document.metadata.contexts[1].documentBytes
+            _ = try document.metadata.contexts[2].documentBytes
+            stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadEntries, 2)
+            XCTAssertEqual(stats.payloadExtractions, 3)
+
+            // Evicted tab 0 still re-extracts exact canonical bytes losslessly.
+            XCTAssertEqual(try document.metadata.contexts[0].documentBytes, expectedFirst)
+            XCTAssertEqual(DomainContextCacheDiagnosticsForTesting.stats().payloadEntries, 2)
+        }
+
+        func testContextDigestsRetainNoSerializedPayloadsAndBoundDigestTables() throws {
+            let savedLimits = DomainContextCacheDiagnosticsForTesting.limits()
+            DomainContextCacheDiagnosticsForTesting.reset()
+            defer {
+                DomainContextCacheDiagnosticsForTesting.setLimits(savedLimits)
+                DomainContextCacheDiagnosticsForTesting.reset()
+            }
+            DomainContextCacheDiagnosticsForTesting.setLimits(.init(
+                maxPayloadEntries: 8,
+                maxPayloadBytes: 1024 * 1024,
+                maxDigestTableEntries: 2,
+                maxDigestTableEstimatedBytes: 1024 * 1024
+            ))
+
+            let workspaceID = UUID()
+            let tabIDs = (0 ..< 6).map { _ in UUID() }
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+
+            func makeDocument(revision: Int) throws -> DomainWorkspaceDocument {
+                let tabs: [[String: Any]] = tabIDs.enumerated().map { index, id in
+                    ["id": id.uuidString, "name": "Tab \(index)", "promptText": "rev-\(revision)-tab-\(index)"]
+                }
+                let data = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabs])
+                return try DomainWorkspaceDocument.decode(documentBytes: data, fileURL: file)
+            }
+
+            let docs = try (0 ..< 4).map(makeDocument(revision:))
+            let firstDigests = docs[0].contextDigests()
+            for doc in docs {
+                XCTAssertEqual(doc.contextDigests().count, tabIDs.count)
+            }
+
+            let stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadEntries, 0, "Digest computation must never retain serialized tab Data payloads")
+            XCTAssertEqual(stats.payloadBytes, 0)
+            XCTAssertEqual(stats.digestTableEntries, 2, "Digest tables must stay bounded by LRU limit")
+
+            // Evicted doc 0 recomputes identical digests and differs from modified doc 1.
+            XCTAssertEqual(docs[0].contextDigests(), firstDigests)
+            XCTAssertNotEqual(docs[0].metadata.contexts[0].contentDigest, docs[1].metadata.contexts[0].contentDigest)
+            XCTAssertEqual(DomainContextCacheDiagnosticsForTesting.stats().payloadEntries, 0)
+        }
+
+        func testDomainContextEqualityShortCircuitsIdenticalBytesWithoutExtraction() throws {
+            let savedLimits = DomainContextCacheDiagnosticsForTesting.limits()
+            DomainContextCacheDiagnosticsForTesting.reset()
+            defer {
+                DomainContextCacheDiagnosticsForTesting.setLimits(savedLimits)
+                DomainContextCacheDiagnosticsForTesting.reset()
+            }
+
+            let workspaceID = UUID()
+            let tabIDs = [UUID(), UUID(), UUID()]
+            let tabsA: [[String: Any]] = tabIDs.enumerated().map { index, id in
+                ["id": id.uuidString, "name": "Tab \(index)", "promptText": "same-\(index)"]
+            }
+            var tabsB = tabsA
+            tabsB[0]["promptText"] = "changed-0"
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+            let bytesA = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabsA])
+            let bytesB = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabsB])
+
+            // Two independent decodes produce distinct LazyWorkspaceContextsIndex instances.
+            let docA1 = try DomainWorkspaceDocument.decode(documentBytes: bytesA, fileURL: file)
+            let docA2 = try DomainWorkspaceDocument.decode(documentBytes: bytesA, fileURL: file)
+            let docB = try DomainWorkspaceDocument.decode(documentBytes: bytesB, fileURL: file)
+
+            XCTAssertEqual(docA1, docA2)
+            XCTAssertEqual(docA1.metadata.contexts[0], docA2.metadata.contexts[0])
+            var stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadExtractions, 0)
+            XCTAssertEqual(stats.digestTableExtractions, 0)
+
+            // Divergent tab content must fail closed without retaining Data payloads.
+            XCTAssertNotEqual(docA1.metadata.contexts[0], docB.metadata.contexts[0])
+            stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadExtractions, 0)
+            XCTAssertEqual(stats.payloadEntries, 0)
+        }
+    #endif
+
     func testExternalEditPreservesDirtyPinnedTabAndDraftAcrossRestart() async throws {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }

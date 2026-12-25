@@ -223,10 +223,12 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
     @MainActor
     final class WorkspaceDigestDecodeCacheTests: XCTestCase {
         private var savedLimits: (maxEntries: Int, maxInputBytes: Int)?
+        private var savedDecodedByteLimit: Int?
 
         override func setUp() async throws {
             let cache = WorkspaceFileDecodeCache.shared
             savedLimits = cache.decodeCacheLimitsForTesting()
+            savedDecodedByteLimit = cache.decodedByteLimitForTesting()
             cache.removeAllForTesting()
         }
 
@@ -237,6 +239,9 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
                     maxEntries: savedLimits.maxEntries,
                     maxInputBytes: savedLimits.maxInputBytes
                 )
+            }
+            if let savedDecodedByteLimit {
+                cache.setDecodedByteLimitForTesting(savedDecodedByteLimit)
             }
             cache.removeAllForTesting()
         }
@@ -727,6 +732,117 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(stats.entries, 1)
             XCTAssertEqual(stats.orderCount, 1)
             XCTAssertEqual(stats.inputBytes, bytes.count)
+        }
+
+        /// Re-loading the same workspace file after its fingerprint changes must
+        /// prune superseded keys for that path instead of retaining every historical
+        /// `WorkspaceModel` generation in `cachedWorkspacesByKey`.
+        func testLoadWorkspacePrunesSupersededFingerprintForSamePath() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let fixture = WorkspaceProjectionDecodeFixture(workload: .ordinary)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-prune-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let fileURL = dir.appendingPathComponent("workspace.json")
+
+            let rev1Bytes = try fixture.bytes(revision: 1)
+            try rev1Bytes.write(to: fileURL, options: .atomic)
+            let first = try cache.loadWorkspace(at: fileURL)
+            XCTAssertFalse(first.cacheHit)
+            XCTAssertEqual(cache.fileCacheStatsForTesting().entries, 1)
+
+            // Mutate file size and mtime so the metadata key changes.
+            var rev2Model = fixture.model(revision: 2)
+            rev2Model.composeTabs[0].promptText += String(repeating: "x", count: 512)
+            let rev2Bytes = try JSONEncoder().encode(rev2Model)
+            try rev2Bytes.write(to: fileURL, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(10)],
+                ofItemAtPath: fileURL.path
+            )
+
+            let second = try cache.loadWorkspace(at: fileURL)
+            XCTAssertFalse(second.cacheHit)
+            XCTAssertNotEqual(first.cacheKey, second.cacheKey)
+            let fileStats = cache.fileCacheStatsForTesting()
+            XCTAssertEqual(fileStats.entries, 1, "Superseded fingerprint for the same path must be pruned on insert")
+            XCTAssertEqual(fileStats.orderCount, 1)
+        }
+
+        /// Combined decoded-heap-cost LRU must bound BOTH `cachedWorkspacesByKey`
+        /// and `cachedDecodesByDigest` even when raw JSON input bytes fit comfortably
+        /// inside the input-byte budget.
+        func testCombinedDecodedByteBudgetBoundsBothFileAndDigestTiers() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-budget-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            func makeTabHeavyWorkspace(seed: Int) -> WorkspaceModel {
+                let tabs = (0 ..< 25).map { idx -> ComposeTabState in
+                    let slices = Dictionary(uniqueKeysWithValues: (0 ..< 10).map { fileIdx in
+                        ("src/file_\(idx)_\(fileIdx).swift", [LineRange(start: 1, end: 20), LineRange(start: 30, end: 50)])
+                    })
+                    return ComposeTabState(
+                        name: "Tab-\(seed)-\(idx)",
+                        selection: StoredSelection(selectedPaths: ["src/a_\(idx).swift"], slices: slices),
+                        promptText: "Prompt \(seed)-\(idx)"
+                    )
+                }
+                return WorkspaceModel(name: "Heavy-\(seed)", repoPaths: ["/tmp/repo-\(seed)"], composeTabs: tabs)
+            }
+
+            let model1 = makeTabHeavyWorkspace(seed: 1)
+            let bytes1 = try JSONEncoder().encode(model1)
+            let singleCost = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(for: model1, inputByteCount: bytes1.count)
+            XCTAssertGreaterThan(singleCost, bytes1.count, "Decoded heap cost should reflect expanded tab/slice structures")
+
+            // Allow room for at most one heavy workspace across both tiers combined.
+            let budget = singleCost + singleCost / 2
+            cache.setDecodeCacheLimitsForTesting(maxEntries: 100, maxInputBytes: .max)
+            cache.setDecodedByteLimitForTesting(budget)
+
+            let fileURL = dir.appendingPathComponent("workspace.json")
+            try bytes1.write(to: fileURL, options: .atomic)
+            _ = try cache.loadWorkspace(at: fileURL)
+
+            let model2 = makeTabHeavyWorkspace(seed: 2)
+            let bytes2 = try JSONEncoder().encode(model2)
+            _ = try WorkspaceFileDecodeCache.decodeWorkspace(documentBytes: bytes2)
+
+            XCTAssertLessThanOrEqual(cache.combinedDecodedBytesForTesting(), budget)
+            let totalEntries = cache.fileCacheStatsForTesting().entries + cache.digestDecodeStatsForTesting().entries
+            XCTAssertLessThanOrEqual(totalEntries, 1)
+        }
+
+        /// Evicting LRU entries under tight cache limits must not drop an active
+        /// normalization-save claim, and `finishNormalizationSave` must reclaim its
+        /// file-cache accounting cleanly.
+        func testEvictionPreservesScheduledNormalizationSaveClaim() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let fixture = WorkspaceProjectionDecodeFixture(workload: .ordinary)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-norm-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let fileURL = dir.appendingPathComponent("workspace.json")
+
+            let rev1Bytes = try fixture.bytes(revision: 1)
+            try rev1Bytes.write(to: fileURL, options: .atomic)
+            let loaded = try cache.loadWorkspace(at: fileURL)
+            XCTAssertTrue(cache.claimNormalizationSave(for: loaded.cacheKey))
+
+            cache.setDecodeCacheLimitsForTesting(maxEntries: 2, maxInputBytes: .max)
+            _ = try fixture.decode(fixture.bytes(revision: 2))
+            _ = try fixture.decode(fixture.bytes(revision: 3))
+
+            XCTAssertTrue(cache.isNormalizationSaveClaimed(for: loaded.cacheKey))
+            cache.finishNormalizationSave(for: loaded.cacheKey)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: loaded.cacheKey))
+            XCTAssertEqual(cache.fileCacheStatsForTesting().entries, 0)
+            XCTAssertEqual(cache.fileCacheStatsForTesting().decodedBytes, 0)
         }
     }
 #endif

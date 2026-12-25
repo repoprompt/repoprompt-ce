@@ -57,40 +57,100 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
     /// rather than introduce another process singleton or initialize the app/runtime for a codec.
     let documentPreparation = WorkspaceDocumentPreparation()
 
+    private struct FileCachedWorkspace {
+        let workspace: WorkspaceModel
+        let decodedByteCost: Int
+        var accessSequence: UInt64
+    }
+
     private let lock = NSLock()
-    private var cachedWorkspacesByKey: [WorkspaceFileDecodeCacheKey: WorkspaceModel] = [:]
+    private var cachedWorkspacesByKey: [WorkspaceFileDecodeCacheKey: FileCachedWorkspace] = [:]
+    private var fileKeyOrder: [WorkspaceFileDecodeCacheKey] = [] // oldest first (LRU)
+    private var cachedFileDecodedBytes = 0
     private var scheduledNormalizationSaveKeys: Set<WorkspaceFileDecodeCacheKey> = []
 
     /// Digest-keyed decode cache: `decodeWorkspace(documentBytes:)` is a pure
     /// function of the input bytes, so identical document payloads (the same
     /// workspace projected into N windows, or a file whose metadata changed but
     /// whose contents did not) decode once process-wide instead of once per
-    /// consumer. Entries are LRU-evicted past the entry/byte bounds.
+    /// consumer. Entries are LRU-evicted past the entry/input-byte/decoded-byte bounds.
     private struct DigestCachedDecode {
         let workspace: WorkspaceModel
         let normalizationRequiresSave: Bool
         let inputByteCount: Int
+        let decodedByteCost: Int
+        var accessSequence: UInt64
     }
 
     private var cachedDecodesByDigest: [String: DigestCachedDecode] = [:]
     private var decodeOrder: [String] = [] // oldest first (LRU)
     private var cachedDecodeInputBytes = 0
+    private var cachedDecodeDecodedBytes = 0
+    private var nextAccessSequence: UInt64 = 0
     private var decodeCacheEntryLimit = 128
     private var decodeCacheByteLimit = 64 * 1024 * 1024
+    private var decodeCacheDecodedByteLimit = 32 * 1024 * 1024
     private var decodeCacheHits = 0
     private var decodeCacheMisses = 0
 
     private init() {}
 
+    /// Estimates the retained Swift heap cost of a decoded `WorkspaceModel`,
+    /// accounting for compose/stashed tabs, prompts, presets, and selection slice maps
+    /// rather than only raw JSON input byte size.
+    static func estimatedDecodedHeapBytes(
+        for workspace: WorkspaceModel,
+        inputByteCount: Int? = nil
+    ) -> Int {
+        func tabCost(_ tab: ComposeTabState) -> Int {
+            var bytes = 512
+            bytes += tab.name.utf8.count
+            bytes += tab.promptText.utf8.count
+            bytes += tab.contextOverrides.overridePromptText.utf8.count
+            bytes += tab.selection.selectedPaths.reduce(0) { $0 + $1.utf8.count + 48 }
+            bytes += tab.selection.manualCodemapPaths.reduce(0) { $0 + $1.utf8.count + 48 }
+            for (path, ranges) in tab.selection.slices {
+                bytes += path.utf8.count + 128 + ranges.count * 32 + 64
+            }
+            bytes += tab.expandedFolders.reduce(0) { $0 + $1.utf8.count + 48 }
+            bytes += tab.selectedMetaPromptIDs.count * 16
+            return bytes
+        }
+
+        var total = 1024
+        total += workspace.name.utf8.count
+        total += workspace.currentPromptText?.utf8.count ?? 0
+        total += workspace.repoPaths.reduce(0) { $0 + $1.utf8.count + 48 }
+        for tab in workspace.composeTabs {
+            total += tabCost(tab)
+        }
+        for stashed in workspace.stashedTabs {
+            total += 64 + tabCost(stashed.tab)
+        }
+        for preset in workspace.presets {
+            total += 256
+            total += preset.name.utf8.count
+            total += preset.selectedFilePaths.reduce(0) { $0 + $1.utf8.count + 48 }
+            total += preset.expandedFolders.reduce(0) { $0 + $1.utf8.count + 48 }
+            total += preset.selectedPromptIDs.count * 16
+        }
+        return max(total, inputByteCount ?? 0)
+    }
+
     func loadWorkspace(at fileURL: URL) throws -> WorkspaceFileCachedLoadResult {
         let keyBeforeRead = try metadataKey(for: fileURL)
         lock.lock()
-        if let cached = cachedWorkspacesByKey[keyBeforeRead] {
+        if var cached = cachedWorkspacesByKey[keyBeforeRead] {
+            cached.accessSequence = nextAccessSequenceLocked()
+            cachedWorkspacesByKey[keyBeforeRead] = cached
+            fileKeyOrder.removeAll { $0 == keyBeforeRead }
+            fileKeyOrder.append(keyBeforeRead)
+            let workspace = cached.workspace
             lock.unlock()
             return WorkspaceFileCachedLoadResult(
-                workspace: cached,
+                workspace: workspace,
                 cacheHit: true,
-                composeTabsNormalized: cached.normalizationRequiresSave,
+                composeTabsNormalized: workspace.normalizationRequiresSave,
                 cacheKey: keyBeforeRead
             )
         }
@@ -110,8 +170,26 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
         if let keyAfterRead = try? metadataKey(for: fileURL),
            keyAfterRead == keyBeforeRead
         {
+            let decodedByteCost = Self.estimatedDecodedHeapBytes(
+                for: workspace,
+                inputByteCount: data.count
+            )
             lock.lock()
-            cachedWorkspacesByKey[keyBeforeRead] = workspace
+            pruneSupersededFileKeysLocked(
+                standardizedPath: keyBeforeRead.standardizedPath,
+                keeping: keyBeforeRead
+            )
+            if decodeCacheEntryLimit > 0, decodedByteCost <= decodeCacheDecodedByteLimit {
+                removeFileEntryLocked(for: keyBeforeRead)
+                cachedWorkspacesByKey[keyBeforeRead] = FileCachedWorkspace(
+                    workspace: workspace,
+                    decodedByteCost: decodedByteCost,
+                    accessSequence: nextAccessSequenceLocked()
+                )
+                fileKeyOrder.append(keyBeforeRead)
+                cachedFileDecodedBytes += decodedByteCost
+                evictCombinedLocked()
+            }
             lock.unlock()
         }
 
@@ -165,11 +243,13 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
     ) -> (workspace: WorkspaceModel, normalizationRequiresSave: Bool)? {
         lock.lock()
         defer { lock.unlock() }
-        guard let hit = cachedDecodesByDigest[digest] else {
+        guard var hit = cachedDecodesByDigest[digest] else {
             decodeCacheMisses += 1
             return nil
         }
         decodeCacheHits += 1
+        hit.accessSequence = nextAccessSequenceLocked()
+        cachedDecodesByDigest[digest] = hit
         decodeOrder.removeAll { $0 == digest }
         decodeOrder.append(digest)
         return (hit.workspace, hit.normalizationRequiresSave)
@@ -181,29 +261,88 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
         digest: String,
         inputByteCount: Int
     ) {
+        let decodedByteCost = Self.estimatedDecodedHeapBytes(
+            for: workspace,
+            inputByteCount: inputByteCount
+        )
         lock.lock()
         defer { lock.unlock() }
-        // A single document larger than the byte budget is never cached —
+        // A single document larger than the input or decoded byte budget is never cached —
         // eviction could not bound memory for it anyway.
-        guard inputByteCount <= decodeCacheByteLimit else { return }
-        if let existing = cachedDecodesByDigest[digest] {
-            cachedDecodeInputBytes -= existing.inputByteCount
-            decodeOrder.removeAll { $0 == digest }
-        }
+        guard decodeCacheEntryLimit > 0,
+              inputByteCount <= decodeCacheByteLimit,
+              decodedByteCost <= decodeCacheDecodedByteLimit
+        else { return }
+        removeDigestEntryLocked(for: digest)
         cachedDecodesByDigest[digest] = DigestCachedDecode(
             workspace: workspace,
             normalizationRequiresSave: normalizationRequiresSave,
-            inputByteCount: inputByteCount
+            inputByteCount: inputByteCount,
+            decodedByteCost: decodedByteCost,
+            accessSequence: nextAccessSequenceLocked()
         )
         decodeOrder.append(digest)
         cachedDecodeInputBytes += inputByteCount
-        while cachedDecodesByDigest.count > decodeCacheEntryLimit
-            || cachedDecodeInputBytes > decodeCacheByteLimit,
-            let oldest = decodeOrder.first
+        cachedDecodeDecodedBytes += decodedByteCost
+        evictCombinedLocked()
+    }
+
+    private func nextAccessSequenceLocked() -> UInt64 {
+        nextAccessSequence &+= 1
+        return nextAccessSequence
+    }
+
+    private func removeFileEntryLocked(for key: WorkspaceFileDecodeCacheKey) {
+        guard let removed = cachedWorkspacesByKey.removeValue(forKey: key) else { return }
+        cachedFileDecodedBytes -= removed.decodedByteCost
+        fileKeyOrder.removeAll { $0 == key }
+    }
+
+    private func removeDigestEntryLocked(for digest: String) {
+        guard let removed = cachedDecodesByDigest.removeValue(forKey: digest) else { return }
+        cachedDecodeInputBytes -= removed.inputByteCount
+        cachedDecodeDecodedBytes -= removed.decodedByteCost
+        decodeOrder.removeAll { $0 == digest }
+    }
+
+    private func pruneSupersededFileKeysLocked(
+        standardizedPath: String,
+        keeping currentKey: WorkspaceFileDecodeCacheKey?
+    ) {
+        let staleKeys = cachedWorkspacesByKey.keys.filter {
+            $0.standardizedPath == standardizedPath && $0 != currentKey
+        }
+        for staleKey in staleKeys {
+            removeFileEntryLocked(for: staleKey)
+        }
+    }
+
+    private func evictCombinedLocked() {
+        while cachedDecodeInputBytes > decodeCacheByteLimit,
+              let oldestDigest = decodeOrder.first
         {
-            decodeOrder.removeFirst()
-            if let evicted = cachedDecodesByDigest.removeValue(forKey: oldest) {
-                cachedDecodeInputBytes -= evicted.inputByteCount
+            removeDigestEntryLocked(for: oldestDigest)
+        }
+        while cachedWorkspacesByKey.count + cachedDecodesByDigest.count > decodeCacheEntryLimit
+            || cachedFileDecodedBytes + cachedDecodeDecodedBytes > decodeCacheDecodedByteLimit
+        {
+            let candidateFileKey = fileKeyOrder.first { !scheduledNormalizationSaveKeys.contains($0) }
+            let candidateDigest = decodeOrder.first
+            switch (candidateFileKey, candidateDigest) {
+            case let (fileKey?, digest?):
+                let fileSeq = cachedWorkspacesByKey[fileKey]?.accessSequence ?? 0
+                let digestSeq = cachedDecodesByDigest[digest]?.accessSequence ?? 0
+                if fileSeq <= digestSeq {
+                    removeFileEntryLocked(for: fileKey)
+                } else {
+                    removeDigestEntryLocked(for: digest)
+                }
+            case let (fileKey?, nil):
+                removeFileEntryLocked(for: fileKey)
+            case let (nil, digest?):
+                removeDigestEntryLocked(for: digest)
+            case (nil, nil):
+                return
             }
         }
     }
@@ -241,14 +380,14 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         scheduledNormalizationSaveKeys.remove(key)
-        cachedWorkspacesByKey = cachedWorkspacesByKey.filter { $0.key.standardizedPath != key.standardizedPath }
+        pruneSupersededFileKeysLocked(standardizedPath: key.standardizedPath, keeping: nil)
     }
 
     func invalidate(url: URL) {
         let standardizedPath = url.standardizedFileURL.path
         lock.lock()
         defer { lock.unlock() }
-        cachedWorkspacesByKey = cachedWorkspacesByKey.filter { $0.key.standardizedPath != standardizedPath }
+        pruneSupersededFileKeysLocked(standardizedPath: standardizedPath, keeping: nil)
         scheduledNormalizationSaveKeys = scheduledNormalizationSaveKeys.filter { $0.standardizedPath != standardizedPath }
     }
 
@@ -257,10 +396,14 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             cachedWorkspacesByKey.removeAll()
+            fileKeyOrder.removeAll()
+            cachedFileDecodedBytes = 0
             scheduledNormalizationSaveKeys.removeAll()
             cachedDecodesByDigest.removeAll()
             decodeOrder.removeAll()
             cachedDecodeInputBytes = 0
+            cachedDecodeDecodedBytes = 0
+            nextAccessSequence = 0
             decodeCacheHits = 0
             decodeCacheMisses = 0
         }
@@ -279,17 +422,49 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
             )
         }
 
+        func fileCacheStatsForTesting() -> (
+            entries: Int, orderCount: Int, decodedBytes: Int
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (
+                cachedWorkspacesByKey.count,
+                fileKeyOrder.count,
+                cachedFileDecodedBytes
+            )
+        }
+
+        func combinedDecodedBytesForTesting() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return cachedFileDecodedBytes + cachedDecodeDecodedBytes
+        }
+
         func setDecodeCacheLimitsForTesting(maxEntries: Int, maxInputBytes: Int) {
             lock.lock()
             defer { lock.unlock() }
             decodeCacheEntryLimit = maxEntries
             decodeCacheByteLimit = maxInputBytes
+            evictCombinedLocked()
         }
 
         func decodeCacheLimitsForTesting() -> (maxEntries: Int, maxInputBytes: Int) {
             lock.lock()
             defer { lock.unlock() }
             return (decodeCacheEntryLimit, decodeCacheByteLimit)
+        }
+
+        func setDecodedByteLimitForTesting(_ maxDecodedBytes: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            decodeCacheDecodedByteLimit = maxDecodedBytes
+            evictCombinedLocked()
+        }
+
+        func decodedByteLimitForTesting() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return decodeCacheDecodedByteLimit
         }
 
         /// Exercises the existing-key replacement path in `storeDecoded`
