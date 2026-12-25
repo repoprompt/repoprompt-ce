@@ -707,6 +707,9 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
     /// Durable for non-full turns; rebuildable cache for full turns.
     public var summary: AgentTranscriptTurnSummary?
     public var terminalState: AgentSessionRunState?
+    /// A later run without a new user row shares this turn. Preserve the request’s
+    /// answer separately only when the current run or retained rows can no longer tell us.
+    package var recordedRequestReply: Bool?
     public var startedAt: Date
     public var lastActivityAt: Date?
     public var completedAt: Date?
@@ -748,6 +751,7 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         case retentionTier
         case summary
         case terminalState
+        case recordedRequestReply
         case startedAt
         case lastActivityAt
         case completedAt
@@ -763,6 +767,7 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         retentionTier = try container.decode(AgentTranscriptRetentionTier.self, forKey: .retentionTier)
         summary = try container.decodeIfPresent(AgentTranscriptTurnSummary.self, forKey: .summary)
         terminalState = try container.decodeIfPresent(AgentSessionRunState.self, forKey: .terminalState)
+        recordedRequestReply = try container.decodeIfPresent(Bool.self, forKey: .recordedRequestReply)
         startedAt = try container.decode(Date.self, forKey: .startedAt)
         lastActivityAt = try container.decodeIfPresent(Date.self, forKey: .lastActivityAt)
         completedAt = try container.decodeIfPresent(Date.self, forKey: .completedAt)
@@ -778,10 +783,24 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         try container.encode(retentionTier, forKey: .retentionTier)
         try container.encodeIfPresent(summary, forKey: .summary)
         try container.encodeIfPresent(terminalState, forKey: .terminalState)
+        try container.encodeIfPresent(recordedRequestReply, forKey: .recordedRequestReply)
         try container.encode(startedAt, forKey: .startedAt)
         try container.encodeIfPresent(lastActivityAt, forKey: .lastActivityAt)
         try container.encodeIfPresent(completedAt, forKey: .completedAt)
         try container.encodeIfPresent(frozenDetailedToolTailLimit, forKey: .frozenDetailedToolTailLimit)
+    }
+
+    /// A request has no known outcome while it runs. Local instruction prompts can
+    /// look like conclusions even when the provider has never answered.
+    package var settledRequestReply: Bool? {
+        guard let request, request.isLocalControlPlaneEcho != true else { return nil }
+        if let recordedRequestReply { return recordedRequestReply }
+        guard let terminalState, !terminalState.isActive, terminalState != .idle else { return nil }
+        return terminalState == .completed && responseSpans.contains { span in
+            span.activities.contains { activity in
+                activity.itemKind == .assistant && !activity.isStreaming && AgentDisplayableText.hasDisplayableBody(activity.text)
+            }
+        }
     }
 
     public var isCompleted: Bool {
@@ -795,6 +814,13 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
             }
             return lhs.sequenceIndex < rhs.sequenceIndex
         }
+    }
+
+    /// Freeze the answer before starting work that has no user request of its own.
+    /// A missing outcome cannot prove a reply.
+    package mutating func preserveRequestReply() {
+        guard request != nil, recordedRequestReply == nil else { return }
+        recordedRequestReply = settledRequestReply == true
     }
 
     public var hasStoredActivities: Bool {

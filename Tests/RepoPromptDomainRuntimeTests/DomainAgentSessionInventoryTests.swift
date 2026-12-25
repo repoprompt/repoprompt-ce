@@ -286,6 +286,19 @@ final class DomainAgentSessionInventoryTests: XCTestCase {
         )
     }
 
+    func testPinRanksPreserveDisplayedSlotsAcrossGroupBoundaries() {
+        let outsider = UUID()
+        let first = UUID()
+        let second = UUID()
+        let grouped = UUID()
+        let result = DomainAgentSessionPinRanks.reordered(
+            current: [(outsider, 1), (first, 2), (second, 3), (grouped, 0)],
+            desired: [second, first, grouped]
+        )
+        XCTAssertTrue(result.keptSlots)
+        XCTAssertEqual(result.ranks, [second: 2, first: 3, grouped: 0])
+    }
+
     func testPinRanksSwapAmongNamedPinsAndMaterializeOnlyWhenNeeded() {
         let a = UUID()
         let x = UUID()

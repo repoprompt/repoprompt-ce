@@ -451,6 +451,20 @@ package struct AgentSelfCompactState: Codable, Equatable {
         active != nil
     }
 
+    /// A settlement that could not confirm its save or its note stays unresolved until a later turn
+    /// ends with a reply. This is derived from saved turns, so records written before this rule
+    /// existed resolve on load, and `latest` keeps its recovery note either way.
+    package func hasUnresolvedSettlement(in transcript: AgentTranscript) -> Bool {
+        guard let latest,
+              latest.outcome == .recoveryRequired || latest.outcome == .deliveryUnknown
+              || latest.noteDelivery == .deliveryUnknown
+        else { return false }
+        // A turn already open at settlement can end later without proving anything, so compare starts.
+        return !transcript.turns.reversed().contains { turn in
+            turn.startedAt > latest.settledAt && turn.settledRequestReply == true
+        }
+    }
+
     /// Runtime evidence only: decoded attempts are reconciled to inert recovery before admission.
     package var verifiedParkedNoteOwner: AgentSelfCompactOwner? {
         guard let attempt = active, attempt.phase == .parked,

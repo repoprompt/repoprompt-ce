@@ -99,6 +99,61 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    func testSavedSessionLatchedByOldCompactionCanSwitchProviderOnReopen() async throws {
+        let settledAt = Date(timeIntervalSince1970: 1_762_100_000)
+        typealias Refresh = (kinds: [AgentChatItemKind], state: AgentSessionRunState)
+        let failed: Refresh = ([.user, .error], .failed)
+        let histories: [(name: String, since: [Refresh], answeredSince: Bool)] = [
+            ("no later turn", [], false),
+            ("answered", [([.user, .assistant], .completed)], true),
+            ("answered, failed compact", [([.user, .assistant], .completed), ([], .running), ([.error], .failed)], true),
+            ("stopped, successful compact", [([.user, .assistant], .cancelled), ([], .running), ([], .completed)], false),
+            ("answered, notice, then a failed send", [([.user, .assistant], .completed), ([.system], .completed), failed], true),
+            ("stopped mid-reply, then a failed send", [([.user, .assistant], .cancelled), failed], false)
+        ]
+        for history in histories {
+            let root = try makeRoot()
+            let tabID = UUID(), sessionID = UUID()
+            let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+            var items = [
+                AgentChatItem(timestamp: settledAt.addingTimeInterval(-100), kind: .user, text: "Question", sequenceIndex: 0),
+                AgentChatItem(timestamp: settledAt.addingTimeInterval(-99), kind: .assistant, text: "Answer", sequenceIndex: 1)
+            ]
+            var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed)
+            for refresh in history.since {
+                for kind in refresh.kinds {
+                    items.append(.init(
+                        timestamp: settledAt.addingTimeInterval(Double(items.count)), kind: kind, text: "Row \(items.count)", sequenceIndex: items.count
+                    ))
+                }
+                transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                    existingTranscript: transcript, workingItems: items, terminalState: refresh.state
+                )
+            }
+            let attempt = AgentSelfCompactAttempt(idempotencyKey: "interrupted", note: "Continue the task.", phase: .parked)
+            let saved = AgentSession(
+                id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "Latched",
+                transcript: transcript, agentKind: AgentProviderKind.claudeCode.rawValue,
+                lastRunState: (history.since.last?.state ?? .completed).rawValue, autoEditEnabled: false,
+                selfCompactState: .init(latest: .recoveryRequired(from: attempt, at: settledAt))
+            )
+            let url = sessionFile(root: root, sessionID: sessionID)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(saved).write(to: url)
+
+            let fixture = try await makeFixture(root: root, workspace: workspace)
+            let restored = await fixture.vm.ensureSessionReady(tabID: tabID)
+            XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
+            XCTAssertEqual(
+                fixture.vm.providerSwitchTransitionAdmission(restored),
+                history.answeredSince ? .clear : .hard(AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue),
+                history.name
+            )
+            XCTAssertEqual(restored.selfCompactState, saved.selfCompactState, "Reopening must keep the recovery record")
+            XCTAssertTrue(fixture.providerRequests.events.isEmpty, "Unblocking must not need a new turn")
+        }
+    }
+
     func testRebindPreparationRejectsReacquiredBoundAndUnboundMembers() async throws {
         for loss in ["none", "boundSuccess", "unboundTarget", "boundTarget", "source"] {
             let fixture = try await makeFixture()

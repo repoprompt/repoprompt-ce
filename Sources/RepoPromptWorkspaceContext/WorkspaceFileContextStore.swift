@@ -126,9 +126,9 @@ package actor WorkspaceFileContextStore {
         var rootCatalogShardShadowMismatchCount = 0
         var rootCatalogShardLastShadowByteCount = 0
         var primaryRootQueryabilityFailuresForTesting: [UUID: PrimaryRootQueryabilityFailureForTesting] = [:]
+        var rootLifetimeTokenWillRevokeHandlerForTesting: (@Sendable (UUID, Bool) -> Void)?
     #endif
 
-    let sessionRootLifetimeClock = WorkspaceSessionRootLifetimeClock()
     var rootLifetimeTokensByID: [UUID: WorkspaceContextRootLifetimeToken] = [:]
     var rootStatesByID: [UUID: RootState] = [:]
 

@@ -700,8 +700,7 @@ extension AgentModeViewModel {
         let pagedArchivedTabs = searchActive
             ? archivedSessionTabs.sortedTabs
             : Array(archivedSessionTabs.sortedTabs.prefix(sidebarSnapshot.archivedVisibleSessionCount))
-        // Selection (shift-range, Cmd-A, bulk targets) follows the displayed order: group sections
-        // first, and rows hidden inside a collapsed group are not selectable.
+        // Selection follows displayed pin, group and date sections, skipping collapsed rows.
         let displayedActiveRows = isOverseersTab ? pagedSessions : Self.sidebarDisplayOrder(
             pagedSessions,
             collapsedGroups: sidebarSnapshot.collapsedSidebarGroups,
@@ -1326,9 +1325,21 @@ extension AgentModeViewModel {
         in tabs: [ComposeTabState],
         currentTabID: UUID?,
         searchText: String? = nil,
-        visibleSessionCount: Int? = nil
+        visibleSessionCount: Int? = nil,
+        parentsOnly: Bool = false
     ) -> UUID? {
-        let orderedTabIDs = sidebarDisplayOrder(
+        if parentsOnly, ui.sessionSidebar.snapshot.sidebarTab == .overseers {
+            // An overseer may also appear earlier as a child. Parent navigation needs both
+            // occurrences, while ordinary selection and shortcuts keep the first one.
+            let presentation = sidebarOverseerPresentation(
+                sidebarSessions(for: tabs), liveRelations: sidebarLiveOverseerRelations(),
+                searchText: searchText ?? sessionSidebarSearchText, currentTabID: currentTabID
+            )
+            return Self.adjacentParentSidebarSessionTabID(
+                from: activeTabID, forward: forward, rows: presentation.renderedRows.map(\.session)
+            )
+        }
+        let displayed = sidebarDisplayOrder(
             pagedSidebarSessions(
                 for: tabs,
                 currentTabID: currentTabID,
@@ -1337,7 +1348,10 @@ extension AgentModeViewModel {
             ),
             searchText: searchText ?? sessionSidebarSearchText
         )
-        .map(\.tabID)
+        if parentsOnly {
+            return Self.adjacentParentSidebarSessionTabID(from: activeTabID, forward: forward, rows: displayed)
+        }
+        let orderedTabIDs = displayed.map(\.tabID)
         guard !orderedTabIDs.isEmpty else { return nil }
         guard orderedTabIDs.count > 1 else { return orderedTabIDs.first }
         guard let activeTabID,
@@ -1382,8 +1396,7 @@ extension AgentModeViewModel {
         )
     }
 
-    /// Active rows in displayed order: sidebar group sections first (rows of a collapsed group
-    /// omitted), then everything else. Row order never depends on the date sections.
+    /// Active rows in displayed order, omitting rows hidden by collapsed groups.
     static func sidebarDisplayOrder(
         _ rows: [SidebarSession],
         collapsedGroups: Set<String>,
@@ -1420,7 +1433,8 @@ extension AgentModeViewModel {
             return activeIndex == rootIndex ? nil : rootTabID
         }
         guard let activeTabID,
-              let activeIndex = rows.firstIndex(where: { $0.tabID == activeTabID })
+              let activeIndex = rootIndices.first(where: { rows[$0].tabID == activeTabID })
+              ?? rows.firstIndex(where: { $0.tabID == activeTabID })
         else {
             return rows[forward ? rootIndices[0] : rootIndices[rootIndices.count - 1]].tabID
         }
@@ -1432,7 +1446,7 @@ extension AgentModeViewModel {
     }
 
     /// Next session (in sidebar order, wrapping) with an unseen completed, failed, or waiting badge.
-    /// Follows the rendered group-first order without paging or collapse, then any rows that
+    /// Follows the rendered section order without paging or collapse, then any rows that
     /// rendering hides, so badges in collapsed groups or threads stay reachable.
     func nextAttentionSidebarSessionTabID(from activeTabID: UUID?, in tabs: [ComposeTabState]) -> UUID? {
         let rows = sidebarSessions(for: tabs)

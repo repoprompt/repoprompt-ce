@@ -94,7 +94,7 @@ struct CLIProvidersSettingsView: View {
     @State var codexMCPImportStatus: String?
     @State var codexMCPPendingImport: String?
     @State var isCodexRuntimeAdvancedExpanded: Bool = false
-    @State var codexContextWindowSelection = CodexContextWindowPreferences.selection()
+    @AppStorage(CodexContextWindowPreferences.key) var codexContextWindowSelectionRaw: String?
     @State var codexRuntimePendingSelection = CodexRuntimePreferences.selection()
     @State var codexRuntimePreflight: CodexProviderHelpers.CodexRuntimeSettingsPreflight?
     @State var isLoadingCodexRuntimePreflight = false

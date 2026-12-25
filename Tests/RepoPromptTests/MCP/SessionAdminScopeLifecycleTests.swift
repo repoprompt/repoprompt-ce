@@ -5373,10 +5373,13 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             states[sessionID]
         }
 
-        func pinnedSessionOrder(workspaceID: UUID) -> [UUID]? {
-            states.values
+        func pinnedSessionOrder(workspaceID: UUID, applyingTabRanks ranks: [UUID: Int]) -> [UUID]? {
+            func key(_ state: AgentSessionOrganizeState) -> (Int, Int, String) {
+                (state.sidebarGroup == nil ? 0 : 1, ranks[state.tabID] ?? state.pinnedOrder ?? .max, state.sessionID.uuidString)
+            }
+            return states.values
                 .filter { $0.workspaceID == workspaceID && $0.isPinned && !$0.isArchived }
-                .sorted { ($0.pinnedOrder ?? .max, $0.sessionID.uuidString) < ($1.pinnedOrder ?? .max, $1.sessionID.uuidString) }
+                .sorted { key($0) < key($1) }
                 .map(\.sessionID)
         }
 
@@ -5983,6 +5986,45 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
     }
 
     // MARK: - CAS
+
+    func testReorderPinsSwapsDisplayedSlotsWithoutMovingUnrelatedPins() async throws {
+        let fixture = Fixture()
+        let grouped = fixture.member("Grouped", pinned: true, pinnedOrder: 0, group: "Team")
+        let outsider = fixture.outsider("Outside")
+        fixture.organizer.states[outsider]?.isPinned = true
+        fixture.organizer.states[outsider]?.pinnedOrder = 1
+        let first = fixture.member("First", pinned: true, pinnedOrder: 2)
+        let second = fixture.member("Second", pinned: true, pinnedOrder: 3)
+        try fixture.grant()
+
+        let order = [second, first, grouped]
+        let result = try await fixture.call([
+            "op": .string("reorder_pins"), "order": ids(order), "expected_order": ids([first, second, grouped])
+        ])
+        XCTAssertEqual(result["result"], .string("applied"))
+        XCTAssertEqual(result["pinned_order"], ids(order))
+        XCTAssertEqual(fixture.organizer.pinnedSessionOrder(workspaceID: fixture.workspace), [outsider] + order)
+        XCTAssertEqual(Set(fixture.organizer.written), [first, second])
+    }
+
+    func testReorderPinsRejectsGroupBoundaryBeforeChangingAnyRank() async throws {
+        let fixture = Fixture()
+        let first = fixture.member("First", pinned: true, pinnedOrder: 0)
+        let grouped = fixture.member("Grouped", pinned: true, pinnedOrder: 1, group: "Team")
+        try fixture.grant()
+
+        do {
+            _ = try await fixture.call([
+                "op": .string("reorder_pins"), "order": ids([grouped, first]), "expected_order": ids([first, grouped])
+            ])
+            XCTFail("The requested order cannot be displayed")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertTrue(message?.contains("groups or threads") == true)
+        }
+        XCTAssertTrue(fixture.organizer.written.isEmpty)
+        XCTAssertEqual(fixture.organizer.states[first]?.pinnedOrder, 0)
+        XCTAssertEqual(fixture.organizer.states[grouped]?.pinnedOrder, 1)
+    }
 
     func testReorderPinsIsCompareAndSwapAndKeepsOtherPinsInPlace() async throws {
         let fixture = Fixture()

@@ -288,6 +288,8 @@ package struct AgentSession: Codable, Identifiable, Equatable {
     /// Codex native session metadata
     package var codexModel: String?
     package var codexReasoningEffort: String?
+    package var codexContextWindowSelection: String?
+    package var codexWindowResumeThreadID: String?
     package var codexContextWindow: Int?
     package var codexLastTotalTokens: Int?
     package var codexTotalTotalTokens: Int?
@@ -387,6 +389,8 @@ package struct AgentSession: Codable, Identifiable, Equatable {
         codexInstructionMode: CodexThreadInstructionMode? = nil,
         codexModel: String? = nil,
         codexReasoningEffort: String? = nil,
+        codexContextWindowSelection: String? = nil,
+        codexWindowResumeThreadID: String? = nil,
         codexContextWindow: Int? = nil,
         codexLastTotalTokens: Int? = nil,
         codexTotalTotalTokens: Int? = nil,
@@ -448,6 +452,8 @@ package struct AgentSession: Codable, Identifiable, Equatable {
         self.codexInstructionMode = codexInstructionMode
         self.codexModel = codexModel
         self.codexReasoningEffort = codexReasoningEffort
+        self.codexContextWindowSelection = codexContextWindowSelection
+        self.codexWindowResumeThreadID = codexWindowResumeThreadID
         self.codexContextWindow = codexContextWindow
         self.codexLastTotalTokens = codexLastTotalTokens
         self.codexTotalTotalTokens = codexTotalTotalTokens
@@ -512,6 +518,8 @@ package struct AgentSession: Codable, Identifiable, Equatable {
         case codexInstructionMode
         case codexModel
         case codexReasoningEffort
+        case codexContextWindowSelection
+        case codexWindowResumeThreadID
         case codexContextWindow
         case codexLastTotalTokens
         case codexTotalTotalTokens
@@ -588,6 +596,8 @@ package struct AgentSession: Codable, Identifiable, Equatable {
         codexInstructionMode = rawInstructionMode.flatMap(CodexThreadInstructionMode.init(rawValue:))
         codexModel = try container.decodeIfPresent(String.self, forKey: .codexModel)
         codexReasoningEffort = try container.decodeIfPresent(String.self, forKey: .codexReasoningEffort)
+        codexWindowResumeThreadID = try? container.decodeIfPresent(String.self, forKey: .codexWindowResumeThreadID)
+        codexContextWindowSelection = try? container.decodeIfPresent(String.self, forKey: .codexContextWindowSelection)
         codexContextWindow = try container.decodeIfPresent(Int.self, forKey: .codexContextWindow)
         codexLastTotalTokens = try container.decodeIfPresent(Int.self, forKey: .codexLastTotalTokens)
         codexTotalTotalTokens = try container.decodeIfPresent(Int.self, forKey: .codexTotalTotalTokens)

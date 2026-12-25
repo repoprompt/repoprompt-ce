@@ -301,7 +301,7 @@ package enum AgentTranscriptIO {
             var usedIncrementalFinalTurnUpdate = false
         #endif
         let existingWorkingTranscript = workingDetailTranscript(from: existingTranscript)
-        let rebuiltWorkingTranscript: AgentTranscript
+        var rebuiltWorkingTranscript: AgentTranscript
         if let earliestChangedIndex,
            !workingItems.isEmpty,
            let incrementallyUpdatedTranscript = incrementallyUpdatedTranscriptForFinalTurn(
@@ -327,6 +327,7 @@ package enum AgentTranscriptIO {
                 compact: false,
                 protection: protection
             )
+            restoreSettledOutcomes(from: existingWorkingTranscript, in: &rebuiltWorkingTranscript)
         }
         var mergedTranscript = transcriptByReplacingWorkingTurns(
             in: existingTranscript,
@@ -376,6 +377,39 @@ package enum AgentTranscriptIO {
             }
         #endif
         return (compacted, preservedFrozenPrefixTurnCount)
+    }
+
+    /// Import closes earlier turns without a run outcome. Match by request identity,
+    /// never by position, since retention can change the prefix.
+    private static func restoreSettledOutcomes(from existing: AgentTranscript, in rebuilt: inout AgentTranscript) {
+        let prior = Dictionary(existing.turns.indices.map { (existing.turns[$0].id, $0) }, uniquingKeysWith: { _, newest in newest })
+        let last = rebuilt.turns.indices.last
+        for index in rebuilt.turns.indices {
+            guard let oldIndex = prior[rebuilt.turns[index].id] else { continue }
+            let old = existing.turns[oldIndex]
+            if index != last, let state = old.terminalState, !state.isActive, state != .idle {
+                rebuilt.turns[index].terminalState = state
+            }
+            if index == last {
+                preserveRequestReply(from: old, in: &rebuilt.turns[index])
+            } else {
+                rebuilt.turns[index].recordedRequestReply = old.recordedRequestReply
+            }
+        }
+    }
+
+    /// A compact or periodic wake can finish, fail, or even add another assistant
+    /// message without a new request. Keep the live lifecycle for that run. A user
+    /// row with only host notices may still be waiting for startup.
+    private static func preserveRequestReply(from previous: AgentTranscriptTurn, in turn: inout AgentTranscriptTurn) {
+        guard let request = turn.request, request.id == previous.request?.id else { return }
+        if let recorded = previous.recordedRequestReply {
+            turn.recordedRequestReply = recorded
+        } else if let reply = previous.settledRequestReply, turn.settledRequestReply != reply,
+                  previous.responseSpans.contains(where: { span in span.activities.contains { $0.itemKind != .system } })
+        {
+            turn.recordedRequestReply = reply
+        }
     }
 
     package static func validatedReusableFrozenPrefixTurnCount(in transcript: AgentTranscript) -> Int? {
@@ -437,12 +471,13 @@ package enum AgentTranscriptIO {
             includeSummaries: false
         )
         guard rebuiltSuffixTranscript.turns.count == 1,
-              let rebuiltFinalTurn = rebuiltSuffixTranscript.turns.first,
+              var rebuiltFinalTurn = rebuiltSuffixTranscript.turns.first,
               let existingFinalTurn = existingTranscript.turns.last,
               existingFinalTurn.request?.id == rebuiltFinalTurn.request?.id
         else {
             return nil
         }
+        preserveRequestReply(from: existingFinalTurn, in: &rebuiltFinalTurn)
         var updatedTranscript = existingTranscript
         updatedTranscript.turns[updatedTranscript.turns.count - 1] = rebuiltFinalTurn
         updatedTranscript.nextSequenceIndex = nextSequenceIndex ?? updatedTranscript.nextSequenceIndex

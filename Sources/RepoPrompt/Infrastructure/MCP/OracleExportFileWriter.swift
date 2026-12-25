@@ -80,6 +80,8 @@ struct GeneratedOracleExportFileWriter {
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as MCPFileToolAuthorityFailure {
+            throw error
         } catch {
             throw partialCreationError(logicalPath: logicalPath, underlying: error)
         }

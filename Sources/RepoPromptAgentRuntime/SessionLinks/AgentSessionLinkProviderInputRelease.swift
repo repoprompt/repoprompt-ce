@@ -55,6 +55,7 @@ package enum AgentSessionLinkProviderInputRelease {
         package let fragment: String?
         package let mustAbortDispatch: Bool
         package let disclosedLocalInputs: Bool
+        package var tabNamingCue: String?
 
         fileprivate init(
             claim: AgentSessionLinkOutboundPromptClaim?,
@@ -69,7 +70,7 @@ package enum AgentSessionLinkProviderInputRelease {
         }
 
         package func text(_ undecorated: String) -> String {
-            fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
+            AgentSessionLinkPromptComposer.decorated(undecorated, tabNamingCue: tabNamingCue, fragment: fragment)
         }
 
         package func message(_ undecorated: AgentMessage) -> AgentMessage {

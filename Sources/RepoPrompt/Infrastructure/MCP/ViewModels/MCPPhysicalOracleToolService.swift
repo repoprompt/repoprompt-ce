@@ -114,8 +114,10 @@ struct MCPPhysicalOracleToolService {
         let virtualContext = (requestContext?.tabID == tabID) ? requestContext : nil
         let owner = await resolveAgentOracleOwner(tabID: tabID, targetWindow: targetWindow, tabContext: virtualContext)
         var tabContext: OracleSendTabContext
+        // A delegated review can read a different checkout. Exports belong to the caller.
+        let exportLookup: WorkspaceLookupContext
         if let virtualContext, virtualContext.tabID == tabID {
-            tabContext = try await oracleSendTabContext(
+            (tabContext, exportLookup) = try await oracleSendTabContext(
                 from: virtualContext,
                 owner: owner,
                 origin: .askOracle,
@@ -127,6 +129,15 @@ struct MCPPhysicalOracleToolService {
                 throw MCPError.internalError("Unable to resolve compose tab context for ask_oracle")
             }
             let lookupContext = try await oraclePackagingLookupContext(owner: owner)
+            exportLookup = lookupContext
+            let scopeCheck = try await captureWindowBoundWorktreeScopeCheck(
+                lookupContext: lookupContext,
+                owner: owner,
+                fallbackBindings: nil,
+                workspaceID: workspace?.id,
+                tabID: tabID,
+                targetWindow: targetWindow
+            )
             let attachments = try await loadOracleImages(
                 request.attachments,
                 lookupContext: lookupContext,
@@ -177,13 +188,21 @@ struct MCPPhysicalOracleToolService {
                 packaging: packaging,
                 attachments: attachments
             )
+            tabContext.worktreeScopeIsCurrent = scopeCheck
         }
 
         // Both foreground and background sends resolve models after this capture.
         let settings = promptVM.apiSettingsViewModel
         try await settings?.awaitInitialCLIAvailability()
+        try Task.checkCancellation()
+        if let scopeCheck = tabContext.worktreeScopeIsCurrent, await !scopeCheck() {
+            throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+        }
         try await requireLiveReply()
         try Task.checkCancellation()
+        if let scopeCheck = tabContext.worktreeScopeIsCurrent, await !scopeCheck() {
+            throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+        }
         guard (try? requireTargetWindow()) === targetWindow, !targetWindow.isClosing,
               targetWindow.workspaceManager.activeWorkspaceID == workspace?.id,
               tabContext.workspaceID == workspace?.id,
@@ -200,7 +219,7 @@ struct MCPPhysicalOracleToolService {
                 workspace: workspace,
                 windowID: targetWindow.windowID,
                 tabID: tabID,
-                lookupContext: tabContext.packaging.lookupContext ?? .visibleWorkspace
+                lookupContext: exportLookup
             )
         } else {
             nil
@@ -254,7 +273,8 @@ struct MCPPhysicalOracleToolService {
         }
         let metadata = invocationContext.metadata
         let resolvedContext = try resolveTabContextSnapshot(metadata)
-        var tabContext: OracleSendTabContext? = nil
+        var tabContext: OracleSendTabContext
+        let exportLookup: WorkspaceLookupContext
 
         if runPurpose != .agentModeRun, let continuationChatID {
             try rebindChatSessionIfNeeded(metadata, continuationChatID)
@@ -263,7 +283,7 @@ struct MCPPhysicalOracleToolService {
         let context = try await requireCurrentTabContext(oracleSendToolName)
         if runPurpose == .agentModeRun, let targetWindow {
             let owner = await resolveAgentOracleOwner(tabID: context.tabID, targetWindow: targetWindow, tabContext: context)
-            tabContext = try await oracleSendTabContext(
+            (tabContext, exportLookup) = try await oracleSendTabContext(
                 from: context,
                 owner: owner,
                 origin: .oracleSend,
@@ -271,7 +291,7 @@ struct MCPPhysicalOracleToolService {
                 attachmentRequests: attachmentRequests
             )
         } else {
-            tabContext = try await oracleSendTabContext(
+            (tabContext, exportLookup) = try await oracleSendTabContext(
                 from: context,
                 origin: .oracleSend,
                 mode: modeRaw,
@@ -280,16 +300,16 @@ struct MCPPhysicalOracleToolService {
         }
 
         if runPurpose == .agentModeRun, let targetWindow, let invocationID = metadata.invocationID {
-            let settlement = targetWindow.agentModeViewModel.oracleToolSettlementCallbacks(tabID: context.tabID, sessionID: tabContext?.agentModeSessionID, runID: tabContext?.agentModeRunID, invocationID: invocationID, toolName: oracleSendToolName)
-            tabContext?.toolSettlement = settlement
+            let settlement = targetWindow.agentModeViewModel.oracleToolSettlementCallbacks(tabID: context.tabID, sessionID: tabContext.agentModeSessionID, runID: tabContext.agentModeRunID, invocationID: invocationID, toolName: oracleSendToolName)
+            tabContext.toolSettlement = settlement
         }
 
         let exportDestination: OracleExportDestination? = if exportResponse, let targetWindow {
             try MCPServerViewModel.makeOracleExportDestination(
                 workspace: targetWindow.workspaceManager.activeWorkspace,
                 windowID: targetWindow.windowID,
-                tabID: tabContext?.tabID,
-                lookupContext: tabContext?.packaging.lookupContext ?? .visibleWorkspace
+                tabID: tabContext.tabID,
+                lookupContext: exportLookup
             )
         } else {
             nil
@@ -564,6 +584,64 @@ struct MCPPhysicalOracleToolService {
         }
     }
 
+    private func captureWindowBoundWorktreeScopeCheck(
+        lookupContext: WorkspaceLookupContext,
+        owner: AgentOracleOwner,
+        fallbackBindings: [AgentSessionWorktreeBinding]?,
+        workspaceID: UUID?,
+        tabID: UUID,
+        targetWindow: WindowState
+    ) async throws -> (@MainActor @Sendable () async -> Bool)? {
+        let expectedBindings = owner.worktreeBindingState.bindings ?? fallbackBindings
+        guard let proof = try await OracleBoundWorktreeScopeProof.capture(
+            lookup: lookupContext,
+            expectedSessionID: owner.agentSessionID ?? lookupContext.bindingProjection?.sessionID,
+            expectedBindings: expectedBindings,
+            store: promptVM.workspaceFileContextStore,
+            checkVisibleRoots: true
+        ) else {
+            return nil
+        }
+        let expectedBindingsFingerprint = AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(
+            proof.bindings
+        )
+        return { [weak targetWindow] in
+            guard let targetWindow,
+                  !targetWindow.isClosing,
+                  targetWindow.workspaceManager.activeWorkspaceID == workspaceID
+            else { return false }
+            let agentModeViewModel = targetWindow.agentModeViewModel
+            let currentBindingState = agentModeViewModel.sharedLiveOwnerWorktreeBindingState(
+                forAgentSessionID: proof.sessionID,
+                tabID: tabID
+            ) ?? agentModeViewModel.worktreeBindingState(
+                forAgentSessionID: proof.sessionID,
+                tabID: tabID
+            )
+            guard case let .hydrated(currentBindings) = currentBindingState,
+                  AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(currentBindings)
+                  == expectedBindingsFingerprint
+            else { return false }
+            guard await proof.isScopeCurrent(requireOpenWatcherIngress: false) else {
+                return false
+            }
+            let refreshedBindingState = agentModeViewModel.sharedLiveOwnerWorktreeBindingState(
+                forAgentSessionID: proof.sessionID,
+                tabID: tabID
+            ) ?? agentModeViewModel.worktreeBindingState(
+                forAgentSessionID: proof.sessionID,
+                tabID: tabID
+            )
+            guard case let .hydrated(refreshedBindings) = refreshedBindingState,
+                  AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(refreshedBindings)
+                  == expectedBindingsFingerprint
+            else { return false }
+            return !targetWindow.isClosing
+                && targetWindow.workspaceManager.activeWorkspaceID == workspaceID
+                && proof.isGenerationCurrent
+        }
+    }
+
     private func oracleSendTabContext(
         from context: TabContextSnapshot,
         owner: AgentOracleOwner = AgentOracleOwner(
@@ -574,9 +652,21 @@ struct MCPPhysicalOracleToolService {
         origin: OracleSendOrigin,
         mode: String,
         attachmentRequests: [OracleAttachmentRequest] = []
-    ) async throws -> OracleSendTabContext {
+    ) async throws -> (OracleSendTabContext, WorkspaceLookupContext) {
         let stabilizedContext = await stabilizedVirtualContext(context)
         let lookupContext = try await oraclePackagingLookupContext(for: stabilizedContext)
+        let scopeCheck: (@MainActor @Sendable () async -> Bool)? = if origin == .askOracle {
+            try await captureWindowBoundWorktreeScopeCheck(
+                lookupContext: lookupContext,
+                owner: owner,
+                fallbackBindings: stabilizedContext.worktreeBindingState.bindings,
+                workspaceID: stabilizedContext.workspaceID,
+                tabID: stabilizedContext.tabID,
+                targetWindow: requireTargetWindow()
+            )
+        } else {
+            nil
+        }
         let attachments = try await loadOracleImages(
             attachmentRequests,
             lookupContext: lookupContext,
@@ -612,7 +702,7 @@ struct MCPPhysicalOracleToolService {
             owner: owner,
             direct: directPackaging
         )
-        return OracleSendTabContext(
+        var tabContext = OracleSendTabContext(
             tabID: stabilizedContext.tabID,
             workspaceID: stabilizedContext.workspaceID,
             origin: origin,
@@ -621,6 +711,8 @@ struct MCPPhysicalOracleToolService {
             packaging: packaging,
             attachments: attachments
         )
+        tabContext.worktreeScopeIsCurrent = scopeCheck
+        return (tabContext, lookupContext)
     }
 
     /// Exact image files the owning Agent session attached itself; empty without an owner.
@@ -684,10 +776,43 @@ extension MCPPhysicalOracleToolService {
         OracleBackgroundInvocationRegistry.shared
     }
 
+    static func sendWindowAskOracle(
+        args: [String: Value],
+        context: OracleSendTabContext,
+        oracleVM: OracleViewModel,
+        window: WindowState,
+        requireCaller: @escaping @MainActor @Sendable () async throws -> Void
+    ) async throws -> [String: Value] {
+        let scopeCheck = context.worktreeScopeIsCurrent
+        let execution = try oracleVM.agentOracleExecution(context: context) {
+            try Task.checkCancellation()
+            if let scopeCheck, await !scopeCheck() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
+            try await requireCaller()
+            try Task.checkCancellation()
+            guard !window.isClosing, window.workspaceManager.activeWorkspaceID == context.workspaceID else {
+                throw MCPFileToolAuthorityFailure.superseded
+            }
+            if let scopeCheck, await !scopeCheck() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
+        }
+        return try await execution.send(args, context: context)
+    }
+
     func startBackgroundOracle(args: [String: Value], tabContext: OracleSendTabContext, caller: OracleBackgroundCaller, invocationID: UUID, publicationHandoff: MCPToolPublicationHandoff? = nil) async throws -> Value {
         let context = OracleViewModel.backgroundOracleContext(tabContext)
+        let scopeCheck = context.worktreeScopeIsCurrent
         let execution = try oracleVM.agentOracleExecution(context: context) {
+            try Task.checkCancellation()
+            if let scopeCheck, await !scopeCheck() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
             guard caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
+            if let scopeCheck, await !scopeCheck() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
         }
         return try await backgroundControl.start(args: args, caller: caller, invocationID: invocationID, publicationHandoff: publicationHandoff, prepare: {
             try await execution.prepareBackground(args, context: context, worker: execution)
@@ -757,14 +882,37 @@ extension MCPPhysicalOracleToolService {
 
     func executeAskOracle(args: [String: Value], invocationContext: ToolInvocationContext, historyTicket: OracleHistoryAdmission.Ticket? = nil) async throws -> Value {
         let admission = try historyTicket ?? captureHistoryAdmission(args)
+        var capturedScopeCheck: (@MainActor @Sendable () async -> Bool)?
+        let requireReplyAuthority: @MainActor @Sendable () async throws -> Void = {
+            try Task.checkCancellation()
+            if let capturedScopeCheck, await !capturedScopeCheck() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
+            try await requireLiveReply()
+            if let capturedScopeCheck, await !capturedScopeCheck() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
+        }
         let result = try await MCPAgentOracleTool(
-            capture: { try await captureAskOracle($0, historyTicket: admission) }, sendChat: { try await sendChat($0, promptVM, $1) },
+            capture: {
+                let (tabContext, exportDestination) = try await captureAskOracle($0, historyTicket: admission)
+                capturedScopeCheck = tabContext.worktreeScopeIsCurrent
+                return (tabContext, exportDestination)
+            },
+            sendChat: { try await sendChat($0, promptVM, $1) },
             unsupportedBackground: { OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: $0) },
             backgroundCaller: backgroundCaller, admitsStart: { $0.admitsStart() }, backgroundControl: executeBackgroundOracleControl,
             startBackground: startBackgroundOracle, busyContinuation: backgroundBusyContinuation, busyAfterClaim: backgroundBusyAfterClaim,
-            sendStageProgress: sendStageProgress, withHeartbeat: withHeartbeat, export: exportOracleResponse
+            sendStageProgress: sendStageProgress, withHeartbeat: withHeartbeat,
+            export: { request in
+                try await requireReplyAuthority()
+                return try await GeneratedOracleExportFileWriter(
+                    store: promptVM.workspaceFileContextStore,
+                    requireCreateAuthority: requireReplyAuthority
+                ).exportOracleResponse(request)
+            }
         ).executeAskOracle(args: args, invocationContext: invocationContext)
-        try await requireLiveReply()
+        try await requireReplyAuthority()
         return result
     }
 }

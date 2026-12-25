@@ -26,6 +26,15 @@ package extension AgentSessionDataService {
         }
     }
 
+    /// Match full-session decoding and retain unknown preset strings in lightweight loads.
+    internal struct LenientCodexWindowString: Decodable {
+        let value: String?
+
+        init(from decoder: Decoder) throws {
+            value = try? String(from: decoder)
+        }
+    }
+
     internal struct AgentSessionHeader: Decodable {
         let id: UUID
         let serializationVersion: Int?
@@ -61,6 +70,8 @@ package extension AgentSessionDataService {
         let codexInstructionMode: LenientCodexInstructionMode?
         let codexModel: String?
         let codexReasoningEffort: String?
+        let codexContextWindowSelection: LenientCodexWindowString?
+        let codexWindowResumeThreadID: LenientCodexWindowString?
         let codexContextWindow: Int?
         let codexLastTotalTokens: Int?
         let codexTotalTotalTokens: Int?

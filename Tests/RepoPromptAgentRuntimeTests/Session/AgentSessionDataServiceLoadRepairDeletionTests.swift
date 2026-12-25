@@ -15,6 +15,23 @@ final class AgentSessionDataServiceLoadRepairDeletionTests: XCTestCase {
         let registeredDocumentURL: URL?
     }
 
+    func testMalformedCodexWindowFieldsDoNotBlockFullOrHeaderDecode() throws {
+        let saved = AgentSession(name: "Keep this chat", codexConversationID: "kept-thread")
+        let bytes = try JSONEncoder().encode(saved)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        json["codexContextWindowSelection"] = 123
+        json["codexWindowResumeThreadID"] = false
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let full = try JSONDecoder().decode(AgentSession.self, from: data)
+        let header = try JSONDecoder().decode(AgentSessionDataService.AgentSessionHeader.self, from: data)
+        XCTAssertEqual(full.codexConversationID, saved.codexConversationID)
+        XCTAssertEqual(header.codexConversationID, saved.codexConversationID)
+        XCTAssertNil(full.codexContextWindowSelection)
+        XCTAssertNil(full.codexWindowResumeThreadID)
+        XCTAssertNil(header.codexContextWindowSelection?.value)
+        XCTAssertNil(header.codexWindowResumeThreadID?.value)
+    }
+
     func testRegisteredSessionSurvivesRenameAndConflictingSiblingIsNeverOverwritten() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

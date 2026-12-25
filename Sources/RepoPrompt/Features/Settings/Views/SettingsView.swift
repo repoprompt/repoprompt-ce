@@ -972,6 +972,7 @@ enum SettingsTab: String, CaseIterable {
                 "codex",
                 "claude cli",
                 "codex cli",
+                "context window",
                 "claude max",
                 "sourcegraph",
                 "cli tools",

@@ -220,6 +220,8 @@ extension AgentSessionHandoffRuntime {
         let codexID: String?
         let rollout: String?
         let codexInstructionMode: CodexThreadInstructionMode?
+        let codexContextWindowSelectionRaw: String?
+        let codexWindowResumeThreadID: String?
         let codexModel: String?
         let codexEffort: String?
         let computerUseActivation: CodexComputerUseActivation?
@@ -238,6 +240,8 @@ extension AgentSessionHandoffRuntime {
             codexID = session.codexConversationID
             rollout = session.codexRolloutPath
             codexInstructionMode = session.codexInstructionMode
+            codexContextWindowSelectionRaw = session.codexContextWindowSelectionRaw
+            codexWindowResumeThreadID = session.codexWindowResumeThreadID
             codexModel = session.codexModel
             codexEffort = session.codexReasoningEffort
             computerUseActivation = session.pendingCodexComputerUseActivation
@@ -256,6 +260,8 @@ extension AgentSessionHandoffRuntime {
             session.codexConversationID = codexID
             session.codexRolloutPath = rollout
             session.codexInstructionMode = codexInstructionMode
+            session.codexContextWindowSelectionRaw = codexContextWindowSelectionRaw
+            session.codexWindowResumeThreadID = codexWindowResumeThreadID
             session.codexModel = codexModel
             session.codexReasoningEffort = codexEffort
             session.pendingCodexComputerUseActivation = computerUseActivation

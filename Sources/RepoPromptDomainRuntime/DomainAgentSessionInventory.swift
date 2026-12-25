@@ -610,6 +610,8 @@ package enum DomainAgentSessionSidebarGroup {
 // MARK: - Pin ranks
 
 package enum DomainAgentSessionPinRanks {
+    /// Supply pins in displayed order. Group and thread boundaries can make that order differ
+    /// from numeric rank order, so each slot must retain its original rank.
     /// New explicit ranks for the `desired` pins only, in their requested order. Pins outside
     /// `desired` are never assigned a rank, so a reorder never writes a pin it was not asked to move.
     ///
@@ -628,7 +630,7 @@ package enum DomainAgentSessionPinRanks {
         let namedRanks = current.filter { named.contains($0.id) }.map(\.rank)
         let explicit = namedRanks.compactMap(\.self)
         if explicit.count == namedRanks.count, Set(explicit).count == explicit.count {
-            return (Dictionary(uniqueKeysWithValues: zip(desired, explicit.sorted())), true)
+            return (Dictionary(uniqueKeysWithValues: zip(desired, explicit)), true)
         }
         let base = (current.compactMap(\.rank).max() ?? -1) + 1
         return (Dictionary(uniqueKeysWithValues: desired.enumerated().map { ($0.element, base + $0.offset) }), false)

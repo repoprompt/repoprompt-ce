@@ -657,6 +657,109 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         tools.endAgentRunWaitScope(unrelatedWait.token, completion: completion)
     }
 
+    func testCompletedTurnUnblocksProviderSwitchAfterFailedSelfCompaction() async throws {
+        let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
+        let session = f.session
+        provider.environment["ACP_ASSISTANT_TEXT_ON_PROMPT"] = "Carrying on."
+        provider.usesDefaultNormalizer = true
+        session.selfCompactState = .init(latest: .malformedRecovery())
+        let settled = session.selfCompactState
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+
+        let prompt = "Carry on"
+        let row = AgentChatItem.user(prompt, sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let outcome = AgentRunStartOutcomeRecorder()
+        _ = try await host.scope.startup.start(
+            session: session, initialMessage: prompt, directStartOptions: .init(initialUserItemID: row.id), startOutcome: outcome,
+            claudeCoordinator: host.claudeCoordinator, links: f.runtime,
+            environment: host.makeStartupEnvironment(resources: resources)
+        )
+        XCTAssertTrue(outcome.outcome.didStart)
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+        let producer = try XCTUnwrap(session.agentTask)
+        try await routeScriptedHostProvider(session)
+        await producer.value
+
+        XCTAssertEqual(session.runState, .completed)
+        try await AsyncTestWait.waitUntil("provider switch clears once the turn settles") {
+            host.scope.handoff.providerSwitchTransitionAdmission(session) == .clear
+        }
+        XCTAssertEqual(session.selfCompactState, settled)
+    }
+
+    func testFailedSendKeepsWhatTheEarlierTurnProvedAboutSelfCompaction() async throws {
+        let reply = "Carrying on."
+        for stopsMidReply in [true, false] {
+            let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
+            let session = f.session
+            provider.usesDefaultNormalizer = true
+            // The scheduler holds the first turn open so it can be stopped after a partial reply.
+            let scheduler = try AgentSessionLinkACPPromptScheduler(
+                directory: URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
+            )
+            defer {
+                if stopsMidReply { scheduler.exitNow() }
+            }
+            provider.environment = stopsMidReply
+                ? ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": scheduler.fifoPath]
+                : ["ACP_ASSISTANT_TEXT_ON_PROMPT": reply]
+            session.selfCompactState = .init(latest: .malformedRecovery())
+
+            func send(_ prompt: String) async throws -> Task<Void, Never> {
+                let row = AgentChatItem.user(prompt, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(row)
+                let outcome = AgentRunStartOutcomeRecorder()
+                _ = try await host.scope.startup.start(
+                    session: session, initialMessage: prompt, directStartOptions: .init(initialUserItemID: row.id), startOutcome: outcome,
+                    claudeCoordinator: host.claudeCoordinator, links: f.runtime,
+                    environment: host.makeStartupEnvironment(resources: resources)
+                )
+                XCTAssertTrue(outcome.outcome.didStart)
+                let producer = try XCTUnwrap(session.agentTask)
+                _ = try await routeScriptedHostProvider(session)
+                return producer
+            }
+
+            let first = try await send("Carry on")
+            if stopsMidReply {
+                _ = try await scheduler.waitForPrompt(1)
+                scheduler.emitChunk(1, text: reply)
+                try await AsyncTestWait.waitUntil("partial reply arrives") {
+                    session.items.contains { $0.kind == .assistant && $0.text.contains(reply) }
+                }
+                await host.scope.execution?.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+            }
+            await first.value
+            XCTAssertEqual(session.runState, stopsMidReply ? .cancelled : .completed)
+            XCTAssertTrue(session.items.contains { $0.kind == .assistant && $0.text.contains(reply) })
+            if !stopsMidReply {
+                session.appendItem(.system("A host notice after the reply", sequenceIndex: session.nextSequenceIndex))
+            }
+
+            provider.environment = ["ACP_FAIL_METHOD": "session/prompt"]
+            // Force the second send through a fresh process so it sees the failing environment.
+            await session.acpController?.shutdown()
+            session.acpController = nil
+            let second = try await send("Try again")
+            await second.value
+            try await AsyncTestWait.waitUntil("failed send settles") {
+                session.agentTask == nil && !session.terminalCommitInProgress
+            }
+
+            XCTAssertEqual(session.runState, .failed)
+            XCTAssertEqual(session.transcript.turns.count, 2)
+            XCTAssertEqual(session.transcript.turns.first?.terminalState, stopsMidReply ? .cancelled : .completed)
+            if stopsMidReply {
+                XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+            } else {
+                try await AsyncTestWait.waitUntil("provider switch clears once the failed send settles") {
+                    host.scope.handoff.providerSwitchTransitionAdmission(session) == .clear
+                }
+            }
+        }
+    }
+
     func testCanonicalProviderSwitchSummarySettlesWithoutPresenter() async throws {
         let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
@@ -12399,6 +12502,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     }
 
     func testUnlinkedKeepAliveReachesNativeProviderWithoutCatalog() async throws {
+        try await runUnlinkedKeepAlive(afterStoppedReply: false)
+    }
+
+    func testPeriodicReplyCannotCompleteAnEarlierStoppedRequest() async throws {
+        try await runUnlinkedKeepAlive(afterStoppedReply: true)
+    }
+
+    private func runUnlinkedKeepAlive(afterStoppedReply: Bool) async throws {
         // Startup can reload connection flags. Use the test runner's isolated defaults, never
         // a real CLI connection or the user's defaults, and restore the fixture flag on exit.
         let defaults = UserDefaults.standard
@@ -12407,7 +12518,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         defer { defaults.set(previousConnection, forKey: "ClaudeCodeConnected") }
         let tabID = UUID()
         let controller = MonitorFakeNativeController()
-        await controller.setImmediateReplyDuringSend(true)
+        await controller.setImmediateReplyDuringSend(!afterStoppedReply)
+        addTeardownBlock { await controller.shutdown() }
         let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: tabID, name: "Unlinked Keep-alive")
         let viewModel = AgentModeViewModel(
             testWindowID: 41,
@@ -12428,6 +12540,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let sessionID = UUID()
         _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        if afterStoppedReply {
+            session.selfCompactState = .init(latest: .malformedRecovery(at: Date(timeIntervalSince1970: 1)))
+            session.appendItem(.user("Carry on", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.assistant("Stopped here", sequenceIndex: session.nextSequenceIndex))
+            session.runState = .cancelled
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            XCTAssertEqual(session.transcript.turns.last?.terminalState, .cancelled)
+        }
         let runtime = viewModel.linkExecutionRuntime
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         viewModel.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
@@ -12448,6 +12568,17 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let sends = await controller.sentMessages
         XCTAssertEqual(sends, [AgentSessionLinkExecutionRuntime.periodicWakeMessage])
         XCTAssertNil(session.oversight.lastOversightWakeDispatch)
+        if afterStoppedReply {
+            await controller.completeLastTurn(text: "Periodic reply")
+            try await AsyncTestWait.waitUntil("The periodic turn settled through the native runner", timeout: 25) {
+                !session.runState.isActive && !session.terminalCommitInProgress && session.agentTask == nil
+            }
+            XCTAssertEqual(session.runState, .completed)
+            XCTAssertTrue(session.items.contains { $0.kind == .assistant && $0.text.contains("Periodic reply") })
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            XCTAssertEqual(session.transcript.turns.count, 1)
+            XCTAssertTrue(session.selfCompactState.hasUnresolvedSettlement(in: session.transcript))
+        }
     }
 
     func testKeepAliveProjectionDoesNotArmOrReplaceDeadlinesAcross300Chats() throws {

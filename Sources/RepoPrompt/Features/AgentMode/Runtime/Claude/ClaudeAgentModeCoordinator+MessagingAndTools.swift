@@ -783,7 +783,7 @@ extension ClaudeAgentModeCoordinator {
                 guard !released.mustAbortDispatch else { return .superseded }
                 let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
-                let ordinaryText = released.text(textWithNote)
+                let ordinaryText = AgentSessionProviderInputRuntime.claudePrompt(textWithNote, released: released)
                 let providerBoundText = providerBoundUserMessage(oracle?.decorating(ordinaryText) ?? ordinaryText, instructions: instructions)
                 let inputInbox = controllerListeners[session.tabID]?.subscription
                 inputInbox?.beginInputHandoff()

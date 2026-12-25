@@ -87,6 +87,26 @@ final class WorkspaceContextRootLifetimeToken: @unchecked Sendable {
         valid = false
         lock.unlock()
     }
+
+    static func performIfAllCurrent(
+        _ tokens: [WorkspaceContextRootLifetimeToken],
+        operation: () -> Void
+    ) -> Bool {
+        var lockedCount = 0
+        defer {
+            while lockedCount > 0 {
+                lockedCount -= 1
+                tokens[lockedCount].lock.unlock()
+            }
+        }
+        for token in tokens {
+            token.lock.lock()
+            lockedCount += 1
+            guard token.valid else { return false }
+        }
+        operation()
+        return true
+    }
 }
 
 package enum WorkspaceRootSeedDeltaCompatibilitySource: String, CaseIterable, Hashable {

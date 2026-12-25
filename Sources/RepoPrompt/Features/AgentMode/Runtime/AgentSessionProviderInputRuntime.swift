@@ -549,3 +549,63 @@ final class AgentSessionProviderInputRuntime {
         }
     }
 }
+
+// MARK: - Provider handoff
+
+extension AgentSessionProviderInputRuntime {
+    /// Samples the live title and returned tool list. A missing catalog skips the cue.
+    static func tabNamingCue(
+        for session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID, links: AgentSessionLinkExecutionRuntime
+    ) -> String? {
+        guard links.commands.isAvailable(), !dispatchID.isWaitingContinuation,
+              !AgentSessionLinkExecutionRuntime.dispatchRequiresLaneBatch(session, dispatchID),
+              links.sessions[session.tabID] === session,
+              let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              let title = links.scope?.executableHost?.workspaceActivation?.defaultExecutionSessionTitle(for: endpoint),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.setStatus),
+              let projection = links.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
+              let route = projection.routeToken, route.runID == session.runID, route.observerEndpoint == endpoint,
+              projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,
+              links.hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID)
+        else { return nil }
+        return AgentSessionLinkPromptComposer.tabNamingCue(forDefaultTitle: title)
+    }
+
+    /// Rebuilds a retry from its released claim and a fresh title sample.
+    static func codexRetryText(
+        _ text: String, claim: AgentSessionLinkOutboundPromptClaim?, session: AgentTabSession,
+        dispatchID: AgentSessionLinkPromptDispatchID, links: AgentSessionLinkExecutionRuntime?
+    ) -> String {
+        let namingCue = links.flatMap { tabNamingCue(for: session, dispatchID: dispatchID, links: $0) }
+        return AgentSessionLinkPromptComposer.decorated(text, tabNamingCue: namingCue, fragment: claim?.fragment)
+    }
+
+    /// A native compact command must not acquire extra instructions or lose its exact receipt.
+    /// Explicit skills such as /skill:compact are ordinary prompts.
+    static func claudePrompt(
+        _ text: String, released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
+    ) -> String {
+        var input = released
+        if input.tabNamingCue != nil,
+           extractSlashSkillTokens(from: text).first?.name.lowercased() == AgentProviderControlCommand.Kind.compact.rawValue
+        {
+            input.tabNamingCue = nil
+        }
+        return input.text(text)
+    }
+
+    /// A transport retry can outlive the tab title or tool offer even without an oversight claim.
+    /// Only the original released claim may be revalidated. Never acquire new optional inputs.
+    static func codexStartRetryText(
+        _ text: String, session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID,
+        links: AgentSessionLinkExecutionRuntime, claim: inout AgentSessionLinkOutboundPromptClaim?,
+        proof: AgentSessionLinkProviderInputRelease.Proof?, disclosedLocalInputs: Bool
+    ) throws -> String {
+        if let pending = claim, pending.requiresProviderInputProof || disclosedLocalInputs {
+            claim = try links.agentSessionLinkRetryPendingBaseline(
+                for: session, dispatchID: dispatchID, claim: pending, proof: proof
+            )
+        }
+        return codexRetryText(text, claim: claim, session: session, dispatchID: dispatchID, links: links)
+    }
+}

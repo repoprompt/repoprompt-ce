@@ -3,6 +3,8 @@ import Foundation
 package enum CodexContextWindowPreferences {
     package enum Selection: String, CaseIterable {
         case codexDefault = "default"
+        case tokens300K = "300000"
+        case tokens400K = "400000"
         case tokens500K = "500000"
         case tokens600K = "600000"
         case tokens700K = "700000"
@@ -15,22 +17,22 @@ package enum CodexContextWindowPreferences {
         }
 
         package var label: String {
-            switch self {
-            case .codexDefault: "Codex default"
-            case .tokens500K: "500K tokens"
-            case .tokens600K: "600K tokens"
-            case .tokens700K: "700K tokens"
-            case .tokens800K: "800K tokens"
-            case .tokens900K: "900K tokens"
-            case .tokens1M: "1M tokens"
-            }
+            tokens == nil ? compactLabel : "\(compactLabel) tokens"
+        }
+
+        package var compactLabel: String {
+            guard let tokens else { return "Codex default" }
+            return tokens == 1_000_000 ? "1M" : "\(tokens / 1000)K"
         }
     }
 
-    private static let key = "codexContextWindowSelection"
+    package static let key = "codexContextWindowSelection"
 
     package static func selection(defaults: UserDefaults = .standard) -> Selection {
-        let raw = defaults.string(forKey: key)
+        selection(raw: defaults.string(forKey: key))
+    }
+
+    package static func selection(raw: String?) -> Selection {
         if raw == "750000" { return .tokens800K }
         return raw.flatMap(Selection.init(rawValue:)) ?? .codexDefault
     }

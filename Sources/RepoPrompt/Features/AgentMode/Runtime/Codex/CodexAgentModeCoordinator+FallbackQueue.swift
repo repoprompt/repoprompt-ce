@@ -391,7 +391,7 @@ extension CodexAgentModeCoordinator {
                 && session.codexControllerGeneration == head.originControllerGeneration
                 && session.codexConversationID == head.originThreadID
         }
-        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil {
+        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil || session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults) {
             guard ownsFallbackDispatch() else {
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                     for: session,
@@ -450,6 +450,7 @@ extension CodexAgentModeCoordinator {
             guard !Task.isCancelled,
                   head.stopFence?.permitsStart(of: session) ?? true,
                   !session.codexNeedsReconnect,
+                  !session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults),
                   compactedCodexThread(for: session) == nil,
                   let reconnectedController = session.codexController,
                   reconnectedController.hasActiveThread,
@@ -605,16 +606,15 @@ extension CodexAgentModeCoordinator {
                     reasoningEffort: head.reasoningEffort,
                     serviceTier: head.serviceTier, isolation: #isolation
                 ) {
-                    guard let claim = carryingClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
                     guard ownsFallbackDispatch(), !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
                           head.stopFence?.permitsStart(of: session) ?? true, reconnectLaunchInput?.isCurrent(for: session) != false,
                           session.codexControllerFeatureState?.computerUseEnabled != true, let linkExecutionRuntime,
                           linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification)
                     else { throw CancellationError() }
-                    carryingClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
-                        for: session, dispatchID: promptDispatchID, claim: claim, proof: inputProof
+                    let retry = try AgentSessionProviderInputRuntime.codexStartRetryText(
+                        head.providerText, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime,
+                        claim: &carryingClaim, proof: inputProof, disclosedLocalInputs: released?.disclosedLocalInputs == true
                     )
-                    let retry = AgentSessionLinkPromptComposer.decorated(head.providerText, with: carryingClaim)
                     return oracle?.decorating(retry) ?? retry
                 }
             }
