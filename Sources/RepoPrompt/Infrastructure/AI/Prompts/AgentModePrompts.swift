@@ -67,7 +67,7 @@ enum RepoPromptDeveloperNote {
         After complex or multi-file implementation, if this session offers Oracle, request one Oracle review before finishing; repeat only if the user asks. If no Oracle model is available or the review fails, review the change yourself and say the Oracle review did not run.
         Apply verified in-scope findings; ask the user before expanding scope.
 
-        Interaction: At session start, set the RepoPrompt title if `set_status` is available. If a consequential decision needs user input, use `ask_user`. For long jobs, use bounded waits; request only new output on follow-up.
+        Interaction: If a consequential decision needs user input, use `ask_user`. For long jobs, use bounded waits; request only new output on follow-up.
         """
     }
 }
@@ -127,7 +127,7 @@ enum AgentModePrompts {
 
         **Workflow**
 
-        0. \(Fragments.setStatusStartSentence(agentKind: agentKind)) If an `AGENTS.md` file exists in the root, read and follow its guidance.
+        0. If an `AGENTS.md` file exists in the root, read and follow its guidance.
 
         1. **For questions about the code**: \(codeQuestionWorkflow)
 
@@ -230,7 +230,6 @@ enum AgentModePrompts {
         **Workflow Guidance**
 
         0. **At session start**:
-        \(Fragments.setStatusStartupBullet(agentKind: agentKind))
         	- If an `AGENTS.md` file exists in the root most relevant to your task, read and follow its guidance, if applicable.
 
         1. **For questions about the code**: \(codeQuestionWorkflow)
@@ -442,38 +441,6 @@ enum AgentModePrompts {
             return qualified
         }
 
-        /// Tool-list item for session naming (provider-aware).
-        static func setStatusToolListItem(agentKind: AgentProviderKind?) -> String {
-            if agentKind == .codexExec {
-                return "\n- `set_status` - RepoPrompt MCP tool call for setting or renaming the session title (if available, call once at session start)"
-            }
-            return "\n- `set_status` - Set or rename the session title (if available, call once at session start)"
-        }
-
-        /// Session-start instruction for role prompts that use inline numbered steps.
-        static func setStatusStartSentence(agentKind: AgentProviderKind?) -> String {
-            if agentKind == .codexExec {
-                return "If available, call `set_status` with `session_name` as a RepoPrompt MCP tool call to name this session at the start."
-            }
-            return "If available, call `set_status` to name this session at the start."
-        }
-
-        /// Session-start bullet for standard workflow guidance.
-        static func setStatusStartupBullet(agentKind: AgentProviderKind?) -> String {
-            if agentKind == .codexExec {
-                return "\t- If available, call `set_status` with `session_name` as a RepoPrompt MCP tool call to name the current chat/session"
-            }
-            return "\t- If available, call `set_status` with `session_name` to name the current chat/session"
-        }
-
-        /// Keep set_status title-only wording aligned with provider-specific tool naming.
-        static func setStatusTitleOnlyBullet(agentKind: AgentProviderKind?) -> String {
-            if agentKind == .codexExec {
-                return "\t- Use RepoPrompt MCP `set_status` for session-title naming; use normal short assistant messages for progress updates"
-            }
-            return "\t- Use `set_status` only for naming the session, not for transient progress updates"
-        }
-
         /// After-completing-task guidance block (provider-aware).
         static func afterCompletingTask(
             agentKind: AgentProviderKind?
@@ -505,13 +472,11 @@ enum AgentModePrompts {
         - Prefer structured waits (`job wait`, `wait` operations, `--wait` flags) over repeated status checks; a sleep-backed single retry beats a polling loop.
         """
 
-        /// Trailing tool-list items: set_status plus provider-specific guidance blocks.
+        /// Provider-specific guidance after the tool list.
         static func toolListSuffix(
             agentKind: AgentProviderKind?,
             codeMapsDisabled: Bool = false
         ) -> String {
-            let setStatus = setStatusToolListItem(agentKind: agentKind)
-
             let fallback = agentKind == .antigravity
                 ? "Use native tools only for authorized work outside loaded roots or when RepoPrompt cannot handle the task."
                 : "Native tools are a fallback for outside-root access or genuine gaps in RepoPrompt tooling."
@@ -540,7 +505,7 @@ enum AgentModePrompts {
             - Keep updates direct and factual: usually 1-2 sentences, no filler.
             """
 
-            return "\(setStatus)\(toolPriority)\(progressUpdates)\(longRunningCommandGuidance)"
+            return "\(toolPriority)\(progressUpdates)\(longRunningCommandGuidance)"
         }
     }
 }

@@ -1875,4 +1875,16 @@ package enum AgentSessionLinkPromptComposer {
         }
         return "\(providerText)\n\n\(trimmedFragment)"
     }
+
+    /// The cue follows user text so a leading slash command stays first; the supplement stays last.
+    package static func decorated(_ providerText: String, tabNamingCue: String?, fragment: String?) -> String {
+        let named = tabNamingCue.map { decorated(providerText, fragment: $0) } ?? providerText
+        return fragment.map { decorated(named, fragment: $0) } ?? named
+    }
+
+    /// The caller verifies the live placeholder and tool offer before rendering this cue.
+    package static func tabNamingCue(forDefaultTitle title: String) -> String {
+        let placeholder = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return "Give tab “\(placeholder)” a short task title with `set_status(session_name)`."
+    }
 }

@@ -1004,7 +1004,7 @@ extension AgentSessionLinkExecutionRuntime {
                 && prepared.observerEndpoint == claim?.observerEndpoint ? prepared : nil
         }
         let finalized = preparedClaim ?? claim
-        let released = AgentSessionLinkProviderInputRelease.handoff(
+        var released = AgentSessionLinkProviderInputRelease.handoff(
             original: finalized, proof: proof,
             allowsOverseerMessages: sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
@@ -1025,6 +1025,7 @@ extension AgentSessionLinkExecutionRuntime {
             session.oversight.overseerMessageOwners[message.occurrence] = dispatchID
         }
         agentSessionLinkReconcileReleasedWakeMessages(for: session, dispatchID: dispatchID, finalized: finalized, released: released)
+        if !released.mustAbortDispatch { released.tabNamingCue = AgentSessionProviderInputRuntime.tabNamingCue(for: session, dispatchID: dispatchID, links: self) }
         return released
     }
 

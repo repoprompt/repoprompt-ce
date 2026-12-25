@@ -776,13 +776,9 @@ class SystemPromptService {
         - If something is unclear or you're not sure about the best approach, stop and ask (`ask_user`) — don't wait until the end of the task
         """ : ""
 
-        let setStatusInList = AgentModePrompts.Fragments.setStatusToolListItem(agentKind: agentKind)
-
         let sessionStartGuidance = """
 
         0. **At session start**:
-        \(AgentModePrompts.Fragments.setStatusStartupBullet(agentKind: agentKind))
-        \(AgentModePrompts.Fragments.setStatusTitleOnlyBullet(agentKind: agentKind))
         	- If an `AGENTS.md` file exists in the root most relevant to your task, read and follow its guidance, if applicable.
         """
 
@@ -937,7 +933,7 @@ class SystemPromptService {
         \(agentDelegationSection)
 
         *User Interaction:*
-        - `ask_user` - Ask the user a question when you need clarification\(setStatusInList)\(toolPriorityGuidance)\(progressUpdatesGuidance)
+        - `ask_user` - Ask the user a question when you need clarification\(toolPriorityGuidance)\(progressUpdatesGuidance)
 
         \(AgentModePrompts.Fragments.worktreePlacementPolicy())
 

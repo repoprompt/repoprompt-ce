@@ -1656,7 +1656,6 @@ extension CodexAgentModeCoordinator {
             let originalMonitoringDispatchID = replayTurn.monitoringDispatchID
                 ?? replayTurn.monitoringClaim?.dispatchID
             let monitoring: AgentSessionLinkDecoratedProviderText?
-            let replayText: String
             var acceptedReplayClaim: AgentSessionLinkOutboundPromptClaim?
             if replayTurn.monitoringDispatchContext?.isPeriodic == true {
                 guard let endpoint = linkExecutionRuntime?.agentSessionLinkObserverEndpoint(tabID: session.tabID),
@@ -1677,9 +1676,6 @@ extension CodexAgentModeCoordinator {
                         claim, for: session, dispatchID: claim.dispatchID
                     ) == true else { return false }
                     acceptedReplayClaim = claim
-                    replayText = AgentSessionLinkPromptComposer.decorated(replayTurn.text, with: claim)
-                } else {
-                    replayText = replayTurn.text
                 }
             } else if let originalMonitoringDispatchID,
                       originalMonitoringDispatchID.isAutoWakeFamily
@@ -1699,7 +1695,6 @@ extension CodexAgentModeCoordinator {
                 }
                 monitoring = nil
                 acceptedReplayClaim = acknowledged
-                replayText = AgentSessionLinkPromptComposer.decorated(replayTurn.text, with: acknowledged)
             } else {
                 monitoring = nil
                 let requiredLaneUnavailable = AgentSessionLinkExecutionRuntime.dispatchRequiresLaneBatch(session, replayDispatchID)
@@ -1718,9 +1713,6 @@ extension CodexAgentModeCoordinator {
                    ) == true
                 {
                     acceptedReplayClaim = acknowledged
-                    replayText = AgentSessionLinkPromptComposer.decorated(replayTurn.text, with: acknowledged)
-                } else {
-                    replayText = replayTurn.text
                 }
             }
             // Capture this replay's exact dispatch before transport, independently of whether
@@ -1767,17 +1759,23 @@ extension CodexAgentModeCoordinator {
                       replayTurn.externalInputFence?.isCurrent() != false,
                       computerUseActivationID == nil || session.activeRunAttemptID == computerUseRecoveryAttemptID
                 else { throw CancellationError() }
-                var finalReplayText = replayText
-                var releasedReplayClaim: AgentSessionLinkOutboundPromptClaim?
+                var releasedReplayClaim = replayClaim
                 let requiresLaneBatch = replayTurn.monitoringDispatchContext?.isPeriodic != true
                     && originalMonitoringDispatchID?.isAutoWakeFamily == true
-                if let replayClaim {
-                    guard let released = linkExecutionRuntime?.agentSessionLinkHandoffAcceptedReplay(
-                        for: session, claim: replayClaim, proof: replayProof, requiresLaneBatch: requiresLaneBatch
-                    ), !released.mustAbortDispatch else { throw CancellationError() }
-                    releasedReplayClaim = released.claim
-                    finalReplayText = released.text(replayTurn.text)
+                @MainActor
+                func replayInput() throws -> String {
+                    if let claim = releasedReplayClaim {
+                        guard let released = linkExecutionRuntime?.agentSessionLinkHandoffAcceptedReplay(
+                            for: session, claim: claim, proof: replayProof, requiresLaneBatch: requiresLaneBatch
+                        ), !released.mustAbortDispatch else { throw CancellationError() }
+                        releasedReplayClaim = released.claim
+                    }
+                    return AgentSessionProviderInputRuntime.codexRetryText(
+                        replayTurn.text, claim: releasedReplayClaim, session: session,
+                        dispatchID: originalMonitoringDispatchID ?? replayDispatchContext.dispatchID, links: linkExecutionRuntime
+                    )
                 }
+                let finalReplayText = try replayInput()
                 let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
                 guard replayTurn.externalInputFence?.isCurrent() != false else { throw CancellationError() }
@@ -1788,13 +1786,10 @@ extension CodexAgentModeCoordinator {
                     reasoningEffort: replayTurn.reasoningEffort,
                     serviceTier: replayTurn.serviceTier, isolation: #isolation
                 ) {
-                    guard let claim = releasedReplayClaim, claim.requiresProviderInputProof else { return nil }
                     guard ownsReplayInput(), replayTurn.externalInputFence?.isCurrent() != false,
-                          session.activeRunAttemptID == computerUseRecoveryAttemptID,
-                          let retry = linkExecutionRuntime?.agentSessionLinkHandoffAcceptedReplay(
-                              for: session, claim: claim, proof: replayProof, requiresLaneBatch: requiresLaneBatch
-                          ), !retry.mustAbortDispatch else { throw CancellationError() }
-                    let baseline = retry.text(replayTurn.text)
+                          (computerUseActivationID == nil && releasedReplayClaim?.requiresProviderInputProof != true)
+                          || session.activeRunAttemptID == computerUseRecoveryAttemptID else { throw CancellationError() }
+                    let baseline = try replayInput()
                     return oracle?.decorating(baseline) ?? baseline
                 }
                 session.oracleBackgroundAwareness.accept(oracle)
