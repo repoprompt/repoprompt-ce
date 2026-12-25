@@ -1025,7 +1025,7 @@ extension AgentSessionLinkExecutionRuntime {
             session.oversight.overseerMessageOwners[message.occurrence] = dispatchID
         }
         agentSessionLinkReconcileReleasedWakeMessages(for: session, dispatchID: dispatchID, finalized: finalized, released: released)
-        if !released.mustAbortDispatch { released.tabNamingCue = AgentSessionLinkTabNaming.cue(for: session, dispatchID: dispatchID, links: self) }
+        if !released.mustAbortDispatch { released.tabNamingCue = AgentSessionProviderInputRuntime.tabNamingCue(for: session, dispatchID: dispatchID, links: self) }
         return released
     }
 

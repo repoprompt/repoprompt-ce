@@ -605,16 +605,15 @@ extension CodexAgentModeCoordinator {
                     reasoningEffort: head.reasoningEffort,
                     serviceTier: head.serviceTier, isolation: #isolation
                 ) {
-                    guard let claim = carryingClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
                     guard ownsFallbackDispatch(), !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
                           head.stopFence?.permitsStart(of: session) ?? true, reconnectLaunchInput?.isCurrent(for: session) != false,
                           session.codexControllerFeatureState?.computerUseEnabled != true, let linkExecutionRuntime,
                           linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification)
                     else { throw CancellationError() }
-                    carryingClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
-                        for: session, dispatchID: promptDispatchID, claim: claim, proof: inputProof
+                    let retry = try AgentSessionProviderInputRuntime.codexStartRetryText(
+                        head.providerText, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime,
+                        claim: &carryingClaim, proof: inputProof, disclosedLocalInputs: released?.disclosedLocalInputs == true
                     )
-                    let retry = AgentSessionLinkTabNaming.retryText(head.providerText, claim: carryingClaim, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime)
                     return oracle?.decorating(retry) ?? retry
                 }
             }

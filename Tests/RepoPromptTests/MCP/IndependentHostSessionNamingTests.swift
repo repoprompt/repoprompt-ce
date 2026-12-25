@@ -1,8 +1,10 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
@@ -161,16 +163,6 @@ import XCTest
             }
         }
 
-        func testNamingCueKeepsSlashCommandFirstAndSupplementLast() {
-            let cue = AgentSessionLinkPromptComposer.tabNamingCue(forDefaultTitle: " New \n session ")
-            XCTAssertEqual(cue, "Give tab “New session” a short task title with `set_status(session_name)`.")
-            XCTAssertEqual(
-                AgentSessionLinkPromptComposer.decorated("/init", tabNamingCue: cue, fragment: "supplement"),
-                "/init\n\n\(cue)\n\nsupplement"
-            )
-            XCTAssertEqual(AgentSessionLinkPromptComposer.decorated("/init", tabNamingCue: nil, fragment: nil), "/init")
-        }
-
         func testIndependentHostSetStatusNamesDefaultTabOnceAndPreservesCustomTitles() async throws {
             try await checkNaming(for: .claudeCode, dispatch: .claudeNativeSend(UUID()))
             try await checkNaming(for: .codexExec, dispatch: .codexNativeSend(UUID()))
@@ -322,6 +314,16 @@ import XCTest
                     XCTAssertEqual(outbound(defaultSession, .autoWake(wakeID: UUID())), input)
                     XCTAssertEqual(outbound(defaultSession, .waitingContinuation(waitID: UUID())), input)
                     XCTAssertEqual(outbound(customSession, dispatch), input)
+                    if provider == .claudeCode {
+                        let released = links.agentSessionLinkHandoffProviderInput(for: defaultSession, dispatchID: dispatch, claim: nil, proof: proof)
+                        let cue = try XCTUnwrap(released.tabNamingCue)
+                        for text in ["/compact", "/compact keep these notes", "  /compact\nsave context"] {
+                            XCTAssertEqual(AgentSessionProviderInputRuntime.claudePrompt(text, released: released), text)
+                        }
+                        for text in ["/skill:compact", "/init", "Explain /compact"] {
+                            XCTAssertEqual(AgentSessionProviderInputRuntime.claudePrompt(text, released: released), text + "\n\n" + cue)
+                        }
+                    }
                     // Periodic wakes reach the provider with an ordinary transport ID.
                     defaultSession.oversight.pendingAutoWake = .init(
                         wakeID: UUID(), observerEndpoint: observer, queueEpoch: nil, queueRevision: 0,
@@ -331,17 +333,28 @@ import XCTest
                     XCTAssertEqual(outbound(defaultSession, dispatch), input)
                     defaultSession.oversight.pendingAutoWake = nil
 
-                    if provider == .openCode {
-                        await manager.debugSetReturnedCatalogToolsForTesting { tools, _ in tools.filter { $0.name != MCPWindowToolName.setStatus } }
-                        _ = try await Self.listTools(from: defaultEndpoint)
-                        try await AsyncTestWait.waitUntil("OpenCode catalog withdrew set_status") {
-                            guard let tools = links.agentSessionLinkRunCatalogProjectionByEndpoint[observer]?.returnedCatalog else { return false }
-                            return tools[MCPWindowToolName.setStatus] == nil
+                    if provider == .openCode || provider == .codexExec {
+                        @MainActor @Sendable
+                        func withdrawOffer() async throws {
+                            await manager.debugSetReturnedCatalogToolsForTesting { tools, _ in tools.filter { $0.name != MCPWindowToolName.setStatus } }
+                            _ = try await Self.listTools(from: defaultEndpoint)
+                            try await AsyncTestWait.waitUntil("The returned catalog withdrew set_status") {
+                                guard let tools = links.agentSessionLinkRunCatalogProjectionByEndpoint[observer]?.returnedCatalog else { return false }
+                                return tools[MCPWindowToolName.setStatus] == nil
+                            }
+                        }
+                        if provider == .codexExec {
+                            try await assertCodexRetryWithoutClaim(
+                                session: defaultSession, links: links, dispatchID: dispatch, text: input.userMessage,
+                                namedText: expected.userMessage, withdrawOffer: withdrawOffer
+                            )
+                        } else {
+                            try await withdrawOffer()
                         }
                         XCTAssertEqual(outbound(defaultSession, dispatch), input)
                         await manager.debugSetReturnedCatalogToolsForTesting(nil)
                         _ = try await Self.listTools(from: defaultEndpoint)
-                        try await AsyncTestWait.waitUntil("OpenCode catalog restored set_status") {
+                        try await AsyncTestWait.waitUntil("The returned catalog restored set_status") {
                             outbound(defaultSession, dispatch) == expected
                         }
                     }
@@ -364,6 +377,14 @@ import XCTest
                     let nameAfterFirst = try await Self.canonicalTabName(tabID: defaultTab.id, in: workspace.id, authority: authority)
                     XCTAssertEqual(nameAfterFirst, "Fix independent host naming")
                     XCTAssertEqual(outbound(defaultSession, dispatch), input, "A renamed tab adds zero bytes")
+                    if provider == .codexExec {
+                        var claim: AgentSessionLinkOutboundPromptClaim?
+                        let retry = try AgentSessionProviderInputRuntime.codexStartRetryText(
+                            input.userMessage, session: defaultSession, dispatchID: .codexFallback(queueID: UUID()),
+                            links: links, claim: &claim, proof: proof, disclosedLocalInputs: false
+                        )
+                        XCTAssertEqual(retry, input.userMessage)
+                    }
                     let defaultLinkEndpoint = try XCTUnwrap(
                         host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: defaultTab.id)
                     )
@@ -398,6 +419,46 @@ import XCTest
                 }
                 await cleanup()
             }
+        }
+
+        private func assertCodexRetryWithoutClaim(
+            session: AgentTabSession, links: AgentSessionLinkExecutionRuntime, dispatchID: AgentSessionLinkPromptDispatchID,
+            text: String, namedText: String, withdrawOffer: @escaping @MainActor @Sendable () async throws -> Void
+        ) async throws {
+            let proof = await links.agentSessionLinkProveProviderInput(for: session, claim: nil)
+            let released = links.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatchID, claim: nil, proof: proof)
+            var claim = released.claim
+            XCTAssertNil(claim)
+            let writes = OSAllocatedUnfairLock(initialState: [String]())
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: UUID(), tabID: session.tabID, windowID: 1, workspacePaths: .uniform(nil),
+                options: .agentModeDefault(approvalPolicyProvider: { .onRequest }, sandboxModeProvider: { .readOnly }, approvalReviewerProvider: { .user }),
+                requestExecutor: { method, params, _ in
+                    XCTAssertEqual(method, "turn/start")
+                    let input = try XCTUnwrap(params?["input"] as? [[String: Any]])
+                    let sent = try XCTUnwrap(input.first?["text"] as? String)
+                    let first = writes.withLock {
+                        $0.append(sent)
+                        return $0.count == 1
+                    }
+                    if first {
+                        try await withdrawOffer()
+                        throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "unknown variant on-request"])
+                    }
+                    return ["turn": ["id": "accepted"]]
+                }
+            )
+            controller.test_installThreadState(threadID: "synthetic")
+            let endpoint: any CodexSessionControlling = controller
+            _ = try await endpoint.startUserTurnWithPreparedPermissions(
+                text: released.text(text), attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil, isolation: #isolation
+            ) {
+                try AgentSessionProviderInputRuntime.codexStartRetryText(
+                    text, session: session, dispatchID: dispatchID, links: links, claim: &claim,
+                    proof: proof, disclosedLocalInputs: released.disclosedLocalInputs
+                )
+            }
+            XCTAssertEqual(writes.withLock { $0 }, [namedText, text])
         }
 
         func testLegacySetStatusEnforcesDefaultNameGuardWhileManualRenameRemainsUnconditional() async throws {

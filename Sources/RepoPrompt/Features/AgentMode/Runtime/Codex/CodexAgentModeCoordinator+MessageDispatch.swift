@@ -862,12 +862,12 @@ extension CodexAgentModeCoordinator {
                                 reasoningEffort: physicalSelection.reasoningEffort,
                                 serviceTier: physicalSelection.serviceTier, isolation: #isolation
                             ) {
-                                guard let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
+                                guard !isSelfNote else { return nil }
                                 guard ownsPhysicalSendAfterProof(allowSelfNote: false), let linkExecutionRuntime else { throw CancellationError() }
-                                releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
-                                    for: session, dispatchID: promptDispatchID, claim: claim, proof: proof
+                                let baseline = try AgentSessionProviderInputRuntime.codexStartRetryText(
+                                    text, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime,
+                                    claim: &releasedMonitoringClaim, proof: proof, disclosedLocalInputs: released?.disclosedLocalInputs == true
                                 )
-                                let baseline = AgentSessionLinkTabNaming.retryText(text, claim: releasedMonitoringClaim, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime)
                                 let retry = parkedNote.map { $0.frame + "\n\n" + baseline } ?? baseline
                                 return oracleAwareness?.decorating(retry) ?? retry
                             }
@@ -1051,7 +1051,7 @@ extension CodexAgentModeCoordinator {
                     do {
                         // This logical input already crossed handoff. A bounded transport retry
                         // reuses only its exact baseline; optional inputs never replay.
-                        let retryText = AgentSessionLinkTabNaming.retryText(text, claim: releasedMonitoringClaim, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime)
+                        let retryText = AgentSessionProviderInputRuntime.codexRetryText(text, claim: releasedMonitoringClaim, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime)
                         oracleAwareness = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                         let receipt = try await controller.steerUserTurn(
                             text: oracleAwareness?.decorating(retryText) ?? retryText,

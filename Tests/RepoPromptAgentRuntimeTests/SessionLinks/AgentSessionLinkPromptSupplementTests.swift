@@ -37,6 +37,16 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
 
     // MARK: Inventory content
 
+    func testNamingCueKeepsSlashCommandFirstAndSupplementLast() {
+        let cue = AgentSessionLinkPromptComposer.tabNamingCue(forDefaultTitle: " New \n session ")
+        XCTAssertEqual(cue, "Give tab “New session” a short task title with `set_status(session_name)`.")
+        XCTAssertEqual(
+            AgentSessionLinkPromptComposer.decorated("/init", tabNamingCue: cue, fragment: "supplement"),
+            "/init\n\n\(cue)\n\nsupplement"
+        )
+        XCTAssertEqual(AgentSessionLinkPromptComposer.decorated("/init", tabNamingCue: nil, fragment: nil), "/init")
+    }
+
     func testOneLinkInventoryFitsTrimmedGuidanceBudget() {
         let rendered = AgentSessionLinkPrompts.render(
             kind: .inventory,
