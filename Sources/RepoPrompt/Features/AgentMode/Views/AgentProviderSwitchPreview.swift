@@ -180,6 +180,9 @@ struct AgentProviderSwitchPreview: View {
         if reason == AgentSessionLinkSendFailure.providerHandoverNeedsReview.message {
             return "The handover needs review. Cancel and review it again, or discard it when available."
         }
+        if reason == AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue {
+            return "RepoPrompt can't confirm that this chat's last compaction finished cleanly. Cancel, send a message and wait for the reply, then try again."
+        }
         return "Switch is unavailable while this chat is busy or needs attention. You can cancel and try again later."
     }
 

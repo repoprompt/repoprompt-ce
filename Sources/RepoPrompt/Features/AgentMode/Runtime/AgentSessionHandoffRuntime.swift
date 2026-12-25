@@ -553,12 +553,10 @@ final class AgentSessionHandoffRuntime {
         {
             return .hard(AgentSessionLinkSendFailure.targetBusy.message)
         }
-        // A latched compact failure is integrity state (a failed required save or an unconfirmed
-        // delivery), not live work — it stays hard. Only a compact still in flight is forceable.
-        if session.selfCompactState.latest?.outcome == .recoveryRequired
-            || session.selfCompactState.latest?.outcome == .deliveryUnknown
-            || session.selfCompactState.latest?.noteDelivery == .deliveryUnknown
-        {
+        // An unresolved compact failure is integrity state (a failed required save or an unconfirmed
+        // delivery), not live work — it stays hard until a later turn gets its reply. Only a
+        // compact still in flight is forceable.
+        if session.selfCompactState.hasUnresolvedSettlement(in: session.transcript) {
             return .hard("pending_self_compact")
         }
         if host.claudeCoordinator.hasPendingResumeTransfer(for: session) { return .forceable(.sessionTransfer) }

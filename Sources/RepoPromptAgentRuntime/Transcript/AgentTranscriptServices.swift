@@ -301,7 +301,7 @@ package enum AgentTranscriptIO {
             var usedIncrementalFinalTurnUpdate = false
         #endif
         let existingWorkingTranscript = workingDetailTranscript(from: existingTranscript)
-        let rebuiltWorkingTranscript: AgentTranscript
+        var rebuiltWorkingTranscript: AgentTranscript
         if let earliestChangedIndex,
            !workingItems.isEmpty,
            let incrementallyUpdatedTranscript = incrementallyUpdatedTranscriptForFinalTurn(
@@ -327,6 +327,7 @@ package enum AgentTranscriptIO {
                 compact: false,
                 protection: protection
             )
+            restoreSettledOutcomes(from: existingWorkingTranscript, in: &rebuiltWorkingTranscript)
         }
         var mergedTranscript = transcriptByReplacingWorkingTurns(
             in: existingTranscript,
@@ -376,6 +377,17 @@ package enum AgentTranscriptIO {
             }
         #endif
         return (compacted, preservedFrozenPrefixTurnCount)
+    }
+
+    /// Source rows do not say how an earlier turn's run ended; only the transcript recorded it.
+    /// The last turn is excluded because the caller's run state describes that one.
+    private static func restoreSettledOutcomes(from existing: AgentTranscript, in rebuilt: inout AgentTranscript) {
+        let outcomes = Dictionary(existing.turns.compactMap { turn in
+            turn.terminalState.flatMap { $0.isActive || $0 == .idle ? nil : (turn.id, $0) }
+        }, uniquingKeysWith: { _, newest in newest })
+        for index in rebuilt.turns.indices.dropLast() {
+            rebuilt.turns[index].terminalState = outcomes[rebuilt.turns[index].id]
+        }
     }
 
     package static func validatedReusableFrozenPrefixTurnCount(in transcript: AgentTranscript) -> Int? {
