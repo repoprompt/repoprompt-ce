@@ -386,9 +386,9 @@ fileprivate final class LazyWorkspaceContextsIndex: @unchecked Sendable {
         self.workspaceDigest = workspaceDigest
     }
 
-    func hasEqualWorkspacePayload(to other: LazyWorkspaceContextsIndex) -> Bool {
+    func hasEqualWorkspaceIdentity(to other: LazyWorkspaceContextsIndex) -> Bool {
         if self === other { return true }
-        return workspaceDigest == other.workspaceDigest && workspaceBytes == other.workspaceBytes
+        return workspaceDigest == other.workspaceDigest && workspaceBytes.count == other.workspaceBytes.count
     }
 
     func payload(for contextID: UUID) throws -> (bytes: Data, digest: String) {
@@ -623,13 +623,13 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
            case let .deferred(rhsIndex, rhsID) = rhs.payload,
            lhsID == rhsID
         {
-            if lhsIndex.hasEqualWorkspacePayload(to: rhsIndex) {
+            if lhsIndex.hasEqualWorkspaceIdentity(to: rhsIndex) {
                 return true
             }
             guard let lhsDigest = try? lhsIndex.digest(for: lhsID),
                   let rhsDigest = try? rhsIndex.digest(for: rhsID)
             else { return false }
-            guard lhsDigest == rhsDigest else { return false }
+            return lhsDigest == rhsDigest
         }
         guard let lhsResolved = try? lhs.payload.resolve(),
               let rhsResolved = try? rhs.payload.resolve()

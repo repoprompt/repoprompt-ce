@@ -975,22 +975,51 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             XCTAssertEqual(stats.entries, 1)
             XCTAssertLessThanOrEqual(stats.decodedBytes, singleCost + singleCost / 2)
 
-            // 3. Authoritative mutation immediately evicts the superseded decoded model.
+            // 3. Authoritative mutation that changes content immediately evicts the superseded model.
             let mutatedID = orderedRecords[3].document.workspaceID
             let renamed = await catalogStore.rename(workspaceID: mutatedID, newName: "Bounded Workspace 3 Renamed")
             XCTAssertEqual(renamed.disposition, .applied)
             XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 0)
             XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().decodedBytes, 0)
 
-            // 4. Stopping the catalog store clears any retained decoded models.
-            let postRename = await runtime.workspaceStore.snapshot()
-            if let fresh = postRename.workspaces.first(where: { $0.document.workspaceID == mutatedID }) {
-                var renamedModel = models[3]
-                renamedModel.name = "Bounded Workspace 3 Renamed"
-                catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 64, maxDecodedBytes: 32 * 1024 * 1024)
-                catalogStore.storeDecodedModels([mutatedID: renamedModel], for: [fresh])
-                XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 1)
-            }
+            // 4. A content-preserving save (revisions advance, digest and fileURL unchanged)
+            // must keep the cached decoded model instead of forcing a needless re-decode.
+            var dirtyModel = models[3]
+            dirtyModel.name = "Bounded Workspace 3 Working"
+            let dirtyBytes = try JSONEncoder().encode(dirtyModel)
+            let dirtyURL = try XCTUnwrap(catalogStore.entry(id: mutatedID)?.fileURL)
+            let dirtyDoc = try DomainWorkspaceDocument.decode(documentBytes: dirtyBytes, fileURL: dirtyURL)
+            let workingOutcome = await runtime.workspaceStore.execute(.init(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .replaceWorkingDocument(dirtyDoc)
+            ))
+            XCTAssertEqual(workingOutcome.disposition, .applied)
+            let workingSnapshot = try XCTUnwrap(workingOutcome.workspace)
+            try await waitUntil { catalogStore.entry(id: mutatedID)?.revisions == workingSnapshot.revisions }
+
+            catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 64, maxDecodedBytes: 32 * 1024 * 1024)
+            catalogStore.storeDecodedModels([mutatedID: dirtyModel], for: [workingSnapshot])
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 1)
+
+            let saveOutcome = await runtime.workspaceStore.execute(.init(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .saveWorkspaceDocument(workspaceID: mutatedID)
+            ))
+            XCTAssertEqual(saveOutcome.disposition, .applied)
+            let savedSnapshot = try XCTUnwrap(saveOutcome.workspace)
+            XCTAssertEqual(savedSnapshot.document.contentDigest, workingSnapshot.document.contentDigest)
+            XCTAssertNotEqual(savedSnapshot.revisions, workingSnapshot.revisions)
+            try await waitUntil { catalogStore.entry(id: mutatedID)?.revisions == savedSnapshot.revisions }
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 1)
+            XCTAssertNotNil(catalogStore.cachedDecodedModel(
+                workspaceID: mutatedID,
+                contentDigest: savedSnapshot.document.contentDigest,
+                fileURL: savedSnapshot.document.fileURL
+            ))
+
+            // 5. Stopping the catalog store clears any retained decoded models.
             catalogStore.stop()
             XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 0)
             XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().decodedBytes, 0)

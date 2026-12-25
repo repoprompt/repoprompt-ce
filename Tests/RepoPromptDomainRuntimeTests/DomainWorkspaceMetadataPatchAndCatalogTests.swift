@@ -139,32 +139,42 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
             }
 
             let workspaceID = UUID()
-            let tabIDs = [UUID(), UUID(), UUID()]
+            let tabIDs = [UUID(), UUID(), UUID(), UUID()]
             let tabsA: [[String: Any]] = tabIDs.enumerated().map { index, id in
                 ["id": id.uuidString, "name": "Tab \(index)", "promptText": "same-\(index)"]
             }
             var tabsB = tabsA
             tabsB[0]["promptText"] = "changed-0"
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
-            let bytesA = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabsA])
-            let bytesB = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabsB])
+            let bytesA1 = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabsA], options: [.sortedKeys])
+            let bytesA2 = Data(Array(bytesA1)) // Separate backing storage with identical bytes.
+            let bytesB = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabsB], options: [.sortedKeys])
 
             // Two independent decodes produce distinct LazyWorkspaceContextsIndex instances.
-            let docA1 = try DomainWorkspaceDocument.decode(documentBytes: bytesA, fileURL: file)
-            let docA2 = try DomainWorkspaceDocument.decode(documentBytes: bytesA, fileURL: file)
+            let docA1 = try DomainWorkspaceDocument.decode(documentBytes: bytesA1, fileURL: file)
+            let docA2 = try DomainWorkspaceDocument.decode(documentBytes: bytesA2, fileURL: file)
             let docB = try DomainWorkspaceDocument.decode(documentBytes: bytesB, fileURL: file)
 
+            // 1. Identical separately decoded documents must short-circuit via workspace identity
+            // without extracting payloads or digest tables.
             XCTAssertEqual(docA1, docA2)
-            XCTAssertEqual(docA1.metadata.contexts[0], docA2.metadata.contexts[0])
+            for (lhs, rhs) in zip(docA1.metadata.contexts, docA2.metadata.contexts) {
+                XCTAssertEqual(lhs, rhs)
+            }
             var stats = DomainContextCacheDiagnosticsForTesting.stats()
             XCTAssertEqual(stats.payloadExtractions, 0)
             XCTAssertEqual(stats.digestTableExtractions, 0)
 
-            // Divergent tab content must fail closed without retaining Data payloads.
+            // 2. When one tab changed, comparing both changed and unchanged deferred contexts
+            // must decide equality from digests alone with zero per-tab payload extractions.
             XCTAssertNotEqual(docA1.metadata.contexts[0], docB.metadata.contexts[0])
+            for index in 1 ..< tabIDs.count {
+                XCTAssertEqual(docA1.metadata.contexts[index], docB.metadata.contexts[index])
+            }
             stats = DomainContextCacheDiagnosticsForTesting.stats()
             XCTAssertEqual(stats.payloadExtractions, 0)
             XCTAssertEqual(stats.payloadEntries, 0)
+            XCTAssertEqual(stats.digestTableExtractions, 2)
         }
     #endif
 

@@ -25,7 +25,6 @@ final class WorkspaceCatalogStore {
     private struct CachedDecodedWorkspace {
         let contentDigest: String
         let fileURL: URL
-        let revisions: DomainRevisionState
         let decodedByteCost: Int
         let model: WorkspaceModel
     }
@@ -39,7 +38,7 @@ final class WorkspaceCatalogStore {
     /// `(contentDigest, fileURL)`. Shared across all windows bound to this runtime so opening
     /// additional windows never re-decodes unchanged `workspace.json` documents. Bounded by
     /// decoded heap cost and entry count, and invalidated immediately when publications supersede
-    /// a workspace's revision or location.
+    /// a workspace's content digest or location.
     @ObservationIgnored private var decodedModelsByID: [UUID: CachedDecodedWorkspace] = [:]
     @ObservationIgnored private var decodedModelOrder: [UUID] = [] // oldest first (LRU)
     @ObservationIgnored private var cachedDecodedModelBytes = 0
@@ -215,12 +214,6 @@ final class WorkspaceCatalogStore {
         for record in records {
             let id = record.document.workspaceID
             guard let model = models[id] else { continue }
-            if let entry = entriesByID[id],
-               entry.revisions.workingRevision > record.revisions.workingRevision
-               || entry.revisions.savedRevision > record.revisions.savedRevision
-            {
-                continue
-            }
             let decodedByteCost = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(
                 for: model,
                 inputByteCount: record.document.documentBytes.count
@@ -230,7 +223,6 @@ final class WorkspaceCatalogStore {
             decodedModelsByID[id] = CachedDecodedWorkspace(
                 contentDigest: record.document.contentDigest,
                 fileURL: record.document.fileURL,
-                revisions: record.revisions,
                 decodedByteCost: decodedByteCost,
                 model: model
             )
@@ -442,7 +434,7 @@ final class WorkspaceCatalogStore {
         pruneDecodedModels(keeping: Set(entriesByID.keys))
         for (workspaceID, entry) in entriesByID {
             if let cached = decodedModelsByID[workspaceID],
-               cached.fileURL != entry.fileURL || cached.revisions != entry.revisions
+               cached.fileURL != entry.fileURL
             {
                 removeDecodedModel(for: workspaceID)
             }
@@ -466,7 +458,6 @@ final class WorkspaceCatalogStore {
         entriesByID[entry.workspaceID] = entry
         if let cached = decodedModelsByID[entry.workspaceID],
            cached.fileURL != entry.fileURL
-           || cached.revisions != entry.revisions
            || (contentDigest != nil && cached.contentDigest != contentDigest)
         {
             removeDecodedModel(for: entry.workspaceID)
