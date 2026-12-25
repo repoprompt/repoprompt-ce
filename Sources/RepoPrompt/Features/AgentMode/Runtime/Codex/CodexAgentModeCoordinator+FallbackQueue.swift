@@ -391,7 +391,7 @@ extension CodexAgentModeCoordinator {
                 && session.codexControllerGeneration == head.originControllerGeneration
                 && session.codexConversationID == head.originThreadID
         }
-        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil {
+        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil || session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults) {
             guard ownsFallbackDispatch() else {
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                     for: session,
@@ -450,6 +450,7 @@ extension CodexAgentModeCoordinator {
             guard !Task.isCancelled,
                   head.stopFence?.permitsStart(of: session) ?? true,
                   !session.codexNeedsReconnect,
+                  !session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults),
                   compactedCodexThread(for: session) == nil,
                   let reconnectedController = session.codexController,
                   reconnectedController.hasActiveThread,

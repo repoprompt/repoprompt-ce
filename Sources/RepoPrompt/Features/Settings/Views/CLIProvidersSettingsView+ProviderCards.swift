@@ -424,19 +424,17 @@ extension CLIProvidersSettingsView {
                 Divider()
                 VStack(alignment: .leading, spacing: 4) {
                     Picker("Context window", selection: Binding(
-                        get: { codexContextWindowSelection },
-                        set: { selection in
-                            codexContextWindowSelection = selection
-                            CodexContextWindowPreferences.setSelection(selection)
-                        }
+                        get: { CodexContextWindowPreferences.selection(raw: codexContextWindowSelectionRaw) },
+                        set: { CodexContextWindowPreferences.setSelection($0) }
                     )) {
                         ForEach(CodexContextWindowPreferences.Selection.allCases, id: \.self) { selection in
                             Text(selection.label).tag(selection)
                         }
                     }
-                    Text("Larger windows use more of your plan’s usage per turn. Applies to new sessions.")
+                    Text("Larger windows use more plan usage per turn. Chats following Global Default apply changes on the next turn.")
                         .font(.caption)
                         .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if viewModel.isCodexConnected {

@@ -444,6 +444,8 @@ package actor AgentSessionDataService {
                 codexInstructionMode: header.codexInstructionMode?.value,
                 codexModel: header.codexModel,
                 codexReasoningEffort: header.codexReasoningEffort,
+                codexContextWindowSelection: header.codexContextWindowSelection?.value,
+                codexWindowResumeThreadID: header.codexWindowResumeThreadID?.value,
                 codexContextWindow: header.codexContextWindow,
                 codexLastTotalTokens: header.codexLastTotalTokens,
                 codexTotalTotalTokens: header.codexTotalTotalTokens,

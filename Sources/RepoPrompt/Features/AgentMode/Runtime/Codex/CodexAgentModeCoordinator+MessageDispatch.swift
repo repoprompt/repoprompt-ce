@@ -237,8 +237,12 @@ extension CodexAgentModeCoordinator {
                 return .preDispatchRejected(message: message)
             }
         }
-        if hasCodexStartupClaim(for: session) {
-            let message = "Codex did not send because thread routing is still being confirmed."
+        let pendingWindowChange = !wasRunAlreadyActive && session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults)
+            && hasPendingCodexInteraction(for: session)
+        if pendingWindowChange || hasCodexStartupClaim(for: session) {
+            let message = pendingWindowChange
+                ? "Resolve the pending Codex request before changing the context window."
+                : "Codex did not send because thread routing is still being confirmed."
             attachmentRuntime?.finalizeAttachmentsForTurn(
                 for: session,
                 reservationID: attachmentReservationID,
@@ -246,7 +250,7 @@ extension CodexAgentModeCoordinator {
             )
             return .preDispatchRejected(message: message)
         }
-        let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(session.items)
+        let hadResumeEligibleCodexHistoryBeforeSend = session.hasResumeEligibleCodexHistory
         session.waitingPrompt = nil
         clearCodexNativeToolLiveness(session)
         setRunningStatus("Initializing…", source: .transport, session: session, urgent: true)
@@ -323,6 +327,7 @@ extension CodexAgentModeCoordinator {
             policyAlreadyInstalled: policyAlreadyInstalled,
             allowMissingRolloutFallback: !isSelfNote,
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
+            startingNewTurn: !wasRunAlreadyActive,
             skipResumeWhenNoPriorCodexHistory: !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
             providerLaunchInput: providerLaunchInput,
             handoverStartup: handoverStartup

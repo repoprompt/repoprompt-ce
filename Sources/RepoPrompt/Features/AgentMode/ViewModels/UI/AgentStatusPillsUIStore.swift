@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -53,6 +54,29 @@ struct AgentKeepAlivePillProps: Equatable {
     let intervalSeconds: Int
 }
 
+struct AgentCodexWindowProps: Equatable {
+    let sessionIdentity: ObjectIdentifier
+    let binding: AgentPersistentSessionBindingIdentity?
+    private let selectionRaw: String?
+    private let threadID: String?
+    let isBusy: Bool
+
+    var selection: CodexContextWindowPreferences.Selection? {
+        selectionRaw.flatMap(CodexContextWindowPreferences.Selection.init(rawValue:))
+    }
+
+    @MainActor
+    init?(_ session: AgentTabSession) {
+        guard session.selectedAgent == .codexExec, session.hasLoadedPersistedState,
+              session.operationAdmissionFailureMessage == nil else { return nil }
+        sessionIdentity = ObjectIdentifier(session)
+        binding = session.persistentSessionBindingIdentity
+        selectionRaw = session.codexContextWindowSelectionRaw
+        threadID = session.codexConversationID
+        isBusy = session.runState.isActive
+    }
+}
+
 struct AgentStatusPillsSnapshot: Equatable {
     let currentTabID: UUID?
     let selectedWorkflow: AgentWorkflowDefinition?
@@ -72,6 +96,7 @@ struct AgentStatusPillsSnapshot: Equatable {
     /// It lives in this snapshot so the pill row never has to observe the full view model; the link
     /// bridge owns the values and republishes them from authority change events.
     let monitor: AgentMonitorPillProps
+    var codexWindow: AgentCodexWindowProps?
     var keepAlive: AgentKeepAlivePillProps?
     var reprompt = AgentRepromptPillProps()
 

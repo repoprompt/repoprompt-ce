@@ -2357,6 +2357,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let tabID = UUID()
         vm.test_setCurrentTabIDOverride(tabID)
         let session = vm.session(for: tabID)
+        session.hasLoadedPersistedState = true
         defer { session.saveDebounceTask?.cancel()
             session.persistedLoadTask?.cancel()
         }
@@ -2376,7 +2377,13 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                     // has no ACP controller and no Codex Computer Use or compaction.
                     expected.canQueueWhileRunning = state == .running && (agent == .claudeCode || agent == .codexExec)
                     XCTAssertEqual(vm.makeComposerProps(), expected, "\(agent) / \(state) / managed \(managed)")
-                    XCTAssertEqual(vm.makeStatusPillsSnapshot(), vm.referenceCurrentStatusSnapshot(), "Status \(agent) / \(state) / managed \(managed)")
+                    var expectedStatus = vm.referenceCurrentStatusSnapshot()
+                    if agent == .codexExec {
+                        let window = try XCTUnwrap(AgentCodexWindowProps(session))
+                        XCTAssertEqual(window.isBusy, state.isActive)
+                        expectedStatus.codexWindow = window
+                    }
+                    XCTAssertEqual(vm.makeStatusPillsSnapshot(), expectedStatus, "Status \(agent) / \(state) / managed \(managed)")
                 }
             }
         }
