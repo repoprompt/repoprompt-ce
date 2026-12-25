@@ -157,20 +157,6 @@ enum HeadlessFileSearchEngine {
         return prefix.count >= 2 ? prefix : nil
     }
 
-    static func withIO<T: Sendable>(
-        _ body: @escaping @Sendable (DomainBlockingCancellation) throws -> T
-    ) async throws -> T {
-        let lease = try await HostResourceBudget.shared.acquire(.io)
-        defer { lease.release() }
-        do {
-            let value = try await DomainBlockingIO.run(body)
-            try Task.checkCancellation()
-            return value
-        } catch DomainPersistenceError.cancelled {
-            throw CancellationError()
-        }
-    }
-
     static func search(
         candidates: [CandidateFile], matcher: Matcher, searchesPaths: Bool,
         searchesContent: Bool, maxResults: Int, countOnly: Bool
@@ -189,7 +175,7 @@ enum HeadlessFileSearchEngine {
                     group.addTask(priority: .utility) {
                         let reservation = searchesContent ? try await HostResourceBudget.shared.reserveContent() : nil
                         defer { reservation?.release() }
-                        let matches = try await withIO { cancellation in
+                        let matches = try await DomainBlockingIO.runAdmitted(.io) { cancellation in
                             try scanSlice(
                                 slice, matcher: matcher, searchesPaths: searchesPaths,
                                 searchesContent: searchesContent, maxResults: remaining,

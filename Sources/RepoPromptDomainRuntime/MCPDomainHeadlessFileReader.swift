@@ -180,14 +180,20 @@ package enum MCPDomainHeadlessFileReader {
 
     /// The resolver returns a canonical authorized path. Walk it from a trusted descriptor
     /// without following any new symlink, including parent components replaced during admission.
-    static func openWithoutSymlinks(_ path: String) throws -> Int32 {
+    static func openWithoutSymlinks(_ path: String, directory requireDirectory: Bool = false) throws -> Int32 {
+        if requireDirectory, path == "/" {
+            let root = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard root >= 0 else { throw POSIXError(.EIO) }
+            return root
+        }
         let parts = path.split(separator: "/").map(String.init)
         var directory = open("/", O_SEARCH | O_NOFOLLOW | O_CLOEXEC)
         guard directory >= 0 else { throw POSIXError(.EIO) }
         defer { close(directory) }
         for (index, part) in parts.enumerated() {
             let isLeaf = index == parts.count - 1
-            let flags = O_NOFOLLOW | O_CLOEXEC | (isLeaf ? O_RDONLY | O_NONBLOCK : O_SEARCH)
+            let leafFlags = O_RDONLY | O_NONBLOCK | (requireDirectory ? O_DIRECTORY : 0)
+            let flags = O_NOFOLLOW | O_CLOEXEC | (isLeaf ? leafFlags : O_SEARCH)
             let next = openat(directory, part, flags)
             guard next >= 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO, userInfo: [NSFilePathErrorKey: path, "component": part])
@@ -197,6 +203,26 @@ package enum MCPDomainHeadlessFileReader {
             directory = next
         }
         throw ReadError.notRegularFile
+    }
+
+    /// Read an already sized, regular file. A short read invalidates the snapshot.
+    static func readExactly(
+        _ fd: Int32, count: Int, cancellation: DomainBlockingCancellation
+    ) throws -> Data {
+        var data = Data(count: count)
+        try data.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < count {
+                try cancellation.check()
+                let n = Darwin.read(fd, base.advanced(by: offset), min(count - offset, 65536))
+                if n < 0, errno == EINTR { continue }
+                guard n >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                guard n > 0 else { throw ReadError.changedDuringRead }
+                offset += n
+            }
+        }
+        return data
     }
 
     /// Normalize into bytes, not one String per line (newline-heavy inputs would amplify

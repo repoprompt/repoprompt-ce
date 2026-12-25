@@ -254,6 +254,22 @@ package final class DomainBlockingCancellation: Sendable {
 }
 
 package enum DomainBlockingIO {
+    /// Keep the physical permit until the worker actually settles, including on cancellation.
+    static func runAdmitted<T: Sendable>(
+        _ kind: HostResourceBudget.Kind,
+        _ body: @escaping @Sendable (DomainBlockingCancellation) throws -> T
+    ) async throws -> T {
+        try await HostResourceBudget.shared.withPermit(kind) {
+            do {
+                let value = try await run(body)
+                try Task.checkCancellation()
+                return value
+            } catch DomainPersistenceError.cancelled {
+                throw CancellationError()
+            }
+        }
+    }
+
     static func run<T: Sendable>(
         qos: DispatchQoS.QoSClass = .utility,
         _ operation: @escaping @Sendable (DomainBlockingCancellation) throws -> T
