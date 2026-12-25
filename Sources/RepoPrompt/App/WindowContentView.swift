@@ -37,8 +37,8 @@ final class WindowChromePresentation {
     #endif
 }
 
-/// Non-publishing lifetime container so `WindowContentView` owns its `WindowState` across scene
-/// updates without subscribing `WindowContentView.body` to `WindowState.objectWillChange`.
+/// Non-publishing lifetime container so `WindowContentView` owns its `WindowState` lazily across
+/// scene updates without subscribing `WindowContentView.body` to `WindowState` updates.
 @MainActor
 private final class WindowStateLifetimeOwner: ObservableObject {
     let windowState: WindowState
@@ -145,7 +145,7 @@ struct WindowContentView: View {
             .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
             .safeAreaInset(edge: .top) { WorkspaceRecoveryBackupBlockBanner(workspaceManager: windowState.workspaceManager) }
             .debugBuildWindowEdge()
-            .environmentObject(windowState) // If your subviews need it
+            .environment(windowState) // If your subviews need it
             .modifier(WindowChromePresentationModifier(chrome: windowState.chromePresentation))
             .environment(\.agentModePerfRecorder, windowState.agentModeViewModel.perfRecorder)
             .removingSystemToolbarTitle()
