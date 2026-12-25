@@ -463,6 +463,9 @@ final class AgentSessionRunStartRuntime {
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
         candidateTransferred = true
         claudeEventsTransferred = true
+        if directStartOptions.skipsUserAugmentation {
+            session.preserveRequestReplyBeforeContinuation()
+        }
         let wasActiveBeforeStart = session.runState.isActive
         let startedAt = Date()
         let outcomeRecorder = startOutcome ?? AgentRunStartOutcomeRecorder()

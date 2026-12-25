@@ -185,6 +185,14 @@ import RepoPromptMCPToolOutput
             }
         }
 
+        @MainActor
+        func testUnresolvedCompactionBlockerSaysWhyAndWhatToDo() {
+            XCTAssertEqual(
+                AgentProviderSwitchPreview.blockerText(AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue),
+                "RepoPrompt can't confirm that this chat's last compaction finished cleanly. Cancel, send a message and wait for the reply, then try again."
+            )
+        }
+
         func testPendingDeliveryCodecAndLightweightHeaderPreservePayloadAndFailClosed() async throws {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

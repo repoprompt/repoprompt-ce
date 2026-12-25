@@ -30,8 +30,8 @@ package enum AgentRepromptHistory {
     Keep follow-ups short; do not restate earlier plans.
     """
 
-    /// Requests of turns that have closed. An earlier turn is closed by the next user message and
-    /// keeps no terminal state, so `isCompleted` is the proof here, not `terminalState == .completed`.
+    /// Requests of turns that have closed. The next user message can close an earlier turn without a
+    /// recorded terminal state, so `isCompleted` is the proof here, not `terminalState == .completed`.
     package static func closedRequestIDs(in transcript: AgentTranscript) -> Set<UUID> {
         Set(transcript.turns.filter(\.isCompleted).compactMap { $0.request?.id })
     }

@@ -521,11 +521,7 @@ extension CodexAgentModeCoordinator {
 
     private func beginCodexCompaction(_ session: AgentTabSession) {
         assert(terminalCommitBarrier != nil, "Host composition must install terminal ownership before native compaction")
-        if session.activeRunOwnership == nil {
-            _ = session.beginRunAttempt(source: "codex.compaction")
-        }
-        session.codexPendingTurnKind = .compact
-        session.runState = .running
+        session.beginCodexCompactionAttempt()
         let compactionStartedAt = Date()
         session.codexLastEventAt = compactionStartedAt
         recordCodexWatchdogProgress(for: session, at: compactionStartedAt)

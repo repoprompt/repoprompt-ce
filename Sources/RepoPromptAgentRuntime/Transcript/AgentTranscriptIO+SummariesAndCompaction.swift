@@ -1031,6 +1031,11 @@ package enum AgentTranscriptCompactor {
             for index in turn.responseSpans.indices {
                 trimSpanForRetention(&turn.responseSpans[index], in: snapshot, tier: turn.retentionTier)
             }
+            // A host notice after a reply clears the conclusion ID. Keep the fact
+            // that the user was answered when trimming away the reply itself.
+            if turn.settledRequestReply != true, snapshot.settledRequestReply == true {
+                turn.recordedRequestReply = true
+            }
             if let summary = turn.summary {
                 turn.summary = normalizeSummaryForRetention(summary, tier: turn.retentionTier)
             }
