@@ -1008,22 +1008,6 @@ extension MCPServerViewModel {
                 guard let self else { throw MCPError.internalError("Window deallocated while updating tab prompt") }
                 return try await updateCurrentTabPrompt(route: routeResources, toolName: toolName, mutation: mutation)
             },
-            selectedRecordsForCurrentTabContext: { [weak self] metadata, lookupContextOverride in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return try await selectedRecordsForCurrentTabContext(
-                    route: routeResources,
-                    metadataOverride: metadata,
-                    lookupContextOverride: lookupContextOverride
-                )
-            },
-            physicalSelectionForCurrentTabContext: { [weak self] metadata, lookupContextOverride in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return try await physicalSelectionForCurrentTabContext(
-                    route: routeResources,
-                    metadataOverride: metadata,
-                    lookupContextOverride: lookupContextOverride
-                )
-            },
             resolveSelectedFilesForCodeStructure: { [weak self] metadata, lookupContext, maximumSeedCount in
                 guard let self else { throw MCPError.internalError("Window deallocated while resolving selected code structure files") }
                 return try await resolveSelectedFilesForCodeStructure(
@@ -1296,10 +1280,6 @@ extension MCPServerViewModel {
                     metadata: metadata,
                     authority: authority
                 )
-            },
-            workspaceContextMessage: { [weak self] operation, path in
-                guard let self else { return "Window deallocated while resolving workspace context." }
-                return await workspaceContextMessage(forOperation: operation, path: path)
             }
         )
     }
@@ -1324,20 +1304,6 @@ extension MCPServerViewModel {
                     copyPresetOverride: copyPresetOverride,
                     presentationActiveContext: presentationActiveContext
                 )
-            },
-            selectedFilesWithStats: { [weak self] resolvedContext in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return await selectedFilesWithStats(resolvedContext: resolvedContext)
-            },
-            selectionCollectionsForCurrentTabContext: { [weak self] in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selection collections") }
-                return try await selectionCollectionsForCurrentTabContext(route: routeResources)
-            },
-            buildCopyPresetContextDTO: { [weak self] active, effective in
-                guard let self else {
-                    return ToolResultDTOs.CopyPresetContextDTO(active: ToolResultDTOs.CopyPresetDescriptorDTO(id: active.id.uuidString, name: active.name, kind: active.builtInKind?.rawValue, isBuiltIn: active.isBuiltIn), effective: ToolResultDTOs.CopyPresetDescriptorDTO(id: effective.id.uuidString, name: effective.name, kind: effective.builtInKind?.rawValue, isBuiltIn: effective.isBuiltIn), isOverridden: active.id != effective.id)
-                }
-                return buildCopyPresetContextDTO(active: active, effective: effective)
             },
             buildCopyPresetsListDTO: { [weak self] in
                 guard let self else { return [] }
@@ -1376,10 +1342,6 @@ extension MCPServerViewModel {
                     lookupRootScope: lookupRootScope,
                     mutationRootMappings: mutationRootMappings
                 )
-            },
-            latestTokenBreakdown: { [weak self] in
-                guard let self else { return TokenCountingViewModel.TokenBreakdown(total: 0, files: 0, prompt: 0, meta: 0, fileTree: 0, git: 0, other: 0) }
-                return latestTokenBreakdown()
             }
         )
     }

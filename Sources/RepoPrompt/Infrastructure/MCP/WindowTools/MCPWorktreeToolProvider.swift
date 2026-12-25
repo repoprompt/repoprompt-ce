@@ -172,8 +172,16 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             }
             try await MCPDomainMutationCommitContext.willCommit()
         }
-        let dtos = try await pagedWorktrees.asyncMap { worktree in
-            try await worktreeDTO(worktree, includeStatus: includeStatus, persistVisuals: persistVisuals)
+        let visuals = try pagedWorktrees.map { worktree in
+            try persistOrResolveVisualIdentity(for: worktree, args: [:], persist: persistVisuals)
+        }
+        let statusesByIndex: [Int: ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO] = if includeStatus {
+            await Self.fetchDirtyStatuses(for: pagedWorktrees, vcsService: vcsService)
+        } else {
+            [:]
+        }
+        let dtos = zip(pagedWorktrees.indices, zip(pagedWorktrees, visuals)).map { index, pair in
+            worktreeDTO(pair.0, visualIdentity: pair.1, status: statusesByIndex[index])
         }
         var warnings: [String] = []
         if worktrees.isEmpty {
@@ -1392,8 +1400,16 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         visualIdentity: WorktreeVisualIdentity,
         includeStatus: Bool
     ) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO {
-        let status = includeStatus ? try? await dirtyStatusDTO(for: worktree) : nil
-        return ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO(
+        let status = includeStatus ? try? await Self.dirtyStatusDTO(for: worktree, vcsService: vcsService) : nil
+        return worktreeDTO(worktree, visualIdentity: visualIdentity, status: status)
+    }
+
+    private nonisolated func worktreeDTO(
+        _ worktree: GitWorktreeDescriptor,
+        visualIdentity: WorktreeVisualIdentity,
+        status: ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO?
+    ) -> ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO {
+        ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO(
             worktreeID: worktree.worktreeID,
             specifier: "@id:\(worktree.worktreeID)",
             path: worktree.path,
@@ -1413,7 +1429,35 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
     }
 
-    private func dirtyStatusDTO(for worktree: GitWorktreeDescriptor) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO {
+    private nonisolated static func fetchDirtyStatuses(
+        for worktrees: [GitWorktreeDescriptor],
+        vcsService: VCSService
+    ) async -> [Int: ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO] {
+        await withTaskGroup(
+            of: (Int, ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO?).self,
+            returning: [Int: ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO].self
+        ) { group in
+            for (index, worktree) in worktrees.enumerated() {
+                group.addTask {
+                    let status = try? await dirtyStatusDTO(for: worktree, vcsService: vcsService)
+                    return (index, status)
+                }
+            }
+            var result: [Int: ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO] = [:]
+            result.reserveCapacity(worktrees.count)
+            for await (index, status) in group {
+                if let status {
+                    result[index] = status
+                }
+            }
+            return result
+        }
+    }
+
+    private nonisolated static func dirtyStatusDTO(
+        for worktree: GitWorktreeDescriptor,
+        vcsService: VCSService
+    ) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO {
         let status = try await vcsService.getWorkingStatus(at: URL(fileURLWithPath: worktree.path))
         return ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO(
             staged: status.staged.count,
@@ -1459,7 +1503,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
     }
 
-    private func visualDTO(_ identity: WorktreeVisualIdentity) -> ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO {
+    private nonisolated func visualDTO(_ identity: WorktreeVisualIdentity) -> ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO {
         ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO(
             label: identity.label,
             colorHex: identity.colorHex,
@@ -1648,15 +1692,5 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     private func standardizedPath(_ path: String) -> String {
         (path as NSString).standardizingPath
-    }
-}
-
-private extension Sequence {
-    func asyncMap<T>(_ transform: (Element) async throws -> T) async throws -> [T] {
-        var values: [T] = []
-        for element in self {
-            try await values.append(transform(element))
-        }
-        return values
     }
 }

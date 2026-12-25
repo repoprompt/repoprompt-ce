@@ -49,7 +49,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         var selectionCoordinator: WorkspaceSelectionCoordinator?
         var capturedSelectedPaths: Set<String>?
         var requireCurrent: @Sendable () async throws -> Void = {}
-        let selectCreated: (WorkspaceFileRecord?) async -> String?
+        let selectCreated: @Sendable (WorkspaceFileRecord?) async -> String?
     }
 
     private enum Admission {
@@ -73,12 +73,18 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
     func buildTools() -> [Tool] {
         [
             runtime.canonicalTool(name: MCPWindowToolName.applyEdits, freshnessPolicy: .providerManaged) { [self] _, args in
-                try await Value(executeApplyEdits(args: args))
+                try await Self.executeAndEncode(
+                    args: args,
+                    resolve: { try await self.resolveWindowExecution(args: args) },
+                    mapFileError: { error, path in
+                        await self.mapWindowFileError(error, path: path)
+                    }
+                )
             }
         ]
     }
 
-    static func resolveMutationTargetAfterFreshness(
+    nonisolated static func resolveMutationTargetAfterFreshness(
         _ input: WorkspaceExactFileInput,
         namespace: WorkspaceExactFileNamespace,
         store: WorkspaceFileContextStore,
@@ -137,42 +143,53 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         }
     }
 
-    private func executeApplyEdits(args: [String: Value]) async throws -> EditSummary {
-        let dependencies = dependencies
-        return try await Self.execute(args: args, resolve: {
-            let metadata = await dependencies.context.captureRequestMetadata()
-            let (resolved, lookup) = try await dependencies.selection.resolveMutationFileToolContext(metadata, MCPWindowToolName.applyEdits)
-            if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(for: resolved.snapshot) {
-                return .refused(failure)
-            }
-            let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
-            let purpose: MCPRunPurpose? = if let connectionID = metadata.connectionID {
-                await ServerNetworkManager.shared.runPurpose(for: connectionID)
-            } else { nil }
-            let tabID = try Self.resolveApplyEditsAgentModeTabID(
-                runPurpose: purpose, virtualTabID: resolved.snapshot.tabID, rawTabID: args["_tabID"]?.stringValue,
-                availableTabIDs: Set(dependencies.context.workspaceManager?.activeWorkspace?.composeTabs.map(\.id) ?? [])
-            )
-            let scope = purpose == .agentModeRun ? tabID.map { ApplyEditsApprovalScope(windowID: dependencies.context.windowID, tabID: $0) } : nil
-            return .admitted(.init(
-                metadata: metadata, workspaceID: resolved.snapshot.workspaceID, tabID: resolved.snapshot.tabID,
-                store: store, lookup: lookup, approvalStore: dependencies.context.applyEditsApprovalStore, approvalScope: scope,
-                selectionCoordinator: dependencies.context.selectionCoordinator,
-                selectCreated: { await dependencies.selection.selectCreatedFile($0, resolved, metadata, lookup) }
-            ))
-        }, mapFileError: { await dependencies.context.mapFileManagerErrorToMCP($0, MCPWindowToolName.applyEdits, $1) })
+    private func resolveWindowExecution(args: [String: Value]) async throws -> Admission {
+        let metadata = await dependencies.context.captureRequestMetadata()
+        let (resolved, lookup) = try await dependencies.selection.resolveMutationFileToolContext(metadata, MCPWindowToolName.applyEdits)
+        if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(for: resolved.snapshot) {
+            return .refused(failure)
+        }
+        let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
+        let purpose: MCPRunPurpose? = if let connectionID = metadata.connectionID {
+            await ServerNetworkManager.shared.runPurpose(for: connectionID)
+        } else { nil }
+        let tabID = try Self.resolveApplyEditsAgentModeTabID(
+            runPurpose: purpose, virtualTabID: resolved.snapshot.tabID, rawTabID: args["_tabID"]?.stringValue,
+            availableTabIDs: Set(dependencies.context.workspaceManager?.activeWorkspace?.composeTabs.map(\.id) ?? [])
+        )
+        let scope = purpose == .agentModeRun ? tabID.map { ApplyEditsApprovalScope(windowID: dependencies.context.windowID, tabID: $0) } : nil
+        let selectCreated = dependencies.selection.selectCreatedFile
+        return .admitted(.init(
+            metadata: metadata, workspaceID: resolved.snapshot.workspaceID, tabID: resolved.snapshot.tabID,
+            store: store, lookup: lookup, approvalStore: dependencies.context.applyEditsApprovalStore, approvalScope: scope,
+            selectionCoordinator: dependencies.context.selectionCoordinator,
+            selectCreated: { await selectCreated($0, resolved, metadata, lookup) }
+        ))
     }
 
-    static func executeHost(args: [String: Value], context: ExecutionContext) async throws -> Value {
-        try await Value(execute(args: args, resolve: { .admitted(context) }, mapFileError: { error, _ in
+    private func mapWindowFileError(_ error: FileManagerError, path: String?) async -> MCPError {
+        await dependencies.context.mapFileManagerErrorToMCP(error, MCPWindowToolName.applyEdits, path)
+    }
+
+    nonisolated static func executeHost(args: [String: Value], context: ExecutionContext) async throws -> Value {
+        try await executeAndEncode(args: args, resolve: { .admitted(context) }, mapFileError: { error, _ in
             if case let .fileSystemServiceNotFoundWithContext(message) = error { return MCPError.invalidParams(message) }
             return MCPError.invalidParams(error.localizedDescription)
-        }))
+        })
     }
 
-    private static func execute(
-        args: [String: Value], resolve: () async throws -> Admission,
-        mapFileError: (FileManagerError, String?) async -> MCPError
+    private nonisolated static func executeAndEncode(
+        args: [String: Value],
+        resolve: @Sendable () async throws -> Admission,
+        mapFileError: @Sendable (FileManagerError, String?) async -> MCPError
+    ) async throws -> Value {
+        try await Value(execute(args: args, resolve: resolve, mapFileError: mapFileError))
+    }
+
+    private nonisolated static func execute(
+        args: [String: Value],
+        resolve: @Sendable () async throws -> Admission,
+        mapFileError: @Sendable (FileManagerError, String?) async -> MCPError
     ) async throws -> EditSummary {
         var requestPath: String? = nil
         do {
@@ -195,7 +212,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             let store = context.store
             try await context.requireCurrent()
             if let failure = await MCPMutationRetryableFailure.mutationScopeFailure(for: lookupContext, store: store) {
-                return Self.retryableFailureSummary(request: request, failure: failure)
+                return retryableFailureSummary(request: request, failure: failure)
             }
             let exactInput: WorkspaceExactFileInput
             do {
@@ -207,13 +224,13 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             let namespace = lookupContext.exactFileNamespace(storeRoots: roots)
             let resolution: WorkspaceExactExistingFileResolution
             do {
-                resolution = try await Self.resolveMutationTargetAfterFreshness(
+                resolution = try await resolveMutationTargetAfterFreshness(
                     exactInput,
                     namespace: namespace,
                     store: store
                 )
             } catch is WorkspaceAppliedIngressWaitError {
-                return Self.retryableFailureSummary(
+                return retryableFailureSummary(
                     request: request,
                     failure: .workspaceFreshnessUnavailable()
                 )
@@ -439,7 +456,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         } catch let error as FileManagerError {
             throw await mapFileError(error, requestPath)
         } catch let error as ApplyEditsError {
-            throw Self.mapApplyEditsError(error)
+            throw mapApplyEditsError(error)
         } catch let error as MCPError {
             throw error
         } catch {
@@ -447,7 +464,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func postMutationFreshness(
+    private nonisolated static func postMutationFreshness(
         userPath: String,
         rootScope: WorkspaceLookupRootScope, store: WorkspaceFileContextStore
     ) async -> String {
@@ -465,7 +482,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func retryableFailureSummary(
+    private nonisolated static func retryableFailureSummary(
         request: ApplyEditsRequest,
         failure: MCPMutationRetryableFailure
     ) -> EditSummary {
@@ -494,7 +511,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         )
     }
 
-    private static func resolveApplyEditsAgentModeTabID(
+    private nonisolated static func resolveApplyEditsAgentModeTabID(
         runPurpose: MCPRunPurpose?,
         virtualTabID: UUID?,
         rawTabID: String?,
@@ -523,12 +540,12 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         return resolvedTabID
     }
 
-    private static func normalizedTabIDArgument(_ rawTabID: String?) -> String? {
+    private nonisolated static func normalizedTabIDArgument(_ rawTabID: String?) -> String? {
         let trimmed = rawTabID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func editSummary(
+    private nonisolated static func editSummary(
         from result: ApplyEditsResult,
         path: String,
         statusOverride: String? = nil,
@@ -565,7 +582,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         )
     }
 
-    private static func mapApplyEditsError(_ error: ApplyEditsError) -> MCPError {
+    private nonisolated static func mapApplyEditsError(_ error: ApplyEditsError) -> MCPError {
         switch error {
         case let .invalidParams(message):
             MCPError.invalidParams(message)
