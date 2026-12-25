@@ -218,7 +218,7 @@ extension MCPServerViewModel {
                         args: args,
                         context: context,
                         oracleVM: oracleVM,
-                        window: try requireTargetWindow(),
+                        window: requireTargetWindow(),
                         requireCaller: requireCaller
                     )
                 }
