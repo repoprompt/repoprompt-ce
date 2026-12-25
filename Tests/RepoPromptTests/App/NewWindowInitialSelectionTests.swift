@@ -4411,6 +4411,36 @@ import XCTest
             }
         }
 
+        func testWorkspaceDirtyVersionIsLocalAndDoesNotInvalidateActiveSelection() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager()
+                let other = f.makeManager()
+                let row = Fixture.model(id: UUID(), name: "Shared")
+                for window in [manager, other] {
+                    window.workspaces = [row]
+                    window.setActiveWorkspaceID(row.id)
+                }
+
+                let invalidations = OSAllocatedUnfairLock(initialState: 0)
+                let otherVersion = other.debugStateVersionForWorkspace(row.id)
+                let (selection, version) = withObservationTracking {
+                    (manager.activeWorkspace?.id, manager.debugStateVersionForWorkspace(row.id))
+                } onChange: {
+                    invalidations.withLock { $0 += 1 }
+                }
+                XCTAssertEqual(selection, row.id)
+
+                manager.markWorkspaceDirty(workspaceID: row.id)
+                XCTAssertEqual(manager.debugStateVersionForWorkspace(row.id), version + 1)
+                XCTAssertEqual(other.debugStateVersionForWorkspace(row.id), otherVersion)
+                XCTAssertEqual(invalidations.withLock { $0 }, 0)
+
+                manager.setActiveWorkspaceID(nil)
+                XCTAssertEqual(invalidations.withLock { $0 }, 1)
+                XCTAssertEqual(other.activeWorkspace?.id, row.id)
+            }
+        }
+
         func testMissingActiveWorkspaceInvalidatesWhenItsRowArrives() async throws {
             try await Fixture.run { f in
                 let manager = f.makeManager()

@@ -38,61 +38,36 @@ struct WorkspacePublicationFrame {
     let publication: WorkspacePublication?
 }
 
-/// The main WorkspaceManager, refactored to store each WorkspaceModel
-/// in its own folder + workspace.json, and maintain an index file for all known workspaces.
+/// Non-observed storage for the workspace manager. Keeping these fields outside
+/// the `@Observable` declaration limits macro expansion when a file first looks up
+/// a manager member. Each manager still owns its storage directly.
 @MainActor
-@Observable
-class WorkspaceManagerViewModel {
-    @ObservationIgnored private(set) lazy var events = WorkspaceManagerEventBus(manager: self)
-    let restorePerfRecorder: any WorkspaceRestorePerfRecording
-    let workspaceSaveTracer: WorkspaceSaveTracer
-    var workspaces: [WorkspaceModel] = [] {
-        willSet {
-            beginWorkspacePublication(newValue)
-            events.sendWorkspaces(newValue)
-        }
-        didSet {
-            finishWorkspacePublication(previous: oldValue)
-        }
-    }
+class WorkspaceManagerBookkeeping {
+    fileprivate init() {}
 
-    /// The chooser's coherent rows (#1142). Authority-backed managers start loading; constructor
-    /// rows are internal only until an accepted catalog reconciliation publishes.
-    var workspaceChooserPresentation: WorkspaceChooserPresentation {
-        events.chooserPublication.current
-    }
-
-    /// Metadata for the first paint only. These rows cannot establish catalog
-    /// membership, populate an active workspace, or advance a restore checkpoint.
-    struct InitialChooser {
-        let entries: [DomainWorkspaceCatalogEntry]
-        let resolve: @MainActor (DomainWorkspaceCatalogEntry) async -> WorkspaceModel?
-    }
-
-    var initialChooser: InitialChooser?
     /// Installed by composition with weak Bridge captures; the manager owns no refresh task.
-    @ObservationIgnored var domainCatalogRefreshRequest: ((_ isRetry: Bool) -> Void)?
-    @ObservationIgnored var domainCatalogRefreshCancellation: (() -> Void)?
-    @ObservationIgnored var domainCatalogRefreshAwaiter: (() async -> Bool)?
+    var domainCatalogRefreshRequest: ((_ isRetry: Bool) -> Void)?
+    var domainCatalogRefreshCancellation: (() -> Void)?
+    var domainCatalogRefreshAwaiter: (() async -> Bool)?
 
     #if DEBUG
-        @ObservationIgnored var workspaceChooserConsumptionHandlerForTesting: ((WorkspaceChooserConsumption) -> Void)?
+        var workspaceChooserConsumptionHandlerForTesting: ((WorkspaceChooserConsumption) -> Void)?
     #endif
 
-    @ObservationIgnored var agentCreatorNameSource: [UUID: AgentSessionCreatorNames.Source] = [:]
+    var agentCreatorNameSource: [UUID: AgentSessionCreatorNames.Source] = [:]
     typealias SessionCarrierPosition = WorkspaceSessionCarrierPosition
-    @ObservationIgnored var sessionCarrierPositionsByTabID: [UUID: [SessionCarrierPosition]] = [:]
-    @ObservationIgnored var sessionCarrierPositionsBySessionID: [UUID: [SessionCarrierPosition]] = [:]
-    @ObservationIgnored var composeTabPresentationPublication: (workspaceID: UUID, tabIDs: Set<UUID>)?
-    @ObservationIgnored var composeTabCarrierPublication: WorkspacePublication?
-    @ObservationIgnored var workspacePublicationSerial: UInt64 = 0
-    @ObservationIgnored var workspacePublicationFrames: [WorkspacePublicationFrame] = []
+    var sessionCarrierPositionsByTabID: [UUID: [SessionCarrierPosition]] = [:]
+    var sessionCarrierPositionsBySessionID: [UUID: [SessionCarrierPosition]] = [:]
+    var composeTabPresentationPublication: (workspaceID: UUID, tabIDs: Set<UUID>)?
+    var composeTabCarrierPublication: WorkspacePublication?
+    var workspacePublicationSerial: UInt64 = 0
+    var workspacePublicationFrames: [WorkspacePublicationFrame] = []
 
     #if DEBUG
-        @ObservationIgnored var test_sessionCarrierRowsVisited = 0
-        @ObservationIgnored var test_sessionCarrierIndexRebuildCount = 0
+        var test_sessionCarrierRowsVisited = 0
+        var test_sessionCarrierIndexRebuildCount = 0
         /// Actual carrier/position visits in each pass of full rebuilds and structural delta updates.
-        @ObservationIgnored var test_sessionCarrierIndexMaintenanceRowsVisited = 0
+        var test_sessionCarrierIndexMaintenanceRowsVisited = 0
     #endif
 
     struct LifecycleBindingKey: Hashable {
@@ -100,82 +75,47 @@ class WorkspaceManagerViewModel {
         let sessionID: UUID
     }
 
-    @ObservationIgnored var lifecycleBindingPositions: [LifecycleBindingKey: (workspace: Int, tab: Int)] = [:]
+    var lifecycleBindingPositions: [LifecycleBindingKey: (workspace: Int, tab: Int)] = [:]
 
     #if DEBUG
         /// Counts actual model-tab validations inside lifecycle reads, not outer candidate calls.
-        @ObservationIgnored var test_lifecycleBindingTabValidationCount = 0
+        var test_lifecycleBindingTabValidationCount = 0
     #endif
 
     /// Complementary UUID addresses in the lifecycle index. Preserve every metadata occurrence,
     /// including duplicate workspace/tab IDs: the full lifecycle census retains that multiplicity.
     /// Generations and runtime eligibility are still read live by the lifecycle adapter.
-    @ObservationIgnored var lifecycleSessionPositions: [UUID: [UUID: [(workspace: Int, tab: Int)]]] = [:]
-    @ObservationIgnored var modelRoutingTabIndexes: [UUID: [UUID: Int]] = [:]
-    private(set) var domainWorkspaceAuthorityIssue: DomainWorkspaceAuthorityIssue?
-    /// Workspaces whose saves are refused until a recovery backup of unreadable tabs succeeds
-    /// (#335), keyed by workspace. Each keeps its latest local draft in this window.
-    private(set) var recoveryBackupBlocks: [UUID: WorkspaceRecoveryBackupBlock] = [:]
-    /// Presentation union of restores owned by this manager and incomplete two-phase restores
-    /// recovered from the runtime authority. The component sets remain separate so a projection
-    /// can never clear an operation that this manager still owns.
-    private(set) var pendingConsolidatedRestoreIDs: Set<UUID> = []
-    @ObservationIgnored var activeConsolidatedRestoreIDs: Set<UUID> = []
-    @ObservationIgnored var authorityIncompleteConsolidatedRestoreIDs: Set<UUID> = []
+    var lifecycleSessionPositions: [UUID: [UUID: [(workspace: Int, tab: Int)]]] = [:]
+    var modelRoutingTabIndexes: [UUID: [UUID: Int]] = [:]
+    var activeConsolidatedRestoreIDs: Set<UUID> = []
+    var authorityIncompleteConsolidatedRestoreIDs: Set<UUID> = []
     enum AuthorityRestoreClassificationResult {
         case completed(attemptID: UUID, publicationSequence: UInt64)
         case superseded
     }
 
-    @ObservationIgnored var authorityIncompleteRestoreClassificationTask: Task<AuthorityRestoreClassificationResult, Never>?
     /// Sequence equality is valid, but a superseded local classification may not publish.
-    @ObservationIgnored var authorityRestoreClassificationAttemptID: UUID?
-    @ObservationIgnored var authorityRestoreClassificationCoverage: (protectedIDs: Set<UUID>, pendingScopedAttemptID: UUID?) = ([], nil)
-    @ObservationIgnored var lastAuthorityRecoveryClassificationSequence: UInt64 = 0
-    /// A new menu activation starts only on an ID change. Refreshing the same workspace
-    /// invalidates root reconciliation, but must leave its displayed colour actions usable.
-    @ObservationIgnored private(set) var workspaceColorMenuGeneration: UInt64 = 0
-    private(set) var activeWorkspaceID: UUID? {
-        willSet {
-            events.sendActiveWorkspaceID(newValue)
-        }
-        didSet {
-            // Latched before the unchanged-ID return so a previously dangling ID that now
-            // resolves still establishes history. Clearing never resets it.
-            latchEstablishedWorkspaceSelectionIfValid()
-            guard oldValue != activeWorkspaceID else { return }
-            workspaceColorMenuGeneration &+= 1
-            rootActivationDidChange()
-            workspaceSearchReadinessFence.publish(nil)
-            refreshSelectionMirrorContextRevision()
-            synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "workspace_selection")
-            refreshAgentCreatorNameSource(leavingWorkspaceID: oldValue)
-        }
-    }
-
+    var authorityRestoreClassificationAttemptID: UUID?
+    var authorityRestoreClassificationCoverage: (protectedIDs: Set<UUID>, pendingScopedAttemptID: UUID?) = ([], nil)
+    var lastAuthorityRecoveryClassificationSequence: UInt64 = 0
     #if DEBUG
-        @ObservationIgnored var restoreTokenRecountWatchdogIDs: Set<UUID> = []
+        var restoreTokenRecountWatchdogIDs: Set<UUID> = []
     #endif
 
-    /// Per-tab suspension of snapshot commits during UI apply to prevent transient overwrites
-    var suspendedSnapshotCommitTabIDs: Set<UUID> = []
-    @ObservationIgnored var activationSnapshotSuspendedTabIDs: Set<UUID> = []
-    // Guard to suppress cross-tab snapshot emissions during MCP tab-context apply
-    var applyingTabContextID: UUID?
-    @ObservationIgnored var applyingTabContextDepthByTabID: [UUID: Int] = [:]
+    var activationSnapshotSuspendedTabIDs: Set<UUID> = []
+    var applyingTabContextDepthByTabID: [UUID: Int] = [:]
 
     // MARK: - Versioned dirty-tracking (no equality needed)
 
-    @ObservationIgnored var stateVersionByWorkspaceID: [UUID: Int] = [:]
-    @ObservationIgnored var lastSavedVersionByWorkspaceID: [UUID: Int] = [:]
-    @ObservationIgnored var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored var domainWorkingCommitGeneration: [UUID: UInt64] = [:]
+    var stateVersionByWorkspaceID: [UUID: Int] = [:]
+    var lastSavedVersionByWorkspaceID: [UUID: Int] = [:]
+    var domainWorkingCommitGeneration: [UUID: UInt64] = [:]
     /// Save captures publish working documents without bumping `stateVersionByWorkspaceID`, so a
     /// publication whose save is cancelled (or never scheduled) would otherwise look clean locally
     /// while canonical authority stays dirty with no live save (#1089). These generations track
     /// this presentation's own publications so the next save converges them.
-    @ObservationIgnored var workingPublicationGenerationByWorkspaceID: [UUID: UInt64] = [:]
-    @ObservationIgnored var savedWorkingPublicationGenerationByWorkspaceID: [UUID: UInt64] = [:]
+    var workingPublicationGenerationByWorkspaceID: [UUID: UInt64] = [:]
+    var savedWorkingPublicationGenerationByWorkspaceID: [UUID: UInt64] = [:]
     /// The exact canonical working state produced by this presentation's latest successful working
     /// commit. Dirty canonical state is "owned" by this window only while revision and digest both
     /// still match; anything else (another window, a tool, an earlier app session) stays foreign.
@@ -186,8 +126,7 @@ class WorkspaceManagerViewModel {
         let publicationGeneration: UInt64?
     }
 
-    @ObservationIgnored var ownWorkingCommitProvenanceByWorkspaceID: [UUID: OwnWorkingCommitProvenance] = [:]
-    @ObservationIgnored var scheduledWorkspaceSaveTasks: [UUID: [UUID: Task<Void, Never>]] = [:]
+    var ownWorkingCommitProvenanceByWorkspaceID: [UUID: OwnWorkingCommitProvenance] = [:]
     /// This presentation's own background saves are never Task-cancelled by recovery or window
     /// close (#1089): cancelling an authority save after its working commit leaves canonical dirty
     /// with no live save. A superseding owner bumps a fence instead. A fenced save that has not yet
@@ -198,42 +137,36 @@ class WorkspaceManagerViewModel {
         let workspace: UInt64
     }
 
-    @ObservationIgnored var ownSaveFenceGeneration: UInt64 = 0
-    @ObservationIgnored var ownSaveFenceByWorkspaceID: [UUID: UInt64] = [:]
+    var ownSaveFenceGeneration: UInt64 = 0
+    var ownSaveFenceByWorkspaceID: [UUID: UInt64] = [:]
     /// Poll-timer stops (switch, refresh, close) supersede a poll save that has not captured yet.
-    @ObservationIgnored var pollTimerSaveGeneration: UInt64 = 0
-    @ObservationIgnored private var pollTimerSaveTaskID: UUID?
+    var pollTimerSaveGeneration: UInt64 = 0
     /// The workspace the running poll save was scheduled for (it may no longer be active).
-    @ObservationIgnored var pollTimerSaveWorkspaceID: UUID?
+    var pollTimerSaveWorkspaceID: UUID?
     typealias AgentAdmissionRecoveryMutation = AgentProvisionalAdmissionClaim.RecoveryMutation
     struct AgentAdmissionRecoveryKey: Hashable {
         let identity: AgentProvisionalAdmissionIdentity
         let mutation: AgentAdmissionRecoveryMutation
     }
 
-    @ObservationIgnored var agentAdmissionRecoveryTasks: [AgentAdmissionRecoveryKey: (
+    var agentAdmissionRecoveryTasks: [AgentAdmissionRecoveryKey: (
         token: UUID,
         task: Task<AgentAdmissionRecoveryOutcome, Never>
     )] = [:]
-    @ObservationIgnored var agentAdmissionRecoveryWorkingCommits: [
+    var agentAdmissionRecoveryWorkingCommits: [
         AgentAdmissionRecoveryKey: AgentAdmissionRecoveryWorkingCommit
     ] = [:]
-    @ObservationIgnored var agentAdmissionRecoveryOwners: Set<AgentProvisionalAdmissionIdentity> = []
+    var agentAdmissionRecoveryOwners: Set<AgentProvisionalAdmissionIdentity> = []
     struct PendingPersistentWorkspacePublicationKey: Hashable {
         let workspaceID: UUID
         let exactRoot: WorkspaceRootSetKey
     }
 
-    @ObservationIgnored var pendingPersistentWorkspacePublications:
-        [PendingPersistentWorkspacePublicationKey: PendingPersistentWorkspacePublication] = [:]
-    @ObservationIgnored var pendingPersistentWorkspaceCreationsByWorkspaceID:
-        [UUID: PendingPersistentWorkspaceCreation] = [:]
-    @ObservationIgnored var domainWorkspaceFileURLsByID: [UUID: URL] = [:]
-    @ObservationIgnored var domainWorkspaceRevisionsByID: [UUID: DomainRevisionState] = [:]
-    @ObservationIgnored var domainWorkspaceDigestsByID: [UUID: String] = [:]
-    @ObservationIgnored var domainWorkspaceHealthByID: [UUID: DomainAuthorityHealth] = [:]
-    @ObservationIgnored private(set) var domainAuthorityHealthGeneration: UInt64 = 0
-    @ObservationIgnored var domainWorkspaceHealthGenerations: [UUID: UInt64] = [:]
+    var domainWorkspaceFileURLsByID: [UUID: URL] = [:]
+    var domainWorkspaceRevisionsByID: [UUID: DomainRevisionState] = [:]
+    var domainWorkspaceDigestsByID: [UUID: String] = [:]
+    var domainWorkspaceHealthByID: [UUID: DomainAuthorityHealth] = [:]
+    var domainWorkspaceHealthGenerations: [UUID: UInt64] = [:]
     /// Observed authority metadata also comes from health, conflict and root-only reads. Only
     /// this derived witness proves the ancestry from which a whole local document may be written.
     struct FullDocumentWriteBaseline: Equatable {
@@ -260,26 +193,25 @@ class WorkspaceManagerViewModel {
         let baseline: FullDocumentWriteBaseline
     }
 
-    @ObservationIgnored var fullDocumentWriteBaselines: [UUID: FullDocumentWriteBaseline] = [:]
-    @ObservationIgnored var fullDocumentAdoptionGenerations: [UUID: UInt64] = [:]
-    @ObservationIgnored var pendingFullDocumentWrites: [UUID: PendingFullDocumentWrite] = [:]
-    @ObservationIgnored var pendingMetadataPatchWrites: [UUID: PendingMetadataPatchWrite] = [:]
+    var fullDocumentWriteBaselines: [UUID: FullDocumentWriteBaseline] = [:]
+    var fullDocumentAdoptionGenerations: [UUID: UInt64] = [:]
+    var pendingFullDocumentWrites: [UUID: PendingFullDocumentWrite] = [:]
+    var pendingMetadataPatchWrites: [UUID: PendingMetadataPatchWrite] = [:]
     /// In-flight metadata patch tasks tracked so subsequent `scheduleSave` calls serialize after
     /// them without racing CAS baselines, while window close never cancels in-flight metadata patches.
-    @ObservationIgnored var inFlightMetadataPatchTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
-    @ObservationIgnored var unpublishedComposeTabEdits: [WorkspaceSelectionIdentity: ComposeTabState] = [:]
+    var inFlightMetadataPatchTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
+    var unpublishedComposeTabEdits: [WorkspaceSelectionIdentity: ComposeTabState] = [:]
     /// Unbound compose tabs created locally in this window that have not yet been acknowledged in
     /// canonical storage, keyed by workspace ID.
-    @ObservationIgnored var localUnpublishedComposeTabIDs: [UUID: Set<UUID>] = [:]
-    @ObservationIgnored var pendingDraftPresentations: [WorkspaceSelectionIdentity: DraftPresentationEdit] = [:]
-    @ObservationIgnored var workspaceRenameIntentByID: [UUID: UUID] = [:]
-    @ObservationIgnored var workspaceHiddenIntentByID: [UUID: UUID] = [:]
+    var localUnpublishedComposeTabIDs: [UUID: Set<UUID>] = [:]
+    var workspaceRenameIntentByID: [UUID: UUID] = [:]
+    var workspaceHiddenIntentByID: [UUID: UUID] = [:]
     /// For each field with a pending choice in this window: the values observed before each of
     /// those choices, plus every choice's requested value. A newer choice re-applies only over one
     /// of these values, so an earlier choice of this window, even one already sent to the authority
     /// that commits later, does not stop it. These are values, not authorship: another window that
     /// saves one of them is treated the same way.
-    @ObservationIgnored var workspaceRenamePriorNamesByID: [UUID: Set<String>] = [:]
+    var workspaceRenamePriorNamesByID: [UUID: Set<String>] = [:]
     struct WorkspaceColorRetryWitness {
         let colorID: String?
         let compatibleColorIDs: Set<String?>
@@ -287,76 +219,75 @@ class WorkspaceManagerViewModel {
         let workspaceFence: UInt64
     }
 
-    @ObservationIgnored var failedWorkspaceColorByID: [UUID: WorkspaceColorRetryWitness] = [:]
-    @ObservationIgnored var workspaceColorIntentByID: [UUID: UUID] = [:]
-    @ObservationIgnored var workspaceColorPriorIDsByID: [UUID: Set<String?>] = [:]
-    @ObservationIgnored var workspaceCreationTasksByID: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored var domainWorkspaceCatalogRevision: UInt64 = 0
+    var failedWorkspaceColorByID: [UUID: WorkspaceColorRetryWitness] = [:]
+    var workspaceColorIntentByID: [UUID: UUID] = [:]
+    var workspaceColorPriorIDsByID: [UUID: Set<String?>] = [:]
+    var workspaceCreationTasksByID: [UUID: Task<Void, Never>] = [:]
+    var domainWorkspaceCatalogRevision: UInt64 = 0
 
     #if DEBUG
         /// Runs after ownership is proven and immediately before the pinned convergence save.
-        @ObservationIgnored var ownedWorkingConvergenceWillSaveHandlerForTesting: (@MainActor (UUID) async -> Void)?
+        var ownedWorkingConvergenceWillSaveHandlerForTesting: (@MainActor (UUID) async -> Void)?
         /// Observes recovery draining this window's own saves (workspace, own save task count).
-        @ObservationIgnored var agentAdmissionRecoveryWillDrainOwnSavesHandlerForTesting: (@MainActor (UUID, Int) -> Void)?
+        var agentAdmissionRecoveryWillDrainOwnSavesHandlerForTesting: (@MainActor (UUID, Int) -> Void)?
         /// Observes admission awaiting this window's own saves (workspace, own save task count).
-        @ObservationIgnored var agentAdmissionWillAwaitOwnSavesHandlerForTesting: (@MainActor (UUID, Int) -> Void)?
+        var agentAdmissionWillAwaitOwnSavesHandlerForTesting: (@MainActor (UUID, Int) -> Void)?
         /// Supplies the clock/report sink at the real fresh/existing admission entry points.
-        @ObservationIgnored var agentAdmissionTimingFactoryForTesting: (@MainActor () -> WorkspaceAgentAdmissionTiming)?
+        var agentAdmissionTimingFactoryForTesting: (@MainActor () -> WorkspaceAgentAdmissionTiming)?
         /// Observes actual scheduled/awaited save registration and captured predecessor count.
-        @ObservationIgnored var ownSaveDidRegisterHandlerForTesting: (@MainActor (UUID, Int) -> Void)?
+        var ownSaveDidRegisterHandlerForTesting: (@MainActor (UUID, Int) -> Void)?
         /// Replaces `WindowStatesManager`'s count of windows showing the active workspace.
-        @ObservationIgnored var pollTimerWindowCountOverrideForTesting: Int?
+        var pollTimerWindowCountOverrideForTesting: Int?
         /// Observes explicit root assignment before persistence or lifecycle work can suspend.
-        @ObservationIgnored var rootEditDidApplyHandlerForTesting: (@MainActor (UUID, WorkspaceSaveSource) async -> Void)?
+        var rootEditDidApplyHandlerForTesting: (@MainActor (UUID, WorkspaceSaveSource) async -> Void)?
         /// Per-instance creation fault/suspension seam; never replaces a successful authority outcome.
-        @ObservationIgnored var persistentWorkspaceCreationWillExecuteHandlerForTesting:
+        var persistentWorkspaceCreationWillExecuteHandlerForTesting:
             (@MainActor (UUID, UUID) async throws -> Void)?
-        @ObservationIgnored var workspaceSavePreparationDidFinishHandlerForTesting:
+        var workspaceSavePreparationDidFinishHandlerForTesting:
             (@Sendable (UUID, URL, Int) async -> Void)?
-        @ObservationIgnored var workspaceSaveAfterAuthoritySnapshotHandlerForTesting:
+        var workspaceSaveAfterAuthoritySnapshotHandlerForTesting:
             (@Sendable (UUID) async -> Void)?
-        @ObservationIgnored var workspaceSaveAttemptCountByWorkspaceIDForTesting: [UUID: Int] = [:]
-        @ObservationIgnored var workspaceSaveCapturePublicationCountByWorkspaceIDForTesting: [UUID: Int] = [:]
+        var workspaceSaveAttemptCountByWorkspaceIDForTesting: [UUID: Int] = [:]
+        var workspaceSaveCapturePublicationCountByWorkspaceIDForTesting: [UUID: Int] = [:]
         /// Passive completion of the real debounced prompt observation, including no-op observations.
-        @ObservationIgnored var deferredPromptObservationDidFinishForTesting: ((String) -> Void)?
-        @ObservationIgnored var cancelWorkingCommitAfterOutcomeWorkspaceIDsForTesting: Set<UUID> = []
-        @ObservationIgnored var savePathComposeTabReloadCountForTesting = 0
-        @ObservationIgnored var workspaceDeleteWillExecuteHandlerForTesting:
+        var deferredPromptObservationDidFinishForTesting: ((String) -> Void)?
+        var cancelWorkingCommitAfterOutcomeWorkspaceIDsForTesting: Set<UUID> = []
+        var savePathComposeTabReloadCountForTesting = 0
+        var workspaceDeleteWillExecuteHandlerForTesting:
             (@MainActor (UUID) async -> Void)?
-        @ObservationIgnored var workspaceActivationLeaseDidAcquireHandlerForTesting:
+        var workspaceActivationLeaseDidAcquireHandlerForTesting:
             (@MainActor (UUID) async -> Void)?
-        @ObservationIgnored var composeTabFastStateDidApplyHandlerForTesting:
+        var composeTabFastStateDidApplyHandlerForTesting:
             (@MainActor (UUID) async -> Void)?
-        @ObservationIgnored var agentAdmissionRecoveryWorkingCommitHandlerForTesting:
+        var agentAdmissionRecoveryWorkingCommitHandlerForTesting:
             (@MainActor (UUID, AgentAdmissionRecoveryWorkingCommit) async -> Bool)?
-        @ObservationIgnored var agentAdmissionRecoverySaveResponseHandlerForTesting:
+        var agentAdmissionRecoverySaveResponseHandlerForTesting:
             (@MainActor (UUID, DomainCommandOutcome) async -> Bool)?
-        @ObservationIgnored var agentAdmissionRecoveryDidCoalesceHandlerForTesting:
+        var agentAdmissionRecoveryDidCoalesceHandlerForTesting:
             (@MainActor (AgentProvisionalAdmissionIdentity) async -> Void)?
-        @ObservationIgnored var agentAdmissionRecoveryReplacementPreparationHandlerForTesting:
+        var agentAdmissionRecoveryReplacementPreparationHandlerForTesting:
             (@MainActor (UUID) -> Bool)?
-        @ObservationIgnored var agentAdmissionRecoveryReplacementResponseHandlerForTesting:
+        var agentAdmissionRecoveryReplacementResponseHandlerForTesting:
             (@MainActor (UUID, DomainCommandOutcome) async -> Bool)?
-        @ObservationIgnored var agentAdmissionRecoveryReplacementDispatchHandlerForTesting:
+        var agentAdmissionRecoveryReplacementDispatchHandlerForTesting:
             (@MainActor (UUID, UInt64) async -> DomainCommandOutcome?)?
-        @ObservationIgnored var agentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting:
+        var agentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting:
             (@MainActor (UUID) async -> Bool)?
-        @ObservationIgnored var agentAdmissionRecoveryFailureCategoryHandlerForTesting:
+        var agentAdmissionRecoveryFailureCategoryHandlerForTesting:
             (@MainActor (UUID) -> WorkspacePersistenceFailureCategory?)?
-        @ObservationIgnored var agentAdmissionPersistenceVerificationHandlerForTesting:
+        var agentAdmissionPersistenceVerificationHandlerForTesting:
             (@MainActor (UUID) async -> Bool)?
-        @ObservationIgnored var agentAdmissionCanonicalSnapshotHandlerForTesting:
+        var agentAdmissionCanonicalSnapshotHandlerForTesting:
             (@MainActor (UUID) async -> DomainWorkspaceSnapshot?)?
-        @ObservationIgnored var workspaceRoutingAuthorityDidSnapshotHandlerForTesting:
+        var workspaceRoutingAuthorityDidSnapshotHandlerForTesting:
             (@MainActor () async -> Void)?
-        @ObservationIgnored var persistentFolderOpenDidSnapshotHandlerForTesting:
+        var persistentFolderOpenDidSnapshotHandlerForTesting:
             (@MainActor () async -> Void)?
     #endif
 
-    let mcpSelectionPropagationHostID = UUID()
-    @ObservationIgnored var selectionRevisionByWorkspaceTab: [WorkspaceTabSelectionKey: UInt64] = [:]
-    @ObservationIgnored var revisedSelectionByWorkspaceTab: [WorkspaceTabSelectionKey: StoredSelection] = [:]
-    @ObservationIgnored var latestMCPSelectionRevisionByWorkspaceTab: [WorkspaceTabSelectionKey: UInt64] = [:]
+    var selectionRevisionByWorkspaceTab: [WorkspaceTabSelectionKey: UInt64] = [:]
+    var revisedSelectionByWorkspaceTab: [WorkspaceTabSelectionKey: StoredSelection] = [:]
+    var latestMCPSelectionRevisionByWorkspaceTab: [WorkspaceTabSelectionKey: UInt64] = [:]
     struct SelectionMirrorContext: Equatable {
         let workspaceID: UUID
         let tabID: UUID
@@ -368,12 +299,11 @@ class WorkspaceManagerViewModel {
         let wasSwitchingWorkspace: Bool
     }
 
-    @ObservationIgnored var lastSelectionMirrorContext: SelectionMirrorContext?
-    @ObservationIgnored private(set) var selectionMirrorContextRevision: UInt64 = 0
+    var lastSelectionMirrorContext: SelectionMirrorContext?
 
     #if DEBUG
-        @ObservationIgnored var lastStateVersionWriterForTesting: [UUID: String] = [:]
-        @ObservationIgnored var workspaceSaveConflictHandlerForTesting: (([String: String]) -> Void)?
+        var lastStateVersionWriterForTesting: [UUID: String] = [:]
+        var workspaceSaveConflictHandlerForTesting: (([String: String]) -> Void)?
     #endif
 
     // MARK: - Domain read-registration cache (M3 scoped reads)
@@ -388,28 +318,28 @@ class WorkspaceManagerViewModel {
         let fileURL: URL
     }
 
-    @ObservationIgnored var confirmedDomainReadRegistrationsByWorkspaceID: [UUID: DomainReadRegistrationToken] = [:]
+    var confirmedDomainReadRegistrationsByWorkspaceID: [UUID: DomainReadRegistrationToken] = [:]
     /// Pending attempts exist only while an awaited `registerForRead` is outstanding for a
     /// workspace. Projection invalidation removes the pending entry, so a token issued before the
     /// projection can never be confirmed after it — without any per-workspace tombstone state:
     /// an invalidated or removed workspace leaves no residue in either dictionary.
-    @ObservationIgnored var pendingDomainReadRegistrationsByWorkspaceID: [UUID: DomainReadRegistrationToken] = [:]
+    var pendingDomainReadRegistrationsByWorkspaceID: [UUID: DomainReadRegistrationToken] = [:]
     /// Wrapping scalar minting attempt identities; uniqueness only matters within the bounded
     /// pending window, so wraparound is harmless.
-    @ObservationIgnored var nextDomainReadRegistrationAttemptID: UInt64 = 0
+    var nextDomainReadRegistrationAttemptID: UInt64 = 0
 
     #if DEBUG
         /// Pauses a real captured coalesced publication before its debounce and admission.
-        @ObservationIgnored var workingPublicationDidCaptureForTesting: (@MainActor (UUID) async -> Void)?
+        var workingPublicationDidCaptureForTesting: (@MainActor (UUID) async -> Void)?
     #endif
 
     /// Quick lookup cache replaced with index-based lookup
-    @ObservationIgnored var workspaceIndexMap: [UUID: Int] = [:]
+    var workspaceIndexMap: [UUID: Int] = [:]
     /// Last accepted root order: canonical working roots with runtime authority, disk roots in legacy managers.
     /// Never an unresolved optimistic proposal; ordinary saves use it to identify local root edits.
-    @ObservationIgnored var lastSyncedRepoPathsByWorkspaceID: [UUID: [String]] = [:]
-    @ObservationIgnored var pendingRepoPathSyncWorkspaceIDs: Set<UUID> = []
-    @ObservationIgnored var rootNotificationTasks: [UUID: Task<Void, Never>] = [:]
+    var lastSyncedRepoPathsByWorkspaceID: [UUID: [String]] = [:]
+    var pendingRepoPathSyncWorkspaceIDs: Set<UUID> = []
+    var rootNotificationTasks: [UUID: Task<Void, Never>] = [:]
     struct CanonicalRootState {
         let repoPaths: [String]
         let manifest: WorkspacePrimaryRootManifest
@@ -417,7 +347,7 @@ class WorkspaceManagerViewModel {
     }
 
     /// Runtime observation, never an optimistic window proposal.
-    @ObservationIgnored var canonicalRootStateByWorkspaceID: [UUID: CanonicalRootState] = [:]
+    var canonicalRootStateByWorkspaceID: [UUID: CanonicalRootState] = [:]
     struct RootEditSaveContext {
         let operationID: UUID
         let workspaceID: UUID
@@ -433,8 +363,8 @@ class WorkspaceManagerViewModel {
         var superseded = false
     }
 
-    @ObservationIgnored var rootEditGenerationByWorkspaceID: [UUID: UInt64] = [:]
-    @ObservationIgnored var pendingRootProposals: [UUID: [UUID: PendingRootProposal]] = [:]
+    var rootEditGenerationByWorkspaceID: [UUID: UInt64] = [:]
+    var pendingRootProposals: [UUID: [UUID: PendingRootProposal]] = [:]
 
     // MARK: - Accepted primary-root reconciliation
 
@@ -467,21 +397,20 @@ class WorkspaceManagerViewModel {
         let timer: Task<Void, Never>?
     }
 
-    @ObservationIgnored var rootTargets: [UUID: RootTarget] = [:]
-    @ObservationIgnored var rootIntentSequence: UInt64 = 0
-    @ObservationIgnored var rootEditBlocks: [UUID: Set<UUID>] = [:]
-    @ObservationIgnored var rootActivationGeneration: UInt64 = 0
-    @ObservationIgnored var rootReconciliationClosing = false
+    var rootTargets: [UUID: RootTarget] = [:]
+    var rootIntentSequence: UInt64 = 0
+    var rootEditBlocks: [UUID: Set<UUID>] = [:]
+    var rootActivationGeneration: UInt64 = 0
+    var rootReconciliationClosing = false
     #if DEBUG
-        @ObservationIgnored var agentOpenPublicationBoundaryForTesting: (@MainActor (UUID, Bool) async -> Void)?
+        var agentOpenPublicationBoundaryForTesting: (@MainActor (UUID, Bool) async -> Void)?
     #endif
 
-    let rootDirectoryProbe = WorkspaceRootDirectoryProbe()
-    @ObservationIgnored var rootFlight: RootFlight?
-    @ObservationIgnored var pendingRootRequests: [RootRequest] = []
-    @ObservationIgnored var rootCompleted: (attemptID: UUID, ticket: WorkspaceRootReconciliationTicket, result: Result<WorkspacePrimaryRootSnapshot, Error>)?
-    @ObservationIgnored var rootWaiters: [UUID: RootWaiter] = [:]
-    @ObservationIgnored var rootOperationAttempt: (ticket: WorkspaceRootReconciliationTicket, id: UUID)?
+    var rootFlight: RootFlight?
+    var pendingRootRequests: [RootRequest] = []
+    var rootCompleted: (attemptID: UUID, ticket: WorkspaceRootReconciliationTicket, result: Result<WorkspacePrimaryRootSnapshot, Error>)?
+    var rootWaiters: [UUID: RootWaiter] = [:]
+    var rootOperationAttempt: (ticket: WorkspaceRootReconciliationTicket, id: UUID)?
 
     #if DEBUG
         struct RootReconciliationTestEvent {
@@ -514,14 +443,153 @@ class WorkspaceManagerViewModel {
             }
         }
 
+        var rootNotificationDidFinishForTesting: (@MainActor (UUID) -> Void)?
+        var rootReconciliationGateForTesting: (@MainActor (RootReconciliationTestEvent) async -> Void)?
+        var rootDirectoryProbeCheckpointForTesting: WorkspaceRootDirectoryProbe.Checkpoint?
+        var rootReconciliationWaiterCountDidChangeForTesting: (@MainActor (Int) -> Void)?
+        var rootProbeFailureForTesting: WorkspaceRootReadinessFailure.Availability?
+        var rootAttemptStartsForTesting = 0
+        var rootProbeBatchesForTesting = 0
+
+        var workspacePersistenceOutcomeOverrideForTesting: WorkspacePersistenceOutcome?
+
+        var workspaceSwitchPhaseDidChangeHandlerForTesting: ((WorkspaceSwitchPhase) -> Void)?
+        var workspaceSwitchRecoveryWillBeginHandlerForTesting: (@MainActor () async -> Void)?
+        var workspaceSwitchReadinessDidInvalidateHandlerForTesting: (@MainActor () async -> Void)?
+        var workspaceHydrationGenerationDidAdvanceHandlerForTesting: (@MainActor () -> Void)?
+        var workspaceRootHydrationWillSpawnHandlerForTesting: (@MainActor (UUID) async -> Void)?
+        var workspaceRootCatalogDidCaptureRootsHandlerForTesting: (@MainActor () async -> Void)?
+        var workspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting: (@MainActor (UUID) async -> Void)?
+        var workspaceSwitchDidFinishHandlerForTesting: (@MainActor (UUID?) -> Void)?
+
+        var workspaceRootHydrationDidReceiveRootForTesting: (@MainActor (UUID, UUID) async -> Void)?
+        var postSwitchGitDataLoadShutdownWillJoinForTesting: ((Int) -> Void)?
+    #endif
+
+    var domainAuthorityIssuePublicationGeneration: UInt64 = 0
+    var latestDomainAuthorityIssuePublication: DomainWorkspaceAuthorityIssue?
+
+    #if DEBUG
+        /// Awaited before the base capture reads the authority, so tests can order it.
+        var recoveryBackupBaseCaptureGateForTesting: (@MainActor () async -> Void)?
+    #endif
+
+    var acceptedCatalogMembership: (available: Set<UUID>, unavailable: Set<UUID>)?
+    var catalogApplicationDepth = 0
+    var hasAcceptedCompleteChooserCatalog = false
+    /// Incomplete accepted row sets (last-complete when available) receive only local deltas.
+    var chooserRetainsLastCompleteRows = false
+    var chooserOpeningCheck: (
+        id: UUID, targets: Set<WorkspaceOpeningAvailability.Target>, task: Task<Void, Never>
+    )?
+    #if DEBUG
+        var didPrepareFullCatalogForTesting: ((Bool) async -> Void)?
+        var catalogRecordDecodeFailureForTesting: ((UUID) -> Error?)?
+        var beforeAuthorityRestoreSavedReadForTesting: ((UUID?) async -> Void)?
+    #endif
+
+    // MARK: Catalog failure identity (#1142)
+
+    var domainCatalogAttemptGeneration: UInt64 = 0
+    var domainCatalogFailureReportVersion: UInt64 = 0
+    /// Latest resolved (accepted or reported) attempt and latest accepted catalog, for ordering/coverage.
+    var lastResolvedDomainCatalogAttempt: (sequence: UInt64, generation: UInt64) = (0, 0)
+    var lastAcceptedDomainCatalog: (sequence: UInt64, catalogRevision: UInt64)?
+    /// Advances on every `reportDomainProjectionFailure`, even when the publisher deduplicates content.
+    var domainProjectionReportGeneration: UInt64 = 0
+
+    #if DEBUG
+        var beforeFailedSaveCatalogApplicationForTesting: ((DomainWorkspaceCatalogSnapshot) -> Void)?
+    #endif
+}
+
+/// The main WorkspaceManager, refactored to store each WorkspaceModel
+/// in its own folder + workspace.json, and maintain an index file for all known workspaces.
+@MainActor
+@Observable
+class WorkspaceManagerViewModel: WorkspaceManagerBookkeeping {
+    @ObservationIgnored private(set) lazy var events = WorkspaceManagerEventBus(manager: self)
+    let restorePerfRecorder: any WorkspaceRestorePerfRecording
+    let workspaceSaveTracer: WorkspaceSaveTracer
+    var workspaces: [WorkspaceModel] = [] {
+        willSet {
+            beginWorkspacePublication(newValue)
+            events.sendWorkspaces(newValue)
+        }
+        didSet {
+            finishWorkspacePublication(previous: oldValue)
+        }
+    }
+
+    /// The chooser's coherent rows (#1142). Authority-backed managers start loading; constructor
+    /// rows are internal only until an accepted catalog reconciliation publishes.
+    var workspaceChooserPresentation: WorkspaceChooserPresentation {
+        events.chooserPublication.current
+    }
+
+    /// Metadata for the first paint only. These rows cannot establish catalog
+    /// membership, populate an active workspace, or advance a restore checkpoint.
+    struct InitialChooser {
+        let entries: [DomainWorkspaceCatalogEntry]
+        let resolve: @MainActor (DomainWorkspaceCatalogEntry) async -> WorkspaceModel?
+    }
+
+    var initialChooser: InitialChooser?
+
+    private(set) var domainWorkspaceAuthorityIssue: DomainWorkspaceAuthorityIssue?
+    /// Workspaces whose saves are refused until a recovery backup of unreadable tabs succeeds
+    /// (#335), keyed by workspace. Each keeps its latest local draft in this window.
+    private(set) var recoveryBackupBlocks: [UUID: WorkspaceRecoveryBackupBlock] = [:]
+    /// Presentation union of restores owned by this manager and incomplete two-phase restores
+    /// recovered from the runtime authority. The component sets remain separate so a projection
+    /// can never clear an operation that this manager still owns.
+    private(set) var pendingConsolidatedRestoreIDs: Set<UUID> = []
+
+    @ObservationIgnored var authorityIncompleteRestoreClassificationTask: Task<AuthorityRestoreClassificationResult, Never>?
+
+    /// A new menu activation starts only on an ID change. Refreshing the same workspace
+    /// invalidates root reconciliation, but must leave its displayed colour actions usable.
+    @ObservationIgnored private(set) var workspaceColorMenuGeneration: UInt64 = 0
+    private(set) var activeWorkspaceID: UUID? {
+        willSet {
+            events.sendActiveWorkspaceID(newValue)
+        }
+        didSet {
+            // Latched before the unchanged-ID return so a previously dangling ID that now
+            // resolves still establishes history. Clearing never resets it.
+            latchEstablishedWorkspaceSelectionIfValid()
+            guard oldValue != activeWorkspaceID else { return }
+            workspaceColorMenuGeneration &+= 1
+            rootActivationDidChange()
+            workspaceSearchReadinessFence.publish(nil)
+            refreshSelectionMirrorContextRevision()
+            synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "workspace_selection")
+            refreshAgentCreatorNameSource(leavingWorkspaceID: oldValue)
+        }
+    }
+
+    /// Per-tab suspension of snapshot commits during UI apply to prevent transient overwrites
+    var suspendedSnapshotCommitTabIDs: Set<UUID> = []
+    /// Guard to suppress cross-tab snapshot emissions during MCP tab-context apply
+    var applyingTabContextID: UUID?
+
+    // Keep the tasks and pending writes used during teardown with their lifecycle owner.
+    @ObservationIgnored var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var scheduledWorkspaceSaveTasks: [UUID: [UUID: Task<Void, Never>]] = [:]
+    @ObservationIgnored var pendingPersistentWorkspacePublications:
+        [PendingPersistentWorkspacePublicationKey: PendingPersistentWorkspacePublication] = [:]
+    @ObservationIgnored var pendingPersistentWorkspaceCreationsByWorkspaceID:
+        [UUID: PendingPersistentWorkspaceCreation] = [:]
+
+    @ObservationIgnored private(set) var domainAuthorityHealthGeneration: UInt64 = 0
+
+    @ObservationIgnored var pendingDraftPresentations: [WorkspaceSelectionIdentity: DraftPresentationEdit] = [:]
+    let mcpSelectionPropagationHostID = UUID()
+    @ObservationIgnored private(set) var selectionMirrorContextRevision: UInt64 = 0
+    let rootDirectoryProbe = WorkspaceRootDirectoryProbe()
+
+    #if DEBUG
         @ObservationIgnored var rootPreloadGateForTesting: RootPreloadGateForTesting?
-        @ObservationIgnored var rootNotificationDidFinishForTesting: (@MainActor (UUID) -> Void)?
-        @ObservationIgnored var rootReconciliationGateForTesting: (@MainActor (RootReconciliationTestEvent) async -> Void)?
-        @ObservationIgnored var rootDirectoryProbeCheckpointForTesting: WorkspaceRootDirectoryProbe.Checkpoint?
-        @ObservationIgnored var rootReconciliationWaiterCountDidChangeForTesting: (@MainActor (Int) -> Void)?
-        @ObservationIgnored var rootProbeFailureForTesting: WorkspaceRootReadinessFailure.Availability?
-        @ObservationIgnored var rootAttemptStartsForTesting = 0
-        @ObservationIgnored var rootProbeBatchesForTesting = 0
     #endif
 
     /// Track if the active preset has diverged from its stored file selection
@@ -622,10 +690,6 @@ class WorkspaceManagerViewModel {
     )
     @ObservationIgnored weak var selectionCoordinator: WorkspaceSelectionCoordinator?
 
-    #if DEBUG
-        @ObservationIgnored var workspacePersistenceOutcomeOverrideForTesting: WorkspacePersistenceOutcome?
-    #endif
-
     func setAgentSessionProjectionReconciler(
         _ reconciler: @escaping (
             _ projectedWorkspaces: [WorkspaceModel],
@@ -672,17 +736,6 @@ class WorkspaceManagerViewModel {
     let switchSessionRegistry = WorkspaceSwitchSessionRegistry()
     @ObservationIgnored private(set) weak var agentSwitchSessionProvider: AgentModeWorkspaceSwitchSessionProvider?
     let switchTimingPolicy: WorkspaceSwitchTimingPolicy
-
-    #if DEBUG
-        @ObservationIgnored var workspaceSwitchPhaseDidChangeHandlerForTesting: ((WorkspaceSwitchPhase) -> Void)?
-        @ObservationIgnored var workspaceSwitchRecoveryWillBeginHandlerForTesting: (@MainActor () async -> Void)?
-        @ObservationIgnored var workspaceSwitchReadinessDidInvalidateHandlerForTesting: (@MainActor () async -> Void)?
-        @ObservationIgnored var workspaceHydrationGenerationDidAdvanceHandlerForTesting: (@MainActor () -> Void)?
-        @ObservationIgnored var workspaceRootHydrationWillSpawnHandlerForTesting: (@MainActor (UUID) async -> Void)?
-        @ObservationIgnored var workspaceRootCatalogDidCaptureRootsHandlerForTesting: (@MainActor () async -> Void)?
-        @ObservationIgnored var workspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting: (@MainActor (UUID) async -> Void)?
-        @ObservationIgnored var workspaceSwitchDidFinishHandlerForTesting: (@MainActor (UUID?) -> Void)?
-    #endif
 
     struct WorkspaceDidSwitchListener {
         let token: UUID
@@ -757,6 +810,7 @@ class WorkspaceManagerViewModel {
 
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var pollTimerSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var pollTimerSaveTaskID: UUID?
     let pollInterval: TimeInterval = 30.0
     enum GitDataRootLoadMode {
         case inline
@@ -838,6 +892,7 @@ class WorkspaceManagerViewModel {
             ?? WorkspaceActivityCoordinator()
         self.workspaceAgentAdmissionCoordinator = workspaceAgentAdmissionCoordinator
         self.switchTimingPolicy = switchTimingPolicy
+        super.init()
         self.promptViewModel.attachWorkspaceManager(self)
         self.fileManager.setWorkspaceManager(self)
 
@@ -1313,55 +1368,15 @@ class WorkspaceManagerViewModel {
         }
     }
 
-    #if DEBUG
-        @ObservationIgnored var workspaceRootHydrationDidReceiveRootForTesting: (@MainActor (UUID, UUID) async -> Void)?
-        @ObservationIgnored var postSwitchGitDataLoadShutdownWillJoinForTesting: ((Int) -> Void)?
-    #endif
-
-    @ObservationIgnored var domainAuthorityIssuePublicationGeneration: UInt64 = 0
-    @ObservationIgnored var latestDomainAuthorityIssuePublication: DomainWorkspaceAuthorityIssue?
-
-    #if DEBUG
-        /// Awaited before the base capture reads the authority, so tests can order it.
-        @ObservationIgnored var recoveryBackupBaseCaptureGateForTesting: (@MainActor () async -> Void)?
-    #endif
-
     // MARK: Accepted catalog application (#1142)
 
     /// Last accepted reconciliation (full or metadata); zero means none. This is internal membership
     /// evidence for caches and metadata eligibility, never chooser readiness by itself.
     @ObservationIgnored private(set) var domainCatalogReconciliationGeneration: UInt64 = 0
-    @ObservationIgnored var acceptedCatalogMembership: (available: Set<UUID>, unavailable: Set<UUID>)?
-    @ObservationIgnored var catalogApplicationDepth = 0
-    @ObservationIgnored var hasAcceptedCompleteChooserCatalog = false
-    /// Incomplete accepted row sets (last-complete when available) receive only local deltas.
-    @ObservationIgnored var chooserRetainsLastCompleteRows = false
-    @ObservationIgnored var chooserOpeningCheck: (
-        id: UUID, targets: Set<WorkspaceOpeningAvailability.Target>, task: Task<Void, Never>
-    )?
+
     /// Set by unaccepted bulk replacement or an uncertain save; only an accepted complete full
     /// reconciliation clears it, so metadata/self-echo cannot certify unresolved retained state.
     private(set) var requiresFullCatalogReconciliation = false
-
-    #if DEBUG
-        @ObservationIgnored var didPrepareFullCatalogForTesting: ((Bool) async -> Void)?
-        @ObservationIgnored var catalogRecordDecodeFailureForTesting: ((UUID) -> Error?)?
-        @ObservationIgnored var beforeAuthorityRestoreSavedReadForTesting: ((UUID?) async -> Void)?
-    #endif
-
-    // MARK: Catalog failure identity (#1142)
-
-    @ObservationIgnored var domainCatalogAttemptGeneration: UInt64 = 0
-    @ObservationIgnored var domainCatalogFailureReportVersion: UInt64 = 0
-    /// Latest resolved (accepted or reported) attempt and latest accepted catalog, for ordering/coverage.
-    @ObservationIgnored var lastResolvedDomainCatalogAttempt: (sequence: UInt64, generation: UInt64) = (0, 0)
-    @ObservationIgnored var lastAcceptedDomainCatalog: (sequence: UInt64, catalogRevision: UInt64)?
-    /// Advances on every `reportDomainProjectionFailure`, even when the publisher deduplicates content.
-    @ObservationIgnored var domainProjectionReportGeneration: UInt64 = 0
-
-    #if DEBUG
-        @ObservationIgnored var beforeFailedSaveCatalogApplicationForTesting: ((DomainWorkspaceCatalogSnapshot) -> Void)?
-    #endif
 
     // MARK: - Encapsulated State Mutators (preserving private(set) boundaries)
 
