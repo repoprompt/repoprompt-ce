@@ -7,6 +7,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -2233,6 +2234,533 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 provenance: .direct
             )
         )
+    }
+
+    private func sizedMessage(length: Int, tail: String, fill: Character = "a") -> String {
+        precondition(length >= tail.count)
+        return String(repeating: fill, count: length - tail.count) + tail
+    }
+
+    func testOracleConversationHistoryLogPreservesFullMessagesAcrossBoundariesAndUnicode() throws {
+        let tabID = UUID()
+        let sessionID = UUID()
+        let runID = UUID()
+        let len7999 = sizedMessage(length: 7999, tail: "-tail-7999")
+        let len8000 = sizedMessage(length: 8000, tail: "-tail-8000")
+        let len8001 = sizedMessage(length: 8001, tail: "-tail-8001")
+        let unicodeTail = "-e\u{0301}-👨‍👩‍👧‍👦-\"quoted\"\\日本語-tail-unicode"
+        let unicodeLong = String(repeating: "👨‍👩‍👧‍👦e\u{0301}", count: 4050) + unicodeTail
+        let longSingleLine = String(repeating: "z", count: 8250) + "-single-line-tail"
+        let longUser = sizedMessage(length: 8120, tail: "-user-tail-8120", fill: "u")
+
+        XCTAssertEqual(len7999.count, 7999)
+        XCTAssertEqual(len8000.count, 8000)
+        XCTAssertEqual(len8001.count, 8001)
+        XCTAssertGreaterThan(unicodeLong.count, 8000)
+
+        var messages: [StoredMessage] = []
+        for idx in 0 ..< 5 {
+            messages.append(.init(isUser: true, rawText: "user-\(idx)"))
+            messages.append(.init(isUser: false, rawText: "assistant-\(idx)"))
+        }
+        messages.append(.init(isUser: true, rawText: "  \n\(longUser)\n  "))
+        messages.append(.init(isUser: false, rawText: "  \n\(len7999)\n  "))
+        messages.append(.init(isUser: false, rawText: "\t\(len8000)\n"))
+        messages.append(.init(isUser: false, rawText: " \(len8001) "))
+        messages.append(.init(isUser: false, rawText: "\n\(unicodeLong)\n"))
+        messages.append(.init(isUser: false, rawText: longSingleLine))
+
+        let chat = ChatSession(
+            workspaceID: UUID(),
+            composeTabID: tabID,
+            agentModeSessionID: sessionID,
+            agentModeRunID: runID,
+            messages: messages
+        )
+
+        // Default limit is 8 and include_user defaults to false.
+        let defaultLog = OracleConversationHistory.log(chat, args: [:], tabID: tabID)
+        XCTAssertEqual(defaultLog["action"], .string("log"))
+        XCTAssertEqual(defaultLog["chat_id"], .string(chat.shortID))
+        XCTAssertEqual(defaultLog["context_id"], .string(tabID.uuidString))
+        XCTAssertEqual(defaultLog["agent_session_id"], .string(sessionID.uuidString))
+        XCTAssertEqual(defaultLog["agent_run_id"], .string(runID.uuidString))
+        let defaultRows = try XCTUnwrap(defaultLog["messages"]?.arrayValue)
+        XCTAssertEqual(defaultRows.count, 8)
+        XCTAssertEqual(defaultRows.compactMap { $0.objectValue?["role"]?.stringValue }, Array(repeating: "assistant", count: 8))
+        XCTAssertEqual(
+            defaultRows.suffix(5).compactMap { $0.objectValue?["text"]?.stringValue },
+            [len7999, len8000, len8001, unicodeLong, longSingleLine]
+        )
+
+        // Explicit include_user preserves full trimmed user text past 8,000 characters.
+        let withUser = OracleConversationHistory.log(chat, args: ["include_user": .bool(true), "limit": .int(6)], tabID: tabID)
+        let withUserRows = try XCTUnwrap(withUser["messages"]?.arrayValue)
+        guard withUserRows.count == 6 else { return XCTFail("Expected 6 messages including the user, received \(withUserRows.count)") }
+        XCTAssertEqual(withUserRows[0].objectValue?["role"], .string("user"))
+        XCTAssertEqual(withUserRows[0].objectValue?["text"], .string(longUser))
+        XCTAssertEqual(withUserRows[3].objectValue?["text"], .string(len8001))
+        XCTAssertEqual(withUserRows[4].objectValue?["text"], .string(unicodeLong))
+        XCTAssertEqual(withUserRows[5].objectValue?["text"], .string(longSingleLine))
+
+        // Limit bounds remain clamped to 1...50 after user filtering.
+        let manyAssistant = ChatSession(
+            workspaceID: UUID(),
+            composeTabID: tabID,
+            messages: (0 ..< 55).map { StoredMessage(isUser: false, rawText: "reply-\($0)") }
+        )
+        XCTAssertEqual(OracleConversationHistory.log(manyAssistant, args: ["limit": .int(0)], tabID: tabID)["messages"]?.arrayValue?.count, 1)
+        XCTAssertEqual(OracleConversationHistory.log(manyAssistant, args: ["limit": .int(100)], tabID: tabID)["messages"]?.arrayValue?.count, 50)
+
+        // Both raw JSON and formatted Markdown preserve full text and unique tails.
+        let rawBlocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "oracle_chat_log",
+            args: ["include_user": .bool(true), "_rawJSON": .bool(true)],
+            result: .object(withUser),
+            emitResources: false,
+            devinCatalog: { nil },
+            codexCatalogRecords: { [] }
+        )
+        guard case let .text(rawJSON, _, _) = try XCTUnwrap(rawBlocks.first) else { return XCTFail("Expected raw JSON text block") }
+        let decodedRaw = try JSONDecoder().decode(Value.self, from: Data(rawJSON.utf8))
+        XCTAssertEqual(decodedRaw, .object(withUser))
+        XCTAssertFalse(rawJSON.contains("… [truncated]"))
+
+        let markdownBlocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "oracle_chat_log",
+            args: ["include_user": .bool(true)],
+            result: .object(withUser),
+            emitResources: false,
+            devinCatalog: { nil },
+            codexCatalogRecords: { [] }
+        )
+        guard case let .text(markdown, _, _) = try XCTUnwrap(markdownBlocks.first) else { return XCTFail("Expected formatted markdown block") }
+        XCTAssertTrue(markdown.contains(longUser))
+        XCTAssertTrue(markdown.contains(len7999))
+        XCTAssertTrue(markdown.contains(len8000))
+        XCTAssertTrue(markdown.contains(len8001))
+        XCTAssertTrue(markdown.contains(unicodeLong))
+        XCTAssertTrue(markdown.contains(longSingleLine))
+        XCTAssertFalse(markdown.contains("… [truncated]"))
+    }
+
+    func testBackgroundGroupCollectPreservesUntruncatedLiveSiblingsPartialsAndTerminalReload() async throws {
+        let fixture = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "Untruncated Background Oracle",
+            workspaceSwitchReason: "untruncated background fixture",
+            clientName: "oracle-untruncated-fixture",
+            unusedStartRunMessage: "No parent provider"
+        )
+        addTeardownBlock { await fixture.cleanup() }
+        let window = fixture.window
+        let session = fixture.session
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let settings = GlobalSettingsStore.shared
+        let priorAdditional = settings.additionalOracleModelRaws()
+        try settings.setAdditionalOracleModelRaws([AIModel.gpt54.rawValue, AIModel.gpt54Nano.rawValue], commit: false)
+        addTeardownBlock { @MainActor in try settings.setAdditionalOracleModelRaws(priorAdditional, commit: false) }
+        defer { window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil) }
+        window.apiSettingsViewModel.openAIApiKey = "test-key"
+        window.apiSettingsViewModel.isOpenAIKeyValid = true
+
+        let connectionID = UUID()
+        func snapshot() -> MCPTabContextSnapshot {
+            .init(
+                tabID: session.tabID, windowID: window.windowID, workspaceID: workspaceID,
+                promptText: "", selection: StoredSelection(), selectedMetaPromptIDs: [],
+                tabName: "Untruncated fixture", runID: session.runID,
+                activeAgentSessionID: fixture.sessionID, frozenLookupContext: .visibleWorkspace,
+                explicitlyBound: true
+            )
+        }
+        let service = MCPPhysicalOracleToolService(
+            askOracleToolName: "ask_oracle", oracleSendToolName: "oracle_send", oracleChatLogToolName: "oracle_chat_log",
+            promptVM: window.promptManager, oracleVM: window.oracleViewModel,
+            liveRunPurpose: { id in id == connectionID ? .agentModeRun : .unknown },
+            resolveTabContextSnapshot: { _ in .init(snapshot: snapshot()) },
+            requireCurrentTabContext: { _ in snapshot() },
+            stabilizedVirtualContext: { $0 },
+            resolveDelegatedReviewPackaging: { _, _, _, _ in nil },
+            rebindChatSessionIfNeeded: { _, _ in XCTFail("Control must not rebind") },
+            resolveTabIDForAgentMode: { _, _ in session.tabID },
+            requireTargetWindow: { window },
+            rawExplicitTabID: { _ in nil },
+            sendStageProgress: { _, _, _, _ in },
+            withHeartbeat: { _, _, _, _, operation in try await operation() },
+            sendChat: { args, _, context in
+                let bound = try XCTUnwrap(context)
+                return try await window.oracleViewModel.agentOracleExecution(context: bound, requireCurrent: { try Task.checkCancellation() }).send(args, context: bound)
+            },
+            exportOracleResponse: { _ in throw CancellationError() }
+        )
+        func invocation() -> ToolInvocationContext {
+            .trustedLocal(toolName: "oracle_chat_log", metadata: .init(connectionID: connectionID, clientName: "oracle-untruncated-fixture", windowID: window.windowID, invocationID: UUID()))
+        }
+        func collect(_ args: [String: Value] = [:]) async throws -> Value {
+            try await service.executeOracleChatLog(args: args.merging(["op": .string("collect")]) { _, new in new }, invocationContext: invocation())
+        }
+
+        session.installRunID(UUID())
+        _ = session.beginRunAttempt(source: "untruncated-fixture")
+        session.runState = .running
+
+        var streams: [AIModel: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
+        let dispatched = expectation(description: "all three lanes dispatched")
+        dispatched.expectedFulfillmentCount = 3
+        let thirdCancelled = expectation(description: "third lane cancelled")
+        window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, model in
+            let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                streams[model] = continuation
+                if model == .gpt54Nano {
+                    continuation.onTermination = { termination in
+                        if case .cancelled = termination { thirdCancelled.fulfill() }
+                    }
+                }
+            }
+            dispatched.fulfill()
+            return (UUID(), stream)
+        }
+        defer { streams.values.forEach { $0.finish() } }
+
+        let startArgs: [String: Value] = [
+            "message": .string("three-lane untruncated fixture"),
+            "mode": .string("review"),
+            "new_chat": .bool(true),
+            "model": .string(AIModel.gpt54Mini.rawValue),
+            "background": .bool(true)
+        ]
+
+        // Background export_response refusal stays unchanged.
+        let exportRefusal = try await service.executeAskOracle(
+            args: startArgs.merging(["export_response": .bool(true)]) { _, new in new },
+            invocationContext: invocation()
+        )
+        XCTAssertEqual(exportRefusal.objectValue?["status"], .string("refused"))
+        XCTAssertEqual(exportRefusal.objectValue?["code"], .string("oracle_background_unsupported"))
+        XCTAssertEqual(exportRefusal.objectValue?["reason"], .string("export"))
+
+        let receipt = try await service.executeAskOracle(args: startArgs, invocationContext: invocation())
+        XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
+        XCTAssertEqual(receipt.objectValue?["lanes"]?.arrayValue?.count, 3)
+        await fulfillment(of: [dispatched], timeout: 3)
+
+        let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+        let live = try XCTUnwrap(registry.snapshot(for: owner).invocations.first { $0.phase.isLive })
+        let store = AppDomainRuntimeComposition.shared.oracleConversationStore
+        let canonicalOwner = try OracleViewModel.oracleGroupOwner(workspaceID: workspaceID, tabID: session.tabID)
+        let groupID = try XCTUnwrap(live.reference.groupID)
+        addTeardownBlock { @MainActor in
+            if registry.snapshot(for: owner).epoch != nil {
+                await registry.close(owner).value
+                try registry.remove(owner)
+            }
+            if let saved = try await store.load(groupID: groupID, owner: canonicalOwner) {
+                try await store.delete(groupID: groupID, owner: canonicalOwner, expectedRevision: saved.revision)
+            }
+        }
+        let handle: [String: Value] = try [
+            "oracle_group_id": XCTUnwrap(receipt.objectValue?["oracle_group_id"]),
+            "oracle_turn_id": XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+        ]
+
+        let lane0Text = String(repeating: "👨‍👩‍👧‍👦e\u{0301}", count: 4050) + "-lane0-tail-past-8000"
+        let lane1Text = sizedMessage(length: 8001, tail: "-lane1-tail-8001", fill: "c")
+        let lane2Partial = sizedMessage(length: 8050, tail: "-lane2-cancelled-partial-tail", fill: "p")
+        let lane2Query = try XCTUnwrap(live.queries[2])
+        let lane2ProgressObserved = expectation(description: "lane 2 partial observed before cancellation")
+        var observedLane2Progress = false
+        let lane2ProgressCancellable = OracleConversationHistory.changes.sink { changedWorkspaceID, change in
+            guard changedWorkspaceID == workspaceID,
+                  case let .turnProgress(sessionID, queryID, text, _) = change,
+                  sessionID == lane2Query.sessionID,
+                  queryID == lane2Query.queryID,
+                  text == lane2Partial,
+                  !observedLane2Progress
+            else { return }
+            observedLane2Progress = true
+            lane2ProgressObserved.fulfill()
+        }
+        defer { lane2ProgressCancellable.cancel() }
+
+        streams[.gpt54Mini]?.yield(.init(text: lane0Text, reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+        streams[.gpt54Mini]?.finish()
+        streams[.gpt54]?.yield(.init(text: lane1Text, reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+        streams[.gpt54]?.finish()
+        streams[.gpt54Nano]?.yield(.init(text: lane2Partial, reasoning: nil, tokens: ChatTokenInfo()))
+        await fulfillment(of: [lane2ProgressObserved], timeout: 3)
+
+        try await AsyncTestWait.waitUntil("both completed sibling lanes are collectable while third runs") {
+            guard let snap = try? await collect(handle),
+                  let lanes = snap.objectValue?["lanes"]?.arrayValue,
+                  lanes.count == 3
+            else { return false }
+            return lanes[0].objectValue?["answer_ready"] == .bool(true)
+                && lanes[1].objectValue?["answer_ready"] == .bool(true)
+        }
+
+        let liveCollect = try await collect(handle)
+        XCTAssertEqual(liveCollect.objectValue?["status"], .string("running"))
+        let liveLanes = try XCTUnwrap(liveCollect.objectValue?["lanes"]?.arrayValue)
+        guard liveLanes.count == 3 else { return XCTFail("Expected 3 live lanes, received \(liveLanes.count)") }
+
+        XCTAssertEqual(liveLanes[0].objectValue?["status"], .string("completed"))
+        XCTAssertEqual(liveLanes[0].objectValue?["answer_ready"], .bool(true))
+        XCTAssertEqual(liveLanes[0].objectValue?["partial"], .bool(false))
+        XCTAssertEqual(liveLanes[0].objectValue?["truncated"], .bool(false))
+        XCTAssertEqual(liveLanes[0].objectValue?["response"], .string(lane0Text))
+
+        XCTAssertEqual(liveLanes[1].objectValue?["status"], .string("completed"))
+        XCTAssertEqual(liveLanes[1].objectValue?["answer_ready"], .bool(true))
+        XCTAssertEqual(liveLanes[1].objectValue?["partial"], .bool(false))
+        XCTAssertEqual(liveLanes[1].objectValue?["truncated"], .bool(false))
+        XCTAssertEqual(liveLanes[1].objectValue?["response"], .string(lane1Text))
+
+        XCTAssertEqual(liveLanes[2].objectValue?["status"], .string("running"))
+        XCTAssertEqual(liveLanes[2].objectValue?["answer_ready"], .bool(false))
+        XCTAssertEqual(liveLanes[2].objectValue?["partial"], .bool(false))
+        XCTAssertEqual(liveLanes[2].objectValue?["truncated"], .bool(false))
+        XCTAssertNil(liveLanes[2].objectValue?["response"])
+
+        // Live collect raw JSON and formatted output both preserve full sibling answers and truncated: false.
+        let liveRawBlocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "oracle_chat_log",
+            args: ["op": .string("collect"), "_rawJSON": .bool(true)],
+            result: liveCollect,
+            emitResources: false,
+            devinCatalog: { nil },
+            codexCatalogRecords: { [] }
+        )
+        guard case let .text(liveRawText, _, _) = try XCTUnwrap(liveRawBlocks.first) else { return XCTFail("Expected live raw JSON") }
+        XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(liveRawText.utf8)), liveCollect)
+
+        let liveFormattedBlocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "oracle_chat_log",
+            args: ["op": .string("collect")],
+            result: liveCollect,
+            emitResources: false,
+            devinCatalog: { nil },
+            codexCatalogRecords: { [] }
+        )
+        guard case let .text(liveFormattedText, _, _) = try XCTUnwrap(liveFormattedBlocks.first) else { return XCTFail("Expected live formatted output") }
+        XCTAssertTrue(liveFormattedText.contains("-lane0-tail-past-8000"))
+        XCTAssertTrue(liveFormattedText.contains("-lane1-tail-8001"))
+
+        // oracle_background_busy remains unchanged when following up via either completed sibling while lane 2 runs.
+        for laneIndex in [0, 1] {
+            let siblingChatID = try XCTUnwrap(liveLanes[laneIndex].objectValue?["chat_id"]?.stringValue)
+            let busyReply = try await service.executeAskOracle(
+                args: ["message": .string("follow up while sibling runs"), "chat_id": .string(siblingChatID)],
+                invocationContext: invocation()
+            )
+            XCTAssertEqual(busyReply.objectValue?["code"], .string("oracle_background_busy"))
+        }
+
+        // Cancel lane 2, wait for drain, and verify terminal collect + cold reload + raw/markdown formatting.
+        let cancelled = try await service.executeAskOracle(
+            args: handle.merging(["op": .string("cancel")]) { _, new in new },
+            invocationContext: invocation()
+        )
+        guard cancelled.objectValue?["status"] == .string("cancelling") else { return XCTFail("Expected the third lane to start cancelling") }
+        await fulfillment(of: [thirdCancelled], timeout: 3)
+        // If cancellation times out, release the controlled stream before joining its worker.
+        streams[.gpt54Nano]?.finish()
+        try await registry.join(owner: owner, reference: live.reference)
+
+        let terminal = try await collect(handle)
+        XCTAssertEqual(terminal.objectValue?["response"], .string(lane0Text))
+        let terminalResults = try XCTUnwrap(terminal.objectValue?["oracle_results"]?.arrayValue)
+        guard terminalResults.count == 3 else { return XCTFail("Expected 3 terminal results, received \(terminalResults.count)") }
+        XCTAssertEqual(terminalResults[0].objectValue?["status"], .string("completed"))
+        XCTAssertEqual(terminalResults[0].objectValue?["response"], .string(lane0Text))
+        XCTAssertEqual(terminalResults[1].objectValue?["status"], .string("completed"))
+        XCTAssertEqual(terminalResults[1].objectValue?["response"], .string(lane1Text))
+        XCTAssertEqual(terminalResults[2].objectValue?["status"], .string("cancelled"))
+        XCTAssertNil(terminalResults[2].objectValue?["response"])
+        XCTAssertEqual(terminalResults[2].objectValue?["error"]?.objectValue?["partial_response"], .string(lane2Partial))
+
+        let terminalRawBlocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "oracle_chat_log",
+            args: ["op": .string("collect"), "_rawJSON": .bool(true)],
+            result: terminal,
+            emitResources: false,
+            devinCatalog: { nil },
+            codexCatalogRecords: { [] }
+        )
+        guard case let .text(terminalRawText, _, _) = try XCTUnwrap(terminalRawBlocks.first) else { return XCTFail("Expected terminal raw JSON") }
+        XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(terminalRawText.utf8)), terminal)
+
+        let terminalMarkdownBlocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "oracle_chat_log",
+            args: ["op": .string("collect")],
+            result: terminal,
+            emitResources: false,
+            devinCatalog: { nil },
+            codexCatalogRecords: { [] }
+        )
+        guard case let .text(terminalMarkdown, _, _) = try XCTUnwrap(terminalMarkdownBlocks.first) else { return XCTFail("Expected terminal markdown") }
+        XCTAssertTrue(terminalMarkdown.contains(lane0Text))
+        XCTAssertTrue(terminalMarkdown.contains(lane1Text))
+        XCTAssertTrue(terminalMarkdown.contains(lane2Partial))
+        XCTAssertTrue(terminalMarkdown.contains("End of Oracle group: 3 lanes above."))
+
+        // Cold terminal reload after registry eviction preserves full answers and partial.
+        await registry.close(owner).value
+        try registry.remove(owner)
+        let coldReload = try await collect(handle)
+        XCTAssertEqual(coldReload.objectValue?["oracle_results"], terminal.objectValue?["oracle_results"])
+        XCTAssertEqual(coldReload.objectValue?["response"], .string(lane0Text))
+    }
+
+    func testLiveCollectPreservesBoundaryAnswersAndLongFailureAndCancellationPartials() async throws {
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let store = AppDomainRuntimeComposition.shared.oracleConversationStore
+        let controlOwner = registryOwner()
+        let controlRunID = UUID()
+        let controlCanonicalOwner = try OracleViewModel.oracleGroupOwner(
+            workspaceID: controlOwner.workspaceID,
+            tabID: controlOwner.binding.tabID
+        )
+        let boundary7999 = sizedMessage(length: 7999, tail: "-live-7999", fill: "d")
+        let boundary8000 = sizedMessage(length: 8000, tail: "-live-8000", fill: "e")
+        let failedPartial = String(repeating: "e\u{0301}👨‍👩‍👧‍👦", count: 4050) + "-failed-partial-tail"
+        let cancelledPartial = sizedMessage(length: 8060, tail: "-cancelled-partial-tail", fill: "f")
+        let releaseGate = OracleFoundationGate()
+
+        let laneQueryIDs = (0 ..< 5).map { _ in UUID() }
+        let queriesRegistered = expectation(description: "all boundary lane queries registered")
+        var preparedDoc: OracleGroupDocument?
+        addTeardownBlock { @MainActor in
+            releaseGate.release()
+            await registry.close(controlOwner).value
+            try registry.remove(controlOwner)
+            if let doc = preparedDoc, let loaded = try await store.load(groupID: doc.group.id, owner: controlCanonicalOwner) {
+                try await store.delete(groupID: loaded.group.id, owner: controlCanonicalOwner, expectedRevision: loaded.revision)
+            }
+        }
+        let controlRef = try await registry.start(
+            owner: controlOwner,
+            runID: controlRunID,
+            invocationID: UUID(),
+            admissionIsCurrent: { true }
+        ) { @MainActor job in
+            let models = try ["m0", "m1", "m2", "m3", "m4"].map { try OracleModelReference(providerID: "fixture", modelID: $0) }
+            let members = try models.enumerated().map { idx, model in
+                try OracleGroupMember(laneID: .init(index: idx), publicChatID: "boundary-\(idx)-\(UUID().uuidString)", model: model)
+            }
+            let doc = try OracleGroupDocument(
+                group: .init(size: 5),
+                owner: controlCanonicalOwner,
+                name: "boundary-live",
+                revision: 1,
+                createdAt: Date(timeIntervalSince1970: 1000),
+                updatedAt: Date(timeIntervalSince1970: 1000),
+                roster: .init(primary: models[0], additional: Array(models.dropFirst())),
+                members: members,
+                turns: [.init(input: OracleInput(mode: .chat, userMessage: "boundary"), state: .prepared, startedAt: Date(timeIntervalSince1970: 1000), backgroundExecution: job.provenance)]
+            )
+            try await store.create(doc)
+            preparedDoc = doc
+            try await job.prepared(doc)
+            for (idx, member) in members.enumerated() {
+                let identity = OracleBackgroundInvocationRegistry.QueryIdentity(
+                    sessionID: member.memberID.rawValue,
+                    queryID: laneQueryIDs[idx]
+                )
+                try job.registerQuery(laneIndex: idx, identity: identity, isCurrent: { _ in true }, cancel: { _ in })
+            }
+            queriesRegistered.fulfill()
+            await releaseGate.wait()
+        }
+        await fulfillment(of: [queriesRegistered], timeout: 3)
+
+        let controlSnapshots: [UUID: OracleBackgroundControl.QuerySnapshot] = [
+            laneQueryIDs[0]: .init(outcome: .providerCompleted, finalized: true, text: boundary7999),
+            laneQueryIDs[1]: .init(outcome: .providerCompleted, finalized: true, text: boundary8000),
+            laneQueryIDs[2]: .init(outcome: .failed(message: "upstream timeout"), finalized: true, text: failedPartial),
+            laneQueryIDs[3]: .init(outcome: .cancelled, finalized: true, text: cancelledPartial),
+            laneQueryIDs[4]: .init(outcome: nil, finalized: false, text: nil)
+        ]
+        let control = OracleBackgroundControl(
+            store: store,
+            projectionMatches: { _, _, _ in true },
+            querySnapshot: { query, _ in controlSnapshots[query.queryID] ?? .init(outcome: nil, finalized: false, text: nil) }
+        )
+        let caller = OracleBackgroundCaller(
+            owner: controlOwner, runID: controlRunID,
+            validate: { true }, bindingIsCurrent: { true }, admitsStart: { true }, installStopOwner: { true }, settled: {}
+        )
+        let doc = try XCTUnwrap(preparedDoc)
+        let boundaryCollect = try await control.executeBackgroundOracleControl(
+            args: [
+                "op": .string("collect"),
+                "oracle_group_id": .string(doc.group.id.rawValue.uuidString),
+                "oracle_turn_id": .string(controlRef.turnID.rawValue.uuidString)
+            ],
+            caller: caller,
+            cancel: false
+        )
+        XCTAssertEqual(boundaryCollect.objectValue?["status"], .string("running"))
+        let boundaryLanes = try XCTUnwrap(boundaryCollect.objectValue?["lanes"]?.arrayValue)
+        guard boundaryLanes.count == 5 else { return XCTFail("Expected 5 boundary lanes, received \(boundaryLanes.count)") }
+
+        XCTAssertEqual(boundaryLanes[0].objectValue?["status"], .string("completed"))
+        XCTAssertEqual(boundaryLanes[0].objectValue?["answer_ready"], .bool(true))
+        XCTAssertEqual(boundaryLanes[0].objectValue?["partial"], .bool(false))
+        XCTAssertEqual(boundaryLanes[0].objectValue?["truncated"], .bool(false))
+        XCTAssertEqual(boundaryLanes[0].objectValue?["response"], .string(boundary7999))
+
+        XCTAssertEqual(boundaryLanes[1].objectValue?["status"], .string("completed"))
+        XCTAssertEqual(boundaryLanes[1].objectValue?["answer_ready"], .bool(true))
+        XCTAssertEqual(boundaryLanes[1].objectValue?["partial"], .bool(false))
+        XCTAssertEqual(boundaryLanes[1].objectValue?["truncated"], .bool(false))
+        XCTAssertEqual(boundaryLanes[1].objectValue?["response"], .string(boundary8000))
+
+        XCTAssertEqual(boundaryLanes[2].objectValue?["status"], .string("failed"))
+        XCTAssertEqual(boundaryLanes[2].objectValue?["answer_ready"], .bool(false))
+        XCTAssertEqual(boundaryLanes[2].objectValue?["partial"], .bool(true))
+        XCTAssertEqual(boundaryLanes[2].objectValue?["truncated"], .bool(false))
+        XCTAssertNil(boundaryLanes[2].objectValue?["response"])
+        XCTAssertEqual(boundaryLanes[2].objectValue?["error"]?.objectValue?["partial_response"], .string(failedPartial))
+
+        XCTAssertEqual(boundaryLanes[3].objectValue?["status"], .string("cancelled"))
+        XCTAssertEqual(boundaryLanes[3].objectValue?["answer_ready"], .bool(false))
+        XCTAssertEqual(boundaryLanes[3].objectValue?["partial"], .bool(true))
+        XCTAssertEqual(boundaryLanes[3].objectValue?["truncated"], .bool(false))
+        XCTAssertNil(boundaryLanes[3].objectValue?["response"])
+        XCTAssertEqual(boundaryLanes[3].objectValue?["error"]?.objectValue?["partial_response"], .string(cancelledPartial))
+
+        XCTAssertEqual(boundaryLanes[4].objectValue?["status"], .string("running"))
+        XCTAssertEqual(boundaryLanes[4].objectValue?["answer_ready"], .bool(false))
+        XCTAssertEqual(boundaryLanes[4].objectValue?["partial"], .bool(false))
+        XCTAssertEqual(boundaryLanes[4].objectValue?["truncated"], .bool(false))
+        XCTAssertNil(boundaryLanes[4].objectValue?["response"])
+        XCTAssertNil(boundaryLanes[4].objectValue?["error"])
+
+        let boundaryRawBlocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "oracle_chat_log",
+            args: ["op": .string("collect"), "_rawJSON": .bool(true)],
+            result: boundaryCollect,
+            emitResources: false,
+            devinCatalog: { nil },
+            codexCatalogRecords: { [] }
+        )
+        guard case let .text(boundaryRaw, _, _) = try XCTUnwrap(boundaryRawBlocks.first) else { return XCTFail("Expected raw JSON") }
+        XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(boundaryRaw.utf8)), boundaryCollect)
+
+        let boundaryFormattedBlocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "oracle_chat_log",
+            args: ["op": .string("collect")],
+            result: boundaryCollect,
+            emitResources: false,
+            devinCatalog: { nil },
+            codexCatalogRecords: { [] }
+        )
+        guard case let .text(boundaryFormatted, _, _) = try XCTUnwrap(boundaryFormattedBlocks.first) else { return XCTFail("Expected formatted output") }
+        XCTAssertTrue(boundaryFormatted.contains("-live-7999"))
+        XCTAssertTrue(boundaryFormatted.contains("-live-8000"))
+        XCTAssertTrue(boundaryFormatted.contains("-failed-partial-tail"))
+        XCTAssertTrue(boundaryFormatted.contains("-cancelled-partial-tail"))
     }
 }
 

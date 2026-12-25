@@ -309,11 +309,10 @@ struct OracleBackgroundControl {
             var lane = Self.backgroundLane(member, status: status)
             lane["answer_ready"] = .bool(status == "completed" && response != nil)
             lane["partial"] = .bool(partial)
-            lane["truncated"] = .bool((response?.count ?? 0) > 8000)
+            lane["truncated"] = .bool(false)
             if let response {
-                let text = String(response.prefix(8000))
-                if partial { lane["error"] = .object(["partial_response": .string(text)]) }
-                else { lane["response"] = .string(text) }
+                if partial { lane["error"] = .object(["partial_response": .string(response)]) }
+                else { lane["response"] = .string(response) }
             }
             lanes.append(.object(lane))
         }
