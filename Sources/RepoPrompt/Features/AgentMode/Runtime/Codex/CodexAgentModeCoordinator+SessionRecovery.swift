@@ -127,17 +127,6 @@ extension CodexAgentModeCoordinator {
         }
     }
 
-    static func hasResumeEligibleCodexHistory(_ items: [AgentChatItem]) -> Bool {
-        items.contains { item in
-            switch item.kind {
-            case .assistant, .assistantInline, .toolCall, .toolResult, .system, .error, .thinking:
-                true
-            case .user:
-                false
-            }
-        }
-    }
-
     private static func normalizedCodexResumeTimeoutTarget(
         conversationID: String?,
         rolloutPath: String?
@@ -161,37 +150,6 @@ extension CodexAgentModeCoordinator {
             conversationID: existingRef.conversationID,
             rolloutPath: existingRef.rolloutPath
         ) != nil
-    }
-
-    static func codexResumeCandidate(
-        for session: AgentTabSession,
-        skipResumeWhenNoPriorCodexHistory: Bool,
-        isLocalHandover: Bool = false
-    ) -> CodexNativeSessionController.SessionRef? {
-        // A rejected fresh handover can require transport reconnection without a thread to resume.
-        // A saved rollout still needs the controller's normal reference validation.
-        if isLocalHandover, session.codexRolloutPath == nil,
-           (session.codexConversationID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
-        // A failed pre-turn start deliberately clears the transient reconnect flag,
-        // but its previously committed reference remains the next send's candidate.
-        guard session.codexNeedsReconnect
-            || (
-                session.codexController?.hasActiveThread != true
-                    && (session.codexConversationID != nil || session.codexRolloutPath != nil)
-            )
-        else { return nil }
-        if skipResumeWhenNoPriorCodexHistory,
-           !hasResumeEligibleCodexHistory(session.items)
-        {
-            return nil
-        }
-        return CodexNativeSessionController.SessionRef(
-            conversationID: session.codexConversationID ?? "",
-            rolloutPath: session.codexRolloutPath,
-            model: session.codexModel,
-            reasoningEffort: session.codexReasoningEffort,
-            instructionMode: session.codexInstructionMode
-        )
     }
 
     /// RepoPrompt developer instructions for this session's next bind. Eligibility decides whether a
@@ -712,6 +670,7 @@ extension CodexAgentModeCoordinator {
             if startResult.disposition == .resumed, session.codexTurnState.compactionReconnect?.threadID == ref.conversationID {
                 session.codexTurnState.compactionReconnect = nil
             }
+            session.codexWindowResumeThreadID = nil
             session.codexConversationID = ref.conversationID
             session.codexRolloutPath = ref.rolloutPath
             session.codexInstructionMode = ref.instructionMode

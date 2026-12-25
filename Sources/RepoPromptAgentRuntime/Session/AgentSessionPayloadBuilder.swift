@@ -201,6 +201,8 @@ package enum AgentSessionPayloadBuilder {
         )
         agentSession.codexModel = session.codexModel
         agentSession.codexReasoningEffort = session.codexReasoningEffort
+        agentSession.codexContextWindowSelection = session.codexContextWindowSelectionRaw
+        agentSession.codexWindowResumeThreadID = session.codexWindowResumeThreadID
         agentSession.codexContextWindow = session.codexContextUsage?.modelContextWindow
         agentSession.contextWindowCapacity = session.contextWindowCapacity
         agentSession.claudeWakeCompactionSpentConversation = session.claudeWakeCompactionSpentConversation

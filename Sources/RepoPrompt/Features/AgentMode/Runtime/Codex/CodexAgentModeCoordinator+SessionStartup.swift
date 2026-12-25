@@ -65,7 +65,15 @@ extension CodexAgentModeCoordinator {
         return "feature-state-unknown"
     }
 
-    /// Clears the five correlated fields that describe one installed Codex controller instance.
+    func retireIdleControllerForWindowChange(_ session: AgentTabSession) {
+        guard session.prepareCodexWindowChange(defaults: preferenceDefaults),
+              let controller = session.codexController,
+              session.canRetireCodexControllerForWindowChange(isQuiescent: isQuiescentForControllerReplacement(session), hasStartupClaim: hasCodexStartupClaim(for: session))
+        else { return }
+        invalidateCodexControllerForReconnect(session: session, expectedController: controller, source: "context-window-change")
+    }
+
+    /// Clears the correlated fields that describe one installed Codex controller instance.
     /// `codexController` clears first: its `didSet` rotates the controller generation and
     /// invalidates turn identities before the creation metadata goes away. Caller-specific
     /// lifecycle work — shutdown, event tasks, run IDs, reconnect flags, pending interactions,
@@ -91,6 +99,7 @@ extension CodexAgentModeCoordinator {
         session.codexControllerPermissionProfile = nil
         session.codexControllerTaskLabelKind = nil
         session.codexControllerWorkspacePaths = nil
+        session.codexControllerContextWindow = nil
         session.codexControllerFeatureState = nil
     }
 
@@ -223,7 +232,12 @@ extension CodexAgentModeCoordinator {
             controllerToShutdown = session.codexController
         }
         let includesComputerUse = session.codexControllerFeatureState?.computerUseEnabled == true
-        markCodexReconnectNeeded(for: session, source: source)
+        if controllerToShutdown?.hasActiveThread == false, !hasPersistedCodexThreadMetadata(session) {
+            // A failed fresh start left a process, but no conversation to reconnect.
+            session.codexNeedsReconnect = false
+        } else {
+            markCodexReconnectNeeded(for: session, source: source)
+        }
         if cancelStallWatchdog {
             cancelCodexTabScopedControllerTasks(for: session.tabID)
         } else {
@@ -588,6 +602,7 @@ extension CodexAgentModeCoordinator {
         allowMissingRolloutFallback: Bool = true,
         forIdleNativeCompact: Bool = false,
         deferReconnectForCurrentActiveTurn: Bool = false,
+        startingNewTurn: Bool = false,
         preserveExistingRunID: Bool = false,
         preserveFallbackQueueForReconnect: Bool = false,
         skipResumeWhenNoPriorCodexHistory: Bool = false,
@@ -643,13 +658,18 @@ extension CodexAgentModeCoordinator {
             )
         }
         let reconnectAfterCompaction = compactedThread.map(canReconnectAfterCompaction) ?? false
-        let mayUseFreshThread = allowMissingRolloutFallback && compactedThread == nil
-        let maySkipResume = skipResumeWhenNoPriorCodexHistory && compactedThread == nil
+        let requiredThreadID = compactedThread?.threadID ?? session.matchingCodexWindowResumeThreadID(session.codexWindowResumeThreadID)
+        let mayUseFreshThread = allowMissingRolloutFallback && requiredThreadID == nil
+        let maySkipResume = skipResumeWhenNoPriorCodexHistory && requiredThreadID == nil
         cancelCodexIdleShutdown(for: session.tabID)
 
-        if session.codexNeedsReconnect || reconnectAfterCompaction,
+        // A send publishes .running before startup. Tab reattachment and steering also enter
+        // here while running, but must keep the current controller until a new turn starts.
+        let reconnectForWindow = session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults)
+            && (startingNewTurn || preserveFallbackQueueForReconnect || isQuiescentForControllerReplacement(session))
+        if session.codexNeedsReconnect || reconnectAfterCompaction || reconnectForWindow,
            let activeController = session.codexController,
-           activeController.hasActiveThread
+           activeController.hasActiveThread || reconnectForWindow
         {
             guard !deferReconnectForCurrentActiveTurn else {
                 logCodex("[AgentModeVM][CodexReconnect] deferring reconnect for tab \(session.tabID) until the active Codex thread goes idle")
@@ -658,10 +678,11 @@ extension CodexAgentModeCoordinator {
                 }
                 return
             }
+            if reconnectForWindow { session.codexWindowResumeThreadID = session.codexWindowResumeCandidateThreadID }
             if invalidateCodexControllerForReconnect(
                 session: session,
                 expectedController: activeController,
-                source: "idle-controller-reconnect",
+                source: reconnectForWindow ? "context-window-change" : "idle-controller-reconnect",
                 preserveRunID: startupRouting != nil,
                 preserveFallbackQueue: preserveFallbackQueueForReconnect
             ) {
@@ -916,6 +937,7 @@ extension CodexAgentModeCoordinator {
                 session.codexControllerPermissionProfile = controllerPermissionProfile
                 session.codexControllerTaskLabelKind = currentTaskLabelKind
                 session.codexControllerWorkspacePaths = runtimeWorkspacePaths
+                session.codexControllerContextWindow = contextWindowSelection
                 session.codexControllerFeatureState = desiredFeatureState
             }
             guard let controller = session.codexController,
@@ -1199,11 +1221,7 @@ extension CodexAgentModeCoordinator {
                 return
             }
             await lease.providerInitializationStarted(provider: AgentProviderKind.codexExec.rawValue)
-            let routingReadinessResumeCandidate = Self.codexResumeCandidate(
-                for: session,
-                skipResumeWhenNoPriorCodexHistory: maySkipResume,
-                isLocalHandover: handoverStartup != nil
-            )
+            let routingReadinessResumeCandidate = session.codexResumeCandidate(skipResumeWhenNoPriorCodexHistory: maySkipResume)
             let routingReadinessAttemptedResume = Self.isCodexResumeAttempt(routingReadinessResumeCandidate)
             if forIdleNativeCompact {
                 guard session.runID == runID,
@@ -1444,11 +1462,7 @@ extension CodexAgentModeCoordinator {
             codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
         )
         let developerInstructions = Self.codexDeveloperInstructionPlan(for: session)
-        let resumeCandidate = Self.codexResumeCandidate(
-            for: session,
-            skipResumeWhenNoPriorCodexHistory: maySkipResume,
-            isLocalHandover: handoverStartup != nil
-        )
+        let resumeCandidate = session.codexResumeCandidate(skipResumeWhenNoPriorCodexHistory: maySkipResume)
         let existingRef = resumeCandidate
         guard let startController = session.codexController else { return }
         let controllerGenerationAtStart = session.codexControllerGeneration
@@ -1463,7 +1477,7 @@ extension CodexAgentModeCoordinator {
                 reasoningEffort: selection.reasoningEffort,
                 serviceTier: selection.serviceTier,
                 allowMissingRolloutFallback: mayUseFreshThread,
-                requiredResumeThreadID: compactedThread?.threadID,
+                requiredResumeThreadID: requiredThreadID,
                 beforeStart: { await computerUseStartupIsCurrent(startController) }
             )
             guard await computerUseStartupIsCurrent(startController) else { return }
@@ -1570,7 +1584,7 @@ extension CodexAgentModeCoordinator {
                             reasoningEffort: selection.reasoningEffort,
                             serviceTier: selection.serviceTier,
                             allowMissingRolloutFallback: mayUseFreshThread,
-                            requiredResumeThreadID: compactedThread?.threadID,
+                            requiredResumeThreadID: requiredThreadID,
                             beforeStart: { await computerUseStartupIsCurrent(recoveredController) }
                         )
                         guard await computerUseStartupIsCurrent(recoveredController) else { return }

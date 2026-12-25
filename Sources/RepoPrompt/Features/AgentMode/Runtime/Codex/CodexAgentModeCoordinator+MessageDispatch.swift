@@ -246,7 +246,7 @@ extension CodexAgentModeCoordinator {
             )
             return .preDispatchRejected(message: message)
         }
-        let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(session.items)
+        let hadResumeEligibleCodexHistoryBeforeSend = session.hasResumeEligibleCodexHistory
         session.waitingPrompt = nil
         clearCodexNativeToolLiveness(session)
         setRunningStatus("Initializing…", source: .transport, session: session, urgent: true)
@@ -323,6 +323,7 @@ extension CodexAgentModeCoordinator {
             policyAlreadyInstalled: policyAlreadyInstalled,
             allowMissingRolloutFallback: !isSelfNote,
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
+            startingNewTurn: !wasRunAlreadyActive,
             skipResumeWhenNoPriorCodexHistory: !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
             providerLaunchInput: providerLaunchInput,
             handoverStartup: handoverStartup

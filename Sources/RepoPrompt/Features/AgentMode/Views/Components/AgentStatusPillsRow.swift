@@ -245,6 +245,10 @@ struct AgentStatusPillsRow: View {
                     runtimeVM: runtimeVM,
                     currentTabID: snapshot.currentTabID,
                     activeAgentSessionID: snapshot.activeAgentSessionID,
+                    codexWindow: snapshot.codexWindow,
+                    setCodexWindow: { selection, target in
+                        agentModeVM.setCodexContextWindow(selection, for: target)
+                    },
                     worktreeBindingsProvider: { sessionID, tabID in
                         agentModeVM.worktreeBindings(forAgentSessionID: sessionID, tabID: tabID)
                     }

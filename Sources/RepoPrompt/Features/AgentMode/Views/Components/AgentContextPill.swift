@@ -1,6 +1,7 @@
 import Foundation
 import KeyboardShortcuts
 import RepoPromptAgentRuntime
+import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
@@ -18,6 +19,8 @@ struct AgentContextPill: View {
     let runtimeVM: AgentRuntimeSidebarViewModel
     let currentTabID: UUID?
     let activeAgentSessionID: UUID?
+    let codexWindow: AgentCodexWindowProps?
+    let setCodexWindow: (CodexContextWindowPreferences.Selection?, AgentCodexWindowProps) -> Void
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
@@ -114,12 +117,31 @@ struct AgentContextPill: View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.statusPills.context")
         #endif
-        let cornerRadius = AgentPillMetrics.cornerRadius()
+        HStack(spacing: 0) {
+            contextButton
+            if let codexWindow {
+                Rectangle()
+                    .fill(Color.secondary.opacity(0.2))
+                    .frame(width: 1, height: AgentPillMetrics.height() * 0.5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                CodexWindowMenu(
+                    target: codexWindow,
+                    reported: runtimeVM.snapshot.contextWindowTokens,
+                    fontPreset: fontPreset,
+                    select: setCodexWindow
+                )
+            }
+        }
+        .agentPillSurface(cornerRadius: AgentPillMetrics.cornerRadius(), strokeColor: Color.secondary.opacity(0.15), lineWidth: 0.5)
+    }
+
+    private var contextButton: some View {
         let displayText = selectionDisplayText
         let compactFileSummaryText = displayText.compact
         let detailedFileSummaryText = displayText.detailed
 
-        Button {
+        return Button {
             openContextDrawerFiles()
         } label: {
             HStack(spacing: 6) {
@@ -144,17 +166,134 @@ struct AgentContextPill: View {
                     usedTokens: estimatedUsedTokens,
                     sourceLabel: runtimeVM.snapshot.displayUsageLabel,
                     awaitingPostCompactionUsage: runtimeVM.snapshot.awaitingPostCompactionUsage,
-                    style: .compact
+                    style: .compact,
+                    showTooltip: false
                 )
             }
             .padding(.horizontal, AgentPillMetrics.horizontalPadding())
             .frame(height: AgentPillMetrics.height())
-            .agentPillSurface(cornerRadius: cornerRadius, strokeColor: Color.secondary.opacity(0.15), lineWidth: 0.5)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .modifier(ContextUsageTooltip(summary: contextUsageTooltip(detailedFileSummaryText: detailedFileSummaryText)))
         .accessibilityLabel("Agent context: \(detailedFileSummaryText)")
         .accessibilityHint(claudePressureNotice ?? "Review and edit selected context")
+    }
+}
+
+struct CodexWindowMenuPresentation: Equatable {
+    typealias Selection = CodexContextWindowPreferences.Selection
+
+    let title: String
+    let globalDefaultMenuTitle: String
+    let statusText: String
+    let hintText: String
+    let tooltipText: String
+    let isPinned: Bool
+
+    init(selection: Selection?, global: Selection, reported: Int?, isBusy: Bool) {
+        let effective = selection ?? global
+        let positiveReported = reported.flatMap { $0 > 0 ? $0 : nil }
+        isPinned = selection != nil
+        title = Self.windowTitle(selection: selection, effective: effective, positiveReported: positiveReported)
+        globalDefaultMenuTitle = "Global Default (\(global.compactLabel))"
+        statusText = positiveReported.map { "Reported: \($0.formatted()) tokens" } ?? "No window reported yet"
+        hintText = isBusy
+            ? "Wait for the current turn to finish."
+            : "Changes apply on next turn."
+        tooltipText = "Configured: \(effective.label)\n\(statusText)\n\(hintText)"
+    }
+
+    static func windowTitle(
+        selection: Selection?,
+        effective: Selection,
+        positiveReported: Int?
+    ) -> String {
+        let base = selection == nil ? "Default" : effective.compactLabel
+        if effective == .codexDefault, let positiveReported {
+            return "\(base) (\(formatCompactTokens(positiveReported)))"
+        }
+        return selection == nil && effective.tokens != nil ? "Default (\(effective.compactLabel))" : base
+    }
+
+    static func formatCompactTokens(_ tokens: Int) -> String {
+        guard tokens > 0 else { return "0" }
+        let thousands = Int((Double(tokens) / 1000).rounded())
+        if thousands >= 1000 {
+            let tenthsOfMillion = Int((Double(tokens) / 100_000).rounded())
+            let whole = tenthsOfMillion / 10
+            let fraction = tenthsOfMillion % 10
+            return fraction == 0 ? "\(whole)M" : "\(whole).\(fraction)M"
+        }
+        if tokens >= 1000 {
+            return "\(thousands)K"
+        }
+        return "\(tokens)"
+    }
+}
+
+private struct CodexWindowMenu: View {
+    typealias Selection = CodexContextWindowPreferences.Selection
+
+    let target: AgentCodexWindowProps
+    let reported: Int?
+    let fontPreset: FontScalePreset
+    let select: (Selection?, AgentCodexWindowProps) -> Void
+    @AppStorage(CodexContextWindowPreferences.key) private var globalRaw: String?
+
+    var body: some View {
+        let global = CodexContextWindowPreferences.selection(raw: globalRaw)
+        let presentation = CodexWindowMenuPresentation(
+            selection: target.selection,
+            global: global,
+            reported: reported,
+            isBusy: target.isBusy
+        )
+
+        Menu {
+            Text(presentation.statusText)
+            Divider()
+            Picker("Context window", selection: Binding(
+                get: { target.selection },
+                set: { select($0, target) }
+            )) {
+                Text(presentation.globalDefaultMenuTitle).tag(Selection?.none)
+                Divider()
+                Section("This Chat") {
+                    ForEach(Selection.allCases, id: \.self) { selection in
+                        Text(selection.compactLabel).tag(Optional(selection))
+                    }
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            Divider()
+            Text(presentation.hintText)
+                .disabled(true)
+        } label: {
+            HStack(spacing: 4) {
+                Text(presentation.title)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "chevron.down")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
+            }
+            .foregroundStyle(presentation.isPinned ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+            .opacity(target.isBusy ? 0.5 : 1)
+            .padding(.horizontal, AgentPillMetrics.horizontalPadding())
+            .frame(height: AgentPillMetrics.height())
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(target.isBusy)
+        .accessibilityLabel("Codex context window")
+        .accessibilityValue("\(presentation.title). \(presentation.statusText)")
+        .accessibilityHint(presentation.hintText)
+        .hoverTooltip(presentation.tooltipText, .top)
     }
 }
 

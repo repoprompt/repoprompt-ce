@@ -13,9 +13,10 @@ struct AgentContextIndicator: View {
     let sourceLabel: String?
     let awaitingPostCompactionUsage: Bool
     let style: Style
+    let showTooltip: Bool
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
-    init(contextUsage: AgentContextUsage?, style: Style = .compact) {
+    init(contextUsage: AgentContextUsage?, style: Style = .compact, showTooltip: Bool = true) {
         contextWindowTokens = contextUsage?.modelContextWindow
         let last = contextUsage?.lastTotalTokens ?? 0
         let total = contextUsage?.totalTotalTokens ?? 0
@@ -24,6 +25,7 @@ struct AgentContextIndicator: View {
         sourceLabel = nil
         awaitingPostCompactionUsage = contextUsage?.awaitingPostCompactionUsage == true
         self.style = style
+        self.showTooltip = showTooltip
     }
 
     init(
@@ -31,13 +33,15 @@ struct AgentContextIndicator: View {
         usedTokens: Int?,
         sourceLabel: String? = nil,
         awaitingPostCompactionUsage: Bool = false,
-        style: Style = .compact
+        style: Style = .compact,
+        showTooltip: Bool = true
     ) {
         self.contextWindowTokens = contextWindowTokens
         self.usedTokens = usedTokens
         self.sourceLabel = sourceLabel
         self.awaitingPostCompactionUsage = awaitingPostCompactionUsage
         self.style = style
+        self.showTooltip = showTooltip
     }
 
     private var contextUsedPercent: Double? {
@@ -86,7 +90,7 @@ struct AgentContextIndicator: View {
         if usedTokens != nil || contextWindowTokens != nil || awaitingPostCompactionUsage {
             switch style {
             case .compact:
-                HStack(spacing: 4) {
+                let content = HStack(spacing: 4) {
                     contextRing(size: 18, lineWidth: 2.5)
                     if awaitingPostCompactionUsage {
                         Text("Pending")
@@ -94,7 +98,11 @@ struct AgentContextIndicator: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .hoverTooltip(tooltipText, .top)
+                if showTooltip {
+                    content.hoverTooltip(tooltipText, .top)
+                } else {
+                    content
+                }
             case .labeled:
                 HStack(spacing: 8) {
                     contextRing(size: 24, lineWidth: 3)

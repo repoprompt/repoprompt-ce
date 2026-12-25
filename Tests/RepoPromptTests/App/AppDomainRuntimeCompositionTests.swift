@@ -3366,6 +3366,7 @@ final class DebugStateBootstrapTests: XCTestCase {
             "fileURL": sessionURL.absoluteString,
             "providerSessionID": "production-remote",
             "codexConversationID": "production-thread",
+            "codexWindowResumeThreadID": "production-thread",
             "providerCleanupHandle": ["id": "production-remote"],
             "autoWakeOnOversightUpdates": true,
             "items": [["text": "kept history"]]
@@ -3385,6 +3386,7 @@ final class DebugStateBootstrapTests: XCTestCase {
         XCTAssertNil(copySession["providerSessionID"])
         XCTAssertNil(copySession["providerCleanupHandle"])
         XCTAssertNil(copySession["codexConversationID"])
+        XCTAssertNil(copySession["codexWindowResumeThreadID"])
         XCTAssertEqual(copySession["autoWakeOnOversightUpdates"] as? Bool, false)
         XCTAssertEqual(copySession["fileURL"] as? String, destination.appendingPathComponent("AgentSessions/" + sessionURL.lastPathComponent).absoluteString)
         XCTAssertNotNil(copySession["items"])
