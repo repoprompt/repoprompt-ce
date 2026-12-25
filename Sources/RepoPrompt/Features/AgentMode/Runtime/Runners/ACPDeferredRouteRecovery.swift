@@ -56,7 +56,7 @@ enum ACPDeferredRouteRecovery {
     static func probeDroppedRoute(
         controller: ACPAgentSessionController,
         isCompatible: Bool,
-        dedicatedNoteID: UUID?,
+        dedicatedNoteID: AgentSelfCompactionDispatchID?,
         runRequest: ACPRunRequest,
         session: AgentTabSession,
         origin: AgentSessionRuntimeStore.Command,

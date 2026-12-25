@@ -11,17 +11,6 @@ struct MCPCatalogRoleInputs {
     let globalOverseer: Bool
     let holdsLiveScope: Bool
     let canConfigureOwnWake: Bool
-
-    @MainActor
-    init(endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) {
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        bootstrapState = bridge.overseerBootstrapState(for: endpoint)
-        transientRefusal = bridge.overseerBootstrapRefusal(for: endpoint)?.isPermanent == false
-        oversightEnabled = ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink)
-        globalOverseer = OverseerAuthorizationEngine.current.listsFullOversightSurface
-        holdsLiveScope = bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: endpoint.sessionID)
-        canConfigureOwnWake = WindowStatesManager.canListSelfConfigureWake(for: endpoint, runID: runID)
-    }
 }
 
 /// One revocable publication from the original host's final policy check. Only the first

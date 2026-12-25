@@ -1212,3 +1212,18 @@ extension ServerNetworkManager {
         return snapshot.routeToken.observerEndpoint == endpoint && snapshot.canBecomeOverseer
     }
 }
+
+extension MCPCatalogRoleInputs {
+    @MainActor
+    init(endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) {
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        self.init(
+            bootstrapState: bridge.overseerBootstrapState(for: endpoint),
+            transientRefusal: bridge.overseerBootstrapRefusal(for: endpoint)?.isPermanent == false,
+            oversightEnabled: ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
+            globalOverseer: OverseerAuthorizationEngine.current.listsFullOversightSurface,
+            holdsLiveScope: bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: endpoint.sessionID),
+            canConfigureOwnWake: WindowStatesManager.canListSelfConfigureWake(for: endpoint, runID: runID)
+        )
+    }
+}

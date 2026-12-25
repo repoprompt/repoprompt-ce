@@ -688,11 +688,12 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                     let ticket = try XCTUnwrap(receipt?.runBindingTicket)
                     await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: receipt)
                     let initialGrant = grant
+                    let bindings = host.route.runRouteBindings
                     _ = try await PersistentMCPTestEndpoint.make(
                         label: "startup", networkManager: manager, clientName: clientName,
                         useProductionAgentAdmission: true, runBindingTicket: ticket,
                         beforeInitialToolList: { client in
-                            try await probe(client, host.route.runRouteBindings, session, initialGrant)
+                            try await probe(client, bindings, session, initialGrant)
                             throw ProbeExit.completed
                         }
                     )
