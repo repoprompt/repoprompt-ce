@@ -427,6 +427,133 @@ final class AgentSelfCompactStateTests: XCTestCase {
         XCTAssertFalse(AgentSelfCompactState(latest: Self.settlement(.cancelled, .notSent)).hasUnresolvedSettlement(in: .empty))
     }
 
+    func testMessageFreeCompactionCannotChangeTheSettledReply() throws {
+        let state = AgentSelfCompactState(latest: Self.settlement(.deliveryUnknown, .deliveryUnknown))
+        let cases: [(AgentSessionRunState, AgentSessionRunState)] = [
+            (.cancelled, .completed), (.failed, .completed), (.completed, .failed), (.completed, .idle)
+        ]
+        for (reply, command) in cases {
+            for incremental in [false, true] {
+                var transcript = Self.transcript(([(1, .user), (2, .assistant)], reply))
+                var items = AgentTranscriptIO.workingSourceItems(from: transcript)
+                // A native command has no user row. It may publish nothing or add a host notice.
+                for phase in [AgentSessionRunState.running, command] {
+                    if phase == command {
+                        items.append(.system("Compaction finished", sequenceIndex: items.count))
+                    }
+                    if incremental {
+                        transcript = try XCTUnwrap(AgentTranscriptIO.incrementallyUpdatedTranscriptForFinalTurn(
+                            existingTranscript: transcript, items: items, earliestChangedIndex: items.count - 1,
+                            terminalState: phase
+                        ))
+                    } else {
+                        transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                            existingTranscript: transcript, workingItems: items, terminalState: phase
+                        )
+                    }
+                    let history = "\(reply) then \(phase), incremental: \(incremental)"
+                    let saved = try JSONEncoder().encode(AgentTranscriptIO.persistedTranscript(transcript))
+                    transcript = try JSONDecoder().decode(AgentTranscript.self, from: saved)
+                    XCTAssertEqual(transcript.turns.last?.terminalState, phase, history)
+                    XCTAssertEqual(state.hasUnresolvedSettlement(in: transcript), reply != .completed, history)
+                }
+            }
+        }
+    }
+
+    func testLocalPromptOrInvisibleOutputDoesNotProveAReply() {
+        let state = AgentSelfCompactState(latest: Self.settlement(.recoveryRequired, .notSent))
+        let user = AgentChatItem.user("Continue", sequenceIndex: 0)
+        for rows in [
+            [user, .assistantInline("What would you like me to do next?", sequenceIndex: 1)],
+            [user, AgentChatItem(kind: .assistant, text: " \n\u{200B}", sequenceIndex: 1)],
+            [AgentChatItem(kind: .assistant, text: "No request", sequenceIndex: 0)],
+            [user, AgentChatItem(kind: .assistant, text: "Partial", sequenceIndex: 1, isStreaming: true)],
+            [.user("Set a goal", isLocalControlPlaneEcho: true), .assistant("Goal updated", sequenceIndex: 1)]
+        ] {
+            let transcript = AgentTranscriptIO.buildTranscript(from: rows, terminalState: .completed)
+            XCTAssertTrue(state.hasUnresolvedSettlement(in: transcript))
+            let restored = AgentSessionRestoreSupport.sanitizeColdRestoredTranscript(transcript)
+            XCTAssertTrue(state.hasUnresolvedSettlement(in: restored))
+        }
+    }
+
+    func testProviderOutputWithoutANewRequestCannotStandInForAnAnswer() throws {
+        let state = AgentSelfCompactState(latest: Self.settlement(.deliveryUnknown, .deliveryUnknown))
+        let wake: Refresh = ([(3, .assistant)], .completed)
+        let failed: Refresh = ([(4, .user), (5, .error)], .failed)
+        let histories: [Refresh] = [
+            ([(1, .user), (2, .assistant)], .cancelled),
+            ([(1, .user), (2, .error)], .failed),
+            ([(1, .user), (2, .thinking)], .completed)
+        ]
+        for prior in histories {
+            let transcript = Self.transcript(prior, ([], .running), wake, failed)
+            let saved = try JSONEncoder().encode(AgentTranscriptIO.persistedTranscript(transcript))
+            let reloaded = try JSONDecoder().decode(AgentTranscript.self, from: saved)
+            XCTAssertTrue(state.hasUnresolvedSettlement(in: reloaded))
+        }
+        // The new user row can appear before startup changes the previous run state.
+        let provisional: [Refresh] = [([(1, .user)], .completed), ([(1, .user), (2, .system)], .cancelled)]
+        for start in provisional {
+            let queued = Self.transcript(start, ([], .running), ([(3, .assistant)], .completed))
+            XCTAssertFalse(state.hasUnresolvedSettlement(in: queued))
+        }
+    }
+
+    @MainActor
+    func testOnlyAContinuationCanSealAnEmptyLiveRequest() {
+        let state = AgentSelfCompactState(latest: Self.settlement(.recoveryRequired, .notSent))
+        for (continuation, pending) in [(false, false), (true, false), (true, true)] {
+            let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+            session.runState = .cancelled
+            session.transcript = Self.transcript(([(1, .user), (2, .system)], .cancelled))
+            let items = AgentTranscriptIO.workingSourceItems(from: session.transcript)
+            session.localInputCanonicalCommitPending = pending
+            session.isDirty = false
+            if continuation { session.preserveRequestReplyBeforeContinuation() }
+            XCTAssertEqual(session.localInputCanonicalCommitPending, pending)
+            XCTAssertEqual(session.isDirty, continuation)
+            let running = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                existingTranscript: session.transcript, workingItems: items, terminalState: .running
+            )
+            let answered = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                existingTranscript: running, workingItems: items + [.assistant("Done", sequenceIndex: 2)], terminalState: .completed
+            )
+            XCTAssertEqual(state.hasUnresolvedSettlement(in: answered), continuation)
+        }
+    }
+
+    func testColdRestoredRequestWithNoOutputCannotClaimAPeriodicReply() {
+        let state = AgentSelfCompactState(latest: Self.settlement(.deliveryUnknown, .deliveryUnknown))
+        let stopped = Self.transcript(([(1, .user)], .cancelled))
+        let restored = AgentSessionRestoreSupport.sanitizeColdRestoredTranscript(stopped)
+        let items = AgentTranscriptIO.workingSourceItems(from: restored) + [.assistant("Periodic reply", sequenceIndex: 1)]
+        let afterWake = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+            existingTranscript: restored, workingItems: items, terminalState: .completed
+        )
+        XCTAssertTrue(state.hasUnresolvedSettlement(in: afterWake))
+    }
+
+    func testAnsweredTurnFollowedByNoticeSurvivesRetention() throws {
+        let state = AgentSelfCompactState(latest: Self.settlement(.deliveryUnknown, .deliveryUnknown))
+        for outcome in [AgentSessionRunState.completed, .cancelled] {
+            var transcript = Self.transcript(
+                ([(1, .user), (2, .assistant), (3, .system)], outcome),
+                ([(4, .user), (5, .error)], .failed)
+            )
+            for tier in [AgentTranscriptRetentionTier.condensed, .summary, .archived] {
+                transcript.turns[0].retentionTier = tier
+                let retained = AgentTranscriptCompactor.compact(transcript)
+                let saved = try JSONEncoder().encode(retained)
+                transcript = try JSONDecoder().decode(AgentTranscript.self, from: saved)
+                XCTAssertEqual(transcript.turns.first?.retentionTier, tier)
+                XCTAssertTrue(try XCTUnwrap(transcript.turns.first).allActivities.isEmpty)
+                XCTAssertEqual(state.hasUnresolvedSettlement(in: transcript), outcome != .completed, "\(tier)")
+            }
+        }
+    }
+
     func testMalformedRecordIsBackedUpBeforeRepair() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("self-compact-recovery-\(UUID().uuidString)", isDirectory: true)

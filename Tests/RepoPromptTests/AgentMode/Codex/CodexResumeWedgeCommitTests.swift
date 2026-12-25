@@ -886,6 +886,38 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testLocalCompactResumesIdlePersistedThreadWithoutStartingTurn() async throws {
         let fixture = makeFixture([[.policyRequiredResume]])
+        try await startLocalCompact(fixture)
+        XCTAssertEqual(fixture.factory.controllers.count, 1)
+        assertOldTuple(fixture.session)
+    }
+
+    func testLocalCompactCompletionDoesNotTurnAStoppedReplyIntoRecovery() async throws {
+        let fixture = makeFixture([[.policyRequiredResume]])
+        let session = fixture.session
+        session.selfCompactState = .init(latest: .malformedRecovery(at: Date(timeIntervalSince1970: 1)))
+        session.appendItem(.user("Carry on", sequenceIndex: session.nextSequenceIndex))
+        session.appendItem(.assistant("A partial answer", sequenceIndex: session.nextSequenceIndex))
+        session.runState = .cancelled
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+        XCTAssertEqual(session.transcript.turns.last?.terminalState, .cancelled)
+
+        try await startLocalCompact(fixture)
+        let controller = try XCTUnwrap(fixture.factory.controllers.last)
+        XCTAssertEqual(session.runState, .running)
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "compact"), session: session, sourceController: controller
+        )
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnCompleted(turnID: "compact", status: .completed), session: session, sourceController: controller
+        )
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+        XCTAssertEqual(session.runState, .completed)
+        XCTAssertEqual(session.transcript.turns.count, 1)
+        XCTAssertTrue(session.selfCompactState.hasUnresolvedSettlement(in: session.transcript))
+    }
+
+    private func startLocalCompact(_ fixture: Fixture) async throws {
         if let ownership = fixture.session.activeRunOwnership {
             _ = fixture.session.endRunAttempt(ifCurrent: ownership, source: "cold-local-compact")
         }
@@ -925,8 +957,6 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         XCTAssertEqual(controller.compactCount, 1)
         XCTAssertEqual(controller.startedTurnCount, 0)
-        XCTAssertEqual(fixture.factory.controllers.count, 1)
-        assertOldTuple(fixture.session)
     }
 
     func testColdCompactionAfterRouteRevocationInstallsPolicyBeforeDiscovery() async throws {

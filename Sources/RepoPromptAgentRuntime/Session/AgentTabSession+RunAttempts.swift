@@ -5,6 +5,29 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 package extension AgentTabSession {
+    /// The last row may still be a provisional user submission while its predecessor
+    /// settles. Only a known requestless start can seal a live row without output.
+    func preserveRequestReplyBeforeContinuation() {
+        guard !runState.isActive, let index = transcript.turns.indices.last,
+              transcript.turns[index].request != nil, transcript.turns[index].recordedRequestReply == nil
+        else { return }
+        // This annotation changes no user inputs. Preserve an outstanding commit
+        // and avoid suspending reads when a continuation is refused before startup.
+        let canonicalCommitPending = localInputCanonicalCommitPending
+        transcript.turns[index].preserveRequestReply()
+        localInputCanonicalCommitPending = canonicalCommitPending
+        isDirty = true
+    }
+
+    func beginCodexCompactionAttempt() {
+        preserveRequestReplyBeforeContinuation()
+        if activeRunOwnership == nil {
+            beginRunAttempt(source: "codex.compaction")
+        }
+        codexPendingTurnKind = .compact
+        runState = .running
+    }
+
     /// Claude can signal the next turn while the previous one is still publishing.
     /// The barrier already marks the session busy. Writing true again would revoke its dequeue.
     func markClaudeProviderTurnPending() {

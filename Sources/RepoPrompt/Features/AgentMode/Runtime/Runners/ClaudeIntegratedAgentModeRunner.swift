@@ -82,6 +82,7 @@ final class ClaudeIntegratedAgentModeRunner {
             listener.terminalPublished(for: subscription)
             return false
         }
+        session.preserveRequestReplyBeforeContinuation()
         let owner = session.beginRunAttempt(source: "claudeNative.providerInitiated", attemptID: attemptID)
         session.claudeTerminalAnchor = (owner, .none)
         session.beginProviderInitiatedTurnAccounting()

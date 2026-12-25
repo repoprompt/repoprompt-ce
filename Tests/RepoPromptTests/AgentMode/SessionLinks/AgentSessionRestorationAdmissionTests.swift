@@ -106,6 +106,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let histories: [(name: String, since: [Refresh], answeredSince: Bool)] = [
             ("no later turn", [], false),
             ("answered", [([.user, .assistant], .completed)], true),
+            ("answered, failed compact", [([.user, .assistant], .completed), ([], .running), ([.error], .failed)], true),
+            ("stopped, successful compact", [([.user, .assistant], .cancelled), ([], .running), ([], .completed)], false),
             ("answered, notice, then a failed send", [([.user, .assistant], .completed), ([.system], .completed), failed], true),
             ("stopped mid-reply, then a failed send", [([.user, .assistant], .cancelled), failed], false)
         ]

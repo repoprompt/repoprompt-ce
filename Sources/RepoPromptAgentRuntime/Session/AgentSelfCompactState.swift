@@ -460,7 +460,9 @@ package struct AgentSelfCompactState: Codable, Equatable {
               || latest.noteDelivery == .deliveryUnknown
         else { return false }
         // A turn already open at settlement can end later without proving anything, so compare starts.
-        return !transcript.turns.reversed().prefix { $0.startedAt > latest.settledAt }.contains(where: \.endedWithReply)
+        return !transcript.turns.reversed().contains { turn in
+            turn.startedAt > latest.settledAt && turn.settledRequestReply == true
+        }
     }
 
     /// Runtime evidence only: decoded attempts are reconciled to inert recovery before admission.
@@ -500,17 +502,6 @@ package struct AgentSelfCompactState: Codable, Equatable {
             noteDelivery: latest.noteDelivery,
             recoveryNote: latest.recoveryNote
         )
-    }
-}
-
-private extension AgentTranscriptTurn {
-    /// A stopped or failed turn can hold a partial reply, so only a recorded completion counts.
-    /// A local row can also sit in a completed turn, so a reply must be there too. The conclusion
-    /// covers compacted turns, whose rows may be gone.
-    var endedWithReply: Bool {
-        terminalState == .completed && (conclusionActivityID != nil || responseSpans.contains { span in
-            span.activities.contains { $0.itemKind == .assistant || $0.itemKind == .assistantInline }
-        })
     }
 }
 

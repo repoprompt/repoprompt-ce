@@ -85,11 +85,20 @@ package enum AgentSessionRestoreSupport {
         for turnIndex in restored.turns.indices {
             sanitizeColdRestoredTurn(&restored.turns[turnIndex])
         }
+        if let last = restored.turns.indices.last, !restored.turns[last].hasStoredActivities {
+            restored.turns[last].preserveRequestReply()
+        }
         return restored
     }
 
     private static func sanitizeColdRestoredTurn(_ turn: inout AgentTranscriptTurn) {
         let activeToolExecutionIDs = activeToolExecutionIDsNeedingColdRestoreCancellation(in: turn)
+        // Sanitization clears streaming flags. It must not turn a partial into a reply.
+        if turn.terminalState == .completed, turn.responseSpans.contains(where: { span in
+            span.activities.contains { $0.itemKind == .assistant && $0.isStreaming }
+        }) {
+            turn.preserveRequestReply()
+        }
         let hadActiveTurnState = turn.terminalState?.isActive == true
         let hasOpenSpan = turn.responseSpans.contains { $0.lifecycle == .open }
         let shouldCancelTurn = hadActiveTurnState

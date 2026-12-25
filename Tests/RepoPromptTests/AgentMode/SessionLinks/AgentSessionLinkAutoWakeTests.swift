@@ -698,6 +698,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let scheduler = try AgentSessionLinkACPPromptScheduler(
                 directory: URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
             )
+            defer {
+                if stopsMidReply { scheduler.exitNow() }
+            }
             provider.environment = stopsMidReply
                 ? ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": scheduler.fifoPath]
                 : ["ACP_ASSISTANT_TEXT_ON_PROMPT": reply]
@@ -12499,6 +12502,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     }
 
     func testUnlinkedKeepAliveReachesNativeProviderWithoutCatalog() async throws {
+        try await runUnlinkedKeepAlive(afterStoppedReply: false)
+    }
+
+    func testPeriodicReplyCannotCompleteAnEarlierStoppedRequest() async throws {
+        try await runUnlinkedKeepAlive(afterStoppedReply: true)
+    }
+
+    private func runUnlinkedKeepAlive(afterStoppedReply: Bool) async throws {
         // Startup can reload connection flags. Use the test runner's isolated defaults, never
         // a real CLI connection or the user's defaults, and restore the fixture flag on exit.
         let defaults = UserDefaults.standard
@@ -12507,7 +12518,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         defer { defaults.set(previousConnection, forKey: "ClaudeCodeConnected") }
         let tabID = UUID()
         let controller = MonitorFakeNativeController()
-        await controller.setImmediateReplyDuringSend(true)
+        await controller.setImmediateReplyDuringSend(!afterStoppedReply)
+        addTeardownBlock { await controller.shutdown() }
         let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: tabID, name: "Unlinked Keep-alive")
         let viewModel = AgentModeViewModel(
             testWindowID: 41,
@@ -12528,6 +12540,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let sessionID = UUID()
         _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        if afterStoppedReply {
+            session.selfCompactState = .init(latest: .malformedRecovery(at: Date(timeIntervalSince1970: 1)))
+            session.appendItem(.user("Carry on", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.assistant("Stopped here", sequenceIndex: session.nextSequenceIndex))
+            session.runState = .cancelled
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            XCTAssertEqual(session.transcript.turns.last?.terminalState, .cancelled)
+        }
         let runtime = viewModel.linkExecutionRuntime
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         viewModel.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
@@ -12548,6 +12568,17 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let sends = await controller.sentMessages
         XCTAssertEqual(sends, [AgentSessionLinkExecutionRuntime.periodicWakeMessage])
         XCTAssertNil(session.oversight.lastOversightWakeDispatch)
+        if afterStoppedReply {
+            await controller.completeLastTurn(text: "Periodic reply")
+            try await AsyncTestWait.waitUntil("The periodic turn settled through the native runner", timeout: 25) {
+                !session.runState.isActive && !session.terminalCommitInProgress && session.agentTask == nil
+            }
+            XCTAssertEqual(session.runState, .completed)
+            XCTAssertTrue(session.items.contains { $0.kind == .assistant && $0.text.contains("Periodic reply") })
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            XCTAssertEqual(session.transcript.turns.count, 1)
+            XCTAssertTrue(session.selfCompactState.hasUnresolvedSettlement(in: session.transcript))
+        }
     }
 
     func testKeepAliveProjectionDoesNotArmOrReplaceDeadlinesAcross300Chats() throws {
