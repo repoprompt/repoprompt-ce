@@ -56,10 +56,15 @@ package final class AgentRunAttemptLifecycle {
 
     // MARK: Owned state (externally read-only)
 
+    /// Synchronous withdrawal of projections tied to the original run/attempt.
+    var onIdentityChange: (() -> Void)?
     private var tracker = AgentRunLifecycleTracker()
 
     /// Provider process run identity for the active or most recent run.
-    package private(set) var currentRunID: UUID?
+    package private(set) var currentRunID: UUID? {
+        willSet { if newValue != currentRunID { onIdentityChange?() } }
+    }
+
     package private(set) var providerTerminalDrainGeneration: UInt64 = 0
     package private(set) var terminalCommitInProgress = false {
         didSet {
@@ -121,6 +126,7 @@ package final class AgentRunAttemptLifecycle {
         lastTerminalPublicationResult = nil
         invalidateQueuedFollowUpReservation()
         providerTerminalDrainGeneration = 0
+        onIdentityChange?()
         return tracker.begin(
             tabID: context.tabID,
             persistentSessionID: context.persistentSessionID,
@@ -135,7 +141,9 @@ package final class AgentRunAttemptLifecycle {
     /// publication result, or terminal resources implicitly.
     @discardableResult
     package func endAttempt(ifCurrent ownership: AgentRunOwnership) -> Bool {
-        tracker.end(ifCurrent: ownership)
+        guard tracker.end(ifCurrent: ownership) else { return false }
+        onIdentityChange?()
+        return true
     }
 
     package func isCurrentAttempt(_ ownership: AgentRunOwnership, expectedRunID: UUID? = nil) -> Bool {

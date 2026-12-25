@@ -32,6 +32,7 @@ actor MCPToolCatalogReadiness {
     private enum CheckKey: Hashable {
         case application
         case window(Int)
+        case startup(UUID)
     }
 
     private struct CheckAttempt {
@@ -200,7 +201,8 @@ actor MCPToolCatalogReadiness {
     #endif
 
     /// Wait for the tool catalog to be ready for a given window.
-    func awaitReady(windowID: Int?, timeout: TimeInterval = defaultTimeout) async -> Bool {
+    func awaitReady(windowID: Int?, timeout: TimeInterval = defaultTimeout, startup: MCPStartupCatalog? = nil) async -> Bool {
+        if let startup, windowID != startup.route.observerEndpoint.windowID { return false }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(max(0, timeout)))
         var pollInterval: TimeInterval = 0.025
@@ -209,7 +211,7 @@ actor MCPToolCatalogReadiness {
             if Task.isCancelled { return false }
             guard clock.now < deadline else { break }
 
-            let outcome = await checkServicesReady(windowID: windowID, deadline: deadline)
+            let outcome = await checkServicesReady(windowID: windowID, deadline: deadline, startup: startup)
             if Task.isCancelled { return false }
             guard clock.now <= deadline else { break }
             if case .finished = outcome { return false }
@@ -235,15 +237,24 @@ actor MCPToolCatalogReadiness {
 
     private func checkServicesReady(
         windowID: Int?,
-        deadline: ContinuousClock.Instant
+        deadline: ContinuousClock.Instant,
+        startup: MCPStartupCatalog?
     ) async -> CheckOutcome {
-        let key = windowID.map(CheckKey.window) ?? .application
+        // Never inherit a presentation lookup already queued on a stalled MainActor.
+        let key = startup.map { CheckKey.startup($0.id) } ?? windowID.map(CheckKey.window) ?? .application
         let attempt: CheckAttempt
         if let activeCheck = activeChecks[key] {
             attempt = activeCheck
         } else {
             let scopePresenceOperation = scopePresenceOperation
-            let windowStateOperation = windowStateOperation
+            let windowStateOperation: WindowStateOperation = if let startup {
+                { id in
+                    guard id == startup.route.observerEndpoint.windowID, await startup.hasActiveCatalog() else { return nil }
+                    return WindowRegistrationState(toolsEnabled: true, toolsRequested: true)
+                }
+            } else {
+                self.windowStateOperation
+            }
             let attemptID = UUID()
             let task = Task {
                 await Self.performReadinessCheck(

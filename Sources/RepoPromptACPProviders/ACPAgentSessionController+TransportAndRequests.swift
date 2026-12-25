@@ -302,7 +302,7 @@ extension ACPAgentSessionController {
     }
 
     func handleNotification(method: String, params: [String: Any], inboundSequence: UInt64) {
-        guard antigravityHeadlessTools?.violation == nil else { return }
+        guard antigravityHeadlessTools?.violation == nil, idleRetirement.admitWork() else { return }
         guard method == "session/update" else { return }
         #if DEBUG
             captureRawACPEvent(
@@ -313,7 +313,14 @@ extension ACPAgentSessionController {
                 ]
             )
         #endif
-        guard let update = params["update"] as? [String: Any] else { return }
+        guard let update = params["update"] as? [String: Any] else {
+            if provider.providerID == .antigravity,
+               sessionID == nil || params["sessionId"] as? String == nil || params["sessionId"] as? String == sessionID
+            {
+                antigravityToolInventoryUncertain = true
+            }
+            return
+        }
         let sessionID = (params["sessionId"] as? String) ?? sessionID ?? ""
         #if DEBUG
             captureRawACPEvent(
@@ -344,6 +351,9 @@ extension ACPAgentSessionController {
         if update["sessionUpdate"] as? String == "config_option_update",
            provider.providerID != .antigravity || update["toolCallId"] == nil
         {
+            if provider.providerID == .antigravity, antigravityToolUpdate {
+                antigravityToolInventoryUncertain = true
+            }
             handleConfigOptionUpdateNotification(
                 paramsSessionID: params["sessionId"] as? String,
                 update: update,
@@ -356,6 +366,9 @@ extension ACPAgentSessionController {
            let currentSession = self.sessionID,
            let incomingSession = params["sessionId"] as? String, incomingSession != currentSession { return }
 
+        if antigravityToolUpdate {
+            noteAntigravityToolInventory(update, incomingSessionID: params["sessionId"] as? String)
+        }
         if shouldSuppressSessionLoadReplayUpdate(update) {
             #if DEBUG
                 captureRawACPEvent(
@@ -422,6 +435,38 @@ extension ACPAgentSessionController {
         ["toolCallId", "toolCall", "toolName", "rawInput", "rawOutput", "args", "isError", "status"].contains { update[$0] != nil }
     }
 
+    private func noteAntigravityToolInventory(_ update: [String: Any], incomingSessionID: String?) {
+        // Same case-insensitive match as the Antigravity tool policy.
+        let status = (update["status"] as? String)?.lowercased()
+        guard let sessionID else {
+            antigravityToolInventoryUncertain = true
+            return
+        }
+        if let incomingSessionID, incomingSessionID != sessionID { return }
+        guard incomingSessionID != nil, let id = update["toolCallId"] as? String,
+              ["tool_call", "tool_call_update"].contains(update["sessionUpdate"] as? String ?? ""),
+              !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              update["status"] == nil || status != nil
+        else {
+            antigravityToolInventoryUncertain = true
+            return
+        }
+        let key = Data(id.utf8)
+        switch status {
+        case "completed", "failed", "cancelled": antigravityOpenToolIDs.remove(key)
+        default:
+            if status == nil || ACPDefaultSessionUpdateNormalizer.durableLifecycleStatus(from: status) != nil {
+                if antigravityOpenToolIDs.contains(key) || antigravityOpenToolIDs.count < 256 {
+                    antigravityOpenToolIDs.insert(key)
+                } else {
+                    antigravityToolInventoryUncertain = true
+                }
+            } else {
+                antigravityToolInventoryUncertain = true
+            }
+        }
+    }
+
     /// Replaces the advertised command list for the notification's own session. An update without a
     /// session ID is ignored; one with a malformed list advertises nothing. Once a session is open, an update
     /// naming any other session (for example a late one for a session this controller moved off) is
@@ -478,11 +523,20 @@ extension ACPAgentSessionController {
     }
 
     func handlePermissionRequest(id: JSONRPCID, params: [String: Any]) {
+        guard idleRetirement.admitWork() else { return }
         switch state {
         case .failed, .closing, .closed:
             return
         default:
             break
+        }
+        if provider.providerID == .antigravity {
+            if var toolCall = params["toolCall"] as? [String: Any] {
+                toolCall["sessionUpdate"] = "tool_call"
+                noteAntigravityToolInventory(toolCall, incomingSessionID: params["sessionId"] as? String)
+            } else {
+                antigravityToolInventoryUncertain = true
+            }
         }
         // A duplicate live wire ID is ambiguous even if it would be auto-approved.
         guard pendingPermissionRequests[id.storageKey] == nil else {
@@ -680,7 +734,11 @@ extension ACPAgentSessionController {
             }
             do {
                 suppressSessionLoadReplayUpdates = true
-                defer { suppressSessionLoadReplayUpdates = false }
+                defer {
+                    suppressSessionLoadReplayUpdates = false
+                    // Replayed calls ran in an earlier process and may never report an end.
+                    resetAntigravityToolInventory()
+                }
                 beginOpeningSessionConfiguration()
                 log("Starting ACP session/load mcpServers=\(sessionConfiguration.mcpServers.count)")
                 diagnose(.phaseStarted("session/load"))
