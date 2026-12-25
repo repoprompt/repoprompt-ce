@@ -29,12 +29,12 @@ final class OpenAITransportChunkTests: XCTestCase {
         let heartbeatChoice: [String: Any] = ["delta": [String: Any](), "index": 0]
         let semanticChoice: [String: Any] = ["delta": ["content": "content"], "index": 1]
 
-        XCTAssertTrue(try OpenAIProvider.isTransportActivityChunk(chunk(["choices": [heartbeatChoice]])))
-        XCTAssertTrue(try OpenAIProvider.isTransportActivityChunk(chunk([
+        XCTAssertTrue(try OpenAIChatTransport.isTransportActivityChunk(chunk(["choices": [heartbeatChoice]])))
+        XCTAssertTrue(try OpenAIChatTransport.isTransportActivityChunk(chunk([
             "choices": [heartbeatChoice, semanticChoice]
         ])))
-        XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk(["choices": []])))
-        XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk([
+        XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk(["choices": []])))
+        XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk([
             "choices": [["index": 0]]
         ])))
 
@@ -52,15 +52,15 @@ final class OpenAITransportChunkTests: XCTestCase {
             ["refusal": "refusal"]
         ]
         for delta in semanticDeltas {
-            XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk([
+            XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk([
                 "choices": [["delta": delta, "index": 0]]
             ])))
         }
 
-        XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk([
+        XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk([
             "choices": [["delta": [String: Any](), "finish_reason": "stop", "index": 0]]
         ])))
-        XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk([
+        XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk([
             "choices": [heartbeatChoice],
             "usage": ["prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3]
         ])))
@@ -79,7 +79,7 @@ final class OpenAITransportChunkTests: XCTestCase {
             hasFinishReason: Bool = false,
             hasUsage: Bool = false
         ) -> Bool {
-            OpenAIProvider.isTransportActivityChunk(
+            OpenAIChatTransport.isTransportActivityChunk(
                 hasChoice: hasChoice,
                 hasDelta: hasDelta,
                 content: content,
@@ -229,6 +229,87 @@ final class OpenAIMessageEncodingTests: XCTestCase {
 }
 
 final class OpenAIHTTPExecutionTests: XCTestCase {
+    func testOpenAIResponsesEmitsStablePromptCacheKeyAcrossModesAndTurnsAndSkipsNonOpenAIHosts() throws {
+        let host = HTTPTestHost()
+        let openAIProvider = OpenAIProvider(host: host)
+        let nonOpenAIURL = try XCTUnwrap(URL(string: "https://generativelanguage.googleapis.com"))
+        let nonOpenAIProvider = OpenAIProvider(host: host, baseURL: nonOpenAIURL)
+
+        // Small prompt below threshold omits prompt_cache_key.
+        let tiny = AIMessage(systemPrompt: "system", userMessage: "Say hello")
+        let tinyJSON = try json(openAIProvider.buildForegroundResponseParameters(tiny, model: .gpt41, maxTokens: 16, stream: false))
+        XCTAssertNil(tinyJSON["prompt_cache_key"])
+
+        // Large cacheable workspace context emits a stable key across Plan/Review modes and multi-turn follow-ups.
+        let largeBody = String(repeating: "func compute(_ value: Int) -> Int { value + 1 }\n", count: 80)
+        let planTurn1 = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Plan mode instructions"],
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\n\(largeBody)\n```"],
+            conversationMessages: [.init(role: .user, content: "Make a plan")],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+        let reviewTurn2 = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Review mode instructions"],
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\n\(largeBody)\n```"],
+            gitDiff: "diff --git a/App.swift b/App.swift",
+            conversationMessages: [
+                .init(role: .user, content: "Make a plan"),
+                .init(role: .assistant, content: "Here is the plan"),
+                .init(role: .user, content: "Now review it")
+            ],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .gitDiff, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+        let differentWorkspace = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Plan mode instructions"],
+            fileTree: "Sources/Other.swift",
+            fileBlocks: ["File: Sources/Other.swift\n```swift\n\(largeBody)// changed\n```"],
+            conversationMessages: [.init(role: .user, content: "Make a plan")],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+
+        let planFG = try json(openAIProvider.buildForegroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64, stream: true))
+        let reviewFG = try json(openAIProvider.buildForegroundResponseParameters(reviewTurn2, model: .gpt41, maxTokens: 64, stream: true))
+        let planBG = try json(openAIProvider.buildBackgroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64))
+        let otherFG = try json(openAIProvider.buildForegroundResponseParameters(differentWorkspace, model: .gpt41, maxTokens: 64, stream: true))
+        let nonOpenAIFG = try json(nonOpenAIProvider.buildForegroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64, stream: true))
+
+        let planKey = try XCTUnwrap(planFG["prompt_cache_key"] as? String)
+        XCTAssertTrue(planKey.hasPrefix("rpce-v1-"))
+        XCTAssertLessThanOrEqual(planKey.count, 64)
+        XCTAssertEqual(reviewFG["prompt_cache_key"] as? String, planKey)
+        XCTAssertEqual(planBG["prompt_cache_key"] as? String, planKey)
+        XCTAssertNotEqual(otherFG["prompt_cache_key"] as? String, planKey)
+        XCTAssertNil(nonOpenAIFG["prompt_cache_key"])
+
+        for (order, role) in [
+            ([PromptSection.metaPrompts, .fileContents], ConversationEntry.Role.user),
+            ([.fileContents], .assistant)
+        ] {
+            let message = AIMessage(
+                systemPrompt: "small",
+                metaPrompts: ["new turn"],
+                fileBlocks: [largeBody],
+                conversationMessages: [.init(role: role, content: "text")],
+                temperature: nil,
+                promptSectionsOrder: order,
+                disabledPromptSections: []
+            )
+            let request = try json(openAIProvider.buildForegroundResponseParameters(message, model: .gpt41, maxTokens: 64, stream: true))
+            XCTAssertNil(request["prompt_cache_key"])
+        }
+    }
+
     func testResponseBuildersReadCurrentHostAtEachExistingPolicySite() throws {
         let host = HTTPTestHost()
         let provider = OpenAIProvider(host: host)
@@ -291,6 +372,25 @@ final class OpenAIHTTPExecutionTests: XCTestCase {
         XCTAssertEqual(second["temperature"] as? Double, 0.2)
         XCTAssertEqual(second["max_tokens"] as? Int, 17)
         XCTAssertEqual(host.calls.count(where: { $0 == "effectiveTemperature" }), 2)
+    }
+
+    func testIncompleteResponsesStreamRetainsCacheReadUsage() async throws {
+        let provider = OpenAIProvider(host: HTTPTestHost())
+        let data = Data(#"{"type":"response.incomplete","response":{"created_at":0,"id":"resp-fixture","metadata":{},"model":"fixture","object":"response","output":[],"parallel_tool_calls":false,"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":30,"output_tokens":6,"total_tokens":36,"input_tokens_details":{"cached_tokens":20}}}}"#.utf8)
+        let event = try JSONDecoder().decode(ResponseStreamEvent.self, from: data)
+        let source = AsyncThrowingStream<ResponseStreamEvent, Error> { continuation in
+            continuation.yield(event)
+            continuation.finish()
+        }
+        var terminal: AIStreamResult?
+        for try await value in provider.bridgeResponseStream(source) {
+            terminal = value
+        }
+        XCTAssertEqual(terminal?.type, AIStreamResult.incompleteType)
+        XCTAssertEqual(terminal?.stopReason, "max_output_tokens")
+        XCTAssertEqual(terminal?.promptTokens, 30)
+        XCTAssertEqual(terminal?.cacheReadTokens, 20)
+        XCTAssertEqual(terminal?.completionTokens, 6)
     }
 
     func testInjectedSDKStreamKeepsTransportActivityBeforeAnswerAndTerminalUsage() async throws {

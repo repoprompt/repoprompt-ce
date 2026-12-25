@@ -163,19 +163,26 @@ package class OpenAIProvider: AIProvider {
         }
     }
 
-    // The createMessages method has been removed in favor of using RepoPromptDomainRuntime.AIMessage.openAIChatMessages
-
-    // MARK: Helper – build the `input` array for the Responses API
-
-    private func createResponseInput(for aiMessage: RepoPromptDomainRuntime.AIMessage) throws -> SwiftOpenAI.InputType {
-        // Forward to the centralised builder defined on RepoPromptDomainRuntime.AIMessage
-        try aiMessage.openAIResponsesInput()
-    }
-
-    // MARK: - Helper to decide whether to route via Responses-API
-
     private func shouldUseResponsesAPI(for model: AIModel) -> Bool {
         host.usesResponsesAPI(for: model)
+    }
+
+    private func responseParameters(
+        for message: RepoPromptDomainRuntime.AIMessage,
+        baseModel: AIModel
+    ) throws -> ModelResponseParameter {
+        let payload = try message.openAIResponsesPayload(includeCacheKey: isOpenAIHostedEndpoint)
+        var parameters = ModelResponseParameter(input: payload.input, model: host.providerModel(for: baseModel))
+        if !message.systemPrompt.isEmpty {
+            parameters.instructions = message.systemPrompt
+        }
+        parameters.promptCacheKey = payload.cacheKey
+        return parameters
+    }
+
+    private var isOpenAIHostedEndpoint: Bool {
+        guard let cachedBaseURL else { return true }
+        return cachedBaseURL.scheme?.lowercased() == "https" && cachedBaseURL.host?.lowercased() == "api.openai.com"
     }
 
     func buildForegroundResponseParameters(
@@ -186,14 +193,7 @@ package class OpenAIProvider: AIProvider {
     ) throws -> ModelResponseParameter {
         let (baseModel, reasoningEffort) = resolveBaseModelAndEffort(for: model)
 
-        var parameters = try ModelResponseParameter(
-            input: createResponseInput(for: aiMessage),
-            model: host.providerModel(for: baseModel)
-        )
-
-        if !aiMessage.systemPrompt.isEmpty {
-            parameters.instructions = aiMessage.systemPrompt
-        }
+        var parameters = try responseParameters(for: aiMessage, baseModel: baseModel)
 
         if !shouldOmitMaxOutputTokens(for: model) {
             parameters.maxOutputTokens = maxTokens
@@ -242,44 +242,6 @@ package class OpenAIProvider: AIProvider {
         return try await service.fetch(debugEnabled: false, type: ResponseModel.self, with: request)
     }
 
-    static func isTransportActivityChunk(
-        hasChoice: Bool,
-        hasDelta: Bool,
-        content: String?,
-        reasoning: String?,
-        role: String?,
-        hasToolCalls: Bool,
-        hasFunctionCall: Bool,
-        refusal: String?,
-        hasFinishReason: Bool,
-        hasUsage: Bool
-    ) -> Bool {
-        let hasSemanticDelta = !(content?.isEmpty ?? true)
-            || !(reasoning?.isEmpty ?? true)
-            || role != nil
-            || hasToolCalls
-            || hasFunctionCall
-            || !(refusal?.isEmpty ?? true)
-        return hasChoice && hasDelta && !hasSemanticDelta && !hasFinishReason && !hasUsage
-    }
-
-    static func isTransportActivityChunk(_ result: ChatCompletionChunkObject) -> Bool {
-        let choice = result.choices?.first
-        let delta = choice?.delta
-        return isTransportActivityChunk(
-            hasChoice: choice != nil,
-            hasDelta: delta != nil,
-            content: delta?.content,
-            reasoning: delta?.reasoningContent,
-            role: delta?.role,
-            hasToolCalls: delta?.toolCalls != nil,
-            hasFunctionCall: delta?.functionCall != nil,
-            refusal: delta?.refusal,
-            hasFinishReason: choice?.finishReason != nil,
-            hasUsage: result.usage != nil
-        )
-    }
-
     package func streamMessage(
         _ aiMessage: RepoPromptDomainRuntime.AIMessage,
         model: AIModel,
@@ -320,9 +282,9 @@ package class OpenAIProvider: AIProvider {
                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: result.text, reasoning: nil, promptTokens: nil, completionTokens: result.completionTokens))
                 switch result.completionOutcome {
                 case .completed:
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens))
                 case let .incomplete(reason):
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, stopReason: reason))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, stopReason: reason))
                 }
                 continuation.finish()
             }
@@ -373,7 +335,7 @@ package class OpenAIProvider: AIProvider {
 
         let service = try getService()
         let request = try buildChatStreamRequest(parameters)
-        return try await chatCompletionStream(service: service, request: request)
+        return try await OpenAIChatTransport.stream(service: service, request: request)
     }
 
     /// The streaming chat request SwiftOpenAI would build for the service `getService()`
@@ -387,132 +349,6 @@ package class OpenAIProvider: AIProvider {
             version: (usesCustomBaseURL ? overrideVersion : nil) ?? "v1",
             includeUsage: usesCustomBaseURL ? includeUsageInStream : true
         )
-    }
-
-    /// Sends `request` on the service's shared session and bridges the SSE body.
-    ///
-    /// Same transport and HTTP-status handling as SwiftOpenAI `fetchStream`, but parsed
-    /// here so in-band errors (`event: error`, `{"error": …}`) fail the stream with the
-    /// upstream message, and so an end-of-file without a finish reason reports
-    /// count-only `ProviderStreamEndDiagnostics`.
-    private func chatCompletionStream(
-        service: OpenAIService,
-        request: URLRequest
-    ) async throws -> AsyncThrowingStream<RepoPromptDomainRuntime.AIStreamResult, Error> {
-        let startedAt = ContinuousClock.now
-        let session = service.session
-        let decoder = service.decoder
-        let (bytes, response) = try await session.bytes(for: request, delegate: session.delegate as? URLSessionTaskDelegate)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw APIError.requestFailed(description: "invalid response unable to get a valid HTTPURLResponse")
-        }
-        guard httpResponse.statusCode == 200 else {
-            var errorMessage = "status code \(httpResponse.statusCode)"
-            do {
-                let data = try await bytes.reduce(into: Data()) { $0.append($1) }
-                let error = try decoder.decode(OpenAIErrorResponse.self, from: data)
-                errorMessage += " \(error.error.message ?? "NO ERROR MESSAGE PROVIDED")"
-            } catch {
-                errorMessage = "status code \(httpResponse.statusCode)"
-            }
-            throw APIError.responseUnsuccessful(description: errorMessage, statusCode: httpResponse.statusCode)
-        }
-
-        return AsyncThrowingStream { continuation in
-            let bridgeTask = Task {
-                do {
-                    var promptTokens: Int? = nil
-                    var completionTokens: Int? = nil
-                    var observedCompletionOutcome: RepoPromptDomainRuntime.AIProviderCompletionOutcome?
-                    var diagnostics = ProviderStreamEndDiagnosticsRecorder(startedAt: startedAt)
-                    var events = ProviderSSEEventState()
-                    let byteCounter = ProviderStreamByteCounter()
-                    var sawDoneMarker = false
-
-                    for try await line in ProviderSSELines(base: bytes, counter: byteCounter) {
-                        // Check cancellation to exit promptly when consumer stops reading
-                        if Task.isCancelled { break }
-                        diagnostics.noteLine(line, isSSEField: ProviderSSELine.isField(line))
-
-                        if events.consumeNonDataLine(line) { continue }
-                        guard let payload = ProviderSSELine.value(of: "data", in: line) else { continue }
-                        let isErrorEvent = events.takeIsErrorEvent()
-                        if payload == "[DONE]" {
-                            // Terminal: a server may keep the connection open after it.
-                            diagnostics.noteDoneMarker()
-                            sawDoneMarker = true
-                            break
-                        }
-                        diagnostics.noteDataEvent()
-                        if let streamError = ProviderInBandStreamError.parse(payload: payload, isErrorEvent: isErrorEvent) {
-                            throw AIProviderError.invalidResponse(detail: "The provider reported a stream error: \(streamError.detail)")
-                        }
-
-                        let result = try Self.decodeChatChunk(payload, decoder: decoder)
-                        let isKeepalive = Self.isTransportActivityChunk(result)
-                        diagnostics.noteDecodedEvent(isKeepalive: isKeepalive)
-                        if isKeepalive {
-                            continuation.yield(
-                                RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.transportActivityType, text: nil)
-                            )
-                            continue
-                        }
-
-                        let choice = result.choices?.first
-                        let content = choice?.delta?.content ?? ""
-                        let reasoning = choice?.delta?.reasoningContent ?? ""
-                        let finishReason = choice?.finishReason
-
-                        // Extract token usage from the final response chunk if available
-                        if let usage = result.usage {
-                            promptTokens = usage.promptTokens
-                            completionTokens = usage.completionTokens
-                        }
-
-                        if !content.isEmpty || !reasoning.isEmpty {
-                            diagnostics.noteContent()
-                            continuation.yield(
-                                RepoPromptDomainRuntime.AIStreamResult(type: "content", text: content, reasoning: reasoning, promptTokens: promptTokens, completionTokens: completionTokens)
-                            )
-                        }
-                        if let completionOutcome = openAIChatCompletionOutcome(finishReason) {
-                            diagnostics.noteFinishReason()
-                            observedCompletionOutcome = completionOutcome
-                        }
-                    }
-                    if sawDoneMarker {
-                        bytes.task.cancel()
-                    }
-                    switch observedCompletionOutcome {
-                    case .completed:
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens))
-                    case let .incomplete(reason):
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, stopReason: reason))
-                    case nil:
-                        // No outcome is invented; callers keep their own completion policy.
-                        if !Task.isCancelled {
-                            continuation.yield(.streamEnd(diagnostics.diagnostics(byteCount: byteCounter.count)))
-                        }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            // Propagate cancellation when consumer stops reading the stream
-            continuation.onTermination = { _ in bridgeTask.cancel() }
-        }
-    }
-
-    /// Decodes one chunk with the error mapping SwiftOpenAI `fetchStream` uses.
-    private static func decodeChatChunk(_ payload: Substring, decoder: JSONDecoder) throws -> ChatCompletionChunkObject {
-        do {
-            return try decoder.decode(ChatCompletionChunkObject.self, from: Data(payload.utf8))
-        } catch let DecodingError.keyNotFound(key, context) {
-            throw APIError.dataCouldNotBeReadMissingData(
-                description: "Key '\(key.stringValue)' not found: \(context.debugDescription)codingPath: \(context.codingPath)"
-            )
-        }
     }
 
     /// Method to handle o1pro using the Responses API
@@ -552,16 +388,19 @@ package class OpenAIProvider: AIProvider {
 
             var promptTokens: Int? = nil
             var completionTokens: Int? = nil
+            var cacheReadTokens: Int? = nil
 
             if let usage = response.usage {
                 promptTokens = usage.inputTokens
                 completionTokens = usage.outputTokens
+                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
             }
 
             return RepoPromptDomainRuntime.AICompletionResult(
                 text: responseText,
                 promptTokens: promptTokens,
                 completionTokens: completionTokens,
+                cacheReadTokens: cacheReadTokens,
                 completionOutcome: completionOutcome
             )
 
@@ -666,6 +505,7 @@ package class OpenAIProvider: AIProvider {
         // Extract token usage if available
         let promptTokens = response.usage?.promptTokens
         let completionTokens = response.usage?.completionTokens
+        let cacheReadTokens = response.usage?.promptTokensDetails?.cachedTokens
 
         let choice = response.choices?.first
         let content = choice?.message?.content ?? ""
@@ -677,6 +517,7 @@ package class OpenAIProvider: AIProvider {
             text: content,
             promptTokens: promptTokens,
             completionTokens: completionTokens,
+            cacheReadTokens: cacheReadTokens,
             completionOutcome: completionOutcome
         )
     }
@@ -717,6 +558,7 @@ package class OpenAIProvider: AIProvider {
                 do {
                     var promptTokens: Int?
                     var completionTokens: Int?
+                    var cacheReadTokens: Int?
                     var observedCompletionOutcome: RepoPromptDomainRuntime.AIProviderCompletionOutcome?
                     var activityThrottle = ProviderTransportActivityThrottle()
 
@@ -754,11 +596,17 @@ package class OpenAIProvider: AIProvider {
                             if let usage = completed.response.usage {
                                 promptTokens = usage.inputTokens
                                 completionTokens = usage.outputTokens
+                                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
                             }
                         case let .responseFailed(failed):
                             let message = failed.response.error?.message ?? "Responses API returned a failure."
                             throw AIProviderError.invalidResponse(detail: message)
                         case let .responseIncomplete(incomplete):
+                            if let usage = incomplete.response.usage {
+                                promptTokens = usage.inputTokens
+                                completionTokens = usage.outputTokens
+                                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
+                            }
                             let reason = incomplete.response.incompleteDetails?.reason ?? "unknown"
                             observedCompletionOutcome = .incomplete(reason: reason)
                         case let .error(errorEvent):
@@ -781,6 +629,7 @@ package class OpenAIProvider: AIProvider {
                                 reasoning: nil,
                                 promptTokens: promptTokens,
                                 completionTokens: completionTokens,
+                                cacheReadTokens: cacheReadTokens,
                                 cost: nil
                             )
                         )
@@ -791,6 +640,7 @@ package class OpenAIProvider: AIProvider {
                                 text: nil,
                                 promptTokens: promptTokens,
                                 completionTokens: completionTokens,
+                                cacheReadTokens: cacheReadTokens,
                                 stopReason: reason
                             )
                         )
@@ -813,16 +663,8 @@ package class OpenAIProvider: AIProvider {
         maxTokens: Int?
     ) throws -> ModelResponseParameter {
         let (baseModel, reasoningEffort) = resolveBaseModelAndEffort(for: model)
-        var parameters = try ModelResponseParameter(
-            input: aiMessage.openAIResponsesInput(),
-            model: host.providerModel(for: baseModel)
-        )
+        var parameters = try responseParameters(for: aiMessage, baseModel: baseModel)
 
-        if !aiMessage.systemPrompt.isEmpty {
-            parameters.instructions = aiMessage.systemPrompt
-        }
-
-        // Don't pass max_output_tokens for Pro models — the API rejects it.
         if !shouldOmitMaxOutputTokens(for: model) {
             parameters.maxOutputTokens = maxTokens
         }
@@ -1087,6 +929,7 @@ extension OpenAIProvider: ResponsesJobProvider {
                                     reasoning: nil,
                                     promptTokens: response.usage?.inputTokens,
                                     completionTokens: response.usage?.outputTokens,
+                                    cacheReadTokens: response.usage?.inputTokensDetails?.cachedTokens,
                                     cost: nil,
                                     stopReason: didComplete ? nil : response.incompleteDetails?.reason ?? "unknown"
                                 )

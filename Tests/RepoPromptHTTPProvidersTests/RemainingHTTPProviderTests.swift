@@ -825,6 +825,245 @@ final class RemainingHTTPExecutionTests: XCTestCase {
         XCTAssertEqual(host.calls.count(where: { $0 == "configuration" }), 8)
     }
 
+    func testOpenRouterStreamKeepsUsageAfterFinishAndDoesNotCacheCurrentUser() async throws {
+        let host = RemainingHTTPTestHost()
+        host.name = "google/gemini-2.5-pro"
+        let stream = [
+            "event: message",
+            #"data: {"id":"chat-1","object":"chat.completion.chunk","created":1,"model":"fixture","choices":[{"index":0,"delta":{"content":"part"},"finish_reason":null}]}"#,
+            #"data: {"id":"chat-1","object":"chat.completion.chunk","created":1,"model":"fixture","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+            #"data: {"id":"chat-1","object":"chat.completion.chunk","created":1,"model":"fixture","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":3,"total_tokens":123,"cost":0.01,"prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":12}}}"#,
+            "data: [DONE]",
+            ""
+        ].joined(separator: "\n\n")
+        let fixture = RemainingWireFixture(aliasHost: "openrouter.ai") { _, _ in (200, stream) }
+        defer { fixture.dispose() }
+        let provider = OpenRouterProvider(apiKey: "fixture-key", host: host, sessionConfigurationFactory: { fixture.configuration() })
+        let message = AIMessage(
+            systemPrompt: "system",
+            metaPrompts: ["turn instructions"],
+            conversationMessages: [.init(role: .user, content: "question"), .init(role: .assistant, content: "prefill")],
+            temperature: nil,
+            promptSectionsOrder: [.metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+        var events: [AIStreamResult] = []
+        for try await event in try await provider.streamMessage(message, model: .openrouterGpt5, maxTokens: 64) {
+            events.append(event)
+        }
+        XCTAssertEqual(events.compactMap(\.text).joined(), "part")
+        let last = try XCTUnwrap(events.last)
+        XCTAssertEqual(last.type, AIStreamResult.incompleteType)
+        XCTAssertEqual(last.stopReason, "length")
+        XCTAssertEqual(last.promptTokens, 120)
+        XCTAssertEqual(last.completionTokens, 3)
+        XCTAssertEqual(last.cacheReadTokens, 80)
+        XCTAssertEqual(last.cacheCreationTokens, 12)
+        XCTAssertEqual(last.cost, 0.01)
+        let request = try XCTUnwrap(fixture.requests.first)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual((body["stream_options"] as? [String: Bool])?["include_usage"], true)
+        let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        let user = try XCTUnwrap(messages.first { $0["role"] as? String == "user" })
+        let parts = try XCTUnwrap(user["content"] as? [[String: Any]])
+        XCTAssertEqual(parts.compactMap { $0["text"] as? String }, ["turn instructions", "question"])
+        XCTAssertFalse(parts.contains { $0["cache_control"] != nil })
+    }
+
+    func testOpenRouterHTTPFailuresExcludeRequestMetadata() async throws {
+        let host = RemainingHTTPTestHost()
+        host.name = "anthropic/claude-sonnet-4.5"
+        let failure = #"{"error":{"message":"bad model","metadata":{"request":"hidden-body"}},"headers":{"Authorization":"hidden-header"}}"#
+        let fixture = RemainingWireFixture(aliasHost: "openrouter.ai") { _, _ in (400, failure) }
+        defer { fixture.dispose() }
+        let provider = OpenRouterProvider(apiKey: "fixture-key", host: host, sessionConfigurationFactory: { fixture.configuration() })
+        let message = AIMessage(systemPrompt: "system", userMessage: "question")
+        for streaming in [true, false] {
+            do {
+                if streaming {
+                    for try await _ in try await provider.streamMessage(message, model: .openrouterGpt5, maxTokens: 64) {}
+                } else {
+                    _ = try await provider.completeMessage(message, model: .openrouterGpt5, maxTokens: 64)
+                }
+                XCTFail("Expected the provider to reject the request")
+            } catch {
+                let description = String(describing: error)
+                XCTAssertTrue(description.contains("bad model"))
+                XCTAssertFalse(description.contains("hidden-body"))
+                XCTAssertFalse(description.contains("hidden-header"))
+            }
+        }
+    }
+
+    func testAzureChatCompletionAndNonstreamingAdapterRetainCacheReads() async throws {
+        let host = RemainingHTTPTestHost()
+        host.streaming = false
+        let body = #"{"id":"chat-cache","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"partial"},"finish_reason":"length"}],"usage":{"prompt_tokens":200,"completion_tokens":9,"total_tokens":209,"prompt_tokens_details":{"cached_tokens":140}}}"#
+        let fixture = RemainingWireFixture { _, _ in (200, body) }
+        defer { fixture.dispose() }
+        let provider = AzureOpenAIProvider(
+            configuration: .init(baseURL: fixture.url, apiKey: "fixture-key", apiVersion: "fixture"),
+            host: host, sessionConfigurationFactory: { fixture.configuration() }
+        )
+        let message = AIMessage(systemPrompt: "system", userMessage: "question")
+        let model = AIModel.azureCustom(name: "deployment")
+        let completion = try await provider.completeMessage(message, model: model, maxTokens: 64)
+        XCTAssertEqual(completion.cacheReadTokens, 140)
+        XCTAssertEqual(completion.promptTokens, 200)
+        var last: AIStreamResult?
+        for try await event in try await provider.streamMessage(message, model: model, maxTokens: 64) {
+            last = event
+        }
+        XCTAssertEqual(last?.cacheReadTokens, 140)
+        XCTAssertEqual(last?.promptTokens, 200)
+        XCTAssertEqual(last?.stopReason, "length")
+    }
+
+    func testOpenRouterPreservesContextAndImageWithoutUserHistory() throws {
+        let message = AIMessage(
+            systemPrompt: "system",
+            fileTree: "workspace/Sources",
+            conversationMessages: [.init(role: .assistant, content: "earlier")],
+            attachments: [.init(payload: .image(.png, Data([1, 2, 3])), fileName: "diagram.png", title: "Diagram")],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap],
+            disabledPromptSections: []
+        )
+        let body = try OpenRouterProvider.buildCacheableRequestBody(
+            for: message, modelName: "google/gemini-2.5-pro", maxTokens: 512, temperature: nil, stream: false
+        )
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let messages = try XCTUnwrap(object["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.compactMap { $0["role"] as? String }, ["system", "assistant", "user"])
+        let content = try XCTUnwrap(messages.last?["content"] as? [[String: Any]])
+        let text = content.compactMap { $0["text"] as? String }.joined()
+        XCTAssertTrue(text.contains("workspace/Sources"))
+        XCTAssertTrue(text.contains("Diagram"))
+        let images = content.compactMap { $0["image_url"] as? [String: Any] }
+        XCTAssertEqual(images.compactMap { $0["url"] as? String }, ["data:image/png;base64,AQID"])
+    }
+
+    func testOpenRouterEmitsExplicitCacheControlForAnthropicAndGeminiAndExtractsCachedTokens() async throws {
+        XCTAssertTrue(OpenRouterProvider.supportsExplicitCacheControl(modelName: "anthropic/claude-sonnet-4.5"))
+        XCTAssertTrue(OpenRouterProvider.supportsExplicitCacheControl(modelName: "google/gemini-2.5-pro"))
+        XCTAssertFalse(OpenRouterProvider.supportsExplicitCacheControl(modelName: "openai/gpt-5"))
+        XCTAssertFalse(OpenRouterProvider.supportsExplicitCacheControl(modelName: "deepseek/deepseek-r1"))
+        XCTAssertFalse(OpenRouterProvider.supportsExplicitCacheControl(modelName: "google/gemma-3-27b-it"))
+
+        let host = RemainingHTTPTestHost()
+        host.name = "anthropic/claude-sonnet-4.5"
+        let cachedChatJSON = #"{"id":"chat-cached","object":"chat.completion","created":1,"model":"anthropic/claude-sonnet-4.5","choices":[{"index":0,"message":{"role":"assistant","content":"cached-answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10000,"completion_tokens":40,"total_tokens":10040,"prompt_tokens_details":{"cached_tokens":8400,"cache_write_tokens":750},"cost":0.012}}"#
+        let fixture = RemainingWireFixture(aliasHost: "openrouter.ai") { _, _ in (200, cachedChatJSON) }
+        defer { fixture.dispose() }
+        let provider = OpenRouterProvider(apiKey: "fixture-key", host: host, sessionConfigurationFactory: { fixture.configuration() })
+
+        let message = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Plan mode instructions"],
+            fileTree: "Sources/\n  App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\nstruct App {}\n```"],
+            gitDiff: "diff --git a/App.swift b/App.swift\n+let x = 1",
+            conversationMessages: [
+                .init(role: .user, content: "First question"),
+                .init(role: .assistant, content: "First answer"),
+                .init(role: .user, content: "Follow-up question")
+            ],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .gitDiff, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+
+        let result = try await provider.completeMessage(message, model: .openrouterGpt5, maxTokens: 512)
+        XCTAssertEqual(result.text, "cached-answer")
+        XCTAssertEqual(result.promptTokens, 10000)
+        XCTAssertEqual(result.completionTokens, 40)
+        XCTAssertEqual(result.cacheReadTokens, 8400)
+        XCTAssertEqual(result.cacheCreationTokens, 750)
+        XCTAssertEqual(result.completionOutcome, .completed)
+
+        let request = try XCTUnwrap(fixture.requests.first)
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        let wireMessages = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        XCTAssertEqual(wireMessages.count, 4) // system + 3 conversation turns
+
+        let systemParts = try XCTUnwrap(wireMessages[0]["content"] as? [[String: Any]])
+        XCTAssertEqual((systemParts[0]["cache_control"] as? [String: String])?["type"], "ephemeral")
+
+        let firstUserParts = try XCTUnwrap(wireMessages[1]["content"] as? [[String: Any]])
+        XCTAssertTrue((firstUserParts[0]["text"] as? String)?.contains("<file_tree>") == true)
+        XCTAssertEqual((firstUserParts[0]["cache_control"] as? [String: String])?["type"], "ephemeral")
+        XCTAssertTrue((firstUserParts[1]["text"] as? String)?.contains("<git_diff>") == true)
+        XCTAssertEqual((firstUserParts[1]["cache_control"] as? [String: String])?["type"], "ephemeral")
+        XCTAssertEqual(firstUserParts.last?["text"] as? String, "First question")
+        XCTAssertFalse(firstUserParts.compactMap { $0["text"] as? String }.joined().contains("Plan mode instructions"))
+        let lastUserParts = try XCTUnwrap(wireMessages.last?["content"] as? [[String: Any]])
+        XCTAssertTrue((lastUserParts.first?["text"] as? String)?.contains("Plan mode instructions") == true)
+        XCTAssertEqual(lastUserParts.last?["text"] as? String, "Follow-up question")
+        XCTAssertFalse(lastUserParts.contains { $0["cache_control"] != nil })
+
+        let allCacheControls = wireMessages.flatMap { msg -> [[String: Any]] in
+            (msg["content"] as? [[String: Any]] ?? []).filter { $0["cache_control"] != nil }
+        }
+        XCTAssertEqual(allCacheControls.count, 4)
+        XCTAssertLessThanOrEqual(allCacheControls.count, 4)
+    }
+
+    func testAnthropicStreamAndCompleteReportCacheReadAndCreationTokensAndTotalPromptTokens() async throws {
+        let host = RemainingHTTPTestHost()
+        host.name = "claude-sonnet-4"
+        let nonStreamJSON = #"{"id":"msg-cache","type":"message","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":8000,"output_tokens":30}}"#
+        let streamSSE = [
+            "event: message_start",
+            #"data: {"type":"message_start","message":{"id":"msg-s1","type":"message","role":"assistant","model":"claude-sonnet-4","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":120,"cache_creation_input_tokens":500,"cache_read_input_tokens":9400,"output_tokens":1}}}"#,
+            "",
+            "event: content_block_delta",
+            #"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cached-reply"}}"#,
+            "",
+            "event: message_delta",
+            #"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}"#,
+            "",
+            "event: message_stop",
+            #"data: {"type":"message_stop"}"#,
+            "",
+            ""
+        ].joined(separator: "\n")
+
+        let fixture = RemainingWireFixture(aliasHost: "api.anthropic.com") { index, _ in
+            index == 1 ? (200, streamSSE) : (200, nonStreamJSON)
+        }
+        defer { fixture.dispose() }
+        let adapter = SwiftAnthropic.URLSessionHTTPClientAdapter(urlSession: URLSession(configuration: fixture.configuration()))
+        let provider = AnthropicProvider(apiKey: "fixture-key", host: host, httpClient: adapter)
+        let message = AIMessage(systemPrompt: "system", userMessage: "question")
+
+        let completion = try await provider.completeMessage(message, model: .claude4Sonnet)
+        XCTAssertEqual(completion.promptTokens, 8300)
+        XCTAssertEqual(completion.cacheReadTokens, 8000)
+        XCTAssertEqual(completion.cacheCreationTokens, 200)
+        XCTAssertEqual(completion.completionTokens, 30)
+
+        var events: [AIStreamResult] = []
+        for try await event in try await provider.streamMessage(message, model: .claude4Sonnet) {
+            events.append(event)
+        }
+        let terminal = try XCTUnwrap(events.last)
+        XCTAssertEqual(terminal.type, "message_stop")
+        XCTAssertEqual(terminal.promptTokens, 10020)
+        XCTAssertEqual(terminal.contextUsedTokens, 10020)
+        XCTAssertEqual(terminal.cacheReadTokens, 9400)
+        XCTAssertEqual(terminal.cacheCreationTokens, 500)
+        XCTAssertEqual(terminal.completionTokens, 42)
+
+        host.streaming = false
+        var fallback: AIStreamResult?
+        for try await event in try await provider.streamMessage(message, model: .claude4Sonnet) {
+            fallback = event
+        }
+        XCTAssertEqual(fallback?.contextUsedTokens, completion.promptTokens)
+        XCTAssertEqual(fallback?.cacheReadTokens, completion.cacheReadTokens)
+        XCTAssertEqual(fallback?.cacheCreationTokens, completion.cacheCreationTokens)
+    }
+
     func testCustomRetryReadsCurrentPolicyInsideEachAttemptWithoutWallClockSleep() async throws {
         let host = RemainingHTTPTestHost()
         host.name = "before-retry"
@@ -934,6 +1173,7 @@ private enum RemainingHTTPFailure: Error { case denied, unexpectedRequest }
 
 private final class RemainingHTTPTestHost: AnthropicHTTPHost, OpenRouterHTTPHost, CustomOpenAIHTTPHost, AzureOpenAIHTTPHost {
     var name = "fixture-model"
+    var streaming = true
     var temperature = 0.4
     var denies = false
     private let lock = NSLock()
@@ -954,7 +1194,7 @@ private final class RemainingHTTPTestHost: AnthropicHTTPHost, OpenRouterHTTPHost
 
     func canStream(for _: AIModel) -> Bool {
         record("canStream")
-        return true
+        return streaming
     }
 
     func modelName(for _: AIModel) -> String {

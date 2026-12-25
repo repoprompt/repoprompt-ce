@@ -280,6 +280,7 @@ extension AzureOpenAIProvider: ResponsesJobProvider {
                                     reasoning: nil,
                                     promptTokens: response.usage?.inputTokens,
                                     completionTokens: response.usage?.outputTokens,
+                                    cacheReadTokens: response.usage?.inputTokensDetails?.cachedTokens,
                                     cost: nil,
                                     stopReason: didComplete ? nil : response.incompleteDetails?.reason ?? "unknown"
                                 )
@@ -691,6 +692,7 @@ package final class AzureOpenAIProvider: AIProvider {
                 do {
                     var promptTokens: Int?
                     var completionTokens: Int?
+                    var cacheReadTokens: Int?
                     var observedCompletionOutcome: AIProviderCompletionOutcome?
 
                     for try await event in stream {
@@ -709,11 +711,17 @@ package final class AzureOpenAIProvider: AIProvider {
                             if let usage = completed.response.usage {
                                 promptTokens = usage.inputTokens
                                 completionTokens = usage.outputTokens
+                                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
                             }
                         case let .responseFailed(failed):
                             let message = failed.response.error?.message ?? "Responses API returned a failure."
                             throw AIProviderError.invalidResponse(detail: message)
                         case let .responseIncomplete(incomplete):
+                            if let usage = incomplete.response.usage {
+                                promptTokens = usage.inputTokens
+                                completionTokens = usage.outputTokens
+                                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
+                            }
                             let reason = incomplete.response.incompleteDetails?.reason ?? "unknown"
                             observedCompletionOutcome = .incomplete(reason: reason)
                         case let .error(errorEvent):
@@ -725,9 +733,9 @@ package final class AzureOpenAIProvider: AIProvider {
 
                     switch observedCompletionOutcome {
                     case .completed:
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens))
+                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens))
                     case let .incomplete(reason):
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, stopReason: reason))
+                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens, stopReason: reason))
                     case nil:
                         break
                     }
@@ -794,9 +802,9 @@ package final class AzureOpenAIProvider: AIProvider {
                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: result.text, reasoning: nil, promptTokens: nil, completionTokens: nil))
                 switch result.completionOutcome {
                 case .completed:
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens))
                 case let .incomplete(reason):
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, stopReason: reason))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, stopReason: reason))
                 }
                 continuation.finish()
             }
@@ -817,14 +825,18 @@ package final class AzureOpenAIProvider: AIProvider {
                 do {
                     var promptTokens: Int?
                     var completionTokens: Int?
+                    var cacheReadTokens: Int?
                     var observedCompletionOutcome: AIProviderCompletionOutcome?
 
                     for try await chunk in stream {
                         if Task.isCancelled { break }
 
                         if let usage = chunk.usage {
-                            promptTokens = usage.promptTokens
-                            completionTokens = usage.completionTokens
+                            promptTokens = usage.promptTokens ?? promptTokens
+                            completionTokens = usage.completionTokens ?? completionTokens
+                            if let cached = usage.promptTokensDetails?.cachedTokens {
+                                cacheReadTokens = cached
+                            }
                         }
 
                         let choice = chunk.choices?.first
@@ -839,7 +851,8 @@ package final class AzureOpenAIProvider: AIProvider {
                                     text: content.isEmpty ? nil : content,
                                     reasoning: reasoning.isEmpty ? nil : reasoning,
                                     promptTokens: promptTokens,
-                                    completionTokens: completionTokens
+                                    completionTokens: completionTokens,
+                                    cacheReadTokens: cacheReadTokens
                                 )
                             )
                         }
@@ -850,9 +863,9 @@ package final class AzureOpenAIProvider: AIProvider {
 
                     switch observedCompletionOutcome {
                     case .completed:
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens))
+                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens))
                     case let .incomplete(reason):
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, stopReason: reason))
+                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens, stopReason: reason))
                     case nil:
                         break
                     }
@@ -901,6 +914,7 @@ package final class AzureOpenAIProvider: AIProvider {
                     text: text,
                     promptTokens: promptTokens,
                     completionTokens: completionTokens,
+                    cacheReadTokens: response.usage?.inputTokensDetails?.cachedTokens,
                     completionOutcome: completionOutcome
                 )
             } catch let error as APIError {
@@ -930,6 +944,7 @@ package final class AzureOpenAIProvider: AIProvider {
             text: text,
             promptTokens: response.usage?.promptTokens,
             completionTokens: response.usage?.completionTokens,
+            cacheReadTokens: response.usage?.promptTokensDetails?.cachedTokens,
             completionOutcome: completionOutcome
         )
     }

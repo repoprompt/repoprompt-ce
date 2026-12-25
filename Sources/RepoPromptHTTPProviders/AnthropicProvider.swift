@@ -136,6 +136,35 @@ package class AnthropicProvider: AIProvider {
         ])
     }
 
+    /// Anthropic reports uncached input, cache creation and cache reads separately.
+    /// A delta can contain only output usage, so preserve each previously reported field.
+    private struct MessageUsage {
+        private var uncachedInput: Int?
+        private(set) var cacheCreation: Int?
+        private(set) var cacheRead: Int?
+        private(set) var completion: Int?
+
+        var prompt: Int? {
+            guard uncachedInput != nil || cacheCreation != nil || cacheRead != nil else { return nil }
+            let partial = (uncachedInput ?? 0).addingReportingOverflow(cacheCreation ?? 0)
+            let total = partial.partialValue.addingReportingOverflow(cacheRead ?? 0)
+            return partial.overflow || total.overflow ? nil : total.partialValue
+        }
+
+        mutating func update(_ usage: MessageResponse.Usage?) {
+            guard let usage else { return }
+            if let input = usage.inputTokens, input >= 0 { uncachedInput = input }
+            if let created = usage.cacheCreationInputTokens, created >= 0 { cacheCreation = created }
+            if let read = usage.cacheReadInputTokens, read >= 0 { cacheRead = read }
+            let thinking = usage.thinkingTokens ?? 0
+            let output = usage.outputTokens.addingReportingOverflow(thinking)
+            guard usage.outputTokens >= 0, thinking >= 0, !output.overflow else { return }
+            if output.partialValue > 0 || completion == nil {
+                completion = output.partialValue
+            }
+        }
+    }
+
     package func streamMessage(_ aiMessage: RepoPromptDomainRuntime.AIMessage, model: AIModel, maxTokens: Int? = nil) async throws -> AsyncThrowingStream<RepoPromptDomainRuntime.AIStreamResult, Error> {
         // Check if streaming is enabled for the model
         if !host.canStream(for: model) {
@@ -144,9 +173,9 @@ package class AnthropicProvider: AIProvider {
                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: result.text, reasoning: nil, promptTokens: nil, completionTokens: nil))
                 switch result.completionOutcome {
                 case .completed:
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, cacheCreationTokens: result.cacheCreationTokens, contextUsedTokens: result.promptTokens))
                 case let .incomplete(reason):
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, stopReason: reason))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, cacheCreationTokens: result.cacheCreationTokens, stopReason: reason, contextUsedTokens: result.promptTokens))
                 }
                 continuation.finish()
             }
@@ -221,22 +250,24 @@ package class AnthropicProvider: AIProvider {
         let stream = try await service.streamMessage(parameters)
 
         return AsyncThrowingStream { continuation in
-            Task {
+            let task = Task {
                 do {
                     // Track current thinking content
                     var currentThinking = ""
-                    // Track token counts
-                    var promptTokens: Int? = nil
-                    var completionTokens: Int? = nil
+                    var usage = MessageUsage()
                     var observedStopReason: String?
                     var didObserveMessageStop = false
 
                     for try await result in stream {
+                        try Task.checkCancellation()
                         var reasoning: String? = nil
                         var shouldYieldEvent = true
 
                         // Handle different stream events
                         switch result.streamEvent {
+                        case .messageStart:
+                            usage.update(result.message?.usage)
+
                         case .contentBlockStart:
                             // Check if this is a thinking block starting
                             if let contentBlock = result.contentBlock, contentBlock.type == "thinking" {
@@ -267,22 +298,12 @@ package class AnthropicProvider: AIProvider {
                             {
                                 observedStopReason = stopReason
                             }
-                            if let usage = result.usage {
-                                promptTokens = usage.inputTokens
-                                completionTokens = usage.outputTokens + (usage.thinkingTokens ?? 0)
-                            }
+                            usage.update(result.usage)
 
                         case .messageStop:
                             didObserveMessageStop = true
                             shouldYieldEvent = false
-                            // Extract token usage from the end of stream
-                            if let usage = result.usage {
-                                promptTokens = usage.inputTokens
-                                // Combine outputTokens and thinkingTokens for completion tokens
-                                let outputTokens = usage.outputTokens
-                                let thinkingTokens = usage.thinkingTokens ?? 0
-                                completionTokens = outputTokens + thinkingTokens
-                            }
+                            usage.update(result.usage)
 
                         default:
                             break
@@ -293,8 +314,11 @@ package class AnthropicProvider: AIProvider {
                             type: result.type,
                             text: result.contentBlock?.text ?? result.delta?.text,
                             reasoning: reasoning,
-                            promptTokens: promptTokens,
-                            completionTokens: completionTokens
+                            promptTokens: usage.prompt,
+                            completionTokens: usage.completion,
+                            cacheReadTokens: usage.cacheRead,
+                            cacheCreationTokens: usage.cacheCreation,
+                            contextUsedTokens: usage.prompt
                         )
 
                         if shouldYieldEvent {
@@ -311,9 +335,12 @@ package class AnthropicProvider: AIProvider {
                             type: type,
                             text: nil,
                             reasoning: nil,
-                            promptTokens: promptTokens,
-                            completionTokens: completionTokens,
-                            stopReason: stopReason
+                            promptTokens: usage.prompt,
+                            completionTokens: usage.completion,
+                            cacheReadTokens: usage.cacheRead,
+                            cacheCreationTokens: usage.cacheCreation,
+                            stopReason: stopReason,
+                            contextUsedTokens: usage.prompt
                         ))
                     }
 
@@ -322,6 +349,7 @@ package class AnthropicProvider: AIProvider {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
@@ -421,12 +449,8 @@ package class AnthropicProvider: AIProvider {
             }
         }.joined()
 
-        // Extract token counts from the response
-        let promptTokens = response.usage.inputTokens
-        // Combine outputTokens and thinkingTokens for completion tokens
-        let outputTokens = response.usage.outputTokens
-        let thinkingTokens = response.usage.thinkingTokens ?? 0
-        let completionTokens = outputTokens + thinkingTokens
+        var usage = MessageUsage()
+        usage.update(response.usage)
 
         let stopReason = response.stopReason ?? "missing_stop_reason"
         let completionOutcome: AIProviderCompletionOutcome = Self.isSuccessfulCompletionStopReason(stopReason)
@@ -435,8 +459,10 @@ package class AnthropicProvider: AIProvider {
 
         return RepoPromptDomainRuntime.AICompletionResult(
             text: text,
-            promptTokens: promptTokens,
-            completionTokens: completionTokens,
+            promptTokens: usage.prompt,
+            completionTokens: usage.completion,
+            cacheReadTokens: usage.cacheRead,
+            cacheCreationTokens: usage.cacheCreation,
             completionOutcome: completionOutcome
         )
     }

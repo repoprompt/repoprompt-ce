@@ -13,7 +13,33 @@ import SwiftAnthropic
 import SwiftOpenAI
 import XCTest
 
+private final class PartialUsageProvider: BlankProvider {
+    override func streamMessage(_: AIMessage, model _: AIModel, maxTokens _: Int?) -> AsyncThrowingStream<AIStreamResult, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.yield(AIStreamResult(type: "content", text: "ok", promptTokens: 10020, completionTokens: 1, cacheReadTokens: 9400))
+            continuation.yield(AIStreamResult(type: "usage", text: nil, cacheCreationTokens: 500, cost: 0.02))
+            continuation.yield(AIStreamResult(type: "message_stop", text: nil, completionTokens: 42))
+            continuation.finish()
+        }
+    }
+}
+
 final class OracleTransportActivityPropagationTests: XCTestCase {
+    @MainActor
+    func testFinalUsageMergesPartialCountersAcrossBufferedContentAndUsageOnlyEvents() async throws {
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let service = AIQueriesService(keyManager: keys, createProvider: { _ in PartialUsageProvider() })
+        let request = try await service.sendPrompt(AIMessage(systemPrompt: "system", userMessage: "question"), model: .claude4Sonnet)
+        var events: [ChatStreamOutput] = []
+        for try await event in request.stream {
+            events.append(event)
+        }
+        XCTAssertEqual(events.map(\.text).joined(), "ok")
+        let final = try XCTUnwrap(events.last)
+        XCTAssertTrue(final.isFinal)
+        XCTAssertEqual(final.tokens, ChatTokenInfo(promptTokens: 10020, completionTokens: 42, cacheReadTokens: 9400, cacheCreationTokens: 500, cost: 0.02))
+    }
+
     func testCodexExactUsageAggregationAndAttribution() async throws {
         typealias Event = CodexNativeSessionController.Event
         func usage(_ id: String?, _ input: Int?, _ output: Int = 0, thread: String = "matrix", turn: String = "matrix") -> Event {

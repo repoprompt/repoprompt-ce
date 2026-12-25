@@ -142,10 +142,7 @@ final class OracleHeadlessRuntime {
                             accumulatedReasoning += reasoning
                             accumulatedReasoning = ReasoningTextFormatter.normalize(accumulatedReasoning)
                         }
-                        if chunk.tokens.promptTokens != nil ||
-                            chunk.tokens.completionTokens != nil ||
-                            chunk.tokens.cost != nil
-                        {
+                        if chunk.tokens.hasUsage {
                             tokens = chunk.tokens
                         }
                         if let handle = chunk.cleanupHandle {

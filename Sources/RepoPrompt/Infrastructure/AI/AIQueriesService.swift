@@ -17,11 +17,6 @@ struct PartialBuffer {
     var reasoningChunks: [String] = [] // NEW: Buffer for reasoning text
     var reasoningCharCount: Int = 0 // NEW: Count of reasoning characters
     var lastFlushTime: Date = .init()
-
-    // Token & cost tracking
-    var promptTokens: Int?
-    var completionTokens: Int?
-    var cost: Double? // NEW: track cost
 }
 
 enum ReasoningTextFormatter {
@@ -101,17 +96,14 @@ actor TaskManager {
         await tasks[id]?.value
     }
 
-    /// Accumulates text / reasoning / token counts in the partial buffer.
+    /// Accumulates text and reasoning in the partial buffer.
     /// Returns `true` if either buffer exceeds the threshold or the time-limit.
     func bufferChunk(
         _ text: String,
         for id: UUID,
         chunkSizeThreshold: Int,
         timeThreshold: TimeInterval,
-        isReasoning: Bool = false,
-        promptTokens: Int? = nil,
-        completionTokens: Int? = nil,
-        cost: Double? = nil // NEW parameter
+        isReasoning: Bool = false
     ) -> Bool {
         guard var buffer = partialBuffers[id] else { return false }
 
@@ -122,11 +114,6 @@ actor TaskManager {
             buffer.chunks.append(text)
             buffer.charCount += text.count
         }
-
-        // Keep the latest non-nil token counts and cost
-        if let p = promptTokens { buffer.promptTokens = p }
-        if let c = completionTokens { buffer.completionTokens = c }
-        if let costValue = cost { buffer.cost = costValue } // NEW
 
         let now = Date()
         let elapsed = now.timeIntervalSince(buffer.lastFlushTime)
@@ -139,38 +126,13 @@ actor TaskManager {
         return shouldYield
     }
 
-    /// Flushes the accumulated chunks and any stored token counts.
-    /// Returns `(text, reasoning, tokenInfo, didReset)`.
-    func flushBuffer(for id: UUID) -> (String, String?, ChatTokenInfo?, Bool) {
-        guard var buffer = partialBuffers[id] else {
-            return ("", nil, nil, false)
-        }
+    func flushBuffer(for id: UUID) -> (text: String, reasoning: String?) {
+        guard let buffer = partialBuffers[id] else { return ("", nil) }
         let combinedText = buffer.chunks.joined()
         let combinedReasoning = buffer.reasoningChunks.joined()
 
-        // Include cost in token info if available
-        let hasTokenInfo = buffer.promptTokens != nil || buffer.completionTokens != nil || buffer.cost != nil
-        let tokenInfo: ChatTokenInfo? = hasTokenInfo
-            ? ChatTokenInfo(
-                promptTokens: buffer.promptTokens,
-                completionTokens: buffer.completionTokens,
-                cost: buffer.cost // NEW
-            )
-            : nil
-
-        // Reset buffer
-        buffer.chunks.removeAll()
-        buffer.charCount = 0
-        buffer.reasoningChunks.removeAll()
-        buffer.reasoningCharCount = 0
-        buffer.promptTokens = nil
-        buffer.completionTokens = nil
-        buffer.cost = nil // NEW reset cost
-        buffer.lastFlushTime = Date()
-
-        partialBuffers[id] = buffer
-        let didReset = !(combinedText.isEmpty && combinedReasoning.isEmpty && tokenInfo == nil)
-        return (combinedText, combinedReasoning.isEmpty ? nil : combinedReasoning, tokenInfo, didReset)
+        partialBuffers[id] = PartialBuffer()
+        return (combinedText, combinedReasoning.isEmpty ? nil : combinedReasoning)
     }
 
     // MARK: - Cancellation
@@ -384,7 +346,7 @@ public class AIQueriesService {
 
                     var wasCancelled = false
                     var sawMessageStop = false
-                    var lastTokenInfo: ChatTokenInfo?
+                    var usage = ChatTokenInfo()
                     var cleanupHandle: ProviderConversationCleanupHandle?
                     let shouldEagerlyFlushReasoning = Self.shouldEagerlyFlushReasoningSummaries(for: model)
 
@@ -412,10 +374,7 @@ public class AIQueriesService {
                                 for: taskId,
                                 chunkSizeThreshold: self.chunkSizeThreshold,
                                 timeThreshold: self.timeThreshold,
-                                isReasoning: false,
-                                promptTokens: result.promptTokens,
-                                completionTokens: result.completionTokens,
-                                cost: result.cost
+                                isReasoning: false
                             )
                             shouldYield = shouldYield || yieldText
                         }
@@ -426,10 +385,7 @@ public class AIQueriesService {
                                 for: taskId,
                                 chunkSizeThreshold: self.chunkSizeThreshold,
                                 timeThreshold: self.timeThreshold,
-                                isReasoning: true,
-                                promptTokens: result.promptTokens,
-                                completionTokens: result.completionTokens,
-                                cost: result.cost
+                                isReasoning: true
                             )
                             shouldYield = shouldYield || yieldReasoning
                             if shouldEagerlyFlushReasoning, Self.isLikelyReasoningSummaryChunk(reasoning) {
@@ -441,31 +397,22 @@ public class AIQueriesService {
                             cleanupHandle = resultCleanupHandle
                         }
 
-                        // Track last known token info for final flush
-                        let chunkTokenInfo = ChatTokenInfo(
-                            promptTokens: result.promptTokens,
-                            completionTokens: result.completionTokens,
-                            cost: result.cost
-                        )
-                        if result.promptTokens != nil || result.completionTokens != nil || result.cost != nil {
-                            lastTokenInfo = chunkTokenInfo
-                        }
+                        // Usage events can precede or follow content, and a terminal
+                        // event may only report the final output count.
+                        usage = usage.updating(with: result)
 
                         let terminalOutcome = try Self.terminalOutcome(for: result)
 
                         // Flush when the provider reports a terminal outcome or buffers are ready.
                         if terminalOutcome != nil || shouldYield {
-                            let (combinedText, combinedReasoning, bufferedTokenInfo, _) = await self.taskManager.flushBuffer(for: taskId)
+                            let (combinedText, combinedReasoning) = await self.taskManager.flushBuffer(for: taskId)
                             if terminalOutcome == .completed { sawMessageStop = true }
-
-                            // Prefer buffered counts; fall back to this chunk's counts
-                            let tokenInfo = bufferedTokenInfo ?? chunkTokenInfo
 
                             continuation.yield(
                                 ChatStreamOutput(
                                     text: combinedText,
                                     reasoning: combinedReasoning.map(ReasoningTextFormatter.normalize),
-                                    tokens: tokenInfo,
+                                    tokens: usage,
                                     terminalOutcome: terminalOutcome,
                                     cleanupHandle: cleanupHandle
                                 )
@@ -483,14 +430,13 @@ public class AIQueriesService {
                         continuation.finish(throwing: CancellationError())
                     } else if !sawMessageStop {
                         // Stream ended without message_stop - flush remaining content as non-final
-                        let (combinedText, combinedReasoning, bufferedTokenInfo, didHaveContent) = await self.taskManager.flushBuffer(for: taskId)
-                        if didHaveContent {
-                            let tokenInfo = bufferedTokenInfo ?? lastTokenInfo ?? ChatTokenInfo()
+                        let (combinedText, combinedReasoning) = await self.taskManager.flushBuffer(for: taskId)
+                        if !combinedText.isEmpty || combinedReasoning != nil {
                             continuation.yield(
                                 ChatStreamOutput(
                                     text: combinedText,
                                     reasoning: combinedReasoning.map(ReasoningTextFormatter.normalize),
-                                    tokens: tokenInfo,
+                                    tokens: usage,
                                     cleanupHandle: cleanupHandle
                                 )
                             )

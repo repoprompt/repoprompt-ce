@@ -5,11 +5,18 @@ import RepoPromptDomainRuntime
 import SwiftOpenAI
 
 package class OpenRouterProvider: AIProvider {
+    private static let endpointURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
+
+    private struct CachedTransport {
+        let headers: [String: String]
+        let service: OpenAIService
+    }
+
     private let cachedApiKey: String
     private let host: any OpenRouterHTTPHost
     private let sessionConfigurationFactory: (() -> URLSessionConfiguration)?
     private let serviceLock = NSLock()
-    private var cachedService: (headers: [String: String], service: OpenAIService)?
+    private var cachedTransport: CachedTransport?
 
     package init(apiKey: String, host: any OpenRouterHTTPHost, sessionConfigurationFactory: (() -> URLSessionConfiguration)? = nil) {
         cachedApiKey = apiKey
@@ -17,11 +24,19 @@ package class OpenRouterProvider: AIProvider {
         self.sessionConfigurationFactory = sessionConfigurationFactory
     }
 
+    /// OpenRouter forwards explicit `cache_control: { "type": "ephemeral" }` multipart blocks
+    /// to Anthropic Claude and Google Gemini backends; other routed backends (OpenAI, DeepSeek,
+    /// etc.) rely on automatic prefix caching and may reject unknown `cache_control` fields.
+    package static func supportsExplicitCacheControl(modelName: String) -> Bool {
+        let normalized = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.hasPrefix("anthropic/claude-") || normalized.hasPrefix("google/gemini-")
+    }
+
     private func getConfiguration() -> OpenRouterConfiguration {
         host.configuration()
     }
 
-    private func getService() -> OpenAIService {
+    private func getTransport() -> CachedTransport {
         let config = getConfiguration()
 
         // Merge default headers with custom headers
@@ -40,7 +55,7 @@ package class OpenRouterProvider: AIProvider {
         // Headers are request-time policy. Reuse the connection pool only while they match;
         // changing custom headers must not keep sending stale credentials or routing policy.
         return serviceLock.withLock {
-            if let cachedService, cachedService.headers == headers { return cachedService.service }
+            if let cachedTransport, cachedTransport.headers == headers { return cachedTransport }
             let configuration = sessionConfigurationFactory?() ?? URLSessionConfiguration.default
             configuration.timeoutIntervalForRequest = 21600 // 6 hours
             configuration.timeoutIntervalForResource = 21600 // 6 hours
@@ -53,8 +68,9 @@ package class OpenRouterProvider: AIProvider {
                 extraHeaders: headers,
                 debugEnabled: false
             )
-            cachedService = (headers, service)
-            return service
+            let transport = CachedTransport(headers: headers, service: service)
+            cachedTransport = transport
+            return transport
         }
     }
 
@@ -66,60 +82,73 @@ package class OpenRouterProvider: AIProvider {
                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: result.text, reasoning: nil, promptTokens: nil, completionTokens: nil))
                 switch result.completionOutcome {
                 case .completed:
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cost: result.cost))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, cacheCreationTokens: result.cacheCreationTokens, cost: result.cost))
                 case let .incomplete(reason):
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cost: result.cost, stopReason: reason))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, cacheCreationTokens: result.cacheCreationTokens, cost: result.cost, stopReason: reason))
                 }
                 continuation.finish()
             }
         }
 
-        let messages = try aiMessage.openAIChatMessages(embedSystemPrompt: false)
+        let resolvedModelName = host.modelName(for: model)
         let config = getConfiguration()
-
-        // Use configuration values only if useCustomSettings is true
         let effectiveMaxTokens = config.useCustomSettings ? (maxTokens ?? config.baseConfig.maxTokens) : 8192
-
-        // Honour global & per-model overrides
         let effectiveTemperature = host.effectiveTemperature(for: aiMessage, model: model)
 
+        if Self.supportsExplicitCacheControl(modelName: resolvedModelName),
+           Self.hasCacheableContent(in: aiMessage)
+        {
+            let body = try Self.buildCacheableRequestBody(
+                for: aiMessage,
+                modelName: resolvedModelName,
+                maxTokens: effectiveMaxTokens,
+                temperature: effectiveTemperature,
+                stream: true
+            )
+            let transport = getTransport()
+            let request = makeExplicitCacheRequest(body: body, headers: transport.headers)
+            return try await OpenAIChatTransport.stream(service: transport.service, request: request)
+        }
+
+        let messages = try aiMessage.openAIChatMessages(embedSystemPrompt: false)
         let parameters = ChatCompletionParameters(
             messages: messages,
-            model: .custom(host.modelName(for: model)),
+            model: .custom(resolvedModelName),
             maxTokens: effectiveMaxTokens,
             temperature: effectiveTemperature
         )
 
-        let service = getService()
-        let stream = try await service.startStreamedChat(parameters: parameters)
+        let transport = getTransport()
+        let stream = try await transport.service.startStreamedChat(parameters: parameters)
 
-        print("Model: \(host.modelName(for: model))")
+        print("Model: \(resolvedModelName)")
 
         return AsyncThrowingStream { continuation in
-            Task {
+            let task = Task {
                 do {
                     var promptTokens: Int? = nil
                     var completionTokens: Int? = nil
+                    var cacheReadTokens: Int? = nil
                     var cost: Double? = nil
                     var observedCompletionOutcome: AIProviderCompletionOutcome?
 
                     for try await chunk in stream {
-                        // Use optional chaining to unwrap the optional 'choices'
                         let choice = chunk.choices?.first
                         let content = choice?.delta?.content
                         let reasoning = choice?.delta?.reasoningContent
                         let finishReason = choice?.finishReason
 
-                        // Extract token usage from the final response chunk if available
                         if let usage = chunk.usage {
-                            promptTokens = usage.promptTokens
-                            completionTokens = usage.completionTokens
-                            cost = usage.cost
+                            promptTokens = usage.promptTokens ?? promptTokens
+                            completionTokens = usage.completionTokens ?? completionTokens
+                            if let cached = usage.promptTokensDetails?.cachedTokens {
+                                cacheReadTokens = cached
+                            }
+                            cost = usage.cost ?? cost
                         }
 
-                        // Only yield if there's something
                         if let c = content, !c.isEmpty {
-                            continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: c, reasoning: reasoning, promptTokens: promptTokens, completionTokens: completionTokens, cost: cost))
+                            continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: c, reasoning: reasoning, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens, cost: cost))
                         } else if let r = reasoning, !r.isEmpty {
                             continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: nil, reasoning: r))
                         }
@@ -130,9 +159,9 @@ package class OpenRouterProvider: AIProvider {
 
                     switch observedCompletionOutcome {
                     case .completed:
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens, cost: cost))
+                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens, cost: cost))
                     case let .incomplete(reason):
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, cost: cost, stopReason: reason))
+                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, cacheReadTokens: cacheReadTokens, cost: cost, stopReason: reason))
                     case nil:
                         break
                     }
@@ -141,32 +170,54 @@ package class OpenRouterProvider: AIProvider {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
     package func completeMessage(_ aiMessage: RepoPromptDomainRuntime.AIMessage, model: AIModel, maxTokens: Int?) async throws -> RepoPromptDomainRuntime.AICompletionResult {
-        let messages = try aiMessage.openAIChatMessages(embedSystemPrompt: false)
+        let resolvedModelName = host.modelName(for: model)
         let config = getConfiguration()
-
-        // Use configuration values only if useCustomSettings is true
         let effectiveMaxTokens = config.useCustomSettings ? (maxTokens ?? config.baseConfig.maxTokens) : maxTokens
-
-        // Honour global & per-model overrides
         let effectiveTemperature = host.effectiveTemperature(for: aiMessage, model: model)
 
-        let parameters = ChatCompletionParameters(
-            messages: messages,
-            model: .custom(host.modelName(for: model)),
-            maxTokens: effectiveMaxTokens,
-            temperature: effectiveTemperature
-        )
+        let completion: ChatCompletionObject
+        let cacheCreation: Int?
+        if Self.supportsExplicitCacheControl(modelName: resolvedModelName),
+           Self.hasCacheableContent(in: aiMessage)
+        {
+            let body = try Self.buildCacheableRequestBody(
+                for: aiMessage,
+                modelName: resolvedModelName,
+                maxTokens: effectiveMaxTokens,
+                temperature: effectiveTemperature,
+                stream: false
+            )
+            let transport = getTransport()
+            let request = makeExplicitCacheRequest(body: body, headers: transport.headers)
+            let (data, response) = try await transport.service.session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw AIProviderError.invalidResponse(detail: "Invalid response from OpenRouter.")
+            }
+            guard (200 ..< 300).contains(http.statusCode) else {
+                throw OpenAIChatTransport.responseError(status: http.statusCode, data: data)
+            }
+            let decoded = try transport.service.decoder.decode(ChatCompletionPayload<ChatCompletionObject>.self, from: data)
+            completion = decoded.value
+            cacheCreation = decoded.cacheWriteTokens
+        } else {
+            let parameters = try ChatCompletionParameters(
+                messages: aiMessage.openAIChatMessages(embedSystemPrompt: false),
+                model: .custom(resolvedModelName),
+                maxTokens: effectiveMaxTokens,
+                temperature: effectiveTemperature
+            )
+            completion = try await getTransport().service.startChat(parameters: parameters)
+            cacheCreation = nil
+        }
 
-        let service = getService()
-        let completion = try await service.startChat(parameters: parameters)
-
-        // Extract token usage if available
         let promptTokens = completion.usage?.promptTokens
         let completionTokens = completion.usage?.completionTokens
+        let cacheReadTokens = completion.usage?.promptTokensDetails?.cachedTokens
         let cost = completion.usage?.cost
 
         let choice = completion.choices?.first
@@ -178,9 +229,29 @@ package class OpenRouterProvider: AIProvider {
             text: content,
             promptTokens: promptTokens,
             completionTokens: completionTokens,
+            cacheReadTokens: cacheReadTokens,
+            cacheCreationTokens: cacheCreation,
             cost: cost,
             completionOutcome: completionOutcome
         )
+    }
+
+    private static func hasCacheableContent(in aiMessage: RepoPromptDomainRuntime.AIMessage) -> Bool {
+        !aiMessage.systemPrompt.isEmpty
+            || aiMessage.buildCacheableTailBlocks().contains(where: \.isCacheBreakpoint)
+            || aiMessage.conversationMessages.count > 1
+    }
+
+    private func makeExplicitCacheRequest(body: Data, headers: [String: String]) -> URLRequest {
+        var request = URLRequest(url: Self.endpointURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(cachedApiKey)", forHTTPHeaderField: "Authorization")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.httpBody = body
+        return request
     }
 
     /// Tests if the given API key is valid by issuing a short query
