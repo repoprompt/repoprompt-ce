@@ -97,8 +97,10 @@ struct AgentAttachmentPaneDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
+        // itemProviders(for:) starts file-promise receipt, which AppKit only allows at perform time.
+        let conforms = info.hasItemsConforming(to: Self.acceptedTypes)
         controller.paneDragEntered(
-            typeIdentifiers: info.itemProviders(for: Self.acceptedTypes).flatMap(\.registeredTypeIdentifiers),
+            typeIdentifiers: conforms ? Self.acceptedTypes.map(\.identifier) : [],
             currentTabID: currentTabID()
         )
     }
