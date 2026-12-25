@@ -510,15 +510,15 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
         secureStrings.beforePlainRead = { _ in XCTAssertFalse(Thread.isMainThread) }
         let viewModel = try makeProviderSettings(store: makeStore(secureStrings: secureStrings))
 
-        XCTAssertNil(viewModel.cachedSummaries)
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
         XCTAssertTrue(secureStrings.plainGetAccessModes.isEmpty)
 
         await viewModel.refreshSummaries(availability: .none)
 
-        XCTAssertEqual(viewModel.cachedSummaries?.map(\.providerID), AgentProviderBindingID.allCases)
+        XCTAssertEqual(viewModel.cachedSummaries(availability: .none)?.map(\.providerID), AgentProviderBindingID.allCases)
         XCTAssertEqual(secureStrings.plainGetAccessModes.count, AgentProviderBindingID.allCases.count)
         XCTAssertEqual(
-            viewModel.cachedSummaries?.first { $0.providerID == .claude }?.warnings,
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .claude }?.warnings,
             ["Permission mode is Full Access — tools run without approval."]
         )
     }
@@ -529,7 +529,7 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
         let store = makeStore(secureStrings: secureStrings)
         let viewModel = try makeProviderSettings(store: store)
         func codexIsAvailable() -> Bool? {
-            viewModel.cachedSummaries?.first { $0.providerID == .codex }?.isAvailable
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .codex }?.isAvailable
         }
         await viewModel.refreshSummaries(availability: .none)
         XCTAssertEqual(codexIsAvailable(), false)
@@ -560,10 +560,50 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testProviderSummariesHideDisconnectedControlsAndInvalidatedPermissionsBeforeReload() async throws {
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: FakeSecurePlainStringStore()))
+        let connected = AgentModelCatalog.AvailabilityContext(codexAvailable: true)
+        await viewModel.refreshSummaries(availability: connected)
+        let loaded = try XCTUnwrap(viewModel.cachedSummaries(availability: connected))
+        XCTAssertEqual(loaded.first { $0.providerID == .codex }?.isAvailable, true)
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
+
+        viewModel.setPermissionLevel(.claude(.fullAccess))
+        XCTAssertNil(viewModel.cachedSummaries(availability: connected))
+        await viewModel.refreshSummaries(availability: .none)
+        let current = try XCTUnwrap(viewModel.cachedSummaries(availability: .none))
+        XCTAssertEqual(current.first { $0.providerID == .codex }?.isAvailable, false)
+        XCTAssertEqual(current.first { $0.providerID == .claude }?.warnings, ["Permission mode is Full Access — tools run without approval."])
+    }
+
+    @MainActor
+    func testCancelledProviderSummaryReadCannotPublishAfterLeavingSettings() async throws {
+        let secureStrings = FakeSecurePlainStringStore()
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: secureStrings))
+        let entered = expectation(description: "Permission read entered")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        secureStrings.beforePlainRead = { account in
+            guard account == .agentPermissionCodexDocument else { return }
+            entered.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let load = Task { await viewModel.refreshSummaries(availability: .none) }
+        await fulfillment(of: [entered], timeout: 3)
+        load.cancel()
+        release.signal()
+        await load.value
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
+
+        await viewModel.refreshSummaries(availability: .none)
+        XCTAssertNotNil(viewModel.cachedSummaries(availability: .none))
+    }
+
+    @MainActor
     func testProviderSummaryRefreshPicksUpDefaultsChangedWithoutRevisionBump() async throws {
         let viewModel = try makeProviderSettings(store: makeStore(secureStrings: FakeSecurePlainStringStore()))
         func codexSearch() -> String? {
-            viewModel.cachedSummaries?.first { $0.providerID == .codex }?.search
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .codex }?.search
         }
         await viewModel.refreshSummaries(availability: .none)
         XCTAssertEqual(codexSearch(), "Web search allowed")

@@ -34,7 +34,7 @@ struct AgentDirectProviderPermissionsView: View {
     @State private var toolsDisclosedProviderIDs: Set<AgentProviderBindingID> = []
 
     var body: some View {
-        let summaries = viewModel.cachedSummaries
+        let summaries = viewModel.cachedSummaries(availability: availability)
         let connected = (summaries ?? []).filter(\.isAvailable)
         let disconnected = (summaries ?? []).filter { !$0.isAvailable }
 

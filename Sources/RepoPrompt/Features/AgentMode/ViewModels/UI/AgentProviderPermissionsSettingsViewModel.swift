@@ -19,7 +19,7 @@ final class AgentProviderPermissionsSettingsViewModel {
     private(set) var revision: Int = 0
 
     /// Summaries built off the main thread; secure-store reads can block on Keychain IPC.
-    private(set) var cachedSummaries: [AgentPermissionCapabilitySummary]?
+    private var loadedSummaries: (key: SummariesKey, values: [AgentPermissionCapabilitySummary])?
     @ObservationIgnored private var latestSummariesRequest = 0
 
     /// Restart identity for the view's refresh task.
@@ -102,12 +102,20 @@ final class AgentProviderPermissionsSettingsViewModel {
         SummariesKey(revision: revision, availability: availability)
     }
 
+    /// SwiftUI may evaluate the rows before the replacement task starts. Do not
+    /// offer controls for a disconnected provider or show an obsolete permission warning.
+    func cachedSummaries(availability: AgentModelCatalog.AvailabilityContext) -> [AgentPermissionCapabilitySummary]? {
+        guard let loadedSummaries, loadedSummaries.key == summariesKey(availability: availability) else { return nil }
+        return loadedSummaries.values
+    }
+
     /// Always rebuilds: summaries also read `UserDefaults` values that other surfaces edit
     /// without bumping `revision`, so a matching key does not prove the cache is current.
     func refreshSummaries(availability: AgentModelCatalog.AvailabilityContext) async {
+        guard !Task.isCancelled else { return }
         latestSummariesRequest &+= 1
         let request = latestSummariesRequest
-        let startRevision = revision
+        let key = summariesKey(availability: availability)
 
         // `UserDefaults` is documented as thread-safe but is not marked `Sendable`.
         nonisolated(unsafe) let defaults = defaults
@@ -127,8 +135,8 @@ final class AgentProviderPermissionsSettingsViewModel {
 
         // `readOffMain` runs to completion even when the view's task is cancelled, so only
         // the newest request may publish, and never values read before a later mutation.
-        guard request == latestSummariesRequest, revision == startRevision else { return }
-        cachedSummaries = summaries
+        guard !Task.isCancelled, request == latestSummariesRequest, revision == key.revision else { return }
+        loadedSummaries = (key, summaries)
     }
 
     func setPermissionLevel(_ id: AgentProviderPermissionLevelID) {
