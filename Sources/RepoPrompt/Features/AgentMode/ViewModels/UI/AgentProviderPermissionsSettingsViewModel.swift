@@ -18,6 +18,15 @@ final class AgentProviderPermissionsSettingsViewModel {
     /// re-reads preference helpers, summaries, and controls snapshots.
     private(set) var revision: Int = 0
 
+    /// Summaries built off the main thread; secure-store reads can block on Keychain IPC.
+    private(set) var cachedSummaries: [AgentPermissionCapabilitySummary]?
+    @ObservationIgnored private var cachedSummariesKey: SummariesKey?
+
+    struct SummariesKey: Equatable {
+        let revision: Int
+        let availability: AgentModelCatalog.AvailabilityContext
+    }
+
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored let bindingService: AgentModeProviderBindingService?
     @ObservationIgnored let securePermissions: AgentPermissionSecureStore?
@@ -88,14 +97,33 @@ final class AgentProviderPermissionsSettingsViewModel {
         )
     }
 
-    func summaries(
-        availability: AgentModelCatalog.AvailabilityContext
-    ) -> [AgentPermissionCapabilitySummary] {
-        _ = revision
-        return AgentPermissionCapabilitySummaryBuilder(
-            defaults: defaults,
-            securePermissions: securePermissions
-        ).summaries(profile: .userConfigured, availability: availability)
+    func summariesKey(availability: AgentModelCatalog.AvailabilityContext) -> SummariesKey {
+        SummariesKey(revision: revision, availability: availability)
+    }
+
+    func refreshSummaries(availability: AgentModelCatalog.AvailabilityContext) async {
+        let key = summariesKey(availability: availability)
+        guard cachedSummariesKey != key else { return }
+
+        let defaults = defaults
+        let summaries: [AgentPermissionCapabilitySummary]
+        if let securePermissions {
+            summaries = await securePermissions.readOffMain { store in
+                AgentPermissionCapabilitySummaryBuilder(
+                    defaults: defaults,
+                    securePermissions: store
+                ).summaries(profile: .userConfigured, availability: availability)
+            }
+        } else {
+            summaries = AgentPermissionCapabilitySummaryBuilder(
+                defaults: defaults,
+                securePermissions: nil
+            ).summaries(profile: .userConfigured, availability: availability)
+        }
+
+        guard key == summariesKey(availability: availability) else { return }
+        cachedSummaries = summaries
+        cachedSummariesKey = key
     }
 
     func setPermissionLevel(_ id: AgentProviderPermissionLevelID) {
