@@ -696,6 +696,22 @@ import XCTest
             }
         }
 
+        func testRevokedOracleExportCannotReturnAnAnswerOrRecoveryHandles() async throws {
+            let fixture = makeOracleSendFixture(exportOperation: { _ in
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            })
+            defer { fixture.cleanup() }
+            do {
+                _ = try await fixture.service.exportSettledOracleResponse(
+                    ["chat_id": .string("revoked-chat"), "response": .string("private")],
+                    request: OracleExportRequest(sourceTool: "ask_oracle", mode: "review", message: "fixture", chatID: "revoked-chat", response: "private")
+                )
+                XCTFail("A lost worktree claim must fail the request even if the catalog recovers afterward")
+            } catch let failure as MCPFileToolAuthorityFailure {
+                XCTAssertEqual(failure, .worktreeScopeUnavailable)
+            }
+        }
+
         func testNonGroupExportCancellationStillThrows() async {
             let fixture = makeOracleSendFixture(exportOperation: { _ in throw CancellationError() })
             defer { fixture.cleanup() }

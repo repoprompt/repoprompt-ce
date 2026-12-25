@@ -248,19 +248,21 @@ final class WorkspaceSessionRootLifetimeTests: XCTestCase {
             var store: WorkspaceFileContextStore? = WorkspaceFileContextStore(
                 codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
             )
-            weak var weakStore = store
+            let storeReleased = { [weak store] in store == nil }
             let (cleanupTasks, continuation) = AsyncStream<Task<Void, Never>>.makeStream(
                 bufferingPolicy: .bufferingNewest(1)
             )
-            defer { continuation.finish() }
             await store?.setRootLoadCleanupTaskDidLaunchHandlerForTesting { continuation.yield($0) }
             let rootValue = try await store?.loadRoot(path: url.path, kind: .sessionWorktree)
             let root = try XCTUnwrap(rootValue)
-            var iterator = cleanupTasks.makeAsyncIterator()
-            if let cleanupTask = await iterator.next() {
-                await cleanupTask.value
-            }
+            // loadRoot publishes the task synchronously before returning. Close the
+            // stream first so a missing hook fails the test instead of hanging it.
             await store?.setRootLoadCleanupTaskDidLaunchHandlerForTesting(nil)
+            continuation.finish()
+            var iterator = cleanupTasks.makeAsyncIterator()
+            let launched = await iterator.next()
+            let cleanupTask = try XCTUnwrap(launched)
+            await cleanupTask.value
             let ref = rootRef(root)
             let snapshotValue = await store?.sessionBoundRootScopeValidationSnapshot(
                 validatedScope(physical: [ref]),
@@ -269,7 +271,7 @@ final class WorkspaceSessionRootLifetimeTests: XCTestCase {
             let snapshot = try XCTUnwrap(snapshotValue)
             XCTAssertTrue(snapshot.isGenerationCurrent())
             store = nil
-            XCTAssertNil(weakStore)
+            XCTAssertTrue(storeReleased())
             XCTAssertFalse(snapshot.isGenerationCurrent())
             let asyncAfterTeardown = await snapshot.isCurrent()
             XCTAssertFalse(asyncAfterTeardown)

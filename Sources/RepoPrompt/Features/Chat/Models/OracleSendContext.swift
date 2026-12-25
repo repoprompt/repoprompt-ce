@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 enum OracleSendOrigin: String {
     case askOracle
@@ -115,19 +116,15 @@ struct OracleSendPackagingContext {
 /// Keeps store token revocation, installed session ownership, Git identity, and physical
 /// root identity distinct from task cancellation.
 struct OracleBoundWorktreeScopeProof {
-    private final class WeakStoreBox: @unchecked Sendable {
-        weak var store: WorkspaceFileContextStore?
-        init(_ store: WorkspaceFileContextStore) {
-            self.store = store
-        }
-    }
+    typealias ReadRoots = ([AgentSessionWorktreeBinding], [String]) async throws -> [OracleImagePhysicalRootCapture]
 
     let sessionID: UUID
     let bindings: [AgentSessionWorktreeBinding]
     let authorizations: [WorkspaceSessionRootAuthorization]
     let lifetime: WorkspaceSessionRootLifetimeSnapshot
     let physicalRootCaptures: [OracleImagePhysicalRootCapture]
-    private let storeBox: WeakStoreBox
+    private weak var store: WorkspaceFileContextStore?
+    private let expectedVisibleRoots: Set<WorkspaceRootRef>?
 
     var isGenerationCurrent: Bool {
         lifetime.isGenerationCurrent()
@@ -137,7 +134,9 @@ struct OracleBoundWorktreeScopeProof {
         lookup: WorkspaceLookupContext,
         expectedSessionID: UUID?,
         expectedBindings: [AgentSessionWorktreeBinding]?,
-        store: WorkspaceFileContextStore
+        store: WorkspaceFileContextStore,
+        checkVisibleRoots: Bool = false,
+        readRoots: ReadRoots = readPhysicalRoots
     ) async throws -> OracleBoundWorktreeScopeProof? {
         guard let projection = lookup.bindingProjection else {
             if let expectedBindings, !expectedBindings.isEmpty {
@@ -187,27 +186,11 @@ struct OracleBoundWorktreeScopeProof {
             throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
         }
         let physicalPaths = projection.physicalRootRefs.map(\.standardizedFullPath)
-        let captures = try await Task.detached(priority: .userInitiated) {
-            do {
-                try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(bindings)
-            } catch {
-                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
-            }
-            var captured: [OracleImagePhysicalRootCapture] = []
-            captured.reserveCapacity(physicalPaths.count)
-            for (index, path) in physicalPaths.enumerated() {
-                do {
-                    try captured.append(OracleImagePhysicalRootCapture.capture(
-                        physicalRootPath: path,
-                        index: index
-                    ))
-                } catch {
-                    throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
-                }
-            }
-            return captured
-        }.value
-        guard lifetime.isGenerationCurrent() else {
+        let captures = try await readRoots(bindings, physicalPaths)
+        let visibleRoots = checkVisibleRoots ? Set(projection.visibleLogicalRootRefs) : nil
+        guard await store.validateSessionRootAuthorizations(
+            authorizations, expectedVisibleRoots: visibleRoots
+        ) == nil, lifetime.isGenerationCurrent() else {
             throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
         }
         return OracleBoundWorktreeScopeProof(
@@ -216,44 +199,50 @@ struct OracleBoundWorktreeScopeProof {
             authorizations: authorizations,
             lifetime: lifetime,
             physicalRootCaptures: captures,
-            storeBox: WeakStoreBox(store)
+            store: store,
+            expectedVisibleRoots: visibleRoots
         )
     }
 
-    func isScopeCurrent(requireOpenWatcherIngress: Bool = false) async -> Bool {
-        guard lifetime.isGenerationCurrent(),
-              let store = storeBox.store
-        else { return false }
-        guard await store.validateSessionRootAuthorizations(
-            authorizations,
-            requireOpenWatcherIngress: requireOpenWatcherIngress
-        ) == nil else {
-            return false
-        }
-        let bindings = bindings
-        let expectedCaptures = physicalRootCaptures
-        let physicalAndGitValid = await Task.detached(priority: .userInitiated) {
+    static func readPhysicalRoots(
+        _ bindings: [AgentSessionWorktreeBinding],
+        _ paths: [String]
+    ) async throws -> [OracleImagePhysicalRootCapture] {
+        try await Task.detached(priority: .userInitiated) {
             do {
                 try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(bindings)
-            } catch {
-                return false
-            }
-            for (index, expected) in expectedCaptures.enumerated() {
-                guard let current = try? OracleImagePhysicalRootCapture.capture(
-                    physicalRootPath: expected.physicalRootPath,
-                    index: index
-                ),
-                    current.resolvedPhysicalRootPath == expected.resolvedPhysicalRootPath,
-                    current.rootIdentity.device == expected.rootIdentity.device,
-                    current.rootIdentity.inode == expected.rootIdentity.inode,
-                    current.rootIdentity.generation == expected.rootIdentity.generation
-                else {
-                    return false
+                return try paths.enumerated().map { index, path in
+                    try OracleImagePhysicalRootCapture.capture(physicalRootPath: path, index: index)
                 }
+            } catch {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
             }
-            return true
         }.value
-        guard physicalAndGitValid else { return false }
+    }
+
+    func isScopeCurrent(
+        requireOpenWatcherIngress: Bool = false,
+        readRoots: ReadRoots = readPhysicalRoots
+    ) async -> Bool {
+        guard lifetime.isGenerationCurrent(), let store else { return false }
+        let paths = physicalRootCaptures.map(\.physicalRootPath)
+        guard let captures = try? await readRoots(bindings, paths),
+              captures.count == physicalRootCaptures.count
+        else { return false }
+        for (current, expected) in zip(captures, physicalRootCaptures) {
+            guard current.resolvedPhysicalRootPath == expected.resolvedPhysicalRootPath,
+                  current.rootIdentity.device == expected.rootIdentity.device,
+                  current.rootIdentity.inode == expected.rootIdentity.inode,
+                  current.rootIdentity.generation == expected.rootIdentity.generation
+            else { return false }
+        }
+        // Another session may keep these exact directories loaded while this owner
+        // releases and reacquires them. Check its installed generation after disk I/O.
+        guard await store.validateSessionRootAuthorizations(
+            authorizations,
+            requireOpenWatcherIngress: requireOpenWatcherIngress,
+            expectedVisibleRoots: expectedVisibleRoots
+        ) == nil else { return false }
         return lifetime.isGenerationCurrent()
     }
 }

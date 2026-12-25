@@ -501,11 +501,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 let windows = WindowStatesManager.shared
                 let manager = ServerNetworkManager.shared
                 let baseline = await manager.debugTransportState()
-                var registeredConnections: [UUID] = []
                 addTeardownBlock {
-                    for connectionID in registeredConnections {
-                        await manager.debugRemoveConnection(connectionID)
-                    }
                     if !baseline.isRunning { await manager.stop() }
                     await manager.setEnabled(baseline.isEnabled)
                 }
@@ -524,7 +520,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let session = writer.session
                     let runID = UUID()
                     let connectionID = UUID()
-                    registeredConnections.append(connectionID)
+                    addTeardownBlock { await manager.debugRemoveConnection(connectionID) }
                     session.installRunID(runID)
                     _ = session.beginRunAttempt(source: "oracle-scope-test")
                     await manager.debugInstallDirectAdmissionConnectionForTesting(
@@ -625,9 +621,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     // Control: another independent store loads and unloads a worktree.
                     let otherRoot = try await otherStore.loadRoot(path: bindingB1.worktreeRootPath, kind: .sessionWorktree)
                     await otherStore.unloadRoot(id: otherRoot.id)
-
-                    // Wait past one 2-second watchdog check in OracleConversationExecution.
-                    try await Task.sleep(for: .milliseconds(2400))
 
                     let callsA = await oracleTransport.calls(matching: "SIBLING_GROUP_A")
                     XCTAssertEqual(callsA.count, 2, "Must dispatch exactly once per member")

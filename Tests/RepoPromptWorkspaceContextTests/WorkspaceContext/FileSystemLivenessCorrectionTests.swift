@@ -1091,19 +1091,9 @@ final class FileSystemLivenessCorrectionTests: XCTestCase {
         let store = WorkspaceFileContextStore()
         let ownerID = UUID()
         let fingerprint = "bound-recovery-concurrent-fp"
-        let (publisherOpenings, publisherOpeningContinuation) = AsyncStream<Void>.makeStream()
-        var publisherOpeningIterator = publisherOpenings.makeAsyncIterator()
+        let publisherOpened = expectation(description: "Initial publisher opened")
         await store.setWatcherPublisherIngressDidOpenHandler { _, _ in
-            publisherOpeningContinuation.yield(())
-        }
-        let (flightJoins, flightJoinContinuation) = AsyncStream<UUID>.makeStream()
-        var flightJoinIterator = flightJoins.makeAsyncIterator()
-        await store.setWatcherInfrastructureDidJoinFlightHandler { rootID, _ in
-            flightJoinContinuation.yield(rootID)
-        }
-        defer {
-            publisherOpeningContinuation.finish()
-            flightJoinContinuation.finish()
+            publisherOpened.fulfill()
         }
 
         let initialPreparation = try await store.prepareSessionWorktreeOwnership(
@@ -1134,9 +1124,8 @@ final class FileSystemLivenessCorrectionTests: XCTestCase {
         )
         let snapshot = try XCTUnwrap(snapshotValue)
 
-        guard await publisherOpeningIterator.next() != nil else {
-            return XCTFail("Expected initial publisher ingress to open")
-        }
+        await fulfillment(of: [publisherOpened], timeout: 5)
+        await store.setWatcherPublisherIngressDidOpenHandler(nil)
         let oldServiceValue = await store.fileSystemServiceForTesting(rootID: ownedRoot.rootID)
         let oldService = try XCTUnwrap(oldServiceValue)
         let deliveryGeneration = oldService.fseventDeliveryBarrier.currentGeneration
@@ -1160,6 +1149,10 @@ final class FileSystemLivenessCorrectionTests: XCTestCase {
 
             // Trigger a second same-owner lookup/materialization while wrapped watcher recovery
             // has temporarily closed publisher ingress.
+            let joined = expectation(description: "Same owner joined the active recovery")
+            await store.setWatcherInfrastructureDidJoinFlightHandler { rootID, _ in
+                if rootID == ownedRoot.rootID { joined.fulfill() }
+            }
             let lookupTask = Task {
                 let prep = try await store.prepareSessionWorktreeOwnership(
                     ownerID: ownerID,
@@ -1170,8 +1163,8 @@ final class FileSystemLivenessCorrectionTests: XCTestCase {
                 return (prep, roots)
             }
 
-            let joinedRootID = await flightJoinIterator.next()
-            XCTAssertEqual(joinedRootID, ownedRoot.rootID, "Expected same-owner lookup to join active recovery flight")
+            await fulfillment(of: [joined], timeout: 5)
+            await store.setWatcherInfrastructureDidJoinFlightHandler(nil)
 
             // Admitted authorization and snapshot remain valid while recovery + join are in flight.
             let midRecoveryValidation = await store.validateSessionRootAuthorizations(

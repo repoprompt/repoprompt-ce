@@ -264,7 +264,125 @@ import XCTest
             XCTAssertTrue(scoped.contains("oracle_chat_log cannot read chats from an earlier run"), scoped)
         }
 
+        func testOracleRechecksSharedRootOwnershipAfterDiskReads() async throws {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let git = try ReviewGitRepositoryFixture(name: "OracleOwner", parentDirectory: directory)
+            let logical = try git.makeRepository(named: "repo", files: ["File.swift": "let a = 1"])
+                .resolvingSymlinksInPath().standardizedFileURL
+            let linked = git.sandbox.appendingPathComponent("linked")
+            try git.runGit(["worktree", "add", "-b", "linked", linked.path], at: logical)
+            let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: linked))
+            let binding = AgentSessionWorktreeBinding(
+                id: "shared",
+                repositoryID: identity.repository.repositoryID,
+                repoKey: identity.repository.repoKey,
+                logicalRootPath: logical.path,
+                logicalRootName: logical.lastPathComponent,
+                worktreeID: identity.worktreeID,
+                worktreeRootPath: identity.worktreeRootPath,
+                commonGitDir: identity.repository.commonGitDir,
+                isMainWorktree: identity.isMain,
+                source: "test"
+            )
+            let store = WorkspaceFileContextStore()
+            let primary = try await store.loadRoot(path: logical.path)
+            let first = UUID()
+            let sibling = UUID()
+            let materializer = WorkspaceRootBindingProjectionMaterializer(store: store)
+            addTeardownBlock {
+                await materializer.release(sessionID: first)
+                await materializer.release(sessionID: sibling)
+                await store.unloadRoot(id: primary.id)
+                try? FileManager.default.removeItem(at: directory)
+            }
+
+            func lookup(_ owner: UUID) async throws -> WorkspaceLookupContext {
+                try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+                    source: AgentWorkspaceLookupContextSource(
+                        activeAgentSessionID: owner,
+                        worktreeBindingState: .hydrated([binding])
+                    ),
+                    store: store
+                )
+            }
+
+            func capture(_ owner: UUID) async throws -> OracleBoundWorktreeScopeProof {
+                let context = try await lookup(owner)
+                let result = try await OracleBoundWorktreeScopeProof.capture(
+                    lookup: context,
+                    expectedSessionID: owner,
+                    expectedBindings: [binding],
+                    store: store,
+                    checkVisibleRoots: true
+                )
+                return try XCTUnwrap(result)
+            }
+
+            let original = try await capture(first)
+            let other = try await capture(sibling)
+            XCTAssertEqual(original.authorizations.first?.lifetimeID, other.authorizations.first?.lifetimeID)
+            func reinstallOwner(_ bindings: [AgentSessionWorktreeBinding], _ paths: [String]) async throws -> [OracleImagePhysicalRootCapture] {
+                let roots = try await OracleBoundWorktreeScopeProof.readPhysicalRoots(bindings, paths)
+                await materializer.release(sessionID: first)
+                _ = try await lookup(first)
+                return roots
+            }
+
+            let stillAuthorized = await original.isScopeCurrent(readRoots: reinstallOwner)
+            XCTAssertFalse(stillAuthorized)
+            XCTAssertTrue(original.isGenerationCurrent, "The sibling keeps the physical root alive")
+            let replaced = try await capture(first)
+            XCTAssertNotEqual(original.authorizations.first?.ownershipGeneration, replaced.authorizations.first?.ownershipGeneration)
+
+            do {
+                let context = try await lookup(first)
+                _ = try await OracleBoundWorktreeScopeProof.capture(
+                    lookup: context,
+                    expectedSessionID: first,
+                    expectedBindings: [binding],
+                    store: store,
+                    checkVisibleRoots: true,
+                    readRoots: reinstallOwner
+                )
+                XCTFail("Capture must reject an owner replaced during the Git read")
+            } catch let failure as MCPFileToolAuthorityFailure {
+                XCTAssertEqual(failure, .worktreeScopeUnavailable)
+            }
+            let latest = try await capture(first)
+            XCTAssertNotEqual(replaced.authorizations.first?.ownershipGeneration, latest.authorizations.first?.ownershipGeneration)
+            let siblingCurrent = await other.isScopeCurrent()
+            XCTAssertTrue(siblingCurrent)
+
+            let extra = directory.appendingPathComponent("unrelated")
+            try FileManager.default.createDirectory(at: extra, withIntermediateDirectories: true)
+            let visibleChanged = await latest.isScopeCurrent { bindings, paths in
+                let roots = try await OracleBoundWorktreeScopeProof.readPhysicalRoots(bindings, paths)
+                _ = try await store.loadRoot(path: extra.path)
+                return roots
+            }
+            XCTAssertFalse(visibleChanged)
+            let extraRef = await store.exactRootRef(path: extra.path, kind: .primaryWorkspace)
+            let extraRoot = try XCTUnwrap(extraRef)
+            await store.unloadRoot(id: extraRoot.id)
+            let visibleRestored = await latest.isScopeCurrent()
+            XCTAssertTrue(visibleRestored)
+        }
+
         func testBoundOracleRejectsOwnScopeLoss() async throws {
+            try await exerciseWindowOracle(.scopeChanges)
+        }
+
+        func testDelegatedWindowReviewExportsOnlyToTheCallerWhileAuthorized() async throws {
+            try await exerciseWindowOracle(.delegatedExport)
+        }
+
+        private enum WindowScenario {
+            case scopeChanges
+            case delegatedExport
+        }
+
+        private func exerciseWindowOracle(_ scenario: WindowScenario) async throws {
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("WindowOracleScope-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -324,10 +442,6 @@ import XCTest
                 repoPaths: [mainRoot.path],
                 initialSelection: StoredSelection(selectedPaths: [standardizedWitnessPath])
             )
-            addTeardownBlock {
-                await fixture.cleanup()
-                try? FileManager.default.removeItem(at: directory)
-            }
             let window = fixture.window
             let session = fixture.session
             let store = window.promptManager.workspaceFileContextStore
@@ -342,13 +456,13 @@ import XCTest
 
             let ownerB = UUID()
             let materializer = WorkspaceRootBindingProjectionMaterializer(store: store)
-            defer {
-                window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil)
-                Task {
-                    await materializer.release(sessionID: ownerB)
-                    await materializer.release(sessionID: fixture.sessionID)
-                }
+            addTeardownBlock {
+                await materializer.release(sessionID: ownerB)
+                await materializer.release(sessionID: fixture.sessionID)
+                await fixture.cleanup()
+                try? FileManager.default.removeItem(at: directory)
             }
+            defer { window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil) }
 
             let connectionID = UUID()
             var provideVirtualContext = true
@@ -363,7 +477,7 @@ import XCTest
                 return (UUID(), stream)
             }
 
-            func makeService() -> MCPPhysicalOracleToolService {
+            func makeService(delegated: OracleSendPackagingContext? = nil, revoke: Bool = false) -> MCPPhysicalOracleToolService {
                 MCPPhysicalOracleToolService(
                     askOracleToolName: MCPWindowToolName.askOracle,
                     oracleSendToolName: MCPWindowToolName.oracleSend,
@@ -395,7 +509,7 @@ import XCTest
                         )
                     },
                     stabilizedVirtualContext: { $0 },
-                    resolveDelegatedReviewPackaging: { _, _, _, _ in nil },
+                    resolveDelegatedReviewPackaging: { _, _, _, _ in delegated },
                     rebindChatSessionIfNeeded: { _, _ in },
                     resolveTabIDForAgentMode: { _, _ in session.tabID },
                     requireTargetWindow: { window },
@@ -404,6 +518,13 @@ import XCTest
                     withHeartbeat: { _, _, _, _, operation in try await operation() },
                     sendChat: { args, _, tabContext in
                         let context = try XCTUnwrap(tabContext)
+                        if let delegated {
+                            XCTAssertEqual(context.packaging.provenance, delegated.provenance)
+                            XCTAssertEqual(context.packaging.sourceTabID, delegated.sourceTabID)
+                            XCTAssertEqual(context.packaging.lookupContext?.rootScope, .visibleWorkspace)
+                            if revoke { session.worktreeBindings = [] }
+                            return ["chat_id": .string("delegated"), "response": .string("Delegated review")]
+                        }
                         return try await MCPPhysicalOracleToolService.sendWindowAskOracle(
                             args: args,
                             context: context,
@@ -425,6 +546,47 @@ import XCTest
                 )
             }
 
+            if scenario == .delegatedExport {
+                let parent = OracleSendPackagingContext(
+                    sourceTabID: UUID(), sourceWorkspaceID: workspaceID, sourceSelectionRevision: 1,
+                    sourceAgentSessionID: UUID(), sourceAgentRunID: UUID(), promptText: "Parent",
+                    selection: StoredSelection(selectedPaths: [witnessPath]),
+                    lookupContext: .visibleWorkspace,
+                    reviewGitContext: .init(artifactCapability: nil, compareIntent: .uncommittedHEAD, displayContext: .init(roots: [])),
+                    provenance: .delegated(delegationID: UUID())
+                )
+                let args: [String: Value] = [
+                    "mode": .string("review"), "message": .string("Review"),
+                    "model": .string(AIModel.gpt54Mini.rawValue),
+                    "additional_oracles": .array([]), "export_response": .bool(true)
+                ]
+                let callerExports = wtA.appendingPathComponent("prompt-exports")
+                let parentExports = mainRoot.appendingPathComponent("prompt-exports")
+                var expected: Set<String> = []
+                for usesVirtual in [true, false] {
+                    provideVirtualContext = usesVirtual
+                    let reply = try await makeService(delegated: parent).executeAskOracle(args: args, invocationContext: makeInvocation())
+                    let logical = try XCTUnwrap(reply.objectValue?["oracle_export_path"]?.stringValue, "\(reply)")
+                    let name = URL(fileURLWithPath: logical).lastPathComponent
+                    XCTAssertTrue(expected.insert(name).inserted)
+                    let content = try String(contentsOf: callerExports.appendingPathComponent(name), encoding: .utf8)
+                    XCTAssertTrue(content.contains("Delegated review"))
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: logical))
+
+                    do {
+                        _ = try await makeService(delegated: parent, revoke: true).executeAskOracle(args: args, invocationContext: makeInvocation())
+                        XCTFail("Revoking the caller must prevent the export")
+                    } catch let failure as MCPFileToolAuthorityFailure {
+                        XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                    }
+                    session.worktreeBindings = [bindingA]
+                    let files = try FileManager.default.contentsOfDirectory(atPath: callerExports.path)
+                    XCTAssertEqual(Set(files.filter { $0.hasSuffix(".md") }), expected)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: parentExports.path))
+                }
+                return
+            }
+
             // 1. Both captureAskOracle branches survive sibling B churn with only A's marker.
             for usesVirtual in [true, false] {
                 provideVirtualContext = usesVirtual
@@ -443,8 +605,14 @@ import XCTest
                 try await AsyncTestWait.waitUntil("window ask_oracle dispatched", timeout: 10) {
                     dispatchCount == beforeCount + 1
                 }
-                _ = await materializer.materialize(sessionID: ownerB, bindings: [bindingB], visibleRoots: visibleRoots)
+                let sibling = await materializer.materialize(sessionID: ownerB, bindings: [bindingB], visibleRoots: visibleRoots)
+                let projection = try XCTUnwrap(sibling)
+                XCTAssertTrue(projection.isFullyMaterialized)
+                let loaded = await store.exactRootRef(path: bindingB.worktreeRootPath, kind: .sessionWorktree)
+                XCTAssertEqual(try XCTUnwrap(loaded), projection.physicalRootRefs.first)
                 await materializer.release(sessionID: ownerB)
+                let unloaded = await store.exactRootRef(path: bindingB.worktreeRootPath, kind: .sessionWorktree)
+                XCTAssertNil(unloaded)
                 latestStream?.yield(.init(text: "Window A OK", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
                 latestStream?.finish()
                 let reply = try await task.value

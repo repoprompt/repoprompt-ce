@@ -178,7 +178,7 @@ private enum AgentHostFileInvocationScopeAuthority {
         let requiresActiveCatalog = frozenOrigin || isFileAction
         let requiresWritableWorkspace = isFileAction || lease.snapshot.health.acceptsMutations
         let stopFence = AgentRunStartStopFence(session: command.writer.session)
-        let worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)? = boundWorktreeScopeProof.map { proof in
+        let worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)? = boundWorktreeScopeProof.map { proof -> @MainActor @Sendable () async -> Bool in
             { [weak host] in
                 guard let host,
                       connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings,

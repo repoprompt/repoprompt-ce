@@ -108,8 +108,12 @@ extension WorkspaceFileContextStore {
 
     package func validateSessionRootAuthorizations(
         _ authorizations: [WorkspaceSessionRootAuthorization],
-        requireOpenWatcherIngress: Bool = true
+        requireOpenWatcherIngress: Bool = true,
+        expectedVisibleRoots: Set<WorkspaceRootRef>? = nil
     ) -> WorkspaceSessionRootAuthorizationMismatch? {
+        if let expectedVisibleRoots, Set(rootRefs(scope: .visibleWorkspace)) != expectedVisibleRoots {
+            return .rootClaim
+        }
         guard let first = authorizations.first else {
             return .token
         }

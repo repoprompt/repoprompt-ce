@@ -114,8 +114,10 @@ struct MCPPhysicalOracleToolService {
         let virtualContext = (requestContext?.tabID == tabID) ? requestContext : nil
         let owner = await resolveAgentOracleOwner(tabID: tabID, targetWindow: targetWindow, tabContext: virtualContext)
         var tabContext: OracleSendTabContext
+        // A delegated review can read a different checkout. Exports belong to the caller.
+        let exportLookup: WorkspaceLookupContext
         if let virtualContext, virtualContext.tabID == tabID {
-            tabContext = try await oracleSendTabContext(
+            (tabContext, exportLookup) = try await oracleSendTabContext(
                 from: virtualContext,
                 owner: owner,
                 origin: .askOracle,
@@ -127,6 +129,7 @@ struct MCPPhysicalOracleToolService {
                 throw MCPError.internalError("Unable to resolve compose tab context for ask_oracle")
             }
             let lookupContext = try await oraclePackagingLookupContext(owner: owner)
+            exportLookup = lookupContext
             let scopeCheck = try await captureWindowBoundWorktreeScopeCheck(
                 lookupContext: lookupContext,
                 owner: owner,
@@ -216,7 +219,7 @@ struct MCPPhysicalOracleToolService {
                 workspace: workspace,
                 windowID: targetWindow.windowID,
                 tabID: tabID,
-                lookupContext: tabContext.packaging.lookupContext ?? .visibleWorkspace
+                lookupContext: exportLookup
             )
         } else {
             nil
@@ -270,7 +273,8 @@ struct MCPPhysicalOracleToolService {
         }
         let metadata = invocationContext.metadata
         let resolvedContext = try resolveTabContextSnapshot(metadata)
-        var tabContext: OracleSendTabContext? = nil
+        var tabContext: OracleSendTabContext
+        let exportLookup: WorkspaceLookupContext
 
         if runPurpose != .agentModeRun, let continuationChatID {
             try rebindChatSessionIfNeeded(metadata, continuationChatID)
@@ -279,7 +283,7 @@ struct MCPPhysicalOracleToolService {
         let context = try await requireCurrentTabContext(oracleSendToolName)
         if runPurpose == .agentModeRun, let targetWindow {
             let owner = await resolveAgentOracleOwner(tabID: context.tabID, targetWindow: targetWindow, tabContext: context)
-            tabContext = try await oracleSendTabContext(
+            (tabContext, exportLookup) = try await oracleSendTabContext(
                 from: context,
                 owner: owner,
                 origin: .oracleSend,
@@ -287,7 +291,7 @@ struct MCPPhysicalOracleToolService {
                 attachmentRequests: attachmentRequests
             )
         } else {
-            tabContext = try await oracleSendTabContext(
+            (tabContext, exportLookup) = try await oracleSendTabContext(
                 from: context,
                 origin: .oracleSend,
                 mode: modeRaw,
@@ -296,16 +300,16 @@ struct MCPPhysicalOracleToolService {
         }
 
         if runPurpose == .agentModeRun, let targetWindow, let invocationID = metadata.invocationID {
-            let settlement = targetWindow.agentModeViewModel.oracleToolSettlementCallbacks(tabID: context.tabID, sessionID: tabContext?.agentModeSessionID, runID: tabContext?.agentModeRunID, invocationID: invocationID, toolName: oracleSendToolName)
-            tabContext?.toolSettlement = settlement
+            let settlement = targetWindow.agentModeViewModel.oracleToolSettlementCallbacks(tabID: context.tabID, sessionID: tabContext.agentModeSessionID, runID: tabContext.agentModeRunID, invocationID: invocationID, toolName: oracleSendToolName)
+            tabContext.toolSettlement = settlement
         }
 
         let exportDestination: OracleExportDestination? = if exportResponse, let targetWindow {
             try MCPServerViewModel.makeOracleExportDestination(
                 workspace: targetWindow.workspaceManager.activeWorkspace,
                 windowID: targetWindow.windowID,
-                tabID: tabContext?.tabID,
-                lookupContext: tabContext?.packaging.lookupContext ?? .visibleWorkspace
+                tabID: tabContext.tabID,
+                lookupContext: exportLookup
             )
         } else {
             nil
@@ -593,20 +597,16 @@ struct MCPPhysicalOracleToolService {
             lookup: lookupContext,
             expectedSessionID: owner.agentSessionID ?? lookupContext.bindingProjection?.sessionID,
             expectedBindings: expectedBindings,
-            store: promptVM.workspaceFileContextStore
-        ),
-            let projection = lookupContext.bindingProjection
-        else {
+            store: promptVM.workspaceFileContextStore,
+            checkVisibleRoots: true
+        ) else {
             return nil
         }
-        let expectedCanonicalRoots = Set(projection.visibleLogicalRootRefs)
         let expectedBindingsFingerprint = AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(
             proof.bindings
         )
-        let store = promptVM.workspaceFileContextStore
-        return { [weak targetWindow, weak store] in
+        return { [weak targetWindow] in
             guard let targetWindow,
-                  let store,
                   !targetWindow.isClosing,
                   targetWindow.workspaceManager.activeWorkspaceID == workspaceID
             else { return false }
@@ -622,9 +622,6 @@ struct MCPPhysicalOracleToolService {
                   AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(currentBindings)
                   == expectedBindingsFingerprint
             else { return false }
-            guard await Set(store.rootRefs(scope: .visibleWorkspace)) == expectedCanonicalRoots else {
-                return false
-            }
             guard await proof.isScopeCurrent(requireOpenWatcherIngress: false) else {
                 return false
             }
@@ -655,7 +652,7 @@ struct MCPPhysicalOracleToolService {
         origin: OracleSendOrigin,
         mode: String,
         attachmentRequests: [OracleAttachmentRequest] = []
-    ) async throws -> OracleSendTabContext {
+    ) async throws -> (OracleSendTabContext, WorkspaceLookupContext) {
         let stabilizedContext = await stabilizedVirtualContext(context)
         let lookupContext = try await oraclePackagingLookupContext(for: stabilizedContext)
         let scopeCheck: (@MainActor @Sendable () async -> Bool)? = if origin == .askOracle {
@@ -715,7 +712,7 @@ struct MCPPhysicalOracleToolService {
             attachments: attachments
         )
         tabContext.worktreeScopeIsCurrent = scopeCheck
-        return tabContext
+        return (tabContext, lookupContext)
     }
 
     /// Exact image files the owning Agent session attached itself; empty without an owner.

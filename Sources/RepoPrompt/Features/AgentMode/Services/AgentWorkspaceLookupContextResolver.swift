@@ -212,7 +212,8 @@ enum AgentWorkspaceLookupContextResolver {
                 cached,
                 source: source,
                 visibleRoots: visibleRoots,
-                store: store
+                store: store,
+                usesRetainedRoots: usesRetainedRoots
             ) {
                 return cached
             }
@@ -245,7 +246,8 @@ enum AgentWorkspaceLookupContextResolver {
         _ lookupContext: WorkspaceLookupContext,
         source: AgentWorkspaceLookupContextSource,
         visibleRoots suppliedVisibleRoots: [WorkspaceRootRef]? = nil,
-        store: WorkspaceFileContextStore
+        store: WorkspaceFileContextStore,
+        usesRetainedRoots: Bool = false
     ) async -> Bool {
         guard !Task.isCancelled,
               let sessionID = source.activeAgentSessionID,
@@ -293,19 +295,16 @@ enum AgentWorkspaceLookupContextResolver {
             else { return false }
             authorizations.append(authorization)
         }
-        guard !authorizations.isEmpty,
-              await store.validateSessionRootAuthorizations(
-                  authorizations,
-                  requireOpenWatcherIngress: true
-              ) == nil,
-              !Task.isCancelled
-        else { return false }
-
-        let sessionRootSnapshot = await store.sessionBoundRootScopeValidationSnapshot(
+        // A second owner can keep the physical root alive after this owner releases it.
+        // Validate the installed generation and the window's visible roots last, in one store turn.
+        guard let sessionRootSnapshot = await store.sessionBoundRootScopeValidationSnapshot(
             projection.lookupRootScope,
             expectedPhysicalRoots: projection.physicalRootRefs
-        )
-        guard !Task.isCancelled, let sessionRootSnapshot else { return false }
+        ), !Task.isCancelled else { return false }
+        guard await store.validateSessionRootAuthorizations(
+            authorizations,
+            expectedVisibleRoots: usesRetainedRoots ? nil : Set(visibleRoots)
+        ) == nil, !Task.isCancelled else { return false }
         return sessionRootSnapshot.isGenerationCurrent()
     }
 

@@ -581,13 +581,18 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
     }
 
     func testBoundOracleRejectsOwnScopeLoss() async throws {
+        @MainActor
+        final class Scope {
+            var isCurrent = true
+        }
+
         // 1. Watchdog cancel after lane 0 commits while authorized & lane 1 streams partial text:
         // lane 0 commit survives, lane 1 revoked partial is discarded, claim is released, live reply throws worktreeScopeUnavailable.
         do {
             let (oracle, initialContext, workspace) = try await conversationFixture()
             var context = initialContext
-            var scopeCurrent = true
-            context.worktreeScopeIsCurrent = { scopeCurrent }
+            let scope = Scope()
+            context.worktreeScopeIsCurrent = { scope.isCurrent }
             var outputs: [AIModel: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
             oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
                 let stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
@@ -599,14 +604,14 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 outputs.values.forEach { $0.finish() }
             }
             let execution = try oracle.agentOracleExecution(context: context) {
-                guard scopeCurrent else { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
+                guard scope.isCurrent else { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
             }
             var committedPrimary: ChatSession?
             let subscription = OracleConversationHistory.changes.sink { workspaceID, change in
                 guard workspaceID == workspace.id, case let .saved(member) = change,
                       member.oracleLaneIndex == 0, member.messages.last?.isUser == false else { return }
                 committedPrimary = member
-                scopeCurrent = false
+                scope.isCurrent = false
             }
             defer { subscription.cancel() }
 
@@ -649,8 +654,8 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         for (revokeScope, expectPartial) in [(true, false), (false, true)] {
             let (oracle, initialContext, workspace) = try await conversationFixture()
             var context = initialContext
-            var scopeCurrent = true
-            context.worktreeScopeIsCurrent = { scopeCurrent }
+            let scope = Scope()
+            context.worktreeScopeIsCurrent = { scope.isCurrent }
             var outputs: [AIModel: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
             oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
                 let stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
@@ -663,7 +668,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             }
             let execution = try oracle.agentOracleExecution(context: context) {
                 try Task.checkCancellation()
-                guard scopeCurrent else { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
+                guard scope.isCurrent else { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
             }
             var capturedGroupID: UUID?
             var observedPartials = Set<String>()
@@ -696,7 +701,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             }
 
             if revokeScope {
-                scopeCurrent = false
+                scope.isCurrent = false
                 outputs[.gpt54Mini]?.finish(throwing: ChatToolError.internalError("late provider failure"))
                 outputs[.gpt54]?.finish(throwing: ChatToolError.internalError("late provider failure"))
                 do {
