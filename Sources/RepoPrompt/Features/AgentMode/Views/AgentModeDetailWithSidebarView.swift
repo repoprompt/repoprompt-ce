@@ -26,8 +26,9 @@ struct AgentModeDetailWithSidebarView: View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.agentModeDetailWithSidebar")
         #endif
-        AgentContextInspectorPresenter(
-            drawerStore: agentModeVM.ui.contextDrawer,
+        let drawerStore = agentModeVM.ui.contextDrawer
+        let detail = AgentContextInspectorPresenter(
+            drawerStore: drawerStore,
             statusPillsUI: statusPillsUI,
             promptManager: promptManager,
             runtimeVM: runtimeVM,
@@ -87,21 +88,24 @@ struct AgentModeDetailWithSidebarView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             #endif
         }
-        .onAppear { synchronizePresentedTab(currentTabID) }
-        .onChange(of: contextBuilderAgentVM.pendingAskUser(for: currentTabID)?.id, initial: true) { _, _ in
-            syncContextBuilderQuestionPresentation()
-        }
-        .onChange(of: promptManager.fileManager.selectionStateRevision) { _, _ in
-            syncRuntimeMetricsSelectionCountFromActiveUIIfCurrent()
-        }
-        .onReceive(promptManager.fileManager.selectionChanges.publisher(for: selectionCoordinator)) { change in
-            syncRuntimeMetricsSelectionCount(from: change)
-        }
-        .onChange(of: currentTabID) { _, tabID in
-            synchronizePresentedTab(tabID)
-        }
+        let questionID = contextBuilderAgentVM.pendingAskUser(for: currentTabID)?.id
+        let files = promptManager.fileManager
+        detail
+            .onAppear { synchronizePresentedTab(currentTabID) }
+            .onChange(of: questionID, initial: true) { _, _ in
+                syncContextBuilderQuestionPresentation()
+            }
+            .onChange(of: files.selectionStateRevision) { _, _ in
+                syncRuntimeMetricsSelectionCountFromActiveUIIfCurrent()
+            }
+            .onReceive(files.selectionChanges.publisher(for: selectionCoordinator)) { change in
+                syncRuntimeMetricsSelectionCount(from: change)
+            }
+            .onChange(of: currentTabID) { _, tabID in
+                synchronizePresentedTab(tabID)
+            }
         #if DEBUG
-        .onDisappear { stressHarness?.pause() }
+            .onDisappear { stressHarness?.pause() }
         #endif
     }
 
