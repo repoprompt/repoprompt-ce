@@ -3576,3 +3576,146 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         )
     }
 }
+
+/// Drives the pane's drop delegate through SwiftUI's real dragging destination.
+@MainActor
+final class AgentAttachmentPaneDropHoverTests: XCTestCase {
+    /// AppKit throws if a file promise is received before the drop, so hovering must not start receipt.
+    func testImagePromiseHoverHighlightsAndStaysDroppableWithoutReceivingThePromise() throws {
+        let pane = try makePane(promising: .jpeg)
+        let receipts = try FilePromiseReceiptSpy.install()
+        defer { receipts.uninstall() }
+
+        XCTAssertEqual(pane.destination.draggingEntered(pane.drag), .copy)
+        XCTAssertEqual(pane.destination.draggingUpdated(pane.drag), .copy)
+
+        XCTAssertEqual(receipts.count, 0, "Hovering must not receive the file promise")
+        XCTAssertTrue(pane.controller.isOverlayVisible)
+        XCTAssertTrue(pane.controller.acceptsPaneDrop)
+    }
+
+    func testPromiseThePaneCannotAttachIsNotClaimedOnHover() throws {
+        let pane = try makePane(promising: .pdf)
+
+        XCTAssertEqual(pane.destination.draggingEntered(pane.drag), [])
+
+        XCTAssertFalse(pane.controller.isOverlayVisible)
+        XCTAssertFalse(pane.controller.acceptsPaneDrop)
+    }
+
+    // MARK: - Helpers
+
+    private struct Pane {
+        let controller: AgentAttachmentDropController
+        let destination: NSView
+        let drag: PaneDraggingInfo
+    }
+
+    private func makePane(promising type: UTType) throws -> Pane {
+        let controller = AgentAttachmentDropController()
+        let delegate = AgentAttachmentPaneDropDelegate(
+            controller: controller,
+            currentTabID: { nil },
+            prepareAttach: { _ in { _, _ in } }
+        )
+        let frame = NSRect(x: 0, y: 0, width: 200, height: 200)
+        let content = Color.clear
+            .frame(width: frame.width, height: frame.height)
+            .contentShape(Rectangle())
+            .onDrop(of: AgentAttachmentPaneDropDelegate.acceptedTypes, delegate: delegate)
+        let host = NSHostingView(rootView: content)
+        host.frame = frame
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+
+        let promiseWriter = PromiseWriter()
+        let pasteboard = NSPasteboard.withUniqueName()
+        addTeardownBlock { @MainActor in
+            withExtendedLifetime(promiseWriter) { pasteboard.releaseGlobally() }
+            window.close()
+        }
+        XCTAssertTrue(pasteboard.writeObjects([NSFilePromiseProvider(fileType: type.identifier, delegate: promiseWriter)]))
+        return try Pane(
+            controller: controller,
+            destination: XCTUnwrap(dropDestination(in: host), "SwiftUI did not install a dragging destination"),
+            drag: PaneDraggingInfo(window: window, pasteboard: pasteboard)
+        )
+    }
+
+    private func dropDestination(in view: NSView) -> NSView? {
+        if !view.registeredDraggedTypes.isEmpty { return view }
+        return view.subviews.lazy.compactMap { self.dropDestination(in: $0) }.first
+    }
+}
+
+/// Counts promise receipts, which AppKit offers no public way to observe from the destination side.
+private struct FilePromiseReceiptSpy {
+    let uninstall: () -> Void
+    private let received: OSAllocatedUnfairLock<Int>
+
+    var count: Int {
+        received.withLock { $0 }
+    }
+
+    static func install() throws -> FilePromiseReceiptSpy {
+        let selector = #selector(NSFilePromiseReceiver.receivePromisedFiles(atDestination:options:operationQueue:reader:))
+        let method = try XCTUnwrap(class_getInstanceMethod(NSFilePromiseReceiver.self, selector))
+        let received = OSAllocatedUnfairLock(initialState: 0)
+        // AppKit does not isolate this method to the main thread, so the counter is locked.
+        let block: @convention(block) (AnyObject, NSURL?, NSDictionary?, OperationQueue?, AnyObject?) -> Void = { _, _, _, _, _ in
+            received.withLock { $0 += 1 }
+        }
+        let original = method_setImplementation(method, imp_implementationWithBlock(block))
+        return FilePromiseReceiptSpy(
+            uninstall: { imp_removeBlock(method_setImplementation(method, original)) },
+            received: received
+        )
+    }
+}
+
+private final class PromiseWriter: NSObject, NSFilePromiseProviderDelegate {
+    func filePromiseProvider(_: NSFilePromiseProvider, fileNameForType _: String) -> String {
+        "promised"
+    }
+
+    func filePromiseProvider(
+        _: NSFilePromiseProvider,
+        writePromiseTo _: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        completionHandler(CocoaError(.fileWriteUnknown))
+    }
+}
+
+@MainActor
+private final class PaneDraggingInfo: NSObject, NSDraggingInfo {
+    let draggingDestinationWindow: NSWindow?
+    let draggingPasteboard: NSPasteboard
+    let draggingSourceOperationMask: NSDragOperation = .copy
+    let draggingLocation = NSPoint(x: 100, y: 100)
+    let draggedImageLocation = NSPoint(x: 100, y: 100)
+    let draggedImage: NSImage? = nil
+    let draggingSource: Any? = nil
+    let draggingSequenceNumber = 1
+    let springLoadingHighlight: NSSpringLoadingHighlight = .none
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+
+    init(window: NSWindow, pasteboard: NSPasteboard) {
+        draggingDestinationWindow = window
+        draggingPasteboard = pasteboard
+    }
+
+    func slideDraggedImage(to _: NSPoint) {}
+    func resetSpringLoading() {}
+    func enumerateDraggingItems(
+        options _: NSDraggingItemEnumerationOptions,
+        for _: NSView?,
+        classes _: [AnyClass],
+        searchOptions _: [NSPasteboard.ReadingOptionKey: Any],
+        using _: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+    ) {}
+}
