@@ -440,7 +440,11 @@ extension OracleViewModel {
     func backgroundOracleQuerySnapshot(_ query: OracleBackgroundInvocationRegistry.QueryIdentity) async -> (OracleMessageFinalizationOutcome?, AIChatMessage?) {
         let outcome = await finalisationHub.outcome(for: query.queryID)
         guard canCommitContextBuilderLane(nil, backgroundQuery: query) else { return (nil, nil) }
-        return (outcome, messageStore[query.sessionID]?.first(where: { $0.id == query.queryID && !$0.isUser }))
+        let matches = (messageStore[query.sessionID] ?? []).filter { $0.id == query.queryID }
+        guard matches.count == 1, let message = matches.first, !message.isUser else {
+            return (nil, nil)
+        }
+        return (outcome, message)
     }
 
     @MainActor

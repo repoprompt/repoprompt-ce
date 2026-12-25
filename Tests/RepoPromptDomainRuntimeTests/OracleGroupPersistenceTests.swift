@@ -1189,6 +1189,254 @@ final class OracleGroupPersistenceTests: XCTestCase {
             turns: Array(prepared.turns.dropLast()) + [terminal]
         )
     }
+
+    private func directoryInventory(at root: URL) throws -> [String: Data] {
+        guard FileManager.default.fileExists(atPath: root.path) else { return [:] }
+        var map: [String: Data] = [:]
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else { return [:] }
+        for case let url as URL in enumerator {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let rel = String(url.path.dropFirst(root.path.count + 1))
+            if isDir {
+                map["dir:\(rel)"] = Data()
+            } else {
+                map["file:\(rel)"] = try Data(contentsOf: url)
+            }
+        }
+        return map
+    }
+
+    private func copyStoreTree(from source: URL, to destination: URL) throws {
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: source, to: destination)
+    }
+
+    func testLoadLogSnapshotPristineStoreIsEmptyAndCreatesNothing() async throws {
+        let fixture = makeStore(profile: "snapshot-pristine")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let owner = try OracleConversationOwner(kind: "workspace", identifier: "pristine")
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.persistence.oracleStorageRoot.path))
+        let latest = try await fixture.store.loadLogSnapshot(.latest, owner: owner)
+        let byGroup = try await fixture.store.loadLogSnapshot(.group(OracleGroupID()), owner: owner)
+        let byMember = try await fixture.store.loadLogSnapshot(.member(OracleMemberLookup(publicChatID: "chat-0")), owner: owner)
+        XCTAssertNil(latest)
+        XCTAssertNil(byGroup)
+        XCTAssertNil(byMember)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: fixture.persistence.oracleStorageRoot.path),
+            "Pristine read-only snapshot must not create any directory or lock file"
+        )
+    }
+
+    func testLoadLogSnapshotRefusesPopulatedStoreWithoutLockAndLeavesDiskUntouched() async throws {
+        let fixture = makeStore(profile: "snapshot-missing-lock")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let group = try makeGroup(count: 2, seed: "missing-lock")
+        try await fixture.store.create(group)
+
+        let lockURL = fixture.persistence.oracleStorageRoot.appendingPathComponent("locks/mutation.lock")
+        try FileManager.default.removeItem(at: lockURL)
+        let before = try directoryInventory(at: fixture.persistence.oracleStorageRoot)
+
+        await XCTAssertOraclePersistenceThrowsErrorAsync {
+            try await fixture.store.loadLogSnapshot(.group(group.group.id), owner: group.owner)
+        } verify: {
+            XCTAssertEqual($0 as? OraclePersistenceError, .invalidDocument("missing_mutation_lock"))
+        }
+        await XCTAssertOraclePersistenceThrowsErrorAsync {
+            try await fixture.store.loadLogSnapshot(.member(OracleMemberLookup(publicChatID: group.members[0].publicChatID)), owner: group.owner)
+        } verify: {
+            XCTAssertEqual($0 as? OraclePersistenceError, .invalidDocument("missing_mutation_lock"))
+        }
+        await XCTAssertOraclePersistenceThrowsErrorAsync {
+            try await fixture.store.loadLogSnapshot(.latest, owner: group.owner)
+        } verify: {
+            XCTAssertEqual($0 as? OraclePersistenceError, .invalidDocument("missing_mutation_lock"))
+        }
+
+        let after = try directoryInventory(at: fixture.persistence.oracleStorageRoot)
+        XCTAssertEqual(before, after, "Refused snapshot must not mutate or recreate lock")
+    }
+
+    func testLoadLogSnapshotMatchesRecoveredTwinAcrossInterruptedCreateStageAndDeleteWithoutWrites() async throws {
+        // 1. Interrupted create (at journalPersisted and after writeApplied(0))
+        for interruptOnWriteZero in [false, true] {
+            let fixture = makeStore(profile: "snapshot-create-\(interruptOnWriteZero)")
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let interruptingStore = DomainOracleConversationStore(
+                persistence: fixture.persistence,
+                identity: makeIdentity(),
+                mutationObserver: { phase in
+                    switch phase {
+                    case .journalPersisted where !interruptOnWriteZero:
+                        throw CocoaError(.fileWriteUnknown)
+                    case .writeApplied(_, 0) where interruptOnWriteZero:
+                        throw CocoaError(.fileWriteUnknown)
+                    default:
+                        break
+                    }
+                }
+            )
+            let group = try makeGroup(count: 2, seed: "int-create-\(interruptOnWriteZero)")
+            do {
+                try await interruptingStore.create(group)
+                XCTFail("Expected interrupted create")
+            } catch {}
+
+            let before = try directoryInventory(at: fixture.persistence.oracleStorageRoot)
+            let snapByGroup = try await fixture.store.loadLogSnapshot(.group(group.group.id), owner: group.owner)
+            let snapByMember = try await fixture.store.loadLogSnapshot(.member(OracleMemberLookup(publicChatID: group.members[1].publicChatID)), owner: group.owner)
+            let snapLatest = try await fixture.store.loadLogSnapshot(.latest, owner: group.owner)
+            let after = try directoryInventory(at: fixture.persistence.oracleStorageRoot)
+            XCTAssertEqual(before, after, "Read-only snapshot must not alter interrupted create files")
+
+            let twinRoot = fixture.root.appendingPathComponent("twin", isDirectory: true)
+            let twinPersistence = DomainPersistenceCoordinator(
+                configuration: DomainRuntimeConfiguration(
+                    mode: .standalone, profileIdentifier: "twin",
+                    storageDirectory: twinRoot,
+                    eventDirectory: twinRoot.appendingPathComponent("Events"),
+                    temporaryDirectory: twinRoot.appendingPathComponent("Temporary"),
+                    externalReloadInterval: nil
+                ),
+                identity: makeIdentity()
+            )
+            try FileManager.default.createDirectory(
+                at: twinPersistence.oracleStorageRoot.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try copyStoreTree(from: fixture.persistence.oracleStorageRoot, to: twinPersistence.oracleStorageRoot)
+            let twinStore = DomainOracleConversationStore(persistence: twinPersistence, identity: makeIdentity())
+            let recoveredByGroup = try await twinStore.load(groupID: group.group.id, owner: group.owner)
+            let recoveredByMember = try await twinStore.load(member: OracleMemberLookup(publicChatID: group.members[1].publicChatID), owner: group.owner)
+            let recoveredLatest = try await twinStore.loadMostRecentConversation(owner: group.owner)
+
+            XCTAssertEqual(snapByGroup, recoveredByGroup)
+            XCTAssertEqual(snapByMember, recoveredByMember)
+            if case let .group(doc)? = recoveredLatest {
+                XCTAssertEqual(snapLatest, doc)
+            } else {
+                XCTFail("Expected recovered group from twin")
+            }
+        }
+
+        // 2. Staged terminal publication (pending journal without replay)
+        do {
+            let fixture = makeStore(profile: "snapshot-staged-terminal")
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let artifact = Data("staged frozen pack".utf8)
+            let artifactID = try await fixture.store.storeArtifact(artifact)
+            let prepared = try makeGroup(count: 2, seed: "staged", artifactID: artifactID)
+            try await fixture.store.create(prepared)
+            let terminal = try terminalDocument(from: prepared)
+            try await fixture.store.stageTerminalPublication(
+                OracleTerminalPublicationIntent(terminal: terminal, expectedRevision: prepared.revision)
+            )
+
+            let before = try directoryInventory(at: fixture.persistence.oracleStorageRoot)
+            let snap = try await fixture.store.loadLogSnapshot(.group(prepared.group.id), owner: prepared.owner)
+            let after = try directoryInventory(at: fixture.persistence.oracleStorageRoot)
+            XCTAssertEqual(before, after, "Staged terminal snapshot must not replay or clean up journal")
+            XCTAssertEqual(snap, terminal)
+        }
+
+        // 3. Interrupted deletion
+        do {
+            let fixture = makeStore(profile: "snapshot-interrupted-delete")
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let group = try makeGroup(count: 2, seed: "del")
+            try await fixture.store.create(group)
+            let terminal = try terminalDocument(from: group)
+            try await fixture.store.save(terminal, expectedRevision: group.revision)
+
+            let interrupter = OneShotPersistenceInterrupter()
+            let interruptingStore = DomainOracleConversationStore(
+                persistence: fixture.persistence,
+                identity: makeIdentity(),
+                mutationObserver: interrupter.observe
+            )
+            do {
+                try await interruptingStore.delete(groupID: group.group.id, owner: group.owner, expectedRevision: terminal.revision)
+                XCTFail("Expected interrupted delete")
+            } catch {}
+
+            let before = try directoryInventory(at: fixture.persistence.oracleStorageRoot)
+            let snapDeletedGroup = try await fixture.store.loadLogSnapshot(.group(group.group.id), owner: group.owner)
+            let snapDeletedMember = try await fixture.store.loadLogSnapshot(.member(OracleMemberLookup(publicChatID: group.members[0].publicChatID)), owner: group.owner)
+            let snapDeletedLatest = try await fixture.store.loadLogSnapshot(.latest, owner: group.owner)
+            XCTAssertNil(snapDeletedGroup)
+            XCTAssertNil(snapDeletedMember)
+            XCTAssertNil(snapDeletedLatest)
+            let after = try directoryInventory(at: fixture.persistence.oracleStorageRoot)
+            XCTAssertEqual(before, after)
+        }
+    }
+
+    func testLoadLogSnapshotFailsClosedOnCorruptArtifactWrongOwnerCancellationAndFutureSchemas() async throws {
+        let fixture = makeStore(profile: "snapshot-fail-closed")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let artifact = Data("valid artifact payload".utf8)
+        let artifactID = try await fixture.store.storeArtifact(artifact)
+        let group = try makeGroup(count: 2, seed: "fail-closed", artifactID: artifactID)
+        try await fixture.store.create(group)
+
+        // Wrong owner fails closed
+        let otherOwner = try OracleConversationOwner(kind: "workspace", identifier: "other-owner")
+        await XCTAssertOraclePersistenceThrowsErrorAsync {
+            try await fixture.store.loadLogSnapshot(.group(group.group.id), owner: otherOwner)
+        } verify: {
+            XCTAssertEqual($0 as? OraclePersistenceError, .ownerMismatch)
+        }
+
+        // Cancelled task fails closed
+        let cancelledTask = Task {
+            try await fixture.store.loadLogSnapshot(.group(group.group.id), owner: group.owner)
+        }
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+        } catch is CancellationError {
+            // Expected when cancellation wins before completion.
+        } catch DomainPersistenceError.cancelled {
+            // Expected when blocking I/O observes cancellation.
+        }
+
+        // Corrupt artifact fails closed without modifying disk
+        let artifactURL = fixture.persistence.oracleStorageRoot.appendingPathComponent("artifacts/\(artifactID).blob")
+        try Data("tampered".utf8).write(to: artifactURL)
+        await XCTAssertOraclePersistenceThrowsErrorAsync {
+            try await fixture.store.loadLogSnapshot(.group(group.group.id), owner: group.owner)
+        } verify: {
+            XCTAssertEqual($0 as? OraclePersistenceError, .artifactDigestMismatch(artifactID))
+        }
+
+        // Removed artifact fails closed
+        try FileManager.default.removeItem(at: artifactURL)
+        await XCTAssertOraclePersistenceThrowsErrorAsync {
+            try await fixture.store.loadLogSnapshot(.group(group.group.id), owner: group.owner)
+        } verify: {
+            XCTAssertEqual($0 as? OraclePersistenceError, .artifactMissing(artifactID))
+        }
+
+        // Restore artifact, then inject future-schema journal -> fails closed
+        try artifact.write(to: artifactURL)
+        let txDir = fixture.persistence.oracleStorageRoot.appendingPathComponent("transactions", isDirectory: true)
+        try FileManager.default.createDirectory(at: txDir, withIntermediateDirectories: true)
+        let futureJournal = Data(#"{"version":99,"operationID":"\#(UUID().uuidString)","writes":[]}"#.utf8)
+        try futureJournal.write(to: txDir.appendingPathComponent("future.json"))
+        await XCTAssertOraclePersistenceThrowsErrorAsync {
+            try await fixture.store.loadLogSnapshot(.group(group.group.id), owner: group.owner)
+        } verify: {
+            XCTAssertEqual($0 as? OraclePersistenceError, .futureSchema(99))
+        }
+    }
 }
 
 private func XCTAssertOraclePersistenceThrowsErrorAsync(

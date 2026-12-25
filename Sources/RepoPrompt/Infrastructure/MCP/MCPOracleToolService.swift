@@ -12,23 +12,28 @@ enum MCPOracleToolService {
     typealias ExportOracleResponse = @MainActor @Sendable (OracleExportRequest) async throws -> OracleExportFile
 
     static func validateChatLog(_ args: [String: Value]) throws {
-        let allowedArgs: Set = ["chat_id", "limit", "include_user"]
+        let allowedArgs: Set = ["chat_id", "limit", "include_user", "page"]
         let unsupported = args.keys
             .filter { !$0.hasPrefix("_") && !allowedArgs.contains($0) }
             .sorted()
         if !unsupported.isEmpty {
             throw MCPError.invalidParams(
-                "oracle_chat_log only accepts: chat_id, limit, include_user. Unsupported args: \(unsupported.joined(separator: ", "))"
+                "oracle_chat_log only accepts: chat_id, limit, include_user, page. Unsupported args: \(unsupported.joined(separator: ", "))"
             )
         }
 
-        if let limitValue = args["limit"], limitValue.intValue == nil {
-            throw MCPError.invalidParams("limit must be an integer")
+        if let limitValue = args["limit"] {
+            guard case .int = limitValue else {
+                throw MCPError.invalidParams("limit must be an integer")
+            }
         }
-        if let includeUserValue = args["include_user"], includeUserValue.boolValue == nil {
-            throw MCPError.invalidParams("include_user must be a boolean")
+        if let includeUserValue = args["include_user"] {
+            guard case .bool = includeUserValue else {
+                throw MCPError.invalidParams("include_user must be a boolean")
+            }
         }
         try validateExplicitChatID(args)
+        _ = try OracleLogPage.parseReadRequest(args, headless: false)
     }
 
     static func exportSettledOracleResponse(

@@ -274,7 +274,7 @@ package struct OracleRoster: Codable, Equatable {
     }
 }
 
-package struct OracleGroupID: Hashable, Codable {
+package struct OracleGroupID: Hashable, Codable, Sendable {
     package let rawValue: UUID
     package init(rawValue: UUID = UUID()) {
         self.rawValue = rawValue
@@ -306,7 +306,7 @@ package struct OracleMemberID: Hashable, Codable {
     }
 }
 
-package struct OracleTurnID: Hashable, Codable {
+package struct OracleTurnID: Hashable, Codable, Sendable {
     package let rawValue: UUID
     package init(rawValue: UUID = UUID()) {
         self.rawValue = rawValue
@@ -322,7 +322,7 @@ package struct OracleTurnID: Hashable, Codable {
     }
 }
 
-package struct OracleConversationOwner: Hashable, Codable {
+package struct OracleConversationOwner: Hashable, Codable, Sendable {
     package let kind: String
     package let identifier: String
 
@@ -1140,7 +1140,7 @@ package struct OracleGroupDocument: Codable, Equatable {
     }
 }
 
-package struct OracleMemberLookup: Codable, Equatable {
+package struct OracleMemberLookup: Codable, Equatable, Sendable {
     package let publicChatID: String
 
     package init(publicChatID: String) throws {

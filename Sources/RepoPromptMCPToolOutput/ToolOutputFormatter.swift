@@ -887,9 +887,49 @@ package extension ToolOutputFormatter {
         codexCatalogRecords: () -> [CodexDynamicModelRecord],
         oracleModelID: (String, String?) -> String = defaultOracleModelID
     ) -> [MCP.Tool.Content] {
+        // Explicit paged oracle_chat_log calls emit one compact JSON block in both modes.
+        if toolName == "oracle_chat_log", args["page"] != nil {
+            return [.text(text: OracleLogPage.encodeCompactJSON(result), annotations: nil, _meta: nil)]
+        }
+
         // Raw JSON mode: bypass all markdown/text formatting.
         if wantsRawJSON(args: args) {
             return [.text(text: rawJSONString(result), annotations: nil, _meta: nil)]
+        }
+
+        let oracleActionTools: Set = ["ask_oracle", "oracle_send", "context_builder", "oracle_chat_log"]
+        let extractedActions: [Value]?
+        let presentationResult: Value
+        if oracleActionTools.contains(toolName),
+           case var .object(obj) = result,
+           let actions = obj["actions"]?.arrayValue,
+           !actions.isEmpty
+        {
+            obj.removeValue(forKey: "actions")
+            extractedActions = actions
+            presentationResult = .object(obj)
+        } else {
+            extractedActions = nil
+            presentationResult = result
+        }
+
+        func prefixRecoveryActions(_ blocks: [MCP.Tool.Content]) -> [MCP.Tool.Content] {
+            guard let extractedActions, !extractedActions.isEmpty else { return blocks }
+            var lines = ["**Local recovery actions** (replay via `oracle_chat_log` if clipped):"]
+            lines.reserveCapacity(extractedActions.count + 1)
+            for action in extractedActions {
+                lines.append(OracleLogPage.encodeCompactJSON(action))
+            }
+            let prefix = lines.joined(separator: "\n")
+            var updated = blocks
+            if let firstTextIndex = updated.firstIndex(where: {
+                if case .text = $0 { return true }
+                return false
+            }), case let .text(text, annotations, meta) = updated[firstTextIndex] {
+                updated[firstTextIndex] = .text(text: prefix + "\n\n" + text, annotations: annotations, _meta: meta)
+                return updated
+            }
+            return [.text(text: prefix, annotations: nil, _meta: nil)] + updated
         }
 
         switch toolName {
@@ -913,9 +953,9 @@ package extension ToolOutputFormatter {
         case "apply_edits":
             return formatApplyEdits(value: result, emitResources: emitResources)
         case "ask_oracle":
-            return formatAskOracle(args: args, value: result, emitResources: emitResources, oracleModelID: oracleModelID)
+            return prefixRecoveryActions(formatAskOracle(args: args, value: presentationResult, emitResources: emitResources, oracleModelID: oracleModelID))
         case "oracle_send":
-            return formatChatSend(args: args, value: result, emitResources: emitResources, oracleModelID: oracleModelID)
+            return prefixRecoveryActions(formatChatSend(args: args, value: presentationResult, emitResources: emitResources, oracleModelID: oracleModelID))
         case "oracle_utils":
             let op = args["op"]?.stringValue?.lowercased() ?? "models"
             if op == "models" {
@@ -932,7 +972,7 @@ package extension ToolOutputFormatter {
                 return formatChatLog(value: result, emitResources: emitResources)
             }
         case "oracle_chat_log":
-            return formatOracleChatLog(args: args, value: result, emitResources: emitResources, oracleModelID: oracleModelID)
+            return prefixRecoveryActions(formatOracleChatLog(args: args, value: presentationResult, emitResources: emitResources, oracleModelID: oracleModelID))
         case "file_search":
             return formatSearch(value: result)
         case "get_file_tree":
@@ -952,7 +992,7 @@ package extension ToolOutputFormatter {
         case "manage_worktree":
             return formatManageWorktree(args: args, value: result)
         case "context_builder":
-            return formatDiscoverContext(value: result, oracleModelID: oracleModelID)
+            return prefixRecoveryActions(formatDiscoverContext(value: presentationResult, oracleModelID: oracleModelID))
         case "app_settings":
             return formatAppSettings(args: args, value: result)
         case "agent_explore":

@@ -65,11 +65,17 @@ actor DirectHeadlessProviderCoordinator {
         let updatedAt: Date
     }
 
+    private struct ConversationMessage {
+        let id: UUID
+        let role: String
+        let text: String
+    }
+
     private struct Conversation {
         let id: UUID
         let providerID: String
         let model: String?
-        var messages: [(role: String, text: String)]
+        var messages: [ConversationMessage]
         var updatedAt: Date
     }
 
@@ -496,7 +502,7 @@ actor DirectHeadlessProviderCoordinator {
         message: String,
         model: String?,
         request: DomainPhysicalToolRequest
-    ) async throws -> (UUID, String) {
+    ) async throws -> (id: UUID, assistantMessageID: UUID, response: String) {
         let descriptor = try resolveProvider(providerID)
         let text = try await runProviderOnce(
             message: message,
@@ -506,21 +512,25 @@ actor DirectHeadlessProviderCoordinator {
             purpose: .directOracle
         )
         let id = UUID()
+        let assistantID = UUID()
         conversations[id] = Conversation(
             id: id,
             providerID: descriptor.id,
             model: model,
-            messages: [("user", message), ("assistant", text)],
+            messages: [
+                ConversationMessage(id: UUID(), role: "user", text: message),
+                ConversationMessage(id: assistantID, role: "assistant", text: text)
+            ],
             updatedAt: Date()
         )
-        return (id, text)
+        return (id, assistantID, text)
     }
 
     func continueConversation(
         id: UUID,
         message: String,
         request: DomainPhysicalToolRequest
-    ) async throws -> String {
+    ) async throws -> (assistantMessageID: UUID, response: String) {
         guard var conversation = conversations[id] else {
             throw MCPError.invalidParams("unknown chat_id")
         }
@@ -533,33 +543,243 @@ actor DirectHeadlessProviderCoordinator {
             request: request,
             purpose: .directOracle
         )
-        conversation.messages.append(("user", message))
-        conversation.messages.append(("assistant", text))
+        let assistantID = UUID()
+        conversation.messages.append(ConversationMessage(id: UUID(), role: "user", text: message))
+        conversation.messages.append(ConversationMessage(id: assistantID, role: "assistant", text: text))
         conversation.updatedAt = Date()
         conversations[id] = conversation
-        return text
+        return (assistantID, text)
     }
 
-    func conversationLog(id: UUID?, limit: Int) throws -> Value {
-        let conversation: Conversation
-        if let id {
-            guard let found = conversations[id] else {
-                throw MCPError.invalidParams("unknown chat_id")
+    func conversationLog(id: UUID?, limit: Int) async throws -> Value {
+        try await readConversationLog(id: id, limit: limit, includeUser: false, pageRequest: nil)
+    }
+
+    func readConversationLog(
+        id: UUID?,
+        limit: Int,
+        includeUser: Bool,
+        pageRequest: OracleLogPage.ReadRequest?
+    ) async throws -> Value {
+        let clampedLimit = max(1, min(limit, OracleLogPage.maxDiscoveryLimit))
+        switch pageRequest {
+        case nil:
+            let conversation: Conversation
+            if let id {
+                guard let found = conversations[id] else {
+                    throw MCPError.invalidParams("unknown chat_id")
+                }
+                conversation = found
+            } else {
+                guard let latest = latestConversation() else {
+                    return .object(["messages": .array([])])
+                }
+                conversation = latest
             }
-            conversation = found
-        } else {
-            guard let latest = latestConversation() else {
-                return .object(["messages": .array([])])
+            let trimmed = Array(conversation.messages.suffix(clampedLimit))
+            let messages = trimmed.map {
+                Value.object(["role": .string($0.role), "text": .string($0.text)])
             }
-            conversation = latest
+            let chatID = conversation.id
+            let actions = await Task.detached(priority: .userInitiated) {
+                trimmed.enumerated().compactMap { idx, msg -> Value? in
+                    let isUser = msg.role == "user"
+                    if isUser, !includeUser { return nil }
+                    let role: OracleLogPage.Role = isUser ? .user : .assistant
+                    let locator = OracleLogPage.makeHeadlessSingleRowLocator(
+                        chatID: chatID, rowID: msg.id, role: role, text: msg.text
+                    )
+                    var actionArgs: [String: Value] = [
+                        "op": .string("read"),
+                        "chat_id": .string(chatID.uuidString),
+                        "page": .object(["id": .string(locator.rawValue), "offset": .int(0)])
+                    ]
+                    if isUser { actionArgs["include_user"] = .bool(true) }
+                    return OracleLogPage.ActionEntry(
+                        index: .row(idx),
+                        role: role,
+                        source: .text,
+                        totalBytes: msg.text.utf8.count,
+                        nextActionArguments: actionArgs
+                    ).toValue()
+                }
+            }.value
+            var result: [String: Value] = [
+                "chat_id": .string(chatID.uuidString),
+                "messages": .array(messages)
+            ]
+            if !actions.isEmpty {
+                result["actions"] = .array(actions)
+            }
+            return .object(result)
+
+        case let .discover(discoverLimit):
+            let conversation: Conversation
+            if let id {
+                guard let found = conversations[id] else {
+                    throw MCPError.invalidParams("unknown chat_id")
+                }
+                conversation = found
+            } else {
+                guard let latest = latestConversation() else {
+                    return .object([
+                        "backend": .string("headless"),
+                        "next_action": .null,
+                        "page": .object(["actions": .array([])])
+                    ])
+                }
+                conversation = latest
+            }
+            let filtered = conversation.messages.filter { includeUser || $0.role != "user" }
+            let tail = Array(filtered.suffix(max(1, min(discoverLimit, OracleLogPage.maxDiscoveryLimit))))
+            let chatID = conversation.id
+            let baseFields: [String: Value] = [
+                "backend": .string("headless"),
+                "chat_id": .string(chatID.uuidString)
+            ]
+            let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
+                let items = tail.map { msg -> OracleLogPage.DiscoveryItem in
+                    let isUser = msg.role == "user"
+                    let role: OracleLogPage.Role = isUser ? .user : .assistant
+                    let locator = OracleLogPage.makeHeadlessSingleRowLocator(
+                        chatID: chatID, rowID: msg.id, role: role, text: msg.text
+                    )
+                    var actionArgs: [String: Value] = [
+                        "op": .string("read"),
+                        "chat_id": .string(chatID.uuidString),
+                        "page": .object(["id": .string(locator.rawValue), "offset": .int(0)])
+                    ]
+                    if isUser { actionArgs["include_user"] = .bool(true) }
+                    return OracleLogPage.DiscoveryItem(
+                        locator: locator, role: role, source: .text,
+                        totalBytes: msg.text.utf8.count, nextActionArguments: actionArgs
+                    )
+                }
+                var contArgs: [String: Value] = ["op": .string("read"), "chat_id": .string(chatID.uuidString)]
+                if includeUser { contArgs["include_user"] = .bool(true) }
+                return try OracleLogPage.buildDiscoveryResponse(
+                    items: items,
+                    startRow: 0,
+                    baseFields: baseFields,
+                    continuationBaseArguments: contArgs,
+                    makeContinuationLocator: { remaining, nextStartRow in
+                        OracleLogPage.makeDiscoveryLocator(
+                            kind: .headlessSingleDiscovery,
+                            chatBinding: [chatID.uuidString],
+                            includeUser: includeUser,
+                            startRow: nextStartRow,
+                            remainingLocators: remaining.map(\.locator)
+                        )
+                    }
+                )
+            }.value
+            return .object(response)
+
+        case let .discoverContinue(locator):
+            guard locator.kind == .headlessSingleDiscovery,
+                  let id,
+                  let conversation = conversations[id]
+            else {
+                throw MCPError.invalidParams("Paged headless conversation is unavailable or expired.")
+            }
+            let filtered = conversation.messages.filter { includeUser || $0.role != "user" }
+            guard let startIndex = filtered.firstIndex(where: { $0.id == locator.firstItemUUID }),
+                  startIndex + locator.remainingCount <= filtered.count
+            else {
+                throw MCPError.invalidParams("Discovery batch is stale; run page:{} again.")
+            }
+            let window = Array(filtered[startIndex ..< (startIndex + locator.remainingCount)])
+            let chatID = conversation.id
+            let baseFields: [String: Value] = [
+                "backend": .string("headless"),
+                "chat_id": .string(chatID.uuidString)
+            ]
+            let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
+                let items = window.map { msg -> OracleLogPage.DiscoveryItem in
+                    let isUser = msg.role == "user"
+                    let role: OracleLogPage.Role = isUser ? .user : .assistant
+                    let itemLocator = OracleLogPage.makeHeadlessSingleRowLocator(
+                        chatID: chatID, rowID: msg.id, role: role, text: msg.text
+                    )
+                    var actionArgs: [String: Value] = [
+                        "op": .string("read"),
+                        "chat_id": .string(chatID.uuidString),
+                        "page": .object(["id": .string(itemLocator.rawValue), "offset": .int(0)])
+                    ]
+                    if isUser { actionArgs["include_user"] = .bool(true) }
+                    return OracleLogPage.DiscoveryItem(
+                        locator: itemLocator, role: role, source: .text,
+                        totalBytes: msg.text.utf8.count, nextActionArguments: actionArgs
+                    )
+                }
+                let expected = OracleLogPage.makeDiscoveryLocator(
+                    kind: .headlessSingleDiscovery,
+                    chatBinding: [chatID.uuidString],
+                    includeUser: includeUser,
+                    startRow: locator.startRow,
+                    remainingLocators: items.map(\.locator)
+                )
+                guard expected == locator else {
+                    throw MCPError.invalidParams("Discovery batch is stale; run page:{} again.")
+                }
+                var contArgs: [String: Value] = ["op": .string("read"), "chat_id": .string(chatID.uuidString)]
+                if includeUser { contArgs["include_user"] = .bool(true) }
+                return try OracleLogPage.buildDiscoveryResponse(
+                    items: items,
+                    startRow: locator.startRow,
+                    baseFields: baseFields,
+                    continuationBaseArguments: contArgs,
+                    makeContinuationLocator: { remaining, nextStartRow in
+                        OracleLogPage.makeDiscoveryLocator(
+                            kind: .headlessSingleDiscovery,
+                            chatBinding: [chatID.uuidString],
+                            includeUser: includeUser,
+                            startRow: nextStartRow,
+                            remainingLocators: remaining.map(\.locator)
+                        )
+                    }
+                )
+            }.value
+            return .object(response)
+
+        case let .slice(locator, offset, maxBytes, explicitMaxBytes):
+            guard locator.kind == .headlessSingleRow,
+                  let id,
+                  let conversation = conversations[id]
+            else {
+                throw MCPError.invalidParams("Paged headless conversation is unavailable or expired.")
+            }
+            let matches = conversation.messages.filter { $0.id == locator.itemUUID }
+            guard matches.count == 1, let msg = matches.first else {
+                throw MCPError.invalidParams("Paged headless row is missing or ambiguous.")
+            }
+            let isUser = msg.role == "user"
+            if isUser, !includeUser {
+                throw MCPError.invalidParams("Reading a user row requires include_user=true on every call.")
+            }
+            let role: OracleLogPage.Role = isUser ? .user : .assistant
+            let chatID = conversation.id
+            let baseFields: [String: Value] = [
+                "backend": .string("headless"),
+                "chat_id": .string(chatID.uuidString)
+            ]
+            var nextBaseArgs: [String: Value] = ["op": .string("read"), "chat_id": .string(chatID.uuidString)]
+            if isUser || includeUser { nextBaseArgs["include_user"] = .bool(true) }
+            let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
+                let expected = OracleLogPage.makeHeadlessSingleRowLocator(
+                    chatID: chatID, rowID: msg.id, role: role, text: msg.text
+                )
+                guard expected == locator else {
+                    throw MCPError.invalidParams("Paged headless row changed; run fresh discovery with page:{}.")
+                }
+                return try OracleLogPage.sliceBody(
+                    text: msg.text, locator: locator, role: role, source: .text, outcome: "completed",
+                    offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes,
+                    baseFields: baseFields, nextActionBaseArguments: nextBaseArgs
+                )
+            }.value
+            return .object(response)
         }
-        let messages = conversation.messages.suffix(max(1, min(limit, 50))).map {
-            Value.object(["role": .string($0.role), "text": .string($0.text)])
-        }
-        return .object([
-            "chat_id": .string(conversation.id.uuidString),
-            "messages": .array(Array(messages))
-        ])
     }
 
     func conversationReference(id: UUID) -> ConversationReference? {

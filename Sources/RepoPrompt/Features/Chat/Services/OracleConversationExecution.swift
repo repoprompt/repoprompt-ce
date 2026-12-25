@@ -248,9 +248,11 @@ struct OracleConversationExecution {
                 queryID = UUID()
             }
             let response: String
+            let saved: Bool
             do {
                 let streamed = try await executeStreamingLane(lane, queryID: queryID, message: message, context: context, ticket: prepared.ticket, tolerateFinalSaveFailure: job != nil)
                 response = streamed.text
+                saved = streamed.saved
                 if !streamed.saved {
                     try await requireCurrent()
                     try OracleHistoryAdmission.shared.require(prepared.ticket, sessionID: lane.session.id)
@@ -261,10 +263,17 @@ struct OracleConversationExecution {
                 if let job { job.recordSingleOutcome(job.isCancellationRequested ? .cancelled : .failed) }
                 throw error
             }
+            let actions: [Value]? = if job == nil, saved {
+                await [OracleConversationHistory.buildStandaloneRowAction(
+                    chatID: lane.session.id, rowID: queryID, text: response
+                )]
+            } else {
+                nil
+            }
             try await requireCurrent()
             try OracleHistoryAdmission.shared.require(prepared.ticket, sessionID: lane.session.id)
             try Task.checkCancellation()
-            let reply = ChatSendReply(chatId: lane.session.id, shortId: lane.session.shortID, mode: mode.rawValue, response: response, errors: nil)
+            let reply = ChatSendReply(chatId: lane.session.id, shortId: lane.session.shortID, mode: mode.rawValue, response: response, errors: nil, actions: actions)
             guard case var .object(value) = reply.toMCPValue() else { throw ChatToolError.internalError("Failed to encode Oracle reply") }
             value["context_id"] = .string(history.tabID.uuidString)
             value["agent_session_id"] = history.sessionID.map { .string($0.uuidString) }
@@ -325,12 +334,20 @@ struct OracleConversationExecution {
         try OracleHistoryAdmission.shared.require(prepared.ticket, groupID: completion.result.groupID.rawValue)
         history.publish(.group(completion.terminalDocument, invocationID: nil))
         if let turn = completion.terminalDocument.turns.last { context.toolSettlement?.settled(completion.result, turn.id, prepared.guidance) }
+        let groupActions: [Value]? = if job == nil {
+            await {
+                let built = await OracleConversationHistory.buildForegroundGroupActions(document: completion.terminalDocument)
+                return built.isEmpty ? nil : built
+            }()
+        } else {
+            nil
+        }
         try await requireCurrent()
         try OracleHistoryAdmission.shared.require(prepared.ticket, groupID: completion.result.groupID.rawValue)
         try Task.checkCancellation()
         let group = ContextBuilderOracleGroupReply(result: completion.result, reconciliationGuidance: prepared.guidance)
-        let reply = group.chatReply(primarySessionID: prepared.lanes[0].session.id, mode: mode.rawValue)
-        return .init(reply: reply, fields: Self.oracleGroupValue(completion.result, mode: mode.rawValue, tabContext: context, reconciliationGuidance: prepared.guidance))
+        let reply = group.chatReply(primarySessionID: prepared.lanes[0].session.id, mode: mode.rawValue, actions: groupActions)
+        return .init(reply: reply, fields: Self.oracleGroupValue(completion.result, mode: mode.rawValue, tabContext: context, reconciliationGuidance: prepared.guidance, actions: groupActions))
     }
 
     private struct StreamedLaneResult {
@@ -509,7 +526,8 @@ extension OracleConversationExecution {
         _ result: OracleGroupResult,
         mode: String,
         tabContext: OracleSendTabContext?,
-        reconciliationGuidance: String? = nil
+        reconciliationGuidance: String? = nil,
+        actions: [Value]? = nil
     ) -> [String: Value] {
         var object = ContextBuilderOracleGroupReply(
             result: result, reconciliationGuidance: reconciliationGuidance
@@ -520,6 +538,9 @@ extension OracleConversationExecution {
             "response": result.primary.response.map(Value.string) ?? .null,
             "backend": .string("app")
         ]) { _, new in new }
+        if let actions, !actions.isEmpty {
+            object["actions"] = .array(actions)
+        }
         if let tabID = tabContext?.tabID { object["context_id"] = .string(tabID.uuidString) }
         if let sessionID = tabContext?.agentModeSessionID {
             object["agent_session_id"] = .string(sessionID.uuidString)
