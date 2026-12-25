@@ -1,11 +1,11 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 import RepoPromptVCS
 
 /// Tool-level Git admission keyed by canonical repository identity. The lower-level WI-9
 /// GitProcessAdmissionController remains the global/per-repository subprocess budget.
-@MainActor
-final class MCPGitToolAdmissionController {
+final class MCPGitToolAdmissionController: Sendable {
     struct Lease: Equatable {
         fileprivate let id: UUID
         fileprivate let repositoryKeys: [String]
@@ -17,14 +17,18 @@ final class MCPGitToolAdmissionController {
         let continuation: CheckedContinuation<Lease, Error>
     }
 
+    private struct State: @unchecked Sendable {
+        var activeByRepository: [String: Int] = [:]
+        var activeLeaseIDs: Set<UUID> = []
+        var waiters: [Waiter] = []
+    }
+
     static let shared = MCPGitToolAdmissionController(
         perRepositoryLimit: MCPDomainToolAdmissionLimits.gitReadPerRepository
     )
 
     let perRepositoryLimit: Int
-    private var activeByRepository: [String: Int] = [:]
-    private var activeLeaseIDs: Set<UUID> = []
-    private var waiters: [Waiter] = []
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     init(perRepositoryLimit: Int) {
         precondition(perRepositoryLimit > 0)
@@ -40,31 +44,45 @@ final class MCPGitToolAdmissionController {
         precondition(!repositoryKeys.isEmpty)
         try Task.checkCancellation()
 
-        if canAcquire(repositoryKeys) {
-            return activate(repositoryKeys)
+        if let immediate = tryAcquireImmediate(repositoryKeys) {
+            return immediate
         }
 
         let waiterID = UUID()
         let lease = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Lease, Error>) in
-                if Task.isCancelled {
+                enum Decision {
+                    case cancelled
+                    case immediate(Lease)
+                    case queued
+                }
+                let decision: Decision = state.withLock { current in
+                    if Task.isCancelled {
+                        return .cancelled
+                    }
+                    if Self.canAcquire(repositoryKeys, activeByRepository: current.activeByRepository, limit: perRepositoryLimit),
+                       current.waiters.isEmpty
+                    {
+                        return .immediate(Self.activate(repositoryKeys, state: &current))
+                    }
+                    current.waiters.append(Waiter(
+                        id: waiterID,
+                        repositoryKeys: repositoryKeys,
+                        continuation: continuation
+                    ))
+                    return .queued
+                }
+                switch decision {
+                case .cancelled:
                     continuation.resume(throwing: CancellationError())
-                    return
+                case let .immediate(lease):
+                    continuation.resume(returning: lease)
+                case .queued:
+                    break
                 }
-                if canAcquire(repositoryKeys), waiters.isEmpty {
-                    continuation.resume(returning: activate(repositoryKeys))
-                    return
-                }
-                waiters.append(Waiter(
-                    id: waiterID,
-                    repositoryKeys: repositoryKeys,
-                    continuation: continuation
-                ))
             }
         } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.cancelWaiter(waiterID)
-            }
+            cancelWaiter(waiterID)
         }
         do {
             try Task.checkCancellation()
@@ -76,67 +94,98 @@ final class MCPGitToolAdmissionController {
     }
 
     func release(_ lease: Lease) {
-        guard activeLeaseIDs.remove(lease.id) != nil else { return }
-        for key in lease.repositoryKeys {
-            let next = max(0, (activeByRepository[key] ?? 0) - 1)
-            if next == 0 {
-                activeByRepository.removeValue(forKey: key)
-            } else {
-                activeByRepository[key] = next
+        let admitted: [(CheckedContinuation<Lease, Error>, Lease)] = state.withLock { current in
+            guard current.activeLeaseIDs.remove(lease.id) != nil else { return [] }
+            for key in lease.repositoryKeys {
+                let next = max(0, (current.activeByRepository[key] ?? 0) - 1)
+                if next == 0 {
+                    current.activeByRepository.removeValue(forKey: key)
+                } else {
+                    current.activeByRepository[key] = next
+                }
             }
+            return Self.drainAdmittableWaiters(state: &current, limit: perRepositoryLimit)
         }
-        admitWaitersInFIFOOrder()
+        for (continuation, nextLease) in admitted {
+            continuation.resume(returning: nextLease)
+        }
     }
 
     func activeCount(repositoryRoot: URL) -> Int {
-        activeByRepository[Self.repositoryKey(for: repositoryRoot)] ?? 0
+        let key = Self.repositoryKey(for: repositoryRoot)
+        return state.withLock { $0.activeByRepository[key] ?? 0 }
     }
 
     func activeCount(repositoryKey: String) -> Int {
-        activeByRepository[Self.canonicalRepositoryKey(repositoryKey)] ?? 0
+        let key = Self.canonicalRepositoryKey(repositoryKey)
+        return state.withLock { $0.activeByRepository[key] ?? 0 }
     }
 
     func waiterCount() -> Int {
-        waiters.count
+        state.withLock { $0.waiters.count }
     }
 
-    nonisolated static func repositoryKey(for checkoutRoot: URL) -> String {
+    static func repositoryKey(for checkoutRoot: URL) -> String {
         let standardizedRoot = checkoutRoot.standardizedFileURL
         let repositoryIdentity = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: standardizedRoot)?.commonDir
             ?? standardizedRoot
         return canonicalRepositoryKey(repositoryIdentity.path)
     }
 
-    private nonisolated static func canonicalRepositoryKey(_ key: String) -> String {
+    private static func canonicalRepositoryKey(_ key: String) -> String {
         URL(fileURLWithPath: key)
             .resolvingSymlinksInPath()
             .standardizedFileURL.path.lowercased()
     }
 
-    private func canAcquire(_ repositoryKeys: [String]) -> Bool {
-        repositoryKeys.allSatisfy { (activeByRepository[$0] ?? 0) < perRepositoryLimit }
-    }
-
-    private func activate(_ repositoryKeys: [String]) -> Lease {
-        let id = UUID()
-        for key in repositoryKeys {
-            activeByRepository[key, default: 0] += 1
+    private func tryAcquireImmediate(_ repositoryKeys: [String]) -> Lease? {
+        state.withLock { current in
+            guard current.waiters.isEmpty,
+                  Self.canAcquire(repositoryKeys, activeByRepository: current.activeByRepository, limit: perRepositoryLimit)
+            else { return nil }
+            return Self.activate(repositoryKeys, state: &current)
         }
-        activeLeaseIDs.insert(id)
-        return Lease(id: id, repositoryKeys: repositoryKeys)
     }
 
     private func cancelWaiter(_ waiterID: UUID) {
-        guard let index = waiters.firstIndex(where: { $0.id == waiterID }) else { return }
-        let waiter = waiters.remove(at: index)
-        waiter.continuation.resume(throwing: CancellationError())
-        admitWaitersInFIFOOrder()
+        let result: (cancelled: CheckedContinuation<Lease, Error>?, admitted: [(CheckedContinuation<Lease, Error>, Lease)]) = state.withLock { current in
+            guard let index = current.waiters.firstIndex(where: { $0.id == waiterID }) else {
+                return (nil, [])
+            }
+            let waiter = current.waiters.remove(at: index)
+            let admitted = Self.drainAdmittableWaiters(state: &current, limit: perRepositoryLimit)
+            return (waiter.continuation, admitted)
+        }
+        result.cancelled?.resume(throwing: CancellationError())
+        for (continuation, nextLease) in result.admitted {
+            continuation.resume(returning: nextLease)
+        }
     }
 
-    private func admitWaitersInFIFOOrder() {
-        while let index = waiters.firstIndex(where: { canAcquire($0.repositoryKeys) }) {
-            let waiter = waiters.remove(at: index)
-            waiter.continuation.resume(returning: activate(waiter.repositoryKeys))
+    private static func canAcquire(_ repositoryKeys: [String], activeByRepository: [String: Int], limit: Int) -> Bool {
+        repositoryKeys.allSatisfy { (activeByRepository[$0] ?? 0) < limit }
+    }
+
+    private static func activate(_ repositoryKeys: [String], state: inout State) -> Lease {
+        let id = UUID()
+        for key in repositoryKeys {
+            state.activeByRepository[key, default: 0] += 1
         }
+        state.activeLeaseIDs.insert(id)
+        return Lease(id: id, repositoryKeys: repositoryKeys)
+    }
+
+    private static func drainAdmittableWaiters(
+        state: inout State,
+        limit: Int
+    ) -> [(CheckedContinuation<Lease, Error>, Lease)] {
+        var admitted: [(CheckedContinuation<Lease, Error>, Lease)] = []
+        while let index = state.waiters.firstIndex(where: {
+            canAcquire($0.repositoryKeys, activeByRepository: state.activeByRepository, limit: limit)
+        }) {
+            let waiter = state.waiters.remove(at: index)
+            admitted.append((waiter.continuation, activate(waiter.repositoryKeys, state: &state)))
+        }
+        return admitted
     }
 }
