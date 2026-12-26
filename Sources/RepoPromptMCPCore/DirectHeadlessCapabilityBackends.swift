@@ -838,6 +838,14 @@ actor DirectHeadlessConversationBackend: DomainConversationCapabilityBackend {
     func readOracleLog(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
         let args = try request.request.mcpArguments()
         try OracleBackgroundContract.refuseHeadlessOptIn(tool: "oracle_chat_log", arguments: args)
+        guard args["page"] != nil else {
+            return try await .mcp(oracleAdapter.readLog(
+                chatID: args["chat_id"]?.stringValue,
+                limit: args["limit"]?.intValue ?? 8,
+                includeUser: args["include_user"]?.boolValue ?? false,
+                pageRequest: nil
+            ))
+        }
         let allowedArgs: Set = ["op", "chat_id", "limit", "include_user", "page"]
         let unsupported = args.keys
             .filter { !$0.hasPrefix("_") && !allowedArgs.contains($0) }

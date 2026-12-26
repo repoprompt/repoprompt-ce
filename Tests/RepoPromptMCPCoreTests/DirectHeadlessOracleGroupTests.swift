@@ -1563,6 +1563,25 @@ final class DirectHeadlessOracleGroupTests: XCTestCase {
         )
     }
 
+    private func callOracleChatLog(
+        _ args: [String: Value],
+        on target: DirectHeadlessMCPService.PreparedRuntime
+    ) async throws -> Value {
+        let resolution = try await target.runtime.domainHost.resolve(
+            toolName: "oracle_chat_log",
+            scope: .standalone(id: target.scopeID)
+        )
+        let security = try await securityContext(target)
+        let invocation = MCPDomainHostInvocation(
+            invocationID: security.invocationID,
+            connectionID: target.connectionID,
+            resolution: resolution,
+            arguments: args,
+            securityContext: security
+        )
+        return try await target.runtime.domainHost.invoke(invocation)
+    }
+
     private static func object(_ value: Value) throws -> [String: Any] {
         let data = try JSONEncoder().encode(value)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -1708,6 +1727,72 @@ final class DirectHeadlessOracleGroupTests: XCTestCase {
             XCTFail("Expected refusal when mutation.lock is missing on populated store")
         } catch {}
         XCTAssertEqual(beforeMissingLock, try Self.directoryInventory(at: oracleRoot))
+    }
+
+    func testUnpagedHeadlessReadAcceptsIncludeFinishedTrueAndFalse() async throws {
+        let fixture = try Fixture(name: "headless-unpaged-include-finished")
+        defer { fixture.cleanup() }
+        let service = fixture.service()
+        let prepared = try await service.prepareRuntime()
+        addTeardownBlock { await service.teardown(prepared) }
+        let backend = DirectHeadlessConversationBackend(
+            providerCoordinator: prepared.providerCoordinator,
+            oracleAdapter: prepared.oracleAdapter
+        )
+        try await Self.setRoster(prepared, primary: "exact", additional: [])
+        let started = try await invoke(
+            prepared: prepared,
+            backend: backend,
+            toolName: "ask_oracle",
+            arguments: ["message": .string("unpaged include_finished")]
+        )
+        let chatID = try XCTUnwrap(started["chat_id"] as? String)
+        let baseline = try await callOracleChatLog(
+            ["op": .string("read"), "chat_id": .string(chatID)], on: prepared
+        )
+        let finishedTrue = try await callOracleChatLog(
+            ["op": .string("read"), "chat_id": .string(chatID), "include_finished": .bool(true)], on: prepared
+        )
+        let finishedFalse = try await callOracleChatLog(
+            ["op": .string("read"), "chat_id": .string(chatID), "include_finished": .bool(false)], on: prepared
+        )
+        XCTAssertEqual(finishedTrue, baseline)
+        XCTAssertEqual(finishedFalse, baseline)
+        XCTAssertEqual(finishedTrue.objectValue?["messages"]?.arrayValue?.count, 2)
+    }
+
+    func testUnpagedHeadlessReadIgnoresFormerlyRejectedExtraArguments() async throws {
+        let fixture = try Fixture(name: "headless-unpaged-extra-args")
+        defer { fixture.cleanup() }
+        let service = fixture.service()
+        let prepared = try await service.prepareRuntime()
+        addTeardownBlock { await service.teardown(prepared) }
+        let backend = DirectHeadlessConversationBackend(
+            providerCoordinator: prepared.providerCoordinator,
+            oracleAdapter: prepared.oracleAdapter
+        )
+        try await Self.setRoster(prepared, primary: "exact", additional: [])
+        let started = try await invoke(
+            prepared: prepared,
+            backend: backend,
+            toolName: "ask_oracle",
+            arguments: ["message": .string("unpaged extra arguments")]
+        )
+        let chatID = try XCTUnwrap(started["chat_id"] as? String)
+        let baseline = try await callOracleChatLog(
+            ["op": .string("read"), "chat_id": .string(chatID)], on: prepared
+        )
+        let extras: [[String: Value]] = [
+            ["unexpected": .string("ignored")],
+            ["oracle_group_id": .string(UUID().uuidString)],
+            ["oracle_turn_id": .string(UUID().uuidString)]
+        ]
+        for extra in extras {
+            var args = ["op": .string("read"), "chat_id": .string(chatID)]
+            args.merge(extra) { _, new in new }
+            let response = try await callOracleChatLog(args, on: prepared)
+            XCTAssertEqual(response, baseline, "\(extra)")
+        }
     }
 }
 
