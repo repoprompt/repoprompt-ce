@@ -2329,6 +2329,26 @@ import XCTest
             XCTAssertEqual(secondWindow.queuedCommandCountForTesting, 0)
         }
 
+        func testCancelledFolderCatalogReadDoesNotEnqueueAnUnresolvedOpen() async throws {
+            let runtime = try await makeDomainRuntime()
+            let window = await makeWindow(domainRuntime: runtime)
+            window.setAutomaticCommandProcessingForTesting(false)
+            let folder = try makeFolder(named: "CancelledOpen")
+            let url = try XCTUnwrap(URL(string: "repoprompt-ce://open/\(folder.path)"))
+            let pending = WindowStatesManager.shared.pendingURLs.count
+            window.workspaceManager.setWorkspaceRoutingAuthorityDidSnapshotHandlerForTesting {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+            defer { window.workspaceManager.setWorkspaceRoutingAuthorityDidSnapshotHandlerForTesting(nil) }
+            let route = Task { @MainActor in
+                await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url, preferredLegacyWindow: window)
+            }
+            await route.value
+            XCTAssertTrue(route.isCancelled)
+            XCTAssertEqual(window.queuedCommandCountForTesting, 0)
+            XCTAssertEqual(WindowStatesManager.shared.pendingURLs.count, pending)
+        }
+
         func testRouteRetriesAnotherWindowWhenReceiverClosesDuringAuthorityAwait() async throws {
             let runtime = try await makeDomainRuntime()
             let retryWindow = await makeWindow(domainRuntime: runtime)
@@ -2423,6 +2443,67 @@ import XCTest
 
             XCTAssertEqual(oldestWindow.promptManager.promptText, "after")
             XCTAssertEqual(oldestWindow.workspaceManager.activeWorkspace?.repoPaths, [folder.path])
+        }
+
+        func testBareFolderURLRevealsTheExistingWindowWithoutSwitchingTheReceiver() async throws {
+            let owner = await makeWindow()
+            let receiver = await makeWindow()
+            let folder = try makeFolder(named: "Existing Project")
+            let workspace = WorkspaceModel(name: "Existing Workspace", repoPaths: [folder.path])
+            owner.workspaceManager.workspaces.append(workspace)
+            receiver.workspaceManager.workspaces.append(workspace)
+            let opened = await owner.workspaceManager.switchWorkspace(
+                to: workspace, saveState: false, reason: "bareFolderURLFixture"
+            )
+            XCTAssertEqual(opened, .switched)
+            let initialWorkspace = receiver.workspaceManager.activeWorkspaceID
+            XCTAssertNotEqual(initialWorkspace, workspace.id)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            owner.attachWindow(window)
+            window.orderOut(nil)
+            defer {
+                window.orderOut(nil)
+                owner.attachWindow(nil)
+            }
+            owner.promptManager.promptText = "keep this draft"
+            owner.setAutomaticCommandProcessingForTesting(false)
+            receiver.setAutomaticCommandProcessingForTesting(false)
+            let url = try XCTUnwrap(URL(string: "repoprompt-ce://open/\(folder.path)"))
+            XCTAssertFalse(window.isVisible)
+
+            await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url, preferredLegacyWindow: receiver)
+            await receiver.processCommands()
+            await owner.processCommands()
+
+            XCTAssertTrue(window.isVisible)
+            XCTAssertEqual(owner.workspaceManager.activeWorkspaceID, workspace.id)
+            XCTAssertEqual(owner.promptManager.promptText, "keep this draft")
+            XCTAssertEqual(receiver.workspaceManager.activeWorkspaceID, initialWorkspace)
+        }
+
+        func testFolderURLRespectsExplicitBackgroundAndPayloadRouting() async throws {
+            let window = await makeWindow()
+            let base = "repoprompt-ce://open//Users/example/projects/sample"
+            let bare = try XCTUnwrap(URL(string: base))
+            let open = try XCTUnwrap(window.decodeOpenCommand(from: bare))
+            XCTAssertEqual(open.folderPath, "/Users/example/projects/sample")
+            XCTAssertEqual(open.focus, true)
+            let encoded = try XCTUnwrap(URL(string: base + "%20A%252FB"))
+            XCTAssertEqual(window.decodeOpenCommand(from: encoded)?.folderPath, "/Users/example/projects/sample A%2FB")
+            for invalidPath in ["%00", "%FF"] {
+                let invalid = try XCTUnwrap(URL(string: base + invalidPath))
+                XCTAssertNil(window.decodeOpenCommand(from: invalid))
+            }
+            let background = try XCTUnwrap(URL(string: base + "?focus=false"))
+            XCTAssertEqual(window.decodeOpenCommand(from: background)?.focus, false)
+            for query in ["?files=main.swift", "?prompt=review", "?ephemeral=true", "?focus=invalid"] {
+                let url = try XCTUnwrap(URL(string: base + query))
+                let command = try XCTUnwrap(window.decodeOpenCommand(from: url))
+                XCTAssertNil(command.focus, query)
+            }
         }
 
         func testFocusedPersistentRouteUsesAlreadyActiveMatchingWindow() async throws {

@@ -13,6 +13,11 @@ private enum DomainWorkspaceModelEncoder {
 /// App-model encoding and its lossless-recovery verdict belong to workspace preparation, not
 /// the generic domain authority transport. These synchronous helpers also serve digest receipts.
 extension DomainWorkspaceAuthorityClient {
+    /// Session hosts share the catalog's bounded decode cache and serialized codec work.
+    var documentPreparation: WorkspaceDocumentPreparation {
+        WorkspaceFileDecodeCache.shared.documentPreparation
+    }
+
     /// The exact digest used by document submission, shared with presentation write receipts.
     static func documentDigest(for workspace: WorkspaceModel) throws -> String {
         try DomainContentDigest.sha256(DomainWorkspaceModelEncoder.encode(workspace))
@@ -182,6 +187,33 @@ actor WorkspaceDocumentPreparation {
         )
         guard workspace.id == document.workspaceID else { throw CocoaError(.fileReadCorruptFile) }
         return workspace
+    }
+
+    /// First send writes the full model, including when rebasing on another editor's
+    /// changes. Never publish a projection that normalized an existing tab away.
+    func workspaceForAgentCreation(from document: DomainWorkspaceDocument) throws -> WorkspaceModel {
+        try Task.checkCancellation()
+        let workspace = try sessionWorkspace(from: document)
+        guard !workspace.composeTabsDecodeWasLossy, !workspace.discardedOverlappingStashDuringDecode else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return workspace
+    }
+
+    /// The session may have been named while the provider was preparing a reply.
+    /// Check the exact document that will be patched, on the same actor as first send.
+    func namingDefaultAgentTab(
+        _ name: String, in document: DomainWorkspaceDocument, tabID: UUID, sessionID: UUID
+    ) throws -> DomainWorkspaceDocument? {
+        try Task.checkCancellation()
+        let workspace = try sessionWorkspace(from: document)
+        guard !workspace.composeTabsDecodeWasLossy,
+              let tab = workspace.composeTabs.first(where: { $0.id == tabID }),
+              tab.activeAgentSessionID == sessionID
+        else { throw DomainWorkspaceDocumentError.invalidContext(tabID) }
+        guard tab.hasDefaultName, tab.name != name else { return nil }
+        try Task.checkCancellation()
+        return try document.patchingAgentTabName(name, contextID: tabID, sessionID: sessionID, modified: Date())
     }
 
     func document(for workspace: WorkspaceModel, fileURL: URL) throws -> DomainWorkspaceDocument {

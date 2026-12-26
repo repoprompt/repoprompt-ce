@@ -163,6 +163,56 @@ import XCTest
             }
         }
 
+        func testFirstSendCannotRewriteAWorkspaceThatNormalizedAwayAStash() async throws {
+            var workspace = WorkspaceModel(name: "First send", repoPaths: [])
+            let draft = ComposeTabState(id: UUID(), name: "T1")
+            workspace.composeTabs = [draft]
+            workspace.activeComposeTabID = draft.id
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspace.id).json")
+            let preparation = WorkspaceFileDecodeCache.shared.documentPreparation
+            let original = try DomainWorkspaceAuthorityClient.document(for: workspace, fileURL: url)
+            let ready = try await preparation.workspaceForAgentCreation(from: original)
+            XCTAssertEqual(ready.composeTabs.map(\.id), [draft.id])
+
+            workspace.stashedTabs = [StashedTab(tab: ComposeTabState(id: draft.id, name: "Keep this copy"))]
+            let conflicting = try DomainWorkspaceAuthorityClient.document(for: workspace, fileURL: url)
+            let projected = try await preparation.sessionWorkspace(from: conflicting)
+            XCTAssertTrue(projected.discardedOverlappingStashDuringDecode)
+            XCTAssertTrue(projected.stashedTabs.isEmpty)
+            do {
+                _ = try await preparation.workspaceForAgentCreation(from: conflicting)
+                XCTFail("A cached projection that hid a stashed tab must not seed a first-send write")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileReadCorruptFile)
+            }
+        }
+
+        func testTitlePreparationReusesTheCapturedWorkspaceAndRejectsStaleBindings() async throws {
+            let sessionID = UUID()
+            let tab = ComposeTabState(id: UUID(), name: "T7", activeAgentSessionID: sessionID)
+            var workspace = WorkspaceModel(name: "Title preparation", repoPaths: [])
+            workspace.composeTabs = [tab] + (0 ..< 128).map { ComposeTabState(id: UUID(), name: "Tab \($0)") }
+            workspace.activeComposeTabID = tab.id
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspace.id).json")
+            let document = try DomainWorkspaceAuthorityClient.document(for: workspace, fileURL: url)
+            let cache = WorkspaceFileDecodeCache.shared
+            let preparation = cache.documentPreparation
+            _ = try await preparation.sessionWorkspace(from: document)
+            let before = cache.digestDecodeStatsForTesting()
+            let update = try await preparation.namingDefaultAgentTab("New title", in: document, tabID: tab.id, sessionID: sessionID)
+            let renamed = try XCTUnwrap(update)
+            XCTAssertGreaterThan(cache.digestDecodeStatsForTesting().hits, before.hits)
+            XCTAssertEqual(renamed.metadata.contexts.first?.name, "New title")
+            let second = try await preparation.namingDefaultAgentTab("Overwrite", in: renamed, tabID: tab.id, sessionID: sessionID)
+            XCTAssertNil(second)
+            do {
+                _ = try await preparation.namingDefaultAgentTab("Wrong", in: document, tabID: tab.id, sessionID: UUID())
+                XCTFail("A different session cannot rename this tab")
+            } catch let error as DomainWorkspaceDocumentError {
+                XCTAssertEqual(error, .invalidContext(tab.id))
+            }
+        }
+
         func testIndependentHostSetStatusNamesDefaultTabOnceAndPreservesCustomTitles() async throws {
             try await checkNaming(for: .claudeCode, dispatch: .claudeNativeSend(UUID()))
             try await checkNaming(for: .codexExec, dispatch: .codexNativeSend(UUID()))

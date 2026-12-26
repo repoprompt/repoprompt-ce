@@ -56,7 +56,15 @@ extension WorkspaceManagerViewModel {
         #if DEBUG
             await workspaceRoutingAuthorityDidSnapshotHandlerForTesting?()
         #endif
-        return decodeDomainWorkspaceRoutingSnapshot(snapshot)
+        do {
+            let decoded = try await domainWorkspaceAuthorityClient.documentPreparation.decodeAllOrThrow(snapshot.workspaces)
+            return decoded.models
+        } catch is CancellationError {
+            return nil
+        } catch {
+            Self.logger.error("Domain workspace routing snapshot decode failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
     }
 
     nonisolated static func qualifiesAsAgentOpenDestination(_ workspace: some WorkspaceMenuItem) -> Bool {
@@ -169,7 +177,8 @@ extension WorkspaceManagerViewModel {
             do {
                 return try .matched(Self.decodeDomainWorkspaceProjection(
                     documentBytes: snapshot.document.documentBytes,
-                    fileURL: snapshot.document.fileURL
+                    fileURL: snapshot.document.fileURL,
+                    knownDigest: snapshot.document.contentDigest
                 ))
             } catch {
                 reportDomainProjectionFailure(error)
@@ -181,22 +190,6 @@ extension WorkspaceManagerViewModel {
             return .recoveryBlocked
         case .changed:
             return .changed
-        }
-    }
-
-    func decodeDomainWorkspaceRoutingSnapshot(
-        _ snapshot: DomainWorkspaceCatalogSnapshot
-    ) -> [WorkspaceModel]? {
-        do {
-            return try snapshot.workspaces.map {
-                try Self.decodeDomainWorkspaceProjection(
-                    documentBytes: $0.document.documentBytes,
-                    fileURL: $0.document.fileURL
-                )
-            }
-        } catch {
-            Self.logger.error("Domain workspace routing snapshot decode failed: \(error.localizedDescription, privacy: .public)")
-            return nil
         }
     }
 

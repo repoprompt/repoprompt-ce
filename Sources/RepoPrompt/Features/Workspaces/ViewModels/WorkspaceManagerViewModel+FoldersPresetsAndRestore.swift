@@ -739,17 +739,6 @@ extension WorkspaceManagerViewModel {
         )
     }
 
-    private func persistentFolderOpenCandidates(
-        from snapshot: DomainWorkspaceCatalogSnapshot
-    ) throws -> [WorkspaceModel] {
-        guard let candidates = decodeDomainWorkspaceRoutingSnapshot(snapshot) else {
-            let error = PersistentFolderOpenError.authoritySnapshotUnavailable
-            reportDomainProjectionFailure(error)
-            throw error
-        }
-        return candidates
-    }
-
     @MainActor
     func pickFolderAndOpenWorkspace(
         title: String,

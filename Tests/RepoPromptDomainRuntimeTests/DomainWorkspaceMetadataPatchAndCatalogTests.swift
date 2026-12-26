@@ -22,6 +22,39 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertThrowsError(try decode(#""composeTabs":[{"id":"\#(tabID)","future":1e999}]"#))
     }
 
+    func testAgentTitlePatchPreservesOpaqueFieldsAndExecutionIdentity() throws {
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        let tabID = UUID()
+        let siblingID = UUID()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+        let target: [String: Any] = [
+            "id": tabID.uuidString, "name": "T7", "activeAgentSessionID": sessionID.uuidString,
+            "future": ["version": 23], "promptText": "draft"
+        ]
+        let sibling: [String: Any] = ["id": siblingID.uuidString, "name": "Manual", "future": [1, 2]]
+        var raw: [String: Any] = ["id": workspaceID.uuidString, "future": true, "composeTabs": [sibling, target]]
+        func decode() throws -> DomainWorkspaceDocument {
+            try DomainWorkspaceDocument.decode(documentBytes: JSONSerialization.data(withJSONObject: raw), fileURL: url)
+        }
+        let original = try decode()
+        let modified = Date(timeIntervalSinceReferenceDate: 1234)
+        let renamed = try original.patchingAgentTabName("New title", contextID: tabID, sessionID: sessionID, modified: modified)
+        XCTAssertEqual(renamed.metadata.contexts.map(\.name), ["Manual", "New title"])
+        XCTAssertEqual(renamed.executionContentDigest, original.executionContentDigest)
+        XCTAssertNotEqual(renamed.contentDigest, original.contentDigest)
+        var expected = target
+        expected["name"] = "New title"
+        expected["lastModified"] = modified.timeIntervalSinceReferenceDate
+        raw["composeTabs"] = [sibling, expected]
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: renamed.documentBytes) as? NSDictionary)
+        XCTAssertEqual(result, raw as NSDictionary)
+        XCTAssertThrowsError(try original.patchingAgentTabName("Wrong", contextID: tabID, sessionID: UUID(), modified: modified))
+        raw["stashedTabs"] = [["tab": target]]
+        let ambiguous = try decode()
+        XCTAssertThrowsError(try ambiguous.patchingAgentTabName("Wrong", contextID: tabID, sessionID: sessionID, modified: modified))
+    }
+
     func testLazyContextsRetainUnknownFieldsAndUseTheirOwnCanonicalDigests() throws {
         let workspaceID = UUID()
         let tabIDs = [UUID(), UUID()]
