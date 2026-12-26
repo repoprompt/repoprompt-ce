@@ -32,13 +32,6 @@ actor ACPActiveRequestRegistry {
     func remove(id: UUID) {
         entries.removeValue(forKey: id)
     }
-
-    func snapshotAndDispose() -> [ACPActiveRequestEntry] {
-        isDisposed = true
-        let snapshot = Array(entries.values)
-        entries.removeAll()
-        return snapshot
-    }
 }
 
 actor ACPDiagnosticsBuffer {
@@ -65,11 +58,6 @@ actor ACPDiagnosticsBuffer {
             print("\(logPrefix) \(describe(event))")
         }
         guard let text = text(for: event) else { return }
-        append(text)
-    }
-
-    func recordText(_ text: String?) {
-        guard let text = normalized(text) else { return }
         append(text)
     }
 

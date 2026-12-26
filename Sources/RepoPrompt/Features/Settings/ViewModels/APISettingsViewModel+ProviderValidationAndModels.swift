@@ -143,35 +143,6 @@ extension APISettingsViewModel {
         }
     }
 
-    func addCustomOpenRouterModel(_ inputName: String) {
-        Task {
-            let prefix = "openrouter_custom_"
-            let normalizedName = inputName.hasPrefix(prefix) ? inputName : (prefix + inputName)
-            if !customOpenRouterModels.contains(normalizedName) {
-                do {
-                    let rawModelName = String(normalizedName.dropFirst(prefix.count))
-                    let isValid = try await aiQueriesService.testOpenRouterAPI(
-                        with: openRouterApiKey,
-                        model: .openrouterCustom(name: rawModelName)
-                    )
-                    if isValid {
-                        customOpenRouterModels.append(normalizedName)
-                        validOpenRouterModels.insert(rawModelName)
-                        UserDefaults.standard.set(customOpenRouterModels, forKey: "CustomOpenRouterModels")
-                    } else {
-                        print("The custom model \(normalizedName) is invalid.")
-                    }
-                    self.isAddingCustomModel = false
-                    await updateAvailableModels()
-                } catch {
-                    print("Error testing OpenRouter model: \(error)")
-                    self.isAddingCustomModel = false
-                    self.lastErrorMessage = "Failed to add model: \(error.localizedDescription)"
-                }
-            }
-        }
-    }
-
     func removeCustomOpenRouterModel(at index: Int) {
         let modelName = customOpenRouterModels[index]
         customOpenRouterModels.remove(at: index)
@@ -179,24 +150,6 @@ extension APISettingsViewModel {
         UserDefaults.standard.set(customOpenRouterModels, forKey: "CustomOpenRouterModels")
         Task {
             await updateAvailableModels()
-        }
-    }
-
-    func testOpenRouterModel(_ modelName: String) {
-        Task {
-            do {
-                let isValid = try await aiQueriesService.testOpenRouterAPI(with: openRouterApiKey, model: .openrouterCustom(name: modelName))
-                if isValid {
-                    validOpenRouterModels.insert(modelName)
-                } else {
-                    validOpenRouterModels.remove(modelName)
-                }
-                await updateAvailableModels()
-            } catch {
-                print("Error testing OpenRouter model: \(error)")
-                validOpenRouterModels.remove(modelName)
-                await updateAvailableModels()
-            }
         }
     }
 
@@ -944,17 +897,6 @@ extension APISettingsViewModel {
     }
 
     #if DEBUG
-        func test_refreshManagedCodexAccountSnapshotIfConnected() async {
-            await refreshManagedCodexAccountSnapshotIfConnected()
-        }
-
-        func test_applyAuthoritativeCodexDisconnectedState() {
-            applyAuthoritativeCodexDisconnectedState()
-        }
-
-        func test_startCodexModelsSubscriptionIfNeeded() {
-            startCodexModelsSubscriptionIfNeeded()
-        }
 
         var test_hasCodexModelsSubscriptionTask: Bool {
             codexModelsTask != nil
@@ -976,12 +918,6 @@ extension APISettingsViewModel {
             contextBuilderProviderValidationTask != nil
         }
 
-        func test_cancelAndDrainCodexModelsSubscription() async {
-            let task = codexModelsTask
-            task?.cancel()
-            codexModelsTask = nil
-            await task?.value
-        }
     #endif
 
     func updateGrokModels() async {

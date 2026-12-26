@@ -123,17 +123,6 @@ public final class WorkspaceApprovalManager {
         }
     }
 
-    public func cancelAllPending() {
-        let ids = outstandingRequestIDs
-        requestsByID.removeAll()
-        outstandingRequestIDs.removeAll()
-        pendingRequest = nil
-        presentedTargetWindowID = nil
-        isApprovalOverlayVisible = false
-        guard !ids.isEmpty else { return }
-        Task { await broker.cancel(requestIDs: ids) }
-    }
-
     public func cancelPending(forWindowID windowID: Int) {
         let ids = Set(requestsByID.values.compactMap { request in
             request.windowID == windowID ? request.id : nil

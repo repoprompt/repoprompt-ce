@@ -184,26 +184,6 @@ extension CodexAgentModeCoordinator {
         codexStallWatchdogTasksByTabID.cancelAll()
     }
 
-    private static func runningBashProcessScan(in items: [AgentChatItem]) -> RunningBashProcessScan {
-        var entries: [RunningBashProcessScanEntry] = []
-        var processIDs: Set<String> = []
-        for index in items.indices {
-            let item = items[index]
-            guard item.kind == .toolResult else { continue }
-            guard normalizedExternalToolName(item.toolName) == "bash" else { continue }
-            let parsed = BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON)
-            guard parsed.isRunning else { continue }
-            guard let processID = parsed.processID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !processID.isEmpty
-            else {
-                continue
-            }
-            entries.append(.init(index: index, processID: processID))
-            processIDs.insert(processID)
-        }
-        return RunningBashProcessScan(entries: entries, processIDs: processIDs)
-    }
-
     #if DEBUG
         func codexEventMetricKind(_ event: CodexNativeSessionController.Event) -> String {
             switch event {
@@ -367,24 +347,6 @@ extension CodexAgentModeCoordinator {
             presentationRuntime.requestUIRefresh(for: session)
             persistenceRuntime?.scheduleSave(for: session)
         }
-    }
-
-    @discardableResult
-    private func applyCodexCommandExecutionRunningUpdate(
-        _ runningUpdate: CodexNativeSessionController.CommandExecutionRunningUpdate,
-        session: AgentTabSession
-    ) -> Bool {
-        applyLiveBashRunningUpdate(runningUpdate, session: session, observedAt: Date()).didChange
-    }
-
-    @discardableResult
-    private func applyCodexCommandExecutionRunningUpdate(
-        _ runningUpdate: CodexNativeSessionController.CommandExecutionRunningUpdate,
-        session: AgentTabSession,
-        runningItemIndex: inout CodexCommandExecutionTranscriptProjector.CommandExecutionRunningItemIndex?
-    ) -> Bool {
-        runningItemIndex = nil
-        return applyLiveBashRunningUpdate(runningUpdate, session: session, observedAt: Date()).didChange
     }
 
     func reconcilePersistedCodexCommandStatusIfNeeded(
@@ -733,22 +695,6 @@ extension CodexAgentModeCoordinator {
         }
     }
 
-    func cancelCodexRun(_ session: AgentTabSession) async {
-        guard session.selectedAgent == .codexExec else { return }
-        let expectedRunID = session.runID
-        let capturedTarget = captureCodexCancellationTarget(
-            session,
-            expectedRunID: expectedRunID
-        )
-        drainCodexTerminalBuffersForCancellation(session)
-        let teardown = prepareCodexCancellationTeardown(
-            session,
-            expectedRunID: expectedRunID,
-            capturedTarget: capturedTarget
-        )
-        await teardown?()
-    }
-
     /// Tab/context-terminal shutdown with force semantics (unless
     /// `preserveNonCodexRunState` / `reclaimOnlyIfStillIdle` narrow it): any run
     /// identity present after the awaits must not survive. Workspace-switch
@@ -912,14 +858,6 @@ extension CodexAgentModeCoordinator {
                 isError: isError,
                 session: session
             )
-        }
-
-        @MainActor
-        func testFinalizePendingToolCalls(
-            in session: AgentTabSession,
-            turnStatus: CodexNativeSessionController.TurnStatus
-        ) {
-            finalizePendingToolCalls(in: session, turnStatus: turnStatus)
         }
 
         @MainActor

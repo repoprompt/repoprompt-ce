@@ -70,12 +70,6 @@ enum MCPIntegrationHelper {
         )
     }
 
-    /// Codex config overrides for headless agent runs.
-    /// Returns array of "-c" flag arguments.
-    static func codexConfigOverrides(for context: CLIToolContext) -> [String] {
-        CodexIntegrationConfiguration.configOverrides(for: context)
-    }
-
     typealias RepoPromptPermissionAutoApprovalMatch = RepoPromptPermissionAutoApproval.Match
 
     private static func canonicalizedPath(for path: String) -> String {
@@ -264,10 +258,6 @@ enum MCPIntegrationHelper {
         CodexIntegrationConfiguration.mcpServerEntries()
     }
 
-    static func codexMCPServerNames() -> [String] {
-        CodexIntegrationConfiguration.mcpServerNames()
-    }
-
     /// Installs the RepoPrompt MCP server into RepoPrompt's isolated Codex config.
     ///
     /// Invoked from the UI when users opt-in to the integration. Ensures our MCP server exists and is
@@ -307,14 +297,6 @@ enum MCPIntegrationHelper {
         CodexIntegrationConfiguration.ensureServerForDiscovery(launchSnapshot: launchSnapshot)
     }
 
-    static func codexConfigContainsRepoPrompt() -> Bool {
-        CodexIntegrationConfiguration.configContainsRepoPrompt()
-    }
-
-    static func removeCodexInstallEntry() {
-        CodexIntegrationConfiguration.removeInstallEntry()
-    }
-
     /// Ensures existing Codex CLI configs include the RepoPrompt V5 MCP policy:
     /// the preserved 10,000-active-second server timeout and enabled parallel tool calls.
     /// Codex has no per-tool timeout exemption, so the long timeout protects synchronous
@@ -336,11 +318,6 @@ enum MCPIntegrationHelper {
     }
 
     // MARK: – OpenCode CLI --------------------------------------------------------
-
-    /// Checks if the OpenCode config contains a RepoPrompt MCP server entry.
-    static func openCodeConfigContainsRepoPrompt() -> Bool {
-        OpenCodeIntegrationConfiguration.configContainsRepoPrompt()
-    }
 
     /// Installs the RepoPrompt MCP server into OpenCode CLI (`~/.config/opencode/opencode.json`).
     ///
@@ -379,14 +356,6 @@ enum MCPIntegrationHelper {
                 .appendingPathComponent("\(name)\(suffix)", isDirectory: true)
                 .appendingPathComponent("agents", isDirectory: true)
                 .appendingPathComponent("openai.yaml")
-        }
-    }
-
-    /// Returns the skill directory URLs for all skills in a parent directory.
-    private static func skillDirectoryURLs(in parentDir: URL, suffix: String) -> [URL] {
-        skillNames.map { name in
-            parentDir
-                .appendingPathComponent("\(name)\(suffix)", isDirectory: true)
         }
     }
 
@@ -999,28 +968,6 @@ enum MCPIntegrationHelper {
     }
 
     // MARK: - Agents Skills Installation Detection
-
-    /// Checks if global agents skills are installed.
-    /// Only returns true if at least one RepoPrompt-managed skill file exists.
-    /// - Parameter useCLIVariant: If true, checks for CLI variant skills.
-    /// - Returns: True if any managed skill files exist.
-    static func agentsSkillsInstalled(useCLIVariant: Bool) -> Bool {
-        let suffix = useCLIVariant ? "-cli" : ""
-        let skillsDir = agentsSkillsDirectoryURL()
-        return anyManagedSkillFilesExist(in: skillsDir, suffix: suffix)
-    }
-
-    /// Checks if per-project agents skills are installed.
-    /// Only returns true if at least one RepoPrompt-managed skill file exists.
-    /// - Parameters:
-    ///   - workspacePath: Path to the workspace/project folder.
-    ///   - useCLIVariant: If true, checks for CLI variant skills.
-    /// - Returns: True if any managed skill files exist.
-    static func agentsSkillsInstalled(workspacePath: String, useCLIVariant: Bool) -> Bool {
-        let suffix = useCLIVariant ? "-cli" : ""
-        let skillsDir = agentsSkillsDirectoryURL(workspacePath: workspacePath)
-        return anyManagedSkillFilesExist(in: skillsDir, suffix: suffix)
-    }
 
     // MARK: - Agents Skills Installation
 

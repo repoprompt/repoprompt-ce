@@ -91,98 +91,6 @@ extension WorkspaceFilesViewModel {
 
         return .pathOutsideWorkspace(input: rawInput, visibleRoots: roots)
     }
-
-    func normalizeFilterPaths(_ paths: [String]) async -> [String] {
-        let selectedPaths = Set(selectedFiles.map(\.fullPath))
-        var normalized: [String] = []
-        normalized.reserveCapacity(paths.count)
-
-        for path in paths {
-            let rawTrimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-            let hadTrailingSlash = rawTrimmed.hasSuffix("/")
-
-            let standardized = normalizeUserInputPath(path)
-            if standardized.hasPrefix("/") {
-                normalized.append(standardized)
-                continue
-            }
-
-            if let issue = exactPathResolutionIssue(for: standardized, kind: .either) {
-                switch issue {
-                case .ambiguousAlias, .ambiguousRootMatch:
-                    normalized.append((standardized as NSString).standardizingPath)
-                    continue
-                default:
-                    break
-                }
-            }
-
-            // Check for bare root alias (e.g., "RepoPrompt" or "RepoPrompt/")
-            if let rootAbs = resolveBareVisibleRootAliasAbsolutePath(standardized) {
-                normalized.append(rootAbs)
-                continue
-            }
-
-            // Check for alias-prefixed path with remainder (e.g., "RepoPrompt/src")
-            switch resolveVisibleAliasPrefixedAbsolutePathResolution(standardized, requireRemainder: true) {
-            case let .resolved(abs):
-                normalized.append(abs)
-                continue
-            default:
-                break
-            }
-
-            // Respect explicit directory intent and avoid file-path fuzzy resolution.
-            if hadTrailingSlash {
-                normalized.append(standardized)
-                continue
-            }
-
-            if let lookup = await workspaceFileContextStore.lookupPath(
-                WorkspacePathLookupRequest(
-                    userPath: standardized,
-                    profile: .uiAssisted,
-                    selectedFileFullPaths: selectedPaths
-                )
-            ) {
-                normalized.append(lookup.location.absolutePath)
-            } else {
-                normalized.append(standardized)
-            }
-        }
-
-        return normalized
-    }
-
-    /// Resolves a bare root alias (just the root name, no subpath) to its absolute path.
-    /// Returns `nil` if the input is not a bare root alias or is ambiguous.
-    ///
-    /// Examples:
-    /// - "RepoPrompt/" → "/Users/.../RepoPrompt" (trailing slash is stripped)
-    /// - "RepoPrompt/src" → nil (has remainder, use resolveVisibleAliasPrefixedAbsolutePathResolution instead)
-    /// - "/absolute/path" → nil (absolute paths are not aliases)
-    @MainActor
-    private func resolveBareVisibleRootAliasAbsolutePath(_ userPath: String) -> String? {
-        let standardized = normalizeUserInputPath(userPath)
-
-        // Absolute paths are not aliases
-        guard !standardized.hasPrefix("/") else { return nil }
-
-        // Trim leading/trailing slashes to get the bare alias
-        let trimmed = standardized.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !trimmed.isEmpty else { return nil }
-
-        // Must be a single component (no "/" inside) to be a bare root alias
-        guard !trimmed.contains("/") else { return nil }
-
-        // Use existing alias classification
-        switch checkVisibleRootAliasPrefix(trimmed, requireRemainder: false) {
-        case let .uniqueRoot(root, _):
-            return root.standardizedFullPath
-        default:
-            return nil
-        }
-    }
 }
 
 @inline(__always)
@@ -264,20 +172,6 @@ extension WorkspaceFilesViewModel {
     @MainActor
     func resetSelection() {
         commitSelectionState([], [])
-    }
-
-    /// Remove a single file from selection state if present. Returns true if a change occurred.
-    @MainActor
-    @discardableResult
-    private func removeSelectedFileIfPresent(_ file: FileViewModel) -> Bool {
-        var newIDs = selectedFileIDs
-        let removed = (newIDs.remove(file.id) != nil)
-        if removed {
-            var newFiles = selectedFiles
-            newFiles.removeAll { $0.id == file.id }
-            commitSelectionState(newFiles, newIDs)
-        }
-        return removed
     }
 
     /// Remove a set of selected IDs along with their corresponding files. Returns true if any change occurred.
@@ -430,11 +324,6 @@ extension WorkspaceFilesViewModel {
         }
 
         @MainActor
-        func waitForAutoCodemapSyncForTesting() async {
-            await autoCodemapSyncTask?.value
-        }
-
-        @MainActor
         func handleCodemapMarkerReadinessForTesting(
             _ event: WorkspaceCodemapMarkerReadinessEvent
         ) {
@@ -449,24 +338,6 @@ extension WorkspaceFilesViewModel {
         @MainActor
         var automaticCodemapSelectionGenerationForTesting: UInt64 {
             autoCodemapSelectionGeneration
-        }
-
-        @MainActor
-        func armAutomaticCodemapReadinessRetryForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch,
-            fileID: UUID
-        ) {
-            invalidateAutomaticCodemapSelection()
-            autoCodemapReadinessRetryAvailable = true
-            armAutomaticCodemapReadinessRetry(
-                pendingMarkers: [AutomaticCodemapPendingMarker(
-                    rootEpoch: rootEpoch,
-                    fileID: fileID,
-                    requestGeneration: 1
-                )],
-                generation: autoCodemapSelectionGeneration,
-                sourceIDs: visibleSelectedFileIDs()
-            )
         }
 
         @MainActor
@@ -510,46 +381,8 @@ extension WorkspaceFilesViewModel {
     #endif
 
     @MainActor
-    func clearAutoCodemapFiles(disableAuto: Bool = true) {
-        if disableAuto {
-            enterManualCodemapMode()
-        }
-        guard !autoCodemapFiles.isEmpty else { return }
-        resetAutoCodemapFiles([])
-    }
-
-    @MainActor
-    func flushAutoCodemapSyncNowIfNeeded() async {
-        autoCodemapSyncTask?.cancel()
-        autoCodemapSyncTask = nil
-        autoCodemapReadinessRetryTask?.cancel()
-        autoCodemapReadinessRetryTask = nil
-        guard codemapAutoEnabled else { return }
-
-        autoCodemapSelectionGeneration &+= 1
-        autoCodemapReadinessRetryAvailable = true
-        autoCodemapReadinessRetryPending = false
-        autoCodemapPendingMarkers.removeAll()
-        let generation = autoCodemapSelectionGeneration
-        let sourceIDs = visibleSelectedFileIDs()
-        if !autoCodemapFiles.isEmpty {
-            resetAutoCodemapFiles([])
-        }
-        await resolveAutomaticCodemaps(
-            generation: generation,
-            sourceIDs: sourceIDs,
-            requestPolicy: automaticCodemapSelectionRequestPolicy
-        )
-    }
-
-    @MainActor
     func isAutoCodemapFile(_ file: FileViewModel) -> Bool {
         autoCodemapFileIDs.contains(file.id)
-    }
-
-    @MainActor
-    func isManualCodemapFile(_ file: FileViewModel) -> Bool {
-        manualCodemapFileIDs.contains(file.id)
     }
 
     @MainActor
@@ -1022,31 +855,6 @@ extension WorkspaceFilesViewModel {
                 ]
             )
         #endif
-    }
-
-    @MainActor
-    func computeSelectedIDs(from stored: StoredSelection) -> Set<UUID> {
-        var ids = Set<UUID>()
-        for rawPath in stored.selectedPaths {
-            let standardized = standardizedStoredSelectionPath(rawPath)
-            if let file = fileHierarchyIndex.filesByFullPath[standardized] {
-                ids.insert(file.id)
-            }
-        }
-        return ids
-    }
-
-    @MainActor
-    func setFileAsFullContent(_ file: FileViewModel) {
-        performSelectionBatch {
-            if !file.isChecked {
-                file.setIsChecked(true)
-            }
-        }
-
-        removeSelectionSlices(forFileID: file.id)
-        removeCodemapFile(file)
-        requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
     }
 
     @MainActor

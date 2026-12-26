@@ -630,12 +630,6 @@ final class ClaudeAgentModeCoordinator {
         await handler.startTracking(runID: runID, session: session, clientNameHint: session.selectedAgent.mcpClientNameHint)
     }
 
-    #if DEBUG
-        func testToolTrackingHandler(for session: AgentTabSession) -> ClaudeAgentToolTrackingHandler {
-            toolHandler(for: session)
-        }
-    #endif
-
     func toolHandler(for session: AgentTabSession) -> ClaudeAgentToolTrackingHandler {
         if let existing = toolHandlerByTabID[session.tabID] {
             existing.hooks = toolTrackingHooks
@@ -1079,12 +1073,6 @@ final class ClaudeAgentModeCoordinator {
                 toolHandler: nil,
                 contextEpoch: currentClaudeRuntimeEpoch(for: session)
             )
-        }
-
-        func test_hasPendingOrRetiredResumeTransfers(
-            for session: AgentTabSession
-        ) -> Bool {
-            lifecycleState.hasPendingOrRetiredResumeTransferTracking(for: session.tabID)
         }
 
         func test_setProviderInputRouteWaitBudget(perWaitSeconds: TimeInterval, totalSeconds: TimeInterval) {

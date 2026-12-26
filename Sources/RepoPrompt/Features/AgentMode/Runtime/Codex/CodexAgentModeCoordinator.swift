@@ -743,24 +743,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
     }
 
-    func restoreCodexSelection(
-        from agentSession: AgentSession,
-        session: AgentTabSession
-    ) {
-        guard session.selectedAgent == .codexExec else { return }
-        guard let modelRaw = agentSession.agentModel,
-              !modelRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            return
-        }
-        let parsed = CodexModelSpecifier(raw: modelRaw)
-        let normalizedModel = Self.normalizedCodexSelectionModelRaw(from: modelRaw)
-        session.selectedModelRaw = normalizedModel
-        session.selectedReasoningEffortRaw =
-            CodexReasoningEffort.parse(agentSession.agentReasoningEffort)?.rawValue
-                ?? parsed.reasoningEffort?.rawValue
-    }
-
     func restoreCodexMetadata(
         from agentSession: AgentSession,
         session: AgentTabSession

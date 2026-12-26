@@ -10,20 +10,6 @@ extension PromptViewModel {
     }
 
     @MainActor
-    func hasPromptSnapshotEntriesForChat() -> Bool {
-        let selectionCount = fileManager.selectedFiles.count
-        let codeMapUsage = effectiveCodeMapUsageForChatPromptEntries()
-        let presentation = tokenCountingViewModel.codemapPresentation
-
-        switch codeMapUsage {
-        case .none, .selected:
-            return selectionCount > 0
-        case .auto, .complete:
-            return selectionCount > 0 || !presentation.orderedEntries.isEmpty
-        }
-    }
-
-    @MainActor
     func promptSnapshotEntriesForChatCached() -> [PromptFileEntry] {
         let codeMapUsage = effectiveCodeMapUsageForChatPromptEntries()
         let key = ChatPromptEntriesCacheKey(
@@ -89,10 +75,5 @@ extension PromptViewModel {
         }
 
         return entries
-    }
-
-    @MainActor
-    func promptSnapshotEntriesForChat() -> [PromptFileEntry] {
-        promptSnapshotEntriesForChatCached()
     }
 }

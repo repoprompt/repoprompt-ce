@@ -15,22 +15,6 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceFilesViewModel {
-    func toggleFolder(_ folder: FolderViewModel, fromSearch: Bool = false) {
-        guard !isLoading, folder.isValid else { return }
-
-        // Flip the entire subtree in a single main-actor pass; no yielding.
-        performSelectionBatch {
-            let newState: CheckboxState = (folder.checkboxState == .unchecked) ? .checked : .unchecked
-            setFolderStateOnSubtree(folder, newState: newState)
-        }
-
-        // One cheap recompute from this folder up to the root (O(depth)).
-        recomputeAncestorStates(startingAt: folder)
-
-        // Notify any listeners that the folder row can refresh UI affordances.
-        folderRefreshPublisher.send(folder)
-    }
-
     /**
      @MainActor
      func setFolderStateOnSubtree(_ folder: FolderViewModel, newState: CheckboxState) {
@@ -68,36 +52,6 @@ extension WorkspaceFilesViewModel {
                 }
             }
             current.updateCheckboxStateImmediately(newState: newState)
-        }
-    }
-
-    @MainActor
-    private func setFolderStateToUncheckedOnlyWhereChecked(_ folder: FolderViewModel) {
-        // Batch uncheck all checked files in the subtree
-        performSelectionBatch {
-            var stack: [FolderViewModel] = [folder]
-            while let current = stack.popLast() {
-                for child in current.children {
-                    switch child {
-                    case let .folder(subFolder):
-                        stack.append(subFolder)
-                    case let .file(childFile):
-                        if childFile.isChecked {
-                            childFile.setIsChecked(false)
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fast O(depth) recompute up the chain instead of full recursive walk
-        recomputeAncestorStates(startingAt: folder)
-    }
-
-    @MainActor
-    private func updateFolderStates() {
-        for rootFolder in rootFolders {
-            _ = updateFolderStateRecursive(rootFolder)
         }
     }
 
@@ -260,43 +214,6 @@ extension WorkspaceFilesViewModel {
         return nil
     }
 
-    @MainActor
-    private func clearFolderSelectionRecursive(_ folder: FolderViewModel) {
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [folder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            for child in current.children {
-                switch child {
-                case let .folder(childFolder):
-                    stack.append(childFolder)
-                case let .file(childFile):
-                    childFile.setIsChecked(false)
-                }
-            }
-        }
-    }
-
-    private func updateSelectedFiles() async {
-        let selected = await withTaskGroup(of: [FileViewModel].self) { group in
-            for folder in self.rootFolders {
-                group.addTask {
-                    await self.getAllSelectedFiles(in: folder)
-                }
-            }
-
-            var allSelected: [FileViewModel] = []
-            for await folderSelected in group {
-                allSelected.append(contentsOf: folderSelected)
-            }
-            return allSelected
-        }
-
-        // Keep both collections consistent
-        let newIDs = Set(selected.map(\.id))
-        commitSelectionState(selected, newIDs)
-    }
-
     func isFileSelected(_ requestedPath: String) -> Bool {
         let trimmedRequest = requestedPath.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -308,75 +225,6 @@ extension WorkspaceFilesViewModel {
             return true
         }
         return false
-    }
-
-    @MainActor
-    private func getAllSelectedFiles(in folder: FolderViewModel) async -> [FileViewModel] {
-        var files: [FileViewModel] = []
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [folder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            for child in current.children {
-                switch child {
-                case let .file(file) where file.isChecked:
-                    files.append(file)
-                case let .folder(subFolder):
-                    stack.append(subFolder)
-                default:
-                    break
-                }
-            }
-        }
-        return files
-    }
-
-    @MainActor
-    func updateParentFolders(for item: any FileSystemItemViewModel) async {
-        if let fileVM = item as? FileViewModel {
-            var curFolder = fileVM.parentFolder
-            while let folder = curFolder {
-                folder.updateCheckboxStateImmediately()
-                curFolder = folder.parent
-            }
-        } else if let folderVM = item as? FolderViewModel {
-            var curFolder = folderVM.parent
-            while let parentFolder = curFolder {
-                parentFolder.updateCheckboxStateImmediately()
-                curFolder = parentFolder.parent
-            }
-        }
-    }
-
-    func findParentFolder(for item: any FileSystemItemViewModel) async -> FolderViewModel? {
-        for rootFolder in rootFolders {
-            if let parent = await findParentFolderRecursive(rootFolder, item) {
-                return parent
-            }
-        }
-        return nil
-    }
-
-    private func findParentFolderRecursive(_ folder: FolderViewModel, _ item: any FileSystemItemViewModel) async -> FolderViewModel? {
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [folder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            for child in current.children {
-                switch child {
-                case let .folder(childFolder):
-                    if childFolder.id == item.id {
-                        return current
-                    }
-                    stack.append(childFolder)
-                case let .file(childFile):
-                    if childFile.id == item.id {
-                        return current
-                    }
-                }
-            }
-        }
-        return nil
     }
 
     private func createFileThroughWorkspaceStore(
@@ -434,17 +282,6 @@ extension WorkspaceFilesViewModel {
             throw FileManagerError.fileSystemServiceNotFoundWithContext("Workspace store root unavailable for '\(rootKey)'.")
         }
         try await workspaceFileContextStore.deleteFile(rootID: workspaceRoot.id, relativePath: correctedPath)
-    }
-
-    private func moveItemToTrashThroughWorkspaceStore(
-        rootPath: String,
-        correctedPath: String
-    ) async throws {
-        let rootKey = StandardizedPath.absolute(rootPath)
-        guard let workspaceRoot = workspaceFileContextRootsByRootKey[rootKey] else {
-            throw FileManagerError.fileSystemServiceNotFoundWithContext("Workspace store root unavailable for '\(rootKey)'.")
-        }
-        try await workspaceFileContextStore.moveItemToTrash(rootID: workspaceRoot.id, relativePath: correctedPath)
     }
 
     func createFile(atRelativePath userPath: String, content: String, selectAfterCreate: Bool = true) async throws {
@@ -725,49 +562,6 @@ extension WorkspaceFilesViewModel {
         let wasSelected = selectedFiles.contains { $0.standardizedFullPath == oldAbs }
         if wasSelected {
             newlyCreatedFilePaths.insert(selectionKey)
-        }
-
-        do {
-            try await moveFileThroughWorkspaceStore(
-                rootFolder: context.rootFolder,
-                oldRel: context.oldRel,
-                newRel: context.newRel
-            )
-        } catch {
-            if wasSelected {
-                newlyCreatedFilePaths.remove(selectionKey)
-            }
-            throw error
-        }
-
-        let standardizedRoot = context.rootFolder.standardizedFullPath
-        await migrateSlicesForRename(rootPath: standardizedRoot, from: context.oldRel, to: context.newRel)
-    }
-
-    @MainActor
-    func renameFileFromTool(oldPath: String, newPath: String) async throws {
-        let context = try await resolveMoveContext(oldPath: oldPath, newPath: newPath)
-        let selectionKey = makeCreationKey(rootFullPath: context.rootFolder.fullPath, relPath: context.newRel)
-        let oldAbs = StandardizedPath.join(
-            standardizedRoot: context.rootFolder.standardizedFullPath,
-            standardizedRelativePath: StandardizedPath.relative(context.oldRel)
-        )
-        let wasSelected = selectedFiles.contains { $0.standardizedFullPath == oldAbs }
-        if wasSelected {
-            newlyCreatedFilePaths.insert(selectionKey)
-        }
-
-        let destAbs = StandardizedPath.join(
-            standardizedRoot: context.rootFolder.standardizedFullPath,
-            standardizedRelativePath: StandardizedPath.relative(context.newRel)
-        )
-        if fileHierarchyIndex.filesByFullPath[destAbs] != nil ||
-            fileHierarchyIndex.foldersByFullPath[destAbs] != nil
-        {
-            if wasSelected {
-                newlyCreatedFilePaths.remove(selectionKey)
-            }
-            throw FileManagerError.fileSystemServiceNotFoundWithContext("destination already exists: \(newPath)")
         }
 
         do {
@@ -1148,18 +942,6 @@ extension WorkspaceFilesViewModel {
         }
     }
 
-    func trashFileFromTool(atPath path: String) async throws {
-        let context = try await resolveDeleteContext(userPath: path, requiresAbsoluteForToolDelete: true)
-        do {
-            try await moveItemToTrashThroughWorkspaceStore(
-                rootPath: context.rootPath,
-                correctedPath: context.correctedPath
-            )
-        } catch {
-            throw FileSystemError.failedToDeleteFile(error)
-        }
-    }
-
     private func resolveDeleteContext(
         userPath: String,
         requiresAbsoluteForToolDelete: Bool = false
@@ -1177,11 +959,6 @@ extension WorkspaceFilesViewModel {
         }
 
         return (rootPath: location.rootPath, correctedPath: location.correctedPath)
-    }
-
-    @MainActor
-    func deleteAbsolutePathRequiredMessage(for userPath: String) -> String {
-        deletePathRejectionMessage(for: userPath, normalizedPath: normalizeUserInputPath(userPath))
     }
 
     @MainActor

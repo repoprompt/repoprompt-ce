@@ -11,30 +11,6 @@ import SwiftUI
 
 @MainActor
 extension WindowRoutingService {
-    private func resolveCreationTargetWindow(windowID: Int?, connectionID: UUID?) async throws -> WindowState {
-        let windows = windowStates.allWindows
-        if let windowID {
-            guard let exactWindow = windows.first(where: { $0.windowID == windowID }) else {
-                let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
-                throw MCPError.invalidParams("Unknown window_id \(windowID). Valid window IDs: \(validIDs)")
-            }
-            return exactWindow
-        }
-
-        if let connectionID,
-           let selectedWindowID = await networkMgr.selectedWindow(for: connectionID),
-           let selectedWindow = windows.first(where: { $0.windowID == selectedWindowID })
-        {
-            return selectedWindow
-        }
-
-        if let onlyWindow = windows.only {
-            return onlyWindow
-        }
-        let available = windows.map(\.windowID).sorted().map(String.init).joined(separator: ", ")
-        throw MCPError.invalidParams("Ambiguous window choice for bind_context tab creation. Supply window_id. Available windows: \(available)")
-    }
-
     private func clearNonRunScopedBindingsAcrossWindows(
         for connectionID: UUID,
         excludingWindowID: Int? = nil

@@ -465,21 +465,6 @@ extension GlobalSettingsStore {
         return (normalized.agent.rawValue, normalized.modelRaw)
     }
 
-    /// Returns the remembered raw model for a specific global Context Builder agent slot.
-    /// This intentionally exposes only the per-agent memory entry needed by
-    /// allowlisted settings surfaces; callers that need an executable selection
-    /// should continue using `globalContextBuilderAgentSelection()`.
-    func globalContextBuilderRememberedModelRaw(for agentRaw: String) -> String? {
-        let trimmedAgentRaw = agentRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard AgentProviderKind(rawValue: trimmedAgentRaw) != nil else { return nil }
-        guard let raw = globalDefaults.discoverModelsByAgent?[trimmedAgentRaw]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty
-        else {
-            return nil
-        }
-        return raw
-    }
-
     /// Sets the global Context Builder agent and model selection.
     /// This is the only way to update the global Context Builder agent/model - workspace settings
     /// should NOT be used for this purpose.

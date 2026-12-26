@@ -113,14 +113,6 @@ extension ServerNetworkManager {
         #endif
     }
 
-    func setRestrictedTools(for connectionID: UUID, tools: Set<String>) async {
-        let sanitized = Self.sanitizedRoutingRestrictedTools(tools)
-        setConnectionRestrictedTools(sanitized, for: connectionID)
-        if connections[connectionID] != nil {
-            await notifyToolListChanged(connectionID: connectionID)
-        }
-    }
-
     func addRestrictedTools(for connectionID: UUID, names: [String]) async {
         let sanitized = Self.sanitizedRoutingRestrictedTools(Set(names))
         guard !sanitized.isEmpty else { return }
@@ -128,14 +120,6 @@ extension ServerNetworkManager {
         existing.formUnion(sanitized)
         setConnectionRestrictedTools(existing, for: connectionID)
         if connections[connectionID] != nil {
-            await notifyToolListChanged(connectionID: connectionID)
-        }
-    }
-
-    func clearRestrictedTools(for connectionID: UUID) async {
-        let hadRestrictions = restrictedToolsByConnection[connectionID] != nil
-        setConnectionRestrictedTools(nil, for: connectionID)
-        if hadRestrictions, connections[connectionID] != nil {
             await notifyToolListChanged(connectionID: connectionID)
         }
     }

@@ -514,56 +514,6 @@ extension PromptViewModel {
         }
     }
 
-    @MainActor
-    func moveComposeTab(from sourceIndex: Int, to destinationIndex: Int) async {
-        guard
-            let manager = workspaceManager,
-            let workspace = manager.activeWorkspace,
-            let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id })
-        else { return }
-        var tabs = manager.workspaces[index].composeTabs
-        guard tabs.indices.contains(sourceIndex) else { return }
-        let clamped = max(0, min(destinationIndex, tabs.count - 1))
-        let item = tabs.remove(at: sourceIndex)
-        tabs.insert(item, at: clamped)
-        manager.workspaces[index].composeTabs = tabs
-        refreshComposeTabsFromWorkspace(manager.workspaces[index])
-        manager.markWorkspaceDirty()
-        manager.pollAndSaveState()
-    }
-
-    @MainActor
-    func closeActiveComposeTabIfPossible() async {
-        guard let activeID = activeComposeTabID else { return }
-        await closeComposeTab(activeID)
-    }
-
-    @MainActor
-    func closeAllComposeTabs() async {
-        guard
-            let manager = workspaceManager,
-            let workspace = manager.activeWorkspace,
-            let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id })
-        else { return }
-        let ids = Set(manager.workspaces[index].composeTabs.map(\.id))
-        guard !ids.isEmpty else { return }
-        await removeComposeTabs(withIDs: ids)
-    }
-
-    @MainActor
-    func stashAllComposeTabs() async {
-        guard
-            let manager = workspaceManager,
-            let workspace = manager.activeWorkspace,
-            let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id })
-        else { return }
-
-        let ids = Set(manager.workspaces[index].composeTabs.map(\.id))
-        guard !ids.isEmpty else { return }
-
-        await removeComposeTabs(withIDs: ids, reason: .stash)
-    }
-
     // MARK: - Stashed Tabs
 
     @discardableResult
@@ -778,43 +728,6 @@ extension PromptViewModel {
         return report
     }
 
-    @MainActor
-    func clearStashedTabs() async {
-        await deleteStashedTabs(withIDs: Set(currentStashedTabs.map(\.id)))
-    }
-
-    func loadStashedTabsFromWorkspace(_ workspace: WorkspaceModel) {
-        setCurrentStashedTabs(workspace.stashedTabs)
-        guard sidebarWorkspaceSnapshot?.workspaceID == workspace.id else {
-            setSidebarWorkspaceSnapshot(nil)
-            return
-        }
-        setSidebarWorkspaceSnapshot(SidebarWorkspaceSnapshot(
-            workspaceID: workspace.id,
-            composeTabs: currentComposeTabs,
-            stashedTabs: workspace.stashedTabs
-        ))
-    }
-
-    @MainActor
-    func sortedStashedTabs(searchText: String? = nil) -> [StashedTab] {
-        let trimmedSearch = searchText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return currentStashedTabs
-            .filter { stashed in
-                guard !trimmedSearch.isEmpty else { return true }
-                return stashed.tab.name.localizedCaseInsensitiveContains(trimmedSearch)
-            }
-            .sorted { lhs, rhs in
-                if lhs.tab.isPinned != rhs.tab.isPinned {
-                    return lhs.tab.isPinned && !rhs.tab.isPinned
-                }
-                if lhs.stashedAt != rhs.stashedAt {
-                    return lhs.stashedAt > rhs.stashedAt
-                }
-                return lhs.id.uuidString < rhs.id.uuidString
-            }
-    }
-
     @discardableResult
     @MainActor
     func setComposeTabsPinned(
@@ -952,43 +865,6 @@ extension PromptViewModel {
         else { return }
         manager.workspaces[current.index].dateModified = Date()
         manager.markWorkspaceDirty()
-    }
-
-    @MainActor
-    func applySelectedPrompts(_ ids: [UUID]) async {
-        let newSet = Set(ids)
-        if selectedPromptIDs != newSet {
-            selectedPromptIDs = newSet
-        }
-        workspaceManager?.markWorkspaceDirty()
-        updateActiveTabDirtyState()
-    }
-
-    @MainActor
-    func saveCurrentTabAsPreset(_ id: UUID? = nil) async {
-        guard
-            let manager = workspaceManager,
-            let workspace = manager.activeWorkspace,
-            let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id })
-        else { return }
-        let targetID = id ?? manager.workspaces[index].activeComposeTabID
-        guard
-            let resolvedID = targetID,
-            let tab = manager.workspaces[index].composeTabs.first(where: { $0.id == resolvedID })
-        else { return }
-
-        await manager.createPreset(for: workspace, name: tab.name)
-
-        guard let presetIndex = manager.workspaces[index].presets.firstIndex(where: { $0.id == manager.workspaces[index].activePresetID }) else { return }
-        manager.workspaces[index].presets[presetIndex].capturesFileSelection = true
-        manager.workspaces[index].presets[presetIndex].capturesFileTreeExpansion = true
-        manager.workspaces[index].presets[presetIndex].capturesSelectedPrompts = true
-        manager.workspaces[index].presets[presetIndex].selectedFilePaths = tab.selection.selectedPaths
-        manager.workspaces[index].presets[presetIndex].expandedFolders = tab.expandedFolders
-        manager.workspaces[index].presets[presetIndex].selectedPromptIDs = tab.selectedMetaPromptIDs
-        manager.workspaces[index].presets[presetIndex].lastUpdated = Date()
-        manager.markWorkspaceDirty()
-        manager.pollAndSaveState()
     }
 
     var availablePresetsForComposeTabs: [WorkspacePreset] {
@@ -1184,16 +1060,6 @@ extension PromptViewModel {
         }
     }
 
-    func autoStashPriority(for tab: ComposeTabState, dirtyTabIDs: Set<UUID>) -> Int {
-        let isDirty = dirtyTabIDs.contains(tab.id)
-        switch (tab.isPinned, isDirty) {
-        case (false, false): return 0
-        case (false, true): return 1
-        case (true, false): return 2
-        case (true, true): return 3
-        }
-    }
-
     func setupAPISettingsObserver() {
         apiSettingsObserver?.cancel()
         apiSettingsCancellables.removeAll()
@@ -1250,90 +1116,10 @@ extension PromptViewModel {
 
     // MARK: - File Management Methods
 
-    func onRootChanged() {
-        updateFileTree()
-    }
-
     func updateFileTree() {
         isDirty = true
         // File tree structure changed - heavy recalculation
         tokenCountingViewModel.markDirty(.fileTree)
-    }
-
-    /// Build a structure of [ (folderPath, files) ] that is safe when
-    /// several roots contain folders / files with identical names.
-    func buildFolderStructure(from files: [FileViewModel]? = nil) -> [(folderPath: String, files: [FileViewModel])] {
-        let multipleRoots = fileManager.visibleRootFolders.count > 1
-        var groups: [String: [FileViewModel]] = [:]
-        var folderTokenSums: [String: Int] = [:]
-        // Cache aggregated token counts per folder to avoid repeated reduce work
-        let tokenInfoByID = fileTokenInfo
-
-        let filesToUse = files ?? fileManager.selectedFiles
-        for file in filesToUse {
-            // existing helper keeps the "inside-folder" part (can be "")
-            let localFolder = extractFolderPath(from: file.relativePath)
-
-            // Prefix with the root name when more than one root is open
-            let key: String = if multipleRoots {
-                localFolder.isEmpty
-                    ? file.rootFolderName // root-level file
-                    : "\(file.rootFolderName)/\(localFolder)" // nested folder
-            } else {
-                localFolder // legacy behaviour
-            }
-            groups[key, default: []].append(file)
-            let tokenCount = tokenInfoByID[file.id]?.count ?? 0
-            folderTokenSums[key, default: 0] += tokenCount
-        }
-
-        // Convert to an array while producing sorted file lists.
-        var result: [(folderPath: String, files: [FileViewModel])] = []
-        result.reserveCapacity(groups.count)
-        for (key, value) in groups {
-            let sortedFiles = sortFiles(value, by: selectedFilesSortMethod, tokenInfo: tokenInfoByID)
-            result.append((folderPath: key, files: sortedFiles))
-        }
-
-        @inline(__always)
-        func isCaseInsensitiveAscending(_ lhs: String, _ rhs: String) -> Bool {
-            let lhsKey = lhs.lowercased()
-            let rhsKey = rhs.lowercased()
-            if lhsKey != rhsKey {
-                return lhsKey < rhsKey
-            }
-            return lhs < rhs
-        }
-
-        @inline(__always)
-        func isCaseInsensitiveDescending(_ lhs: String, _ rhs: String) -> Bool {
-            let lhsKey = lhs.lowercased()
-            let rhsKey = rhs.lowercased()
-            if lhsKey != rhsKey {
-                return lhsKey > rhsKey
-            }
-            return lhs > rhs
-        }
-
-        switch selectedFilesSortMethod {
-        case .tokenAscending, .tokenDescending:
-            result.sort { lhs, rhs in
-                let lhsSum = folderTokenSums[lhs.folderPath] ?? 0
-                let rhsSum = folderTokenSums[rhs.folderPath] ?? 0
-                if lhsSum != rhsSum {
-                    return (selectedFilesSortMethod == .tokenAscending) ? lhsSum < rhsSum : lhsSum > rhsSum
-                }
-                return isCaseInsensitiveAscending(lhs.folderPath, rhs.folderPath)
-            }
-        case .nameAscending:
-            result.sort { isCaseInsensitiveAscending($0.folderPath, $1.folderPath) }
-        case .nameDescending:
-            result.sort { isCaseInsensitiveDescending($0.folderPath, $1.folderPath) }
-        default:
-            result.sort { isCaseInsensitiveAscending($0.folderPath, $1.folderPath) }
-        }
-
-        return result
     }
 
     /// Sort a list of files by selectedFilesSortMethod (including token-based).
@@ -1405,17 +1191,5 @@ extension PromptViewModel {
         let comps = relativePath.split(separator: "/")
         guard comps.count > 1 else { return "" }
         return comps.dropLast().joined(separator: "/")
-    }
-
-    func getFolderPath(from relativePath: String) -> String {
-        let components = relativePath.split(separator: "/")
-        if components.count > 1 {
-            return components.dropLast().joined(separator: "/")
-        }
-        return ""
-    }
-
-    func selectFileForPreview(_ file: FileViewModel?) {
-        selectedFileForPreview = file
     }
 }

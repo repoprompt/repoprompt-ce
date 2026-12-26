@@ -159,10 +159,6 @@ enum CodexIntegrationConfiguration {
         return ordered
     }
 
-    static func mcpServerNames() -> [String] {
-        mcpServerEntries().map(\.normalizedName)
-    }
-
     /// Installs the RepoPrompt MCP server into RepoPrompt's isolated Codex config.
     ///
     /// Invoked from the UI when users opt-in to the integration. Ensures our MCP server exists and is
@@ -307,39 +303,6 @@ enum CodexIntegrationConfiguration {
             wasRepoPromptServerPresent: ensureResult.wasPresent,
             conflictMessage: nil
         )
-    }
-
-    static func configContainsRepoPrompt() -> Bool {
-        mcpServerEntries().contains {
-            $0.normalizedName == repoPromptMCPServerName
-        }
-    }
-
-    static func removeInstallEntry() {
-        fileLock.lock()
-        defer { fileLock.unlock() }
-
-        let fm = FileManager.default
-        let configURL = configURL()
-        guard fm.fileExists(atPath: configURL.path) else { return }
-        guard let content = try? String(contentsOf: configURL, encoding: .utf8) else { return }
-
-        var lines = splitTOMLLines(content)
-        let blocks = blockRanges(in: lines, whereHeaderMatches: isRepoPromptMCPServerHeader)
-        guard !blocks.isEmpty else { return }
-
-        removeBlockRanges(blocks, from: &lines)
-
-        while lines.last?.isEmpty == true {
-            lines.removeLast()
-        }
-
-        let final = lines.joined(separator: "\n")
-        do {
-            try final.write(to: configURL, atomically: true, encoding: .utf8)
-        } catch {
-            print("CodexIntegrationConfiguration – Failed to remove Codex entry: \(error)")
-        }
     }
 
     /// Ensures existing Codex CLI configs include the RepoPrompt MCP policy required by V5:

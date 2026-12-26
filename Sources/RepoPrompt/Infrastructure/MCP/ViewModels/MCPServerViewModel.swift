@@ -313,42 +313,6 @@ final class MCPServerViewModel {
 
     // MARK: Configuration constants
 
-    // -----------------------------------------------------------------
-
-    #if DEBUG
-        struct CodeStructureAdmissionWorkCounts: Equatable {
-            let uniqueSeedCandidatesVisited: Int
-            let logicalPathComputations: Int
-            let coordinatorInvocations: Int
-        }
-
-        @ObservationIgnored var codeStructureUniqueSeedCandidatesVisitedForTesting = 0
-        @ObservationIgnored private var codeStructureLogicalPathComputationsForTesting = 0
-        @ObservationIgnored var codeStructureCoordinatorInvocationsForTesting = 0
-        @ObservationIgnored var lastCodeStructureRequestForTesting: WorkspaceCodemapStructureRequest?
-        func resetCodeStructureAdmissionWorkCountsForTesting() {
-            codeStructureUniqueSeedCandidatesVisitedForTesting = 0
-            codeStructureLogicalPathComputationsForTesting = 0
-            codeStructureCoordinatorInvocationsForTesting = 0
-        }
-
-        func codeStructureAdmissionWorkCountsForTesting() -> CodeStructureAdmissionWorkCounts {
-            CodeStructureAdmissionWorkCounts(
-                uniqueSeedCandidatesVisited: codeStructureUniqueSeedCandidatesVisitedForTesting,
-                logicalPathComputations: codeStructureLogicalPathComputationsForTesting,
-                coordinatorInvocations: codeStructureCoordinatorInvocationsForTesting
-            )
-        }
-
-        func resetLastCodeStructureRequestForTesting() {
-            lastCodeStructureRequestForTesting = nil
-        }
-
-        func capturedCodeStructureRequestForTesting() -> WorkspaceCodemapStructureRequest? {
-            lastCodeStructureRequestForTesting
-        }
-    #endif
-
     // ---------------------------------------------------------------------
 
     // MARK: External dependencies (weak/unowned to avoid retain cycles)
@@ -366,45 +330,12 @@ final class MCPServerViewModel {
     @ObservationIgnored var pendingFileToolLookupContextResolutionByConnectionID: [MCPHostRouteResources.ConnectionKey: PendingFileToolLookupContextResolution] = [:]
 
     #if DEBUG
-        @ObservationIgnored var fileToolLookupContextCacheHitCount = 0
-        @ObservationIgnored var fileToolLookupContextCacheMissCount = 0
-        @ObservationIgnored var fileToolLookupContextCoalescedWaitCount = 0
-        @ObservationIgnored var fileToolLookupContextStaleCompletionCount = 0
-        @ObservationIgnored var debugBeforeFileToolLookupContextResolutionForTesting: (@MainActor @Sendable () async -> Void)?
         @ObservationIgnored var debugAfterFileToolLookupContextRootValidationForTesting: (@MainActor @Sendable () async -> Void)?
-        @ObservationIgnored var debugFileToolLookupContextDidCoalesceForTesting: (@MainActor @Sendable () async -> Void)?
-        func setBeforeFileToolLookupContextResolutionForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
-        ) {
-            debugBeforeFileToolLookupContextResolutionForTesting = handler
-        }
 
         func setAfterFileToolLookupContextRootValidationForTesting(
             _ handler: (@MainActor @Sendable () async -> Void)?
         ) {
             debugAfterFileToolLookupContextRootValidationForTesting = handler
-        }
-
-        func setFileToolLookupContextDidCoalesceForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
-        ) {
-            debugFileToolLookupContextDidCoalesceForTesting = handler
-        }
-
-        func fileToolLookupContextCacheStatsForTesting() -> FileToolLookupContextCacheStats {
-            FileToolLookupContextCacheStats(
-                hits: fileToolLookupContextCacheHitCount,
-                misses: fileToolLookupContextCacheMissCount,
-                coalescedWaits: fileToolLookupContextCoalescedWaitCount,
-                staleCompletions: fileToolLookupContextStaleCompletionCount
-            )
-        }
-
-        func resetFileToolLookupContextCacheStatsForTesting() {
-            fileToolLookupContextCacheHitCount = 0
-            fileToolLookupContextCacheMissCount = 0
-            fileToolLookupContextCoalescedWaitCount = 0
-            fileToolLookupContextStaleCompletionCount = 0
         }
     #endif
 
@@ -457,24 +388,6 @@ final class MCPServerViewModel {
     @ObservationIgnored var mcpVirtualTokenSnapshotsByTabID: [UUID: [MCPVirtualTokenSignature: MCPVirtualTokenSnapshot]] = [:]
     @ObservationIgnored var mcpVirtualTokenRefreshTasksByTabID: [UUID: [MCPVirtualTokenSignature: Task<Void, Never>]] = [:]
     @ObservationIgnored var mcpVirtualTokenRefreshGenerationByTabID: [UUID: [MCPVirtualTokenSignature: UUID]] = [:]
-
-    #if DEBUG
-        @ObservationIgnored var mcpVirtualTokenRefreshStartCount = 0
-        @ObservationIgnored var debugBeforeVirtualTokenRefreshForTesting: (@MainActor @Sendable () async -> Void)?
-        func virtualTokenRefreshStartCountForTesting() -> Int {
-            mcpVirtualTokenRefreshStartCount
-        }
-
-        func virtualTokenRefreshTaskCountForTesting() -> Int {
-            mcpVirtualTokenRefreshTasksByTabID.values.reduce(0) { $0 + $1.count }
-        }
-
-        func setBeforeVirtualTokenRefreshForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
-        ) {
-            debugBeforeVirtualTokenRefreshForTesting = handler
-        }
-    #endif
 
     // ---------------------------------------------------------------------
 
@@ -1056,10 +969,6 @@ final class MCPServerViewModel {
     }
 
     #if DEBUG
-        @MainActor
-        func setServiceForTesting(_ service: MCPService) {
-            self.service = service
-        }
 
         func setDebugFileSearchAutoSelectionTrace(_ trace: DebugFileSearchAutoSelectionTrace?) {
             debugFileSearchAutoSelectionTrace = trace

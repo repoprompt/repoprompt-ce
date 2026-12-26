@@ -35,17 +35,4 @@ extension ContextBuilderResponseType {
             nil
         }
     }
-
-    func supportsPresetMode(_ preset: ModelPreset) -> Bool {
-        switch self {
-        case .plan:
-            preset.supportedModes?.plan ?? true
-        case .review:
-            preset.supportedModes?.review ?? true
-        case .question:
-            preset.supportedModes?.chat ?? true
-        case .clarify:
-            false
-        }
-    }
 }

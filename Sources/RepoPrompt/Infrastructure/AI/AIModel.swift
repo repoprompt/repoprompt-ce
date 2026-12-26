@@ -1553,19 +1553,6 @@ extension AIModel {
         }
     }
 
-    static func pickerSortComparator(_ lhs: AIModel, _ rhs: AIModel) -> Bool {
-        if lhs.providerType != rhs.providerType {
-            return ModelPickerStringOrdering.precedes(
-                AIProviderType.displayName(for: lhs.providerType),
-                AIProviderType.displayName(for: rhs.providerType)
-            )
-        }
-        if lhs.providerType == .claudeCode {
-            return ClaudeCodeAIModelCatalog.modelPrecedes(lhs, rhs)
-        }
-        return semanticModelPrecedes(lhs, rhs)
-    }
-
     static func claudeCodeMenu(for models: [AIModel]) -> ClaudeCodePickerMenu {
         ClaudeCodeAIModelCatalog.menu(for: models)
     }
@@ -1624,10 +1611,6 @@ extension AIModel {
             )
         }
         return OpenCodePickerMenu(providerGroups: providerGroups, groups: groups)
-    }
-
-    static func openCodeMenuGroups(for models: [AIModel]) -> [OpenCodePickerMenuGroup] {
-        openCodeMenu(for: models).groups
     }
 
     static func codexMenuGroups(for models: [AIModel]) -> [CodexPickerMenuGroup] {

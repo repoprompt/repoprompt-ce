@@ -57,30 +57,6 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    func selectionCollections(
-        for context: MCPTabContextSnapshot,
-        codeMapUsageOverride: CodeMapUsage? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async -> SelectionReplyAssembler.SelectionCollections {
-        let requestedUsage = codeMapUsageOverride ?? promptVM.codeMapUsage
-        let lookupContext: WorkspaceLookupContext = if let lookupContextOverride {
-            lookupContextOverride
-        } else {
-            await self.lookupContext(for: context)
-        }
-        let source = StoredSelectionSource(
-            stored: lookupContext.physicalizeSelection(context.selection),
-            codeMapUsage: effectiveMCPCodeMapUsage(requestedUsage)
-        )
-        return await SelectionReplyAssembler.collect(
-            from: source,
-            owner: self,
-            rootScope: lookupContext.rootScope,
-            lookupContext: lookupContext
-        )
-    }
-
-    @MainActor
     func lookupContext(for context: MCPTabContextSnapshot) async -> WorkspaceLookupContext {
         if let authority = context.frozenFileToolAuthority,
            let workspaceManager
@@ -986,42 +962,6 @@ extension MCPServerViewModel {
             }
 
             return reply
-        }
-
-        static func buildSelectionReply(
-            collections: SelectionCollections,
-            includeBlocks: Bool,
-            display: FilePathDisplay,
-            formatter: PathFormatter,
-            tokens: TokenServices,
-            status: String,
-            extraInvalid: [String],
-            userPresetState: UserPresetState? = nil,
-            copyUsage: CodeMapUsage? = nil,
-            projection: MCPServerViewModel.CopyPresetProjectionConfig? = nil,
-            tokenStatsOverride: ToolResultDTOs.TokenStats? = nil
-        ) async -> ToolResultDTOs.SelectionReply {
-            let filesReply = await buildSelectedFilesReply(
-                collections: collections,
-                formatter: formatter,
-                tokens: tokens,
-                userPresetState: userPresetState,
-                copyUsage: copyUsage,
-                projection: projection
-            )
-
-            return await makeSelectionReply(
-                filesReply: filesReply,
-                collections: collections,
-                includeBlocks: includeBlocks,
-                display: display,
-                status: status,
-                extraInvalid: extraInvalid,
-                userPresetState: userPresetState,
-                tokens: tokens,
-                tokenStatsOverride: tokenStatsOverride,
-                pathProjection: formatter.projection
-            )
         }
 
         static func makeSelectionReply(

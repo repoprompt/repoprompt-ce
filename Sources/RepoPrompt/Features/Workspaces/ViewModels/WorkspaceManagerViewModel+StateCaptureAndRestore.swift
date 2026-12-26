@@ -1245,12 +1245,6 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    func debugActiveSelectionRevisionForCurrentTab() -> UInt64 {
-        let tabID = activeWorkspace?.activeComposeTabID ?? activeWorkspace?.composeTabs.first?.id
-        guard let workspaceID = activeWorkspace?.id else { return 0 }
-        return selectionRevision(workspaceID: workspaceID, tabID: tabID)
-    }
-
     func selectionRevisionForMCP(workspaceID: UUID, tabID: UUID) -> UInt64 {
         selectionRevision(workspaceID: workspaceID, tabID: tabID)
     }

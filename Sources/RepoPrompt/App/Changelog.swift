@@ -93,17 +93,6 @@ final class VersionManager {
     var shouldShowWelcomeView = false
     var shouldShowVersionButton = false
 
-    func showChangelog() {
-        shouldShowVersionPopup = true
-    }
-
-    func dismissVersionButton() {
-        shouldShowVersionButton = false
-        // Store that we've dismissed the button for this version
-        UserDefaults.standard.set(Self.currentBuildNumber, forKey: "versionButtonDismissedForBuild")
-        UserDefaults.standard.set(Self.currentVersionID, forKey: "versionButtonDismissedForVersion")
-    }
-
     static var currentVersion: String {
         Changelog.currentVersionString
     }

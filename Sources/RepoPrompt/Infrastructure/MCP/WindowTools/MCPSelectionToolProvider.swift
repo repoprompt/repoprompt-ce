@@ -29,17 +29,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         dependencies = (context: context, selection: selection, files: files)
     }
 
-    nonisolated static func invalidOnlySelectionError(
-        invalidPaths: [String],
-        fallback: String
-    ) -> MCPError {
-        .invalidParams(
-            invalidPaths.isEmpty
-                ? fallback
-                : "Invalid selection inputs: \(invalidPaths.joined(separator: ", "))"
-        )
-    }
-
     func buildTools() -> [Tool] {
         [
             runtime.canonicalTool(name: MCPWindowToolName.manageSelection, freshnessPolicy: .providerManaged, effectBoundary: .claimedByImplementation) { [self] invocation, args in

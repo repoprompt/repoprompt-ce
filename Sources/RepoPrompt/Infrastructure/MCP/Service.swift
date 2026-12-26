@@ -41,14 +41,3 @@ extension Service {
         return nil
     }
 }
-
-/// ---------------------------------------------------------------------
-///  Convenience builder so individual services can declare their tools
-///  with a clean DSL style (`@ToolBuilder var tools: [Tool] { … }`)
-/// ---------------------------------------------------------------------
-@resultBuilder
-struct ToolBuilder {
-    static func buildBlock(_ tools: Tool...) -> [Tool] {
-        tools
-    }
-}

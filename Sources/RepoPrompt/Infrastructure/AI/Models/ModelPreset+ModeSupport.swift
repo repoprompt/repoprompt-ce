@@ -32,10 +32,3 @@ extension ModelPreset {
         return supportedModes.supports(mode: mode)
     }
 }
-
-extension [ModelPreset] {
-    /// Filters the collection, returning only presets compatible with `mode`.
-    func filteredForMode(_ mode: String) -> [ModelPreset] {
-        filter { $0.supports(mode: mode) }
-    }
-}

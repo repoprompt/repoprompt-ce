@@ -1550,18 +1550,9 @@ final class WindowStatesManager {
             suppressSessionWritesForRun
         }
 
-        func captureCurrentSessionForTesting() -> WindowSessionSnapshot {
-            captureCurrentSession()
-        }
-
         func setMCPApprovalHostForTesting(_ windowID: Int?) {
             precondition(!touchesProcessWideState)
             mcpApprovalHostWindowID = windowID
-        }
-
-        func recordUserFocusForTesting(windowID: Int, at date: Date = Date()) {
-            lastUserFocusedWindowID = windowID
-            lastUserFocusedAtByWindowID[windowID] = date
         }
 
         func setTerminatingForTesting(_ isTerminating: Bool) {

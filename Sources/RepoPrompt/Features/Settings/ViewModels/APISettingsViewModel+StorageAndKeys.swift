@@ -1081,9 +1081,6 @@ extension APISettingsViewModel {
     }
 
     #if DEBUG
-        func test_resetPreferredModelIfNeeded(for provider: AIProviderType) {
-            resetPreferredModelIfNeeded(for: provider)
-        }
 
         func test_setClaudeCodeCLIStatus(_ status: ClaudeCodeCLIStatus) {
             let previousStatus = claudeCodeCLIStatus
@@ -1098,12 +1095,6 @@ extension APISettingsViewModel {
             setIsContextBuilderProviderValidationComplete(true)
         }
 
-        func test_resetContextBuilderProviderValidation() {
-            contextBuilderProviderValidationTask?.cancel()
-            contextBuilderProviderValidationTask = nil
-            setContextBuilderVerifiedCLIProviders([])
-            setIsContextBuilderProviderValidationComplete(false)
-        }
     #endif
 
     func resetPreferredModelIfNeeded(for provider: AIProviderType) {

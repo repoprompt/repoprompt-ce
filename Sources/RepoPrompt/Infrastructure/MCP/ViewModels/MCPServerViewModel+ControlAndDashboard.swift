@@ -331,33 +331,6 @@ extension MCPServerViewModel {
         }
 
         @MainActor
-        func test_beginAgentRunWaitScope(
-            metadata: RequestMetadata,
-            sessionIDs: Set<UUID>,
-            timeoutSeconds: TimeInterval
-        ) async -> AgentRunWaitScopeRegistration? {
-            await beginAgentRunWaitScope(
-                route: routeResources,
-                metadata: metadata,
-                sessionIDs: sessionIDs,
-                timeoutSeconds: timeoutSeconds
-            )
-        }
-
-        @MainActor
-        func test_endAgentRunWaitScope(
-            _ token: UUID,
-            completion: AgentRunWaitScopeCompletion
-        ) {
-            endAgentRunWaitScope(token, completion: completion)
-        }
-
-        @MainActor
-        func test_agentRunWaitScopeCount(parentRunID: UUID) -> Int {
-            toolExecutionRuntime.waitScopeCount(parentRunID: parentRunID)
-        }
-
-        @MainActor
         @discardableResult
         func test_setActiveToolSlot(
             toolName: String,
@@ -370,11 +343,6 @@ extension MCPServerViewModel {
             setActiveToolName(toolName)
             cancelCurrentTool = cancel
             return token
-        }
-
-        @MainActor
-        func test_activeToolConnectionID() -> UUID? {
-            activeToolConnectionID
         }
 
         @MainActor

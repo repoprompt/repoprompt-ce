@@ -982,24 +982,6 @@ extension OracleViewModel {
         }
     }
 
-    private static func oracleRoster(
-        primaryRaw: String?,
-        additionalRaws: [String]
-    ) throws -> OracleRoster {
-        guard let primaryRaw,
-              !primaryRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            throw ChatToolError.invalidParams(
-                "Choose an Oracle model before using an additional Oracle roster."
-            )
-        }
-        do {
-            return try OracleRoster(primaryModelID: primaryRaw, additionalModelIDs: additionalRaws)
-        } catch {
-            throw ChatToolError.invalidParams(error.localizedDescription)
-        }
-    }
-
     var oracleConversationStore: DomainOracleConversationStore {
         AppDomainRuntimeComposition.shared.oracleConversationStore
     }

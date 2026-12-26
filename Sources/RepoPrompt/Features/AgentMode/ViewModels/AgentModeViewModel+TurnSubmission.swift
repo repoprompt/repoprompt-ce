@@ -1078,28 +1078,6 @@ extension AgentModeViewModel {
         selectedAgent != .codexExec || codexCompactionInFlight
     }
 
-    #if DEBUG
-        static func test_validatedSteeringOriginRunID(
-            capturedRunID: UUID?,
-            currentRunID: UUID?
-        ) -> UUID? {
-            validatedSteeringOriginRunID(
-                capturedRunID: capturedRunID,
-                currentRunID: currentRunID
-            )
-        }
-
-        static func test_shouldWakeParentAgentRunWaitersForActiveSubmit(
-            selectedAgent: AgentProviderKind,
-            codexCompactionInFlight: Bool
-        ) -> Bool {
-            shouldWakeParentAgentRunWaitersForActiveSubmit(
-                selectedAgent: selectedAgent,
-                codexCompactionInFlight: codexCompactionInFlight
-            )
-        }
-    #endif
-
     func removeUnconfirmedOptimisticCodexUserItem(
         session: TabSession,
         itemID: UUID,

@@ -63,11 +63,6 @@ extension ServerNetworkManager {
         }
     }
 
-    /// Unregister all tool event observers for a specific run
-    func unregisterToolEventObservers(for runID: UUID) async {
-        await unregisterToolObservers(for: runID)
-    }
-
     func toolEventObserverCount(for runID: UUID? = nil) -> Int {
         if let runID {
             return toolEventObservers[runID]?.count ?? 0

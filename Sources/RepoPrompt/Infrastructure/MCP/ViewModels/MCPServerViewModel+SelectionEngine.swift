@@ -129,29 +129,6 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    func buildStoredSelection(
-        from inputs: MCPSelectionArguments.Inputs,
-        mode: String,
-        existing: StoredSelection,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> BuildStoredSelectionResult {
-        let service = mcpSelectionMutationService()
-        let result = await service.buildSelection(
-            paths: inputs.paths,
-            slices: inputs.sliceInputs.map(\.self),
-            sliceErrors: inputs.sliceErrors,
-            mode: mode,
-            existing: existing,
-            rootScope: lookupRootScope
-        )
-        return BuildStoredSelectionResult(
-            selection: result.selection,
-            invalidPaths: result.invalidPaths,
-            codemapUnavailable: result.codemapUnavailable
-        )
-    }
-
-    @MainActor
     func mutatePreResolvedFullFilePaths(
         base: StoredSelection,
         absolutePaths: [String],
