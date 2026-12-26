@@ -7,6 +7,7 @@ import RepoPromptSettingsUI
 final class AppearanceController {
     static let shared = AppearanceController()
 
+    private let appIconController = AppIconController()
     private var lastAppliedMode: AppearanceMode?
 
     func applyFromGlobalSettings() {
@@ -19,6 +20,7 @@ final class AppearanceController {
     }
 
     func apply(mode: AppearanceMode) {
+        defer { appIconController.applyFromGlobalSettings() }
         let desiredAppearance = appearance(for: mode)
         if lastAppliedMode == mode, isAppearanceApplied(desiredAppearance) {
             return
@@ -28,6 +30,10 @@ final class AppearanceController {
         if !isAppearanceApplied(desiredAppearance) {
             NSApplication.shared.appearance = desiredAppearance
         }
+    }
+
+    func applyAppIconMode(_ modeRawValue: AppIconMode.RawValue) {
+        appIconController.apply(modeRawValue: modeRawValue)
     }
 
     private func appearance(for mode: AppearanceMode) -> NSAppearance? {

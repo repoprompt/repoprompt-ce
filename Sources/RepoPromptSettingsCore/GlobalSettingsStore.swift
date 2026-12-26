@@ -341,6 +341,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     }
 
     private static let defaultAppearanceModeRaw = "System"
+    private static let defaultAppIconModeRaw = "System"
     private static let defaultFilePathDisplayOptionRaw = "Full"
     private static let defaultSelectedFilesSortMethodRaw = "nameAscending"
     private static let defaultFileEditFormatRaw = "Diff"
@@ -859,6 +860,16 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     package func setAppearanceModeRaw(_ raw: String, commit: Bool = true) {
         updateUIScalar(commit: commit) { settings in
             settings.appearanceMode = raw
+        }
+    }
+
+    package func appIconModeRaw() -> String {
+        scalarPreferences.ui?.appIconMode ?? Self.defaultAppIconModeRaw
+    }
+
+    package func setAppIconModeRaw(_ raw: String, commit: Bool = true) {
+        updateUIScalar(commit: commit) { settings in
+            settings.appIconMode = raw
         }
     }
 
