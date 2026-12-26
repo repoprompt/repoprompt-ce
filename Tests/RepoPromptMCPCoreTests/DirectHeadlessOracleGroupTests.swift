@@ -1761,6 +1761,33 @@ final class DirectHeadlessOracleGroupTests: XCTestCase {
         XCTAssertEqual(finishedTrue.objectValue?["messages"]?.arrayValue?.count, 2)
     }
 
+    func testUnpagedHeadlessLatestReadAcceptsIncludeFinishedWithoutChatID() async throws {
+        let fixture = try Fixture(name: "headless-unpaged-latest-include-finished")
+        defer { fixture.cleanup() }
+        let service = fixture.service()
+        let prepared = try await service.prepareRuntime()
+        addTeardownBlock { await service.teardown(prepared) }
+        let backend = DirectHeadlessConversationBackend(
+            providerCoordinator: prepared.providerCoordinator,
+            oracleAdapter: prepared.oracleAdapter
+        )
+        try await Self.setRoster(prepared, primary: "exact", additional: [])
+        let started = try await invoke(
+            prepared: prepared,
+            backend: backend,
+            toolName: "ask_oracle",
+            arguments: ["message": .string("unpaged latest chat")]
+        )
+        let chatID = try XCTUnwrap(started["chat_id"] as? String)
+        let baseline = try await callOracleChatLog(["op": .string("read")], on: prepared)
+        let advertisedDefault = try await callOracleChatLog(
+            ["op": .string("read"), "include_finished": .bool(true)], on: prepared
+        )
+        XCTAssertEqual(advertisedDefault, baseline)
+        XCTAssertEqual(baseline.objectValue?["chat_id"]?.stringValue, chatID)
+        XCTAssertEqual(baseline.objectValue?["messages"]?.arrayValue?.count, 2)
+    }
+
     func testUnpagedHeadlessReadIgnoresFormerlyRejectedExtraArguments() async throws {
         let fixture = try Fixture(name: "headless-unpaged-extra-args")
         defer { fixture.cleanup() }

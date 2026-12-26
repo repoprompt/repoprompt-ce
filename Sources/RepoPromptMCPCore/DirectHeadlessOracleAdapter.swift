@@ -851,7 +851,7 @@ actor DirectHeadlessOracleAdapter {
 
     private func groupLog(_ group: OracleGroupDocument, member: OracleGroupMember, limit: Int, includeUser: Bool) async -> Value {
         let laneIndex = member.laneID.index
-        let allItems = Self.groupTurnItems(turns: group.turns, laneIndex: laneIndex, includeUser: true)
+        let allItems = Self.groupTurnItems(turns: group.turns, laneIndex: laneIndex, includeUser: true, includeEmptyPartial: true)
         let trimmed = Array(allItems.suffix(limit))
         let messages: [Value] = trimmed.map { item in
             .object(["role": .string(item.role.rawValue), "text": .string(item.text)])
@@ -863,6 +863,7 @@ actor DirectHeadlessOracleAdapter {
         let actions = await Task.detached(priority: .userInitiated) {
             trimmed.enumerated().compactMap { idx, item -> Value? in
                 if item.role == .user, !includeUser { return nil }
+                if item.source == .partialResponse, item.text.isEmpty { return nil }
                 let locator = OracleLogPage.makeHeadlessGroupTurnLocator(
                     owner: owner, groupID: groupID, laneIndex: laneIndex,
                     memberID: memberID, publicChatID: publicChatID, turnID: item.turnID,
@@ -935,7 +936,8 @@ actor DirectHeadlessOracleAdapter {
     private static func groupTurnItems(
         turns: [OracleTurnRecord],
         laneIndex: Int,
-        includeUser: Bool
+        includeUser: Bool,
+        includeEmptyPartial: Bool = false
     ) -> [HeadlessGroupTurnItem] {
         var items: [HeadlessGroupTurnItem] = []
         for turn in turns where turn.state == .terminal {
@@ -958,7 +960,7 @@ actor DirectHeadlessOracleAdapter {
                     outcome: result.status.rawValue,
                     text: response
                 ))
-            } else if let partial = result.error?.partialResponse, !partial.isEmpty {
+            } else if let partial = result.error?.partialResponse, includeEmptyPartial || !partial.isEmpty {
                 items.append(HeadlessGroupTurnItem(
                     turnID: turn.id.rawValue,
                     role: .assistant,
