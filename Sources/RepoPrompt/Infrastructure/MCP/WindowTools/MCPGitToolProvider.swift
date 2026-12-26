@@ -875,19 +875,34 @@ final class MCPGitToolProvider {
                     warningsBySnapshotDir: [:]
                 )
             }
-            try Task.checkCancellation()
+            let resolution: MCPContextBuilderGitReviewPolicy.PublishedArtifactRoot
+            do {
+                resolution = try await contextBuilderPolicy.resolvePublishedArtifactRoot(
+                    using: host.ensureGitDataRoot,
+                    outcomes: publishedOutcomes,
+                    publishedArtifactSetCount: publishedSets.count,
+                    fence: contextBuilderAdmission.publicationFence,
+                    store: files
+                )
+            } catch let error as MCPContextBuilderGitReviewPolicyError {
+                recordStagedAdvertisement(MCPGitStagedAdvertisement(
+                    artifacts: [],
+                    expectedSelectionRevision: nil
+                ))
+                throw MCPError.invalidParams(error.localizedDescription)
+            }
 
+            try await host.requireCurrent()
+            try Task.checkCancellation()
             var warningParts: [String: [String]] = [:]
             let root: WorkspaceRootRef
-            do {
-                root = try await host.ensureGitDataRoot()
-                try Task.checkCancellation()
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
+            switch resolution {
+            case let .loaded(loaded):
+                root = loaded
+            case let .unavailable(reason):
                 for published in publishedSets {
                     warningParts[published.snapshotRef.snapshotDirRel, default: []].append(
-                        "Git artifact readiness: snapshot was published, but the exact Git-data root could not be loaded (\(error.localizedDescription)); no primary artifact was auto-selected."
+                        "Git artifact readiness: snapshot was published, but the exact Git-data root could not be loaded (\(reason)); no primary artifact was auto-selected."
                     )
                 }
                 recordStagedAdvertisement(MCPGitStagedAdvertisement(
@@ -900,25 +915,6 @@ final class MCPGitToolProvider {
                 )
             }
 
-            if let publicationFence = contextBuilderAdmission.publicationFence {
-                do {
-                    try await contextBuilderPolicy.validatePublishedOutcomes(
-                        publishedOutcomes,
-                        publishedArtifactSetCount: publishedSets.count,
-                        fence: publicationFence,
-                        store: files
-                    )
-                } catch let error as MCPContextBuilderGitReviewPolicyError {
-                    recordStagedAdvertisement(MCPGitStagedAdvertisement(
-                        artifacts: [],
-                        expectedSelectionRevision: nil
-                    ))
-                    throw MCPError.invalidParams(error.localizedDescription)
-                }
-            }
-
-            try Task.checkCancellation()
-            try await host.requireCurrent()
             let ingress = await files.ingressPublishedGitArtifacts(
                 WorkspacePublishedGitArtifactIngressRequest(
                     root: root,
