@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptVCS
@@ -144,7 +145,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     private func executeList(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
-        let discovery = try await captureDiscovery(invocationContext: invocationContext)
+        let discovery = try await captureDiscovery(invocationContext: invocationContext, reading: true)
         let context = try await requireRepository(args: args, discovery: discovery)
         let allWorktrees = try await vcsService.listGitWorktrees(at: context.repo.rootURL)
         // Stale (git-prunable) worktrees have a gitdir pointing to a non-existent location and are
@@ -172,8 +173,18 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             }
             try await MCPDomainMutationCommitContext.willCommit()
         }
-        let dtos = try await pagedWorktrees.asyncMap { worktree in
-            try await worktreeDTO(worktree, includeStatus: includeStatus, persistVisuals: persistVisuals)
+        let visuals = try pagedWorktrees.map { worktree in
+            try persistOrResolveVisualIdentity(for: worktree, args: [:], persist: persistVisuals)
+        }
+        let statuses: [ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO?]? = if includeStatus {
+            await Self.fetchDirtyStatuses(for: pagedWorktrees.map(\.path)) { [vcsService] path in
+                try await vcsService.getWorkingStatus(at: URL(fileURLWithPath: path))
+            }
+        } else {
+            nil
+        }
+        let dtos = pagedWorktrees.indices.map { index in
+            worktreeDTO(pagedWorktrees[index], visualIdentity: visuals[index], status: statuses?[index])
         }
         var warnings: [String] = []
         if worktrees.isEmpty {
@@ -188,8 +199,10 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             warnings.append("Showing worktrees \(page.range.lowerBound + 1)-\(page.range.upperBound) of \(page.totalCount); continue with offset=\(nextOffset).")
         }
         let warning: String? = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
-        if !persistVisuals { try await discovery.validate?() }
-        return await ToolResultDTOs.ManageWorktreeReplyDTO(
+        let graph = try await Self.graphForReply(persistedVisuals: persistVisuals, validate: discovery.validate) {
+            await graphDTOIfRequested(args: args, repoURL: context.repo.rootURL)
+        }
+        return ToolResultDTOs.ManageWorktreeReplyDTO(
             op: "list",
             repository: repositoryDTO(
                 from: worktrees.first?.repository ?? allWorktrees.first?.repository,
@@ -199,13 +212,13 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             totalCount: page.totalCount,
             truncated: page.hasMore ? true : nil,
             nextOffset: page.nextOffset,
-            graph: graphDTOIfRequested(args: args, repoURL: context.repo.rootURL),
+            graph: graph,
             warning: warning
         )
     }
 
     private func executeShow(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
-        let discovery = try await captureDiscovery(invocationContext: invocationContext)
+        let discovery = try await captureDiscovery(invocationContext: invocationContext, reading: true)
         // Without a repository argument an identifying worktree selects its own repository; an omitted
         // worktree means `@current` of the elected default.
         let (worktree, context) = try await resolveWorktree(
@@ -214,7 +227,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             repository: resolveExplicitRepository(args: args, discovery: discovery),
             requireExplicit: false
         )
-        if parseBool(args["persist_visuals"]) == true {
+        let persistVisuals = parseBool(args["persist_visuals"]) ?? false
+        if persistVisuals {
             try await discovery.validate?()
             let logicalRoot = try await logicalRoot(for: worktree, context: context)
             try await admitLogicalMutationRoots([logicalRoot.standardizedFullPath])
@@ -223,15 +237,17 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let dto = try await worktreeDTO(
             worktree,
             includeStatus: parseBool(args["include_status"]) ?? false,
-            persistVisuals: parseBool(args["persist_visuals"]) ?? false
+            persistVisuals: persistVisuals
         )
-        if parseBool(args["persist_visuals"]) != true { try await discovery.validate?() }
-        return await ToolResultDTOs.ManageWorktreeReplyDTO(
+        let graph = try await Self.graphForReply(persistedVisuals: persistVisuals, validate: discovery.validate) {
+            await graphDTOIfRequested(args: args, repoURL: context.repo.rootURL)
+        }
+        return ToolResultDTOs.ManageWorktreeReplyDTO(
             op: "show",
             repository: repositoryDTO(from: worktree.repository, fallback: context.repo),
             worktree: dto,
             worktrees: [dto],
-            graph: graphDTOIfRequested(args: args, repoURL: context.repo.rootURL)
+            graph: graph
         )
     }
 
@@ -1042,7 +1058,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         }
     }
 
-    private func captureDiscovery(invocationContext: ToolInvocationContext) async throws -> DiscoveryContext {
+    private func captureDiscovery(invocationContext: ToolInvocationContext, reading: Bool = false) async throws -> DiscoveryContext {
         if let canonicalCommand {
             guard let command = canonicalCommand(invocationContext) else { throw MCPFileToolAuthorityFailure.unavailable }
             let admission = try await ExecutionAdmission(command).resolve()
@@ -1069,13 +1085,14 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             throw MCPError.invalidParams("No active workspace in this window. Load a workspace before using manage_worktree.")
         }
         let metadata = invocationContext.metadata
+        let ticket = workspaceManager.workspaceSearchReadinessState.ticket
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
         // Captured after the lookup, whose resolution may hydrate the session's bindings; election refuses
         // when the two disagree.
         let routed = try? dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree)
         // PRIMARY comes from the routed workspace; only an unrouted call uses the window's active one,
         // exactly as its lookup does.
-        let workspace: WorkspaceModel? = if let workspaceID = routed?.snapshot.workspaceID {
+        let workspace: WorkspaceModel? = if let workspaceID = routed?.snapshot.workspaceID, workspaceID != activeWorkspace.id {
             workspaceManager.workspaces.first { $0.id == workspaceID }
         } else {
             activeWorkspace
@@ -1083,6 +1100,18 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
         let visibleRoots = await store.rootRefs(scope: lookupContext.rootScope)
         let allRepos = await discoverGitRepos(in: visibleRoots)
+        let validate: (@MainActor () async throws -> Void)?
+        if reading {
+            guard let workspace else { throw MCPFileToolAuthorityFailure.superseded }
+            let read = MCPWindowRepositoryRoute(
+                metadata: metadata, routed: routed, activeWorkspaceID: activeWorkspace.id,
+                ticket: ticket, repoPaths: workspace.repoPaths
+            )
+            validate = { try dependencies.context.requireCurrentRepositoryRoute(read) }
+            try await validate?()
+        } else {
+            validate = nil
+        }
         return await DiscoveryContext(
             metadata: metadata,
             election: .init(
@@ -1097,7 +1126,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             ),
             allRepos: allRepos,
             visibleRoots: visibleRoots,
-            lookupContext: lookupContext, mutationRootMappings: lookupContext.domainMutationPhysicalRootMappings(store: store)
+            lookupContext: lookupContext, mutationRootMappings: lookupContext.domainMutationPhysicalRootMappings(store: store),
+            validate: validate
         )
     }
 
@@ -1392,8 +1422,19 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         visualIdentity: WorktreeVisualIdentity,
         includeStatus: Bool
     ) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO {
-        let status = includeStatus ? try? await dirtyStatusDTO(for: worktree) : nil
-        return ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO(
+        let working = includeStatus && !Task.isCancelled
+            ? try? await vcsService.getWorkingStatus(at: URL(fileURLWithPath: worktree.path))
+            : nil
+        let status = working.map(Self.dirtyStatusDTO)
+        return worktreeDTO(worktree, visualIdentity: visualIdentity, status: status)
+    }
+
+    private nonisolated func worktreeDTO(
+        _ worktree: GitWorktreeDescriptor,
+        visualIdentity: WorktreeVisualIdentity,
+        status: ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO?
+    ) -> ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO {
+        ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO(
             worktreeID: worktree.worktreeID,
             specifier: "@id:\(worktree.worktreeID)",
             path: worktree.path,
@@ -1413,9 +1454,43 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
     }
 
-    private func dirtyStatusDTO(for worktree: GitWorktreeDescriptor) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO {
-        let status = try await vcsService.getWorkingStatus(at: URL(fileURLWithPath: worktree.path))
-        return ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO(
+    /// All paths share a repository. Respect its process budget and preserve a slot for
+    /// every failed probe so that statuses cannot shift onto a different worktree.
+    nonisolated static func fetchDirtyStatuses(
+        for paths: [String],
+        read: @escaping @Sendable (String) async throws -> VCSWorkingStatus
+    ) async -> [ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO?] {
+        await BoundedOrderedConcurrentMap.map(
+            paths,
+            maxConcurrent: GitProcessAdmissionController.defaultPerRepositoryLimit
+        ) { path in
+            guard !Task.isCancelled, let status = try? await read(path) else { return nil }
+            return dirtyStatusDTO(status)
+        }
+    }
+
+    /// Read-only list and show results must still belong to the caller after graph I/O.
+    /// A committed visual update must keep its acknowledgement even after cancellation.
+    static func graphForReply(
+        persistedVisuals: Bool,
+        validate: (@MainActor () async throws -> Void)?,
+        load: @MainActor () async -> ToolResultDTOs.ManageWorktreeReplyDTO.GraphDTO?
+    ) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.GraphDTO? {
+        if persistedVisuals {
+            return Task.isCancelled ? nil : await load()
+        }
+        try Task.checkCancellation()
+        try await validate?()
+        let graph = await load()
+        try await validate?()
+        try Task.checkCancellation()
+        return graph
+    }
+
+    private nonisolated static func dirtyStatusDTO(
+        _ status: VCSWorkingStatus
+    ) -> ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO {
+        ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO(
             staged: status.staged.count,
             modified: status.modified.count,
             untracked: status.untracked.count,
@@ -1459,7 +1534,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
     }
 
-    private func visualDTO(_ identity: WorktreeVisualIdentity) -> ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO {
+    private nonisolated func visualDTO(_ identity: WorktreeVisualIdentity) -> ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO {
         ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO(
             label: identity.label,
             colorHex: identity.colorHex,
@@ -1648,15 +1723,5 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     private func standardizedPath(_ path: String) -> String {
         (path as NSString).standardizingPath
-    }
-}
-
-private extension Sequence {
-    func asyncMap<T>(_ transform: (Element) async throws -> T) async throws -> [T] {
-        var values: [T] = []
-        for element in self {
-            try await values.append(transform(element))
-        }
-        return values
     }
 }

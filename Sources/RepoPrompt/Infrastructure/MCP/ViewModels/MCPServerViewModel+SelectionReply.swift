@@ -85,17 +85,6 @@ extension MCPServerViewModel {
         return stabilized
     }
 
-    struct TabSelectionData {
-        struct SelectedEntry {
-            let file: WorkspaceFileRecord
-            let ranges: [LineRange]?
-        }
-
-        var selected: [SelectedEntry] = []
-        var codemap: [WorkspaceFileRecord] = []
-        var invalidInputs: [String] = []
-    }
-
     /// Builds the UserPresetState for virtual contexts, capturing the user's actual preset settings.
     /// This allows the builder to know what the user sees (different codemap mode) while working with normalized auto view.
     @MainActor
@@ -110,30 +99,6 @@ extension MCPServerViewModel {
             chatTokens: nil, // Can be computed lazily if needed
             normalizedCodeMapUsage: effectiveMCPCodeMapUsage(.auto).rawValue
         )
-    }
-
-    @MainActor
-    func tabSelectionCollections(
-        from selection: StoredSelection,
-        codeMapUsageOverride: CodeMapUsage? = nil
-    ) async -> SelectionReplyAssembler.SelectionCollections {
-        let requestedUsage = codeMapUsageOverride ?? promptVM.codeMapUsage
-        let source = StoredSelectionSource(
-            stored: selection,
-            codeMapUsage: effectiveMCPCodeMapUsage(requestedUsage)
-        )
-        return await SelectionReplyAssembler.collect(from: source, owner: self)
-    }
-
-    @MainActor
-    private func makeTabSelectionData(
-        from collections: SelectionReplyAssembler.SelectionCollections
-    ) -> TabSelectionData {
-        var data = TabSelectionData()
-        data.selected = collections.selected.map { .init(file: $0.file, ranges: $0.ranges) }
-        data.codemap = collections.codemap.map(\.file)
-        data.invalidInputs = collections.invalid
-        return data
     }
 
     @MainActor
@@ -277,60 +242,6 @@ extension MCPServerViewModel {
             metadataText: nil,
             duplicateUserInstructionsAtTop: duplicateUserPrompt
         )
-    }
-
-    @MainActor
-    func buildVirtualSelectionTokenStats(
-        for context: MCPTabContextSnapshot,
-        filesReply: ToolResultDTOs.SelectedFilesReply,
-        resolvedContext: PromptContextResolved,
-        selectedFiles: [WorkspaceFileRecord],
-        codemapFiles: [WorkspaceFileRecord],
-        lookupContext: WorkspaceLookupContext,
-        codemapPresentation: WorkspaceCodemapOperationPresentation
-    ) async -> ToolResultDTOs.TokenStats {
-        let filesContentTokens = (filesReply.summary?.fullTokens ?? 0) + (filesReply.summary?.sliceTokens ?? 0)
-        let codemapsTokens = filesReply.summary?.codemapTokens ?? 0
-        let breakdown = await buildVirtualTokenBreakdown(
-            for: context,
-            resolvedContext: resolvedContext,
-            selectedFiles: selectedFiles,
-            codemapFiles: codemapFiles,
-            lookupContext: lookupContext,
-            codemapPresentation: codemapPresentation
-        )
-        return Self.makeTokenStats(
-            filesTokens: filesReply.totalTokens,
-            filesContentTokens: filesContentTokens > 0 ? filesContentTokens : nil,
-            codemapsTokens: codemapsTokens > 0 ? codemapsTokens : nil,
-            breakdown: breakdown
-        )
-    }
-
-    @MainActor
-    func buildTabSelectedFilesReply(
-        from selection: StoredSelection,
-        codeMapUsageOverride: CodeMapUsage? = nil,
-        display: FilePathDisplay = .relative
-    ) async -> (ToolResultDTOs.SelectedFilesReply, TabSelectionData) {
-        let collections = await tabSelectionCollections(from: selection, codeMapUsageOverride: codeMapUsageOverride)
-        let evaluation = await evaluateVirtualPromptEntries(
-            for: selection,
-            codeMapUsage: collections.codeMapUsage
-        )
-        let formatter = PathFormatter(format: display, owner: self)
-        let tokens = TokenServices(owner: self)
-        // Include user preset state when using codemap override (normalized view)
-        let userPresetState = codeMapUsageOverride != nil ? buildUserPresetState() : nil
-        let reply = await SelectionReplyAssembler.buildSelectedFilesReply(
-            collections: collections,
-            formatter: formatter,
-            tokens: tokens,
-            userPresetState: userPresetState,
-            entryResultsByFileID: evaluation.entryResultsByFileID
-        )
-        let data = makeTabSelectionData(from: collections)
-        return (reply, data)
     }
 
     @MainActor
@@ -728,29 +639,6 @@ extension MCPServerViewModel {
             lookupContextOverride: lookupContext,
             ingressPolicy: .alreadyAwaited,
             reviewGitContextOverride: reviewGitContext
-        )
-    }
-
-    func selectedFilesWithStats(resolvedContext: MCPResolvedTabContextSnapshot) async -> ToolResultDTOs.SelectedFilesReply {
-        // Get user's effective copy preset mode for projection
-        let copyUsage = await MainActor.run { promptVM.effectiveCopyCodeMapUsage() }
-        let userPresetState = await MainActor.run { (copyUsage != .auto || promptVM.codeMapsGloballyDisabled) ? buildUserPresetState() : nil }
-
-        let collections = await selectionCollections(for: resolvedContext.snapshot, codeMapUsageOverride: .auto)
-        let lookupContext = await lookupContext(for: resolvedContext.snapshot)
-        let formatter = PathFormatter(
-            format: .relative,
-            owner: self,
-            projection: lookupContext.bindingProjection,
-            rootScope: lookupContext.rootScope
-        )
-        let tokens = TokenServices(owner: self)
-        return await SelectionReplyAssembler.buildSelectedFilesReply(
-            collections: collections,
-            formatter: formatter,
-            tokens: tokens,
-            userPresetState: userPresetState,
-            copyUsage: copyUsage != .auto ? copyUsage : nil
         )
     }
 

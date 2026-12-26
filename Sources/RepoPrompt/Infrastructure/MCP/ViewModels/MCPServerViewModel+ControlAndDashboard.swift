@@ -618,13 +618,6 @@ extension MCPServerViewModel {
         await routeResources.unregisterCatalog(handle)
     }
 
-    @MainActor
-    private func handleLicenseStatusChanged() {
-        // RepoPrompt CE has no license gating; MCP tools remain available.
-    }
-
-    @MainActor
-    private func promptForLicenseActivation() {}
     /// Hard kill (Settings > Force Stop)
     func shutdownListener() async {
         await service.fullShutdown()
@@ -797,20 +790,6 @@ extension MCPServerViewModel {
     // MARK: TOOL capability
 
     // =====================================================================
-
-    enum ContextBuilderTabPlan: Equatable {
-        case explicitTab(UUID)
-        case invokingTabContextOrFallback
-    }
-
-    static func planContextBuilderTab(
-        explicitTabID: UUID?
-    ) -> ContextBuilderTabPlan {
-        if let explicitTabID {
-            return .explicitTab(explicitTabID)
-        }
-        return .invokingTabContextOrFallback
-    }
 
     static func resolveExplicitTabIDForAgentMode(
         rawTabID: String?,

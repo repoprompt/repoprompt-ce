@@ -214,6 +214,15 @@ private struct MCPGitDiffRepoOutcome {
     let diff: Reply.DiffDTO?
 }
 
+/// Physical Git and worktree reads must return data only to the original route and root catalog.
+struct MCPWindowRepositoryRoute {
+    let metadata: MCPRequestMetadata
+    let routed: MCPResolvedTabContextSnapshot?
+    let activeWorkspaceID: UUID
+    let ticket: WorkspaceSearchReadinessTicket?
+    let repoPaths: [String]
+}
+
 /// The physical window route captured for one read. Side effects use this same tab,
 /// catalog and worktree scope, even if the transport is rebound while Git is running.
 struct MCPWindowGitRead {

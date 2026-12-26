@@ -726,8 +726,6 @@ final class MCPServerViewModel {
         files: windowToolFileCapabilities
     )
     @ObservationIgnored @MainActor lazy var promptContextToolProvider = MCPPromptContextToolProvider(
-        runtime: windowToolRuntime,
-        execution: windowToolExecutionCapabilities,
         context: windowToolContextCapabilities,
         selection: windowToolSelectionCapabilities,
         files: windowToolFileCapabilities,

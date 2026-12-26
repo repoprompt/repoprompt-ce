@@ -978,7 +978,6 @@ extension MCPServerViewModel {
             windowID: routeResources.identity.routeID,
             promptVM: promptVM,
             workspaceManager: workspaceManager,
-            selectionCoordinator: selectionCoordinator,
             applyEditsApprovalStore: applyEditsApprovalStore,
             captureRequestMetadata: { [weak self] in
                 guard let self else { return MCPServerViewModel.RequestMetadata(connectionID: nil, clientName: nil, windowID: nil) }
@@ -1008,22 +1007,6 @@ extension MCPServerViewModel {
                 guard let self else { throw MCPError.internalError("Window deallocated while updating tab prompt") }
                 return try await updateCurrentTabPrompt(route: routeResources, toolName: toolName, mutation: mutation)
             },
-            selectedRecordsForCurrentTabContext: { [weak self] metadata, lookupContextOverride in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return try await selectedRecordsForCurrentTabContext(
-                    route: routeResources,
-                    metadataOverride: metadata,
-                    lookupContextOverride: lookupContextOverride
-                )
-            },
-            physicalSelectionForCurrentTabContext: { [weak self] metadata, lookupContextOverride in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return try await physicalSelectionForCurrentTabContext(
-                    route: routeResources,
-                    metadataOverride: metadata,
-                    lookupContextOverride: lookupContextOverride
-                )
-            },
             resolveSelectedFilesForCodeStructure: { [weak self] metadata, lookupContext, maximumSeedCount in
                 guard let self else { throw MCPError.internalError("Window deallocated while resolving selected code structure files") }
                 return try await resolveSelectedFilesForCodeStructure(
@@ -1036,6 +1019,10 @@ extension MCPServerViewModel {
             requireCurrentGitRead: { [weak self] read in
                 guard let self else { throw MCPFileToolAuthorityFailure.unavailable }
                 try requireCurrentGitRead(route: routeResources, read: read)
+            },
+            requireCurrentRepositoryRoute: { [weak self] read in
+                guard let self else { throw MCPFileToolAuthorityFailure.unavailable }
+                try requireCurrentRepositoryRoute(route: routeResources, read: read)
             },
             mapFileManagerErrorToMCP: { [weak self] error, action, path in
                 guard let self else { return MCPError.internalError("Window deallocated while mapping file manager error") }
@@ -1286,10 +1273,6 @@ extension MCPServerViewModel {
                     metadata: metadata,
                     authority: authority
                 )
-            },
-            workspaceContextMessage: { [weak self] operation, path in
-                guard let self else { return "Window deallocated while resolving workspace context." }
-                return await workspaceContextMessage(forOperation: operation, path: path)
             }
         )
     }
@@ -1314,20 +1297,6 @@ extension MCPServerViewModel {
                     copyPresetOverride: copyPresetOverride,
                     presentationActiveContext: presentationActiveContext
                 )
-            },
-            selectedFilesWithStats: { [weak self] resolvedContext in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return await selectedFilesWithStats(resolvedContext: resolvedContext)
-            },
-            selectionCollectionsForCurrentTabContext: { [weak self] in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selection collections") }
-                return try await selectionCollectionsForCurrentTabContext(route: routeResources)
-            },
-            buildCopyPresetContextDTO: { [weak self] active, effective in
-                guard let self else {
-                    return ToolResultDTOs.CopyPresetContextDTO(active: ToolResultDTOs.CopyPresetDescriptorDTO(id: active.id.uuidString, name: active.name, kind: active.builtInKind?.rawValue, isBuiltIn: active.isBuiltIn), effective: ToolResultDTOs.CopyPresetDescriptorDTO(id: effective.id.uuidString, name: effective.name, kind: effective.builtInKind?.rawValue, isBuiltIn: effective.isBuiltIn), isOverridden: active.id != effective.id)
-                }
-                return buildCopyPresetContextDTO(active: active, effective: effective)
             },
             buildCopyPresetsListDTO: { [weak self] in
                 guard let self else { return [] }
@@ -1358,18 +1327,15 @@ extension MCPServerViewModel {
                     lookupContextOverride: lookupContextOverride
                 )
             },
-            writePromptExportFile: { [weak self] path, content, lookupRootScope, mutationRootMappings in
+            writePromptExportFile: { [weak self] path, content, lookupRootScope, mutationRootMappings, selection in
                 guard let self else { throw MCPError.internalError("Window deallocated while exporting prompt") }
                 return try await writePromptExportFile(
                     path: path,
                     content: content,
                     lookupRootScope: lookupRootScope,
-                    mutationRootMappings: mutationRootMappings
+                    mutationRootMappings: mutationRootMappings,
+                    creationSelection: selection
                 )
-            },
-            latestTokenBreakdown: { [weak self] in
-                guard let self else { return TokenCountingViewModel.TokenBreakdown(total: 0, files: 0, prompt: 0, meta: 0, fileTree: 0, git: 0, other: 0) }
-                return latestTokenBreakdown()
             }
         )
     }
