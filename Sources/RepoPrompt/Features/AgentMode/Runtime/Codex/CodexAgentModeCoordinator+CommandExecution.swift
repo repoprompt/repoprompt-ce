@@ -896,11 +896,6 @@ extension CodexAgentModeCoordinator {
         }
 
         @_spi(TestSupport)
-        public static var test_maxMergedCommandRunningOutputCharacters: Int {
-            maxMergedCommandRunningOutputCharacters
-        }
-
-        @_spi(TestSupport)
         public static func test_shouldRetryCodexStartWithoutResume(
             existingRef: CodexNativeSessionController.SessionRef?,
             errorDescription: String

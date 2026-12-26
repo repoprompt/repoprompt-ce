@@ -9,22 +9,6 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import SwiftUI
 
-enum GitArtifactPublishError: LocalizedError {
-    case noActiveWorkspace
-    case noGitRepository
-    case noDiffModeSelected
-    case noFilesSelected
-
-    var errorDescription: String? {
-        switch self {
-        case .noActiveWorkspace: "No active workspace"
-        case .noGitRepository: "No git repository found"
-        case .noDiffModeSelected: "No diff mode selected"
-        case .noFilesSelected: "No changed files selected"
-        }
-    }
-}
-
 @MainActor
 enum FilesTabSelection: Equatable {
     case followDefault
@@ -59,12 +43,6 @@ extension PromptViewModel {
         case diff = "Diff"
         case whole = "Whole"
         case none = "None"
-    }
-
-    enum FileTreeType {
-        case full
-        case foldersOnly
-        case excluded
     }
 
     enum PromptSelectionContext {
@@ -347,25 +325,4 @@ extension PromptViewModel {
     // Transactional primitive used by Agent-session lifecycle admission.
     // The tab is created already bound to its intended durable session identity and
     // is not returned to provider-start callers until the workspace authority accepts it.
-}
-
-extension Array {
-    func asyncCompactMap<T>(_ transform: (Element) async -> T?) async -> [T] {
-        var values = [T]()
-        for element in self {
-            if let transformed = await transform(element) {
-                values.append(transformed)
-            }
-        }
-        return values
-    }
-}
-
-enum PromptError: Error {
-    case aiServiceNotAvailable
-    case composeInputContextChanged
-}
-
-enum AIResponseError: Error {
-    case invalidData
 }

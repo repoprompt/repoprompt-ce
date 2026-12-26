@@ -857,8 +857,7 @@ extension AIModel {
         .ollama
     ]
 
-    // Priority lists (kept for backward compatibility)
-    static let diffPriorityModels: [AIModel] = mediumDiffPriority
+    /// Priority lists (kept for backward compatibility)
     static let wholePriorityModels: [AIModel] = mediumWholePriority
 
     // ==========================================================
@@ -1053,10 +1052,6 @@ extension AIModel {
 
     var isOpenRouterModel: Bool {
         Self.modelGroups[ProviderIndex.openRouter].contains(self) || (rawValue.hasPrefix("openrouter_custom_"))
-    }
-
-    var isOllamaModel: Bool {
-        self == .ollama
     }
 
     /// Check if a model is currently available based on its release date

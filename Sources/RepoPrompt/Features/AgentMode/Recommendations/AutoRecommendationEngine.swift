@@ -6,15 +6,6 @@ import RepoPromptSettingsCore
 
 // MARK: - Provider Flags Helper
 
-/// Helper struct to expose provider status from APISettingsViewModel.
-struct ProviderFlags {
-    let hasOpenAIKey: Bool
-    let openAIValid: Bool
-    let claudeCodeConnected: Bool
-    let codexConnected: Bool
-    let cursorConnected: Bool
-}
-
 // MARK: - Auto Recommendation Engine
 
 /// Core logic service that detects provider availability and computes recommendations.

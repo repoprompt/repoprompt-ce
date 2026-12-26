@@ -90,10 +90,6 @@ actor MCPConfigExportService {
         static let identity = MCPFilesystemIdentity.repoPromptCE(.release)
     #endif
 
-    static var discoveryConfigFileName: String {
-        identity.stableWrapperConfigFileName
-    }
-
     static var stableWrapperConfigURL: URL {
         identity.stableWrapperConfigURL()
     }

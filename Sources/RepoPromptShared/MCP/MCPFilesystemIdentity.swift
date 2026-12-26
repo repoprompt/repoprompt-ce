@@ -98,15 +98,6 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         }
     }
 
-    public var networkConfigFileName: String {
-        switch buildFlavor {
-        case .debug:
-            "mcp-config_debug.json"
-        case .release:
-            "mcp-config.json"
-        }
-    }
-
     public var routingStateFileName: String {
         switch buildFlavor {
         case .debug:

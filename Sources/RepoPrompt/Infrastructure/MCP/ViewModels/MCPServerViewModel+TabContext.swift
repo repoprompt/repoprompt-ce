@@ -55,8 +55,6 @@ extension MCPServerViewModel {
     /// does not change persisted `WorkspaceModel` / `ComposeTabState` schemas.
     typealias TabContextSnapshot = MCPTabContextSnapshot
 
-    typealias TabContextSnapshotSource = MCPTabContextSnapshotSource
-
     enum MCPTabContextSelectionMirrorPolicy {
         struct Result: Equatable {
             let selection: StoredSelection
@@ -99,8 +97,6 @@ extension MCPServerViewModel {
     }
 
     typealias TabContextHint = MCPTabContextHint
-
-    typealias TabContextResolution = MCPTabContextResolution
 
     typealias ConnectionBindingSnapshot = MCPConnectionBindingSnapshot
 

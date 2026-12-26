@@ -22,10 +22,6 @@ final class AgentSelectedFilePreviewLoadCoordinator {
         previewLoadTask?.cancel()
     }
 
-    var hasPreviewLoadTask: Bool {
-        previewLoadTask != nil
-    }
-
     func isPreviewPresented(for row: AgentContextExportRow) -> Bool {
         activePreviewRowID == row.id
     }

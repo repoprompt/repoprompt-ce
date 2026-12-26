@@ -146,21 +146,6 @@ package enum GitWorkspacePrefixControlKind: String, Hashable {
     case gitAttributes
 }
 
-package struct GitWorkspacePrefixControlIdentity: Hashable {
-    package let repositoryRelativePath: String
-    package let kind: GitWorkspacePrefixControlKind
-    package let content: GitWorkspaceAuthorityContentIdentity
-    package init(
-        repositoryRelativePath: String,
-        kind: GitWorkspacePrefixControlKind,
-        content: GitWorkspaceAuthorityContentIdentity
-    ) {
-        self.repositoryRelativePath = repositoryRelativePath
-        self.kind = kind
-        self.content = content
-    }
-}
-
 package struct GitWorkspaceAuthorityMetadata {
     package let repositoryKey: GitWorkspaceAuthorityRepositoryKey
     package let objectFormat: GitObjectFormat

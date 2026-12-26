@@ -912,12 +912,6 @@ extension FileSystemService {
         maxQueuedWaiterCount: 512
     )
 
-    /// Maximum CodeMap bulk permits when no foreground activity is registered.
-    /// Foreground activity temporarily suppresses all CodeMap permit grants.
-    package nonisolated static var codeMapArtifactBuildBulkPermitLimit: Int {
-        ContentReadConcurrencyCapacity.maximumConcurrentBulkReads
-    }
-
     package nonisolated static func withContentReadForegroundActivity<T>(
         kind: ContentReadForegroundActivityKind,
         _ body: @Sendable () async throws -> T
@@ -977,13 +971,6 @@ extension FileSystemService {
     }
 
     #if DEBUG
-        package nonisolated static var contentReadWorkerLimitForTesting: Int {
-            ContentReadConcurrencyCapacity.maximumConcurrentReads
-        }
-
-        package nonisolated static var contentReadBulkPermitLimitForTesting: Int {
-            ContentReadConcurrencyCapacity.maximumConcurrentBulkReads
-        }
 
         package nonisolated static func contentReadWorkerLimiterSnapshotForTesting() async -> ContentReadAsyncLimiter.Snapshot {
             await contentReadWorkerLimiter.snapshotForTesting()
@@ -2529,33 +2516,6 @@ extension FileSystemService {
     }
 
     // MARK: - Encoding detection helpers & priority tables
-
-    /// Encodings to try **after** UTF‑8 fails, in the exact order mandated
-    /// by the research note: Windows‑1252 → Mac Roman → UTF‑16 (LE/BE)
-    package static let orderedFallbackEncodings: [String.Encoding] = [
-        .windowsCP1252,
-        .macOSRoman
-    ]
-
-    /// Optional, low‑priority locale‑specific single‑byte encodings
-    package static let regionSpecificEncodings: [String.Encoding] = [
-        .shiftJIS, .japaneseEUC, .iso2022JP, // Japanese
-        // Mainland‑China GB18030
-        String.Encoding(
-            rawValue:
-            CFStringConvertEncodingToNSStringEncoding(
-                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-            )
-        ),
-        // Traditional‑Chinese Big5
-        String.Encoding(
-            rawValue:
-            CFStringConvertEncodingToNSStringEncoding(
-                CFStringEncoding(CFStringEncodings.big5.rawValue)
-            )
-        ),
-        .windowsCP1251, .isoLatin2 // Cyrillic / Central‑Europe
-    ]
 
     // MARK: - Extension / filename whitelists
 

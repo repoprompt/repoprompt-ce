@@ -41,7 +41,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     typealias NativeToolLivenessState = AgentCodexNativeToolLivenessState
 
     typealias NativeSlashCommand = CodexNativeSlashCommand
-    typealias NativeSlashCommandBehavior = CodexNativeSlashCommandBehavior
     typealias NativeSlashCommandExecutionResult = CodexNativeSlashCommandExecutionResult
     typealias GoalSlashAction = CodexGoalSlashAction
     typealias GoalObjectiveComposition = CodexGoalObjectiveComposition
@@ -102,8 +101,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     typealias CodexRecoveryOutcome = RepoPromptAgentRuntime.CodexRecoveryOutcome
     typealias CodexNativeSessionFallbackReason = RepoPromptAgentRuntime.CodexNativeSessionFallbackReason
     typealias LiveBashRunningApplyResult = RepoPromptAgentRuntime.CodexLiveBashRunningApplyResult
-    typealias RunningBashProcessScanEntry = RepoPromptAgentRuntime.CodexRunningBashProcessScanEntry
-    typealias RunningBashProcessScan = RepoPromptAgentRuntime.CodexRunningBashProcessScan
 
     struct BufferedCodexTurnCompletion {
         let turnID: String

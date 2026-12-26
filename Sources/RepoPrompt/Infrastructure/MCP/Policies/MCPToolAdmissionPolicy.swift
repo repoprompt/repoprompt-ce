@@ -4,9 +4,8 @@ import RepoPromptDomainRuntime
 
 typealias MCPToolAdmissionClass = RepoPromptDomainRuntime.MCPToolAdmissionClass
 typealias MCPToolOperationIdentity = RepoPromptDomainRuntime.MCPDomainToolOperationIdentity
-// These are the domain owners' values, not a second admission or terminal-settlement model.
+/// These are the domain owners' values, not a second admission or terminal-settlement model.
 typealias MCPToolAdmissionDecision = RepoPromptDomainRuntime.MCPDomainPreAdmissionDecision
-typealias MCPToolSettlementResult = RepoPromptDomainRuntime.MCPToolExecutionSettlement
 
 enum MCPToolAdmissionPolicy {
     static func clientPolicySnapshot(

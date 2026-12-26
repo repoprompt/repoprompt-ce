@@ -456,10 +456,6 @@ final class OracleViewModel {
         return stableScopedSession(loaded)
     }
 
-    var isAnySessionStreaming: Bool {
-        !streamingSessions.isEmpty
-    }
-
     @MainActor
     func isSessionStreaming(_ sessionID: UUID?) -> Bool {
         guard let sessionID else { return false }
@@ -827,12 +823,6 @@ final class OracleViewModel {
 
         func loadSessionsFromWorkspaceForTesting(_ workspace: WorkspaceModel?) async {
             await handleWorkspaceSwitched(to: workspace)
-        }
-
-        func setOracleReviewPackagingTraceObserverForTesting(
-            _ observer: OracleReviewPackagingTraceContext.Observer?
-        ) {
-            oracleReviewPackagingTraceObserverForTesting = observer
         }
 
         func setOracleRetryTaskForTesting(_ task: Task<Void, Error>?) {

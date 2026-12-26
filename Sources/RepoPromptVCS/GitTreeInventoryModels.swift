@@ -161,47 +161,6 @@ package enum GitTreeEntryKind: String, Equatable, Hashable {
     case commit
 }
 
-package struct GitTreeInventoryEntry: Equatable {
-    package let mode: String
-    package let kind: GitTreeEntryKind
-    package let objectID: GitObjectID
-    package let repositoryRelativePath: String
-
-    package init(
-        mode: String,
-        kind: GitTreeEntryKind,
-        objectID: GitObjectID,
-        repositoryRelativePath: String
-    ) {
-        self.mode = mode
-        self.kind = kind
-        self.objectID = objectID
-        self.repositoryRelativePath = repositoryRelativePath
-    }
-}
-
-package struct GitTreeInventorySnapshot: Equatable {
-    package let treeOID: GitObjectID
-    package let rootPrefix: GitRepositoryRelativeRootPrefix
-    package let prefixEntry: GitTreeInventoryEntry?
-    package let entries: [GitTreeInventoryEntry]
-    package let outputByteCount: Int
-
-    package init(
-        treeOID: GitObjectID,
-        rootPrefix: GitRepositoryRelativeRootPrefix,
-        prefixEntry: GitTreeInventoryEntry? = nil,
-        entries: [GitTreeInventoryEntry],
-        outputByteCount: Int
-    ) {
-        self.treeOID = treeOID
-        self.rootPrefix = rootPrefix
-        self.prefixEntry = prefixEntry
-        self.entries = entries
-        self.outputByteCount = outputByteCount
-    }
-}
-
 package enum GitTreeDeltaStatus: Equatable {
     case added
     case deleted

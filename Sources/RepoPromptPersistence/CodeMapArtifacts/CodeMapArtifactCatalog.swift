@@ -108,60 +108,6 @@ package struct CodeMapArtifactCatalogScanHooks {
     }
 }
 
-package enum CodeMapArtifactCatalogScanVisit: Equatable {
-    case boundary
-    case junk
-    case temporary(removed: Bool)
-    case privateDeletion(removed: Bool, storedByteCount: UInt64?)
-    case liveRecord(CodeMapArtifactCatalogRecord, metadataByteCount: UInt64)
-    case corruptLiveMetadata(
-        shard: String,
-        name: String,
-        metadataByteCount: UInt64,
-        writtenByteCount: UInt64
-    )
-    case liveArtifact(
-        CodeMapArtifactOrphanCandidate,
-        containerByteCount: UInt64,
-        verificationReadByteCount: UInt64
-    )
-    case quarantineTombstone(
-        CodeMapArtifactQuarantineCandidate,
-        metadataByteCount: UInt64,
-        readByteCount: UInt64,
-        writtenByteCount: UInt64
-    )
-    case corruptQuarantineMetadata(epochSeconds: UInt64, shard: String, name: String, metadataByteCount: UInt64)
-    case quarantineArtifact(epochSeconds: UInt64, shard: String, name: String, storedByteCount: UInt64)
-
-    package var readByteCount: UInt64 {
-        switch self {
-        case let .liveRecord(_, count), let .corruptLiveMetadata(_, _, count, _),
-             let .quarantineTombstone(_, _, count, _), let .corruptQuarantineMetadata(_, _, _, count):
-            count
-        case let .liveArtifact(_, _, count):
-            count
-        case .quarantineArtifact:
-            0
-        case .boundary, .junk, .temporary, .privateDeletion:
-            0
-        }
-    }
-}
-
-package enum CodeMapArtifactCatalogScanStep: Equatable {
-    case visit(CodeMapArtifactCatalogScanVisit, chargeEntry: Bool)
-    case needsMoreBytes(UInt64, chargeEntry: Bool)
-    case complete
-}
-
-package enum CodeMapArtifactQuarantineRecoveryResult: Equatable {
-    case written(metadataByteCount: Int, writtenByteCount: Int, readByteCount: Int)
-    case existing(metadataByteCount: Int)
-    case leased
-    case missingOrChanged
-}
-
 /// Actor-confined, descriptor-backed traversal state. Each call advances at
 /// most one non-dot directory entry. Directory streams remain open across
 /// calls, so a continuation never re-enumerates or sorts a prior prefix.

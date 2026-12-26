@@ -22,7 +22,6 @@ package class OpenAIProvider: AIProvider {
     private let cachedApiKey: String?
     private let cachedBaseURL: URL?
     private let httpCredentialConsentEndpoint: String?
-    private var failedSetup: Bool = false
     private let configuredMaxTokens: Int? // Add property to store configured max tokens
     private let overrideVersion: String? // Add property for API version override
     private let includeUsageInStream: Bool // Whether to include usage in streamed responses

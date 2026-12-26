@@ -396,10 +396,6 @@ struct WorkspaceCodemapGraphIndexInBatchProgress: Hashable {
         self.resolvedCandidateCount = resolvedCandidateCount
         self.candidateCount = candidateCount
     }
-
-    var locallyResolvedCandidateCountThroughRoot: UInt64 {
-        acceptedProcessedCandidateBaseline + resolvedCandidateCount
-    }
 }
 
 package struct WorkspaceCodemapGraphIndexProgress: Hashable {

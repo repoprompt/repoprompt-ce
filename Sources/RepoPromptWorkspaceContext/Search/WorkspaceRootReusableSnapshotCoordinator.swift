@@ -9,7 +9,6 @@ package actor WorkspaceRootReusableSnapshotCoordinator {
     }
 
     typealias CurrentnessValidator = @Sendable () async -> CurrentnessValidation
-    typealias CatalogEvidenceProvider = @Sendable (WorkspaceRootByteExactPathSet) async -> WorkspaceRootCatalogProjectionEvidence?
 
     enum CatalogBatchEvidenceResult {
         case evidence(WorkspaceRootCatalogProjectionEvidence)

@@ -101,14 +101,6 @@ package enum ProcessLauncher {
         )
     }
 
-    #if DEBUG
-        package enum DebugInitializationFailure {
-            case fileActions(errno: Int32)
-            case attributes(errno: Int32)
-        }
-
-    #endif
-
     private enum InitializationFailure {
         case fileActions(errno: Int32)
         case attributes(errno: Int32)

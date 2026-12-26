@@ -315,17 +315,6 @@ extension AgentModeViewModel {
         )
     }
 
-    func sortedArchivedSessionTabs(
-        _ stashedTabs: [StashedTab],
-        searchText: String? = nil
-    ) -> [StashedTab] {
-        archivedSessionTabsForSidebarSnapshot(
-            stashedTabs,
-            searchText: searchText,
-            prepareSortedRows: true
-        ).sortedTabs
-    }
-
     private func archivedSessionDateInfoByID(
         for filteredTabs: [StashedTab],
         lookup: ArchivedSidebarSessionLookup

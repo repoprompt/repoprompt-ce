@@ -40,16 +40,6 @@ package struct PreparedFileSystemDelta {
     package let delta: FileSystemDelta
     package let relativePath: String
     package let absolutePath: String
-
-    var isFolderAdded: Bool {
-        if case .folderAdded = delta { return true }
-        return false
-    }
-
-    var isFolderRemoved: Bool {
-        if case .folderRemoved = delta { return true }
-        return false
-    }
 }
 
 package struct PreparedFolderRenameTransfer: Equatable {

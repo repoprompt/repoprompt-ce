@@ -499,13 +499,6 @@ extension WorkspaceFileContextStore {
             return codemapArtifactDemandStatus(ticket)
         }
 
-        struct CodemapArtifactDemandCleanupSnapshot: Equatable {
-            let demandRecordPresent: Bool
-            let bundlePresent: Bool
-            let ownerCount: Int
-            let liveOverlayPresent: Bool
-        }
-
     #endif
 
     func performCodemapSetup(

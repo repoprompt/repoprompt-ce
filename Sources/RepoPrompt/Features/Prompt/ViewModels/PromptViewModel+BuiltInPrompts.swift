@@ -9,22 +9,6 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 extension PromptViewModel {
-    var architectPromptID: UUID {
-        architectPrompt.id
-    }
-
-    var engineerPromptID: UUID {
-        engineerPrompt.id
-    }
-
-    var mcpAgentPromptID: UUID {
-        mcpAgentPrompt.id
-    }
-
-    var mcpPairProgramPromptID: UUID {
-        mcpPairProgramPrompt.id
-    }
-
     var reviewPromptID: UUID {
         reviewPrompt.id
     }

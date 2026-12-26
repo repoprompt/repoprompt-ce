@@ -233,11 +233,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         set { ephemeralToolResultPayloads.revisionByItemID = newValue }
     }
 
-    package var nextEphemeralToolResultPayloadRevision: Int {
-        get { ephemeralToolResultPayloads.nextRevision }
-        set { ephemeralToolResultPayloads.nextRevision = newValue }
-    }
-
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?

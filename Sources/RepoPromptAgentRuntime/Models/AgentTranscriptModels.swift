@@ -919,31 +919,6 @@ package struct DetachedViewportAuthority: Equatable {
         agentDetachedAuthorityFamily(for: anchor)
     }
 
-    package var specificityRank: Int {
-        switch (anchor, targetID) {
-        case (.activity(_, _, _), .row(_)):
-            4
-        case (.activity(_, _, _), _):
-            3
-        case (.groupedHistory(_, _), .row(_)):
-            3
-        case (.groupedHistory(_, _), _):
-            1
-        case (_, .row(_)):
-            2
-        case (_, .block(_)):
-            1
-        case (.request(_), _), (.conclusion(_, _), _), (.summary(_), _):
-            2
-        case (nil, nil):
-            0
-        }
-    }
-
-    package func isSameFamily(as other: DetachedViewportAuthority) -> Bool {
-        family != nil && family == other.family
-    }
-
     package init(
         targetID: AgentTranscriptViewportTargetID?,
         anchor: AgentTranscriptAnchor?,
@@ -957,21 +932,6 @@ package struct DetachedViewportAuthority: Equatable {
         self.blockID = blockID
         self.viewportMinY = viewportMinY
     }
-}
-
-package func preferredDetachedPersistenceAuthority(
-    stored: DetachedViewportAuthority?,
-    live: DetachedViewportAuthority?
-) -> DetachedViewportAuthority? {
-    guard let live else { return stored }
-    guard let stored else { return live }
-    guard stored.isSameFamily(as: live) else {
-        return live
-    }
-    if stored.specificityRank > live.specificityRank {
-        return stored
-    }
-    return live
 }
 
 package struct AgentDetachedRebaseDecisionContext {
@@ -1000,31 +960,6 @@ package enum AgentDetachedRebaseAction: Equatable {
     case none
     case acceptDrift
     case restoreIntent
-}
-
-package func decideAgentDetachedRebaseAction(_ context: AgentDetachedRebaseDecisionContext) -> AgentDetachedRebaseAction {
-    if context.liveFamily == nil {
-        return context.missingLiveAuthorityCount <= 1 ? .acceptDrift : .restoreIntent
-    }
-    if let storedFamily = context.storedFamily,
-       let liveFamily = context.liveFamily,
-       storedFamily != liveFamily
-    {
-        return .restoreIntent
-    }
-    guard let deltaY = context.deltaY else { return .acceptDrift }
-    let magnitude = abs(deltaY)
-    if magnitude <= 8 {
-        return .none
-    }
-    if magnitude <= 24 {
-        return .acceptDrift
-    }
-    let compensationUpperBound = min(96, context.viewportHeight * 0.18)
-    if magnitude <= compensationUpperBound {
-        return .restoreIntent
-    }
-    return .restoreIntent
 }
 
 package struct AgentTranscriptViewportState: Equatable {
@@ -1511,10 +1446,6 @@ package struct AgentArchivedTranscriptSnapshot: Equatable {
 public struct AgentTranscriptProjectionCounts: Codable, Sendable, Equatable {
     public let canonicalVisibleRowCount: Int
     public let defaultPresentedRowCount: Int
-
-    public var hiddenArchivedRowCount: Int {
-        max(0, canonicalVisibleRowCount - defaultPresentedRowCount)
-    }
 
     public init(
         canonicalVisibleRowCount: Int = 0,

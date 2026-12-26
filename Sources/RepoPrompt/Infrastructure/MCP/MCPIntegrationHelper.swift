@@ -32,10 +32,6 @@ enum MCPIntegrationHelper {
         ClaudeCodeIntegrationConfiguration.processEnvironmentOverrides
     }
 
-    static var claudeMCPAddEnvironmentFlagArguments: [String] {
-        ClaudeCodeIntegrationConfiguration.mcpAddEnvironmentFlagArguments
-    }
-
     static let repoPromptMCPServerName = RepoPromptToolNameResolver.repoPromptMCPServerName
 
     /// Reserved, app-provisioned Computer Use companion MCP server name.
@@ -189,10 +185,6 @@ enum MCPIntegrationHelper {
 
     static func repoPromptPermissionServerIdentifier(in requestPayload: [String: Any]) -> String? {
         RepoPromptPermissionAutoApproval.repoPromptPermissionServerIdentifier(in: requestPayload)
-    }
-
-    static func repoPromptPermissionContainsServerPrefixedToolName(in requestPayload: [String: Any]) -> Bool {
-        RepoPromptPermissionAutoApproval.repoPromptPermissionContainsServerPrefixedToolName(in: requestPayload)
     }
 
     // MARK: – Installers -------------------------------------------------------
@@ -394,9 +386,6 @@ enum MCPIntegrationHelper {
         let version: Int?
         let variant: String? // "mcp" or "cli"
     }
-
-    /// Legacy alias for backwards compatibility
-    private typealias RepoPromptCommandMetadata = RepoPromptSkillMetadata
 
     /// Reads RepoPrompt metadata from a skill file's YAML frontmatter.
     /// Returns nil if the file doesn't exist or isn't a RepoPrompt-managed file.
@@ -1298,16 +1287,6 @@ enum MCPIntegrationHelper {
         CLIPathInstaller.cliCommandName
     }
 
-    /// The directory where the CLI will be installed.
-    static var cliInstallDirectory: String {
-        CLIPathInstaller.installDirectory
-    }
-
-    /// The full path where the CLI will be installed.
-    static var cliInstallPath: String {
-        CLIPathInstaller.installPath
-    }
-
     // MARK: - claude-rp Wrapper Installation ----------------------------------------
 
     /// Installs the claude-rp wrapper to /usr/local/bin.
@@ -1329,12 +1308,6 @@ enum MCPIntegrationHelper {
     @MainActor
     static func claudeRPInstallStatus() -> CLIPathInstaller.ClaudeRPInstallationStatus {
         CLIPathInstaller.checkClaudeRPStatus()
-    }
-
-    /// Human-readable description of the claude-rp wrapper status.
-    @MainActor
-    static func claudeRPStatusDescription() -> String {
-        CLIPathInstaller.claudeRPStatusDescription()
     }
 
     /// The claude-rp command name that will be installed (claude-rpce or claude-rpce-debug).

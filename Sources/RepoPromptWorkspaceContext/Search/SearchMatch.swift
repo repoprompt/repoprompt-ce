@@ -593,10 +593,6 @@ struct OrderedSearchBatchWindow {
         self.maxEnqueueLead = maxEnqueueLead
     }
 
-    var enqueueLead: Int {
-        nextBatchToEnqueue - nextBatchToDrain
-    }
-
     mutating func takeNextBatchToEnqueue() -> Int? {
         guard nextBatchToEnqueue < batchCount,
               nextBatchToEnqueue < nextBatchToDrain + maxEnqueueLead

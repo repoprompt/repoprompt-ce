@@ -390,42 +390,6 @@ private struct ModeCard: View {
 
 // MARK: - Step: Free Features (Free users only)
 
-/// Describes powerful features available in CE.
-private struct FreeFeaturesStepView: View {
-    @State private var showItems = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 28) {
-            Text("RepoPrompt CE gives you powerful context management for AI coding. Here's what you can do right now:")
-                .font(.title3)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            VStack(spacing: 12) {
-                HStack(spacing: 12) {
-                    FreeFeatureCard(icon: "doc.on.doc", title: "Smart File Selection", description: "Multi-root workspaces, regex filtering, and full/slice/codemap modes.")
-                    FreeFeatureCard(icon: "bubble.left.and.bubble.right", title: "AI Chat", description: "Chat with AI models using your own API keys with full file context.")
-                }
-                HStack(spacing: 12) {
-                    FreeFeatureCard(icon: "doc.badge.arrow.up", title: "Prompt Compose & Copy", description: "Build structured prompts with file trees, git diffs, and instructions.")
-                    FreeFeatureCard(icon: "arrow.triangle.2.circlepath", title: "Apply Mode", description: "Paste AI responses to review and apply changes with diff visualization.")
-                }
-                HStack(spacing: 12) {
-                    FreeFeatureCard(icon: "folder.badge.gearshape", title: "Workspaces", description: "Organize projects with multi-root workspaces and persistent settings.")
-                    Color.clear.frame(maxWidth: .infinity)
-                }
-            }
-            .opacity(showItems ? 1 : 0)
-            .offset(y: showItems ? 0 : 15)
-        }
-        .onAppear {
-            withAnimation(.easeOut(duration: 0.5).delay(0.1)) {
-                showItems = true
-            }
-        }
-    }
-}
-
 @MainActor
 private func onboardingBadge(_ text: Text, color: Color, horizontalPadding: CGFloat = 6) -> some View {
     text
@@ -471,107 +435,7 @@ private var onboardingFeatureBackground: some View {
         .fill(Color.primary.opacity(0.02))
 }
 
-private struct FreeFeatureCard: View {
-    let icon: String
-    let title: String
-    let description: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(.title3)
-                .foregroundColor(.accentColor)
-                .frame(width: 28)
-
-            onboardingFeatureText(title: title, description: Text(description).font(.subheadline))
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color.primary.opacity(0.03))
-        )
-    }
-}
-
 // MARK: - Step: Feature Showcase
-
-/// Highlights CE Agent Mode features.
-private struct FeatureShowcaseStepView: View {
-    let viewModel: AgentOnboardingWizardViewModel
-    let windowID: Int?
-    @State private var showItems = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 28) {
-            Text("RepoPrompt CE can be the backend for your AI coding agents. Here's what is available:")
-                .font(.title3)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            // Feature grid
-            VStack(spacing: 12) {
-                HStack(spacing: 12) {
-                    FeatureShowcaseRow(
-                        icon: "terminal.fill",
-                        title: "Agent Mode",
-                        description: "CLI agents use RepoPrompt as their session host and context backbone.",
-                        color: .purple
-                    )
-                    FeatureShowcaseRow(
-                        icon: "doc.text.magnifyingglass",
-                        title: "Context Builder",
-                        description: "Two-stage AI pipeline: Context Builder agent curates files, analysis model produces plans and reviews.",
-                        color: .blue
-                    )
-                }
-                HStack(spacing: 12) {
-                    FeatureShowcaseRow(
-                        icon: "server.rack",
-                        title: "MCP Server",
-                        description: "Token-efficient tools for any MCP client. ~80% fewer tokens than built-in CLI tools.",
-                        color: .green
-                    )
-                    FeatureShowcaseRow(
-                        icon: "cube.transparent",
-                        title: "CodeMaps",
-                        description: "Tree-sitter API signatures. Maximum context, minimum tokens.",
-                        color: .orange
-                    )
-                }
-            }
-            .opacity(showItems ? 1 : 0)
-            .offset(y: showItems ? 0 : 15)
-
-            Text("All CE features are available by default. Connect providers and start using the workflows that fit your project.")
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .onAppear {
-            withAnimation(.easeOut(duration: 0.5).delay(0.1)) {
-                showItems = true
-            }
-        }
-    }
-}
-
-private struct FeatureShowcaseRow: View {
-    let icon: String
-    let title: String
-    let description: String
-    let color: Color
-
-    var body: some View {
-        onboardingFeatureContent(title: title, description: description, color: color) {
-            Image(systemName: icon)
-                .font(.system(size: 18))
-                .foregroundColor(color)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(onboardingFeatureBackground)
-    }
-}
 
 // MARK: - Step: Agent Mode Intro
 
@@ -1406,23 +1270,6 @@ private struct CompactProviderRow: View {
         if isConnected { return .green }
         if errorText != nil { return .orange }
         return .gray.opacity(0.5)
-    }
-}
-
-private struct ProFeatureItem: View {
-    let icon: String
-    let label: String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.caption)
-                .foregroundColor(.accentColor)
-                .frame(width: 18)
-            Text(label)
-                .font(.caption)
-            Spacer()
-        }
     }
 }
 

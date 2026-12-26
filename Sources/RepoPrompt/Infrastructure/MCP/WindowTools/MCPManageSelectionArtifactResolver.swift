@@ -50,10 +50,6 @@ struct MCPManageSelectionArtifactResolution: Equatable {
     var resolvedCount: Int {
         artifacts.count
     }
-
-    var hasArtifactInputs: Bool {
-        !artifacts.isEmpty || !invalidDiagnostics.isEmpty
-    }
 }
 
 /// Resolves only exact "_git_data/..." aliases. It never constructs an insertion path from input,

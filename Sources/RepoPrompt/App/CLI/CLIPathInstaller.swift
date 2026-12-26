@@ -344,23 +344,6 @@ enum CLIPathInstaller {
         }
     }
 
-    /// Human-readable description of claude-rp status
-    @MainActor
-    static func claudeRPStatusDescription() -> String {
-        switch checkClaudeRPStatus() {
-        case .notInstalled:
-            "Not installed"
-        case .installed:
-            "Installed at \(claudeRPInstallPath)"
-        case .installedButOutdated:
-            "Installed but needs update"
-        case .installedByOther:
-            "Path exists but not managed by RepoPrompt"
-        case .directoryMissing:
-            "\(installDirectory) does not exist"
-        }
-    }
-
     /// Install the claude-rp wrapper script using AppleScript for admin privileges
     @MainActor
     static func installClaudeRP() async throws {

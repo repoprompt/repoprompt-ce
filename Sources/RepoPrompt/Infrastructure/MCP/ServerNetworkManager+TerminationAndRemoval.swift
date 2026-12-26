@@ -32,12 +32,6 @@ extension ServerNetworkManager {
         var markSessionKilled: Bool
         var markClientUserKilled: Bool
 
-        static let hardKill = TerminationSemantics(
-            writeKillSignal: true,
-            markSessionKilled: true,
-            markClientUserKilled: true
-        )
-
         static let softDisconnect = TerminationSemantics(
             writeKillSignal: false,
             markSessionKilled: false,

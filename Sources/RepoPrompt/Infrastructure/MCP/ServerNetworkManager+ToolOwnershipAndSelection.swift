@@ -380,9 +380,6 @@ extension ServerNetworkManager {
     }
 
     static let currentExplicitWindowRoutingHintTaskLocal = MCPToolDispatchContextValues.explicitWindowHint
-    static var currentExplicitWindowRoutingHint: MCPExplicitWindowRoutingHint? {
-        currentExplicitWindowRoutingHintTaskLocal.get()
-    }
 
     nonisolated static func explicitWindowRoutingHint(
         connectionID: UUID,

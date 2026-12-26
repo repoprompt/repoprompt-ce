@@ -15,14 +15,6 @@ import RepoPromptWorkspaceCore
 #endif
 
 extension WorkspaceFileContextStore {
-    #if DEBUG
-        struct CatalogSortProjection {
-            let file: WorkspaceFileRecord
-            let standardizedSortPath: String
-        }
-
-    #endif
-
     package func searchCatalogAccess(
         rootScope: WorkspaceLookupRootScope = .visibleWorkspace,
         requirement: WorkspaceSearchCatalogAccessRequirement = .recordsAndPathIndexes

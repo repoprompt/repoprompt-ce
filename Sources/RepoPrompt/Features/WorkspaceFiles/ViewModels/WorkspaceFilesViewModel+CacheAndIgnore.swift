@@ -64,18 +64,6 @@ extension WorkspaceFilesViewModel {
     }
 
     @MainActor
-    func findFolder(atPath path: String) -> FolderViewModel? {
-        let normalized = normalizeUserInputPath(path)
-        let standardized = (normalized as NSString).standardizingPath
-        let isAbsolute = standardized.hasPrefix("/")
-        if isAbsolute {
-            return findFolderByFullPath(standardized)
-        } else {
-            return findFolderByRelativePath(standardized)
-        }
-    }
-
-    @MainActor
     func materializeFileForUserInput(
         _ userPath: String,
         profile: PathLocateProfile = .mcpRead,
@@ -453,18 +441,6 @@ extension WorkspaceFilesViewModel {
             )
         }
     }
-
-    #if DEBUG
-        @MainActor
-        struct HiddenSessionSliceRebaseDebugSnapshot: Equatable {
-            let handledGeneration: UInt64
-            let registrationGeneration: UInt64
-            let hasPendingTask: Bool
-            let hasSourceSnapshot: Bool
-            let hasLifetimeMapping: Bool
-        }
-
-    #endif
 
     /// Waits for currently pending slice-rebase work, then captures the exact path set whose
     /// quiescence must be revalidated before authoritative selection verification completes.

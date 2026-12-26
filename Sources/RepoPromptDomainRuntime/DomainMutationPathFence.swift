@@ -19,10 +19,6 @@ package struct DomainMutationPathFenceEntry: Codable, Hashable {
 package struct DomainMutationPathFenceSnapshot: Codable, Hashable {
     package let authorizedRoots: [DomainMutationPathIdentity]
     package let entries: [DomainMutationPathFenceEntry]
-
-    package var coveredRoots: Set<String> {
-        Set(authorizedRoots.map(\.resolvedPath))
-    }
 }
 
 package enum DomainMutationPathFenceError: Error, Equatable, LocalizedError {
@@ -93,14 +89,13 @@ package struct DomainMutationPhysicalCommitGuard {
         do {
             let destinationFD = try Self.openDirectory(for: destination)
             do {
-                let directories = try DomainMutationWorktreeDirectories(
+                return try DomainMutationWorktreeDirectories(
                     sourceFD: sourceFD,
                     destinationFD: destinationFD,
                     source: source.existingAnchor,
                     destinationDevice: destinationDevice,
                     destinationInode: destinationInode
                 )
-                return directories
             } catch {
                 close(destinationFD)
                 throw error

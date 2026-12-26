@@ -35,8 +35,6 @@ package enum WorkspaceFileTreePresentationMode: String {
     }
 }
 
-typealias WorkspaceFileTreeSnapshotMode = WorkspaceFileTreePresentationMode
-
 package struct WorkspaceBoundedFolderExpansionResult: Equatable {
     package let files: [WorkspaceFileRecord]
     package let handled: Bool

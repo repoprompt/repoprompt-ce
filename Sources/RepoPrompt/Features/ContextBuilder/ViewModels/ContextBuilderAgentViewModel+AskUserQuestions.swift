@@ -17,10 +17,6 @@ import SwiftUI
 // AgentLogEntry and AgentLogEntryType are defined in Models/Agent/AgentLogModels.swift
 
 extension ContextBuilderAgentViewModel {
-    var questionTimeout: TimeInterval {
-        questionTimeoutSeconds
-    }
-
     /// Ask the user one structured ask_user interaction and wait for their response.
     @MainActor
     func canPresentAskUserInteraction(tabID: UUID, runID: UUID) -> Bool {
@@ -314,23 +310,6 @@ extension ContextBuilderAgentViewModel {
               pendingAskUserIsOwnedByActiveRun(session, interactionID: interactionID)
         else { return }
         try? resolveAskUserResponse(for: session, interactionID: interactionID, skipAll: true)
-    }
-
-    /// Legacy single-question UI shim retained for tests and old call sites during migration.
-    func submitQuestionResponse(tabID: UUID, interactionID: UUID, response: String) {
-        guard let session = sessions[tabID],
-              let pending = session.pendingAskUser,
-              pending.interaction.id == interactionID,
-              let question = pending.interaction.questions.first
-        else {
-            debugLog("submitQuestionResponse: no pending question for tab \(tabID)")
-            return
-        }
-        var draft = AgentAskUserDraft(customResponse: response)
-        if let matchedOption = question.optionLabels.first(where: { $0 == response }) {
-            draft = AgentAskUserDraft(selectedOptionLabels: [matchedOption])
-        }
-        try? submitAskUserResponse(tabID: tabID, interactionID: interactionID, draftsByQuestionID: [question.id: draft])
     }
 
     /// Get pending structured ask_user interaction for a specific tab (for UI to query).

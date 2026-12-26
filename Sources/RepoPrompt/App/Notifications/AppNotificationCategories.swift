@@ -50,10 +50,6 @@ final class NotificationCategoryRegistry {
         )
     }
 
-    var registeredIdentifiers: Set<String> {
-        Set(staticCategories.keys).union(dynamicCategories.keys)
-    }
-
     var dynamicIdentifiers: Set<String> {
         Set(dynamicCategories.keys)
     }

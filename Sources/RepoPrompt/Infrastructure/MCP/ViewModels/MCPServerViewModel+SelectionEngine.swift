@@ -112,13 +112,6 @@ extension MCPServerViewModel {
         return nil
     }
 
-    /// Result of building a stored selection
-    struct BuildStoredSelectionResult {
-        let selection: StoredSelection
-        let invalidPaths: [String]
-        let codemapUnavailable: [String]
-    }
-
     @MainActor
     private func mcpSelectionMutationService() -> WorkspaceSelectionMutationService {
         WorkspaceSelectionMutationService(

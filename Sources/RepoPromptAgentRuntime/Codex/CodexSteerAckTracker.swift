@@ -19,15 +19,6 @@ package final class CodexSteerAckTracker: Sendable {
         case stale(reason: String)
         case timedOut
 
-        package var confirmsInstructionDeliveryOrDurableQueue: Bool {
-            switch self {
-            case .steerAccepted, .startAccepted, .controlAccepted, .durablyQueued:
-                true
-            case .failed, .cancelled, .stale, .timedOut:
-                false
-            }
-        }
-
         package var failureDescriptionForMCP: String? {
             switch self {
             case .steerAccepted, .startAccepted, .controlAccepted, .durablyQueued:
@@ -88,10 +79,6 @@ package final class CodexSteerAckTracker: Sendable {
     #if DEBUG
         package var test_latestAttemptID: UUID? {
             state.withLock(\.test_latestAttemptID)
-        }
-
-        package var test_openAttemptIDs: [UUID] {
-            state.withLock { Array($0.attempts.keys) }
         }
 
         func test_observerCount(attemptID: UUID) -> Int {

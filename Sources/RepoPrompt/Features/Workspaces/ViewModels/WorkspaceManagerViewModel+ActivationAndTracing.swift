@@ -1033,15 +1033,6 @@ extension WorkspaceManagerViewModel {
             .appendingPathComponent("_git_data", isDirectory: true)
     }
 
-    func gitDataTabDirectory(for workspace: WorkspaceModel, tabID: UUID) -> URL {
-        gitDataTabDirectory(for: workspace, tabID: tabID, baseRoot: currentBaseRoot)
-    }
-
-    nonisolated func gitDataTabDirectory(for workspace: WorkspaceModel, tabID: UUID, baseRoot: URL) -> URL {
-        gitDataDirectory(for: workspace, baseRoot: baseRoot)
-            .appendingPathComponent(tabID.uuidString, isDirectory: true)
-    }
-
     nonisolated func ensureBaseRootExists(at baseRoot: URL) throws {
         try AppProfileLocations.current.validateMetadataFile(baseRoot)
         let fm = FileManager.default

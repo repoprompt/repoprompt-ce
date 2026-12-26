@@ -32,16 +32,6 @@ package struct PCRE2LineScanResult: Equatable {
     package let lineMatchCount: Int
 }
 
-package struct PCRE2LineRangeHit: Equatable {
-    package let lineNumber: Int
-    package let byteRange: Range<Int>
-}
-
-package struct PCRE2LineRangeScanResult: Equatable {
-    package let hits: [PCRE2LineRangeHit]
-    package let lineMatchCount: Int
-}
-
 package enum PCRE2LineMode: Equatable {
     case crlf
 }

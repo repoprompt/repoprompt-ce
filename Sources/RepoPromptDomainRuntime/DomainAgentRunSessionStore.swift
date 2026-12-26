@@ -844,20 +844,6 @@ package actor DomainAgentRunSessionStore {
         scheduleMetadataPersistence()
     }
 
-    @discardableResult
-    package func installCancellationHandler(
-        registration: Registration,
-        handler: @escaping @Sendable () async -> Void
-    ) -> Bool {
-        guard !isShuttingDown,
-              currentRecord(for: registration, operation: "install_cancellation") != nil
-        else {
-            return false
-        }
-        cancellationHandlers[registration.sessionID] = handler
-        return true
-    }
-
     package func removeCancellationHandler(registration: Registration) {
         guard currentRecord(for: registration, operation: "remove_cancellation") != nil else { return }
         cancellationHandlers.removeValue(forKey: registration.sessionID)

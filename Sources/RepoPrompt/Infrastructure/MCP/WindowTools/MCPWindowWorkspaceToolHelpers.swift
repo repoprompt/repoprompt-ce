@@ -11,25 +11,6 @@ import RepoPromptWorkspaceCore
 /// provider implementations do not reach back into `MCPServerViewModel` for
 /// static utility behavior.
 enum MCPWindowWorkspaceToolHelpers {
-    static let defaultCodeStructureMaxResults = 10
-    static let codeStructureTokenBudget = 6000
-    static let codeStructureSeparatorTokenCost = TokenCalculationService.estimateTokens(for: "\n\n")
-
-    struct CodeStructureBudgetCandidate: Equatable {
-        let key: String
-        let estimatedTokens: Int
-    }
-
-    struct CodeStructureBudgetSelection: Equatable {
-        let includedKeys: [String]
-        let omittedByMaxResults: Int
-        let omittedByTokenBudget: Int
-
-        var omittedTotal: Int {
-            omittedByMaxResults + omittedByTokenBudget
-        }
-    }
-
     static func prefixedRelativePath(forPath path: String, rootRefs: [WorkspaceRootRef]) -> String {
         ClientPathFormatter.displayAbsolutePath(fullPath: path, visibleRoots: rootRefs)
     }

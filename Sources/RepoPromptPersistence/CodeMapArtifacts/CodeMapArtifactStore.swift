@@ -259,126 +259,6 @@ package enum CodeMapArtifactGCPhase: String, Equatable {
     case sweep
 }
 
-package struct CodeMapArtifactGCContinuation: Equatable {
-    package init(
-        cycle: UInt64,
-        phase: CodeMapArtifactGCPhase,
-        nextOffset: Int
-    ) {
-        self.cycle = cycle
-        self.phase = phase
-        self.nextOffset = nextOffset
-    }
-
-    package let cycle: UInt64
-    package let phase: CodeMapArtifactGCPhase
-    package let nextOffset: Int
-}
-
-package struct CodeMapArtifactGCProgress: Equatable {
-    package init(
-        cycle: UInt64,
-        examinedCount: Int,
-        quarantinedCount: Int,
-        quarantinedBytes: UInt64,
-        sweptCount: Int,
-        sweptBytes: UInt64,
-        leasedSkipCount: Int,
-        changedSkipCount: Int,
-        visitedEntryCount: Int,
-        readByteCount: UInt64,
-        writtenByteCount: UInt64,
-        selectionCount: Int,
-        repairedCount: Int,
-        tombstoneCount: Int,
-        sweptDigests: [String],
-        continuation: CodeMapArtifactGCContinuation?
-    ) {
-        self.cycle = cycle
-        self.examinedCount = examinedCount
-        self.quarantinedCount = quarantinedCount
-        self.quarantinedBytes = quarantinedBytes
-        self.sweptCount = sweptCount
-        self.sweptBytes = sweptBytes
-        self.leasedSkipCount = leasedSkipCount
-        self.changedSkipCount = changedSkipCount
-        self.visitedEntryCount = visitedEntryCount
-        self.readByteCount = readByteCount
-        self.writtenByteCount = writtenByteCount
-        self.selectionCount = selectionCount
-        self.repairedCount = repairedCount
-        self.tombstoneCount = tombstoneCount
-        self.sweptDigests = sweptDigests
-        self.continuation = continuation
-    }
-
-    package let cycle: UInt64
-    package let examinedCount: Int
-    package let quarantinedCount: Int
-    package let quarantinedBytes: UInt64
-    package let sweptCount: Int
-    package let sweptBytes: UInt64
-    package let leasedSkipCount: Int
-    package let changedSkipCount: Int
-    package let visitedEntryCount: Int
-    package let readByteCount: UInt64
-    package let writtenByteCount: UInt64
-    package let selectionCount: Int
-    package let repairedCount: Int
-    package let tombstoneCount: Int
-    package let sweptDigests: [String]
-    package let continuation: CodeMapArtifactGCContinuation?
-
-    package var isComplete: Bool {
-        continuation == nil
-    }
-}
-
-package struct CodeMapArtifactStoreMaintenanceIndexAccounting: Equatable {
-    package init(
-        recordOrderCount: Int,
-        recordSetCount: Int,
-        mutationGenerationCount: Int
-    ) {
-        self.recordOrderCount = recordOrderCount
-        self.recordSetCount = recordSetCount
-        self.mutationGenerationCount = mutationGenerationCount
-    }
-
-    package let recordOrderCount: Int
-    package let recordSetCount: Int
-    package let mutationGenerationCount: Int
-}
-
-package struct CodeMapArtifactReconciliationProgress: Equatable {
-    package init(
-        accounting: CodeMapArtifactStoreAccounting,
-        visitedEntryCount: Int,
-        readByteCount: UInt64,
-        writtenByteCount: UInt64,
-        repairedCount: Int,
-        continuation: CodeMapArtifactGCContinuation?
-    ) {
-        self.accounting = accounting
-        self.visitedEntryCount = visitedEntryCount
-        self.readByteCount = readByteCount
-        self.writtenByteCount = writtenByteCount
-        self.repairedCount = repairedCount
-        self.continuation = continuation
-    }
-
-    package let accounting: CodeMapArtifactStoreAccounting
-    package let visitedEntryCount: Int
-    package let readByteCount: UInt64
-    package let writtenByteCount: UInt64
-    package let repairedCount: Int
-    package let continuation: CodeMapArtifactGCContinuation?
-
-    package var isComplete: Bool {
-        continuation == nil
-    }
-}
-
 package enum CodeMapArtifactLeaseBusyReason: Equatable {
     case activeLeaseCountLimit
     case activeLeaseByteLimit
@@ -710,13 +590,6 @@ package actor CodeMapArtifactStore {
         var sweptDigests: [String] = []
     }
 
-    private struct MaintenanceIOMetrics {
-        var additionalReadByteCount: UInt64 = 0
-        var metadataReadByteCount: UInt64 = 0
-        var writtenByteCount: UInt64 = 0
-        var failed = false
-    }
-
     private let policy: CodeMapArtifactStorePolicy
     private let clock: CodeMapArtifactStoreClock
     private let storeIdentity = UUID()
@@ -746,14 +619,6 @@ package actor CodeMapArtifactStore {
     private var retainedLivePrivateDeletionBytes: UInt64 = 0
     private var retainedQuarantinePrivateDeletionCount = 0
     private var retainedQuarantinePrivateDeletionBytes: UInt64 = 0
-
-    private var compoundMetadataWriteReservation: UInt64 {
-        UInt64(policy.maximumMetadataRecordByteCount) * 2
-    }
-
-    private var compoundMetadataReadReservation: UInt64 {
-        UInt64(policy.maximumMetadataRecordByteCount) * 2
-    }
 
     package init(
         rootURL: URL,

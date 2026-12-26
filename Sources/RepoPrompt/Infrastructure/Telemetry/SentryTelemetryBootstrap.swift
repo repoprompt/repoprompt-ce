@@ -641,14 +641,3 @@ enum SentryTelemetryBootstrap {
         return redacted
     }
 }
-
-private extension SentryTelemetryBootstrap.Transaction {
-    var isStartupTrace: Bool {
-        switch self {
-        case .appLaunch, .mcpServerStart:
-            true
-        case .agentRun, .contextBuilderRun, .mcpBootstrapAdmission, .mcpToolCall, .workspaceAction:
-            false
-        }
-    }
-}

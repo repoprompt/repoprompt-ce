@@ -15,13 +15,6 @@ package enum IndentationConfig {
     /// Maximum number of lines to consider when gathering line pairs
     /// (helps prevent O(n^2) blowups on large blocks).
     package static let maxLinePairs: Int = 50
-
-    /// Guard: how many adjacent-indent "shape" sign flips we allow (0.0–1.0 of edges).
-    package static let shapeFlipTolerance: Double = 0.4
-    /// Guard: max per-edge change as a multiple of a single indent unit.
-    package static let shapeEdgeMagnitudeMultiplier: Double = 2.0
-    /// Hard cap on any absolute shift (in spaces); used to bound effectiveMaxShift.
-    package static let hardMaxAllowedShift: Int = maxAllowedShift * 2
 }
 
 /**

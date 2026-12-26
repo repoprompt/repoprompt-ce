@@ -331,16 +331,6 @@ extension WorkspaceFilesViewModel {
         }
 
         @MainActor
-        var automaticCodemapReadinessRetryTaskActiveForTesting: Bool {
-            autoCodemapReadinessRetryTask != nil
-        }
-
-        @MainActor
-        var automaticCodemapSelectionGenerationForTesting: UInt64 {
-            autoCodemapSelectionGeneration
-        }
-
-        @MainActor
         func reconstructAutomaticCodemapTargetsForTesting(
             receiptTargets: [WorkspaceCodemapAutomaticSelectionTarget],
             revalidatedTargets: [WorkspaceCodemapAutomaticSelectionTarget],

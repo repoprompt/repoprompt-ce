@@ -149,13 +149,6 @@ extension AgentModeViewModel {
             AgentModeRunComposition(execution: execution, resources: runtimeHost.providerResources, workspace: .init(fallbackWorkspacePath: workspacePathProvider()))
         }
 
-        func test_consumeClaudeTerminalEvents(
-            _ events: AsyncStream<NativeAgentRuntimeEvent>, session: TabSession,
-            runID: UUID, owner: AgentRunOwnership
-        ) async -> AgentRunTerminalCommitRevision? {
-            await runService.test_consumeClaudeTerminalEvents(events, session: session, runID: runID, owner: owner)
-        }
-
         var test_isCursorModelPollingActive: Bool {
             cursorModelsSubscriptionTask != nil
         }
@@ -239,10 +232,6 @@ extension AgentModeViewModel {
             for session: TabSession
         ) async -> AgentRunTerminalPublicationResult {
             await mcpRuntime.publishTerminalCommit(revision, successorKind: successorKind, for: session)
-        }
-
-        var test_pendingAssistantPresentationCount: Int {
-            pendingAssistantPresentationByTabID.count
         }
 
         func test_installLiveSession(_ session: TabSession) {
@@ -394,10 +383,6 @@ extension AgentModeViewModel {
 
         var test_sessionIndexOwner: SessionIndexOwner? {
             sessionIndexStore.sessionIndexOwner
-        }
-
-        var test_activeSessionIndexRefreshGeneration: UInt64? {
-            activeSessionIndexRefreshToken?.generation
         }
 
         var test_ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] {

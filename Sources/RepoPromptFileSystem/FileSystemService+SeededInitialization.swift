@@ -447,14 +447,6 @@ package extension FileSystemService {
         return true
     }
 
-    /// Compatibility helper for direct service tests. Store publication uses
-    /// the three-step activate/revalidate/finalize protocol above.
-    @discardableResult
-    func completeSeededPublication(initializationID: FileSystemSeedInitializationID) -> Bool {
-        guard let proof = activateSeededPublication(initializationID: initializationID) else { return false }
-        return finalizeSeededPublication(proof)
-    }
-
     func abortSeededPreparation(initializationID: FileSystemSeedInitializationID) {
         guard seedInitializationState?.initializationID == initializationID else { return }
         stopFSEventStream()

@@ -22,11 +22,6 @@ struct CodeMapSourceSnapshot {
     let decodeResult: CodeMapSourceDecodeResult
     let provenance: CodeMapSourceProvenance
 
-    var validatedWorktreeToken: CodeMapSourceValidationToken? {
-        guard case let .validatedWorktree(token) = provenance else { return nil }
-        return token
-    }
-
     var coreSnapshot: CodeMapCoreSourceSnapshot {
         CodeMapCoreSourceSnapshot(
             rawByteCount: rawByteCount,

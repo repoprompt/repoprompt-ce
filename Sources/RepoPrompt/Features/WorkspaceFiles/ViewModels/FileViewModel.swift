@@ -982,12 +982,6 @@ class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable 
         NSPasteboard.general.setString(value, forType: .string)
     }
 
-    /// Returns the file extension (if any) based on the file's name.
-    var filExtension: String? {
-        let ext = (name as NSString).pathExtension
-        return ext.isEmpty ? nil : ext
-    }
-
     /// Returns true if this file's extension supports codemap extraction.
     /// Use this to filter files when adding to codemap-only selections.
     var supportsCodeMap: Bool {
@@ -1265,11 +1259,6 @@ class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }
-}
-
-extension FileViewModel {
-    typealias SliceSegment = WorkspaceSliceSegment
-    typealias SliceAssembly = WorkspaceSliceAssembly
 }
 
 extension FrozenFileRecord {

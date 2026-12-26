@@ -1354,12 +1354,5 @@ extension WorkspaceFileContextStore {
             createFilePostDiskWriteHandlerForTesting = handler
         }
 
-        func setCachedSearchContentWatcherActiveOverrideForTesting(
-            rootID: UUID,
-            _ isActive: Bool?
-        ) async throws {
-            let state = try state(for: rootID)
-            await state.service.setCachedSearchContentWatcherActiveOverrideForTesting(isActive)
-        }
     #endif
 }

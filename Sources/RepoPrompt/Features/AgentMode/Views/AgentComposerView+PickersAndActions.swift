@@ -65,7 +65,6 @@ extension AgentComposerView {
 
     enum LayoutMetrics {
         static let providerChipMaxWidth: CGFloat = 250
-        static let permissionChipMaxWidth: CGFloat = 120
     }
 
     var providerChipMaxWidth: CGFloat {

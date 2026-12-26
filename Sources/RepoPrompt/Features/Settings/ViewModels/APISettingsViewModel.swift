@@ -513,13 +513,6 @@ public final class APISettingsViewModel {
         return false
     }
 
-    var codexExecutableUnavailableMessage: String? {
-        if case let .executableUnavailable(message) = codexConnectionPhase {
-            return message
-        }
-        return nil
-    }
-
     var canAttemptCodexManagedLogin: Bool {
         guard !codexSessionFence.isLogoutInProgress else { return false }
         return switch codexConnectionPhase {
@@ -907,28 +900,6 @@ public final class APISettingsViewModel {
 }
 
 // MARK: - Provider Flags Extension
-
-extension APISettingsViewModel {
-    /// Helper struct to expose provider status for the recommendation engine.
-    struct ProviderFlags {
-        let hasOpenAIKey: Bool
-        let openAIValid: Bool
-        let claudeCodeConnected: Bool
-        let codexConnected: Bool
-        let cursorConnected: Bool
-    }
-
-    /// Get a snapshot of all provider flags for use by other services.
-    var providerFlags: ProviderFlags {
-        ProviderFlags(
-            hasOpenAIKey: !openAIApiKey.isEmpty,
-            openAIValid: isOpenAIKeyValid,
-            claudeCodeConnected: isClaudeCodeConnected,
-            codexConnected: isCodexConnected,
-            cursorConnected: isCursorConnected
-        )
-    }
-}
 
 extension APISettingsViewModel {
     func oracleModelIsAvailable(_ model: AIModel) -> Bool {

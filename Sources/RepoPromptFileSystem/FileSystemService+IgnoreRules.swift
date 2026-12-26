@@ -249,11 +249,6 @@ extension FileSystemService {
         )
     }
 
-    /// If you had snapshot/merge logic:
-    package func snapshotIgnoreCache() -> [String: Bool] {
-        ignoreCacheStore.snapshotIgnoreCache()
-    }
-
     package func snapshotIgnoreCacheWithPathKeys() -> [IgnoreCacheStore.PathKey: Bool] {
         ignoreCacheStore.snapshotIgnoreCacheWithPathKeys()
     }

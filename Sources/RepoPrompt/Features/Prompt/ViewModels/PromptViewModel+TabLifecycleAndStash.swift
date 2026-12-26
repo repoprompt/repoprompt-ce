@@ -867,10 +867,6 @@ extension PromptViewModel {
         manager.markWorkspaceDirty()
     }
 
-    var availablePresetsForComposeTabs: [WorkspacePreset] {
-        workspaceManager?.activeWorkspace?.presets ?? []
-    }
-
     var composeTabCount: Int {
         currentComposeTabs.count
     }

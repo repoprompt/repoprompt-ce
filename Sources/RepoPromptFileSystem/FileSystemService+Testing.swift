@@ -87,10 +87,6 @@ import Foundation
             contentReadCacheCommitHandler = handler
         }
 
-        func setCachedSearchContentWatcherActiveOverrideForTesting(_ isActive: Bool?) {
-            cachedSearchContentWatcherActiveOverrideForTesting = isActive
-        }
-
         func setParallelFolderEnumerationHookForTesting(
             _ handler: (@Sendable (String) async throws -> Void)?
         ) {
@@ -133,10 +129,6 @@ import Foundation
                 lastVerifiedAtByFolder,
                 fileEventCountSinceLastScan
             )
-        }
-
-        nonisolated static var ignoreCacheCapacityForTesting: Int {
-            ignoreCacheCapacity
         }
 
         /// Public wrapper for scanOneLevelAndDiff for testing

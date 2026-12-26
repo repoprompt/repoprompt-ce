@@ -11,26 +11,6 @@ enum SortMethod: String, CaseIterable {
     case tokenAscending
     case tokenDescending
 
-    static var selectedFilesAllowed: [SortMethod] {
-        [
-            .nameAscending,
-            .nameDescending,
-            .tokenAscending,
-            .tokenDescending
-        ]
-    }
-
-    static var fileTreeAllowed: [SortMethod] {
-        [
-            .nameAscending,
-            .nameDescending,
-            .extensionAscending,
-            .extensionDescending,
-            .dateNewest,
-            .dateOldest
-        ]
-    }
-
     var icon: String {
         switch self {
         case .nameAscending:
@@ -64,29 +44,6 @@ enum SortMethod: String, CaseIterable {
         case .tokenDescending: "Tokens (High–Low)"
         }
     }
-}
-
-func sortItems(_ items: [FileSystemItemType], by method: SortMethod) -> [FileSystemItemType] {
-    let (folders, files) = items.reduce(into: ([FileSystemItemType](), [FileSystemItemType]())) { result, item in
-        switch item {
-        case .folder:
-            result.0.append(item)
-        case .file:
-            result.1.append(item)
-        }
-    }
-
-    let sortedFolders = folders.sorted { lhs, rhs in
-        guard case let .folder(lhsFolder) = lhs, case let .folder(rhsFolder) = rhs else { return false }
-        return compare(lhsFolder, rhsFolder, by: method)
-    }
-
-    let sortedFiles = files.sorted { lhs, rhs in
-        guard case let .file(lhsFile) = lhs, case let .file(rhsFile) = rhs else { return false }
-        return compare(lhsFile, rhsFile, by: method)
-    }
-
-    return sortedFolders + sortedFiles
 }
 
 func compare<T: FileSystemItemViewModel>(_ lhs: T, _ rhs: T, by method: SortMethod) -> Bool {
@@ -200,139 +157,5 @@ extension String {
     var fileExtension: String? {
         let components = components(separatedBy: ".")
         return components.count > 1 ? components.last : nil
-    }
-}
-
-func sortSelectedFiles(
-    _ files: [FileViewModel],
-    by method: SortMethod,
-    tokenInfo: [UUID: TokenInfo]
-) -> [FileViewModel] {
-    files.sorted { lhs, rhs in
-        switch method {
-        case .nameAscending:
-            if lhs.nameSortKey != rhs.nameSortKey {
-                return lhs.nameSortKey < rhs.nameSortKey
-            }
-            if lhs.name != rhs.name {
-                return lhs.name < rhs.name
-            }
-            if lhs.uniqueRelativePathSortKey != rhs.uniqueRelativePathSortKey {
-                return lhs.uniqueRelativePathSortKey < rhs.uniqueRelativePathSortKey
-            }
-            return lhs.uniqueRelativePath < rhs.uniqueRelativePath
-        case .nameDescending:
-            if lhs.nameSortKey != rhs.nameSortKey {
-                return lhs.nameSortKey > rhs.nameSortKey
-            }
-            if lhs.name != rhs.name {
-                return lhs.name > rhs.name
-            }
-            if lhs.uniqueRelativePathSortKey != rhs.uniqueRelativePathSortKey {
-                return lhs.uniqueRelativePathSortKey > rhs.uniqueRelativePathSortKey
-            }
-            return lhs.uniqueRelativePath > rhs.uniqueRelativePath
-        case .extensionAscending:
-            let leftExt = lhs.fileExtension ?? ""
-            let rightExt = rhs.fileExtension ?? ""
-            if leftExt != rightExt {
-                return leftExt < rightExt
-            }
-            if lhs.nameSortKey != rhs.nameSortKey {
-                return lhs.nameSortKey < rhs.nameSortKey
-            }
-            if lhs.name != rhs.name {
-                return lhs.name < rhs.name
-            }
-            if lhs.uniqueRelativePathSortKey != rhs.uniqueRelativePathSortKey {
-                return lhs.uniqueRelativePathSortKey < rhs.uniqueRelativePathSortKey
-            }
-            return lhs.uniqueRelativePath < rhs.uniqueRelativePath
-        case .extensionDescending:
-            let leftExt = lhs.fileExtension ?? ""
-            let rightExt = rhs.fileExtension ?? ""
-            if leftExt != rightExt {
-                return leftExt > rightExt
-            }
-            if lhs.nameSortKey != rhs.nameSortKey {
-                return lhs.nameSortKey > rhs.nameSortKey
-            }
-            if lhs.name != rhs.name {
-                return lhs.name > rhs.name
-            }
-            if lhs.uniqueRelativePathSortKey != rhs.uniqueRelativePathSortKey {
-                return lhs.uniqueRelativePathSortKey > rhs.uniqueRelativePathSortKey
-            }
-            return lhs.uniqueRelativePath > rhs.uniqueRelativePath
-        case .dateNewest:
-            return lhs.modificationDate > rhs.modificationDate
-        case .dateOldest:
-            return lhs.modificationDate < rhs.modificationDate
-        case .tokenAscending:
-            let leftTokens = tokenInfo[lhs.id]?.count ?? 0
-            let rightTokens = tokenInfo[rhs.id]?.count ?? 0
-            if leftTokens != rightTokens {
-                return leftTokens < rightTokens
-            }
-            if lhs.nameSortKey != rhs.nameSortKey {
-                return lhs.nameSortKey < rhs.nameSortKey
-            }
-            if lhs.name != rhs.name {
-                return lhs.name < rhs.name
-            }
-            if lhs.uniqueRelativePathSortKey != rhs.uniqueRelativePathSortKey {
-                return lhs.uniqueRelativePathSortKey < rhs.uniqueRelativePathSortKey
-            }
-            return lhs.uniqueRelativePath < rhs.uniqueRelativePath
-        case .tokenDescending:
-            let lhsTokens = tokenInfo[lhs.id]?.count ?? 0
-            let rhsTokens = tokenInfo[rhs.id]?.count ?? 0
-            if lhsTokens != rhsTokens {
-                return lhsTokens > rhsTokens
-            }
-            if lhs.nameSortKey != rhs.nameSortKey {
-                return lhs.nameSortKey > rhs.nameSortKey
-            }
-            if lhs.name != rhs.name {
-                return lhs.name > rhs.name
-            }
-            if lhs.uniqueRelativePathSortKey != rhs.uniqueRelativePathSortKey {
-                return lhs.uniqueRelativePathSortKey > rhs.uniqueRelativePathSortKey
-            }
-            return lhs.uniqueRelativePath > rhs.uniqueRelativePath
-        }
-    }
-}
-
-func sortFolderItems(
-    _ folderItems: [FileTreeItem],
-    by method: SortMethod,
-    folderTokenInfo: [String: TokenInfo]
-) -> [FileTreeItem] {
-    folderItems.sorted { lhs, rhs in
-        switch (lhs, rhs) {
-        case let (.folder(pathL, _), .folder(pathR, _)):
-            let lTokens = folderTokenInfo[pathL]?.count ?? 0
-            let rTokens = folderTokenInfo[pathR]?.count ?? 0
-
-            switch method {
-            case .tokenAscending:
-                return lTokens < rTokens
-            case .tokenDescending:
-                return lTokens > rTokens
-            case .nameAscending:
-                return pathL < pathR
-            case .nameDescending:
-                return pathL > pathR
-            default:
-                return pathL < pathR
-            }
-
-        case (.folder, .file), (.file, .folder):
-            return false
-
-        case (.file, .file):
-            return false
-        }
     }
 }

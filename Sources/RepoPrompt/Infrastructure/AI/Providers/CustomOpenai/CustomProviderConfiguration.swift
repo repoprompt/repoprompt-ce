@@ -59,10 +59,6 @@ struct CustomProviderConfiguration: Codable {
         self.httpCredentialConsentEndpoint = httpCredentialConsentEndpoint
     }
 
-    var effectiveDefaultModel: String {
-        userPreferredModel?.isEmpty == false ? userPreferredModel! : defaultModel
-    }
-
     static func load() throws -> CustomProviderConfiguration {
         guard let data = UserDefaults.standard.data(forKey: "CustomProviderConfig") else {
             throw AIProviderError.providerNotConfigured

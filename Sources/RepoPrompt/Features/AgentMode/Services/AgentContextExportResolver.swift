@@ -177,14 +177,6 @@ struct AgentContextExportRow: Identifiable, Equatable {
             case .full: "doc.text"
             }
         }
-
-        var badgeText: String? {
-            switch self {
-            case .codemap: "Codemap"
-            case .slices: "Slices"
-            case .full: nil
-            }
-        }
     }
 
     let id: ResolvedPromptFileEntryID

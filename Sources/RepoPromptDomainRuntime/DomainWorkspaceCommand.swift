@@ -1,6 +1,6 @@
 import Foundation
 
-package enum DomainCommandOrigin: Codable, Equatable, Sendable {
+package enum DomainCommandOrigin: Codable, Equatable {
     case appPresentation(windowID: Int)
     case appMCP(connectionID: UUID?)
     case standalone
@@ -18,14 +18,14 @@ private extension DomainCommandOrigin {
     }
 }
 
-package enum DomainWorkspaceMetadataPatchField<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+package enum DomainWorkspaceMetadataPatchField<Value: Codable & Equatable & Sendable>: Codable, Equatable {
     case unchanged
     case set(Value)
 }
 
 /// Atomic metadata patch applied directly to the latest canonical workspace document under
 /// the authority mutation gate, without touching compose tabs, stashed tabs, prompts, or slices.
-package struct DomainWorkspaceMetadataPatch: Codable, Equatable, Sendable {
+package struct DomainWorkspaceMetadataPatch: Codable, Equatable {
     package var name: DomainWorkspaceMetadataPatchField<String>
     package var color: DomainWorkspaceMetadataPatchField<String?>
     package var isHiddenInMenus: DomainWorkspaceMetadataPatchField<Bool>
@@ -70,19 +70,9 @@ package struct DomainWorkspaceMetadataPatch: Codable, Equatable, Sendable {
         self.expectedConsolidatedIntoWorkspaceID = expectedConsolidatedIntoWorkspaceID
         self.preserveNewerDateModified = preserveNewerDateModified
     }
-
-    package var hasMutations: Bool {
-        name != .unchanged
-            || color != .unchanged
-            || isHiddenInMenus != .unchanged
-            || isSavedWorkspace != .unchanged
-            || lastUsed != .unchanged
-            || dateModified != .unchanged
-            || repoPaths != .unchanged
-    }
 }
 
-package enum DomainWorkspaceCommand: Codable, Equatable, Sendable {
+package enum DomainWorkspaceCommand: Codable, Equatable {
     case createWorkspace(DomainWorkspaceDocument)
     case resolveOrCreateWorkspaceForExactRoot(
         document: DomainWorkspaceDocument,
@@ -101,11 +91,11 @@ package enum DomainWorkspaceCommand: Codable, Equatable, Sendable {
 
 /// Opt-in command behavior for mutations that must never replay their captured bytes over a
 /// concurrent durable winner.
-package enum DomainWorkspaceConflictRecoveryPolicy: String, Codable, Equatable, Sendable {
+package enum DomainWorkspaceConflictRecoveryPolicy: String, Codable, Equatable {
     case failClosed
 }
 
-package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
+package struct DomainWorkspaceCommandEnvelope: Codable, Equatable {
     package let operationID: UUID
     package let expectedCatalogRevision: UInt64?
     package let expectedWorkspaceRevision: UInt64?
@@ -247,7 +237,7 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
     }
 }
 
-package enum DomainCommandDisposition: String, Codable, Sendable {
+package enum DomainCommandDisposition: String, Codable {
     case applied
     case unchanged
     case conflict
@@ -257,7 +247,7 @@ package enum DomainCommandDisposition: String, Codable, Sendable {
     case deduplicated
 }
 
-package enum DomainCommandErrorCode: String, Codable, Sendable {
+package enum DomainCommandErrorCode: String, Codable {
     case stateConflict = "state_conflict"
     case runtimeReadOnlyDegraded = "runtime_read_only_degraded"
     case workspaceExternalConflict = "workspace_external_conflict"
@@ -274,13 +264,13 @@ package enum DomainCommandErrorCode: String, Codable, Sendable {
     case recoveryBackupRequired = "recovery_backup_required"
 }
 
-package enum DomainExactRootResolution: String, Codable, Equatable, Sendable {
+package enum DomainExactRootResolution: String, Codable, Equatable {
     case created
     case reused
     case recoveryBlocked
 }
 
-package struct DomainCommandOutcome: Codable, Equatable, Sendable {
+package struct DomainCommandOutcome: Codable, Equatable {
     package let operationID: UUID
     package let disposition: DomainCommandDisposition
     package let before: DomainRevisionState?
@@ -321,7 +311,7 @@ package struct DomainCommandOutcome: Codable, Equatable, Sendable {
     }
 }
 
-struct DomainRecordedOperation: Codable, Equatable, Sendable {
+struct DomainRecordedOperation: Codable, Equatable {
     let operationID: UUID
     let fingerprint: String
     let recordedAt: Date

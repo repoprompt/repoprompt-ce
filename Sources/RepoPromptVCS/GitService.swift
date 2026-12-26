@@ -136,12 +136,6 @@ package actor GitService {
             }
         }
 
-        package struct WorktreeLayoutCacheSnapshot: Equatable {
-            package let entryCount: Int
-            package let retainedPaths: Set<String>
-            package let invalidatedPaths: Set<String>
-            package let paths: Set<String>
-        }
     #endif
 
     /// Cached Git repository layouts to avoid repeated filesystem checks.
