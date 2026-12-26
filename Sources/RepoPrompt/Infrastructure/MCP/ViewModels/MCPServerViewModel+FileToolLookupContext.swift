@@ -1270,18 +1270,6 @@ extension MCPServerViewModel {
         }
     }
 
-    /// Compatibility wrapper for Agent Explore/Manage call sites that have not yet adopted the
-    /// parent-only name. This resolver must never be used as an Oracle packaging-source resolver.
-    static func spawnSourceTabIDForAgentSessionCreation(
-        purpose: MCPRunPurpose,
-        resolvedContext: MCPResolvedTabContextSnapshot?
-    ) -> UUID? {
-        spawnParentSourceTabIDForAgentSessionCreation(
-            purpose: purpose,
-            resolvedContext: resolvedContext
-        )
-    }
-
     @MainActor
     func resolveSpawnParentSourceTabIDForAgentSessionCreation(
         route routeResources: MCPHostRouteResources,

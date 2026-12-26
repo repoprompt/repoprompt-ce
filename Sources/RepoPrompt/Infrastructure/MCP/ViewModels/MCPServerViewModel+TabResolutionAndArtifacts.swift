@@ -260,41 +260,65 @@ extension MCPServerViewModel {
     func requireCurrentGitRead(route routeResources: MCPHostRouteResources, read: MCPWindowGitRead) throws {
         try Task.checkCancellation()
         let catalog = read.authority.rootCatalogSnapshot
-        guard !routeResources.isClosing,
-              let manager = workspaceManager,
-              manager.activeWorkspaceID == catalog.workspaceID,
-              manager.activeWorkspace?.repoPaths == read.repoPaths,
-              fileToolRootCatalogTicketIsCurrent(catalog.ticket),
+        guard fileToolRootCatalogTicketIsCurrent(catalog.ticket),
               read.authority.sessionRootLifetimeSnapshot?.isGenerationCurrent() != false
-        else { throw MCPFileToolAuthorityFailure.superseded }
+        else {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+        if let routed = read.routed {
+            guard routed.snapshot.workspaceID == catalog.workspaceID,
+                  routed.snapshot.fileToolAuthoritySourceIdentity == read.authority.sourceIdentity
+            else { throw MCPFileToolAuthorityFailure.superseded }
+        }
+        try requireCurrentRepositoryRoute(route: routeResources, read: .init(
+            metadata: read.metadata, routed: read.routed, activeWorkspaceID: catalog.workspaceID,
+            ticket: catalog.ticket, repoPaths: read.repoPaths
+        ))
+    }
 
-        let connectionID = read.metadata.connectionID
+    /// Check the original route without resolving a replacement or installing a new binding.
+    @MainActor
+    func requireCurrentRepositoryRoute(route routeResources: MCPHostRouteResources, read: MCPWindowRepositoryRoute) throws {
+        try Task.checkCancellation()
+        let metadata = read.metadata
+        let routed = read.routed
+        guard !routeResources.isClosing, let manager = workspaceManager,
+              manager.activeWorkspaceID == read.activeWorkspaceID,
+              manager.workspaceSearchReadinessState.ticket == read.ticket
+        else { throw MCPFileToolAuthorityFailure.superseded }
+        let workspaceID = routed?.snapshot.workspaceID ?? read.activeWorkspaceID
+        let workspace = workspaceID == read.activeWorkspaceID
+            ? manager.activeWorkspace : manager.workspaces.first { $0.id == workspaceID }
+        guard workspace?.repoPaths == read.repoPaths else { throw MCPFileToolAuthorityFailure.superseded }
+        if routed == nil, metadata.tabContextHint != nil || metadata.runPurpose == .agentModeRun || metadata.runPurpose == .discoverRun {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+
+        let connectionID = metadata.connectionID
         let bindings = routeResources.runRouteBindings
         if let connectionID {
             if let window = bindings.presentationWindowByConnection[connectionID], window != windowID {
                 throw MCPFileToolAuthorityFailure.superseded
             }
-            if let run = bindings.connectionIDToRunID[connectionID], run != read.routed?.snapshot.runID {
+            if let run = bindings.connectionIDToRunID[connectionID], run != routed?.snapshot.runID {
                 throw MCPFileToolAuthorityFailure.superseded
             }
             if let bound = bindings.tabContextByConnectionID[connectionID] {
-                guard let routed = read.routed, !routed.isRunlessOneShotHint,
+                guard let routed, !routed.isRunlessOneShotHint,
                       bound.worktreeBindingState == routed.snapshot.worktreeBindingState
                 else { throw MCPFileToolAuthorityFailure.superseded }
             }
         }
 
-        guard let routed = read.routed else { return }
+        guard let routed else { return }
         let snapshot = routed.snapshot
-        guard snapshot.workspaceID == catalog.workspaceID,
-              snapshot.windowID == windowID,
-              snapshot.fileToolAuthoritySourceIdentity == read.authority.sourceIdentity,
-              let source = read.bindingSource,
+        guard snapshot.windowID == windowID,
+              let source = WorkspaceDefaultGitRepositoryElection.Snapshot.bindingSource(routed: routed, runPurpose: metadata.runPurpose),
               fileToolBindingSourceIsCurrent(source, for: snapshot),
               fileToolLookupSnapshotIsCurrent(
                   route: routeResources,
                   snapshot,
-                  connectionID: fileToolAuthorityConnectionID(metadata: read.metadata, routed: routed)
+                  connectionID: fileToolAuthorityConnectionID(metadata: metadata, routed: routed)
               )
         else { throw MCPFileToolAuthorityFailure.superseded }
     }

@@ -168,14 +168,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ toolName: String,
         _ mutation: (inout String) -> Void
     ) async throws -> String
-    typealias SelectedRecordsForCurrentTabContext = @MainActor @Sendable (
-        _ metadata: MCPRequestMetadata,
-        _ lookupContextOverride: WorkspaceLookupContext?
-    ) async throws -> [WorkspaceFileRecord]
-    typealias PhysicalSelectionForCurrentTabContext = @MainActor @Sendable (
-        _ metadata: MCPRequestMetadata,
-        _ lookupContextOverride: WorkspaceLookupContext?
-    ) async throws -> StoredSelection
     typealias ResolveSelectedFilesForCodeStructure = @MainActor @Sendable (
         _ metadata: MCPRequestMetadata,
         _ lookupContext: WorkspaceLookupContext,
@@ -268,7 +260,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContext: WorkspaceLookupContext
     ) async -> String?
     typealias MakeSelectionHintError = @MainActor @Sendable (_ paths: [String], _ operation: String, _ lookupContext: WorkspaceLookupContext) async -> String
-    typealias PerformFileAction = @MainActor @Sendable (_ action: String, _ path: String, _ content: String?, _ newPath: String?, _ ifExists: String?, _ operationID: String) async throws -> MCPFileActionMutationAcknowledgement
+    typealias PerformFileAction = @Sendable (_ action: String, _ path: String, _ content: String?, _ newPath: String?, _ ifExists: String?, _ operationID: String) async throws -> MCPFileActionMutationAcknowledgement
     typealias BuildCodeStructureDTO = @MainActor @Sendable (_ files: [WorkspaceFileRecord], _ request: WorkspaceCodemapStructureRequest, _ includePathNotFoundIssue: Bool, _ requestedPaths: [String], _ lookupContext: WorkspaceLookupContext) async throws -> ToolResultDTOs.CodeStructureReplyDTO
     typealias ResolveFilesForCodeStructure = @MainActor @Sendable (_ paths: [String], _ lookupRootScope: WorkspaceLookupRootScope, _ maximumSeedCount: Int) async throws -> [WorkspaceFileRecord]
     typealias BuildStoreBackedFileTreeResult = @MainActor @Sendable (_ mode: String, _ maxDepth: Int?, _ startPath: String?, _ lookupContext: WorkspaceLookupContext) async throws -> (result: FileTreeResult, rootCount: Int, emptyReason: MCPStoreBackedFileTreeEmptyReason?)
@@ -304,13 +296,9 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ metadata: MCPRequestMetadata,
         _ authority: MCPFrozenFileToolAuthority
     ) async throws -> Bool
-    typealias WorkspaceContextMessage = @MainActor @Sendable (_ operation: String?, _ path: String?) async -> String
     typealias ParseCopyPresetSelector = @Sendable (_ value: Value?) -> MCPServerViewModel.CopyPresetSelector?
     typealias ResolveCopyPreset = @MainActor @Sendable (_ selector: MCPServerViewModel.CopyPresetSelector) -> CopyPreset?
     typealias BuildTabWorkspaceContext = @MainActor @Sendable (_ context: MCPTabContextSnapshot, _ include: Set<String>, _ display: FilePathDisplay, _ copyPresetOverride: CopyPreset?, _ presentationActiveContext: Bool) async throws -> ToolResultDTOs.PromptContextDTO
-    typealias SelectedFilesWithStats = @MainActor @Sendable (_ resolvedContext: MCPResolvedTabContextSnapshot) async throws -> ToolResultDTOs.SelectedFilesReply
-    typealias SelectionCollectionsForCurrentTabContext = @MainActor @Sendable () async throws -> MCPServerViewModel.SelectionReplyAssembler.SelectionCollections
-    typealias BuildCopyPresetContextDTO = @MainActor @Sendable (_ active: CopyPreset, _ effective: CopyPreset) -> ToolResultDTOs.CopyPresetContextDTO
     typealias BuildCopyPresetsListDTO = @MainActor @Sendable () -> [ToolResultDTOs.CopyPresetListItemDTO]
     typealias CopyPresetDescriptorDTO = @MainActor @Sendable (_ preset: CopyPreset) -> ToolResultDTOs.CopyPresetDescriptorDTO
     typealias BuildExportSelectedFileInfos = @MainActor @Sendable (
@@ -329,9 +317,9 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ path: String,
         _ content: String,
         _ lookupRootScope: WorkspaceLookupRootScope,
-        _ mutationRootMappings: [DomainMutationPhysicalRootMapping]
+        _ mutationRootMappings: [DomainMutationPhysicalRootMapping],
+        _ creationSelection: WorkspaceFileEditHost.CreationSelection
     ) async throws -> WorkspaceFileWriteDestination
-    typealias LatestTokenBreakdown = @MainActor @Sendable () -> TokenCountingViewModel.TokenBreakdown
 
     struct Execution {
         let executeOracleUtils: ExecuteTool
@@ -377,17 +365,15 @@ enum MCPAppPhysicalCapabilityAdapters {
         // original server; capability storage must not secretly extend the presentation lifetime.
         weak var promptVM: PromptViewModel?
         weak var workspaceManager: WorkspaceManagerViewModel?
-        weak var selectionCoordinator: WorkspaceSelectionCoordinator?
         let applyEditsApprovalStore: ApplyEditsApprovalStore
         let captureRequestMetadata: CaptureRequestMetadata
         let resolveImplicitContextBuilderGitTarget: ResolveImplicitContextBuilderGitTarget
         let validateContextBuilderGitArtifactSelection: ValidateContextBuilderGitArtifactSelection
         let resolveTabContextSnapshot: ResolveTabContextSnapshot
         let updateCurrentTabPrompt: UpdateCurrentTabPrompt
-        let selectedRecordsForCurrentTabContext: SelectedRecordsForCurrentTabContext
-        let physicalSelectionForCurrentTabContext: PhysicalSelectionForCurrentTabContext
         let resolveSelectedFilesForCodeStructure: ResolveSelectedFilesForCodeStructure
         let requireCurrentGitRead: RequireCurrentGitRead
+        let requireCurrentRepositoryRoute: @MainActor @Sendable (MCPWindowRepositoryRoute) throws -> Void
         let mapFileManagerErrorToMCP: MapFileManagerErrorToMCP
         let ensureGitDataRootLoaded: EnsureGitDataRootLoaded
         let logDebug: DebugLog
@@ -432,22 +418,17 @@ enum MCPAppPhysicalCapabilityAdapters {
         let enqueueReadFileAutoSelection: EnqueueReadFileAutoSelection
         let drainReadFileAutoSelection: DrainReadFileAutoSelection
         let enqueueFileSearchAutoSelection: EnqueueFileSearchAutoSelection
-        let workspaceContextMessage: WorkspaceContextMessage
     }
 
     struct Prompt {
         let parseCopyPresetSelector: ParseCopyPresetSelector
         let resolveCopyPreset: ResolveCopyPreset
         let buildTabWorkspaceContext: BuildTabWorkspaceContext
-        let selectedFilesWithStats: SelectedFilesWithStats
-        let selectionCollectionsForCurrentTabContext: SelectionCollectionsForCurrentTabContext
-        let buildCopyPresetContextDTO: BuildCopyPresetContextDTO
         let buildCopyPresetsListDTO: BuildCopyPresetsListDTO
         let copyPresetDescriptorDTO: CopyPresetDescriptorDTO
         let buildExportSelectedFileInfos: BuildExportSelectedFileInfos
         let buildTabClipboardContent: BuildTabClipboardContent
         let writePromptExportFile: WritePromptExportFile
-        let latestTokenBreakdown: LatestTokenBreakdown
 
         @MainActor
         func reachExportPhaseHook(_ phase: PromptExportPhaseHookPoint) async {

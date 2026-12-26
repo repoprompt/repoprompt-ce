@@ -186,16 +186,6 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    private func removeRunIDMapping(route routeResources: MCPHostRouteResources, runID: UUID, connectionID: UUID) {
-        if routeResources.runRouteBindings.connectionIDByRunID[runID] == connectionID {
-            routeResources.runRouteBindings.connectionIDByRunID.removeValue(forKey: runID)
-        }
-        if routeResources.runRouteBindings.connectionIDToRunID[connectionID] == runID {
-            routeResources.runRouteBindings.connectionIDToRunID.removeValue(forKey: connectionID)
-        }
-    }
-
-    @MainActor
     func readFileAutoSelectionContextKey(
         connectionID: UUID,
         context: MCPTabContextSnapshot
@@ -448,21 +438,6 @@ extension MCPServerViewModel {
             explicitlyBound: false,
             runID: nil
         )
-    }
-
-    @MainActor
-    func clearExplicitBinding(route routeResources: MCPHostRouteResources, forConnection connectionID: UUID) -> MCPConnectionBindingSnapshot? {
-        guard let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
-              context.windowID == routeResources.identity.routeID,
-              context.runID == nil,
-              context.explicitlyBound
-        else {
-            return nil
-        }
-
-        let snapshot = connectionBindingSnapshot(route: routeResources, forConnection: connectionID)
-        releaseBinding(route: routeResources, connectionID: connectionID)
-        return snapshot
     }
 
     @MainActor

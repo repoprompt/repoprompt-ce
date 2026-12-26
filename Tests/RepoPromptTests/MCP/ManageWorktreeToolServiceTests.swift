@@ -67,6 +67,100 @@ final class ManageWorktreeToolServiceTests: XCTestCase {
         XCTAssertEqual(previous["visual_color_hex"]?.stringValue, "#7C3AED")
     }
 
+    func testStatusProbesStopAtRepositoryLimitWhenCancelled() async {
+        let paths = (0 ..< 12).map { "tree-\($0)" }
+        let started = expectation(description: "Repository status slots filled")
+        let limit = GitProcessAdmissionController.defaultPerRepositoryLimit
+        started.expectedFulfillmentCount = limit
+        let probes = OSAllocatedUnfairLock(initialState: Set<String>())
+        let gates = Dictionary(uniqueKeysWithValues: paths.map { ($0, AsyncStream<Void>.makeStream()) })
+        let task = Task {
+            await MCPWorktreeToolProvider.fetchDirtyStatuses(for: paths) { path in
+                let count = probes.withLock {
+                    $0.insert(path)
+                    return $0.count
+                }
+                if count <= limit { started.fulfill() }
+                if let gate = gates[path] {
+                    for await _ in gate.stream {}
+                }
+                try Task.checkCancellation()
+                return .empty
+            }
+        }
+        await fulfillment(of: [started], timeout: 5)
+        task.cancel()
+        for gate in gates.values {
+            gate.continuation.finish()
+        }
+        let results = await task.value
+        XCTAssertEqual(probes.withLock { $0 }, Set(paths.prefix(limit)))
+        XCTAssertEqual(results.count, paths.count)
+        XCTAssertTrue(results.allSatisfy { $0 == nil })
+    }
+
+    func testStatusResultsKeepFailedSlotsAndInputOrder() async {
+        let first = AsyncStream<Void>.makeStream()
+        let last = expectation(description: "Last worktree queried")
+        let task = Task {
+            await MCPWorktreeToolProvider.fetchDirtyStatuses(for: ["first", "missing", "last"]) { path in
+                switch path {
+                case "first":
+                    if GitProcessAdmissionController.defaultPerRepositoryLimit > 1 {
+                        for await _ in first.stream {}
+                    }
+                    return VCSWorkingStatus(staged: ["one"], modified: [], untracked: [])
+                case "missing":
+                    throw CocoaError(.fileNoSuchFile)
+                default:
+                    last.fulfill()
+                    return VCSWorkingStatus(staged: [], modified: [], untracked: ["two", "three"])
+                }
+            }
+        }
+        await fulfillment(of: [last], timeout: 5)
+        first.continuation.finish()
+        let results = await task.value
+        XCTAssertEqual(results.map { $0?.staged }, [1, nil, 0])
+        XCTAssertEqual(results.map { $0?.untracked }, [0, nil, 2])
+    }
+
+    func testWorktreeReadRevalidatesAfterGraphAndPreservesCommittedReceipt() async throws {
+        var current = true
+        do {
+            _ = try await MCPWorktreeToolProvider.graphForReply(persistedVisuals: false, validate: {
+                guard current else { throw MCPFileToolAuthorityFailure.unavailable }
+            }) {
+                current = false
+                return .init(requested: true, limit: 1, lines: ["prior repository"])
+            }
+            XCTFail("A reassigned command must not receive the old graph")
+        } catch MCPFileToolAuthorityFailure.unavailable {}
+
+        let read = Task {
+            try await MCPWorktreeToolProvider.graphForReply(persistedVisuals: false, validate: nil) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return nil
+            }
+        }
+        do {
+            _ = try await read.value
+            XCTFail("A cancelled physical read must not return a partial result")
+        } catch is CancellationError {}
+
+        let committed = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await MCPWorktreeToolProvider.graphForReply(persistedVisuals: true, validate: {
+                XCTFail("Already committed visuals must retain their acknowledgement")
+            }) {
+                XCTFail("A cancelled mutation must skip optional graph work")
+                return nil
+            }
+        }
+        let graph = try await committed.value
+        XCTAssertNil(graph)
+    }
+
     // MARK: - List pagination (#1091)
 
     func testListPaginationWalksSixHundredWorktreesExactlyOnce() {
@@ -1896,6 +1990,64 @@ final class MCPGitToolAdmissionControllerTests: XCTestCase {
                 XCTAssertNil(server.boundTabID(route: server.routeResources, forConnection: connectionID))
                 XCTAssertEqual(driver.manager.activeWorkspace?.activeComposeTabID, driver.tabID)
                 XCTAssertNotEqual(tabID, driver.tabID)
+            }
+        }
+
+        func testWorktreeReadRejectsRebindingDuringGraphLookupEvenWithoutGraph() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["project"]) { driver in
+                let connectionID = UUID()
+                let server = driver.window.mcpServer
+                try Self.bindGitTab(driver, connectionID)
+                defer { server.releaseBinding(route: server.routeResources, connectionID: connectionID) }
+                let metadata = MCPRequestMetadata(
+                    connectionID: connectionID, clientName: "GitDefaultElectionReadAuthorizationTests",
+                    windowID: driver.window.windowID, tabContextHint: nil
+                )
+                let routed = try server.resolveTabContextSnapshot(
+                    route: server.routeResources, from: metadata, toolName: MCPWindowToolName.manageWorktree
+                )
+                let workspace = try XCTUnwrap(driver.manager.activeWorkspace)
+                let read = MCPWindowRepositoryRoute(
+                    metadata: metadata, routed: routed, activeWorkspaceID: workspace.id,
+                    ticket: driver.manager.workspaceSearchReadinessState.ticket, repoPaths: workspace.repoPaths
+                )
+                let validate: @MainActor () async throws -> Void = {
+                    try server.requireCurrentRepositoryRoute(route: server.routeResources, read: read)
+                }
+                try await validate()
+                var loaded = false
+                do {
+                    _ = try await MCPWorktreeToolProvider.graphForReply(persistedVisuals: false, validate: validate) {
+                        loaded = true
+                        server.releaseBinding(route: server.routeResources, connectionID: connectionID)
+                        do {
+                            try Self.bindGitTab(driver, connectionID)
+                        } catch {
+                            XCTFail("Rebinding failed: \(error)")
+                        }
+                        return nil
+                    }
+                    XCTFail("A rebound connection received the old worktree list")
+                } catch MCPFileToolAuthorityFailure.superseded {
+                    XCTAssertTrue(loaded)
+                }
+            }
+        }
+
+        func testPhysicalWorktreeReadRejectsChangedRootCatalogInSameWorkspace() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["project"]) { driver in
+                let server = driver.window.mcpServer
+                let workspace = try XCTUnwrap(driver.manager.activeWorkspace)
+                let read = MCPWindowRepositoryRoute(
+                    metadata: .init(connectionID: nil, clientName: nil, windowID: driver.window.windowID, tabContextHint: nil),
+                    routed: nil, activeWorkspaceID: workspace.id,
+                    ticket: driver.manager.workspaceSearchReadinessState.ticket, repoPaths: workspace.repoPaths
+                )
+                try server.requireCurrentRepositoryRoute(route: server.routeResources, read: read)
+                driver.manager.republishReadyRootCatalogWithNextGenerationForTesting()
+                XCTAssertThrowsError(try server.requireCurrentRepositoryRoute(route: server.routeResources, read: read)) {
+                    XCTAssertEqual($0 as? MCPFileToolAuthorityFailure, .superseded)
+                }
             }
         }
 
