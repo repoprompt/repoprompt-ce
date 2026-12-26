@@ -115,24 +115,24 @@ enum AgentSidebarSectionID: Hashable, Codable {
     var storageKey: String {
         switch self {
         case .pinned:
-            return "pinned"
+            "pinned"
         case let .group(name):
-            return "group:\(name)"
+            "group:\(name)"
         case let .dateBucket(bucket):
             switch bucket {
-            case .pinned: return "date:pinned"
-            case .today: return "date:today"
-            case .yesterday: return "date:yesterday"
-            case .previous: return "date:previous"
+            case .pinned: "date:pinned"
+            case .today: "date:today"
+            case .yesterday: "date:yesterday"
+            case .previous: "date:previous"
             }
         case .allSessions:
-            return "allSessions"
+            "allSessions"
         case .overseers:
-            return "overseers"
+            "overseers"
         case .overseenElsewhere:
-            return "overseenElsewhere"
+            "overseenElsewhere"
         case .archived:
-            return "archived"
+            "archived"
         }
     }
 

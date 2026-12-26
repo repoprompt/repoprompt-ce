@@ -252,7 +252,11 @@ final class AgentSidebarActiveRowActions {
     }
 
     func setSidebarGroup(_ groupName: String?, for model: AgentSidebarActiveRowModel) {
-        guard let agentModeVM, let promptManager, let workspaceID = model.workspaceID else { return }
+        guard let agentModeVM, let promptManager, let workspaceID = model.workspaceID,
+              agentModeVM.canPerformDirectSidebarCommand(
+                  workspaceID: workspaceID, tabID: model.session.tabID,
+                  expectedSessionID: model.session.sessionID, prompt: promptManager
+              ) else { return }
         AgentSidebarTabOrganizationService.moveSessionToGroup(
             tabID: model.session.tabID,
             groupName: groupName,
@@ -268,7 +272,11 @@ final class AgentSidebarActiveRowActions {
     func reorderInSection(_ direction: AgentSidebarReorderDirection, for model: AgentSidebarActiveRowModel) {
         guard let agentModeVM, let promptManager, let workspaceID = model.workspaceID,
               let section = model.containingSection,
-              let sectionTabIDs = renderedRootTabIDsBySection[section]
+              let sectionTabIDs = renderedRootTabIDsBySection[section],
+              agentModeVM.canPerformDirectSidebarCommand(
+                  workspaceID: workspaceID, tabID: model.session.tabID,
+                  expectedSessionID: model.session.sessionID, prompt: promptManager, sourceSection: section
+              )
         else { return }
         AgentSidebarTabOrganizationService.reorderSession(
             tabID: model.session.tabID,

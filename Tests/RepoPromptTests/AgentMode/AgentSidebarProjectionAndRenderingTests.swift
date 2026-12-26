@@ -723,6 +723,47 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertEqual(attention.filteredSessions.suffix(2).map(\.tabID), [id(7), id(6)])
     }
 
+    func testDayRolloverReprojectsCollapsedSectionsAndSelectionTogether() throws {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let tomorrow = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: today))
+        let vm = makeViewModel()
+        let store = vm.ui.sessionSidebar
+        store.updateCalendarDay(today)
+        let tabs = (1 ... 3).map { ComposeTabState(id: id($0), name: "Item \($0)", lastModified: today) }
+        store.setSectionCollapsed(true, for: .dateBucket(.today))
+        let before = projection(vm, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertTrue(before.renderedSelectionOrder.isEmpty)
+        XCTAssertEqual(before.pagedSessions.count, 1)
+        store.updateCalendarDay(tomorrow)
+        let after = projection(vm, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(after.availableSectionIDs, [.dateBucket(.yesterday)])
+        XCTAssertEqual(after.pagedSessions.count, 3)
+        XCTAssertEqual(after.renderedSelectionOrder.count, 3)
+        store.setSectionCollapsed(true, for: .dateBucket(.yesterday))
+        XCTAssertTrue(projection(vm, tabs: tabs, snapshot: store.snapshot).renderedSelectionOrder.isEmpty)
+    }
+
+    func testOldestFirstAndAttentionNavigationFollowTheChosenDisplayOrder() {
+        let vm = makeViewModel()
+        let store = vm.ui.sessionSidebar
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Bravo", lastModified: Date(timeIntervalSince1970: 100), activeAgentSessionID: id(101)),
+            ComposeTabState(id: id(2), name: "Alpha", lastModified: Date(timeIntervalSince1970: 300), activeAgentSessionID: id(102)),
+            ComposeTabState(id: id(3), name: "Zulu", lastModified: Date(timeIntervalSince1970: 200), activeAgentSessionID: id(103))
+        ]
+        store.setSortReversed(true)
+        let oldest = projection(vm, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(oldest.filteredSessions.map(\.tabID), [id(1), id(3), id(2)])
+        store.setSortMode(.name)
+        for tab in tabs {
+            store.markRunStateAttention(tabID: tab.id, state: .completed)
+        }
+        XCTAssertEqual(vm.nextAttentionSidebarSessionTabID(from: id(2), in: tabs), id(1))
+        store.setSortReversed(true)
+        XCTAssertEqual(vm.nextAttentionSidebarSessionTabID(from: id(2), in: tabs), id(3))
+    }
+
     func testAllSectionsCollapsePersistAndSuppressRedundantPinIndicators() {
         let now = Date()
         let calendar = Calendar.current
@@ -789,14 +830,14 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         viewModel.setSessionSidebarSearchText("One")
         let searched = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
         XCTAssertEqual(Set(searched.renderedSelectionOrder), [.active(tabID: id(1)), .active(tabID: id(3)), .active(tabID: id(4))])
-        XCTAssertEqual(store.snapshot.collapsedSections, [.pinned, .dateBucket(.today)])
+        XCTAssertEqual(store.snapshot.collapsedSections, [.archived, .pinned, .dateBucket(.today)])
     }
 
     func testCollapsedSectionDoesNotConsumePagingBudget() {
         let now = Date()
         let viewModel = makeViewModel()
         let todayTabs = (1 ... 12).map { index in
-            ComposeTabState(id: id(index), name: "Today \(index)", lastModified: now.addingTimeInterval(Double(-index)))
+            ComposeTabState(id: id(index), name: "Today \(index)", lastModified: now)
         }
         let previousTab = ComposeTabState(
             id: id(99),

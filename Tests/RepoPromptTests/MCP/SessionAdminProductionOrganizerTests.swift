@@ -2381,7 +2381,7 @@ final class AgentSessionInventoryScalingTests: XCTestCase {
         XCTAssertNil(fresh[ids[249]]?.sidebarGroup, "Nil-bound stashes must not be mistaken for active tabs")
 
         windowReads = 0
-        let restoredGroups = Dictionary(uniqueKeysWithValues: ids.prefix(200).map { ($0, (name: String?.none, order: Int?.none)) })
+        let restoredGroups = Dictionary(uniqueKeysWithValues: ids.prefix(200).map { ($0, (name: String?.none, order: Int?.none, itemOrder: Int?.none)) })
         XCTAssertEqual(organizer.setGroups(restoredGroups), writableIDs)
         XCTAssertEqual(windowReads, 1, "Distinct undo group values must share one carrier census")
         windowReads = 0

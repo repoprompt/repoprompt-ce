@@ -70,8 +70,14 @@ enum AgentSidebarRowSorter {
             rows[0]
         }
 
-        var activityDate: Date {
-            rows.map { $0.threadActivityDate ?? $0.lastUserMessageAt ?? $0.activityDate }.max() ?? root.activityDate
+        let activityDate: Date
+
+        init(rows: [AgentModeViewModel.SidebarSession], originalIndex: Int) {
+            self.rows = rows
+            self.originalIndex = originalIndex
+            activityDate = rows.reduce(Date.distantPast) { latest, row in
+                max(latest, row.threadActivityDate ?? row.lastUserMessageAt ?? row.activityDate)
+            }
         }
 
         var pinnedOrder: Int? {
@@ -162,13 +168,13 @@ enum AgentSidebarRowSorter {
         func compareCustomPinned(_ lhs: ThreadCluster, _ rhs: ThreadCluster) -> Bool {
             switch (lhs.pinnedOrder, rhs.pinnedOrder) {
             case let (.some(a), .some(b)) where a != b:
-                return a < b
+                a < b
             case (.some, .none):
-                return true
+                true
             case (.none, .some):
-                return false
+                false
             default:
-                return compareRecency(lhs, rhs, reversed: false)
+                compareRecency(lhs, rhs, reversed: false)
             }
         }
 
@@ -181,6 +187,14 @@ enum AgentSidebarRowSorter {
             case (.none, .some):
                 return false
             default:
+                // A group may predate per-item order. In Custom Order retain its pinned
+                // block and pin ranks until an explicit group order takes precedence.
+                if lhs.root.isPinned != rhs.root.isPinned {
+                    return lhs.root.isPinned
+                }
+                if lhs.root.isPinned {
+                    return compareCustomPinned(lhs, rhs)
+                }
                 return compareRecency(lhs, rhs, reversed: false)
             }
         }
@@ -274,25 +288,24 @@ enum AgentSidebarRowSorter {
     ) -> Int {
         var bestTier = 3
         for row in thread.rows {
-            let liveState = liveRunStateByTabID[row.tabID] ?? row.searchFieldSource.runState
-            let unseenState = attentionRunStateByTabID[row.tabID]
-
-            if let liveState, isNeedsUserNow(liveState) {
-                return 0
-            }
-            if let unseenState, isNeedsUserNow(unseenState) {
-                return 0
-            }
-            if liveState == .running {
-                bestTier = min(bestTier, 1)
-            } else if unseenState == .completed {
-                bestTier = min(bestTier, 2)
-            }
+            let tier = attentionTier(
+                live: liveRunStateByTabID[row.tabID] ?? row.searchFieldSource.runState,
+                unseen: attentionRunStateByTabID[row.tabID]
+            )
+            if tier == 0 { return 0 }
+            bestTier = min(bestTier, tier)
             if row.hiddenThreadDescendantAttentionCount > 0 {
                 bestTier = min(bestTier, 2)
             }
         }
         return bestTier
+    }
+
+    static func attentionTier(live: AgentSessionRunState?, unseen: AgentSessionRunState?) -> Int {
+        if let live, isNeedsUserNow(live) { return 0 }
+        if let unseen, isNeedsUserNow(unseen) { return 0 }
+        if live == .running { return 1 }
+        return unseen == .completed ? 2 : 3
     }
 
     private static func isNeedsUserNow(_ state: AgentSessionRunState) -> Bool {
@@ -534,11 +547,8 @@ enum AgentSidebarDateSectionBuilder {
                 if currentTabID == row.tabID {
                     summary.containsActive = true
                 }
-                if attentionTabIDs.contains(row.tabID) {
-                    summary.attentionCount += 1
-                } else if row.hiddenThreadDescendantAttentionCount > 0 {
-                    summary.attentionCount += row.hiddenThreadDescendantAttentionCount
-                }
+                summary.attentionCount += (attentionTabIDs.contains(row.tabID) ? 1 : 0)
+                    + row.hiddenThreadDescendantAttentionCount
             }
             summaries[section.id] = summary
 
@@ -592,10 +602,7 @@ enum AgentSidebarDateSectionBuilder {
                     rowCount: section.rows.count,
                     containsActive: currentTabID.map { active in section.rows.contains { $0.tabID == active } } ?? false,
                     attentionCount: section.rows.reduce(0) { count, row in
-                        if attentionTabIDs.contains(row.tabID) {
-                            return count + 1
-                        }
-                        return count + row.hiddenThreadDescendantAttentionCount
+                        count + (attentionTabIDs.contains(row.tabID) ? 1 : 0) + row.hiddenThreadDescendantAttentionCount
                     }
                 )
             }
@@ -754,17 +761,10 @@ enum AgentSidebarProjectionSupport {
         searchText: String,
         currentTabID: UUID?,
         attentionRunStateByTabID: [UUID: AgentSessionRunState],
-        liveAttentionRunStates: [UUID: AgentSessionRunState],
+        now: Date,
         isRestoringBaseline: Bool
     ) -> ExpandedPagingPlan {
-        let sorted = isRestoringBaseline
-            ? filtered
-            : AgentSidebarRowSorter.sort(
-                filtered,
-                config: sortConfig,
-                attentionRunStateByTabID: attentionRunStateByTabID,
-                liveRunStateByTabID: liveAttentionRunStates
-            )
+        let sorted = filtered
         let partition = AgentSidebarDateSectionBuilder.sectionPartition(
             for: sorted,
             sortConfig: sortConfig,
@@ -772,7 +772,8 @@ enum AgentSidebarProjectionSupport {
             searchText: searchText,
             currentTabID: currentTabID,
             attentionTabIDs: Set(attentionRunStateByTabID.keys),
-            isRestoringBaseline: isRestoringBaseline
+            isRestoringBaseline: isRestoringBaseline,
+            now: now
         )
         let expandable = partition.hiddenRowIDs.isEmpty
             ? sorted
@@ -828,7 +829,7 @@ enum AgentSidebarProjectionSupport {
         }
         let availableGroupNames = DomainAgentSessionSidebarGroup.orderedGroups(groupEntries)
         let hasManualOrder = composeTabs.contains {
-            ($0.isPinned && $0.pinnedOrder != nil) || ($0.sidebarGroup != nil && $0.sidebarGroupItemOrder != nil)
+            ($0.isPinned && $0.pinnedOrder != nil) || ($0.sidebarGroup != nil && ($0.sidebarGroupOrder != nil || $0.sidebarGroupItemOrder != nil))
         }
         return (availableGroupNames, hasManualOrder)
     }

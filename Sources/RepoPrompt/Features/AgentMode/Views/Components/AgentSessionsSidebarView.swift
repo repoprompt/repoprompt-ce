@@ -61,7 +61,8 @@ struct AgentModeSessionsSidebarView: View {
     @SceneStorage("agentModeSidebarTab") private var storedSidebarTab = AgentSidebarTab.all.rawValue
     @SceneStorage("agentModeSidebarSortMode") private var storedSortMode = AgentSidebarSortMode.recentActivity.rawValue
     @SceneStorage("agentModeSidebarSortReversed") private var storedSortReversed = false
-    @SceneStorage("agentModeSidebarCollapsedSections") private var storedCollapsedSections = "[]"
+    @SceneStorage("agentModeSidebarCollapsedSections") private var storedCollapsedSections = AgentSidebarSectionID.encodeStorage([.archived])
+    @State private var sectionMenu = AgentSidebarSectionMenu()
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Worktree indicators for the active session, keyed by logical
@@ -95,6 +96,7 @@ struct AgentModeSessionsSidebarView: View {
                 activeWorkspaceID: activeWorkspaceID
             )
             .equatable()
+            .onPreferenceChange(AgentSidebarSectionMenuKey.self) { sectionMenu = $0 }
 
             // Always-visible workspace roots section at bottom
             AgentWorkspaceRootsSectionView(
@@ -152,6 +154,7 @@ struct AgentModeSessionsSidebarView: View {
                     sidebarUI: sidebarUI,
                     promptManager: promptManager,
                     activeWorkspaceID: activeWorkspaceID,
+                    sectionMenu: sectionMenu,
                     metrics: metrics
                 )
             }
@@ -254,27 +257,37 @@ private struct AgentSidebarCollapseAllToolbarButton: View {
     }
 }
 
+private struct AgentSidebarSectionMenu: Equatable {
+    var sectionIDs: [AgentSidebarSectionID] = []
+    var hasManualOrder = false
+}
+
+private struct AgentSidebarSectionMenuKey: PreferenceKey {
+    static let defaultValue = AgentSidebarSectionMenu()
+
+    static func reduce(value: inout AgentSidebarSectionMenu, nextValue: () -> AgentSidebarSectionMenu) {
+        value = nextValue()
+    }
+}
+
 @MainActor
 private struct AgentSidebarSortHeaderButton: View {
     let agentModeVM: AgentModeViewModel
     let sidebarUI: AgentSessionSidebarUIStore
     let promptManager: PromptViewModel
     let activeWorkspaceID: UUID?
+    let sectionMenu: AgentSidebarSectionMenu
     let metrics: AgentSidebarMetrics
 
     var body: some View {
         let snapshot = sidebarUI.snapshot
         let isSearching = !snapshot.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let tabs = promptManager.currentComposeTabs
-        let hasManualOrder = tabs.contains {
-            ($0.isPinned && $0.pinnedOrder != nil) || ($0.sidebarGroup != nil && $0.sidebarGroupItemOrder != nil)
-        }
-        let sectionIDs = collapsibleSectionIDs(for: tabs, snapshot: snapshot)
+        let sectionIDs = sectionMenu.sectionIDs
         let allCollapsed = !sectionIDs.isEmpty && sectionIDs.allSatisfy { snapshot.collapsedSections.contains($0) }
 
         AgentSidebarSortMenuButton(
             sortConfig: snapshot.sortConfig,
-            hasManualOrder: hasManualOrder,
+            hasManualOrder: sectionMenu.hasManualOrder,
             hasCollapsibleSections: !sectionIDs.isEmpty,
             allSectionsCollapsed: allCollapsed,
             isSearching: isSearching,
@@ -303,33 +316,6 @@ private struct AgentSidebarSortHeaderButton: View {
                 )
             }
         )
-    }
-
-    private func collapsibleSectionIDs(
-        for tabs: [ComposeTabState],
-        snapshot: AgentSessionSidebarSnapshot
-    ) -> [AgentSidebarSectionID] {
-        if snapshot.sidebarTab == .overseers {
-            return [.overseers, .overseenElsewhere]
-        }
-        var sections: [AgentSidebarSectionID] = []
-        if tabs.contains(where: { $0.isPinned && $0.sidebarGroup == nil }) {
-            sections.append(.pinned)
-        }
-        let groupEntries: [(group: String, order: Int?)] = tabs.compactMap { tab in
-            tab.sidebarGroup.map { ($0, tab.sidebarGroupOrder) }
-        }
-        for name in DomainAgentSessionSidebarGroup.orderedGroups(groupEntries) {
-            sections.append(.group(name))
-        }
-        if snapshot.sidebarTab != .pinned {
-            if snapshot.sortConfig.mode.usesDateBuckets {
-                sections.append(contentsOf: [.dateBucket(.today), .dateBucket(.yesterday), .dateBucket(.previous)])
-            } else {
-                sections.append(.allSessions)
-            }
-        }
-        return sections
     }
 }
 
@@ -441,7 +427,14 @@ struct AgentModeSessionsListView: View, Equatable {
     /// Read in `body`; carried as an input so a workspace switch invalidates the equatable list.
     let activeWorkspaceID: UUID?
     @State private var workspaceSnapshot: PromptViewModel.SidebarWorkspaceSnapshot?
-    @State private var archivedSessionsExpanded = false
+    private var isSearchingSessions: Bool {
+        !sidebarUI.snapshot.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var archivedSessionsExpanded: Bool {
+        isSearchingSessions || !sidebarUI.snapshot.collapsedSections.contains(.archived)
+    }
+
     @State private var showingClearArchivedConfirmation = false
     @State private var showingBulkDeleteConfirmation = false
     @State private var sessionLinkProjectionRevision: UInt64 = 0
@@ -452,7 +445,9 @@ struct AgentModeSessionsListView: View, Equatable {
     /// Anchor for Today/Yesterday headers. The list is skipped by equality on quiet updates, so a
     /// wall-clock read in `body` would keep yesterday's headers across a quiet midnight; the
     /// calendar day-change notification refreshes this state and re-renders the headers.
-    @State private var dateSectionNow = AgentSidebarDayClock.now()
+    private var dateSectionNow: Date {
+        sidebarUI.snapshot.calendarDay
+    }
 
     init(
         agentModeVM: AgentModeViewModel,
@@ -496,11 +491,10 @@ struct AgentModeSessionsListView: View, Equatable {
         var canMoveUp = false
         var canMoveDown = false
         if session.depth == 0, isReorderableSection, let section,
-           let orderedIDs = rootTabIDsBySection[section],
-           let index = orderedIDs.firstIndex(of: session.tabID)
+           let orderedIDs = rootTabIDsBySection[section], orderedIDs.count > 1
         {
-            canMoveUp = index > 0
-            canMoveDown = index + 1 < orderedIDs.count
+            canMoveUp = orderedIDs.first != session.tabID
+            canMoveDown = orderedIDs.last != session.tabID
         }
         return AgentSidebarActiveRowModel(
             session: session,
@@ -588,15 +582,11 @@ struct AgentModeSessionsListView: View, Equatable {
 
         if sectionID == .pinned {
             items.append(.separator)
-            items.append(.action("Sort by Recent Activity", isSelected: sidebarSnapshot.sortConfig.mode == .recentActivity) {
-                agentModeVM.ui.sessionSidebar.setSortMode(.recentActivity)
-            })
-            items.append(.action("Sort by Custom Order", isSelected: sidebarSnapshot.sortConfig.mode == .custom) {
-                agentModeVM.ui.sessionSidebar.setSortMode(.custom)
-            })
-            items.append(.action("Sort by Name", isSelected: sidebarSnapshot.sortConfig.mode == .name) {
-                agentModeVM.ui.sessionSidebar.setSortMode(.name)
-            })
+            for mode in AgentSidebarSortMode.allCases {
+                items.append(.action("Sort by " + mode.title, isSelected: sidebarSnapshot.sortConfig.mode == mode) {
+                    agentModeVM.ui.sessionSidebar.setSortMode(mode)
+                })
+            }
             if projection.hasManualOrder, allowsDirectMutations, let workspaceID = projection.workspaceID {
                 items.append(.separator)
                 items.append(.action("Reset Custom Order", imageSystemName: "arrow.counterclockwise") {
@@ -608,7 +598,7 @@ struct AgentModeSessionsListView: View, Equatable {
                 })
             }
         } else if case let .group(groupName) = sectionID, allowsDirectMutations, let workspaceID = projection.workspaceID {
-            let groups = projection.availableGroupNames
+            let groups = projection.availableSectionIDs.compactMap(\.groupName)
             let groupIndex = groups.firstIndex(of: groupName)
             items.append(.separator)
             items.append(.action("Rename Group\u{2026}", imageSystemName: "pencil") {
@@ -710,10 +700,10 @@ struct AgentModeSessionsListView: View, Equatable {
             return AnyView(
                 header
                     .onDrag {
-                        dragCoordinator.beginGroupDrag(name: groupName)
+                        dragCoordinator.beginGroupDrag(name: groupName, workspaceID: projection.workspaceID)
                     }
                     .onDrop(
-                        of: [.plainText],
+                        of: [AgentSidebarDragCoordinator.dragType],
                         delegate: makeSectionHeaderDropDelegate(
                             targetSection: sectionID,
                             projection: projection,
@@ -726,7 +716,7 @@ struct AgentModeSessionsListView: View, Equatable {
             return AnyView(
                 header
                     .onDrop(
-                        of: [.plainText],
+                        of: [AgentSidebarDragCoordinator.dragType],
                         delegate: makeSectionHeaderDropDelegate(
                             targetSection: sectionID,
                             projection: projection,
@@ -747,8 +737,12 @@ struct AgentModeSessionsListView: View, Equatable {
             targetSection: targetSection,
             coordinator: dragCoordinator,
             headerMidY: fontPreset.scaledClamped(14, max: 18),
-            onPerformSessionDrop: { draggedTabID, _, destination in
-                guard let workspaceID = projection.workspaceID else { return false }
+            onPerformSessionDrop: { draggedTabID, source, destination in
+                guard let workspaceID = projection.workspaceID, dragCoordinator.workspaceID == workspaceID,
+                      agentModeVM.canPerformDirectSidebarCommand(
+                          workspaceID: workspaceID, tabID: draggedTabID, expectedSessionID: dragCoordinator.sessionID,
+                          prompt: promptManager, sourceSection: source
+                      ) else { return false }
                 switch destination {
                 case .pinned:
                     var ordered = (rootTabIDsBySection[.pinned] ?? []).filter { $0 != draggedTabID }
@@ -788,8 +782,10 @@ struct AgentModeSessionsListView: View, Equatable {
                 }
             },
             onPerformGroupDrop: { draggedGroup, targetGroup, edge in
-                guard let workspaceID = projection.workspaceID else { return false }
-                var ordered = projection.availableGroupNames.filter { $0 != draggedGroup }
+                let groups = projection.availableSectionIDs.compactMap(\.groupName)
+                guard let workspaceID = projection.workspaceID, dragCoordinator.workspaceID == workspaceID,
+                      groups.contains(draggedGroup) else { return false }
+                var ordered = groups.filter { $0 != draggedGroup }
                 guard let targetIndex = ordered.firstIndex(of: targetGroup) else { return false }
                 let insertIndex = edge == .after ? targetIndex + 1 : targetIndex
                 ordered.insert(draggedGroup, at: max(0, min(insertIndex, ordered.count)))
@@ -805,6 +801,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
     private func makeRowDropDelegate(
         targetTabID: UUID,
+        targetSessionID: UUID?,
         targetSection: AgentSidebarSectionID,
         projection: AgentModeViewModel.SidebarListProjection,
         rootTabIDsBySection: [AgentSidebarSectionID: [UUID]]
@@ -814,12 +811,20 @@ struct AgentModeSessionsListView: View, Equatable {
             targetSection: targetSection,
             coordinator: dragCoordinator,
             rowMidY: fontPreset.scaledClamped(16, max: 20),
-            onPerformSessionDrop: { draggedTabID, _, dropTargetTabID, destination, edge in
-                guard let workspaceID = projection.workspaceID else { return false }
+            onPerformSessionDrop: { draggedTabID, source, dropTargetTabID, destination, edge in
+                guard let workspaceID = projection.workspaceID, dragCoordinator.workspaceID == workspaceID,
+                      agentModeVM.canPerformDirectSidebarCommand(
+                          workspaceID: workspaceID, tabID: draggedTabID, expectedSessionID: dragCoordinator.sessionID,
+                          prompt: promptManager, sourceSection: source
+                      ),
+                      agentModeVM.canPerformDirectSidebarCommand(
+                          workspaceID: workspaceID, tabID: dropTargetTabID, expectedSessionID: targetSessionID,
+                          prompt: promptManager, sourceSection: destination
+                      ) else { return false }
                 switch destination {
                 case .pinned:
                     var ordered = (rootTabIDsBySection[.pinned] ?? []).filter { $0 != draggedTabID }
-                    let targetIndex = ordered.firstIndex(of: dropTargetTabID) ?? ordered.count
+                    guard let targetIndex = ordered.firstIndex(of: dropTargetTabID) else { return false }
                     let insertIndex = edge == .after ? min(ordered.count, targetIndex + 1) : targetIndex
                     ordered.insert(draggedTabID, at: max(0, min(insertIndex, ordered.count)))
                     return AgentSidebarTabOrganizationService.reorderPinnedSession(
@@ -831,7 +836,7 @@ struct AgentModeSessionsListView: View, Equatable {
                     )
                 case let .group(groupName):
                     let existing = (rootTabIDsBySection[.group(groupName)] ?? []).filter { $0 != draggedTabID }
-                    let targetIndex = existing.firstIndex(of: dropTargetTabID) ?? existing.count
+                    guard let targetIndex = existing.firstIndex(of: dropTargetTabID) else { return false }
                     let insertIndex = edge == .after ? min(existing.count, targetIndex + 1) : targetIndex
                     return AgentSidebarTabOrganizationService.moveSessionToGroup(
                         tabID: draggedTabID,
@@ -1071,7 +1076,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
                     if snapshot.hasMoreSessions {
                         Button {
-                            agentModeVM.showMoreSidebarSessions(after: snapshot.pagedSessions)
+                            agentModeVM.showMoreSidebarSessions(after: snapshot.pagedSessions, exemptRowIDs: snapshot.collapsedHeaderRowIDs)
                         } label: {
                             Text("Show more (\(snapshot.remainingSessionCount))")
                                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
@@ -1110,6 +1115,10 @@ struct AgentModeSessionsListView: View, Equatable {
             }
         }
         .id(snapshot.workspaceID)
+        .preference(key: AgentSidebarSectionMenuKey.self, value: AgentSidebarSectionMenu(
+            sectionIDs: snapshot.availableSectionIDs, hasManualOrder: snapshot.hasManualOrder
+        ))
+        .onAppear { sidebarUI.updateCalendarDay(AgentSidebarDayClock.now()) }
         .onReceive(
             NotificationCenter.default.publisher(
                 for: .agentSessionLinkOverseerProjectionDidChange,
@@ -1123,12 +1132,13 @@ struct AgentModeSessionsListView: View, Equatable {
             reconcileSessionLinkProjection()
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
-            dateSectionNow = AgentSidebarDayClock.now()
+            sidebarUI.updateCalendarDay(AgentSidebarDayClock.now())
         }
         .onChange(of: promptManager.sidebarWorkspaceSnapshot, initial: true) { _, next in
             guard next != workspaceSnapshot else { return }
             workspaceSnapshot = next
         }
+        .onDisappear { dragCoordinator.clear() }
         .task(id: activeWorkspaceID) {
             showingClearArchivedConfirmation = false
             showingBulkDeleteConfirmation = false
@@ -1220,12 +1230,16 @@ struct AgentModeSessionsListView: View, Equatable {
                     }
                 }
                 .onDrag {
-                    dragCoordinator.beginSessionDrag(tabID: item.session.tabID, sourceSection: section)
+                    dragCoordinator.beginSessionDrag(
+                        tabID: item.session.tabID, sessionID: item.session.sessionID,
+                        workspaceID: projection.workspaceID, sourceSection: section
+                    )
                 }
                 .onDrop(
-                    of: [.plainText],
+                    of: [AgentSidebarDragCoordinator.dragType],
                     delegate: makeRowDropDelegate(
                         targetTabID: item.session.tabID,
+                        targetSessionID: item.session.sessionID,
                         targetSection: section,
                         projection: projection,
                         rootTabIDsBySection: rootTabIDsBySection
@@ -1255,9 +1269,10 @@ struct AgentModeSessionsListView: View, Equatable {
                 rowCount: archivedCount,
                 isCollapsed: !archivedSessionsExpanded,
                 isFirst: true,
+                isToggleDisabled: isSearchingSessions,
                 onToggle: {
                     withAnimation(.easeInOut(duration: 0.15)) {
-                        archivedSessionsExpanded.toggle()
+                        agentModeVM.toggleSidebarSectionCollapsed(.archived)
                     }
                 }
             ) {

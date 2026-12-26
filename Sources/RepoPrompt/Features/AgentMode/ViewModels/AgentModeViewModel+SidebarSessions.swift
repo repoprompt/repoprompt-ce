@@ -665,7 +665,7 @@ extension AgentModeViewModel {
                 currentTabID: currentTabID
             )
             : nil
-        let unsortedFilteredSessions = overseerPresentation?.orderedUniqueSessions ?? filteredSidebarSessions(
+        let orderedSessions = overseerPresentation?.orderedUniqueSessions ?? filteredSidebarSessions(
             canonicalRows,
             inputTabCount: composeTabs.count,
             currentTabID: currentTabID,
@@ -674,21 +674,21 @@ extension AgentModeViewModel {
         )
         let plan: AgentSidebarProjectionSupport.ExpandedPagingPlan = if isOverseersTab {
             AgentSidebarProjectionSupport.ExpandedPagingPlan(
-                sortedSessions: unsortedFilteredSessions,
-                expandableSessions: unsortedFilteredSessions,
+                sortedSessions: orderedSessions,
+                expandableSessions: orderedSessions,
                 summaries: [:],
                 carrierRowIDs: [],
                 sectionOrder: Array(Set(overseerPresentation?.renderedRows.compactMap(\.sectionID) ?? []))
             )
         } else {
             AgentSidebarProjectionSupport.prepareExpandedPlan(
-                from: unsortedFilteredSessions,
+                from: orderedSessions,
                 sortConfig: sidebarSnapshot.sortConfig,
                 collapsedSections: sidebarSnapshot.collapsedSections,
                 searchText: sidebarSnapshot.searchText,
                 currentTabID: currentTabID,
                 attentionRunStateByTabID: sidebarSnapshot.attentionRunStateByTabID,
-                liveAttentionRunStates: liveAttentionRunStates,
+                now: sidebarSnapshot.calendarDay,
                 isRestoringBaseline: isRestoringBaseline
             )
         }
@@ -720,6 +720,7 @@ extension AgentModeViewModel {
             sortConfig: sidebarSnapshot.sortConfig,
             collapsedSections: sidebarSnapshot.collapsedSections,
             searchText: sidebarSnapshot.searchText,
+            now: sidebarSnapshot.calendarDay,
             isRestoringBaseline: isRestoringBaseline
         )
         let renderedSelectionOrder = displayedActiveRows.map {
@@ -739,7 +740,8 @@ extension AgentModeViewModel {
             effectiveVisibleSessionCount: effectiveVisibleSessionCount,
             expandableSessionCount: expandableSessions.count,
             sectionSummaries: plan.summaries,
-            availableSectionIDs: plan.sectionOrder,
+            collapsedHeaderRowIDs: plan.carrierRowIDs,
+            availableSectionIDs: plan.sectionOrder + (archivedSessionTabs.filteredTabs.isEmpty ? [] : [.archived]),
             availableGroupNames: orgMetadata.groupNames,
             hasManualOrder: orgMetadata.hasManualOrder,
             isRestoringBaseline: isRestoringBaseline,
@@ -969,7 +971,10 @@ extension AgentModeViewModel {
             collapsedKeys: snapshot.collapsedThreadKeys,
             collapsedSections: snapshot.collapsedSections,
             currentTabID: currentTabID,
-            attentionTabIDs: Set(snapshot.attentionRunStateByTabID.keys)
+            attentionTabIDs: Set(snapshot.attentionRunStateByTabID.keys),
+            sortConfig: snapshot.sortConfig,
+            attentionStates: snapshot.attentionRunStateByTabID,
+            liveStates: snapshot.sortConfig.mode == .attention ? sessions.mapValues(\.runState) : [:]
         )
     }
 
@@ -1039,8 +1044,18 @@ extension AgentModeViewModel {
         searchText: String,
         diagnosticSource: String
     ) -> [SidebarSession] {
-        AgentSidebarProjectionSupport.applyThreadCollapse(
-            rows,
+        // Rank whole matched threads before hiding descendants. Expanding a failed or
+        // running child must not move its parent to a different attention tier.
+        let snapshot = ui.sessionSidebar.snapshot
+        let sorted = sidebarRestorePresentationKey.baselineRevision == nil
+            ? AgentSidebarRowSorter.sort(
+                rows, config: snapshot.sortConfig,
+                attentionRunStateByTabID: snapshot.attentionRunStateByTabID,
+                liveRunStateByTabID: snapshot.sortConfig.mode == .attention ? sessions.mapValues(\.runState) : [:]
+            )
+            : rows
+        return AgentSidebarProjectionSupport.applyThreadCollapse(
+            sorted,
             sidebarTab: ui.sessionSidebar.snapshot.sidebarTab,
             collapsedThreadKeys: effectiveCollapsedSidebarThreadKeys(in: rows, searchText: searchText),
             attentionByTabID: ui.sessionSidebar.snapshot.attentionRunStateByTabID,
@@ -1233,7 +1248,7 @@ extension AgentModeViewModel {
                 searchText: searchText ?? sessionSidebarSearchText, currentTabID: currentTabID
             )
             return Self.adjacentParentSidebarSessionTabID(
-                from: activeTabID, forward: forward, rows: presentation.renderedRows.map(\.session)
+                from: activeTabID, forward: forward, rows: presentation.renderedRows.filter { !$0.hidesRow }.map(\.session)
             )
         }
         let filtered = filteredSidebarSessions(
@@ -1297,6 +1312,7 @@ extension AgentModeViewModel {
         visibleSessionCount: Int?
     ) -> [SidebarSession] {
         let snapshot = ui.sessionSidebar.snapshot
+        guard snapshot.sidebarTab != .overseers else { return filtered }
         let plan = AgentSidebarProjectionSupport.prepareExpandedPlan(
             from: filtered,
             sortConfig: snapshot.sortConfig,
@@ -1304,7 +1320,7 @@ extension AgentModeViewModel {
             searchText: searchText,
             currentTabID: currentTabID,
             attentionRunStateByTabID: snapshot.attentionRunStateByTabID,
-            liveAttentionRunStates: snapshot.sortConfig.mode == .attention ? sessions.mapValues(\.runState) : [:],
+            now: snapshot.calendarDay,
             isRestoringBaseline: sidebarRestorePresentationKey.baselineRevision != nil
         )
         return pagedSidebarSessions(
@@ -1324,6 +1340,7 @@ extension AgentModeViewModel {
             sortConfig: ui.sessionSidebar.snapshot.sortConfig,
             collapsedSections: ui.sessionSidebar.snapshot.collapsedSections,
             searchText: searchText,
+            now: ui.sessionSidebar.snapshot.calendarDay,
             isRestoringBaseline: sidebarRestorePresentationKey.baselineRevision != nil
         )
     }
@@ -1334,6 +1351,7 @@ extension AgentModeViewModel {
         sortConfig: AgentSidebarSortConfiguration = .default,
         collapsedSections: Set<AgentSidebarSectionID>,
         searchText: String = "",
+        now: Date = Date(),
         isRestoringBaseline: Bool = false
     ) -> [SidebarSession] {
         AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
@@ -1341,7 +1359,8 @@ extension AgentModeViewModel {
             sortConfig: sortConfig,
             collapsedSections: collapsedSections,
             searchText: searchText,
-            isRestoringBaseline: isRestoringBaseline
+            isRestoringBaseline: isRestoringBaseline,
+            now: now
         )
         .filter { !$0.hidesRow }
         .map(\.session)
@@ -1394,7 +1413,16 @@ extension AgentModeViewModel {
     /// rendering hides, so badges in collapsed groups or threads stay reachable.
     func nextAttentionSidebarSessionTabID(from activeTabID: UUID?, in tabs: [ComposeTabState]) -> UUID? {
         let rows = sidebarSessions(for: tabs)
-        let displayed = Self.sidebarDisplayOrder(rows, collapsedGroups: []).map(\.tabID)
+        let snapshot = ui.sessionSidebar.snapshot
+        let restoring = sidebarRestorePresentationKey.baselineRevision != nil
+        let sorted = restoring ? rows : AgentSidebarRowSorter.sort(
+            rows, config: snapshot.sortConfig, attentionRunStateByTabID: snapshot.attentionRunStateByTabID,
+            liveRunStateByTabID: snapshot.sortConfig.mode == .attention ? sessions.mapValues(\.runState) : [:]
+        )
+        let displayed = Self.sidebarDisplayOrder(
+            sorted, sortConfig: snapshot.sortConfig, collapsedSections: [],
+            now: snapshot.calendarDay, isRestoringBaseline: restoring
+        ).map(\.tabID)
         let displayedSet = Set(displayed)
         return Self.nextAttentionSidebarSessionTabID(
             from: activeTabID,

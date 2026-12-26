@@ -1088,6 +1088,18 @@ final class AgentSidebarOverseerSectionBuilderTests: XCTestCase {
         XCTAssertEqual(result.rows, ["[Overseers]1:0", "2:1", "[Overseen elsewhere]3:0"])
     }
 
+    func testReversedNameSortKeepsOverseerOccurrencesAndCollapsedAttention() {
+        let rows = [row(1), row(2), row(3), row(4)]
+        let presentation = AgentSidebarOverseerSectionBuilder.build(
+            rows: rows, relations: links([(1, 3), (1, 4), (2, 3)]), matchesSearch: nil,
+            collapsedKeys: [.overseerGroup(id(2))], currentTabID: nil,
+            attentionTabIDs: [id(2), id(3)], sortConfig: .init(mode: .name, isReversed: true)
+        )
+        XCTAssertEqual(presentation.renderedRows.map(\.session.tabID), [id(2), id(1), id(4), id(3)])
+        XCTAssertEqual(presentation.renderedRows.first?.session.hiddenThreadDescendantAttentionCount, 1)
+        XCTAssertEqual(presentation.renderedRows.first?.sectionAttentionCount, 3)
+    }
+
     func testPinnedOverseersLeadAndChildrenAreNewestFirst() {
         let rows = [row(1), row(2, minutes: 5, pinned: true), row(3, minutes: 10), row(4, minutes: 1)]
         let result = layout(rows, links([(1, 3), (1, 4), (2, 3)]))

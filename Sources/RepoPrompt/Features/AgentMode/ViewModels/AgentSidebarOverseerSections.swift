@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 // Overseers tab layout. Only this tab nests by oversight; All, Pinned and Active keep the ordinary
 // sidebar. Each overseer is a top-level row with the sessions it oversees one level beneath it.
@@ -46,7 +47,10 @@ enum AgentSidebarOverseerSectionBuilder {
         collapsedKeys: Set<AgentSidebarThreadKey>,
         collapsedSections: Set<AgentSidebarSectionID> = [],
         currentTabID: UUID?,
-        attentionTabIDs: Set<UUID>
+        attentionTabIDs: Set<UUID>,
+        sortConfig: AgentSidebarSortConfiguration = .default,
+        attentionStates: [UUID: AgentSessionRunState] = [:],
+        liveStates: [UUID: AgentSessionRunState] = [:]
     ) -> AgentSidebarOverseerPresentation {
         var rowBySessionID: [UUID: AgentModeViewModel.SidebarSession] = [:]
         var position: [UUID: Int] = [:]
@@ -66,12 +70,39 @@ enum AgentSidebarOverseerSectionBuilder {
         func rank(_ row: AgentModeViewModel.SidebarSession) -> Int {
             row.sessionID.flatMap { position[$0] } ?? .max
         }
-        /// Pinned first, then newest activity, then sidebar order.
-        func newestFirst(_ lhs: AgentModeViewModel.SidebarSession, _ rhs: AgentModeViewModel.SidebarSession) -> Bool {
+        /// Sort within each relationship level. A child never moves its overseer,
+        /// and a shared child keeps one occurrence under every relevant overseer.
+        func precedes(_ lhs: AgentModeViewModel.SidebarSession, _ rhs: AgentModeViewModel.SidebarSession) -> Bool {
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            switch sortConfig.mode {
+            case .name:
+                let comparison = lhs.title.localizedStandardCompare(rhs.title)
+                if comparison != .orderedSame {
+                    return sortConfig.effectiveIsReversed ? comparison == .orderedDescending : comparison == .orderedAscending
+                }
+                return rank(lhs) < rank(rhs)
+            case .attention:
+                let left = AgentSidebarRowSorter.attentionTier(
+                    live: liveStates[lhs.tabID] ?? lhs.searchFieldSource.runState, unseen: attentionStates[lhs.tabID]
+                )
+                let right = AgentSidebarRowSorter.attentionTier(
+                    live: liveStates[rhs.tabID] ?? rhs.searchFieldSource.runState, unseen: attentionStates[rhs.tabID]
+                )
+                if left != right { return left < right }
+            case .custom:
+                if lhs.isPinned {
+                    let left = lhs.searchFieldSource.pinnedOrder ?? .max
+                    let right = rhs.searchFieldSource.pinnedOrder ?? .max
+                    if left != right { return left < right }
+                }
+            case .recentActivity:
+                break
+            }
             let lhsDate = lhs.lastUserMessageAt ?? lhs.activityDate
             let rhsDate = rhs.lastUserMessageAt ?? rhs.activityDate
-            if lhsDate != rhsDate { return lhsDate > rhsDate }
+            if lhsDate != rhsDate {
+                return sortConfig.effectiveIsReversed ? lhsDate < rhsDate : lhsDate > rhsDate
+            }
             return rank(lhs) < rank(rhs)
         }
 
@@ -81,7 +112,7 @@ enum AgentSidebarOverseerSectionBuilder {
             guard let sessionID = row.sessionID, rowBySessionID[sessionID]?.id == row.id else { return false }
             return overseen[sessionID]?.isEmpty == false
         }
-        let orderedRoots = rootRows.filter(\.isPinned) + rootRows.filter { !$0.isPinned }
+        let orderedRoots = rootRows.sorted(by: precedes)
         let rootSessionIDs = Set(orderedRoots.compactMap(\.sessionID))
 
         let effectiveCollapsedSections = matchesSearch == nil ? collapsedSections : []
@@ -93,7 +124,7 @@ enum AgentSidebarOverseerSectionBuilder {
             let allChildren = (overseen[rootSessionID] ?? [])
                 .compactMap { rowBySessionID[$0] }
                 .filter { $0.sessionID != rootSessionID }
-                .sorted(by: newestFirst)
+                .sorted(by: precedes)
             let children: [AgentModeViewModel.SidebarSession]
             if let matchesSearch {
                 if matchesSearch(root) {
@@ -142,8 +173,8 @@ enum AgentSidebarOverseerSectionBuilder {
             let isSectionCollapsed = effectiveCollapsedSections.contains(.overseers)
             let containsActive = currentTabID.map { active in overseerEntries.contains { $0.session.tabID == active } } ?? false
             let attentionCount = overseerEntries.reduce(0) { count, entry in
-                if attentionTabIDs.contains(entry.session.tabID) { return count + 1 }
-                return count + entry.session.hiddenThreadDescendantAttentionCount
+                count + (attentionTabIDs.contains(entry.session.tabID) ? 1 : 0)
+                    + entry.session.hiddenThreadDescendantAttentionCount
             }
             for (index, entry) in overseerEntries.enumerated() {
                 if isSectionCollapsed, index > 0 { break }
@@ -173,7 +204,7 @@ enum AgentSidebarOverseerSectionBuilder {
                   !observerIDs.contains(where: { rowBySessionID[$0] != nil })
             else { return false }
             return matchesSearch?(row) ?? true
-        }.sorted(by: newestFirst)
+        }.sorted(by: precedes)
 
         if !elsewhere.isEmpty {
             let isSectionCollapsed = effectiveCollapsedSections.contains(.overseenElsewhere)

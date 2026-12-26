@@ -729,7 +729,7 @@ struct AgentModeSidebarSessionBuilder {
 
         // DFS flattening: roots first, then children in original order.
         // Unpinned roots follow the newest activity in their subtree. A pinned child's
-        // alphabetical position cannot be used as a proxy for that date.
+        // manual position cannot be used as a proxy for that date.
         var result: [SidebarSession] = []
         result.reserveCapacity(flat.count)
 

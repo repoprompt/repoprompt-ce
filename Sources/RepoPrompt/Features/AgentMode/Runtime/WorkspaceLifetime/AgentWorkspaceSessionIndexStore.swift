@@ -92,7 +92,7 @@ enum AgentSelectedRestorationSettlement: Equatable {
 
 /// Store-owned sidebar restoration baseline (§5.2): captured once per index owner from persisted
 /// metadata only, then extended by admission. It stabilizes unpinned placement and date headings
-/// and is never persisted. Pins retain their explicit order or sort by display title.
+/// and is never persisted. Manual pin ranks are retained independently of the selected sidebar sort.
 struct AgentSidebarRestoreBaseline: Equatable {
     struct Entry: Equatable {
         let ordinal: Int

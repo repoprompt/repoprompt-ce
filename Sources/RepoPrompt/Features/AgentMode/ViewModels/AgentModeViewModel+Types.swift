@@ -251,6 +251,7 @@ extension AgentModeViewModel {
         /// Count of filtered rows eligible for paging (excludes rows hidden inside collapsed sections).
         var expandableSessionCount: Int?
         var sectionSummaries: [AgentSidebarSectionID: AgentSidebarSectionSummary] = [:]
+        var collapsedHeaderRowIDs: Set<UUID> = []
         var availableSectionIDs: [AgentSidebarSectionID] = []
         var availableGroupNames: [String] = []
         var hasManualOrder: Bool = false
@@ -324,7 +325,7 @@ extension AgentModeViewModel {
         let pinnedOrder: Int?
         let sidebarGroup: String?
         let sidebarGroupOrder: Int?
-        var sidebarGroupItemOrder: Int? = nil
+        var sidebarGroupItemOrder: Int?
         let color: String?
         let lastModified: Date
     }

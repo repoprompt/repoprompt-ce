@@ -1260,6 +1260,7 @@ private enum DomainWorkspaceDocumentDecoder {
         "pinnedOrder",
         "sidebarGroup",
         "sidebarGroupOrder",
+        "sidebarGroupItemOrder",
         "color",
         "activeChatSessionID", // Selection in the separate Chat mode.
         "expandedFolders"

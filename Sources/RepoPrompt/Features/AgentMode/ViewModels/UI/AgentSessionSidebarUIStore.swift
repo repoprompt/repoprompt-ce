@@ -74,11 +74,13 @@ struct AgentSessionSidebarSnapshot: Equatable {
     /// Collapsed sidebar sections (Pinned, custom groups, date buckets, overseer sections).
     /// Presentation-only, like thread collapse; the list projection reads it so selection order
     /// matches what is shown.
-    var collapsedSections: Set<AgentSidebarSectionID> = []
+    var collapsedSections: Set<AgentSidebarSectionID> = [.archived]
+    var calendarDay = Calendar.current.startOfDay(for: Date())
     /// Convenience projection of collapsed custom group names.
     var collapsedSidebarGroups: Set<String> {
         Set(collapsedSections.compactMap(\.groupName))
     }
+
     /// Thread keys that have already received one-shot default collapse handling
     /// during this view-model lifetime. Explicit user expand/collapse actions
     /// and Expand All mark keys handled so later renders do not immediately
@@ -148,6 +150,12 @@ final class AgentSessionSidebarUIStore {
         var next = snapshot
         next.sidebarTab = tab
         _ = publish(next, eventName: "sessionSidebar.tab", force: false, affectsRowContent: false)
+    }
+
+    func updateCalendarDay(_ date: Date) {
+        var next = snapshot
+        next.calendarDay = Calendar.current.startOfDay(for: date)
+        _ = publish(next, eventName: "sessionSidebar.day", force: false, affectsRowContent: false)
     }
 
     func setSortConfig(_ config: AgentSidebarSortConfiguration) {

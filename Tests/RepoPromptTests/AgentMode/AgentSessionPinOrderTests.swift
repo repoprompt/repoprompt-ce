@@ -11,6 +11,57 @@ import XCTest
 
 @MainActor
 final class AgentSessionPinOrderTests: XCTestCase {
+    func testFilteredReorderReusesVisibleSlotsWithoutOverwritingHiddenPinsOrGroupItems() {
+        let a = ComposeTabState(name: "A", isPinned: true, pinnedOrder: 0)
+        let hidden = ComposeTabState(name: "Hidden", isPinned: true, pinnedOrder: 1)
+        let c = ComposeTabState(name: "C", isPinned: true, pinnedOrder: 2)
+        let outsider = ComposeTabState(name: "Other", sidebarGroup: "Work")
+        let tabs = [c, hidden, a, outsider]
+        let ranks = AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, a.id])
+        XCTAssertEqual(ranks, [c.id: 0, a.id: 2])
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, outsider.id]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, c.id]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: [a], moving: c.id, into: nil, desired: [c.id, a.id]))
+
+        let members = [a, hidden, c].map { tab in
+            var item = tab
+            item.sidebarGroup = "Review"
+            item.sidebarGroupItemOrder = tab.pinnedOrder
+            return item
+        }
+        let joined = AgentSidebarTabOrganizationService.manualRanks(
+            tabs: members + [outsider], moving: outsider.id, into: "Review", desired: [c.id, outsider.id, a.id]
+        )
+        XCTAssertEqual(joined, [c.id: 0, outsider.id: 2, a.id: 3])
+    }
+
+    func testMovingNameSortedHeadersUsesDisplayedNeighborsAndRetainsFilteredGroups() {
+        let tabs = ["C", "Hidden", "B", "A"].enumerated().map { rank, name in
+            ComposeTabState(name: name, sidebarGroup: name, sidebarGroupOrder: rank)
+        }
+        // Name shows A, B, C. Moving C up must land between A and B in Custom Order.
+        let order = AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["A", "C", "B"])
+        XCTAssertEqual(order, ["A", "Hidden", "C", "B"])
+        XCTAssertNil(AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["C", "Gone"]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["B", "B"]))
+    }
+
+    func testSidebarDropRejectsPlainTextOtherWindowsAndCancelledDrags() {
+        let coordinator = AgentSidebarDragCoordinator()
+        let workspaceID = UUID()
+        let cancelled = coordinator.beginGroupDrag(name: "Work", workspaceID: workspaceID)
+        XCTAssertFalse(coordinator.owns([NSItemProvider(object: "Work" as NSString)]))
+        let next = coordinator.beginSessionDrag(tabID: UUID(), sessionID: UUID(), workspaceID: workspaceID, sourceSection: .pinned)
+        XCTAssertFalse(coordinator.owns([cancelled]))
+        XCTAssertFalse(coordinator.owns([next, cancelled]))
+        XCTAssertTrue(coordinator.owns([next]))
+        let other = AgentSidebarDragCoordinator()
+        _ = other.beginGroupDrag(name: "Work", workspaceID: workspaceID)
+        XCTAssertFalse(other.owns([next]))
+        coordinator.clear()
+        XCTAssertFalse(coordinator.owns([next]))
+    }
+
     func testExplicitPinRanksPrecedeRecencyOrderedUnrankedPins() {
         let now = Date(timeIntervalSince1970: 1000)
         let legacyNew = tab("Build 10", modified: now, pinned: true)
@@ -640,11 +691,20 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             workspace.composeTabs[index].pinnedOrder = 0
             workspace.composeTabs[index].sidebarGroup = "Active"
             workspace.composeTabs[index].sidebarGroupOrder = 0
+            workspace.composeTabs[index].sidebarGroupItemOrder = 3
             workspace.dateModified = Date().addingTimeInterval(5)
         }
 
         let pinned = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
         XCTAssertEqual(pinned?.executionRevision, canonical.executionRevision)
+        for rank: Int? in [0, nil] {
+            try await mutateCanonicalWorkspace(in: harness) { workspace in
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == harness.tabID })
+                workspace.composeTabs[index].sidebarGroupItemOrder = rank
+            }
+            let reordered = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+            XCTAssertEqual(reordered?.executionRevision, canonical.executionRevision)
+        }
         let routed = await harness.authority.store.workspaceSnapshot(harness.workspaceID)
         XCTAssertGreaterThanOrEqual(routed?.executionRevision ?? 0, registration.executionRevision)
 

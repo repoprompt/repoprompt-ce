@@ -33,24 +33,52 @@ struct AgentSidebarDropTarget: Equatable {
 @MainActor
 @Observable
 final class AgentSidebarDragCoordinator {
-    var activeDrag: AgentSidebarDragPayload?
+    static let dragType = UTType(exportedAs: "com.repoprompt.ce.sidebar-reorder")
+    private(set) var activeDrag: AgentSidebarDragPayload?
+    private(set) var workspaceID: UUID?
+    private(set) var sessionID: UUID?
+    private var dragIdentifier: String?
     var dropTarget: AgentSidebarDropTarget?
 
-    func beginSessionDrag(tabID: UUID, sourceSection: AgentSidebarSectionID) -> NSItemProvider {
-        activeDrag = .session(tabID: tabID, sourceSection: sourceSection)
-        dropTarget = nil
-        return NSItemProvider(object: "rp-sidebar-session:\(tabID.uuidString)" as NSString)
+    func beginSessionDrag(tabID: UUID, sessionID: UUID?, workspaceID: UUID?, sourceSection: AgentSidebarSectionID) -> NSItemProvider {
+        begin(.session(tabID: tabID, sourceSection: sourceSection), workspaceID: workspaceID, sessionID: sessionID)
     }
 
-    func beginGroupDrag(name: String) -> NSItemProvider {
-        activeDrag = .group(name: name)
-        dropTarget = nil
-        return NSItemProvider(object: "rp-sidebar-group:\(name)" as NSString)
+    func beginGroupDrag(name: String, workspaceID: UUID?) -> NSItemProvider {
+        begin(.group(name: name), workspaceID: workspaceID, sessionID: nil)
+    }
+
+    private func begin(_ payload: AgentSidebarDragPayload, workspaceID: UUID?, sessionID: UUID?) -> NSItemProvider {
+        clear()
+        let provider = NSItemProvider()
+        guard let workspaceID else { return provider }
+        self.workspaceID = workspaceID
+        self.sessionID = sessionID
+        activeDrag = payload
+        // Escape and drops outside the app do not necessarily call performDrop. An opaque
+        // per-drag marker also keeps a later drag from a different window from reusing state.
+        let identifier = Self.dragType.identifier + "." + UUID().uuidString.lowercased()
+        dragIdentifier = identifier
+        for type in [Self.dragType.identifier, identifier] {
+            provider.registerDataRepresentation(forTypeIdentifier: type, visibility: .ownProcess) { complete in
+                complete(Data(), nil)
+                return nil
+            }
+        }
+        return provider
+    }
+
+    func owns(_ providers: [NSItemProvider]) -> Bool {
+        guard let dragIdentifier, providers.count == 1 else { return false }
+        return providers[0].registeredTypeIdentifiers.contains(dragIdentifier)
     }
 
     func clear() {
         activeDrag = nil
         dropTarget = nil
+        workspaceID = nil
+        sessionID = nil
+        dragIdentifier = nil
     }
 
     func dropEdge(for targetID: AgentSidebarDropTargetID) -> AgentSidebarDropEdge? {
@@ -105,11 +133,10 @@ struct AgentSidebarRowDropDelegate: DropDelegate {
             return DropProposal(operation: .forbidden)
         }
 
-        let edge: AgentSidebarDropEdge
-        if targetSection.isUngroupedSessionBucket {
-            edge = .onto
+        let edge: AgentSidebarDropEdge = if targetSection.isUngroupedSessionBucket {
+            .onto
         } else {
-            edge = info.location.y < rowMidY ? .before : .after
+            info.location.y < rowMidY ? .before : .after
         }
         let next = AgentSidebarDropTarget(targetID: .row(targetTabID), edge: edge)
         if coordinator.dropTarget != next {
@@ -125,6 +152,7 @@ struct AgentSidebarRowDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
+        guard coordinator.owns(info.itemProviders(for: [AgentSidebarDragCoordinator.dragType])) else { return false }
         defer { coordinator.clear() }
         guard case let .session(draggedTabID, sourceSection) = coordinator.activeDrag,
               draggedTabID != targetTabID,
@@ -141,12 +169,12 @@ struct AgentSidebarRowDropDelegate: DropDelegate {
     private func acceptsSessionDrop(sourceSection: AgentSidebarSectionID) -> Bool {
         switch targetSection {
         case .pinned, .group:
-            return true
+            true
         case .dateBucket, .allSessions:
             // Dropping a pinned or grouped session onto ungrouped sessions unpins/ungroups it.
-            return sourceSection == .pinned || sourceSection.groupName != nil
+            sourceSection == .pinned || sourceSection.groupName != nil
         case .overseers, .overseenElsewhere, .archived:
-            return false
+            false
         }
     }
 }
@@ -226,8 +254,9 @@ struct AgentSidebarSectionHeaderDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
+        guard coordinator.owns(info.itemProviders(for: [AgentSidebarDragCoordinator.dragType])) else { return false }
         defer { coordinator.clear() }
-        guard let activeDrag = coordinator.activeDrag else { return false }
+        guard validateDrop(info: info), let activeDrag = coordinator.activeDrag else { return false }
         switch activeDrag {
         case let .session(draggedTabID, sourceSection):
             return onPerformSessionDrop(draggedTabID, sourceSection, targetSection)

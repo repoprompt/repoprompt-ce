@@ -187,6 +187,42 @@ enum AgentSidebarTabOrganizationService {
 
     // MARK: - Workspace Presentation Mutations
 
+    /// Active, Pinned and search can show only some members. Move those rows through
+    /// their existing slots, keeping every hidden tab's manual rank intact.
+    static func manualRanks(
+        tabs: [ComposeTabState], moving tabID: UUID, into group: String?, desired: [UUID]
+    ) -> [UUID: Int]? {
+        let named = Set(desired)
+        guard named.count == desired.count, named.contains(tabID) else { return nil }
+        var members: [(id: UUID, rank: Int?)] = []
+        var ids = Set<UUID>()
+        var hiddenRanks = Set<Int>()
+        for tab in tabs {
+            let belongs = tab.sidebarGroup == group && (group != nil || tab.isPinned)
+            guard belongs || tab.id == tabID else { continue }
+            guard ids.insert(tab.id).inserted else { return nil }
+            let rank = belongs ? (group == nil ? tab.pinnedOrder : tab.sidebarGroupItemOrder) : nil
+            members.append((tab.id, rank))
+            if !named.contains(tab.id), let rank { hiddenRanks.insert(rank) }
+        }
+        guard named.isSubset(of: ids) else { return nil }
+        if hiddenRanks.isEmpty {
+            return Dictionary(uniqueKeysWithValues: zip(desired, desired.indices))
+        }
+        // Tied legacy ranks cannot be reused when a hidden row owns the same slot.
+        var slots = Set(members.compactMap { named.contains($0.id) ? $0.rank : nil })
+        slots.subtract(hiddenRanks)
+        if slots.count < desired.count {
+            let last = max(slots.max() ?? -1, hiddenRanks.max() ?? -1)
+            let missing = desired.count - slots.count
+            guard last <= Int.max - missing else { return nil }
+            for offset in 1 ... missing {
+                slots.insert(last + offset)
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: zip(desired, slots.sorted()))
+    }
+
     @discardableResult
     static func setComposeTabPinnedAndOrder(
         tabID: UUID,
@@ -198,12 +234,12 @@ enum AgentSidebarTabOrganizationService {
               let workspace = manager.activeWorkspace,
               workspace.id == workspaceID,
               let index = manager.workspaces.firstIndex(where: { $0.id == workspaceID }),
-              orderedPinnedTabIDs.contains(tabID),
-              Set(orderedPinnedTabIDs).count == orderedPinnedTabIDs.count,
-              orderedPinnedTabIDs.allSatisfy({ manager.canPresentComposeTab(workspaceID: workspaceID, tabID: $0) })
+              orderedPinnedTabIDs.allSatisfy({ manager.canPresentComposeTab(workspaceID: workspaceID, tabID: $0) }),
+              let rankByTabID = manualRanks(
+                  tabs: manager.workspaces[index].composeTabs, moving: tabID, into: nil, desired: orderedPinnedTabIDs
+              )
         else { return false }
 
-        let rankByTabID = Dictionary(uniqueKeysWithValues: orderedPinnedTabIDs.enumerated().map { ($0.element, $0.offset) })
         let changed = manager.updateComposeTabPresentation(workspaceID: workspaceID, tabIDs: Set(orderedPinnedTabIDs)) { id, tab in
             if id == tabID {
                 tab.isPinned = true
@@ -235,7 +271,8 @@ enum AgentSidebarTabOrganizationService {
               let workspace = manager.activeWorkspace,
               workspace.id == workspaceID,
               let index = manager.workspaces.firstIndex(where: { $0.id == workspaceID }),
-              manager.canPresentComposeTab(workspaceID: workspaceID, tabID: tabID)
+              manager.canPresentComposeTab(workspaceID: workspaceID, tabID: tabID),
+              let current = manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID)
         else { return false }
 
         let normalizedGroup: String?
@@ -246,22 +283,37 @@ enum AgentSidebarTabOrganizationService {
             normalizedGroup = nil
         }
 
+        if current.sidebarGroup == normalizedGroup, orderedGroupTabIDs == nil,
+           !(normalizedGroup == nil && unpinIfUngrouped && current.isPinned)
+        {
+            return true
+        }
+
         let targetGroupOrder: Int?
         if let normalizedGroup {
             let existingEntries: [(group: String, order: Int?)] = manager.workspaces[index].composeTabs.compactMap { tab in
                 tab.sidebarGroup.map { ($0, tab.sidebarGroupOrder) }
             }
-            targetGroupOrder = DomainAgentSessionSidebarGroup.order(for: normalizedGroup, existing: existingEntries)
+            let sameGroup = existingEntries.filter { $0.group == normalizedGroup }
+            if sameGroup.isEmpty {
+                guard existingEntries.compactMap(\.order).max() != Int.max else { return false }
+                targetGroupOrder = DomainAgentSessionSidebarGroup.order(for: normalizedGroup, existing: existingEntries)
+            } else {
+                targetGroupOrder = sameGroup.compactMap(\.order).min()
+            }
         } else {
             targetGroupOrder = nil
         }
 
         var affectedTabIDs: Set<UUID> = [tabID]
         var rankByTabID: [UUID: Int] = [:]
-        if normalizedGroup != nil, let orderedGroupTabIDs, Set(orderedGroupTabIDs).count == orderedGroupTabIDs.count {
-            let validOrdered = orderedGroupTabIDs.filter { manager.canPresentComposeTab(workspaceID: workspaceID, tabID: $0) }
-            affectedTabIDs.formUnion(validOrdered)
-            rankByTabID = Dictionary(uniqueKeysWithValues: validOrdered.enumerated().map { ($0.element, $0.offset) })
+        if let normalizedGroup, let orderedGroupTabIDs {
+            guard orderedGroupTabIDs.allSatisfy({ manager.canPresentComposeTab(workspaceID: workspaceID, tabID: $0) }),
+                  let ranks = manualRanks(
+                      tabs: manager.workspaces[index].composeTabs, moving: tabID, into: normalizedGroup, desired: orderedGroupTabIDs
+                  ) else { return false }
+            affectedTabIDs.formUnion(orderedGroupTabIDs)
+            rankByTabID = ranks
         }
 
         let changed = manager.updateComposeTabPresentation(workspaceID: workspaceID, tabIDs: affectedTabIDs) { id, tab in
@@ -291,9 +343,26 @@ enum AgentSidebarTabOrganizationService {
         return true
     }
 
+    /// A name sort can reverse the visible headers and filters may omit others.
+    /// Replace only the visible slots of the workspace's full order.
+    static func reorderedGroups(tabs: [ComposeTabState], visibleOrder: [String]) -> [String]? {
+        let names = Set(visibleOrder)
+        guard !names.isEmpty, names.count == visibleOrder.count else { return nil }
+        let entries: [(group: String, order: Int?)] = tabs.compactMap { tab in
+            tab.sidebarGroup.map { ($0, tab.sidebarGroupOrder) }
+        }
+        var groups = DomainAgentSessionSidebarGroup.orderedGroups(entries)
+        let slots = groups.indices.filter { names.contains(groups[$0]) }
+        guard slots.count == visibleOrder.count else { return nil }
+        for (slot, name) in zip(slots, visibleOrder) {
+            groups[slot] = name
+        }
+        return groups
+    }
+
     @discardableResult
     static func reorderComposeTabSidebarGroups(
-        _ orderedGroupNames: [String],
+        _ visibleOrder: [String],
         workspaceID: UUID,
         promptManager: PromptViewModel
     ) -> Bool {
@@ -301,10 +370,10 @@ enum AgentSidebarTabOrganizationService {
               let workspace = manager.activeWorkspace,
               workspace.id == workspaceID,
               let index = manager.workspaces.firstIndex(where: { $0.id == workspaceID }),
-              !orderedGroupNames.isEmpty
+              let orderedGroupNames = reorderedGroups(tabs: manager.workspaces[index].composeTabs, visibleOrder: visibleOrder)
         else { return false }
 
-        let rankByGroup = Dictionary(uniqueKeysWithValues: orderedGroupNames.enumerated().map { ($0.element, $0.offset) })
+        let rankByGroup = Dictionary(uniqueKeysWithValues: zip(orderedGroupNames, orderedGroupNames.indices))
         let affectedTabIDs = Set(manager.workspaces[index].composeTabs.compactMap { tab -> UUID? in
             guard let group = tab.sidebarGroup, rankByGroup[group] != nil else { return nil }
             return tab.id
@@ -341,11 +410,12 @@ enum AgentSidebarTabOrganizationService {
         let affectedTabIDs = Set(tabs.compactMap { $0.sidebarGroup == oldName ? $0.id : nil })
         guard !affectedTabIDs.isEmpty else { return false }
 
-        let existingTargetOrder = tabs.first(where: { $0.sidebarGroup == newName })?.sidebarGroupOrder
+        let target = tabs.first { $0.sidebarGroup == newName }
         let changed = manager.updateComposeTabPresentation(workspaceID: workspaceID, tabIDs: affectedTabIDs) { _, tab in
             tab.sidebarGroup = newName
-            if let existingTargetOrder {
-                tab.sidebarGroupOrder = existingTargetOrder
+            if let target {
+                tab.sidebarGroupOrder = target.sidebarGroupOrder
+                tab.sidebarGroupItemOrder = nil
             }
         }
         guard !changed.isEmpty else { return true }
@@ -396,12 +466,13 @@ enum AgentSidebarTabOrganizationService {
         else { return false }
 
         let affectedTabIDs = Set(manager.workspaces[index].composeTabs.compactMap { tab -> UUID? in
-            (tab.pinnedOrder != nil || tab.sidebarGroupItemOrder != nil) ? tab.id : nil
+            (tab.pinnedOrder != nil || tab.sidebarGroupOrder != nil || tab.sidebarGroupItemOrder != nil) ? tab.id : nil
         })
         guard !affectedTabIDs.isEmpty else { return true }
 
         let changed = manager.updateComposeTabPresentation(workspaceID: workspaceID, tabIDs: affectedTabIDs) { _, tab in
             tab.pinnedOrder = nil
+            tab.sidebarGroupOrder = nil
             tab.sidebarGroupItemOrder = nil
         }
         guard !changed.isEmpty else { return true }
