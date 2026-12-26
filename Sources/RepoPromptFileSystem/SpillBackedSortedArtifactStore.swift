@@ -867,15 +867,6 @@ package actor SpillBackedSortedArtifactWriter<Format: SpillBackedSortedArtifactF
         abort()
     }
 
-    package func makeIsolatedWriter() throws -> SpillBackedSortedArtifactWriter<Format> {
-        guard !isClosed else { throw format.error(.closed) }
-        return try store.makeWriter(
-            format: format,
-            header: header,
-            resourcePolicy: policy
-        )
-    }
-
     private func flushRun() throws {
         guard !bufferedRecords.isEmpty else { return }
         try store.admit(policy, format: format)

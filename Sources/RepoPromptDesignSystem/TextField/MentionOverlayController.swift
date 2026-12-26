@@ -93,14 +93,6 @@ package final class MentionOverlayController {
         enforceScreenBounds()
     }
 
-    /// Pop the deepest overlay level (go up one folder).
-    package func popLevel() {
-        guard windows.count > 1 else { return }
-        let win = windows.removeLast()
-        win.orderOut(nil)
-        win.parent?.removeChildWindow(win)
-    }
-
     /// Close *all* overlay windows.
     package func hide() {
         for w in windows {

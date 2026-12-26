@@ -490,10 +490,6 @@ package actor CodexProviderQuotaService: ProviderQuotaObserving {
             readCount
         }
 
-        func test_clientStartCount() -> Int {
-            clientStartCount
-        }
-
         func test_hasTransport() -> Bool {
             client != nil
         }

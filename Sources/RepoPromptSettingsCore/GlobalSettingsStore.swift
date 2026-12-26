@@ -390,10 +390,6 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         }
     }
 
-    package func recentSettingsWriteDiagnostics() -> [GlobalSettingsWriteDiagnostic] {
-        settingsWriteDiagnostics
-    }
-
     package func dismissCurrentPersistenceBlockForSession() {
         sessionDismissedPersistenceBlockReason = persistenceBlockReason
     }
@@ -1614,20 +1610,6 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         }
     }
 
-    package func setCodexHookApprovalStrictModeEnabled(
-        _ enabled: Bool,
-        workspaceID: UUID?,
-        commit: Bool = true
-    ) {
-        if let workspaceID,
-           codexHookApprovalStrictModeWorkspaceOverride(workspaceID: workspaceID) != nil
-        {
-            setCodexHookApprovalStrictModeOverride(enabled, for: workspaceID, commit: commit)
-        } else {
-            setGlobalCodexHookApprovalStrictModeEnabled(enabled, commit: commit)
-        }
-    }
-
     package func setCodexHookApprovalStrictModeOverride(
         _ override: Bool?,
         for workspaceID: UUID,
@@ -1807,24 +1789,8 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         scalarPreferences.agentMode?.restrictMCPAgentDiscoveryToRoleLabels ?? false
     }
 
-    package func setRestrictMCPAgentDiscoveryToRoleLabels(_ enabled: Bool, commit: Bool = true) {
-        let oldValue = restrictMCPAgentDiscoveryToRoleLabels()
-        updateAgentModeScalar(commit: commit) { settings in
-            settings.restrictMCPAgentDiscoveryToRoleLabels = enabled
-        }
-        if oldValue != enabled {
-            postAgentModelsSettingsDidChange(scope: .global)
-        }
-    }
-
     package func modelDiffOverrides() -> [String: Bool] {
         scalarPreferences.modelOverrides?.diffOverrides ?? [:]
-    }
-
-    package func setModelDiffOverrides(_ overrides: [String: Bool], commit: Bool = true) {
-        updateModelOverridesScalar(commit: commit) { settings in
-            settings.diffOverrides = overrides
-        }
     }
 
     package func modelStreamOverrides() -> [String: Bool] {

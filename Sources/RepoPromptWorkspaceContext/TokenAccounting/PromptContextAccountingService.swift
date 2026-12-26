@@ -41,20 +41,6 @@ package struct PromptContextAccountingRequest {
         self.rootScope = rootScope
         self.pathLocateProfile = pathLocateProfile
     }
-
-    package func withFileTree(_ fileTree: TokenCalculationFileTreeInput) -> PromptContextAccountingRequest {
-        PromptContextAccountingRequest(
-            selection: selection,
-            promptText: promptText,
-            selectedInstructionsText: selectedInstructionsText,
-            duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop,
-            fileTree: fileTree,
-            codeMapUsage: codeMapUsage,
-            filePathDisplay: filePathDisplay,
-            rootScope: rootScope,
-            pathLocateProfile: pathLocateProfile
-        )
-    }
 }
 
 package struct PromptContextAccountingResult {

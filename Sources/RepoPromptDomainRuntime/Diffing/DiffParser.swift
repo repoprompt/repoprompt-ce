@@ -725,41 +725,6 @@ package enum DiffParserUtils {
         return results
     }
 
-    static func packAsXML(path: String, description: String, content: String) -> String {
-        """
-        <file path="\(path)" action="modify">
-        <change>
-        <description>\(description)</description>
-        <content>
-        ===
-        \(content)
-        ===
-        </content>
-        </change>
-        </file>
-        """
-    }
-
-    static func packAsXML(path: String, description: String, search: String, replacement: String) -> String {
-        """
-        <file path="\(path)" action="modify">
-        <change>
-        <description>\(description)</description>
-        <search>
-        ===
-        \(search)
-        ===
-        </search>
-        <content>
-        ===
-        \(replacement)
-        ===
-        </content>
-        </change>
-        </file>
-        """
-    }
-
     private static let ENABLE_CHANGE_PARSING_LOGS = false // Control logging output
 
     static func parseChanges(
@@ -983,66 +948,6 @@ package enum DiffParserUtils {
 
     // LEGACY: Old version that detected pre-encoded indentation markers
     // Kept for reference but no longer used
-    private static func splitContentToLinesLegacy(_ content: String, _ usesSpaces: Bool) -> [String] {
-        let indentationPattern = "(<(s|t)(\\d+)>)(\\s*)(.*?)(?=(?:<s\\d+>|<t\\d+>)|$)"
-        let indentationRegex = try! NSRegularExpression(pattern: indentationPattern, options: [.dotMatchesLineSeparators])
-
-        let fullRange = NSRange(content.startIndex..., in: content)
-        let hasIndentationEncoding = indentationRegex.firstMatch(in: content, options: [], range: fullRange) != nil
-
-        if !hasIndentationEncoding {
-            let (lines, _) = String.splitContentPreservingLineEndings(content)
-            let decodedLines = lines.map { $0.decodingHTMLEntities() }
-
-            return decodedLines.map { line in
-                if !usesSpaces {
-                    String.encodeIndentationAsTabs(line)
-                } else {
-                    String.encodeIndentationAsSpaces(line)
-                }
-            }
-        }
-
-        // Branch ② – already-encoded lines (existing <s#>/<t#> markers)
-        var lines: [String] = []
-
-        let nsContent = content as NSString
-        let matches = indentationRegex.matches(in: content, options: [], range: NSRange(location: 0, length: nsContent.length))
-
-        for match in matches {
-            guard match.numberOfRanges == 6 else { continue }
-
-            let fullTag = nsContent.substring(with: match.range(at: 1))
-            let indentTypeChar = usesSpaces ? "s" : "t"
-            let indentLevelStr = nsContent.substring(with: match.range(at: 3))
-            let extraWhitespace = nsContent.substring(with: match.range(at: 4))
-            let lineContent = nsContent.substring(with: match.range(at: 5))
-
-            var indentLevel = (Int(indentLevelStr) ?? 0)
-            if indentLevel != 0 && indentTypeChar != "s" {
-                indentLevel /= 4
-            }
-
-            let newIndentLevel = extraWhitespace.isEmpty
-                ? indentLevel
-                : (indentTypeChar == "s" ? indentLevel + 4 : indentLevel + 1)
-            let newTag = "<\(indentTypeChar)\(newIndentLevel)>"
-
-            if lineContent.isEmpty {
-                lines.append(fullTag)
-            } else {
-                let contentLines = lineContent.components(separatedBy: .newlines)
-                for (index, line) in contentLines.enumerated() {
-                    let trimmedLine = line.trimmingCharacters(in: .whitespaces)
-                    if index == 0 || !trimmedLine.isEmpty {
-                        lines.append(newTag + trimmedLine)
-                    }
-                }
-            }
-        }
-
-        return lines
-    }
 
     static func removeThinkTag(from input: String) -> String {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1456,17 +1361,6 @@ package struct ParsedFile: Identifiable, Equatable {
 
     package static func == (lhs: ParsedFile, rhs: ParsedFile) -> Bool {
         lhs.id == rhs.id
-    }
-
-    func printLightDetails() {
-        print("Parsed File:")
-        print("  ID: \(id)")
-        print("  File Name: \(fileName)")
-        print("  Can Be Loaded: \(canBeLoaded)")
-        print("  Action: \(action.rawValue)")
-        print("  Line Ending: \(lineEnding)")
-        print("  Changes count: \(changes.count)")
-        print("")
     }
 
     func printDetails() {

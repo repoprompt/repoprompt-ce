@@ -71,18 +71,6 @@ package actor CursorACPModelPollingService {
         return await registrySnapshotAfterWarmingStore()
     }
 
-    #if DEBUG
-        package func test_refreshNowInFlightJoinEvents() -> AsyncStream<Void> {
-            let id = UUID()
-            let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            testRefreshNowInFlightJoinObservers[id] = continuation
-            continuation.onTermination = { [weak self] _ in
-                Task { await self?.removeTestRefreshNowInFlightJoinObserver(id) }
-            }
-            return stream
-        }
-    #endif
-
     package func discoverOnce(workspacePath: String?) async throws -> Snapshot? {
         guard !isShutdown else { return nil }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
@@ -199,9 +187,6 @@ package actor CursorACPModelPollingService {
             }
         }
 
-        private func removeTestRefreshNowInFlightJoinObserver(_ id: UUID) {
-            testRefreshNowInFlightJoinObservers.removeValue(forKey: id)
-        }
     #endif
 
     private func performRefresh() async -> RefreshResult {

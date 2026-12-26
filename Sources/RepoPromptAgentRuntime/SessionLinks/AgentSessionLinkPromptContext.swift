@@ -1772,10 +1772,6 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         states[observerSessionID]?.pending.count ?? 0
     }
 
-    package func test_epochToken(observerSessionID: UUID) -> AgentSessionLinkPromptEpochToken? {
-        states[observerSessionID]?.epochToken
-    }
-
     package func test_hasState(observerSessionID: UUID) -> Bool {
         states[observerSessionID] != nil
     }

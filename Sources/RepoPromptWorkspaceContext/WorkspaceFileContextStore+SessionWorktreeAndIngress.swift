@@ -774,23 +774,6 @@ extension WorkspaceFileContextStore {
     }
 
     #if DEBUG
-        func replayPublisherFileSystemDeltasForCodemapIndependenceTesting(
-            rootID: UUID,
-            deltas: [FileSystemDelta],
-            servicePublicationSequence: UInt64
-        ) async throws {
-            let state = try state(for: rootID)
-            let preparedDeltas = prepareObservedFileSystemDeltas(deltas, root: state.root)
-            await applyPreparedIndexDeltas(
-                rootID: rootID,
-                deltas: preparedDeltas,
-                expectedLifetimeID: state.lifetimeID,
-                watcherAcceptedWatermark: nil,
-                servicePublicationSequence: servicePublicationSequence,
-                publicationCorrelation: nil,
-                diagnosticRootToken: state.service.diagnosticRootToken
-            )
-        }
 
         /// Exercise canonical mutation/publication without disk probes or watcher
         /// scheduling in the measured interval. This actor-isolated scope never suspends.
@@ -831,10 +814,6 @@ extension WorkspaceFileContextStore {
             await state.service.publishFileSystemDeltas(deltas, source: .syntheticMutation)
         }
 
-        func publisherIngressCountForTesting(rootID: UUID) -> Int {
-            publisherIngressCoordinator.pendingPublisherIngressCount(rootIDs: [rootID])
-        }
-
         func rootWatcherIsActiveForTesting(rootID: UUID) async throws -> Bool {
             let state = try state(for: rootID)
             return await state.service.isWatchingForChangesForTesting()
@@ -847,14 +826,6 @@ extension WorkspaceFileContextStore {
         ) async throws -> FileSystemWatcherIngressMailbox.Watermark? {
             let state = try state(for: rootID)
             return await state.service.acceptWatcherPayloadForTesting(events, scheduleDrain: scheduleDrain)
-        }
-
-        func appliedIngressSnapshotForTesting(rootID: UUID) -> WorkspaceFileSystemIngressCoordinator.AppliedSnapshot {
-            publisherIngressCoordinator.appliedSnapshot(rootID: rootID)
-        }
-
-        func acceptedWatcherWatermarkForTesting(rootID: UUID) throws -> FileSystemWatcherIngressMailbox.Watermark {
-            try state(for: rootID).service.captureAcceptedWatcherWatermark()
         }
 
         func publisherIngressDebugSnapshotForTesting(
@@ -1063,36 +1034,10 @@ extension WorkspaceFileContextStore {
             applyAppliedIndexEventToRootCatalogShard(event)
         }
 
-        func recordRootCatalogShardFallbackForTesting(
-            rootID: UUID,
-            lifetimeID: UUID,
-            reason: RootCatalogShardFallbackReason
-        ) {
-            recordRootCatalogShardFallback(
-                rootID: rootID,
-                lifetimeID: lifetimeID,
-                reason: reason
-            )
-        }
-
         func advanceRootCatalogTopologyGenerationForTesting(rootID: UUID) {
             catalogGenerationsByRootID[rootID, default: 0] &+= 1
         }
 
-        func replayPublisherFileSystemPublicationForTesting(
-            rootID: UUID,
-            expectedLifetimeID: UUID,
-            deltas: [FileSystemDelta],
-            requiresFullResync: Bool = false
-        ) async {
-            guard let root = rootStatesByID[rootID]?.root else { return }
-            await handleObservedFileSystemDeltas(
-                deltas,
-                root: root,
-                expectedLifetimeID: expectedLifetimeID,
-                requiresFullResync: requiresFullResync
-            )
-        }
     #endif
 
     func handleObservedPublisherFileSystemPublication(

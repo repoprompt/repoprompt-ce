@@ -363,16 +363,6 @@ public enum RegexToolkit {
         }
     }
 
-    /// Simple validation to check if a regex pattern can be compiled
-    public static func isValidPattern(_ pattern: String) -> Bool {
-        do {
-            _ = try NSRegularExpression(pattern: pattern, options: [])
-            return true
-        } catch {
-            return false
-        }
-    }
-
     /// Detects if pattern uses PCRE-only features unsupported by Swift Regex
     public static func usesPCREOnlyFeatures(_ pattern: String) -> Bool {
         let pcreTokens = [

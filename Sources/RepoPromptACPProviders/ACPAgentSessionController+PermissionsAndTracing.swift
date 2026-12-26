@@ -88,10 +88,6 @@ extension ACPAgentSessionController {
         return trimmed
     }
 
-    func effectiveModelString() -> String? {
-        normalizedModelString(discoveredSessionModels?.preferredModelRaw ?? runRequest.modelString)
-    }
-
     func normalizedWorkspacePath(_ value: String?) -> String? {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let trimmed, !trimmed.isEmpty else { return nil }
@@ -596,29 +592,6 @@ extension ACPAgentSessionController {
                 kind: "launch.configuration",
                 payload: launchConfigurationTracePayload(launchConfiguration),
                 providerID: providerID,
-                controllerState: State.idle.rawValue,
-                hasActivePromptTurn: false,
-                suppressSessionLoadReplayUpdates: false,
-                sessionID: nil
-            )
-        }
-
-        package static func debugLaunchConfigurationTracePayloadForTesting(
-            _ launchConfiguration: ACPLaunchConfiguration
-        ) -> [String: Any] {
-            launchConfigurationTracePayload(launchConfiguration)
-        }
-
-        package static func debugSanitizedRawCapturePayloadForTesting(_ payload: [String: Any]) -> [String: Any] {
-            sanitizeRawCaptureDictionary(payload)
-        }
-
-        package static func debugWriteRawACPEventForTesting(to url: URL, payload: [String: Any]) {
-            writeRawACPEvent(
-                to: url,
-                kind: "test",
-                payload: payload,
-                providerID: .cursor,
                 controllerState: State.idle.rawValue,
                 hasActivePromptTurn: false,
                 suppressSessionLoadReplayUpdates: false,

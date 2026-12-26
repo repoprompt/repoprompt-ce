@@ -89,25 +89,6 @@ package enum DiffApplicator {
         return result
     }
 
-    private static func applyEditOperations(_ operations: [EditOperation], to content: [String]) -> [String] {
-        var result: [String] = []
-        var contentIndex = 0
-
-        for operation in operations {
-            switch operation {
-            case let .keep(line):
-                result.append(line)
-                contentIndex += 1
-            case let .insert(line):
-                result.append(line)
-            case .delete:
-                contentIndex += 1
-            }
-        }
-
-        return result
-    }
-
     package static func myersDiff(a: [String], b: [String]) throws -> [EditOperation] {
         let n = a.count
         let m = b.count

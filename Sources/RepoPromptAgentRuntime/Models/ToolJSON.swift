@@ -149,25 +149,6 @@ package enum ToolJSON {
         return false
     }
 
-    package static func displayArgsJSON(from argsJSON: String?) -> String? {
-        guard let data = data(from: argsJSON),
-              let obj = try? JSONSerialization.jsonObject(with: data)
-        else { return nil }
-
-        if var dict = obj as? [String: Any] {
-            dict.removeValue(forKey: "_windowID")
-            dict.removeValue(forKey: "_rawJSON")
-            dict.removeValue(forKey: "_tabID")
-            guard !dict.isEmpty else { return nil }
-            guard let pretty = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]),
-                  let prettyString = String(data: pretty, encoding: .utf8)
-            else { return argsJSON }
-            return prettyString
-        }
-
-        return prettyPrinted(String(data: data, encoding: .utf8) ?? "")
-    }
-
     private static func preferredStructuredValue(in value: Any, depth: Int = 0) -> Any? {
         guard depth < 4 else { return nil }
 

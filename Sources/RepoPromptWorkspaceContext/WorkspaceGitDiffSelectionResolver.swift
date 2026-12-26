@@ -28,25 +28,6 @@ package enum WorkspaceGitDiffSelectionResolver {
         return candidates
     }
 
-    static func selectedGitDiffPaths(
-        for selection: StoredSelection,
-        store: WorkspaceFileContextStore,
-        rootScope: WorkspaceLookupRootScope,
-        folderPolicy: SelectedGitDiffFolderPolicy,
-        profile: PathLocateProfile,
-        allowFilesystemFallback: Bool
-    ) async -> [String] {
-        await resolveSelectedGitDiffPaths(
-            for: selection,
-            store: store,
-            rootScope: rootScope,
-            folderPolicy: folderPolicy,
-            profile: profile,
-            allowFilesystemFallback: allowFilesystemFallback,
-            excluding: []
-        ).paths
-    }
-
     package static func resolveSelectedGitDiffPaths(
         for selection: StoredSelection,
         store: WorkspaceFileContextStore,

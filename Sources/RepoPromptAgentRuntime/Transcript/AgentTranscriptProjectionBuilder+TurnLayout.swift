@@ -150,51 +150,6 @@ extension AgentTranscriptProjectionBuilder {
         }?.id
     }
 
-    static func preferredDetailedToolTailLimit(for turn: AgentTranscriptTurn) -> Int {
-        isEligibleForDetailedTailBoost(in: turn)
-            ? boostedDetailedToolActivityThreshold
-            : fullTurnDetailedActivityThreshold
-    }
-
-    static func isEligibleForDetailedTailBoost(in turn: AgentTranscriptTurn) -> Bool {
-        var previousSpanExceededBaseThreshold = false
-        for span in turn.responseSpans {
-            let orderedActivities = activitiesInRenderOrder(span.activities)
-            var seenStandaloneToolBlockCount = 0
-            var hasOpenStandaloneToolBlock = false
-            var openToolExecutionID: String?
-            for activity in orderedActivities {
-                guard !isSuppressedActivity(activity) else { continue }
-                switch classify(activity: activity, in: turn) {
-                case .standaloneTool:
-                    let executionID = activity.toolExecution?.stableExecutionID
-                    let startsNewBlock = !hasOpenStandaloneToolBlock || openToolExecutionID != executionID
-                    guard startsNewBlock else { continue }
-                    hasOpenStandaloneToolBlock = true
-                    openToolExecutionID = executionID
-                    if isDetailedTailBoostTool(activity: activity) {
-                        return !previousSpanExceededBaseThreshold
-                            && seenStandaloneToolBlockCount <= fullTurnDetailedActivityThreshold
-                    }
-                    seenStandaloneToolBlockCount += 1
-                case .conclusion, .standaloneAssistant, .standaloneNote:
-                    hasOpenStandaloneToolBlock = false
-                    openToolExecutionID = nil
-                }
-            }
-            if seenStandaloneToolBlockCount > fullTurnDetailedActivityThreshold {
-                previousSpanExceededBaseThreshold = true
-            }
-        }
-        return false
-    }
-
-    static func isDetailedTailBoostTool(activity: AgentTranscriptActivity) -> Bool {
-        guard activity.itemKind == .toolCall || activity.itemKind == .toolResult else { return false }
-        let toolName = AgentTranscriptToolNormalizer.normalizedToolName(activity.toolExecution?.toolName) ?? ""
-        return detailedToolTailBoostToolNames.contains(toolName)
-    }
-
     static func standaloneToolBlockCount(for turn: AgentTranscriptTurn) -> Int {
         var emittedConclusionActivityIDs = Set<UUID>()
         return turn.responseSpans.reduce(into: 0) { partial, span in
@@ -717,16 +672,6 @@ extension AgentTranscriptProjectionBuilder {
             for: leafDescriptors,
             detailedToolTailLimit: detailedToolTailLimit
         ).visibleBlockCount
-    }
-
-    static func collapsedVisibleRowCount(
-        for leafDescriptors: [CollapsibleLeafDescriptor],
-        detailedToolTailLimit: Int
-    ) -> Int {
-        collapsedPresentationMetrics(
-            for: leafDescriptors,
-            detailedToolTailLimit: detailedToolTailLimit
-        ).visibleRowCount
     }
 
     struct CollapsedPresentationMetrics {

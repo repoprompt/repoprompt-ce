@@ -30,16 +30,6 @@ package struct WorkspaceRootByteExactPathKey: Hashable, Comparable {
         }
         return Self(String(decoding: bytes[..<slash], as: UTF8.self))
     }
-
-    package func isSameOrDescendant(of ancestor: Self) -> Bool {
-        if ancestor.bytes.isEmpty {
-            return true
-        }
-        if bytes == ancestor.bytes {
-            return true
-        }
-        return bytes.starts(with: ancestor.bytes + [UInt8(ascii: "/")])
-    }
 }
 
 package struct WorkspaceRootByteExactPathSet: Equatable {

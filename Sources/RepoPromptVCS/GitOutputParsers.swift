@@ -405,22 +405,6 @@ package enum GitOutputParsers {
         return message.contains("unknown option") || message.contains("pathspec-from-file")
     }
 
-    package static func parseBranchOutput(_ output: String) -> [VCSBranch] {
-        output
-            .split(separator: "\n")
-            .compactMap { line in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.isEmpty else { return nil }
-
-                let isCurrent = trimmed.hasPrefix("*")
-                let name = isCurrent ?
-                    String(trimmed.dropFirst(2)) :
-                    String(trimmed)
-
-                return VCSBranch(name: name, isCurrent: isCurrent, lastCommitDate: nil)
-            }
-    }
-
     package static func parseBranchOutputWithDates(_ output: String) -> [VCSBranch] {
         output
             .split(separator: "\n")

@@ -186,11 +186,6 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             .appendingPathComponent(killSignalsDirectoryName, isDirectory: true)
     }
 
-    public func networkConfigURL(fileManager: FileManager = .default) -> URL {
-        configDirectoryURL(fileManager: fileManager)
-            .appendingPathComponent(networkConfigFileName, isDirectory: false)
-    }
-
     public func routingStateURL(fileManager: FileManager = .default) -> URL {
         configDirectoryURL(fileManager: fileManager)
             .appendingPathComponent(routingStateFileName, isDirectory: false)

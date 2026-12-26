@@ -140,10 +140,6 @@ package actor AgentContextFileSizeEstimator {
         }
     }
 
-    package func readPermitStateCountForTesting() -> Int {
-        activeReadPermitIDs.count + queuedReadPermits.count
-    }
-
     package func pruneCaches(retainingRootIDs: Set<UUID>) {
         cache = cache.filter { retainingRootIDs.contains($0.key.rootID) }
         currentGenerationByRootID = currentGenerationByRootID.filter { retainingRootIDs.contains($0.key) }

@@ -1117,18 +1117,6 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         return Self.preservationBlockReason(for: header)
     }
 
-    package static func shouldPreserveWithoutLoading(
-        schemaVersion: Int,
-        schemaLineage: String?,
-        supportedVersion: Int = GlobalSettingsDocument.currentSchemaVersion
-    ) -> Bool {
-        preservationBlockReason(
-            schemaVersion: schemaVersion,
-            schemaLineage: schemaLineage,
-            supportedVersion: supportedVersion
-        ) != nil
-    }
-
     package static func preservationBlockReason(
         schemaVersion: Int,
         schemaLineage: String?,

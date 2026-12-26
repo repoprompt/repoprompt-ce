@@ -180,33 +180,6 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         startupFailureTransportSnapshot
     }
 
-    package func supportsFormElicitation() -> Bool {
-        clientCapabilities?.elicitation?.form != nil
-    }
-
-    package func requestFormElicitation(
-        message: String,
-        requestedSchema: Elicitation.RequestSchema
-    ) async throws -> CreateElicitation.Result {
-        guard supportsFormElicitation(), !isClosing else {
-            throw MCPError.invalidRequest("Client did not negotiate form elicitation")
-        }
-        return try await server.requestElicitation(
-            message: message,
-            requestedSchema: requestedSchema,
-            mode: .form
-        )
-    }
-
-    package func cancelFormElicitation() async {
-        guard !isClosing else { return }
-        await parentManager.terminateConnection(
-            connectionID,
-            reason: .runCancelled,
-            message: "The pending elicitation was cancelled."
-        )
-    }
-
     private func recordClientCapabilities(_ capabilities: MCP.Client.Capabilities) {
         clientCapabilities = capabilities
     }

@@ -369,9 +369,6 @@ package actor AgentContextFileBrowseService {
             treeIndexesByRootID.count
         }
 
-        func cachedFolderDescendantCountForTesting(rootID: UUID) -> Int {
-            treeIndexesByRootID[rootID]?.descendantsByFolderID.count ?? 0
-        }
     #endif
 
     package func roots(lookupContext: WorkspaceLookupContext) async -> AgentContextFileBrowseRootsResult {

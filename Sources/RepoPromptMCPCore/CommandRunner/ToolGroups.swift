@@ -168,18 +168,4 @@ public struct ToolGroupCatalog: Sendable {
             mapping[group]?.contains(toolName) ?? false
         }
     }
-
-    /// Check if a tool belongs to any of the specified groups.
-    /// - Parameters:
-    ///   - toolName: The name of the tool
-    ///   - groups: The groups to check
-    /// - Returns: True if the tool is in any of the specified groups
-    public static func isInGroups(_ toolName: String, groups: [ToolGroup]) -> Bool {
-        for group in groups {
-            if mapping[group]?.contains(toolName) == true {
-                return true
-            }
-        }
-        return false
-    }
 }
