@@ -1788,7 +1788,7 @@ final class DirectHeadlessOracleGroupTests: XCTestCase {
             ["oracle_turn_id": .string(UUID().uuidString)]
         ]
         for extra in extras {
-            var args = ["op": .string("read"), "chat_id": .string(chatID)]
+            var args: [String: Value] = ["op": .string("read"), "chat_id": .string(chatID)]
             args.merge(extra) { _, new in new }
             let response = try await callOracleChatLog(args, on: prepared)
             XCTAssertEqual(response, baseline, "\(extra)")
