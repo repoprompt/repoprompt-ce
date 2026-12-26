@@ -407,21 +407,6 @@ extension PromptViewModel {
         return manager.activeWorkspaceID == workspaceID
     }
 
-    /// A visible editor's preparation boundary, not a callback installed into execution. Once
-    /// this returns, the host independently captures canonical input for its original command.
-    @MainActor
-    func publishPendingComposeInput(workspaceID: UUID, tabID: UUID) async throws {
-        try Task.checkCancellation()
-        guard let manager = workspaceManager, activeComposeTabID == tabID,
-              flushActiveComposeTabBeforeWorkspaceMutation(workspaceID: workspaceID)
-        else { throw PromptError.composeInputContextChanged }
-        _ = try await manager.publishCanonicalComposeInput(workspaceID: workspaceID, tabID: tabID)
-        try Task.checkCancellation()
-        guard workspaceManager === manager, manager.activeWorkspaceID == workspaceID,
-              activeComposeTabID == tabID
-        else { throw PromptError.composeInputContextChanged }
-    }
-
     @MainActor
     func withComposeTabSwitching<T>(
         targetTabID: UUID? = nil,
@@ -521,12 +506,6 @@ extension PromptViewModel {
               manager.workspaces[index].composeTabs.contains(where: { $0.id == newTab.id })
         else { return .failed }
         return .created(newTab)
-    }
-
-    @discardableResult
-    @MainActor
-    func createDuplicateComposeTab(named name: String? = nil) async -> ForegroundComposeTabCreationResult {
-        await createComposeTab(strategy: .duplicateCurrent, name: name)
     }
 
     @discardableResult
@@ -1372,21 +1351,6 @@ extension PromptViewModel {
         }
     }
 
-    @MainActor
-    func closeTabsToLeft(of id: UUID) async {
-        guard
-            let manager = workspaceManager,
-            let workspace = manager.activeWorkspace,
-            let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id })
-        else { return }
-
-        let tabs = manager.workspaces[index].composeTabs
-        guard let targetIndex = tabs.firstIndex(where: { $0.id == id }), targetIndex > 0 else { return }
-
-        let idsToClose = Set(tabs[..<targetIndex].map(\.id))
-        await removeComposeTabs(withIDs: idsToClose, preferredActiveID: id)
-    }
-
     enum UnavailableTabRemovalOutcome: Equatable {
         case refused
         case removed
@@ -1455,20 +1419,5 @@ extension PromptViewModel {
         )
         guard report.didMutateProjection else { return .refused }
         return report.cleanupIssues.isEmpty ? .removed : .workspaceSaveUnconfirmed
-    }
-
-    @MainActor
-    func closeTabsToRight(of id: UUID) async {
-        guard
-            let manager = workspaceManager,
-            let workspace = manager.activeWorkspace,
-            let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id })
-        else { return }
-
-        let tabs = manager.workspaces[index].composeTabs
-        guard let targetIndex = tabs.firstIndex(where: { $0.id == id }), targetIndex < tabs.count - 1 else { return }
-
-        let idsToClose = Set(tabs[(targetIndex + 1)...].map(\.id))
-        await removeComposeTabs(withIDs: idsToClose, preferredActiveID: id)
     }
 }

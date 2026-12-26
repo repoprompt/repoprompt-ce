@@ -341,16 +341,6 @@ struct ClaudeAgentToolPreferences {
         defaults.set(delivery == .userMessageXMLWithEmptySystemPrompt, forKey: nullBuiltInSystemPromptEnabledKey)
     }
 
-    /// Compatibility helper for tests and existing defaults. Prefer `agentModePromptDelivery()`
-    /// for new Agent Mode code.
-    static func nullBuiltInSystemPromptEnabled(defaults: UserDefaults = .standard) -> Bool {
-        agentModePromptDelivery(defaults: defaults) == .userMessageXMLWithEmptySystemPrompt
-    }
-
-    static func setNullBuiltInSystemPromptEnabled(_ isEnabled: Bool, defaults: UserDefaults = .standard) {
-        setAgentModePromptDelivery(isEnabled ? .userMessageXMLWithEmptySystemPrompt : .userMessageXML, defaults: defaults)
-    }
-
     // MARK: - Effort Level
 
     static func effortLevel(defaults: UserDefaults = .standard) -> ClaudeCodeEffortLevel {
@@ -424,16 +414,6 @@ struct ClaudeAgentToolPreferences {
         stored[key] = level.rawValue
         defaults.set(stored, forKey: effortLevelsByModelSlugKey)
         setEffortLevel(level, defaults: defaults)
-    }
-
-    static func effortLevelsByModelSlug(
-        defaults: UserDefaults = .standard
-    ) -> [String: ClaudeCodeEffortLevel] {
-        rawEffortLevelsByModelSlug(defaults: defaults).reduce(into: [:]) { result, entry in
-            if let effort = ClaudeCodeEffortLevel.parse(entry.value) {
-                result[entry.key] = effort
-            }
-        }
     }
 
     private static func rawEffortLevelsByModelSlug(defaults: UserDefaults) -> [String: String] {

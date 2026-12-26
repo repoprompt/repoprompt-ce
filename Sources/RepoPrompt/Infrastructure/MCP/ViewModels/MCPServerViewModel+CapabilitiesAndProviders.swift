@@ -42,69 +42,6 @@ extension MCPServerViewModel {
             requestMetadataOverrideForTesting = metadata
         }
 
-        func setAgentRunDispatchOverrideForTesting(
-            _ override: AgentExternalMCPRunStarter.DispatchInstruction?
-        ) {
-            agentRunDispatchOverrideForTesting = override
-        }
-
-        func setBeforeAgentRunWaiterWakeForTesting(
-            _ hook: (@MainActor @Sendable (UUID, UUID) async -> Void)?
-        ) {
-            toolExecutionRuntime.beforeAgentRunWaiterWakeForTesting = hook
-        }
-
-        /// Explicit DEBUG-only local compatibility entry; never used by network adapters.
-        private func trustedLocalInvocationForTesting(toolName: String) async -> ToolInvocationContext {
-            let metadata: MCPRequestMetadata
-            if let override = requestMetadataOverrideForTesting {
-                metadata = override
-            } else if let invocation = MCPInvocationContextBridge.current {
-                metadata = invocation.metadata
-            } else {
-                // Test fixtures intentionally establish legacy routing scopes. Capture their
-                // evidence here, then label it local explicitly rather than trusting nil ingress.
-                let connectionID = ServerNetworkManager.currentConnectionID
-                let tabHint = ServerNetworkManager.currentTabContextHint
-                let explicitHint = ServerNetworkManager.currentExplicitWindowRoutingHint
-                let clientName = await ServerNetworkManager.shared.currentClientIdentifier()
-                let selectedWindowID = await ServerNetworkManager.shared.currentConnectionWindowID()
-                let purpose: MCPRunPurpose? = if let connectionID {
-                    await ServerNetworkManager.shared.runPurpose(for: connectionID)
-                } else { nil }
-                metadata = MCPRequestMetadata(
-                    connectionID: connectionID, clientName: clientName, windowID: selectedWindowID,
-                    runPurpose: purpose, tabContextHint: tabHint, explicitWindowRoutingHint: explicitHint
-                )
-            }
-            return ToolInvocationContext.trustedLocal(toolName: toolName, metadata: metadata)
-        }
-
-        func executeAgentRunForTesting(args: [String: Value]) async throws -> Value {
-            let context = await trustedLocalInvocationForTesting(toolName: MCPWindowToolName.agentRun)
-            return try await MCPInvocationContextBridge.withInvocation(context) {
-                try await agentRunToolService(route: routeResources).execute(args: args)
-            }
-        }
-
-        func executeAskOracleForTesting(args: [String: Value]) async throws -> Value {
-            let context = await trustedLocalInvocationForTesting(toolName: MCPWindowToolName.askOracle)
-            return try await MCPInvocationContextBridge.withInvocation(context) {
-                try await oracleToolService(route: routeResources, invocation: context).executeAskOracle(args: args, invocationContext: context)
-            }
-        }
-
-        func resolveAgentSessionLifecycleMutationTargetForTesting(
-            connectionID: UUID?
-        ) async throws -> AgentSessionLifecycleAuthority.MutationTarget {
-            try await resolveAgentSessionLifecycleMutationTarget(
-                route: routeResources,
-                args: [:],
-                connectionID: connectionID,
-                intent: .setStatus
-            )
-        }
-
         func setOracleReviewPackagingTraceObserverForTesting(
             _ observer: OracleReviewPackagingTraceContext.Observer?
         ) {
@@ -115,20 +52,6 @@ extension MCPServerViewModel {
             _ override: OracleViewModel.OraclePostPackagingTransportOverride?
         ) {
             oracleVM.setOraclePostPackagingTransportOverrideForTesting(override)
-        }
-
-        func setContextBuilderFollowUpOverrideForTesting(
-            _ override: MCPAppPhysicalCapabilityAdapters.RunMCPPlanOrQuestion?
-        ) {
-            contextBuilderFollowUpOverrideForTesting = override
-        }
-
-        func setContextBuilderFinalReviewAuthorizationHooksForTesting(
-            before: MCPAppPhysicalCapabilityAdapters.BeforeContextBuilderFinalReviewAuthorization?,
-            after: MCPAppPhysicalCapabilityAdapters.DidFinalizeContextBuilderReview?
-        ) {
-            contextBuilderBeforeFinalReviewAuthorizationForTesting = before
-            contextBuilderDidFinalizeReviewForTesting = after
         }
 
         func setContextBuilderSelectionReplyObserverForTesting(
@@ -510,18 +433,6 @@ extension MCPServerViewModel {
             return unavailable(error.localizedDescription, sourceRunID)
         }
     }
-
-    #if DEBUG
-        func testCaptureAgentRunOracleReviewSource(
-            snapshot: AgentRunOracleReviewLaunchSnapshot,
-            targetWindow: WindowState
-        ) async -> AgentRunOracleReviewSource {
-            await captureAgentRunOracleReviewSource(
-                snapshot: snapshot,
-                targetWindow: targetWindow
-            )
-        }
-    #endif
 
     private func agentExploreToolService(route routeResources: MCPHostRouteResources) -> AgentExploreMCPToolService {
         var toolService = AgentExploreMCPToolService(

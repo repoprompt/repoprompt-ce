@@ -666,17 +666,6 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
         }
     }
 
-    private func gitCaption(_ inclusion: GitInclusion) -> String {
-        switch inclusion {
-        case .none:
-            "Do not include git diff context"
-        case .selected:
-            "Include selected git diff context"
-        case .complete:
-            "Include the complete git diff"
-        }
-    }
-
     private func gitIcon(_ inclusion: GitInclusion) -> String {
         switch inclusion {
         case .none:

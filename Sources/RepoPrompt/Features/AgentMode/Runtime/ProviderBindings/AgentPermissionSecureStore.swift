@@ -1281,18 +1281,6 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
         keychainFailureKind(for: error, fallback: .keychainReadFailed)
     }
 
-    private func isAccessDeniedFailure(_ error: Error) -> Bool {
-        guard let keychainError = error as? KeychainService.KeychainError else {
-            return false
-        }
-        switch keychainError {
-        case .interactionNotAllowed, .authenticationFailed, .userInteractionCancelled:
-            return true
-        default:
-            return false
-        }
-    }
-
     private func keychainFailureKind(
         for error: Error,
         fallback: AgentPermissionStorageDiagnostic.Kind

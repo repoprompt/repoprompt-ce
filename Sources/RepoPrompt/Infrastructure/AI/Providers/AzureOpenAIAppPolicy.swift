@@ -21,16 +21,6 @@ extension AzureOpenAIConfiguration {
         }
         return .chatCompletions
     }
-
-    static func inferredSupportsStreaming(for modelID: String, baseModelID: String? = nil) -> Bool {
-        if let baseModelID, let equivalent = AIModel.fromModelName(baseModelID) {
-            return equivalent.canStream
-        }
-        if let equivalent = AIModel.fromModelName(modelID) {
-            return equivalent.canStream
-        }
-        return !modelID.lowercased().contains("no-stream")
-    }
 }
 
 extension AzureOpenAIProvider {
@@ -132,10 +122,6 @@ extension AzureOpenAIProvider {
             guard let model = matchedModel(for: descriptor) else { return false }
             return openAIModels.contains(model)
         }
-    }
-
-    static func defaultDeploymentID(for descriptors: [AzureOpenAIConfiguration.ModelDescriptor]) -> String? {
-        descriptors.sorted { $0.displayName.lowercased() < $1.displayName.lowercased() }.first?.id
     }
 
     static func preferredDeploymentID(from descriptors: [AzureOpenAIConfiguration.ModelDescriptor]) -> String? {

@@ -1011,12 +1011,6 @@ extension WorkspaceManagerViewModel {
             workspaceSwitchReadinessDidInvalidateHandlerForTesting = handler
         }
 
-        func setWorkspaceHydrationGenerationDidAdvanceHandlerForTesting(
-            _ handler: (@MainActor () -> Void)?
-        ) {
-            workspaceHydrationGenerationDidAdvanceHandlerForTesting = handler
-        }
-
         /// Fires after `activeWorkspaceID` is published and before root hydration is spawned,
         /// which is the only point where the workspace is "current" while its root catalog is
         /// still empty. Awaitable so a test can hold that window open.

@@ -682,28 +682,6 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    static func test_popPendingContextForBinding(
-        from store: inout MCPRunRouteBindings.PendingRunScopedContextStore,
-        clientName: String,
-        windowID: Int,
-        runHint: UUID?
-    ) -> (context: MCPTabContextSnapshot?, remaining: Int, usedRunHint: Bool) {
-        popPendingContextForBinding(
-            from: &store,
-            clientName: clientName,
-            windowID: windowID,
-            runHint: runHint
-        )
-    }
-
-    static func test_resolveFileToolLookupRootScope(
-        purpose: MCPRunPurpose,
-        resolvedContext: MCPResolvedTabContextSnapshot?
-    ) -> WorkspaceLookupRootScope {
-        resolveFileToolLookupRootScope(purpose: purpose, resolvedContext: resolvedContext)
-    }
-
-    @MainActor
     func cleanupRunIDMapping(
         route routeResources: MCPHostRouteResources,
         runID: UUID,

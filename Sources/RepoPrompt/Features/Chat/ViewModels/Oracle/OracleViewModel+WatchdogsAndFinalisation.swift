@@ -450,30 +450,6 @@ extension OracleViewModel {
         return message.content
     }
 
-    nonisolated func waitUntilMessageFinalised(_ id: UUID) async throws {
-        let messageState = await MainActor.run { () -> Bool? in
-            guard let sessionID = self.sessionIDByMessageId[id],
-                  let messages = self.messageStore[sessionID],
-                  let message = messages.first(where: { $0.id == id })
-            else {
-                return nil
-            }
-            return message.isFinalized
-        }
-        if messageState == nil {
-            return
-        }
-        if messageState == true {
-            return
-        }
-        let hubCompleted = await finalisationHub.isCompleted(id)
-        if hubCompleted {
-            return
-        }
-
-        try await waitForOracleTurnFinalization(id)
-    }
-
     nonisolated func waitForOracleTurnFinalization(_ id: UUID) async throws {
         let waiterID = UUID()
         await withTaskCancellationHandler {

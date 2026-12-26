@@ -272,12 +272,6 @@ import RepoPromptWorkspaceCore
             lock.unlock()
         }
 
-        static func activeCountForTesting() -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return statesByProbeID.count
-        }
-
         static func latestApplyEditsRequestIdentity(
             connectionID: UUID?,
             events: [MCPResponseDeliveryTraceEvent] = MCPResponseDeliveryTracer.debugEventSnapshot()
@@ -506,12 +500,6 @@ import RepoPromptWorkspaceCore
             matchingPathStates(fullPath).forEach { $0.increment("compose_tabs_written", event: "tab_write") }
         }
 
-        static func recordCodemapRequest(rootID: UUID, fileID: UUID) {
-            matchingStates { $0.rootID == rootID && $0.fileID == fileID }.forEach {
-                $0.increment("codemap_requests", event: "codemap_request")
-            }
-        }
-
         private static func matchingPathStates(_ fullPath: String) -> [MCPApplyEditsRebaseProbeState] {
             matchingStates { $0.matchesRebasePath(fullPath) }
         }
@@ -603,18 +591,6 @@ import RepoPromptWorkspaceCore
             for probeID in probeIDs {
                 _ = await cancel(probeID)
             }
-        }
-
-        func expireForTesting(_ probeID: UUID) async {
-            await expire(probeID)
-        }
-
-        func containsForTesting(_ probeID: UUID) -> Bool {
-            entries[probeID] != nil
-        }
-
-        func entryCountForTesting() -> Int {
-            entries.count
         }
 
         func resetForTesting() async {

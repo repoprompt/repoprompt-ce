@@ -643,10 +643,6 @@ class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable 
         stateCache = StateCache(modificationDate: file.modificationDate)
     }
 
-    private static func calculateRelativePath(fullPath: String, rootPath: String) -> String {
-        RelativePath.from(absolutePath: fullPath, rootPath: rootPath)
-    }
-
     enum LoadingState {
         case notLoaded
         case loading
@@ -688,13 +684,6 @@ class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable 
         isChecked = newValue
         parentFolder?.childFileCheckboxDidChange(from: oldValue, to: newValue)
         onCheckStateChanged?(self, newValue)
-    }
-
-    /// Toggle the file’s checked state, then bubble that up to the parent folder.
-    @MainActor
-    func toggleIsChecked() {
-        let newValue = !isChecked
-        setIsChecked(newValue)
     }
 
     @MainActor
@@ -969,11 +958,6 @@ class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable 
         await contentStore.set(newContent)
     }
 
-    @MainActor
-    func updateLoadingState(_ newState: LoadingState) {
-        loadingState = newState
-    }
-
     // MARK: - Utilities
 
     func revealInFinder() {
@@ -991,26 +975,6 @@ class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable 
     func openInDefaultApp(using opener: DefaultApplicationOpener = .system) async -> Bool {
         let fileURL = URL(fileURLWithPath: standardizedFullPath)
         return await opener.open(fileURL)
-    }
-
-    func copyContentsToPasteboard() {
-        Task {
-            if let content = await latestContent {
-                copyToPasteboard(content)
-            }
-        }
-    }
-
-    func copyRelativePathToPasteboard() {
-        copyToPasteboard(relativePath)
-    }
-
-    func copyFullPathToPasteboard() {
-        copyToPasteboard(fullPath)
-    }
-
-    func copyAbsolutePathToPasteboard() {
-        copyToPasteboard(standardizedFullPath)
     }
 
     private func copyToPasteboard(_ value: String) {
@@ -1306,15 +1270,6 @@ class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable 
 extension FileViewModel {
     typealias SliceSegment = WorkspaceSliceSegment
     typealias SliceAssembly = WorkspaceSliceAssembly
-
-    func assembleContent(for ranges: [LineRange]?) async -> SliceAssembly? {
-        guard let content = await latestContent else { return nil }
-        return Self.buildSliceAssembly(from: content, ranges: ranges)
-    }
-
-    static func buildSliceAssembly(from content: String, ranges: [LineRange]?) -> SliceAssembly {
-        SliceAssemblyBuilder.build(from: content, ranges: ranges)
-    }
 }
 
 extension FrozenFileRecord {

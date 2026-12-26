@@ -405,13 +405,6 @@ extension MCPServerViewModel {
         return ctx.tabID
     }
 
-    #if DEBUG
-        @MainActor
-        func debugSelectionRevisionForBoundConnection(_ connectionID: UUID) -> UInt64? {
-            routeResources.runRouteBindings.tabContextByConnectionID[connectionID]?.selectionRevision
-        }
-    #endif
-
     @MainActor
     func connectionBindingSnapshot(route routeResources: MCPHostRouteResources, forConnection connectionID: UUID) -> MCPConnectionBindingSnapshot {
         if let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],

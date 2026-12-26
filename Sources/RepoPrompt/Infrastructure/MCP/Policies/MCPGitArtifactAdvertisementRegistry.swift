@@ -270,10 +270,6 @@ final class MCPGitArtifactAdvertisementRegistry {
         grantsByIdentity = grantsByIdentity.filter { $0.key.tabID != tabID }
     }
 
-    func removeWorkspace(_ workspaceID: UUID) {
-        grantsByIdentity = grantsByIdentity.filter { $0.key.workspaceID != workspaceID }
-    }
-
     func retainWorkspaces(_ workspaceIDs: Set<UUID>) {
         grantsByIdentity = grantsByIdentity.filter {
             workspaceIDs.contains($0.key.workspaceID)

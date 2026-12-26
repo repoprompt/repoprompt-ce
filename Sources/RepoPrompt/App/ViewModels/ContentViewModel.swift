@@ -178,17 +178,6 @@ class ContentViewModel {
         rootRoute = .workspaceEntry
     }
 
-    /// Dismiss workspace entry if the user explicitly invoked it (not forced by system fallback).
-    func dismissWorkspaceEntryIfAllowed() {
-        if AppLaunchConfiguration.current.forcedRootRoute == .main {
-            rootRoute = .main
-            return
-        }
-        if !isInSystemFallback {
-            rootRoute = .main
-        }
-    }
-
     /// Completes onboarding from either first launch or the manually opened setup guide.
     ///
     /// First launch starts in the system fallback workspace, so there is no main workspace

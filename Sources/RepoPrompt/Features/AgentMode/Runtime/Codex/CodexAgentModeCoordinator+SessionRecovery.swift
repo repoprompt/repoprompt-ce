@@ -185,15 +185,6 @@ extension CodexAgentModeCoordinator {
             || text.hasPrefix(codexNativeSessionFailurePrefix(attemptedResume: true))
     }
 
-    #if DEBUG
-        static func debugIsCodexNativeSessionFailureText(
-            _ text: String,
-            disposition: AgentCodexNativeStartupDisposition?
-        ) -> Bool {
-            isCodexNativeSessionFailureText(text, disposition: disposition)
-        }
-    #endif
-
     func resetCodexResumeTimeoutState(for session: AgentTabSession) {
         session.codexResumeTimeoutState = .init()
     }
@@ -850,23 +841,6 @@ extension CodexAgentModeCoordinator {
             dispatchedOnEventTask: false
         )
         return true
-    }
-
-    func activeCodexReattachReconciliationIsComplete(
-        for session: AgentTabSession
-    ) -> Bool {
-        guard let runID = session.runID,
-              let runAttemptID = session.activeRunAttemptID,
-              codexActiveReattachAttemptKeys.contains(.init(
-                  runID: runID,
-                  runAttemptID: runAttemptID
-              )),
-              codexReattachReconciliationsByTabID[session.tabID] == nil,
-              let identity = session.codexAuthoritativeActiveTurn
-        else {
-            return false
-        }
-        return authoritativeCodexTurnIsCurrent(identity, session: session)
     }
 
     func settleCodexIdleRecovery(

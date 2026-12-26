@@ -598,14 +598,6 @@ extension MCPServerViewModel {
         )
     }
 
-    #if DEBUG
-        func installStageProgressSinkForTesting(
-            _ sink: MCPAppPhysicalCapabilityAdapters.SendStageProgress?
-        ) {
-            stageProgressSinkForTesting = sink
-        }
-    #endif
-
     /// Sends a stage progress notification for the current connection.
     func sendStageProgress(connectionID: UUID?, tool: String, stage: String, message: String) async {
         #if DEBUG
@@ -823,35 +815,15 @@ extension MCPServerViewModel {
     }
 
     #if DEBUG
-        @MainActor
-        func setReadFileAutoSelectionPredecessorDrainWaiterRegisteredHandlerForTesting(
-            _ handler: (() -> Void)?
-        ) {
-            readFileAutoSelectionPredecessorDrainWaiterRegisteredHandlerStorageForTesting = handler
-        }
 
         @MainActor
         func setReadFileAutoSelectionCanonicalApplyGateForTesting(_ gate: (() async -> Void)?) {
             readFileAutoSelectionCoordinator(route: routeResources).setCanonicalApplyGateForTesting(gate)
         }
 
-        func fileSearchAutoSelectionTraceForTesting() -> DebugFileSearchAutoSelectionTrace? {
-            debugFileSearchAutoSelectionTrace
-        }
-
         @MainActor
         func setReadFileAutoSelectionMirrorGateForTesting(_ gate: (() async -> Void)?) {
             readFileAutoSelectionMirrorGateForTesting = gate
-        }
-
-        @MainActor
-        func setReadFileAutoSelectionPersistenceGateForTesting(_ gate: (() async -> Void)?) {
-            readFileAutoSelectionPersistenceWillResolveHandlerForTesting = gate
-        }
-
-        @MainActor
-        func setReadFileAutoSelectionFinalRevalidationHandlerForTesting(_ handler: (() async -> Void)?) {
-            readFileAutoSelectionFinalRevalidationHandlerForTesting = handler
         }
 
         struct DebugReadFileAutoSelectionTarget: @unchecked Sendable {
@@ -954,18 +926,6 @@ extension MCPServerViewModel {
         }
 
         @MainActor
-        func debugInstallReadFileAutoSelectionForcedAuthoritativeProbe(
-            probeID: UUID,
-            for target: DebugReadFileAutoSelectionTarget
-        ) -> Bool {
-            debugBeginReadFileAutoSelectionProbe(
-                probeID: probeID,
-                forceAuthoritative: true,
-                for: target
-            ) != nil
-        }
-
-        @MainActor
         func debugReleaseReadFileAutoSelectionForcedAuthoritativeProbe(
             probeID: UUID,
             for target: DebugReadFileAutoSelectionTarget
@@ -979,25 +939,6 @@ extension MCPServerViewModel {
             } else {
                 readFileAutoSelectionForcedAuthoritativeProbeIDsByContext[target.contextKey] = probeIDs
             }
-        }
-
-        @MainActor
-        func debugReadFileAutoSelectionForcedAuthoritativeProbeCount(
-            for target: DebugReadFileAutoSelectionTarget
-        ) -> Int {
-            readFileAutoSelectionForcedAuthoritativeProbeIDsByContext[target.contextKey]?.count ?? 0
-        }
-
-        @MainActor
-        func debugReadFileAutoSelectionForcedAuthoritativeProbeInstallCount() -> Int {
-            readFileAutoSelectionForcedAuthoritativeProbeInstallCount
-        }
-
-        @MainActor
-        func debugReadFileAutoSelectionCoverageCertificate(
-            for target: DebugReadFileAutoSelectionTarget
-        ) -> ReadFileAutoSelectionCoverageCertificate? {
-            readFileAutoSelectionCoverageCertificates[target.contextKey]
         }
 
         @MainActor

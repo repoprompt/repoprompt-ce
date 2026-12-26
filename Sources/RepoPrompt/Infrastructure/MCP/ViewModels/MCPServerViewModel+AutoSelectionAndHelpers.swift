@@ -517,7 +517,7 @@ extension MCPServerViewModel {
             store: promptVM.workspaceFileContextStore,
             lookupContext: lookupContext,
             maximumSeedCount: maximumSeedCount,
-            recordVisited: recordCodeStructureSeedsVisited
+            recordVisited: { _ in }
         )
     }
 
@@ -531,14 +531,8 @@ extension MCPServerViewModel {
             store: promptVM.workspaceFileContextStore,
             lookupRootScope: lookupRootScope,
             maximumSeedCount: maximumSeedCount,
-            recordVisited: recordCodeStructureSeedsVisited
+            recordVisited: { _ in }
         )
-    }
-
-    private func recordCodeStructureSeedsVisited(_ count: Int) {
-        #if DEBUG
-            codeStructureUniqueSeedCandidatesVisitedForTesting += count
-        #endif
     }
 
     func buildCodeStructureDTO(
@@ -549,20 +543,11 @@ extension MCPServerViewModel {
         lookupContext: WorkspaceLookupContext = .visibleWorkspace
     ) async throws -> ToolResultDTOs.CodeStructureReplyDTO {
         try Task.checkCancellation()
-        #if DEBUG
-            lastCodeStructureRequestForTesting = request
-        #endif
         return try await MCPCodeStructureRead.buildReply(
             fromRecords: files, request: request, includePathNotFoundIssue: includePathNotFoundIssue,
             requestedPaths: requestedPaths, lookupContext: lookupContext,
             store: promptVM.workspaceFileContextStore, codeMapsDisabled: promptVM.codeMapsGloballyDisabled,
-            presentationWillStart: {
-                #if DEBUG
-                    await MainActor.run {
-                        self.codeStructureCoordinatorInvocationsForTesting += 1
-                    }
-                #endif
-            }
+            presentationWillStart: {}
         )
     }
 

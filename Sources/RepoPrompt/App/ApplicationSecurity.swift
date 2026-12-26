@@ -30,13 +30,6 @@ class ApplicationSecurity {
     private var softRestrictionsValue: Bool = false
     private var softRestrictionsLock = os_unfair_lock_s()
 
-    private func getSoftRestrictionsActive() -> Bool {
-        os_unfair_lock_lock(&softRestrictionsLock)
-        let value = softRestrictionsValue
-        os_unfair_lock_unlock(&softRestrictionsLock)
-        return value
-    }
-
     /// Returns previous value to detect transitions.
     @discardableResult
     private func setSoftRestrictionsActive(_ newValue: Bool) -> Bool {
@@ -71,18 +64,6 @@ class ApplicationSecurity {
             shared.stateQueue.async {
                 shared.enableAntiDebuggingIfNeeded()
             }
-        #endif
-    }
-
-    /// Check if soft restrictions are active.
-    /// This is a lock-based read that does NOT block on stateQueue,
-    /// preventing UI hangs when security checks are running.
-    static func softRestrictionsActive() -> Bool {
-        #if !DEBUG
-            _ = shared
-            return shared.getSoftRestrictionsActive()
-        #else
-            return false
         #endif
     }
 

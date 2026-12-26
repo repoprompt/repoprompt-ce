@@ -80,10 +80,6 @@ extension ClaudeCodeProvider {
             return try provider.parseStreamJSONCompletionPayload(data, usageMode: provider.completionUsageMode(for: model))
         }
 
-        static func test_extractStreamJSONErrorDetail(from data: Data) -> String? {
-            let provider = ClaudeCodeProvider()
-            return provider.extractCLIErrorDetail(fromStdout: data, isStreamJSON: true)
-        }
     #endif
 
     /// An injected runner owns process configuration; otherwise the normal CLI configuration is built.

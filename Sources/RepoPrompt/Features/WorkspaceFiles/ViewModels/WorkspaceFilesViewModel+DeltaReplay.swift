@@ -17,36 +17,6 @@ extension WorkspaceFilesViewModel {
     // MARK: – Delta replay (public entry point)
 
     @MainActor
-    func applyFileSystemDeltas(
-        _ deltas: [FileSystemDelta],
-        forRootKey rootKey: RootKey,
-        deferIfUnfocused: Bool = true
-    ) async {
-        guard !deltas.isEmpty else { return }
-        if deferIfUnfocused {
-            await syncDeferredReplayRoutingState()
-            let ingress = await deferredReplay.ingestLiveDeltas(
-                deltas,
-                forRootKey: rootKey
-            )
-            await handleDeferredReplayIngressResult(ingress)
-            return
-        }
-        let chunkSize: Int
-        #if DEBUG
-            chunkSize = max(deltaReplayChunkSizeOverride ?? max(deltas.count, 1), 1)
-        #else
-            chunkSize = max(deltas.count, 1)
-        #endif
-        let preparedBatch = await deltaReplayPreparationActor.prepare(
-            rootKey: rootKey,
-            deltas: deltas,
-            chunkSize: chunkSize
-        )
-        await applyPreparedReplayBatch(preparedBatch, passIndex: 0)
-    }
-
-    @MainActor
     @discardableResult
     private func applyPreparedReplayBatch(
         _ preparedBatch: PreparedFileSystemReplayBatch,
@@ -1557,14 +1527,6 @@ extension WorkspaceFilesViewModel {
             usedFallbackGlobalScan: indexedDescendants.usedFallbackGlobalScan,
             descendantLookupCount: indexedDescendants.scanInvocationCount
         )
-    }
-
-    @MainActor
-    private func performIncrementalRemovedSubtreeCleanup(
-        _ removed: RemovedFolderSubtree,
-        rootKey: String
-    ) -> IncrementalRemovedSubtreeCleanupOutcome {
-        performBatchedIncrementalRemovedSubtreeCleanup([removed], rootKey: rootKey)
     }
 
     @MainActor

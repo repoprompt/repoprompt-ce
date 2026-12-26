@@ -191,21 +191,6 @@ enum OpenCodeIntegrationConfiguration {
         )
     }
 
-    /// Checks if the OpenCode config contains a RepoPrompt MCP server entry.
-    static func configContainsRepoPrompt() -> Bool {
-        let configURL = configURL()
-        guard let data = try? Data(contentsOf: configURL),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let servers = json["mcp"] as? [String: Any]
-        else {
-            return false
-        }
-
-        return servers.keys.contains {
-            $0.compare(repoPromptMCPServerName, options: .caseInsensitive) == .orderedSame
-        }
-    }
-
     /// Best-effort cleanup for RepoPrompt-managed OpenCode config entries that older builds
     /// wrote into the user's persistent `~/.config/opencode/opencode.json`.
     @discardableResult

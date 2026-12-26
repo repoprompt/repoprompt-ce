@@ -1040,39 +1040,6 @@ extension ContextBuilderAgentViewModel {
 
     // These allow MCP to update UI progress without going through startBackgroundPlanGeneration
 
-    @MainActor
-    func setBackgroundPlanGenerating(_ generating: Bool, forTabID tabID: UUID? = nil) {
-        let targetTabID = tabID ?? currentTabID
-        guard let targetTabID else { return }
-        let session = session(for: targetTabID)
-        session.isBackgroundPlanGenerating = generating
-        if generating {
-            session.backgroundPlanError = nil
-            session.backgroundPlanResponseText = nil
-            session.backgroundPlanReasoningText = nil
-        }
-        applyPlanPreview(to: session)
-        updateRuntimeBindings(from: session)
-    }
-
-    @MainActor
-    func setBackgroundPlanResponseText(_ text: String, forTabID tabID: UUID? = nil) {
-        let targetTabID = tabID ?? currentTabID
-        guard let targetTabID, let session = sessions[targetTabID] else { return }
-        session.backgroundPlanResponseText = text
-        applyPlanPreview(to: session)
-        updateRuntimeBindings(from: session)
-    }
-
-    @MainActor
-    func setBackgroundPlanReasoningText(_ text: String?, forTabID tabID: UUID? = nil) {
-        let targetTabID = tabID ?? currentTabID
-        guard let targetTabID, let session = sessions[targetTabID] else { return }
-        session.backgroundPlanReasoningText = text
-        applyPlanPreview(to: session)
-        updateRuntimeBindings(from: session)
-    }
-
     /// Generate an implementation plan using the built context.
     /// Called from UI when user clicks "Generate Plan" after Context Builder completes.
     ///
