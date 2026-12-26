@@ -1187,12 +1187,13 @@ extension OracleConversationHistory {
         queryID: UUID,
         response: String,
         workspace: WorkspaceModel?,
-        tabID: UUID,
+        tabID: UUID?,
         agentModeSessionID: UUID?,
         agentModeRunID: UUID?,
         chatData: ChatDataService
     ) async -> [Value]? {
         guard let workspace,
+              let tabID,
               let persisted = try? await chatData.oracleSession(id: chatID, workspace: workspace),
               persisted.oracleGroupID == nil,
               persisted.workspaceID == workspace.id,
