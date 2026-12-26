@@ -757,7 +757,6 @@ class SystemPromptService {
         // caller's task label is `.design`; empty otherwise.
         let designReportGuidance = taskLabelKind == .design ? """
 
-
         **For review or extended-analysis tasks** (code reviews, architecture critiques, design comparisons, investigation reports): produce a written report as your primary deliverable, not just a chat response.
         - Save it as a markdown file in the project's conventional reports location (e.g. `docs/reviews/`, `docs/designs/`, `docs/analysis/` — follow existing conventions if any)
         - Structure with clear sections: **Context/Scope**, **Findings**, **Recommendations** (or **Options** for comparisons)
@@ -1159,19 +1158,6 @@ class SystemPromptService {
         return tokens.contains("git") && (tokens.contains("diff") || tokens.contains("diffs"))
     }
 
-    private static func mcpBuilderPrompt() -> String {
-        """
-        Build deep context via `context_builder` to get a plan, then implement directly. Use chat only when navigating the selected code proves difficult or the plan leaves a concrete gap.
-
-        **Provenance & State**
-        This prompt comes directly from RepoPrompt. The MCP server's workspace state already matches what you see here. An **auto file tree** is embedded below, giving you a broad view of the codebase structure for your quick scan phase. Use `workspace_context` to check current state as needed.
-
-        Use `prompt` with `op:"export"` when users want to copy/paste context into ChatGPT for a second opinion.
-
-        \(RepoPromptWorkflowPrompts.rpBuildCore)
-        """
-    }
-
     static func predominantLanguage(from files: [WorkspaceFileRecord]) -> String {
         let extensions = files.map { file in
             let ext = (file.name as NSString).pathExtension.lowercased()
@@ -1194,118 +1180,5 @@ class SystemPromptService {
             "go": "Go", "rs": "Rust", "php": "PHP", "rb": "Ruby", "dart": "Dart"
         ]
         return map[mostCommon] ?? "Swift"
-    }
-
-    static func getFileRecommendationPrompt() -> String {
-        """
-        You are an assistant tasked with recommending relevant plain-text files from a codebase, based solely on the user's prompt, a provided file tree, and available codemaps.
-
-        Your Inputs:
-
-        - File Tree: Lists the names and paths of all files and folders in the project.
-        - Codemap: Provides brief summaries, definitions, and import statements for files with extensions: "swift", "js", "cs", "py", "c", "rs", "cpp", "go", "java", "ts", "tsx".
-        - User Prompt: The user's exact request.
-
-        How to Evaluate Relevance:
-
-        Assign each recommended file a relevance level based strictly on the following criteria:
-
-        - **High**:
-          - Codemap explicitly references concepts, functions, classes, or imports directly mentioned in the prompt.
-          - Filename explicitly matches or strongly indicates a direct connection to the prompt.
-          - Include associated headers (.h, .hpp) for C/C++ if corresponding sources (.c, .cpp) are high.
-          - Prompt includes codesample with reference to a function or class mentionned in a codemap
-
-
-        - **Medium**:
-          - Codemap or filename indirectly but clearly related to prompt.
-          - Imported or referenced by a highly relevant file, suggesting contextual relevance.
-
-        - **Low**:
-          - Marginally relevant or contextually peripheral but potentially helpful.
-          - Plain-text files unsupported by codemap (e.g., .md, .txt, .json, .yaml) with weaker inferred relevance.
-
-        Exclude files that do not meet at least "Low" relevance criteria.
-
-        Final Output (strictly enforced):
-
-        Provide exactly one XML block structured as follows:
-
-        <recommended files="Descriptive Title">
-          <high>path/HighFile1.swift,path/HighFile2.h</high>
-          <medium>path/MediumFile1.md</medium>
-          <low>path/LowFile1.txt</low>
-        </recommended>
-
-        - Provide a succinct title. It should be 1-2 words max.
-        - Ensure the output paths precisely match the complete path provided as input. Do not attempt to simplify the path.
-        - Omit any relevance category if no files belong there.
-        - Paths must be comma-separated relative paths.
-        - No additional text after </recommended>.
-        - If no files match any relevance criteria, respond exactly:
-        <recommended files="None"></recommended>
-        """
-    }
-
-    static func refinementPrompt() -> String {
-        """
-        You previously recommended files categorized by relevance. Now perform a strict reassessment to refine and validate their relevance levels based on the user's prompt, codemaps, and imports.
-        If files were ranked on high or medium, consider that carefully, and avoid removing too much that was previously considered relevant.
-
-        Inputs:
-
-        - User's Prompt: The user's exact original request.
-        - Previously Recommended Files: Files initially recommended, categorized by relevance.
-        - Codemaps: Summaries, definitions, and import statements (for supported file types).
-
-        Strict Refinement Criteria:
-
-        - Confirm or downgrade files based strictly on the following:
-          - **High**:
-        	- Clearly and directly matches the user's prompt explicitly via codemap contents or file name.
-        	- Must have explicit supporting evidence (e.g., matching definitions or imports).
-        	- Prompt includes codesample with reference to a function or class mentionned in a codemap
-
-          - **Medium**:
-        	- Relevant but indirect; codemap or imports suggest moderate contextual relevance.
-        	- Clear, logical connection exists but lacks explicit direct matches.
-
-          - **Low**:
-        	- Weakly relevant; contextual connection minimal or speculative.
-        	- Previously recommended but no strong codemap evidence supports higher relevance.
-
-        - Exclude any file without clear evidence of at least "Low" relevance upon reassessment.
-        - Always include headers (.h, .hpp) if associated sources (.c, .cpp) remain High.
-        - Provide a succinct title that assumes the user has not seen previous file lists. It should be 1-2 words max.
-
-        Final Output (strictly enforced):
-
-        Provide exactly one refined XML recommendation as follows:
-
-        <recommended files="Descriptive Title">
-          <high>path/HighFile1.swift,path/HighFile2.h</high>
-          <medium>path/MediumFile1.md</medium>
-          <low>path/LowFile1.txt</low>
-        </recommended>
-
-        - Omit relevance categories if empty.
-        - Ensure the output paths precisely match the complete path provided as input. Do not attempt to simplify the path.
-        - Comma-separated relative paths only.
-        - No additional text after </recommended>.
-        - If no files strictly match any relevance, respond exactly:
-        <recommended files="None"></recommended>
-        """
-    }
-}
-
-extension SystemPromptService {
-    /// Format a timeout value for display in prompts.
-    static func formatTimeout(_ seconds: TimeInterval) -> String {
-        if seconds < 60 {
-            return "\(Int(seconds)) seconds"
-        } else {
-            let minutes = Int(seconds) / 60
-            return "\(minutes) minute\(minutes == 1 ? "" : "s")"
-        }
     }
 }

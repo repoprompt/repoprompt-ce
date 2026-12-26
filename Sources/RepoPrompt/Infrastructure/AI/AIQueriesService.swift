@@ -526,23 +526,6 @@ public class AIQueriesService {
         return try await withTimeout(seconds: 30) { try await provider.testAPIKey() }
     }
 
-    func testModelCompletion(model: AIModel, message: AIMessage, expectedText: String) async throws -> Bool {
-        let provider = try await createProvider(model)
-        defer {
-            Task { await provider.dispose() }
-        }
-
-        let result = try await withTimeout(seconds: 30) {
-            try await provider.completeMessage(message, model: model, maxTokens: nil)
-        }
-        return result.text.lowercased().contains(expectedText.lowercased())
-    }
-
-    func testOllamaAPI(url: URL, model: AIModel = .ollama) async throws -> Bool {
-        let provider = try await AIProviderFactory.createProvider(for: .ollama, keyManager: keyManager, ollamaURL: url) as! OpenAIProvider
-        return try await withTimeout(seconds: 30) { try await provider.testAPIKey(model: model) }
-    }
-
     func testAzureOpenAIAPI(configuration: AzureOpenAIConfiguration) async throws -> Bool {
         let provider = try await AIProviderFactory.createProvider(for: .azure, keyManager: keyManager, azureConfiguration: configuration) as! AzureOpenAIProvider
         return try await withTimeout(seconds: 30) { try await provider.testAPIKey() }
@@ -555,24 +538,6 @@ public class AIQueriesService {
             try await AIProviderFactory.createProvider(for: .gemini, keyManager: keyManager) as! GeminiProvider
         }
         return try await withTimeout(seconds: 30) { try await provider.testAPIKey() }
-    }
-
-    func testOpenRouterAPI(with apiKey: String? = nil, model: AIModel = .openrouterGpt5) async throws -> Bool {
-        let provider: OpenRouterProvider = if let apiKey {
-            try await AIProviderFactory.createProvider(for: .openRouter, key: apiKey) as! OpenRouterProvider
-        } else {
-            try await AIProviderFactory.createProvider(for: .openRouter, keyManager: keyManager) as! OpenRouterProvider
-        }
-
-        do {
-            return try await withTimeout(seconds: 30) {
-                try await provider.testAPIKey(model: model)
-            }
-        } catch is TimeoutError {
-            throw NSError(domain: "OpenRouterError", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: "Request timed out after 30 seconds. The model may be invalid or unavailable."
-            ])
-        }
     }
 
     /// NEW: testDeepSeekAPI

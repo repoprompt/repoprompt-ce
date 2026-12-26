@@ -1403,20 +1403,6 @@ extension AgentModeViewModel {
         }
     }
 
-    #if DEBUG
-        static func test_mcpActiveInstructionDeliverySignalTiming(
-            selectedAgent: AgentProviderKind,
-            hasNativeSteeringRoute: Bool
-        ) -> MCPActiveInstructionDeliverySignalTiming {
-            if hasNativeSteeringRoute {
-                return .afterProviderSend
-            }
-            return selectedAgent == .codexExec
-                ? .afterProviderSend
-                : .afterOptimisticSubmit
-        }
-    #endif
-
     static let attachmentPathNoteHeader = AgentSessionProviderInputRuntime.attachmentPathNoteHeader
 
     @MainActor

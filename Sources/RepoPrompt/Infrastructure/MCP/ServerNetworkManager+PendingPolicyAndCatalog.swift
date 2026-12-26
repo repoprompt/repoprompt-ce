@@ -113,14 +113,6 @@ extension ServerNetworkManager {
         #endif
     }
 
-    func setRestrictedTools(for connectionID: UUID, tools: Set<String>) async {
-        let sanitized = Self.sanitizedRoutingRestrictedTools(tools)
-        setConnectionRestrictedTools(sanitized, for: connectionID)
-        if connections[connectionID] != nil {
-            await notifyToolListChanged(connectionID: connectionID)
-        }
-    }
-
     func addRestrictedTools(for connectionID: UUID, names: [String]) async {
         let sanitized = Self.sanitizedRoutingRestrictedTools(Set(names))
         guard !sanitized.isEmpty else { return }
@@ -128,14 +120,6 @@ extension ServerNetworkManager {
         existing.formUnion(sanitized)
         setConnectionRestrictedTools(existing, for: connectionID)
         if connections[connectionID] != nil {
-            await notifyToolListChanged(connectionID: connectionID)
-        }
-    }
-
-    func clearRestrictedTools(for connectionID: UUID) async {
-        let hadRestrictions = restrictedToolsByConnection[connectionID] != nil
-        setConnectionRestrictedTools(nil, for: connectionID)
-        if hadRestrictions, connections[connectionID] != nil {
             await notifyToolListChanged(connectionID: connectionID)
         }
     }
@@ -854,9 +838,6 @@ extension ServerNetworkManager {
         // run-affinity checks, but run-route installation has not started. Observation
         // remains sticky if a later route installation is rolled back.
         if requireRunRouting, let runID = policy.runID, let routingWaitGeneration {
-            #if DEBUG
-                await debugSuspendPendingPolicyObservationIfNeeded()
-            #endif
             let wasFirstObservation = await MCPRoutingWaiter.notifyConnectionObserved(runID: runID, generation: routingWaitGeneration)
             #if DEBUG
                 if wasFirstObservation {
@@ -921,10 +902,6 @@ extension ServerNetworkManager {
         }
         presentationWindowByConnection[connectionID] = policy.windowID
         resolvedPresentationWindowByConnection[connectionID] = policy.windowID
-
-        #if DEBUG
-            await debugSuspendPendingPolicyRouteInstallationIfNeeded()
-        #endif
 
         guard isPendingPolicyApplicationOwner(
             pendingPolicyApplicationID,

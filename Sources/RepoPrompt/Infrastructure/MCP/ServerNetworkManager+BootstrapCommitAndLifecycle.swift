@@ -311,55 +311,6 @@ extension ServerNetworkManager {
         connectionLog("Abandoned pending bootstrap commit \(connectionID) (\(reason))")
     }
 
-    #if DEBUG
-        func debugMakeReservedBootstrapAdmissionForShutdownTest(
-            connectionID: UUID,
-            sessionToken: String,
-            clientPid: Int,
-            clientName: String?,
-            clientFD: Int32
-        ) async -> BootstrapSocketServer.Admission? {
-            guard isRunningState,
-                  claimBootstrapAdmission(
-                      sessionToken: sessionToken,
-                      connectionID: connectionID,
-                      lifecycleGeneration: lifecycleGeneration
-                  )
-            else { return nil }
-            let admission = makeAcceptedBootstrapAdmission(
-                connectionID: connectionID,
-                lifecycleGeneration: lifecycleGeneration,
-                sessionToken: sessionToken,
-                processIdentity: BootstrapClientProcessIdentity(
-                    claimedPID: clientPid,
-                    observedKernelPID: clientPid
-                ),
-                clientName: clientName
-            )
-            guard admission.publishTransferredFD?(clientFD) == true else {
-                await rollbackBootstrapReservation(
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration,
-                    reason: "DEBUG test publication failed"
-                )
-                return nil
-            }
-            return admission
-        }
-
-        func debugContainsConnection(_ id: UUID) -> Bool {
-            connections[id] != nil
-        }
-
-        func debugBootstrapReservationCount() -> Int {
-            bootstrapReservations.count
-        }
-
-        func debugTransferredBootstrapSocketCountForShutdownTest() -> Int {
-            transferredBootstrapSockets.debugEntryCount
-        }
-    #endif
-
     private func prepareBootstrapConnection(
         connectionID: UUID,
         sessionToken: String,
@@ -756,9 +707,6 @@ extension ServerNetworkManager {
         else { return }
 
         await server.stop()
-        #if DEBUG
-            await debugSuspendLifecycleFenceCheckpointIfNeeded(.listenerStopReturnedBeforeConditionalClear)
-        #endif
 
         guard bootstrapSocketServer === server,
               bootstrapSocketServerLifecycleGeneration == expectedLifecycleGeneration

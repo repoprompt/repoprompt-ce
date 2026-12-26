@@ -559,11 +559,6 @@ actor ChatDataService {
         case failure(index: Int, fileURL: URL, message: String)
     }
 
-    /// Load a lightweight `ChatSession` suitable for session lists without decoding full message text.
-    func loadChatSessionStub(from fileURL: URL) async throws -> ChatSession {
-        try Self.loadChatSessionStubFromDisk(from: fileURL)
-    }
-
     /// Load multiple lightweight `ChatSession` stubs with bounded concurrency, preserving input order.
     nonisolated func loadChatSessionStubs(
         from files: [URL],

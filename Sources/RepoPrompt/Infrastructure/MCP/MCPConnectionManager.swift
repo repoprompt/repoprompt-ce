@@ -105,22 +105,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         return candidateRunID
     }
 
-    #if DEBUG
-        nonisolated static func test_validatedLiveRunID(
-            candidateRunID: UUID,
-            connectionID: UUID,
-            connectionIDByRunID: [UUID: UUID],
-            connectionIDToRunID: [UUID: UUID]
-        ) -> UUID? {
-            validatedLiveRunID(
-                candidateRunID: candidateRunID,
-                connectionID: connectionID,
-                connectionIDByRunID: connectionIDByRunID,
-                connectionIDToRunID: connectionIDToRunID
-            )
-        }
-    #endif
-
     @MainActor
     static func liveRouteOwners() async -> [MCPHostRouteResources] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
@@ -474,18 +458,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             case productionSocketURLRejected
         }
 
-        enum DebugLifecycleFenceCheckpoint: Hashable {
-            case listenerCandidateRegisteredBeforeStartInvocation
-            case listenerStartedBeforeReadyPublication
-            case listenerStopReturnedBeforeConditionalClear
-            case restartTaskBeforePerform
-        }
-
         private var testBootstrapSocketURLOverride: URL?
-        private var debugLifecycleFenceCheckpointsToSuspend: Set<DebugLifecycleFenceCheckpoint> = []
-        private var debugSuspendedLifecycleFenceCheckpoints: Set<DebugLifecycleFenceCheckpoint> = []
-        private var debugLifecycleFenceCheckpointResumeWaiters: [DebugLifecycleFenceCheckpoint: [CheckedContinuation<Void, Never>]] = [:]
-        private var debugBootstrapRestartTaskCompletionCount = 0
 
         func debugInstallBootstrapSocketURLOverride(_ socketURL: URL) throws {
             try debugRequireFullyStoppedForBootstrapSocketURLOverride()
@@ -510,10 +483,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             self.testBootstrapSocketURLOverride = nil
         }
 
-        func debugResolvedBootstrapSocketURL() -> URL {
-            resolvedBootstrapSocketURL()
-        }
-
         struct DebugTransportState: Equatable, CustomStringConvertible {
             let isRunning: Bool
             let isEnabled: Bool
@@ -525,94 +494,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         func debugTransportState() -> DebugTransportState {
             DebugTransportState(isRunning: isRunningState, isEnabled: isEnabledState)
-        }
-
-        func debugIsEnabledForBootstrapSocketURLOverride() -> Bool {
-            isEnabledState
-        }
-
-        func debugSuspendNextLifecycleFenceCheckpoint(_ checkpoint: DebugLifecycleFenceCheckpoint) {
-            debugLifecycleFenceCheckpointsToSuspend.insert(checkpoint)
-        }
-
-        func debugIsLifecycleFenceCheckpointSuspended(_ checkpoint: DebugLifecycleFenceCheckpoint) -> Bool {
-            debugSuspendedLifecycleFenceCheckpoints.contains(checkpoint)
-        }
-
-        func debugResumeLifecycleFenceCheckpoint(_ checkpoint: DebugLifecycleFenceCheckpoint) {
-            debugLifecycleFenceCheckpointsToSuspend.remove(checkpoint)
-            debugSuspendedLifecycleFenceCheckpoints.remove(checkpoint)
-            let waiters = debugLifecycleFenceCheckpointResumeWaiters.removeValue(forKey: checkpoint) ?? []
-            waiters.forEach { $0.resume() }
-        }
-
-        func debugResumeAllLifecycleFenceCheckpoints() {
-            let checkpoints = debugLifecycleFenceCheckpointsToSuspend
-                .union(debugSuspendedLifecycleFenceCheckpoints)
-                .union(debugLifecycleFenceCheckpointResumeWaiters.keys)
-            checkpoints.forEach { debugResumeLifecycleFenceCheckpoint($0) }
-        }
-
-        func debugLifecycleGenerationForLifecycleFenceTest() -> UInt64 {
-            lifecycleGeneration
-        }
-
-        func debugBootstrapListenerLifecycleGenerationForLifecycleFenceTest() -> UInt64? {
-            bootstrapSocketServerLifecycleGeneration
-        }
-
-        func debugBootstrapListenerIdentityForLifecycleFenceTest() -> ObjectIdentifier? {
-            bootstrapSocketServer.map(ObjectIdentifier.init)
-        }
-
-        func debugBootstrapRestartTaskCompletionCountForLifecycleFenceTest() -> Int {
-            debugBootstrapRestartTaskCompletionCount
-        }
-
-        func debugConnectionWaiterCountForLifecycleFenceTest() -> Int {
-            connectionWaiters.count
-        }
-
-        func debugHasMaintenanceTaskForLifecycleFenceTest() -> Bool {
-            isRunningState && maintenanceTask != nil
-        }
-
-        func debugBootstrapStartFailureCountForLifecycleFenceTest() -> Int {
-            bootstrapStartFailures
-        }
-
-        func debugRunMaintenanceTickForLifecycleFenceTest() async {
-            await maintenanceTick(lifecycleGeneration: lifecycleGeneration)
-        }
-
-        func debugHasCurrentBootstrapListenerForLifecycleFenceTest() -> Bool {
-            guard let bootstrapSocketServer else { return false }
-            return isCurrentBootstrapListener(bootstrapSocketServer, lifecycleGeneration: lifecycleGeneration)
-        }
-
-        func debugScheduleDelayedBootstrapRestartForLifecycleFenceTest(delay: TimeInterval) -> Bool {
-            lastBootstrapRestartAt = -.infinity
-            let tokenBeforeRestart = bootstrapRestartToken
-            restartBootstrapSocketServer(
-                reason: "DEBUG lifecycle fence test",
-                delay: delay,
-                lifecycleGeneration: lifecycleGeneration
-            )
-            return bootstrapRestartToken != tokenBeforeRestart
-                && bootstrapRestartLifecycleGeneration == lifecycleGeneration
-        }
-
-        func debugSuspendLifecycleFenceCheckpointIfNeeded(_ checkpoint: DebugLifecycleFenceCheckpoint) async {
-            guard debugLifecycleFenceCheckpointsToSuspend.remove(checkpoint) != nil else { return }
-            debugSuspendedLifecycleFenceCheckpoints.insert(checkpoint)
-            await withCheckedContinuation { continuation in
-                debugLifecycleFenceCheckpointResumeWaiters[checkpoint, default: []].append(continuation)
-            }
-            debugSuspendedLifecycleFenceCheckpoints.remove(checkpoint)
-        }
-
-        func debugRecordBootstrapRestartTaskCompletion() {
-            debugBootstrapRestartTaskCompletionCount += 1
         }
 
         private func debugRequireFullyStoppedForBootstrapSocketURLOverride() throws {
@@ -628,9 +509,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                   !bootstrapRestartInProgress,
                   bootstrapRestartToken == nil,
                   bootstrapRestartLifecycleGeneration == nil,
-                  debugLifecycleFenceCheckpointsToSuspend.isEmpty,
-                  debugSuspendedLifecycleFenceCheckpoints.isEmpty,
-                  debugLifecycleFenceCheckpointResumeWaiters.isEmpty,
                   connections.isEmpty,
                   connectionLifecycleGenerationByID.isEmpty,
                   connectionTasks.isEmpty,
@@ -1067,21 +945,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     var pendingPoliciesByClient: [String: [ClientConnectionPolicy]] = [:]
     #if DEBUG
-        var debugShouldSuspendNextPendingPolicyObservation = false
-        var debugPendingPolicyObservationIsSuspended = false
-        var debugPendingPolicyObservationResumeWaiters: [CheckedContinuation<Void, Never>] = []
-        var debugShouldSuspendNextPendingPolicyRouteInstallation = false
-        var debugPendingPolicyRouteInstallationIsSuspended = false
-        var debugPendingPolicyRouteInstallationResumeWaiters: [CheckedContinuation<Void, Never>] = []
         var debugShouldSuspendNextPendingPolicyCommit = false
         var debugPendingPolicyCommitIsSuspended = false
         var debugPendingPolicyCommitResumeWaiters: [CheckedContinuation<Void, Never>] = []
-        var debugShouldSuspendNextConfirmOrFence = false
-        var debugConfirmOrFenceIsSuspended = false
-        var debugConfirmOrFenceResumeWaiters: [CheckedContinuation<Void, Never>] = []
-        var debugShouldSuspendNextConfirmOrFenceBeforeRevocation = false
-        var debugConfirmOrFenceBeforeRevocationIsSuspended = false
-        var debugConfirmOrFenceBeforeRevocationResumeWaiters: [CheckedContinuation<Void, Never>] = []
         var debugShouldSuspendNextRunCatalogPublicationBeforeMainActor = false
         var debugRunCatalogPublicationBeforeMainActorIsSuspended = false
         var debugRunCatalogPublicationBeforeMainActorResumeWaiters: [CheckedContinuation<Void, Never>] = []
@@ -1550,10 +1416,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
 
         var debugCatalogOfferRouteForTesting: (@Sendable (AgentSessionLinkRunCatalogRouteToken?) -> AgentSessionLinkRunCatalogRouteToken?)?
-
-        func debugSetCatalogOfferRouteForTesting(_ transform: (@Sendable (AgentSessionLinkRunCatalogRouteToken?) -> AgentSessionLinkRunCatalogRouteToken?)?) {
-            debugCatalogOfferRouteForTesting = transform
-        }
 
         var debugAfterExpectedCatalogSurfaceForTesting: (@Sendable () async -> Void)?
         var debugBeforeCatalogResponseCommitForTesting: (@Sendable () async -> Void)?

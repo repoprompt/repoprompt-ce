@@ -1057,28 +1057,6 @@ final class PromptViewModel {
         gitDiffInclusionModeForCopy = newValue
     }
 
-    /// Updates chat fileTreeOption and auto-switches to Manual mode if needed
-    func updateFileTreeOptionForChat(_ newValue: FileTreeOption) {
-        ensureManualPresetFor(context: .chat)
-
-        fileTreeOptionForChat = newValue
-    }
-
-    /// Updates chat codeMapUsage and auto-switches to Manual mode if needed
-    func updateCodeMapUsageForChat(_ newValue: CodeMapUsage) {
-        ensureManualPresetFor(context: .chat)
-
-        codeMapUsageForChat = newValue
-    }
-
-    /// Updates chat gitDiffInclusionMode and auto-switches to Manual mode if needed
-    func updateGitInclusionForChat(_ newValue: GitDiffInclusionMode) {
-        ensureManualPresetFor(context: .chat)
-
-        gitDiffInclusionModeForChat = newValue
-        gitViewModel.gitDiffInclusionMode = newValue
-    }
-
     // MARK: - Clipboard Properties
 
     @ObservationIgnored @AppStorage("includeSavedPromptsInClipboard") var includeSavedPromptsInClipboard: Bool = true
@@ -1490,10 +1468,6 @@ final class PromptViewModel {
 
     func setAPISettingsViewModelRef(_ viewModel: APISettingsViewModel?) {
         apiSettingsViewModel = viewModel
-    }
-
-    func setAIQueriesService(_ service: AIQueriesService?) {
-        aiQueriesService = service
     }
 
     func setIsQueryInProgress(_ inProgress: Bool) {

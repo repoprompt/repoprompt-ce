@@ -1261,22 +1261,6 @@ extension ServerNetworkManager {
 
     // ------------------------------------------------------------------
 
-    func currentClientIdentifier() -> String? {
-        guard let connectionID = Self.currentConnectionID else { return nil }
-        if let admitted = clientIDByConnection[connectionID] {
-            return admitted
-        }
-        if let pending = pendingConnections[connectionID] {
-            return pending
-        }
-        return nil
-    }
-
-    func currentConnectionWindowID() -> Int? {
-        guard let connectionID = Self.currentConnectionID else { return nil }
-        return presentationWindowByConnection[connectionID]
-    }
-
     func requestTimelineConnectionGeneration(for connectionID: UUID) -> UInt64? {
         connectionLifecycleGenerationByID[connectionID]
     }

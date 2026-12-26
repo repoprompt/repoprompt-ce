@@ -903,25 +903,6 @@ extension OracleViewModel {
         }
     }
 
-    @MainActor
-    func reloadCurrentSession() async {
-        if let currentSessionID, isSessionStreaming(currentSessionID) {
-            print("Cannot reload current session while AI streaming is in progress.")
-            return
-        }
-        guard let session = currentSession else {
-            print("No current session to reload.")
-            return
-        }
-
-        if let fileURL = session.fileURL {
-            await loadChatSession(from: fileURL)
-        } else {
-            dropMessagesSafely()
-            await reloadSessionFromMemory(session)
-        }
-    }
-
     /// Recompute *all* prompt- vs. completion-token totals, divide by 1 000, and show "k" notation
     @MainActor
     func updateLatestTokenCounts() {

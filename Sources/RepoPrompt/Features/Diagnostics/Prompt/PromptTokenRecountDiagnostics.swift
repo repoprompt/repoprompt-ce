@@ -18,10 +18,6 @@ import RepoPromptWorkspaceCore
             WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)
         }
 
-        static func durationField(since startMS: Double?) -> String {
-            startMS.map { formatElapsedMS(since: $0) } ?? "notMeasured"
-        }
-
         static func selectionFields(_ selection: StoredSelection) -> [String: String] {
             WorkspaceSelectionDebugSignature.unprefixedFields(for: selection)
         }

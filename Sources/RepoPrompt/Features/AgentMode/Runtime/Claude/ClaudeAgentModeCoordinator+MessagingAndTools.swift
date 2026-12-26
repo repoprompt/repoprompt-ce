@@ -1235,16 +1235,6 @@ extension ClaudeAgentModeCoordinator {
         await handler?.stopTracking(for: session)
     }
 
-    func shutdownClaudeSessionIfNeeded(_ session: AgentTabSession) async {
-        guard session.claudeController != nil
-            || hasPendingResumeTransfer(for: session)
-            || session.selectedAgent.usesClaudeNativeRuntime
-        else {
-            return
-        }
-        await shutdownClaudeSession(session)
-    }
-
     /// Tab/context-terminal shutdown with force semantics: every caller is
     /// tab-terminal (window/tab close, session delete, execution-location
     /// change), so any run present — including one that started during the
@@ -1365,11 +1355,6 @@ extension ClaudeAgentModeCoordinator {
     }
 
     // MARK: - Tool Tracking Public API
-
-    /// Reset turn-scoped correlation state for the given session.
-    func resetToolCorrelation(for session: AgentTabSession) {
-        toolHandler(for: session).resetTurnState(for: session)
-    }
 
     /// Forward a tracker tool call to the per-tab handler (used by tests and internal paths).
     func handleClaudeTrackerToolCall(

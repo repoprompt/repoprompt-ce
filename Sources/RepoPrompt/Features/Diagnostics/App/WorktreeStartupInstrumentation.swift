@@ -211,12 +211,6 @@ extension WorktreeStartupContext {
                 lock.unlock()
             }
 
-            func setAbsolute(_ counter: Counter, to value: UInt64) {
-                lock.lock()
-                counters[counter] = max(counters[counter, default: 0], value)
-                lock.unlock()
-            }
-
             func recordReason(_ reason: Reason) {
                 lock.lock()
                 let result = Self.saturatingAdd(reasons[reason, default: 0], 1)
@@ -768,12 +762,6 @@ enum WorktreeStartupInstrumentation {
             return storedReceiptDecisions.filter { $0.correlationID == correlationID }
         }
 
-        static func currentReceiptDecisionEvictionCount() -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return receiptDecisionEvictionCount
-        }
-
         static func recordDeltaCompatibilityEvaluation(
             correlationID: UUID,
             evaluation: WorkspaceRootSeedDeltaCompatibilityEvaluation,
@@ -832,12 +820,6 @@ enum WorktreeStartupInstrumentation {
             defer { lock.unlock() }
             guard let correlationID else { return storedDeltaCompatibilityEvaluations }
             return storedDeltaCompatibilityEvaluations.filter { $0.correlationID == correlationID }
-        }
-
-        static func currentDeltaCompatibilityEvaluationEvictionCount() -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return deltaCompatibilityEvaluationEvictionCount
         }
 
         private static func receiptDecisionIndexLocked(correlationID: UUID) -> Int {
@@ -1221,21 +1203,6 @@ enum WorktreeStartupInstrumentation {
     }
 
     #if DEBUG
-        static func addEventObserverForTesting(
-            _ observer: @escaping @Sendable (Event, UInt64) -> Void
-        ) -> UUID {
-            let token = UUID()
-            lock.lock()
-            eventObserversForTesting[token] = observer
-            lock.unlock()
-            return token
-        }
-
-        static func removeEventObserverForTesting(_ token: UUID) {
-            lock.lock()
-            eventObserversForTesting.removeValue(forKey: token)
-            lock.unlock()
-        }
 
         static func resetForTesting() {
             lock.lock()

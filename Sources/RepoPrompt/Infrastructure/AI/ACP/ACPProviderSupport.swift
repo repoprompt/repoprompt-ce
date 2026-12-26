@@ -6,41 +6,6 @@ import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptSettingsCore
 
-struct ACPActiveRequestEntry {
-    let controller: ACPAgentSessionController
-    let task: Task<Void, Never>
-}
-
-actor ACPActiveRequestRegistry {
-    private var entries: [UUID: ACPActiveRequestEntry] = [:]
-    private var isDisposed = false
-
-    func register(
-        controller: ACPAgentSessionController,
-        task: Task<Void, Never>,
-        id: UUID
-    ) -> Bool {
-        guard !isDisposed else { return false }
-        entries[id] = ACPActiveRequestEntry(controller: controller, task: task)
-        return true
-    }
-
-    func controller(for id: UUID) -> ACPAgentSessionController? {
-        entries[id]?.controller
-    }
-
-    func remove(id: UUID) {
-        entries.removeValue(forKey: id)
-    }
-
-    func snapshotAndDispose() -> [ACPActiveRequestEntry] {
-        isDisposed = true
-        let snapshot = Array(entries.values)
-        entries.removeAll()
-        return snapshot
-    }
-}
-
 actor ACPDiagnosticsBuffer {
     private let logPrefix: String
     private let enableDebugLogging: Bool
@@ -65,11 +30,6 @@ actor ACPDiagnosticsBuffer {
             print("\(logPrefix) \(describe(event))")
         }
         guard let text = text(for: event) else { return }
-        append(text)
-    }
-
-    func recordText(_ text: String?) {
-        guard let text = normalized(text) else { return }
         append(text)
     }
 

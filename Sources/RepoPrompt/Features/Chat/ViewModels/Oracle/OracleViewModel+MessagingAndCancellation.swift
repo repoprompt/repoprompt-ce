@@ -990,25 +990,6 @@ extension OracleViewModel {
     // MARK: - Resend, Clear
 
     @MainActor
-    func resendLastMessage() {
-        guard let sessionID = currentSessionID, !isSessionStreaming(sessionID),
-              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
-        guard let lastUserMessageIndex = messages.lastIndex(where: { $0.isUser }) else { return }
-
-        let lastUserContent = messages[lastUserMessageIndex].content
-        let removedIds = messages[lastUserMessageIndex ..< messages.endIndex].map(\.id)
-        withSessionMessages(sessionID) { msgs in
-            msgs.removeSubrange(lastUserMessageIndex ..< msgs.endIndex)
-        }
-        for id in removedIds {
-            sessionIDByMessageId.removeValue(forKey: id)
-        }
-        Task { [weak self] in
-            await self?.sendMessage(lastUserContent)
-        }
-    }
-
-    @MainActor
     func clearChat() async {
         if let id = currentSessionID, OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) != nil { return }
         if messages.isEmpty { return }
@@ -1027,14 +1008,6 @@ extension OracleViewModel {
         dropMessagesSafely()
         setCurrentQueryId(nil)
         isNewChat = true
-    }
-
-    func cancelReponseForUI() {
-        guard let sessionID = currentSessionID else { return }
-        if OracleBackgroundInvocationRegistry.shared.cancelSingle(chatID: sessionID) { return }
-        Task { [weak self] in
-            await self?.cancelAIResponse(in: sessionID, skipPartialParseAndSave: false)
-        }
     }
 
     /// Cancel an active headless (plan/question) stream for a specific tab.
@@ -1303,16 +1276,6 @@ extension OracleViewModel {
         }
     }
 
-    @MainActor
-    func parseAndMergeChanges(forMessageId messageId: UUID) async {
-        print("Ignoring unsupported merge request for message \(messageId).")
-    }
-
-    @MainActor
-    func restoreChanges(forMessageId messageId: UUID) async {
-        print("Ignoring unsupported restore request for message \(messageId).")
-    }
-
     // MARK: - Rename Session
 
     @MainActor
@@ -1400,24 +1363,6 @@ extension OracleViewModel {
         return messages
     }
 
-    func packageConversationHistory() -> String {
-        var history = "<conversation_history>\n"
-        if let session = currentSession, session.name != "New Chat", !session.name.isEmpty {
-            history += "<chatName=\"\(session.name)\"/>\n"
-        }
-        for i in 0 ..< (messages.count - 1) {
-            let msg = messages[i]
-            if msg.isUser {
-                history += "{user message: \(msg.content)}\n"
-            } else {
-                history += "{AI response: \(msg.content)}\n"
-            }
-        }
-        history += "</conversation_history>"
-        print(history)
-        return history
-    }
-
     @MainActor
     func restoreFileSelection(from message: AIChatMessage) async {
         let paths = message.allowedFilePaths
@@ -1434,22 +1379,11 @@ extension OracleViewModel {
         programmaticSetText.send(text)
     }
 
-    /// Programmatically set the input text via the PassthroughSubject
-    func programmaticallySetText(_ newText: String) {
-        programmaticSetText.send(newText)
-    }
-
     /// Store draft text for a specific session
     func storeDraftText(for sessionId: UUID?, _ text: String) {
         guard let sid = sessionId else { return }
         ephemeralDrafts[sid] = text
         inputText = text
-    }
-
-    /// Retrieve draft text for a specific session
-    func retrieveDraftText(for sessionId: UUID?) -> String {
-        guard let sid = sessionId else { return "" }
-        return ephemeralDrafts[sid] ?? ""
     }
 
     // ------------------------------------------------------------------

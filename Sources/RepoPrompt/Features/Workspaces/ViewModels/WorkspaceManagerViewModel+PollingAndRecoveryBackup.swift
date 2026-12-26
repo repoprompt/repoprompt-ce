@@ -940,27 +940,6 @@ extension WorkspaceManagerViewModel {
         setPendingWorkspaceSwitchBlockedNotice(WorkspaceSwitchBlockedNotice(message: error.localizedDescription))
     }
 
-    func refreshDomainWorkspaceAuthority() async {
-        guard let domainWorkspaceAuthorityClient else { return }
-        let snapshot = await domainWorkspaceAuthorityClient.reloadExternalChanges()
-        for workspace in snapshot.workspaces {
-            let workspaceID = workspace.document.workspaceID
-            applyDomainAuthorityBaseline(
-                workspaceID: workspaceID,
-                revisions: workspace.revisions,
-                digest: workspace.document.contentDigest,
-                health: workspace.health,
-                catalogRevision: snapshot.catalogRevision
-            )
-            if currentDomainAuthorityIsWritableAndDecodable(workspace, workspaceID: workspaceID) {
-                await retryRetainedAgentAdmissionRecoveriesAfterWritableAuthorityRefresh(
-                    workspaceID: workspaceID
-                )
-            }
-        }
-        synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "external_refresh")
-    }
-
     func domainAuthorityAdmissionIssue(for workspaceID: UUID) async -> DomainWorkspaceAuthorityIssue? {
         guard let domainWorkspaceAuthorityClient else { return nil }
         guard let snapshot = await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(workspaceID) else {

@@ -262,8 +262,6 @@ extension AgentModeChatDetailView {
         return observedContent
             .onChange(of: currentTabID) { oldTabID, newTabID in
                 debugLog("onChange currentTabID", details: "old=\(debugShortID(oldTabID)) new=\(debugShortID(newTabID))")
-                #if DEBUG
-                #endif
                 invalidatePinnedMaintenance(.tabChanged)
                 cancelAllScheduledScrollWork()
                 cancelScrollResponsivenessObservations()
@@ -1577,66 +1575,6 @@ extension AgentModeChatDetailView {
         }
     }
 
-    /// File paths shown vertically with folder icons, truncated when collapsed
-    @ViewBuilder
-    func clusterPathsList(paths: [String], isExpanded: Bool) -> some View {
-        let visiblePaths = isExpanded ? paths : Array(paths.prefix(3))
-        let remainingCount = paths.count - visiblePaths.count
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(visiblePaths, id: \.self) { path in
-                HStack(spacing: 4) {
-                    Image(systemName: "doc")
-                        .font(.system(size: 8))
-                        .foregroundStyle(.tertiary)
-                    Text(shortenPath(path))
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-            if remainingCount > 0 {
-                Text("+\(remainingCount) more")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                    .foregroundStyle(.quaternary)
-            }
-        }
-    }
-
-    /// File paths shown as a compact inline comma-separated list, disambiguating duplicate basenames.
-    @ViewBuilder
-    func clusterPathsInline(paths: [String], isExpanded: Bool) -> some View {
-        let visiblePaths = isExpanded ? paths : Array(paths.prefix(4))
-        let remainingCount = paths.count - visiblePaths.count
-        HStack(spacing: 3) {
-            Image(systemName: "doc")
-                .font(.system(size: 8))
-                .foregroundStyle(.tertiary)
-            let displayNames = disambiguatedFileNames(visiblePaths)
-            let joined = displayNames.joined(separator: ", ") + (remainingCount > 0 ? " +\(remainingCount)" : "")
-            Text(joined)
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
-    }
-
-    /// Returns filenames, adding parent directory for duplicates.
-    func disambiguatedFileNames(_ paths: [String]) -> [String] {
-        let baseNames = paths.map { fileName(from: $0) }
-        var counts: [String: Int] = [:]
-        for name in baseNames {
-            counts[name, default: 0] += 1
-        }
-        return zip(paths, baseNames).map { path, base in
-            if counts[base, default: 0] > 1 {
-                return shortenPath(path)
-            }
-            return base
-        }
-    }
-
     func clusterSummaryTitle(for block: AgentTranscriptRenderBlock) -> String {
         summaryTitle(for: block.clusterSummary, fallbackCount: block.rows.count)
     }
@@ -1658,31 +1596,6 @@ extension AgentModeChatDetailView {
     func collapsedInlineNarrationText(_ text: String?) -> String? {
         guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
         return trimmed
-    }
-
-    @ViewBuilder
-    func collapsedSummarySecondaryRow(
-        toolSummary: AgentTranscriptClusterSummary?,
-        fallbackText: String?
-    ) -> some View {
-        if let toolSummary,
-           !toolSummary.toolNames.isEmpty || !toolSummary.toolNameCounts.isEmpty || !toolSummary.keyPaths.isEmpty
-        {
-            ToolCallChipsFlow(
-                toolNames: toolSummary.toolNames,
-                toolNameCounts: toolSummary.toolNameCounts,
-                keyPaths: toolSummary.keyPaths,
-                lineLimit: AgentTranscriptCollapsedCardMetrics.compactChipLineLimit,
-                maxVisiblePaths: AgentTranscriptCollapsedCardMetrics.compactChipMaxVisiblePaths
-            )
-            .opacity(0.8)
-        } else if let fallbackText, !fallbackText.isEmpty {
-            Text(fallbackText)
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 10.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
     }
 
     func collapsedSummaryCard(@ViewBuilder content: () -> some View) -> some View {

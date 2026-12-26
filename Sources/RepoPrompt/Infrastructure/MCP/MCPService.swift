@@ -331,13 +331,6 @@ actor MCPService: Sendable {
     }
 
     #if DEBUG
-        func teardownRequestCountForTesting() -> Int {
-            teardownRequestCount
-        }
-
-        func joinedWindowIDsForTesting() -> Set<Int> {
-            joinedWindowIDs
-        }
 
         func stateSubscriberCountForTesting() -> Int {
             stateSubscribers.count
@@ -364,10 +357,6 @@ actor MCPService: Sendable {
 
     func currentRequestClientName() async -> String? {
         MCPInvocationContextBridge.current?.metadata.clientName
-    }
-
-    func currentRequestClientID() async -> String? {
-        await currentRequestClientName()
     }
 
     func currentRequestWindowID() async -> Int? {

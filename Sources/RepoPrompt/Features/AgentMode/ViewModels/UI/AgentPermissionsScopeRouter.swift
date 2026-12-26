@@ -53,10 +53,4 @@ final class AgentPermissionsScopeRouter {
         pendingScope = nil
         return scope
     }
-
-    /// Drop any pending scope without applying it. Call from the caller side
-    /// if a flow that set a scope is cancelled before the settings tab opens.
-    func clearPendingScope() {
-        pendingScope = nil
-    }
 }

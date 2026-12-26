@@ -361,12 +361,6 @@ extension WindowState {
         setFocused(focused)
     }
 
-    /// Safe to call from WindowAccessor notifications; doesn't mutate SwiftUI state.
-    func reassertWindowTitle() {
-        guard !shouldSuppressObservationSideEffects else { return }
-        applyCoherentWindowTitle()
-    }
-
     /// Installs one complete resolution and reasserts the same string to SwiftUI and AppKit.
     @MainActor
     func applyCoherentWindowTitle() {
@@ -955,11 +949,6 @@ extension WindowState {
         scheduleWindowTitleUpdate()
     }
 
-    /// Updates the window title to include the workspace name and instance number
-    func updateWindowTitleIfPossible() {
-        requestWindowTitleUpdate(reason: .explicit)
-    }
-
     /// Only update the window title after a deferred hop to avoid recursive layout issues.
     func scheduleWindowTitleUpdate() {
         guard !shouldSuppressObservationSideEffects else { return }
@@ -984,13 +973,4 @@ extension WindowState {
 
     // ------------------------------------------------------------------
     // MARK: – MCP server helpers (simple wrappers)
-
-    /// ------------------------------------------------------------------
-    func startMCPServer() {
-        Task { await WindowState.sharedMCPService.join(windowID: windowID) }
-    }
-
-    func stopMCPServer() {
-        Task { await WindowState.sharedMCPService.leave(windowID: windowID) }
-    }
 }
