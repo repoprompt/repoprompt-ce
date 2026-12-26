@@ -208,16 +208,12 @@ final class WorkspaceCatalogStore {
     }
 
     func storeDecodedModels(
-        _ models: [UUID: WorkspaceModel],
+        _ prepared: WorkspaceDocumentPreparation.Catalog,
         for records: [DomainWorkspaceSnapshot]
     ) {
         for record in records {
             let id = record.document.workspaceID
-            guard let model = models[id] else { continue }
-            let decodedByteCost = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(
-                for: model,
-                inputByteCount: record.document.documentBytes.count
-            )
+            guard let model = prepared.models[id], let decodedByteCost = prepared.decodedByteCosts[id] else { continue }
             removeDecodedModel(for: id)
             guard decodedModelEntryLimit > 0, decodedByteCost <= decodedModelByteLimit else { continue }
             decodedModelsByID[id] = CachedDecodedWorkspace(
@@ -228,8 +224,8 @@ final class WorkspaceCatalogStore {
             )
             decodedModelOrder.append(id)
             cachedDecodedModelBytes += decodedByteCost
+            evictDecodedModelsIfNeeded()
         }
-        evictDecodedModelsIfNeeded()
     }
 
     func pruneDecodedModels(keeping validWorkspaceIDs: Set<UUID>) {

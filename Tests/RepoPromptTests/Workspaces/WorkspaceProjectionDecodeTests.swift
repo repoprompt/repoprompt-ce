@@ -817,6 +817,40 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertLessThanOrEqual(totalEntries, 1)
         }
 
+        func testOversizedLegacyWorkspaceRetainsTabIdentityUntilNormalizationFinishes() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.setDecodedByteLimitForTesting(1)
+            var legacy = WorkspaceProjectionDecodeFixture(workload: .ordinary).model(revision: 1)
+            legacy.composeTabs = []
+            legacy.activeComposeTabID = nil
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("normalization-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let url = dir.appendingPathComponent("workspace.json")
+            try JSONEncoder().encode(legacy).write(to: url, options: .atomic)
+
+            var first = try cache.loadWorkspace(at: url)
+            var competitor = try cache.loadWorkspace(at: url)
+            let id = try XCTUnwrap(first.workspace.activeComposeTabID)
+            XCTAssertNotEqual(competitor.workspace.activeComposeTabID, id)
+            XCTAssertTrue(first.normalizationRequiresSave)
+            XCTAssertEqual(cache.combinedDecodedBytesForTesting(), 0)
+            let claimID = try XCTUnwrap(cache.claimNormalizationSave(for: &first))
+            XCTAssertNil(cache.claimNormalizationSave(for: &competitor))
+            XCTAssertEqual(competitor.workspace.activeComposeTabID, id)
+            XCTAssertTrue(competitor.cacheHit)
+            let second = try cache.loadWorkspace(at: url)
+            XCTAssertEqual(second.cacheKey, first.cacheKey)
+            XCTAssertEqual(second.workspace.activeComposeTabID, id)
+            XCTAssertEqual(second.workspace.composeTabs.map(\.id), [id])
+            cache.finishNormalizationSave(for: first.cacheKey, claimID: claimID)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: first.cacheKey, claimID: claimID))
+            XCTAssertEqual(cache.combinedDecodedBytesForTesting(), 0)
+            let after = try cache.loadWorkspace(at: url)
+            XCTAssertFalse(after.cacheHit)
+            XCTAssertNotEqual(after.workspace.activeComposeTabID, id)
+        }
+
         /// Evicting LRU entries under tight cache limits must not drop an active
         /// normalization-save claim, and `finishNormalizationSave` must reclaim its
         /// file-cache accounting cleanly.
@@ -831,16 +865,23 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
 
             let rev1Bytes = try fixture.bytes(revision: 1)
             try rev1Bytes.write(to: fileURL, options: .atomic)
-            let loaded = try cache.loadWorkspace(at: fileURL)
-            XCTAssertTrue(cache.claimNormalizationSave(for: loaded.cacheKey))
+            var loaded = try cache.loadWorkspace(at: fileURL)
+            let claimID = try XCTUnwrap(cache.claimNormalizationSave(for: &loaded))
 
             cache.setDecodeCacheLimitsForTesting(maxEntries: 2, maxInputBytes: .max)
             _ = try fixture.decode(fixture.bytes(revision: 2))
             _ = try fixture.decode(fixture.bytes(revision: 3))
 
-            XCTAssertTrue(cache.isNormalizationSaveClaimed(for: loaded.cacheKey))
-            cache.finishNormalizationSave(for: loaded.cacheKey)
-            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: loaded.cacheKey))
+            XCTAssertTrue(cache.isNormalizationSaveClaimed(for: loaded.cacheKey, claimID: claimID))
+            cache.invalidate(url: fileURL)
+            var reloaded = try cache.loadWorkspace(at: fileURL)
+            XCTAssertEqual(reloaded.cacheKey, loaded.cacheKey)
+            let replacement = try XCTUnwrap(cache.claimNormalizationSave(for: &reloaded))
+            cache.finishNormalizationSave(for: loaded.cacheKey, claimID: claimID)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: loaded.cacheKey, claimID: claimID))
+            XCTAssertTrue(cache.isNormalizationSaveClaimed(for: reloaded.cacheKey, claimID: replacement))
+            cache.finishNormalizationSave(for: reloaded.cacheKey, claimID: replacement)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: reloaded.cacheKey, claimID: replacement))
             XCTAssertEqual(cache.fileCacheStatsForTesting().entries, 0)
             XCTAssertEqual(cache.fileCacheStatsForTesting().decodedBytes, 0)
         }

@@ -944,12 +944,16 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
 
             let snapshot = await runtime.workspaceStore.snapshot()
             let snapshotsByID = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map { ($0.document.workspaceID, $0) })
-            let modelsByID = Dictionary(uniqueKeysWithValues: models.map { ($0.id, $0) })
+            let preparation = WorkspaceFileDecodeCache.shared.documentPreparation
 
             // 1. Entry bound evicts least-recently-used decoded models.
             catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 2, maxDecodedBytes: 32 * 1024 * 1024)
             let orderedRecords = try models.map { try XCTUnwrap(snapshotsByID[$0.id]) }
-            catalogStore.storeDecodedModels(modelsByID, for: orderedRecords)
+            let prepared = try await preparation.decode(orderedRecords)
+            XCTAssertFalse(prepared.wasOnMainThread)
+            XCTAssertTrue(prepared.failedIDs.isEmpty)
+            XCTAssertEqual(prepared.decodedByteCosts.count, orderedRecords.count)
+            catalogStore.storeDecodedModels(prepared, for: orderedRecords)
             var stats = catalogStore.decodedCacheStatsForTesting()
             XCTAssertEqual(stats.entries, 2)
             XCTAssertEqual(stats.orderCount, 2)
@@ -970,7 +974,8 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
                 inputByteCount: orderedRecords[3].document.documentBytes.count
             )
             catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 64, maxDecodedBytes: singleCost + singleCost / 2)
-            catalogStore.storeDecodedModels(modelsByID, for: [orderedRecords[2], orderedRecords[3]])
+            XCTAssertEqual(prepared.decodedByteCosts[models[3].id], singleCost)
+            catalogStore.storeDecodedModels(prepared, for: [orderedRecords[2], orderedRecords[3]])
             stats = catalogStore.decodedCacheStatsForTesting()
             XCTAssertEqual(stats.entries, 1)
             XCTAssertLessThanOrEqual(stats.decodedBytes, singleCost + singleCost / 2)
@@ -999,7 +1004,8 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             try await waitUntil { catalogStore.entry(id: mutatedID)?.revisions == workingSnapshot.revisions }
 
             catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 64, maxDecodedBytes: 32 * 1024 * 1024)
-            catalogStore.storeDecodedModels([mutatedID: dirtyModel], for: [workingSnapshot])
+            let working = try await preparation.decode([workingSnapshot])
+            catalogStore.storeDecodedModels(working, for: [workingSnapshot])
             XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 1)
 
             let saveOutcome = await runtime.workspaceStore.execute(.init(

@@ -153,7 +153,7 @@ package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Senda
 /// from digest-only `[UUID: String]` tables. Evicting an entry is always lossless
 /// because each `LazyWorkspaceContextsIndex` retains the document's shared `Data`
 /// buffer and re-extracts identically on demand.
-fileprivate final class DomainWorkspaceContextCache: @unchecked Sendable {
+private final class DomainWorkspaceContextCache: Sendable {
     static let shared = DomainWorkspaceContextCache()
 
     struct PayloadKey: Hashable {
@@ -375,7 +375,7 @@ fileprivate final class DomainWorkspaceContextCache: @unchecked Sendable {
 /// used for payloads. Keep only the shared document bytes on each instance and
 /// extract individual payloads or digest-only tables on demand through bounded
 /// process-wide caches.
-fileprivate final class LazyWorkspaceContextsIndex: @unchecked Sendable {
+private final class LazyWorkspaceContextsIndex: Sendable {
     private let workspaceBytes: Data
     private let extractLock = NSLock()
 
@@ -541,11 +541,11 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
     package var contentDigest: String {
         switch payload {
         case let .materialized(_, digest):
-            return digest
+            digest
         case let .deferred(index, contextID):
             // If canonical serialization ever fails, invalidate on any document change.
             // Reading or exporting that context still throws rather than returning empty bytes.
-            return (try? index.digest(for: contextID)) ?? index.workspaceDigest
+            (try? index.digest(for: contextID)) ?? index.workspaceDigest
         }
     }
 

@@ -67,7 +67,15 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
     private var cachedWorkspacesByKey: [WorkspaceFileDecodeCacheKey: FileCachedWorkspace] = [:]
     private var fileKeyOrder: [WorkspaceFileDecodeCacheKey] = [] // oldest first (LRU)
     private var cachedFileDecodedBytes = 0
-    private var scheduledNormalizationSaveKeys: Set<WorkspaceFileDecodeCacheKey> = []
+
+    /// The writer already holds this model. Share its synthesized identities with concurrent
+    /// readers only for the lifetime of that write, independent of either LRU budget.
+    private struct NormalizationSave {
+        let id: UUID
+        let result: WorkspaceFileCachedLoadResult
+    }
+
+    private var normalizationSaves: [WorkspaceFileDecodeCacheKey: NormalizationSave] = [:]
 
     /// Digest-keyed decode cache: `decodeWorkspace(documentBytes:)` is a pure
     /// function of the input bytes, so identical document payloads (the same
@@ -137,24 +145,32 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
         return max(total, inputByteCount ?? 0)
     }
 
+    private func cachedLoadLocked(for key: WorkspaceFileDecodeCacheKey) -> WorkspaceFileCachedLoadResult? {
+        if let pending = normalizationSaves[key] {
+            return pending.result
+        }
+        guard var cached = cachedWorkspacesByKey[key] else { return nil }
+        cached.accessSequence = nextAccessSequenceLocked()
+        cachedWorkspacesByKey[key] = cached
+        fileKeyOrder.removeAll { $0 == key }
+        fileKeyOrder.append(key)
+        return cacheHit(for: key, workspace: cached.workspace)
+    }
+
+    private func cacheHit(for key: WorkspaceFileDecodeCacheKey, workspace: WorkspaceModel) -> WorkspaceFileCachedLoadResult {
+        WorkspaceFileCachedLoadResult(
+            workspace: workspace,
+            cacheHit: true,
+            composeTabsNormalized: workspace.normalizationRequiresSave,
+            cacheKey: key
+        )
+    }
+
     func loadWorkspace(at fileURL: URL) throws -> WorkspaceFileCachedLoadResult {
         let keyBeforeRead = try metadataKey(for: fileURL)
-        lock.lock()
-        if var cached = cachedWorkspacesByKey[keyBeforeRead] {
-            cached.accessSequence = nextAccessSequenceLocked()
-            cachedWorkspacesByKey[keyBeforeRead] = cached
-            fileKeyOrder.removeAll { $0 == keyBeforeRead }
-            fileKeyOrder.append(keyBeforeRead)
-            let workspace = cached.workspace
-            lock.unlock()
-            return WorkspaceFileCachedLoadResult(
-                workspace: workspace,
-                cacheHit: true,
-                composeTabsNormalized: workspace.normalizationRequiresSave,
-                cacheKey: keyBeforeRead
-            )
+        if let hit = lock.withLock({ cachedLoadLocked(for: keyBeforeRead) }) {
+            return hit
         }
-        lock.unlock()
 
         let standardizedURL = URL(fileURLWithPath: keyBeforeRead.standardizedPath)
         let data = try Data(contentsOf: standardizedURL)
@@ -175,6 +191,11 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
                 inputByteCount: data.count
             )
             lock.lock()
+            defer { lock.unlock() }
+            // A competing reader may have claimed the save during decoding.
+            if let hit = cachedLoadLocked(for: keyBeforeRead) {
+                return hit
+            }
             pruneSupersededFileKeysLocked(
                 standardizedPath: keyBeforeRead.standardizedPath,
                 keeping: keyBeforeRead
@@ -190,7 +211,6 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
                 cachedFileDecodedBytes += decodedByteCost
                 evictCombinedLocked()
             }
-            lock.unlock()
         }
 
         return WorkspaceFileCachedLoadResult(
@@ -326,7 +346,7 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
         while cachedWorkspacesByKey.count + cachedDecodesByDigest.count > decodeCacheEntryLimit
             || cachedFileDecodedBytes + cachedDecodeDecodedBytes > decodeCacheDecodedByteLimit
         {
-            let candidateFileKey = fileKeyOrder.first { !scheduledNormalizationSaveKeys.contains($0) }
+            let candidateFileKey = fileKeyOrder.first
             let candidateDigest = decodeOrder.first
             switch (candidateFileKey, candidateDigest) {
             case let (fileKey?, digest?):
@@ -362,25 +382,33 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
         )
     }
 
-    func claimNormalizationSave(for key: WorkspaceFileDecodeCacheKey) -> Bool {
+    /// If both readers finished decoding before either claimed the save, the later
+    /// reader must adopt the same tab identities that the first reader will persist.
+    func claimNormalizationSave(for candidate: inout WorkspaceFileCachedLoadResult) -> UUID? {
         lock.lock()
         defer { lock.unlock() }
-        guard !scheduledNormalizationSaveKeys.contains(key) else { return false }
-        scheduledNormalizationSaveKeys.insert(key)
-        return true
+        let key = candidate.cacheKey
+        if let winner = normalizationSaves[key] {
+            candidate = winner.result
+            return nil
+        }
+        let id = UUID()
+        normalizationSaves[key] = NormalizationSave(id: id, result: cacheHit(for: key, workspace: candidate.workspace))
+        removeFileEntryLocked(for: key)
+        return id
     }
 
-    func isNormalizationSaveClaimed(for key: WorkspaceFileDecodeCacheKey) -> Bool {
+    func isNormalizationSaveClaimed(for key: WorkspaceFileDecodeCacheKey, claimID: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return scheduledNormalizationSaveKeys.contains(key)
+        return normalizationSaves[key]?.id == claimID
     }
 
-    func finishNormalizationSave(for key: WorkspaceFileDecodeCacheKey) {
+    func finishNormalizationSave(for key: WorkspaceFileDecodeCacheKey, claimID: UUID) {
         lock.lock()
         defer { lock.unlock() }
-        scheduledNormalizationSaveKeys.remove(key)
-        pruneSupersededFileKeysLocked(standardizedPath: key.standardizedPath, keeping: nil)
+        guard normalizationSaves[key]?.id == claimID else { return }
+        normalizationSaves[key] = nil
     }
 
     func invalidate(url: URL) {
@@ -388,7 +416,7 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         pruneSupersededFileKeysLocked(standardizedPath: standardizedPath, keeping: nil)
-        scheduledNormalizationSaveKeys = scheduledNormalizationSaveKeys.filter { $0.standardizedPath != standardizedPath }
+        normalizationSaves = normalizationSaves.filter { $0.key.standardizedPath != standardizedPath }
     }
 
     #if DEBUG
@@ -398,7 +426,7 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
             cachedWorkspacesByKey.removeAll()
             fileKeyOrder.removeAll()
             cachedFileDecodedBytes = 0
-            scheduledNormalizationSaveKeys.removeAll()
+            normalizationSaves.removeAll()
             cachedDecodesByDigest.removeAll()
             decodeOrder.removeAll()
             cachedDecodeInputBytes = 0
