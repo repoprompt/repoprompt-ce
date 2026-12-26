@@ -1569,9 +1569,9 @@ extension ServerNetworkManager {
                                     admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline
                                 )
                                 let resolvedOperation: @Sendable (PromptExportProviderEntryBridge?, ToolInvocationContext) async throws -> Value = { providerEntryBridge, invocationContext in
-                                    let diagnosticAdapter = MCPInvocationDiagnosticAdapter()
-                                    return try await MCPDomainMutationCall.$current.withValue(mutationCall) {
-                                        try await resolvedInvocation.invoke(
+                                    try await MCPOracleLogPagingGate.invoke(toolName: toolName, args: effectiveArgs, connectionID: connectionID, windowID: chosenID, resolvedTool: resolvedTool, manager: self, mutationCall: mutationCall) {
+                                        let diagnosticAdapter = MCPInvocationDiagnosticAdapter()
+                                        return try await resolvedInvocation.invoke(
                                             context: invocationContext,
                                             providerEntry: providerEntryBridge,
                                             diagnosticSink: { diagnosticAdapter.report($0) },
@@ -1799,5 +1799,139 @@ extension ServerNetworkManager {
             } // withPermit wrapper
         } // LimiterEnvelope wrapper
         return await finalizeToolResult(result)
+    }
+}
+
+private enum MCPOracleLogPagingGate {
+    private static let actionBearingTools: Set<String> = [
+        MCPWindowToolName.askOracle,
+        MCPWindowToolName.oracleSend,
+        MCPWindowToolName.contextBuilder,
+        MCPWindowToolName.oracleChatLog
+    ]
+
+    private static func valueContainsOracleActions(_ value: Value) -> Bool {
+        guard case let .object(obj) = value else { return false }
+        if obj["actions"] != nil { return true }
+        for nested in ["plan", "review"] {
+            if let child = obj[nested], valueContainsOracleActions(child) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func invoke(
+        toolName: String,
+        args: [String: Value],
+        connectionID: UUID,
+        windowID: Int?,
+        resolvedTool: MCPDomainHostResolution,
+        manager: ServerNetworkManager,
+        mutationCall: MCPDomainMutationCall?,
+        execute: () async throws -> Value
+    ) async throws -> Value {
+        let isExplicitOraclePage = toolName == MCPWindowToolName.oracleChatLog && args["page"] != nil
+        if isExplicitOraclePage {
+            let requestedOp = try OracleBackgroundContract.operation(args, read: true)
+            let allowedOps = await advertisedOracleLogPagingOperations(
+                connectionID: connectionID,
+                scope: resolvedTool.scope,
+                windowID: windowID,
+                expectedRegistrationHandle: resolvedTool.registrationHandle,
+                on: manager
+            )
+            guard allowedOps.contains(requestedOp) else {
+                throw MCPError.invalidRequest("oracle_chat_log paging is unavailable for this connection or route.")
+            }
+        }
+        let value = try await MCPDomainMutationCall.$current.withValue(mutationCall) {
+            try await execute()
+        }
+        if !isExplicitOraclePage,
+           actionBearingTools.contains(toolName),
+           valueContainsOracleActions(value)
+        {
+            let allowedOps = await advertisedOracleLogPagingOperations(
+                connectionID: connectionID,
+                scope: resolvedTool.scope,
+                windowID: windowID,
+                expectedRegistrationHandle: toolName == MCPWindowToolName.oracleChatLog
+                    ? resolvedTool.registrationHandle
+                    : nil,
+                on: manager
+            )
+            return OracleLogPage.filterActions(in: value, allowOperation: { allowedOps.contains($0) })
+        }
+        return value
+    }
+
+    private static func advertisedOracleLogPagingOperations(
+        connectionID: UUID,
+        scope: MCPDomainToolRegistrationScope,
+        windowID: Int?,
+        expectedRegistrationHandle: MCPDomainToolRegistrationHandle?,
+        on manager: isolated ServerNetworkManager
+    ) async -> Set<String> {
+        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
+        let targetWindowID = manager.presentationWindowByConnection[connectionID] ?? windowID
+        let routeSupport = await manager.resolvedRouteToolSupport(
+            forConnection: connectionID,
+            windowID: targetWindowID
+        )
+        let policy = manager.effectivePolicyState(for: connectionID)
+        let isGloballyEnabled = manager.isEnabledState
+        let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
+            restricted: policy.restricted,
+            additional: policy.additional,
+            taskLabelKind: policy.taskLabelKind,
+            allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
+        )
+        if let expectedRegistrationHandle {
+            guard let resolved = try? await manager.domainHost.resolve(toolName: MCPWindowToolName.oracleChatLog, scope: scope),
+                  resolved.registrationHandle == expectedRegistrationHandle
+            else {
+                return []
+            }
+        }
+        guard let current = await manager.domainHost.advertisedTool(
+            named: MCPWindowToolName.oracleChatLog,
+            scope: scope,
+            request: MCPDomainCatalogAdvertisementRequest(
+                isGloballyEnabled: isGloballyEnabled,
+                disabledToolNames: disabled,
+                policy: domainPolicy,
+                routeToolSupport: routeSupport
+            )
+        ) else {
+            return []
+        }
+        let freshPolicy = manager.effectivePolicyState(for: connectionID)
+        guard manager.isEnabledState == isGloballyEnabled,
+              (manager.presentationWindowByConnection[connectionID] ?? windowID) == targetWindowID,
+              freshPolicy.restricted == policy.restricted,
+              freshPolicy.additional == policy.additional,
+              freshPolicy.taskLabelKind == policy.taskLabelKind,
+              freshPolicy.allowsAgentExternalControlTools == policy.allowsAgentExternalControlTools,
+              freshPolicy.purpose == policy.purpose
+        else {
+            return []
+        }
+        let projectedSchema = ServerNetworkManager.projectedToolSchema(
+            current.inputSchema,
+            toolName: current.name,
+            purpose: freshPolicy.purpose
+        )
+        guard let properties = projectedSchema.objectValue?["properties"]?.objectValue,
+              properties["page"] != nil
+        else {
+            return []
+        }
+        let advertisedOps: Set<String> = if let enumValues = properties["op"]?.objectValue?["enum"]?.arrayValue {
+            Set(enumValues.compactMap(\.stringValue))
+        } else {
+            ["read", "collect"]
+        }
+        return Set(advertisedOps.filter { routeSupport.supports(toolName: MCPWindowToolName.oracleChatLog, operation: $0) })
     }
 }

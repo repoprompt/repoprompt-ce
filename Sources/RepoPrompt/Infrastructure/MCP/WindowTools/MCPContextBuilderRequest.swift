@@ -9,6 +9,9 @@ struct MCPContextBuilderRequest {
     let exportResponse: Bool
 
     nonisolated init(_ args: [String: Value]) throws {
+        guard args["page"] == nil else {
+            throw MCPError.invalidParams("page is only supported on oracle_chat_log.")
+        }
         guard args["context_pack_ref"] == nil else {
             throw MCPError.invalidParams(
                 "context_pack_ref is accepted only by the direct-headless Context Builder adapter."
@@ -132,11 +135,21 @@ struct ContextBuilderToolResult: Codable {
         if let responseType {
             obj["response_type"] = .string(responseType)
         }
+        var liftedActions: [Value] = []
         if let plan {
-            obj["plan"] = plan.toMCPValue()
+            obj["plan"] = plan.toMCPValue(includeActions: false)
+            if let actions = plan.actions {
+                liftedActions.append(contentsOf: actions)
+            }
         }
         if let review {
-            obj["review"] = review.toMCPValue()
+            obj["review"] = review.toMCPValue(includeActions: false)
+            if let actions = review.actions {
+                liftedActions.append(contentsOf: actions)
+            }
+        }
+        if !liftedActions.isEmpty {
+            obj["actions"] = .array(liftedActions)
         }
         if let hint = followUpHint {
             obj["follow_up_hint"] = .string(hint)

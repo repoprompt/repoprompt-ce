@@ -839,12 +839,18 @@ extension OracleViewModel {
         try contextBuilderScope?.admitSuccess()
 
         // ────────── 6. Build typed reply ──────────
+        let actions = await OracleConversationHistory.verifiedStandaloneRowActions(
+            chatID: chatID, queryID: queryId, response: response,
+            workspace: (tabContext?.workspaceID ?? workspaceManager.activeWorkspaceID).flatMap { id in workspaceManager.workspaces.first { $0.id == id } },
+            tabID: tabID, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID, chatData: chatData
+        )
         let replyObj = ChatSendReply(
             chatId: chatID,
             shortId: sessions.first(where: { $0.id == chatID })?.shortID ?? "",
             mode: mode,
             response: response,
-            errors: nil
+            errors: nil,
+            actions: actions
         )
 
         // Serialise to MCP Value → dictionary
@@ -973,9 +979,9 @@ extension OracleViewModel {
     ) async throws -> [String: Value] {
         guard let workspace = workspaceManager.activeWorkspace else { throw ChatToolError.invalidParams("Oracle workspace is unavailable") }
         let history = OracleConversationHistory(workspace: workspace, data: chatData, tabID: tabID, sessionID: agentModeSessionID, runID: agentModeRunID)
-        let loaded = try await history.lookup(args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard workspaceManager.activeWorkspaceID == workspace.id else { throw MCPFileToolAuthorityFailure.superseded }
-        return OracleConversationHistory.log(loaded, args: args, tabID: tabID)
+        return try await history.readLog(args: args, store: oracleConversationStore) {
+            guard self.workspaceManager.activeWorkspaceID == workspace.id else { throw MCPFileToolAuthorityFailure.superseded }
+        }
     }
 
     /// Full implementation of **chat_list** MCP tool.
@@ -1251,7 +1257,7 @@ extension OracleViewModel {
         let providerCleanupHandle = runtimeOutput.providerCleanupHandle
 
         // 5) Create persisted ChatSession
-        let (session, shortID) = try await createSessionFromHeadlessRun(
+        let (session, shortID, assistantMessageID) = try await createSessionFromHeadlessRun(
             prompt: trimmedPrompt,
             response: trimmedResponse,
             model: model,
@@ -1268,13 +1274,16 @@ extension OracleViewModel {
         didScheduleProviderCleanup = true
         Task { await headlessRuntime.cleanup(providerCleanupHandle, model: model) }
 
+        let action = await OracleConversationHistory.buildStandaloneRowAction(chatID: session.id, rowID: assistantMessageID, text: trimmedResponse.trimmingCharacters(in: .whitespacesAndNewlines))
+
         // 6) Return ChatSendReply
         return ChatSendReply(
             chatId: session.id,
             shortId: shortID,
             mode: mode.mcpModeName,
             response: trimmedResponse,
-            errors: nil
+            errors: nil,
+            actions: [action]
         )
     }
 
@@ -1294,7 +1303,7 @@ extension OracleViewModel {
         agentModeSessionID: UUID? = nil,
         agentModeRunID: UUID? = nil,
         setActiveForTab: Bool = false
-    ) async throws -> (session: ChatSession, shortID: String) {
+    ) async throws -> (session: ChatSession, shortID: String, assistantMessageID: UUID) {
         let workspace: WorkspaceModel? = if let workspaceID {
             workspaceManager.workspaces.first(where: { $0.id == workspaceID })
         } else {
@@ -1384,6 +1393,6 @@ extension OracleViewModel {
             sessions.append(session)
         }
 
-        return (session, session.shortID)
+        return (session, session.shortID, aiMsg.id)
     }
 }

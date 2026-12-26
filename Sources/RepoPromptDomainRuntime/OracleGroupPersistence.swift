@@ -54,6 +54,12 @@ package enum OracleStoredConversation {
     case group(OracleGroupDocument)
 }
 
+package enum OracleGroupLogSnapshotQuery: Sendable {
+    case group(OracleGroupID)
+    case member(OracleMemberLookup)
+    case latest
+}
+
 package struct OracleArtifactReservation {
     package let id: UUID
     package let artifactID: String
@@ -550,6 +556,52 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
         }
     }
 
+    package func loadLogSnapshot(
+        _ query: OracleGroupLogSnapshotQuery,
+        owner: OracleConversationOwner
+    ) async throws -> OracleGroupDocument? {
+        try await perform { files in
+            let locked = try files.withSharedReadOnlyLockIfPresent {
+                let snapshot = try files.readOnlySnapshotView()
+                switch query {
+                case let .group(groupID):
+                    guard let group = try snapshot.loadGroup(groupID) else { return nil as OracleGroupDocument? }
+                    guard group.owner == owner else { throw OraclePersistenceError.ownerMismatch }
+                    try snapshot.validate(group)
+                    try snapshot.validateIndex(for: group)
+                    return group
+
+                case let .member(member):
+                    let index = try snapshot.loadIndex(checkMissingIndexAgainstGroupFiles: false)
+                    let matches = index.entries.filter {
+                        $0.owner == owner && $0.publicChatID == member.publicChatID
+                    }
+                    guard matches.count <= 1 else { throw OraclePersistenceError.ambiguousMemberAlias }
+                    guard let match = matches.first else { return nil as OracleGroupDocument? }
+                    guard let group = try snapshot.loadGroup(match.groupID) else {
+                        throw OraclePersistenceError.invalidDocument("member_index_missing_group")
+                    }
+                    guard group.owner == owner else { throw OraclePersistenceError.ownerMismatch }
+                    try snapshot.validate(group)
+                    try snapshot.validateIndex(for: group)
+                    return group
+
+                case .latest:
+                    let groups = try snapshot.loadAndValidateAllGroups()
+                        .filter { $0.owner == owner }
+                    return groups.max { lhs, rhs in lhs.updatedAt < rhs.updatedAt }
+                }
+            }
+            switch locked {
+            case let .locked(result):
+                return result
+            case .missingLock:
+                try files.requirePristineStoreWithoutLock()
+                return nil
+            }
+        }
+    }
+
     package func loadMostRecentConversation(
         owner: OracleConversationOwner
     ) async throws -> OracleStoredConversation? {
@@ -831,6 +883,7 @@ private struct OracleStorageFiles: @unchecked Sendable {
     let cancellation: DomainBlockingCancellation
     let mutationObserver: DomainOracleConversationStore.MutationObserver
     var bootstrapCancellation: (() throws -> Void)? = nil
+    var overlay: [String: Data?]? = nil
 
     private func checkCancellation() throws {
         try cancellation.check()
@@ -876,7 +929,26 @@ private struct OracleStorageFiles: @unchecked Sendable {
     }
 
     func exists(_ url: URL) -> Bool {
-        FileManager.default.fileExists(atPath: url.path)
+        if let overlay {
+            let rel = relative(url)
+            if let entry = overlay[rel] {
+                return entry != nil
+            }
+        }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func readData(_ url: URL) throws -> Data {
+        if let overlay {
+            let rel = relative(url)
+            if let entry = overlay[rel] {
+                guard let data = entry else {
+                    throw OraclePersistenceError.invalidDocument("missing_overlay_file")
+                }
+                return data
+            }
+        }
+        return try Data(contentsOf: url)
     }
 
     func groupURL(_ id: OracleGroupID) -> URL {
@@ -893,6 +965,45 @@ private struct OracleStorageFiles: @unchecked Sendable {
 
     func withMutationLock<T>(_ body: () throws -> T) throws -> T {
         try DomainPersistenceLock.withLock(at: mutationLockURL, cancellation: cancellation, body)
+    }
+
+    func withSharedReadOnlyLockIfPresent<T>(_ body: () throws -> T) throws -> DomainPersistenceLock.SharedReadOnlyLockResult<T> {
+        try DomainPersistenceLock.withSharedReadOnlyLockIfPresent(
+            at: mutationLockURL,
+            cancellation: cancellation,
+            body
+        )
+    }
+
+    func requirePristineStoreWithoutLock() throws {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) else {
+            return
+        }
+        guard isDirectory.boolValue else {
+            throw OraclePersistenceError.invalidDocument("missing_mutation_lock")
+        }
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil
+        )
+        guard entries.isEmpty else {
+            throw OraclePersistenceError.invalidDocument("missing_mutation_lock")
+        }
+    }
+
+    func readOnlySnapshotView() throws -> OracleStorageFiles {
+        var map: [String: Data?] = [:]
+        for (_, journal) in try sortedPendingJournals() {
+            for write in journal.writes {
+                try checkCancellation()
+                let (normalizedPath, _) = try validatedRelativePath(write.relativePath)
+                map[normalizedPath] = write.data
+            }
+        }
+        var copy = self
+        copy.overlay = map
+        return copy
     }
 
     func commit(_ writes: [OracleTransactionWrite]) throws {
@@ -915,18 +1026,28 @@ private struct OracleStorageFiles: @unchecked Sendable {
         )
     }
 
-    func recoverTransactions() throws {
-        guard exists(transactionsDirectory) else { return }
+    private func sortedPendingJournals() throws -> [(url: URL, journal: OracleTransactionJournal)] {
+        guard FileManager.default.fileExists(atPath: transactionsDirectory.path) else { return [] }
         let urls = try FileManager.default.contentsOfDirectory(
             at: transactionsDirectory,
             includingPropertiesForKeys: nil
         ).filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var result: [(URL, OracleTransactionJournal)] = []
+        result.reserveCapacity(urls.count)
         for url in urls {
             try checkCancellation()
             let journal = try decode(OracleTransactionJournal.self, from: Data(contentsOf: url))
             guard journal.version == OracleTransactionJournal.currentVersion else {
                 throw OraclePersistenceError.futureSchema(journal.version)
             }
+            result.append((url, journal))
+        }
+        return result
+    }
+
+    func recoverTransactions() throws {
+        for (url, journal) in try sortedPendingJournals() {
+            try checkCancellation()
             try apply(journal, notify: false)
             try FileManager.default.removeItem(at: url)
         }
@@ -945,28 +1066,37 @@ private struct OracleStorageFiles: @unchecked Sendable {
         }
     }
 
-    private func validatedURL(for relativePath: String) throws -> URL {
+    private func validatedRelativePath(_ relativePath: String) throws -> (String, URL) {
         guard !relativePath.isEmpty,
               !relativePath.hasPrefix("/"),
-              !relativePath.split(separator: "/").contains("..")
+              !relativePath.hasSuffix("/"),
+              !relativePath.contains("//")
         else {
+            throw OraclePersistenceError.invalidDocument("invalid_transaction_path")
+        }
+        let segments = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.contains(".."), !segments.contains("."), !segments.contains("") else {
             throw OraclePersistenceError.invalidDocument("invalid_transaction_path")
         }
         let allowed = ["groups/", "artifacts/", "index.json"]
         guard allowed.contains(where: { relativePath == $0 || relativePath.hasPrefix($0) }) else {
             throw OraclePersistenceError.invalidDocument("invalid_transaction_path")
         }
-        return root.appendingPathComponent(relativePath)
+        return (relativePath, root.appendingPathComponent(relativePath))
     }
 
-    func loadIndex() throws -> OracleMemberIndexDocument {
+    private func validatedURL(for relativePath: String) throws -> URL {
+        try validatedRelativePath(relativePath).1
+    }
+
+    func loadIndex(checkMissingIndexAgainstGroupFiles: Bool = true) throws -> OracleMemberIndexDocument {
         guard exists(indexURL) else {
-            if try hasGroupFiles() {
+            if checkMissingIndexAgainstGroupFiles, try hasGroupFiles() {
                 throw OraclePersistenceError.invalidDocument("missing_member_index")
             }
             return OracleMemberIndexDocument()
         }
-        let index = try decode(OracleMemberIndexDocument.self, from: Data(contentsOf: indexURL))
+        let index = try decode(OracleMemberIndexDocument.self, from: readData(indexURL))
         guard index.version == OracleMemberIndexDocument.currentVersion else {
             throw OraclePersistenceError.futureSchema(index.version)
         }
@@ -980,14 +1110,26 @@ private struct OracleStorageFiles: @unchecked Sendable {
     }
 
     func loadAndValidateAllGroups() throws -> [OracleGroupDocument] {
-        let urls: [URL] = if exists(groupsDirectory) {
-            try FileManager.default.contentsOfDirectory(
+        var groupRelativePaths = Set<String>()
+        if FileManager.default.fileExists(atPath: groupsDirectory.path) {
+            let diskURLs = try FileManager.default.contentsOfDirectory(
                 at: groupsDirectory,
                 includingPropertiesForKeys: nil
             ).filter { $0.pathExtension == "json" }
-        } else {
-            []
+            for url in diskURLs {
+                groupRelativePaths.insert("groups/\(url.lastPathComponent)")
+            }
         }
+        if let overlay {
+            for (path, data) in overlay where path.hasPrefix("groups/") && path.hasSuffix(".json") {
+                if data != nil {
+                    groupRelativePaths.insert(path)
+                } else {
+                    groupRelativePaths.remove(path)
+                }
+            }
+        }
+        let urls = groupRelativePaths.sorted().map { root.appendingPathComponent($0) }
         var seen = Set<UUID>()
         var groups: [OracleGroupDocument] = []
         for url in urls {
@@ -1005,7 +1147,7 @@ private struct OracleStorageFiles: @unchecked Sendable {
     }
 
     func decodeGroup(from url: URL) throws -> OracleGroupDocument {
-        let stored = try decode(OracleGroupDocument.self, from: Data(contentsOf: url))
+        let stored = try decode(OracleGroupDocument.self, from: readData(url))
         guard UUID(uuidString: url.deletingPathExtension().lastPathComponent) == stored.group.id.rawValue else {
             throw OraclePersistenceError.invalidDocument("group_filename_identity_mismatch")
         }
@@ -1056,11 +1198,26 @@ private struct OracleStorageFiles: @unchecked Sendable {
     }
 
     func hasGroupFiles() throws -> Bool {
-        guard exists(groupsDirectory) else { return false }
-        return try FileManager.default.contentsOfDirectory(
-            at: groupsDirectory,
-            includingPropertiesForKeys: nil
-        ).contains { $0.pathExtension == "json" }
+        var groupRelativePaths = Set<String>()
+        if FileManager.default.fileExists(atPath: groupsDirectory.path) {
+            let diskURLs = try FileManager.default.contentsOfDirectory(
+                at: groupsDirectory,
+                includingPropertiesForKeys: nil
+            ).filter { $0.pathExtension == "json" }
+            for url in diskURLs {
+                groupRelativePaths.insert("groups/\(url.lastPathComponent)")
+            }
+        }
+        if let overlay {
+            for (path, data) in overlay where path.hasPrefix("groups/") && path.hasSuffix(".json") {
+                if data != nil {
+                    groupRelativePaths.insert(path)
+                } else {
+                    groupRelativePaths.remove(path)
+                }
+            }
+        }
+        return !groupRelativePaths.isEmpty
     }
 
     func validatePreparedCreate(_ group: OracleGroupDocument) throws {
@@ -1173,7 +1330,7 @@ private struct OracleStorageFiles: @unchecked Sendable {
     }
 
     func validateIndex(for group: OracleGroupDocument) throws {
-        let entries = try loadIndex().entries.filter { $0.groupID == group.group.id }
+        let entries = try loadIndex(checkMissingIndexAgainstGroupFiles: overlay == nil).entries.filter { $0.groupID == group.group.id }
         guard entries.count == group.group.size,
               entries.map(\.laneIndex).sorted() == Array(group.members.indices)
         else {
@@ -1190,7 +1347,7 @@ private struct OracleStorageFiles: @unchecked Sendable {
 
     func validateIndexHasNoExtraEntries(for groups: [OracleGroupDocument]) throws {
         let known = Set(groups.map(\.group.id))
-        let extras = try loadIndex().entries.contains { !known.contains($0.groupID) }
+        let extras = try loadIndex(checkMissingIndexAgainstGroupFiles: !groups.isEmpty).entries.contains { !known.contains($0.groupID) }
         guard !extras else {
             throw OraclePersistenceError.invalidDocument("member_index_mismatch")
         }
@@ -1216,7 +1373,7 @@ private struct OracleStorageFiles: @unchecked Sendable {
     func loadArtifact(_ id: String) throws -> Data {
         let url = artifactURL(id)
         guard exists(url) else { throw OraclePersistenceError.artifactMissing(id) }
-        let data = try Data(contentsOf: url)
+        let data = try readData(url)
         guard DomainContentDigest.sha256(data) == id else {
             throw OraclePersistenceError.artifactDigestMismatch(id)
         }

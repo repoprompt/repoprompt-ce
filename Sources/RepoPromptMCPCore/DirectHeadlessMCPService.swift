@@ -401,7 +401,19 @@ package actor DirectHeadlessMCPService {
                 } else {
                     try await prepared.runtime.domainHost.invoke(invocation)
                 }
-                return Self.successResult(result)
+                let deliverableResult: Value = if !visibleNames.contains(MCPWindowToolName.oracleChatLog),
+                                                  [
+                                                      MCPWindowToolName.askOracle,
+                                                      MCPWindowToolName.oracleSend,
+                                                      MCPWindowToolName.contextBuilder,
+                                                      MCPWindowToolName.oracleChatLog
+                                                  ].contains(params.name)
+                {
+                    OracleLogPage.stripActions(from: result)
+                } else {
+                    result
+                }
+                return Self.successResult(deliverableResult)
             } catch {
                 return Self.errorResult(Self.wireMessage(for: error))
             }

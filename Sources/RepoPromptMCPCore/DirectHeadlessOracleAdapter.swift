@@ -4,6 +4,7 @@ import RepoPromptDomainRuntime
 
 protocol DirectHeadlessOracleStore: OracleGroupStore, OracleArtifactStore {
     func loadMostRecentConversation(owner: OracleConversationOwner) async throws -> OracleStoredConversation?
+    func loadLogSnapshot(_ query: OracleGroupLogSnapshotQuery, owner: OracleConversationOwner) async throws -> OracleGroupDocument?
 }
 
 extension DomainOracleConversationStore: DirectHeadlessOracleStore {}
@@ -183,34 +184,291 @@ actor DirectHeadlessOracleAdapter {
         return try await execute(plan, request: request)
     }
 
-    func log(chatID: String?, limit: Int) async throws -> Value {
-        let limit = max(1, min(limit, 50))
-        if let chatID {
-            let lookup = try OracleMemberLookup(publicChatID: chatID)
-            if let group = try await store.load(member: lookup, owner: owner) {
-                guard let laneIndex = group.members.firstIndex(where: { $0.publicChatID == chatID }) else {
-                    throw AdapterError.unknownChatID
-                }
-                return groupLog(group, laneIndex: laneIndex, limit: limit)
-            }
-            throw AdapterError.unknownChatID
-        }
+    private struct HeadlessGroupTurnItem {
+        let turnID: UUID
+        let role: OracleLogPage.Role
+        let source: OracleLogPage.SourceKind
+        let outcome: String
+        let text: String
 
-        let latestDirect = await provider.latestConversationReference()
-        guard let latest = try await store.loadMostRecentConversation(owner: owner) else {
-            return try await provider.conversationLog(id: nil, limit: limit)
+        var locatorKind: OracleLogPage.LocatorKind {
+            role == .user ? .headlessGroupUser : .headlessGroupAssistant
         }
-        if case let .group(group) = latest {
-            guard Self.prefersGroup(group, overDirectUpdatedAt: latestDirect?.updatedAt) else {
-                return try await provider.conversationLog(id: nil, limit: limit)
-            }
-            return groupLog(group, laneIndex: 0, limit: limit)
-        }
-        return try await provider.conversationLog(id: nil, limit: limit)
     }
 
-    func isGroupChat(chatID: String) async throws -> Bool {
-        try await store.load(member: OracleMemberLookup(publicChatID: chatID), owner: owner) != nil
+    func log(chatID: String?, limit: Int) async throws -> Value {
+        try await readLog(chatID: chatID, limit: limit, includeUser: false, pageRequest: nil)
+    }
+
+    func readLog(
+        chatID: String?,
+        limit: Int,
+        includeUser: Bool,
+        pageRequest: OracleLogPage.ReadRequest?
+    ) async throws -> Value {
+        let clampedLimit = max(1, min(limit, OracleLogPage.maxDiscoveryLimit))
+
+        switch pageRequest {
+        case let .slice(locator, offset, maxBytes, explicitMaxBytes):
+            guard let chatID,
+                  let groupID = locator.groupID,
+                  let laneIndex = locator.laneIndex,
+                  locator.kind == .headlessGroupUser || locator.kind == .headlessGroupAssistant
+            else {
+                throw MCPError.invalidParams("Invalid headless group page locator.")
+            }
+            let (group, member) = try await loadPinnedGroupMember(
+                publicChatID: chatID, expectedGroupID: groupID, expectedLaneIndex: laneIndex
+            )
+            guard let turn = group.turns.first(where: { $0.id.rawValue == locator.itemUUID }),
+                  turn.state == .terminal
+            else {
+                throw MCPError.invalidParams("Paged headless group turn is unavailable.")
+            }
+            let role: OracleLogPage.Role
+            let source: OracleLogPage.SourceKind
+            let outcome: String
+            let text: String
+            var isPartial = false
+            if locator.kind == .headlessGroupUser {
+                guard includeUser else {
+                    throw MCPError.invalidParams("Reading a user row requires include_user=true on every call.")
+                }
+                role = .user
+                source = .text
+                outcome = "completed"
+                text = turn.input.userMessage
+            } else {
+                guard turn.results.indices.contains(laneIndex) else {
+                    throw MCPError.invalidParams("Paged headless group lane is unavailable.")
+                }
+                let laneResult = turn.results[laneIndex]
+                role = .assistant
+                outcome = laneResult.status.rawValue
+                if laneResult.status == .completed, let response = laneResult.response {
+                    source = .response
+                    text = response
+                } else if let partial = laneResult.error?.partialResponse, !partial.isEmpty {
+                    source = .partialResponse
+                    text = partial
+                    isPartial = true
+                } else {
+                    throw MCPError.invalidParams("Paged headless group lane has no recoverable text.")
+                }
+            }
+            let owner = owner
+            let memberID = member.memberID.rawValue
+            let publicChatID = member.publicChatID
+            let turnID = turn.id.rawValue
+            var baseFields: [String: Value] = [
+                "backend": .string("headless"),
+                "chat_id": .string(publicChatID),
+                "oracle_group_id": .string(groupID.uuidString),
+                "lane_index": .int(laneIndex),
+                "oracle_count": .int(group.group.size),
+                "root_chat_id": .string(group.members[0].publicChatID)
+            ]
+            if role == .assistant {
+                baseFields["partial"] = .bool(isPartial)
+            }
+            var nextBaseArgs: [String: Value] = ["op": .string("read"), "chat_id": .string(publicChatID)]
+            if role == .user || includeUser { nextBaseArgs["include_user"] = .bool(true) }
+            let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
+                let expected = OracleLogPage.makeHeadlessGroupTurnLocator(
+                    owner: owner, groupID: groupID, laneIndex: laneIndex,
+                    memberID: memberID, publicChatID: publicChatID, turnID: turnID,
+                    role: role, source: source, outcome: outcome, text: text
+                )
+                guard expected == locator else {
+                    throw MCPError.invalidParams("Paged headless group source changed; run fresh discovery with page:{}.")
+                }
+                return try OracleLogPage.sliceBody(
+                    text: text, locator: locator, role: role, source: source, outcome: outcome,
+                    offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes,
+                    baseFields: baseFields,
+                    extraPageFields: [
+                        "lane_index": .int(laneIndex),
+                        "turn_id": .string(turnID.uuidString)
+                    ],
+                    nextActionBaseArguments: nextBaseArgs
+                )
+            }.value
+            return .object(response)
+
+        case let .discoverContinue(locator):
+            guard let chatID,
+                  locator.kind == .headlessGroupDiscovery,
+                  let groupID = locator.groupID,
+                  let laneIndex = locator.laneIndex
+            else {
+                throw MCPError.invalidParams("Invalid headless group discovery locator.")
+            }
+            let (group, member) = try await loadPinnedGroupMember(
+                publicChatID: chatID, expectedGroupID: groupID, expectedLaneIndex: laneIndex
+            )
+            let filtered = Self.groupTurnItems(turns: group.turns, laneIndex: laneIndex, includeUser: includeUser)
+            guard let startIndex = filtered.firstIndex(where: {
+                $0.locatorKind == locator.firstKind && $0.turnID == locator.firstItemUUID
+            }), startIndex + locator.remainingCount <= filtered.count else {
+                throw MCPError.invalidParams("Discovery batch is stale; run page:{} again.")
+            }
+            let window = Array(filtered[startIndex ..< (startIndex + locator.remainingCount)])
+            return try await buildGroupDiscoveryValue(
+                group: group, member: member, window: window,
+                includeUser: includeUser, startRow: locator.startRow,
+                expectedLocator: locator
+            )
+
+        case nil, .discover:
+            if let chatID {
+                let lookup = try OracleMemberLookup(publicChatID: chatID)
+                if let group = try await store.loadLogSnapshot(.member(lookup), owner: owner) {
+                    let matches = group.members.filter { $0.publicChatID == chatID }
+                    guard matches.count == 1, let member = matches.first else {
+                        throw AdapterError.unknownChatID
+                    }
+                    if case let .discover(discoverLimit) = pageRequest {
+                        let filtered = Self.groupTurnItems(turns: group.turns, laneIndex: member.laneID.index, includeUser: includeUser)
+                        let tail = Array(filtered.suffix(max(1, min(discoverLimit, OracleLogPage.maxDiscoveryLimit))))
+                        return try await buildGroupDiscoveryValue(
+                            group: group, member: member, window: tail,
+                            includeUser: includeUser, startRow: 0, expectedLocator: nil
+                        )
+                    }
+                    return await groupLog(group, member: member, limit: clampedLimit, includeUser: includeUser)
+                }
+                guard let uuid = UUID(uuidString: chatID) else {
+                    throw MCPError.invalidParams("unknown chat_id")
+                }
+                return try await provider.readConversationLog(
+                    id: uuid, limit: clampedLimit, includeUser: includeUser, pageRequest: pageRequest
+                )
+            }
+
+            let latestDirect = await provider.latestConversationReference()
+            if let group = try await store.loadLogSnapshot(.latest, owner: owner),
+               Self.prefersGroup(group, overDirectUpdatedAt: latestDirect?.updatedAt),
+               let primary = group.members.first
+            {
+                if case let .discover(discoverLimit) = pageRequest {
+                    let filtered = Self.groupTurnItems(turns: group.turns, laneIndex: primary.laneID.index, includeUser: includeUser)
+                    let tail = Array(filtered.suffix(max(1, min(discoverLimit, OracleLogPage.maxDiscoveryLimit))))
+                    return try await buildGroupDiscoveryValue(
+                        group: group, member: primary, window: tail,
+                        includeUser: includeUser, startRow: 0, expectedLocator: nil
+                    )
+                }
+                return await groupLog(group, member: primary, limit: clampedLimit, includeUser: includeUser)
+            }
+            return try await provider.readConversationLog(
+                id: nil, limit: clampedLimit, includeUser: includeUser, pageRequest: pageRequest
+            )
+        }
+    }
+
+    private func loadPinnedGroupMember(
+        publicChatID: String,
+        expectedGroupID: UUID,
+        expectedLaneIndex: Int
+    ) async throws -> (OracleGroupDocument, OracleGroupMember) {
+        let lookup = try OracleMemberLookup(publicChatID: publicChatID)
+        let loaded: OracleGroupDocument?
+        do {
+            loaded = try await store.loadLogSnapshot(.member(lookup), owner: owner)
+        } catch OraclePersistenceError.ownerMismatch, OraclePersistenceError.ambiguousMemberAlias {
+            throw MCPError.invalidParams("Paged headless group source is unavailable for this profile.")
+        }
+        guard let group = loaded,
+              group.group.id.rawValue == expectedGroupID,
+              group.members.indices.contains(expectedLaneIndex)
+        else {
+            throw MCPError.invalidParams("Paged headless group source is stale or unavailable.")
+        }
+        let matches = group.members.filter { $0.publicChatID == publicChatID }
+        guard matches.count == 1, let member = matches.first, member.laneID.index == expectedLaneIndex else {
+            throw MCPError.invalidParams("Paged headless group member did not match.")
+        }
+        return (group, member)
+    }
+
+    private func buildGroupDiscoveryValue(
+        group: OracleGroupDocument,
+        member: OracleGroupMember,
+        window: [HeadlessGroupTurnItem],
+        includeUser: Bool,
+        startRow: Int,
+        expectedLocator: OracleLogPage.DiscoveryLocator?
+    ) async throws -> Value {
+        let owner = owner
+        let groupID = group.group.id.rawValue
+        let laneIndex = member.laneID.index
+        let memberID = member.memberID.rawValue
+        let publicChatID = member.publicChatID
+        let baseFields: [String: Value] = [
+            "backend": .string("headless"),
+            "chat_id": .string(publicChatID),
+            "oracle_group_id": .string(groupID.uuidString),
+            "lane_index": .int(laneIndex),
+            "oracle_count": .int(group.group.size),
+            "root_chat_id": .string(group.members[0].publicChatID)
+        ]
+        let chatBinding = [
+            owner.kind, owner.identifier,
+            groupID.uuidString, String(laneIndex), memberID.uuidString, publicChatID
+        ]
+        let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
+            let items = window.map { item -> OracleLogPage.DiscoveryItem in
+                let locator = OracleLogPage.makeHeadlessGroupTurnLocator(
+                    owner: owner, groupID: groupID, laneIndex: laneIndex,
+                    memberID: memberID, publicChatID: publicChatID, turnID: item.turnID,
+                    role: item.role, source: item.source, outcome: item.outcome, text: item.text
+                )
+                var actionArgs: [String: Value] = [
+                    "op": .string("read"),
+                    "chat_id": .string(publicChatID),
+                    "page": .object(["id": .string(locator.rawValue), "offset": .int(0)])
+                ]
+                if item.role == .user { actionArgs["include_user"] = .bool(true) }
+                return OracleLogPage.DiscoveryItem(
+                    locator: locator, role: item.role, source: item.source,
+                    totalBytes: item.text.utf8.count, nextActionArguments: actionArgs
+                )
+            }
+            if let expectedLocator {
+                let actual = OracleLogPage.makeDiscoveryLocator(
+                    kind: .headlessGroupDiscovery,
+                    chatBinding: chatBinding,
+                    includeUser: includeUser,
+                    groupID: groupID,
+                    laneIndex: laneIndex,
+                    startRow: startRow,
+                    remainingLocators: items.map(\.locator)
+                )
+                guard actual == expectedLocator else {
+                    throw MCPError.invalidParams("Discovery batch is stale; run page:{} again.")
+                }
+            }
+            var contArgs: [String: Value] = ["op": .string("read"), "chat_id": .string(publicChatID)]
+            if includeUser { contArgs["include_user"] = .bool(true) }
+            return try OracleLogPage.buildDiscoveryResponse(
+                items: items,
+                startRow: startRow,
+                baseFields: baseFields,
+                continuationBaseArguments: contArgs,
+                makeContinuationLocator: { remaining, nextStartRow in
+                    OracleLogPage.makeDiscoveryLocator(
+                        kind: .headlessGroupDiscovery,
+                        chatBinding: chatBinding,
+                        includeUser: includeUser,
+                        groupID: groupID,
+                        laneIndex: laneIndex,
+                        startRow: nextStartRow,
+                        remainingLocators: remaining.map(\.locator)
+                    )
+                }
+            )
+        }.value
+        return .object(response)
     }
 
     func shutdown() {
@@ -492,7 +750,7 @@ actor DirectHeadlessOracleAdapter {
                 bundle: bundle,
                 request: request
             )
-            return Self.groupValue(completion.result)
+            return await Self.groupValue(completion.result, terminalDocument: completion.terminalDocument, owner: owner)
         case let .continueGroup(groupID, expectedRevision, roster):
             guard !isShuttingDown else { throw CancellationError() }
             guard let claimID = plan.claimID else { throw AdapterError.childCarrierMismatch }
@@ -516,7 +774,7 @@ actor DirectHeadlessOracleAdapter {
                 bundle: bundle,
                 request: request
             )
-            return Self.groupValue(completion.result)
+            return await Self.groupValue(completion.result, terminalDocument: completion.terminalDocument, owner: owner)
         }
     }
 
@@ -591,16 +849,52 @@ actor DirectHeadlessOracleAdapter {
         return bundle
     }
 
-    private func groupLog(_ group: OracleGroupDocument, laneIndex: Int, limit: Int) -> Value {
-        let member = group.members[laneIndex]
-        return .object([
-            "chat_id": .string(member.publicChatID),
-            "messages": .array(Array(Self.messages(turns: group.turns, laneIndex: laneIndex).suffix(limit))),
-            "oracle_group_id": .string(group.group.id.rawValue.uuidString),
+    private func groupLog(_ group: OracleGroupDocument, member: OracleGroupMember, limit: Int, includeUser: Bool) async -> Value {
+        let laneIndex = member.laneID.index
+        let allItems = Self.groupTurnItems(turns: group.turns, laneIndex: laneIndex, includeUser: true)
+        let trimmed = Array(allItems.suffix(limit))
+        let messages: [Value] = trimmed.map { item in
+            .object(["role": .string(item.role.rawValue), "text": .string(item.text)])
+        }
+        let owner = owner
+        let groupID = group.group.id.rawValue
+        let memberID = member.memberID.rawValue
+        let publicChatID = member.publicChatID
+        let actions = await Task.detached(priority: .userInitiated) {
+            trimmed.enumerated().compactMap { idx, item -> Value? in
+                if item.role == .user, !includeUser { return nil }
+                let locator = OracleLogPage.makeHeadlessGroupTurnLocator(
+                    owner: owner, groupID: groupID, laneIndex: laneIndex,
+                    memberID: memberID, publicChatID: publicChatID, turnID: item.turnID,
+                    role: item.role, source: item.source, outcome: item.outcome, text: item.text
+                )
+                var actionArgs: [String: Value] = [
+                    "op": .string("read"),
+                    "chat_id": .string(publicChatID),
+                    "page": .object(["id": .string(locator.rawValue), "offset": .int(0)])
+                ]
+                if item.role == .user { actionArgs["include_user"] = .bool(true) }
+                return OracleLogPage.ActionEntry(
+                    index: .row(idx),
+                    role: item.role,
+                    source: item.source,
+                    totalBytes: item.text.utf8.count,
+                    nextActionArguments: actionArgs
+                ).toValue()
+            }
+        }.value
+        var object: [String: Value] = [
+            "chat_id": .string(publicChatID),
+            "messages": .array(messages),
+            "oracle_group_id": .string(groupID.uuidString),
             "lane_index": .int(laneIndex),
             "oracle_count": .int(group.group.size),
             "root_chat_id": .string(group.members[0].publicChatID)
-        ])
+        ]
+        if !actions.isEmpty {
+            object["actions"] = .array(actions)
+        }
+        return .object(object)
     }
 
     private static func childPlan(
@@ -638,17 +932,43 @@ actor DirectHeadlessOracleAdapter {
         return messages.map { "\($0.0): \($0.1)" }.joined(separator: "\n\n") + "\n\nuser: " + next
     }
 
-    private static func messages(turns: [OracleTurnRecord], laneIndex: Int) -> [Value] {
-        var values: [Value] = []
+    private static func groupTurnItems(
+        turns: [OracleTurnRecord],
+        laneIndex: Int,
+        includeUser: Bool
+    ) -> [HeadlessGroupTurnItem] {
+        var items: [HeadlessGroupTurnItem] = []
         for turn in turns where turn.state == .terminal {
-            values.append(.object(["role": .string("user"), "text": .string(turn.input.userMessage)]))
+            if includeUser {
+                items.append(HeadlessGroupTurnItem(
+                    turnID: turn.id.rawValue,
+                    role: .user,
+                    source: .text,
+                    outcome: "completed",
+                    text: turn.input.userMessage
+                ))
+            }
             guard turn.results.indices.contains(laneIndex) else { continue }
             let result = turn.results[laneIndex]
-            if let response = result.response ?? result.error?.partialResponse {
-                values.append(.object(["role": .string("assistant"), "text": .string(response)]))
+            if result.status == .completed, let response = result.response {
+                items.append(HeadlessGroupTurnItem(
+                    turnID: turn.id.rawValue,
+                    role: .assistant,
+                    source: .response,
+                    outcome: result.status.rawValue,
+                    text: response
+                ))
+            } else if let partial = result.error?.partialResponse, !partial.isEmpty {
+                items.append(HeadlessGroupTurnItem(
+                    turnID: turn.id.rawValue,
+                    role: .assistant,
+                    source: .partialResponse,
+                    outcome: result.status.rawValue,
+                    text: partial
+                ))
             }
         }
-        return values
+        return items
     }
 
     private static func oracleMode(_ raw: String?) throws -> OracleMode {
@@ -699,13 +1019,86 @@ actor DirectHeadlessOracleAdapter {
         }
     }
 
-    private static func groupValue(_ result: OracleGroupResult) -> Value {
+    private struct HeadlessGroupActionSeed {
+        let laneIndex: Int
+        let memberID: UUID
+        let publicChatID: String
+        let source: OracleLogPage.SourceKind
+        let outcome: String
+        let text: String
+    }
+
+    private static func groupValue(
+        _ result: OracleGroupResult,
+        terminalDocument: OracleGroupDocument,
+        owner: OracleConversationOwner
+    ) async -> Value {
         var object = OracleGroupMCPCodec.groupFields(result)
         object.merge([
             "chat_id": .string(result.primary.chatID),
             "response": result.primary.response.map(Value.string) ?? .null,
             "backend": .string("headless")
         ]) { _, new in new }
+        if let turn = terminalDocument.turns.last,
+           turn.state == .terminal,
+           turn.results.count == terminalDocument.members.count
+        {
+            let groupID = terminalDocument.group.id.rawValue
+            let turnID = turn.id.rawValue
+            let seeds: [HeadlessGroupActionSeed] = turn.results.enumerated().compactMap { index, laneResult in
+                let member = terminalDocument.members[index]
+                if laneResult.status == .completed, let response = laneResult.response {
+                    return HeadlessGroupActionSeed(
+                        laneIndex: index,
+                        memberID: member.memberID.rawValue,
+                        publicChatID: member.publicChatID,
+                        source: .response,
+                        outcome: laneResult.status.rawValue,
+                        text: response
+                    )
+                } else if let partial = laneResult.error?.partialResponse, !partial.isEmpty {
+                    return HeadlessGroupActionSeed(
+                        laneIndex: index,
+                        memberID: member.memberID.rawValue,
+                        publicChatID: member.publicChatID,
+                        source: .partialResponse,
+                        outcome: laneResult.status.rawValue,
+                        text: partial
+                    )
+                }
+                return nil
+            }
+            let actions = await Task.detached(priority: .userInitiated) {
+                seeds.map { seed in
+                    let locator = OracleLogPage.makeHeadlessGroupTurnLocator(
+                        owner: owner,
+                        groupID: groupID,
+                        laneIndex: seed.laneIndex,
+                        memberID: seed.memberID,
+                        publicChatID: seed.publicChatID,
+                        turnID: turnID,
+                        role: .assistant,
+                        source: seed.source,
+                        outcome: seed.outcome,
+                        text: seed.text
+                    )
+                    return OracleLogPage.ActionEntry(
+                        index: .laneIndex(seed.laneIndex),
+                        role: .assistant,
+                        source: seed.source,
+                        totalBytes: seed.text.utf8.count,
+                        nextActionArguments: [
+                            "op": .string("read"),
+                            "chat_id": .string(seed.publicChatID),
+                            "page": .object(["id": .string(locator.rawValue), "offset": .int(0)])
+                        ]
+                    ).toValue()
+                }
+            }.value
+            if !actions.isEmpty {
+                object["actions"] = .array(actions)
+            }
+        }
         return .object(object)
     }
 }

@@ -1391,7 +1391,7 @@ final class OracleGroupDeliveryContractTests: XCTestCase {
         ), text)
         XCTAssertFalse(text.contains("only the chat that follow-ups continue"), text)
         XCTAssertTrue(text.contains("Read every lane through the end-of-group marker (`End of Oracle group: 3 lanes above.`)"), text)
-        XCTAssertTrue(text.contains("read-only `oracle_chat_log` with that lane's chat ID"), text)
+        XCTAssertTrue(text.contains("replay a supplied `oracle_chat_log` action, call read-only `oracle_chat_log` with `page:{}` (current-run chat ID or same-session `op=\"collect\"`), or page an export."), text)
         XCTAssertTrue(text.contains("Do not start a follow-up just to retrieve prior text."), text)
         XCTAssertTrue(text.contains(
             "Begin your answer with `**Oracle reconciliation**`, "
@@ -1469,6 +1469,29 @@ final class OracleGroupDeliveryContractTests: XCTestCase {
             "End of Oracle group: 2 lanes above."
         )
         XCTAssertFalse(text.localizedCaseInsensitiveContains("synthesis"))
+    }
+
+    func testOracleChatLogCanonicalDefinitionKeepsHintsFlatRootAndOptionalPageSchema() throws {
+        let def = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definitions.first(where: { $0.name == MCPWindowToolName.oracleChatLog }))
+        XCTAssertEqual(def.annotations.readOnlyHint, true)
+        XCTAssertEqual(def.annotations.idempotentHint, true)
+        XCTAssertEqual(def.annotations.destructiveHint, false)
+        XCTAssertTrue(def.description.hasSuffix(OracleBackgroundContract.collectDescription))
+
+        let schema = try XCTUnwrap(def.inputSchema.objectValue)
+        XCTAssertEqual(schema["type"]?.stringValue, "object")
+        XCTAssertNil(schema["required"])
+        let props = try XCTUnwrap(schema["properties"]?.objectValue)
+        let page = try XCTUnwrap(props["page"]?.objectValue)
+        XCTAssertEqual(page["type"]?.stringValue, "object")
+        XCTAssertEqual(page["additionalProperties"]?.boolValue, false)
+        XCTAssertNil(page["required"])
+        XCTAssertNil(page["default"])
+        let pageProps = try XCTUnwrap(page["properties"]?.objectValue)
+        for key in ["id", "offset", "max_bytes"] {
+            let prop = try XCTUnwrap(pageProps[key]?.objectValue)
+            XCTAssertNil(prop["default"], "page.\(key) must not declare a nested default")
+        }
     }
 
     func testGroupedOutputsDistinguishProFromStandardWithTheSameAPIModel() throws {

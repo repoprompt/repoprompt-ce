@@ -3034,6 +3034,47 @@ package enum DomainPersistenceLock {
         return try body()
     }
 
+    enum SharedReadOnlyLockResult<T> {
+        case missingLock
+        case locked(T)
+    }
+
+    /// Acquires a shared lock on an existing lock file without creating any directory or file.
+    static func withSharedReadOnlyLockIfPresent<T>(
+        at url: URL,
+        cancellation: DomainBlockingCancellation?,
+        _ body: () throws -> T
+    ) throws -> SharedReadOnlyLockResult<T> {
+        try cancellation?.check()
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        if descriptor < 0 {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return .missingLock
+            }
+            throw DomainPersistenceError.writeFailed("read_lock_open_failed_\(err)")
+        }
+        defer { close(descriptor) }
+        var statBuf = stat()
+        guard fstat(descriptor, &statBuf) == 0, (statBuf.st_mode & S_IFMT) == S_IFREG else {
+            throw DomainPersistenceError.writeFailed("read_lock_not_regular_file")
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ waitTimeoutNanoseconds
+        while flock(descriptor, LOCK_SH | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EAGAIN else {
+                throw DomainPersistenceError.writeFailed("read_lock_acquire_failed_\(errno)")
+            }
+            try cancellation?.check()
+            guard DispatchTime.now().uptimeNanoseconds < deadline else {
+                throw DomainPersistenceError.lockTimedOut
+            }
+            usleep(retryDelayMicroseconds)
+        }
+        defer { flock(descriptor, LOCK_UN) }
+        try cancellation?.check()
+        return .locked(try body())
+    }
+
     static func atomicWrite(_ data: Data, to destination: URL) throws {
         let directory = destination.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

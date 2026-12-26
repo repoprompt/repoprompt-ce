@@ -1563,9 +1563,236 @@ final class DirectHeadlessOracleGroupTests: XCTestCase {
         )
     }
 
+    private func callOracleChatLog(
+        _ args: [String: Value],
+        on target: DirectHeadlessMCPService.PreparedRuntime
+    ) async throws -> Value {
+        let resolution = try await target.runtime.domainHost.resolve(
+            toolName: "oracle_chat_log",
+            scope: .standalone(id: target.scopeID)
+        )
+        let security = try await securityContext(target)
+        let invocation = MCPDomainHostInvocation(
+            invocationID: security.invocationID,
+            connectionID: target.connectionID,
+            resolution: resolution,
+            arguments: args,
+            securityContext: security
+        )
+        return try await target.runtime.domainHost.invoke(invocation)
+    }
+
     private static func object(_ value: Value) throws -> [String: Any] {
         let data = try JSONEncoder().encode(value)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private static func directoryInventory(at root: URL) throws -> [String: Data] {
+        guard FileManager.default.fileExists(atPath: root.path) else { return [:] }
+        var map: [String: Data] = [:]
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: []
+        ) else { return [:] }
+        for case let url as URL in enumerator {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let rel = String(url.path.dropFirst(root.path.count + 1))
+            map[isDir ? "dir:\(rel)" : "file:\(rel)"] = try isDir ? Data() : Data(contentsOf: url)
+        }
+        return map
+    }
+
+    func testHeadlessLocalPagingReconstructsDirectAndGroupedAnswersEnforcesPolicyAndNeverWrites() async throws {
+        let fixture = try Fixture(name: "headless-local-paging")
+        defer { fixture.cleanup() }
+        let service = fixture.service()
+        let prepared = try await service.prepareRuntime()
+        addTeardownBlock { await service.teardown(prepared) }
+        let backend = DirectHeadlessConversationBackend(
+            providerCoordinator: prepared.providerCoordinator,
+            oracleAdapter: prepared.oracleAdapter
+        )
+
+        func callLog(_ args: [String: Value], on target: DirectHeadlessMCPService.PreparedRuntime = prepared) async throws -> Value {
+            let resolution = try await target.runtime.domainHost.resolve(
+                toolName: "oracle_chat_log",
+                scope: .standalone(id: target.scopeID)
+            )
+            let security = try await securityContext(target)
+            let invocation = MCPDomainHostInvocation(
+                invocationID: security.invocationID,
+                connectionID: target.connectionID,
+                resolution: resolution,
+                arguments: args,
+                securityContext: security
+            )
+            return try await target.runtime.domainHost.invoke(invocation)
+        }
+
+        // 1. Invalid inputs and unsupported collect fail BEFORE any store probe or provider launch
+        do {
+            _ = try await callLog(["op": .string("collect"), "page": .object([:])])
+            XCTFail("Expected unsupported collect refusal")
+        } catch {}
+        do {
+            _ = try await callLog(["page": .object(["id": .string("bad-id"), "offset": .int(0)])])
+            XCTFail("Expected invalid locator refusal")
+        } catch {}
+        XCTAssertTrue(try fixture.calls().isEmpty, "Invalid log args must never launch providers")
+
+        // 2. Pristine store: page:{} without chat_id returns empty without creating Oracle storage files
+        let oracleRoot = prepared.runtime.persistenceCoordinator.oracleStorageRoot
+        let pristineDiscover = try await callLog(["page": .object([:])])
+        XCTAssertEqual(pristineDiscover.objectValue?["next_action"], .null)
+        XCTAssertEqual(pristineDiscover.objectValue?["page"]?.objectValue?["actions"]?.arrayValue?.count, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oracleRoot.path))
+
+        // 3. Direct single conversation: start -> replay action -> append -> user opt-in -> process loss
+        try await Self.setRoster(prepared, primary: "exact", additional: [])
+        let directReply = try await invoke(
+            prepared: prepared,
+            backend: backend,
+            toolName: "ask_oracle",
+            arguments: ["message": .string("First direct question")]
+        )
+        let directChatID = try XCTUnwrap(directReply["chat_id"] as? String)
+        let directActions = try XCTUnwrap(directReply["actions"] as? [[String: Any]])
+        XCTAssertEqual(directActions.count, 1)
+        let firstActionArgs = try XCTUnwrap((directActions[0]["next_action"] as? [String: Any])?["arguments"] as? [String: Any])
+        let firstActionValue = try JSONDecoder().decode(
+            [String: Value].self,
+            from: JSONSerialization.data(withJSONObject: firstActionArgs)
+        )
+        let directPage = try await callLog(firstActionValue)
+        XCTAssertEqual(directPage.objectValue?["text"]?.stringValue, "  exact response  ")
+        XCTAssertEqual(directPage.objectValue?["next_action"], .null)
+
+        // Legacy direct read keeps both roles in messages, emits assistant action only unless include_user=true
+        let legacyWithoutUser = try await callLog(["chat_id": .string(directChatID)])
+        XCTAssertEqual(legacyWithoutUser.objectValue?["messages"]?.arrayValue?.count, 2)
+        XCTAssertEqual(legacyWithoutUser.objectValue?["actions"]?.arrayValue?.count, 1)
+        let legacyWithUser = try await callLog(["chat_id": .string(directChatID), "include_user": .bool(true)])
+        XCTAssertEqual(legacyWithUser.objectValue?["actions"]?.arrayValue?.count, 2)
+        let userActionArgs = try XCTUnwrap(
+            legacyWithUser.objectValue?["actions"]?.arrayValue?[0].objectValue?["next_action"]?.objectValue?["arguments"]?.objectValue
+        )
+        var userArgsWithoutOptIn = userActionArgs
+        userArgsWithoutOptIn.removeValue(forKey: "include_user")
+        do {
+            _ = try await callLog(userArgsWithoutOptIn)
+            XCTFail("Expected user row without include_user=true to fail")
+        } catch {}
+        let userPage = try await callLog(userActionArgs)
+        XCTAssertEqual(userPage.objectValue?["text"]?.stringValue, "First direct question")
+
+        // Process loss: a fresh runtime rejects the old in-memory direct pin
+        let freshPrepared = try await service.prepareRuntime()
+        addTeardownBlock { await service.teardown(freshPrepared) }
+        do {
+            _ = try await callLog(firstActionValue, on: freshPrepared)
+            XCTFail("Expected direct pin to expire across process restart")
+        } catch {}
+
+        // 4. Grouped headless conversation: replay non-primary lane, measure encoded envelope, verify zero writes
+        try await Self.setRoster(prepared, primary: "exact", additional: ["model-b"])
+        let groupReply = try await invoke(
+            prepared: prepared,
+            backend: backend,
+            toolName: "ask_oracle",
+            arguments: ["message": .string("Grouped headless question")]
+        )
+        let groupActions = try XCTUnwrap(groupReply["actions"] as? [[String: Any]])
+        XCTAssertEqual(groupActions.count, 2)
+        let lane1ArgsDict = try XCTUnwrap((groupActions[1]["next_action"] as? [String: Any])?["arguments"] as? [String: Any])
+        let lane1Args = try JSONDecoder().decode(
+            [String: Value].self,
+            from: JSONSerialization.data(withJSONObject: lane1ArgsDict)
+        )
+        let callsBeforePage = try fixture.calls().count
+        let inventoryBefore = try Self.directoryInventory(at: oracleRoot)
+        let lane1Page = try await callLog(lane1Args)
+        let inventoryAfter = try Self.directoryInventory(at: oracleRoot)
+        XCTAssertEqual(inventoryBefore, inventoryAfter, "Grouped headless paging must not write to disk")
+        XCTAssertEqual(try fixture.calls().count, callsBeforePage, "Paging must not launch providers")
+        XCTAssertEqual(lane1Page.objectValue?["text"]?.stringValue, "response-1-model-b")
+        XCTAssertEqual(lane1Page.objectValue?["next_action"], .null)
+        let encodedPage = OracleLogPage.encodeCompactJSON(lane1Page)
+        XCTAssertLessThanOrEqual(OracleLogPage.encodedJSONStringByteCount(encodedPage), OracleLogPage.maxEncodedJSONStringBytes)
+
+        // Missing lock on populated store refuses page:{} without recreating lock
+        let lockURL = oracleRoot.appendingPathComponent("locks/mutation.lock")
+        try FileManager.default.removeItem(at: lockURL)
+        let beforeMissingLock = try Self.directoryInventory(at: oracleRoot)
+        do {
+            _ = try await callLog(["page": .object([:])])
+            XCTFail("Expected refusal when mutation.lock is missing on populated store")
+        } catch {}
+        XCTAssertEqual(beforeMissingLock, try Self.directoryInventory(at: oracleRoot))
+    }
+
+    func testUnpagedHeadlessReadAcceptsIncludeFinishedTrueAndFalse() async throws {
+        let fixture = try Fixture(name: "headless-unpaged-include-finished")
+        defer { fixture.cleanup() }
+        let service = fixture.service()
+        let prepared = try await service.prepareRuntime()
+        addTeardownBlock { await service.teardown(prepared) }
+        let backend = DirectHeadlessConversationBackend(
+            providerCoordinator: prepared.providerCoordinator,
+            oracleAdapter: prepared.oracleAdapter
+        )
+        try await Self.setRoster(prepared, primary: "exact", additional: [])
+        let started = try await invoke(
+            prepared: prepared,
+            backend: backend,
+            toolName: "ask_oracle",
+            arguments: ["message": .string("unpaged include_finished")]
+        )
+        let chatID = try XCTUnwrap(started["chat_id"] as? String)
+        let baseline = try await callOracleChatLog(
+            ["op": .string("read"), "chat_id": .string(chatID)], on: prepared
+        )
+        let finishedTrue = try await callOracleChatLog(
+            ["op": .string("read"), "chat_id": .string(chatID), "include_finished": .bool(true)], on: prepared
+        )
+        let finishedFalse = try await callOracleChatLog(
+            ["op": .string("read"), "chat_id": .string(chatID), "include_finished": .bool(false)], on: prepared
+        )
+        XCTAssertEqual(finishedTrue, baseline)
+        XCTAssertEqual(finishedFalse, baseline)
+        XCTAssertEqual(finishedTrue.objectValue?["messages"]?.arrayValue?.count, 2)
+    }
+
+    func testUnpagedHeadlessReadIgnoresFormerlyRejectedExtraArguments() async throws {
+        let fixture = try Fixture(name: "headless-unpaged-extra-args")
+        defer { fixture.cleanup() }
+        let service = fixture.service()
+        let prepared = try await service.prepareRuntime()
+        addTeardownBlock { await service.teardown(prepared) }
+        let backend = DirectHeadlessConversationBackend(
+            providerCoordinator: prepared.providerCoordinator,
+            oracleAdapter: prepared.oracleAdapter
+        )
+        try await Self.setRoster(prepared, primary: "exact", additional: [])
+        let started = try await invoke(
+            prepared: prepared,
+            backend: backend,
+            toolName: "ask_oracle",
+            arguments: ["message": .string("unpaged extra arguments")]
+        )
+        let chatID = try XCTUnwrap(started["chat_id"] as? String)
+        let baseline = try await callOracleChatLog(
+            ["op": .string("read"), "chat_id": .string(chatID)], on: prepared
+        )
+        let extras: [[String: Value]] = [
+            ["unexpected": .string("ignored")],
+            ["oracle_group_id": .string(UUID().uuidString)],
+            ["oracle_turn_id": .string(UUID().uuidString)]
+        ]
+        for extra in extras {
+            var args: [String: Value] = ["op": .string("read"), "chat_id": .string(chatID)]
+            args.merge(extra) { _, new in new }
+            let response = try await callOracleChatLog(args, on: prepared)
+            XCTAssertEqual(response, baseline, "\(extra)")
+        }
     }
 }
 
@@ -1610,6 +1837,13 @@ private actor MostRecentConversationBarrierOracleStore: DirectHeadlessOracleStor
         owner: OracleConversationOwner
     ) async throws -> OracleGroupDocument? {
         try await base.load(member: member, owner: owner)
+    }
+
+    func loadLogSnapshot(
+        _ query: OracleGroupLogSnapshotQuery,
+        owner: OracleConversationOwner
+    ) async throws -> OracleGroupDocument? {
+        try await base.loadLogSnapshot(query, owner: owner)
     }
 
     func load(
@@ -1767,6 +2001,13 @@ private actor TerminalPublicationFaultOracleStore: DirectHeadlessOracleStore {
 
     func loadMostRecentConversation(owner: OracleConversationOwner) async throws -> OracleStoredConversation? {
         try await base.loadMostRecentConversation(owner: owner)
+    }
+
+    func loadLogSnapshot(
+        _ query: OracleGroupLogSnapshotQuery,
+        owner: OracleConversationOwner
+    ) async throws -> OracleGroupDocument? {
+        try await base.loadLogSnapshot(query, owner: owner)
     }
 
     func save(_ group: OracleGroupDocument, expectedRevision: UInt64) async throws {

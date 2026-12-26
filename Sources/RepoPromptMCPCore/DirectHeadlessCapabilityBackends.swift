@@ -791,41 +791,123 @@ actor DirectHeadlessConversationBackend: DomainConversationCapabilityBackend {
         message: String,
         request: DomainPhysicalToolRequest
     ) async throws -> DomainPhysicalToolResult {
-        let result: (id: UUID, response: String) = if let conversationID {
-            try await (
-                conversationID,
-                providerCoordinator.continueConversation(id: conversationID, message: message, request: request)
+        let result: (id: UUID, assistantMessageID: UUID, response: String)
+        if let conversationID {
+            let continued = try await providerCoordinator.continueConversation(
+                id: conversationID, message: message, request: request
             )
+            result = (conversationID, continued.assistantMessageID, continued.response)
         } else {
-            try await providerCoordinator.createConversation(
+            result = try await providerCoordinator.createConversation(
                 providerID: nil,
                 message: message,
                 model: modelID,
                 request: request
             )
         }
+        let action = await Self.directRowAction(
+            chatID: result.id, rowID: result.assistantMessageID, text: result.response
+        )
         return try .object([
             "chat_id": .string(result.id.uuidString),
             "response": .string(result.response),
-            "backend": .string("headless")
+            "backend": .string("headless"),
+            "actions": .array([action])
         ])
+    }
+
+    private static func directRowAction(chatID: UUID, rowID: UUID, text: String) async -> Value {
+        await Task.detached(priority: .userInitiated) {
+            let locator = OracleLogPage.makeHeadlessSingleRowLocator(
+                chatID: chatID, rowID: rowID, role: .assistant, text: text
+            )
+            return OracleLogPage.ActionEntry(
+                index: .row(0),
+                role: .assistant,
+                source: .text,
+                totalBytes: text.utf8.count,
+                nextActionArguments: [
+                    "op": .string("read"),
+                    "chat_id": .string(chatID.uuidString),
+                    "page": .object(["id": .string(locator.rawValue), "offset": .int(0)])
+                ]
+            ).toValue()
+        }.value
     }
 
     func readOracleLog(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
         let args = try request.request.mcpArguments()
         try OracleBackgroundContract.refuseHeadlessOptIn(tool: "oracle_chat_log", arguments: args)
-        let chatID = args["chat_id"]?.stringValue
-        let limit = args["limit"]?.intValue ?? 8
-        if let chatID {
-            if try await oracleAdapter.isGroupChat(chatID: chatID) {
-                return try await .mcp(oracleAdapter.log(chatID: chatID, limit: limit))
-            }
-            guard let id = UUID(uuidString: chatID) else {
-                throw MCPError.invalidParams("unknown chat_id")
-            }
-            return try await .mcp(providerCoordinator.conversationLog(id: id, limit: limit))
+        guard args["page"] != nil else {
+            return try await .mcp(oracleAdapter.readLog(
+                chatID: args["chat_id"]?.stringValue,
+                limit: args["limit"]?.intValue ?? 8,
+                includeUser: args["include_user"]?.boolValue ?? false,
+                pageRequest: nil
+            ))
         }
-        return try await .mcp(oracleAdapter.log(chatID: nil, limit: limit))
+        let allowedArgs: Set = ["op", "chat_id", "limit", "include_user", "page"]
+        let unsupported = args.keys
+            .filter { !$0.hasPrefix("_") && !allowedArgs.contains($0) }
+            .sorted()
+        if !unsupported.isEmpty {
+            throw MCPError.invalidParams(
+                "oracle_chat_log only accepts: op, chat_id, limit, include_user, page. Unsupported args: \(unsupported.joined(separator: ", "))"
+            )
+        }
+        let limit: Int
+        if let limitValue = args["limit"] {
+            guard case let .int(rawLimit) = limitValue else {
+                throw MCPError.invalidParams("limit must be an integer")
+            }
+            limit = rawLimit
+        } else {
+            limit = OracleLogPage.defaultDiscoveryLimit
+        }
+        let includeUser: Bool
+        if let includeUserValue = args["include_user"] {
+            guard case let .bool(rawIncludeUser) = includeUserValue else {
+                throw MCPError.invalidParams("include_user must be a boolean")
+            }
+            includeUser = rawIncludeUser
+        } else {
+            includeUser = false
+        }
+        let chatID: String?
+        if let chatIDValue = args["chat_id"] {
+            guard case let .string(raw) = chatIDValue else {
+                throw MCPError.invalidParams("chat_id must be a string")
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw MCPError.invalidParams("chat_id cannot be empty when provided")
+            }
+            chatID = trimmed
+        } else {
+            chatID = nil
+        }
+        let pageRequest = try OracleLogPage.parseReadRequest(args, headless: true)
+
+        switch pageRequest {
+        case let .slice(locator, _, _, _) where locator.kind == .headlessSingleRow:
+            guard let chatID, let id = UUID(uuidString: chatID) else {
+                throw MCPError.invalidParams("Standalone paged read requires full chat_id UUID.")
+            }
+            return try await .mcp(providerCoordinator.readConversationLog(
+                id: id, limit: limit, includeUser: includeUser, pageRequest: pageRequest
+            ))
+        case let .discoverContinue(locator) where locator.kind == .headlessSingleDiscovery:
+            guard let chatID, let id = UUID(uuidString: chatID) else {
+                throw MCPError.invalidParams("Standalone discovery continuation requires full chat_id UUID.")
+            }
+            return try await .mcp(providerCoordinator.readConversationLog(
+                id: id, limit: limit, includeUser: includeUser, pageRequest: pageRequest
+            ))
+        default:
+            return try await .mcp(oracleAdapter.readLog(
+                chatID: chatID, limit: limit, includeUser: includeUser, pageRequest: pageRequest
+            ))
+        }
     }
 
     func buildContext(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
@@ -837,16 +919,20 @@ actor DirectHeadlessConversationBackend: DomainConversationCapabilityBackend {
             guard let instructions = args["instructions"]?.stringValue, !instructions.isEmpty else {
                 throw MCPError.invalidParams("context_builder requires instructions")
             }
-            let (id, response) = try await providerCoordinator.createConversation(
+            let created = try await providerCoordinator.createConversation(
                 providerID: args["provider"]?.stringValue,
                 message: instructions,
                 model: modelID,
                 request: request
             )
+            let action = await Self.directRowAction(
+                chatID: created.id, rowID: created.assistantMessageID, text: created.response
+            )
             return try .object([
-                "chat_id": .string(id.uuidString),
-                "response": .string(response),
-                "backend": .string("headless")
+                "chat_id": .string(created.id.uuidString),
+                "response": .string(created.response),
+                "backend": .string("headless"),
+                "actions": .array([action])
             ])
         }
     }
