@@ -960,7 +960,7 @@ extension AgentSessionLinkRuntimeBridge {
         candidatePresentationRefreshPending = false
         guard !isFrozenForTermination, let host else { return }
         // Keep creator-name publication with its existing owner; it is not menu materialization.
-        settleCreatorNames(host.agentSessionLinkCandidates())
+        settleCreatorNames(host.agentSessionLinkCandidates(includeLocation: false))
         requestMonitorProjectionRefresh(forExactObserverEndpoints: menuCatalog?.endpoints ?? [])
         notifyCandidateAvailabilityChanged()
     }
@@ -1097,9 +1097,8 @@ extension AgentSessionLinkRuntimeBridge {
             return .denied(message: staleMessage)
         }
 
-        let currentCandidates = host.agentSessionLinkCandidates()
-        guard currentCandidates.contains(where: { $0.domainEndpoint == lease.observer }),
-              let currentTarget = currentCandidates.first(where: { $0.domainEndpoint == lease.target })
+        guard exactLiveCandidate(for: lease.observer, in: host) != nil,
+              let currentTarget = exactLiveCandidate(for: lease.target, in: host)
         else {
             return .denied(message: staleMessage)
         }

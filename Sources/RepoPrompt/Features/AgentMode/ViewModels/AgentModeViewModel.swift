@@ -901,11 +901,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored weak var workspaceManager: WorkspaceManagerViewModel?
     @ObservationIgnored weak var mcpServer: MCPServerViewModel?
 
-    /// Narrow read-only drain probe for the self-compaction terminal worker.
-    func agentSelfCompactHasActiveMCPTools(runID: UUID) -> Bool {
-        mcpServer?.hasActiveToolExecutions(runID: runID) ?? false
-    }
-
     let dataService = AgentSessionDataService.shared
     @ObservationIgnored var sidebarPrioritizedIndexBuilder: SidebarPrioritizedIndexBuilder = { request in
         try await AgentSessionDataService.shared.buildPrioritizedSidebarIndex(request)
@@ -1121,7 +1116,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var retiringMCPSessionTargetDiscardSessionIDByRecoveryID: [UUID: UUID] = [:]
     @ObservationIgnored var provisionalRuntimeTargetIdentityByRecoveryID: [UUID: ProvisionalRuntimeTargetIdentity] = [:]
 
-    let sidebarAutoArchivePolicy = AgentModeSidebarAutoArchivePolicy()
     /// Last-published sidebar content fingerprint. Used by
     /// `syncSidebarUIState(refresh:reason:)` to skip duplicate forced refresh
     /// revisions when sidebar-visible content has not changed. Nil before the

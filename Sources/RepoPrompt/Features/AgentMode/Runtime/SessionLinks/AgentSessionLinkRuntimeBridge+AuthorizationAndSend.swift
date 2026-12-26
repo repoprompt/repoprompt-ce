@@ -128,7 +128,7 @@ extension AgentSessionLinkRuntimeBridge {
             return .denied
         }
 
-        var currentCandidates = host.agentSessionLinkCandidates()
+        var currentCandidates = host.agentSessionLinkCandidates(includeLocation: false)
         guard currentCandidates.contains(where: { $0.domainEndpoint == authorization.target }) else {
             await invalidate(endpoint: authorization.target, reason: .targetIdentityDrift)
             return .denied
@@ -143,7 +143,7 @@ extension AgentSessionLinkRuntimeBridge {
 
         // Capability revalidation may revoke the link and may itself allow topology to move. Re-read
         // exact endpoints, then make the authority's validator the final suspension point.
-        currentCandidates = host.agentSessionLinkCandidates()
+        currentCandidates = host.agentSessionLinkCandidates(includeLocation: false)
         let currentLiveEndpoints = Set(currentCandidates.map(\.domainEndpoint))
         guard currentLiveEndpoints.contains(authorization.target),
               currentLiveEndpoints.contains(authorization.observer),
@@ -171,7 +171,7 @@ extension AgentSessionLinkRuntimeBridge {
         // endpoint routing, selector-cardinality inputs, deletion state, and passive eligibility can
         // all move without changing the authority record that just validated. Any topology change is
         // a conservative denial; a retry will resolve the new stable cardinality truthfully.
-        let finalCandidates = host.agentSessionLinkCandidates()
+        let finalCandidates = host.agentSessionLinkCandidates(includeLocation: false)
         let finalLiveEndpoints = Set(finalCandidates.map(\.domainEndpoint))
         guard finalLiveEndpoints == currentLiveEndpoints,
               let finalTarget = finalCandidates.first(where: {
@@ -363,7 +363,7 @@ extension AgentSessionLinkRuntimeBridge {
     ) async -> [AgentSessionLinkEndpointCandidate]? {
         guard let host else { return nil }
         let registry = AgentSessionDeletionRegistry.shared
-        var candidates = host.agentSessionLinkCandidates()
+        var candidates = host.agentSessionLinkCandidates(includeLocation: false)
         guard candidates.contains(where: { $0.domainEndpoint == targetEndpoint }) else {
             await invalidate(endpoint: targetEndpoint, reason: .targetIdentityDrift)
             return nil
@@ -389,7 +389,7 @@ extension AgentSessionLinkRuntimeBridge {
             )
         }
         if !staleObservers.isEmpty {
-            candidates = host.agentSessionLinkCandidates()
+            candidates = host.agentSessionLinkCandidates(includeLocation: false)
         }
         return candidates
     }
@@ -505,10 +505,8 @@ extension AgentSessionLinkRuntimeBridge {
         guard let host, targetSessionID != observerEndpoint.sessionID,
               let source = engine.fullAccessLinkSource(observerSessionID: observerEndpoint.sessionID)
         else { return nil }
-        let candidates = host.agentSessionLinkCandidates()
-        let targets = candidates.filter { $0.sessionID == targetSessionID }
-        guard targets.count == 1, let target = targets.first,
-              candidates.contains(where: { $0.domainEndpoint == observerEndpoint })
+        let targets = host.agentSessionLinkCandidates(forSessionIDs: [targetSessionID], includeLocation: false)[targetSessionID] ?? []
+        guard targets.count == 1, let target = targets.first, exactLiveCandidate(for: observerEndpoint, in: host) != nil
         else { return nil }
         let sourceScopeID = source.id
         switch await addDelegatedMonitorLink(
@@ -607,9 +605,8 @@ extension AgentSessionLinkRuntimeBridge {
         {
             return nil
         }
-        let candidates = host.agentSessionLinkCandidates()
-        let liveTarget = candidates.first { $0.domainEndpoint == lease.target }
-        let liveObserver = candidates.first { $0.domainEndpoint == lease.observer }
+        let liveTarget = exactLiveCandidate(for: lease.target, in: host)
+        let liveObserver = exactLiveCandidate(for: lease.observer, in: host)
 
         // Fail closed and eagerly: a missed lifecycle hook must not leave an operable grant behind.
         if liveObserver == nil {
@@ -741,9 +738,7 @@ extension AgentSessionLinkRuntimeBridge {
         summary: String?,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> Bool {
-        guard let host,
-              host.agentSessionLinkCandidates().contains(where: { $0.domainEndpoint == endpoint }),
-              await authority.hasActiveLink(endpoint: endpoint)
+        guard let host, exactLiveCandidate(for: endpoint, in: host) != nil, await authority.hasActiveLink(endpoint: endpoint)
         else { return false }
         let value: DomainAgentSessionWaitingOn?
         if let summary {
@@ -807,9 +802,7 @@ extension AgentSessionLinkRuntimeBridge {
                 await forwarding.value
             }
             guard let generation = localInputGenerations[endpoint],
-                  host?.agentSessionLinkCandidates().contains(where: {
-                      $0.domainEndpoint == endpoint && !$0.isClosing
-                  }) != true,
+                  host.flatMap({ exactLiveCandidate(for: endpoint, in: $0) }).map({ !$0.isClosing }) != true,
                   await authority.forgetLocalInput(.init(endpoint: endpoint, generation: generation)),
                   localInputGenerations[endpoint] == generation else { continue }
             localInputGenerations.removeValue(forKey: endpoint)
@@ -1221,12 +1214,18 @@ extension AgentSessionLinkRuntimeBridge {
         }
     }
 
+    func exactLiveCandidate(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        in host: any AgentSessionLinkEndpointQueryHost
+    ) -> AgentSessionLinkEndpointCandidate? {
+        host.agentSessionLinkCandidate(for: endpoint, includeLocation: false)
+            .flatMap { $0.domainEndpoint == endpoint ? $0 : nil }
+    }
+
     func authorizedObserver(
-        target: AuthorizedTarget, host: any AgentSessionOversightLaunchHost
+        target: AuthorizedTarget, host: any AgentSessionLinkEndpointHost
     ) async -> AgentSessionLinkEndpointCandidate? {
-        guard let observer = host.agentSessionLinkCandidates()
-            .first(where: { $0.domainEndpoint == target.lease.observer })
-        else {
+        guard let observer = exactLiveCandidate(for: target.lease.observer, in: host) else {
             await invalidate(endpoint: target.lease.observer, reason: .observerIdentityDrift)
             return nil
         }

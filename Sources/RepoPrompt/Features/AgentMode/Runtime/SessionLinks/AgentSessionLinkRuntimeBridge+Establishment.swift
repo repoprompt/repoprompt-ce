@@ -394,14 +394,13 @@ extension AgentSessionLinkRuntimeBridge {
             return .empty
         }
 
-        let initialCandidates = host.agentSessionLinkCandidates()
         guard inheritanceObserverCandidate(
             endpoint: parentEndpoint,
-            candidates: initialCandidates
+            host: host
         ) != nil,
             inheritanceObserverCandidate(
                 endpoint: childEndpoint,
-                candidates: initialCandidates
+                host: host
             ) != nil
         else {
             return .empty
@@ -409,14 +408,13 @@ extension AgentSessionLinkRuntimeBridge {
 
         let inputs = await authority.projectionInputs(forEndpoint: parentEndpoint)
         guard !isFrozenForTermination, let host = self.host else { return .empty }
-        let confirmedCandidates = host.agentSessionLinkCandidates()
         guard inheritanceObserverCandidate(
             endpoint: parentEndpoint,
-            candidates: confirmedCandidates
+            host: host
         ) != nil,
             inheritanceObserverCandidate(
                 endpoint: childEndpoint,
-                candidates: confirmedCandidates
+                host: host
             ) != nil
         else {
             return .empty
@@ -449,14 +447,14 @@ extension AgentSessionLinkRuntimeBridge {
                 continue
             }
 
-            let candidates = host.agentSessionLinkCandidates()
+            let targetCandidates = host.agentSessionLinkCandidates(forSessionIDs: [frozen.sessionID], includeLocation: false)[frozen.sessionID] ?? []
             guard inheritanceObserverCandidate(
                 endpoint: childEndpoint,
-                candidates: candidates
+                host: host
             ) != nil,
                 case let .success(target) = resolveAddCandidate(
                     sessionID: frozen.sessionID, expectedEndpoint: nil,
-                    candidates: candidates, observerSessionID: childEndpoint.sessionID
+                    candidates: targetCandidates, observerSessionID: childEndpoint.sessionID
                 ),
                 target.domainEndpoint == expectedTargetEndpoint
             else {
@@ -492,9 +490,9 @@ extension AgentSessionLinkRuntimeBridge {
 
     private func inheritanceObserverCandidate(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
-        candidates: [AgentSessionLinkEndpointCandidate]
+        host: any AgentSessionLinkEndpointQueryHost
     ) -> AgentSessionLinkEndpointCandidate? {
-        guard let candidate = candidates.first(where: { $0.domainEndpoint == endpoint }),
+        guard let candidate = exactLiveCandidate(for: endpoint, in: host),
               AgentSessionLinkEndpointEligibility.addDisabledReason(
                   candidate.eligibilityInput,
                   roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
@@ -591,7 +589,7 @@ extension AgentSessionLinkRuntimeBridge {
     ) -> AgentMonitorAddOutcome? {
         guard let host else { return .rejected(message: Self.unavailableMessage) }
         if let refusal = Self.deletionRefusal(for: pair) { return refusal }
-        let candidates = host.agentSessionLinkCandidates()
+        let candidates = host.agentSessionLinkCandidates(forSessionIDs: [pair.observerSessionID, pair.targetSessionID], includeLocation: false).values.flatMap(\.self)
         let observer: AgentSessionLinkEndpointCandidate
         switch resolveAddCandidate(
             sessionID: pair.observerSessionID,
@@ -1320,12 +1318,7 @@ extension AgentSessionLinkRuntimeBridge {
         #if DEBUG
             logPairLane(pair: pair, outcome: "retired")
         #endif
-        if outcome == .stopped,
-           let host,
-           let observer = host.agentSessionLinkCandidates().first(where: {
-               $0.domainEndpoint == observerEndpoint
-           })
-        {
+        if outcome == .stopped, let host, let observer = exactLiveCandidate(for: observerEndpoint, in: host) {
             var selected = host.agentSessionLinkAutoWakeTargetSessionIDs(for: observer)
             if selected.remove(targetEndpoint.sessionID) != nil {
                 _ = host.agentSessionLinkSetAutoWakeTargetSessionIDs(

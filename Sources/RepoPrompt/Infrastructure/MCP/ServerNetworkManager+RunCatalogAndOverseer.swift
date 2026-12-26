@@ -730,22 +730,6 @@ extension ServerNetworkManager {
         }
     }
 
-    @discardableResult
-    private func invalidateRunCatalogObservation(
-        runID: UUID,
-        preserving routeToken: AgentSessionLinkRunCatalogRouteToken? = nil,
-        supersedesWaiters: Bool
-    ) async -> AgentSessionLinkRunCatalogProjection {
-        await publishRunCatalogObservation(
-            runID: runID,
-            routeToken: routeToken ?? runCatalogObservationByRunID[runID]?.routeToken,
-            hasAgentSessionLink: nil,
-            hasAnyActiveLink: nil,
-            hasActiveOutboundLink: nil,
-            supersedesWaiters: supersedesWaiters
-        )
-    }
-
     func terminateRunCatalogObservation(runID: UUID) async {
         // A retiring socket can still own this observation after its successor
         // has queued a list. Only route retirement may discard run-wide waiters.
@@ -1283,10 +1267,6 @@ extension ServerNetworkManager {
         return presentationWindowByConnection[connectionID]
     }
 
-    func currentConnectionUUID() -> UUID? {
-        Self.currentConnectionID
-    }
-
     func requestTimelineConnectionGeneration(for connectionID: UUID) -> UInt64? {
         connectionLifecycleGenerationByID[connectionID]
     }
@@ -1341,14 +1321,6 @@ extension ServerNetworkManager {
 
     func setRunPurpose(_ purpose: MCPRunPurpose, for connectionID: UUID) {
         setConnectionRunPurpose(purpose, for: connectionID)
-    }
-
-    func hasCachedRunPolicyState(for runID: UUID) -> Bool {
-        runPolicyStateByRunID[runID] != nil
-    }
-
-    func cachedRunPolicyWindowID(for runID: UUID) -> Int? {
-        runPolicyStateByRunID[runID]?.windowID
     }
 
     func reusableWindowForClient(newConnectionID: UUID, clientName: String) async -> Int? {
