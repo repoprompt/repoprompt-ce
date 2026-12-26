@@ -671,6 +671,169 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertEqual(collapsed, [.active(tabID: id(1))], "rows of a collapsed group are not selectable (Cmd-A)")
     }
 
+    func testSortModesAreNonDestructiveAndPreserveSavedManualRanks() {
+        let now = Date(timeIntervalSince1970: 1_790_683_200)
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Zulu Pin", lastModified: now, isPinned: true, pinnedOrder: 1),
+            ComposeTabState(id: id(2), name: "Alpha Pin", lastModified: now.addingTimeInterval(-600), isPinned: true, pinnedOrder: 0),
+            ComposeTabState(id: id(3), name: "Unranked Newer Pin", lastModified: now.addingTimeInterval(-60), isPinned: true),
+            ComposeTabState(id: id(4), name: "Group Item B", lastModified: now, sidebarGroup: "Work", sidebarGroupOrder: 0, sidebarGroupItemOrder: 1),
+            ComposeTabState(id: id(5), name: "Group Item A", lastModified: now.addingTimeInterval(-300), sidebarGroup: "Work", sidebarGroupOrder: 0, sidebarGroupItemOrder: 0),
+            ComposeTabState(id: id(6), name: "Beta Ordinary", lastModified: now),
+            ComposeTabState(id: id(7), name: "Alpha Ordinary", lastModified: now.addingTimeInterval(-172_800))
+        ]
+        let store = viewModel.ui.sessionSidebar
+
+        // Default: Recent Activity sorts everything newest-first (ignoring stale pinnedOrder/groupItemOrder without erasing them).
+        XCTAssertEqual(store.snapshot.sortConfig, .default)
+        let recent = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(recent.filteredSessions.map(\.tabID), [id(1), id(3), id(2), id(4), id(5), id(6), id(7)])
+        let recentRendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: recent.pagedSessions, sortConfig: store.snapshot.sortConfig, now: now
+        )
+        XCTAssertEqual(recentRendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Work", "Today", "Previous"])
+
+        // Name (A → Z): alphabetical within Pinned/Groups, and merges date buckets into a single Sessions section.
+        store.setSortMode(.name)
+        let byName = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(byName.filteredSessions.map(\.tabID), [id(2), id(3), id(1), id(5), id(4), id(7), id(6)])
+        let nameRendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: byName.pagedSessions, sortConfig: store.snapshot.sortConfig, now: now
+        )
+        XCTAssertEqual(nameRendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Work", "Sessions"])
+
+        // Reversed Name (Z → A)
+        store.setSortReversed(true)
+        let byNameDesc = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(byNameDesc.filteredSessions.map(\.tabID), [id(1), id(3), id(2), id(4), id(5), id(6), id(7)])
+
+        // Switching to Custom Order restores the exact saved manual ranks (with unranked pins by recency).
+        store.setSortMode(.custom)
+        XCTAssertFalse(store.snapshot.sortConfig.isReversed, "switching sort mode resets reversed direction")
+        let custom = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(custom.filteredSessions.map(\.tabID), [id(2), id(1), id(3), id(5), id(4), id(6), id(7)])
+
+        // Needs Attention floats failed/waiting sessions first within each section.
+        store.markRunStateAttention(tabID: id(7), state: .failed)
+        store.markRunStateAttention(tabID: id(2), state: .waitingForUser)
+        store.setSortMode(.attention)
+        let attention = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(attention.filteredSessions.prefix(3).map(\.tabID), [id(2), id(1), id(3)])
+        XCTAssertEqual(attention.filteredSessions.suffix(2).map(\.tabID), [id(7), id(6)])
+    }
+
+    func testAllSectionsCollapsePersistAndSuppressRedundantPinIndicators() {
+        let now = Date()
+        let calendar = Calendar.current
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Pinned One", lastModified: now, isPinned: true),
+            ComposeTabState(id: id(2), name: "Pinned In Custom Group", lastModified: now, isPinned: true, sidebarGroup: "Pinned", sidebarGroupOrder: 0),
+            ComposeTabState(id: id(3), name: "Today One", lastModified: now),
+            ComposeTabState(id: id(4), name: "Previous One", lastModified: now.addingTimeInterval(-172_800))
+        ]
+        let store = viewModel.ui.sessionSidebar
+        store.markRunStateAttention(tabID: id(1), state: .failed)
+
+        // Built-in `.pinned` does not collide with a custom group literally named `"Pinned"`.
+        let encoded = AgentSidebarSectionID.encodeStorage([.pinned, .group("Pinned"), .dateBucket(.today), .overseers])
+        XCTAssertEqual(
+            AgentSidebarSectionID.decodeStorage(encoded),
+            [.pinned, .group("Pinned"), .dateBucket(.today), .overseers]
+        )
+
+        // Expanded: rows inside `.pinned` suppress inline pin icon; pinned row in custom group keeps it.
+        let expandedProj = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        let expandedRendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: expandedProj.pagedSessions,
+            sortConfig: store.snapshot.sortConfig,
+            collapsedSections: store.snapshot.collapsedSections,
+            sectionSummaries: expandedProj.sectionSummaries,
+            currentTabID: id(1),
+            attentionTabIDs: Set(store.snapshot.attentionRunStateByTabID.keys),
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(expandedRendered.first(where: { $0.session.tabID == id(1) })?.suppressesInlinePinIndicator, true)
+        XCTAssertEqual(expandedRendered.first(where: { $0.session.tabID == id(2) })?.suppressesInlinePinIndicator, false)
+
+        // Collapsing `.pinned` leaves `.group("Pinned")` expanded and reports hidden attention + active state on the header.
+        store.toggleSectionCollapsed(.pinned)
+        store.toggleSectionCollapsed(.dateBucket(.today))
+        let collapsedProj = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(collapsedProj.renderedSelectionOrder, [.active(tabID: id(2)), .active(tabID: id(4))])
+
+        let collapsedRendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: collapsedProj.pagedSessions,
+            sortConfig: store.snapshot.sortConfig,
+            collapsedSections: store.snapshot.collapsedSections,
+            sectionSummaries: collapsedProj.sectionSummaries,
+            currentTabID: id(1),
+            attentionTabIDs: Set(store.snapshot.attentionRunStateByTabID.keys),
+            now: now,
+            calendar: calendar
+        )
+        let pinnedHeader = collapsedRendered.first { $0.sectionID == .pinned }
+        XCTAssertEqual(pinnedHeader?.isSectionCollapsed, true)
+        XCTAssertEqual(pinnedHeader?.hidesRow, true)
+        XCTAssertEqual(pinnedHeader?.sectionRowCount, 1)
+        XCTAssertEqual(pinnedHeader?.sectionAttentionCount, 1)
+        XCTAssertEqual(pinnedHeader?.sectionContainsActive, true)
+
+        let customPinnedGroupHeader = collapsedRendered.first { $0.sectionID == .group("Pinned") }
+        XCTAssertEqual(customPinnedGroupHeader?.isSectionCollapsed, false)
+        XCTAssertEqual(customPinnedGroupHeader?.hidesRow, false)
+
+        // Active search expands all sections temporarily without erasing saved collapsed sections.
+        viewModel.setSessionSidebarSearchText("One")
+        let searched = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(Set(searched.renderedSelectionOrder), [.active(tabID: id(1)), .active(tabID: id(3)), .active(tabID: id(4))])
+        XCTAssertEqual(store.snapshot.collapsedSections, [.pinned, .dateBucket(.today)])
+    }
+
+    func testCollapsedSectionDoesNotConsumePagingBudget() {
+        let now = Date()
+        let viewModel = makeViewModel()
+        let todayTabs = (1 ... 12).map { index in
+            ComposeTabState(id: id(index), name: "Today \(index)", lastModified: now.addingTimeInterval(Double(-index)))
+        }
+        let previousTab = ComposeTabState(
+            id: id(99),
+            name: "Previous Item",
+            lastModified: now.addingTimeInterval(-3 * 86400)
+        )
+        let tabs = todayTabs + [previousTab]
+        let store = viewModel.ui.sessionSidebar
+        store.update(searchText: "", visibleSessionCount: 5, archivedVisibleSessionCount: 20)
+
+        let expanded = viewModel.sidebarListProjection(
+            workspaceID: nil,
+            composeTabs: tabs,
+            stashedTabs: [],
+            currentTabID: nil,
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: true
+        )
+        XCTAssertFalse(expanded.pagedSessions.contains(where: { $0.tabID == id(99) }))
+        XCTAssertTrue(expanded.hasMoreSessions)
+
+        store.toggleSectionCollapsed(.dateBucket(.today))
+        let collapsed = viewModel.sidebarListProjection(
+            workspaceID: nil,
+            composeTabs: tabs,
+            stashedTabs: [],
+            currentTabID: nil,
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: true
+        )
+        XCTAssertTrue(collapsed.pagedSessions.contains(where: { $0.tabID == id(99) }), "collapsing Today immediately exposes Previous")
+        XCTAssertEqual(collapsed.sectionSummaries[.dateBucket(.today)]?.rowCount, 12)
+        XCTAssertFalse(collapsed.hasMoreSessions, "hidden rows in a collapsed section do not trigger Show more")
+    }
+
     // MARK: - Helpers
 
     private func projection(
@@ -1570,7 +1733,8 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     func testRowNativeViewsSurviveSidebarUpdatesDuringAPress() async throws {
         let fixture = try await makeFixture()
         let before = rowRegions(in: fixture.host)
-        XCTAssertEqual(before.count, Self.rowCount)
+        // 500 active rows + 1 collapsible Pinned section header context menu region.
+        XCTAssertEqual(before.count, Self.rowCount + 1)
 
         await fixture.state.promptManager.switchComposeTab(fixture.tabs[1].id)
         fixture.vm.ui.sessionSidebar.refresh()

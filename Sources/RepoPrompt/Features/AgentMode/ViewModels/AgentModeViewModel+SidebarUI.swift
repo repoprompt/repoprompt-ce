@@ -619,6 +619,7 @@ extension AgentModeViewModel {
             pinnedOrder: tab.pinnedOrder,
             sidebarGroup: tab.sidebarGroup,
             sidebarGroupOrder: tab.sidebarGroupOrder,
+            sidebarGroupItemOrder: tab.sidebarGroupItemOrder,
             color: tab.color,
             lastModified: tab.lastModified
         )

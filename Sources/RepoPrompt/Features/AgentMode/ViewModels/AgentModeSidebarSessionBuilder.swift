@@ -341,8 +341,10 @@ struct AgentModeSidebarSessionBuilder {
             tabID: tab.id
         )
         searchFieldSource.isPinned = tab.isPinned
+        searchFieldSource.pinnedOrder = tab.pinnedOrder
         searchFieldSource.sidebarGroup = tab.sidebarGroup
         searchFieldSource.sidebarGroupOrder = tab.sidebarGroupOrder
+        searchFieldSource.sidebarGroupItemOrder = tab.sidebarGroupItemOrder
 
         return SidebarSession(
             id: tab.id,
@@ -468,7 +470,7 @@ struct AgentModeSidebarSessionBuilder {
         rows.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
             if lhs.isPinned {
-                return pinnedRowPrecedes(lhs, rhs, pinnedOrderByTabID: context.pinnedOrderByTabID)
+                return pinnedRowPrecedes(lhs, rhs, context: context)
             }
             if let restoreBaseline {
                 // Uncovered rows follow covered rows so one missing entry never disables stability.
@@ -624,9 +626,9 @@ struct AgentModeSidebarSessionBuilder {
     private func pinnedRowPrecedes(
         _ lhs: SidebarSession,
         _ rhs: SidebarSession,
-        pinnedOrderByTabID: [UUID: Int]
+        context: BuildContext
     ) -> Bool {
-        switch (pinnedOrderByTabID[lhs.tabID], pinnedOrderByTabID[rhs.tabID]) {
+        switch (context.pinnedOrderByTabID[lhs.tabID], context.pinnedOrderByTabID[rhs.tabID]) {
         case let (.some(lhsOrder), .some(rhsOrder)) where lhsOrder != rhsOrder:
             return lhsOrder < rhsOrder
         case (.some, .none):
@@ -634,9 +636,15 @@ struct AgentModeSidebarSessionBuilder {
         case (.none, .some):
             return false
         default:
-            // Keep the visible titles alphabetical even when restoration resolves a placeholder.
-            let comparison = lhs.title.localizedStandardCompare(rhs.title)
-            return comparison == .orderedSame ? lhs.tabID.uuidString < rhs.tabID.uuidString : comparison == .orderedAscending
+            if lhs.activityDate != rhs.activityDate {
+                return lhs.activityDate > rhs.activityDate
+            }
+            let lhsTabOrder = context.tabOrder[lhs.tabID] ?? .max
+            let rhsTabOrder = context.tabOrder[rhs.tabID] ?? .max
+            if lhsTabOrder != rhsTabOrder {
+                return lhsTabOrder < rhsTabOrder
+            }
+            return lhs.tabID.uuidString < rhs.tabID.uuidString
         }
     }
 
@@ -782,9 +790,14 @@ struct AgentModeSidebarSessionBuilder {
 
         let rootIndices = flat.indices.filter { !isChild.contains($0) }
         for rootIndex in rootIndices.sorted(by: { lhs, rhs in
-            // A pinned root keeps its own rank/title even if a child sorts ahead of it.
             if flat[lhs].isPinned != flat[rhs].isPinned { return flat[lhs].isPinned }
-            if flat[lhs].isPinned { return lhs < rhs }
+            if flat[lhs].isPinned {
+                let lhsRanked = flat[lhs].searchFieldSource.pinnedOrder != nil
+                let rhsRanked = flat[rhs].searchFieldSource.pinnedOrder != nil
+                if lhsRanked || rhsRanked {
+                    return lhs < rhs
+                }
+            }
             return moreRecent(subtreePriority(for: lhs), subtreePriority(for: rhs))
         }) {
             emit(rootIndex, depth: 0)

@@ -11,7 +11,7 @@ import XCTest
 
 @MainActor
 final class AgentSessionPinOrderTests: XCTestCase {
-    func testExplicitPinRanksPrecedeAlphabeticalPins() {
+    func testExplicitPinRanksPrecedeRecencyOrderedUnrankedPins() {
         let now = Date(timeIntervalSince1970: 1000)
         let legacyNew = tab("Build 10", modified: now, pinned: true)
         let legacyOld = tab("build 2", modified: now.addingTimeInterval(-100), pinned: true)
@@ -31,23 +31,40 @@ final class AgentSessionPinOrderTests: XCTestCase {
         ).build()
 
         XCTAssertEqual(rows.map(\.title), [
-            "Zulu", "Alpha", "build 2", "Build 10", "Unpinned"
+            "Zulu", "Alpha", "Build 10", "build 2", "Unpinned"
         ])
     }
 
-    func testPinOrderRoundTripsAndLegacyTabDecodesWithoutOrder() throws {
-        let original = tab("Pinned", modified: Date(timeIntervalSince1970: 100), pinned: true, order: 3)
+    func testPinOrderAndGroupItemOrderRoundTripAndLegacyTabDecodesWithoutOrder() throws {
+        let original = ComposeTabState(
+            name: "Pinned",
+            lastModified: Date(timeIntervalSince1970: 100),
+            isPinned: true,
+            pinnedOrder: 3,
+            sidebarGroup: "Work",
+            sidebarGroupOrder: 1,
+            sidebarGroupItemOrder: 2,
+            activeAgentSessionID: UUID()
+        )
         let encoded = try JSONEncoder().encode(original)
-        XCTAssertEqual(try JSONDecoder().decode(ComposeTabState.self, from: encoded).pinnedOrder, 3)
+        let decoded = try JSONDecoder().decode(ComposeTabState.self, from: encoded)
+        XCTAssertEqual(decoded.pinnedOrder, 3)
+        XCTAssertEqual(decoded.sidebarGroupItemOrder, 2)
 
         var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         legacy.removeValue(forKey: "pinnedOrder")
+        legacy.removeValue(forKey: "sidebarGroupItemOrder")
         let legacyData = try JSONSerialization.data(withJSONObject: legacy)
-        XCTAssertNil(try JSONDecoder().decode(ComposeTabState.self, from: legacyData).pinnedOrder)
+        let legacyDecoded = try JSONDecoder().decode(ComposeTabState.self, from: legacyData)
+        XCTAssertNil(legacyDecoded.pinnedOrder)
+        XCTAssertNil(legacyDecoded.sidebarGroupItemOrder)
 
         legacy["pinnedOrder"] = "future-format"
+        legacy["sidebarGroupItemOrder"] = "future-format"
         let malformedData = try JSONSerialization.data(withJSONObject: legacy)
-        XCTAssertNil(try JSONDecoder().decode(ComposeTabState.self, from: malformedData).pinnedOrder)
+        let malformedDecoded = try JSONDecoder().decode(ComposeTabState.self, from: malformedData)
+        XCTAssertNil(malformedDecoded.pinnedOrder)
+        XCTAssertNil(malformedDecoded.sidebarGroupItemOrder)
     }
 
     private func tab(
@@ -207,7 +224,7 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         )
     }
 
-    func testManualAndAlphabeticalPinsIgnoreActivityAndRestoreOrdinals() {
+    func testManualPinsPreserveOrderAndUnrankedPinsFollowRecency() {
         let tabs = [
             tab(5, modified: -4320, pinned: true, order: 1),
             tab(6, modified: -7200, pinned: true, order: 0),
@@ -221,9 +238,9 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
             assertProjection(
                 state == nil ? "settled pins" : "restoring pins",
                 build(tabs, entries: entries, baseline: state),
-                rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;7/107/-/0/-60/-60/-;8/108/-/0/0/0/-;9/109/-/0/0/-/-",
-                groups: "6:pinned:6;5:pinned:5;7:pinned:7;8:pinned:8;9:today:9",
-                sections: "6:pinned:6,5,7,8;9:today:9"
+                rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;8/108/-/0/0/0/-;7/107/-/0/-60/-60/-;9/109/-/0/0/-/-",
+                groups: "6:pinned:6;5:pinned:5;8:pinned:8;7:pinned:7;9:today:9",
+                sections: "6:pinned:6,5,8,7;9:today:9"
             )
         }
         var newPin = tab(10, modified: -7200, pinned: true)
@@ -231,15 +248,15 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         let expanded = tabs + [newPin]
         XCTAssertEqual(
             build(expanded, baseline: baseline).map { label($0.id) },
-            ["6", "5", "7", "8", "10", "9"], "Both blank tabs display New Chat before Notes"
+            ["6", "5", "7", "8", "10", "9"], "Unranked pins sort by recency (7 at -60, 8 at -1440, 10 at -7200)"
         )
         XCTAssertEqual(
             build(expanded, entries: entries, baseline: baseline).map { label($0.id) },
-            ["6", "5", "10", "7", "8", "9"], "Notes precedes the restored titles T7 and T8"
+            ["6", "5", "8", "7", "10", "9"], "Fresher index interaction moves 8 ahead of 7, while older 10 follows"
         )
     }
 
-    func testPinnedRootsShareOneAlphabeticalSectionAboveDatedThreads() {
+    func testPinnedRootsShareOneRecencySectionAboveDatedThreads() {
         var tabs = [
             tab(1, modified: 0, pinned: true), tab(2, modified: -4320, pinned: true),
             tab(3, modified: -60, pinned: true), tab(4, modified: -1440, pinned: true),
@@ -255,14 +272,17 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
             entry(9, interaction: -2880, parent: 108)
         ]
         let rows = build(tabs, entries: children)
-        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
-            for: rows, collapsedGroups: [], now: day, calendar: calendar
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: rows, sortConfig: .default, collapsedSections: [], now: day, calendar: calendar
         )
         XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Today", "Previous"])
+        // Unranked pinned roots sort by newest thread activity: Willow (0), Harbor (child -10), Violet (-60), river (-1440)
         XCTAssertEqual(rendered.map(\.session.title), [
-            "Harbor", "Child", "river", "Violet", "Willow", "Apple", "Today row", "Old row", "Berry"
+            "Willow", "Apple", "Harbor", "Child", "Violet", "river", "Today row", "Old row", "Berry"
         ])
-        XCTAssertEqual(rendered.map(\.session.depth), [0, 1, 0, 0, 0, 1, 0, 0, 1])
+        XCTAssertEqual(rendered.map(\.session.depth), [0, 1, 0, 1, 0, 0, 0, 0, 1])
+        XCTAssertTrue(rendered.prefix(6).allSatisfy(\.suppressesInlinePinIndicator))
+        XCTAssertTrue(rendered.dropFirst(6).allSatisfy { !$0.suppressesInlinePinIndicator })
     }
 
     func testParentChildArrivalPermutationsStayFlatUntilReleaseThenThread() {

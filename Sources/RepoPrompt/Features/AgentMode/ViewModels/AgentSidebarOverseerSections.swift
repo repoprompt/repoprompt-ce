@@ -44,6 +44,7 @@ enum AgentSidebarOverseerSectionBuilder {
         relations: Set<AgentSidebarOverseerRelation>,
         matchesSearch: ((AgentModeViewModel.SidebarSession) -> Bool)?,
         collapsedKeys: Set<AgentSidebarThreadKey>,
+        collapsedSections: Set<AgentSidebarSectionID> = [],
         currentTabID: UUID?,
         attentionTabIDs: Set<UUID>
     ) -> AgentSidebarOverseerPresentation {
@@ -83,20 +84,10 @@ enum AgentSidebarOverseerSectionBuilder {
         let orderedRoots = rootRows.filter(\.isPinned) + rootRows.filter { !$0.isPinned }
         let rootSessionIDs = Set(orderedRoots.compactMap(\.sessionID))
 
+        let effectiveCollapsedSections = matchesSearch == nil ? collapsedSections : []
         var rendered: [AgentSidebarRenderedActiveRow] = []
-        var pendingHeader: String? = overseersTitle
-        func append(_ session: AgentModeViewModel.SidebarSession, id: AgentSidebarActiveOccurrenceID) {
-            let header = pendingHeader
-            pendingHeader = nil
-            rendered.append(AgentSidebarRenderedActiveRow(
-                session: session,
-                showsHeader: header != nil,
-                isFirstHeader: header != nil && rendered.isEmpty,
-                headerTitle: header ?? "",
-                occurrenceID: id
-            ))
-        }
 
+        var overseerEntries: [(session: AgentModeViewModel.SidebarSession, id: AgentSidebarActiveOccurrenceID)] = []
         for root in orderedRoots {
             guard let rootSessionID = root.sessionID else { continue }
             let allChildren = (overseen[rootSessionID] ?? [])
@@ -118,18 +109,21 @@ enum AgentSidebarOverseerSectionBuilder {
             let containsCurrent = currentTabID.map { current in children.contains { $0.tabID == current } } ?? false
             let isCollapsed = !children.isEmpty && matchesSearch == nil
                 && collapsedKeys.contains(key) && !containsCurrent
-            append(root.withThreadPresentation(
-                depth: 0,
-                threadKey: key,
-                hasThreadChildren: !children.isEmpty,
-                isThreadCollapsed: isCollapsed,
-                hiddenThreadDescendantCount: isCollapsed ? children.count : 0,
-                hiddenThreadDescendantAttentionCount: isCollapsed ? children.count(where: { attentionTabIDs.contains($0.tabID) }) : 0,
-                threadActivityDate: root.lastUserMessageAt ?? root.activityDate
-            ), id: .overseerRoot(root.tabID))
+            overseerEntries.append((
+                root.withThreadPresentation(
+                    depth: 0,
+                    threadKey: key,
+                    hasThreadChildren: !children.isEmpty,
+                    isThreadCollapsed: isCollapsed,
+                    hiddenThreadDescendantCount: isCollapsed ? children.count : 0,
+                    hiddenThreadDescendantAttentionCount: isCollapsed ? children.count(where: { attentionTabIDs.contains($0.tabID) }) : 0,
+                    threadActivityDate: root.lastUserMessageAt ?? root.activityDate
+                ),
+                .overseerRoot(root.tabID)
+            ))
             guard !isCollapsed else { continue }
             for child in children {
-                append(
+                overseerEntries.append((
                     child.withThreadPresentation(
                         depth: 1,
                         threadKey: nil,
@@ -139,8 +133,35 @@ enum AgentSidebarOverseerSectionBuilder {
                         hiddenThreadDescendantAttentionCount: 0,
                         threadActivityDate: child.lastUserMessageAt ?? child.activityDate
                     ),
-                    id: .overseen(overseerTabID: root.tabID, tabID: child.tabID)
-                )
+                    .overseen(overseerTabID: root.tabID, tabID: child.tabID)
+                ))
+            }
+        }
+
+        if !overseerEntries.isEmpty {
+            let isSectionCollapsed = effectiveCollapsedSections.contains(.overseers)
+            let containsActive = currentTabID.map { active in overseerEntries.contains { $0.session.tabID == active } } ?? false
+            let attentionCount = overseerEntries.reduce(0) { count, entry in
+                if attentionTabIDs.contains(entry.session.tabID) { return count + 1 }
+                return count + entry.session.hiddenThreadDescendantAttentionCount
+            }
+            for (index, entry) in overseerEntries.enumerated() {
+                if isSectionCollapsed, index > 0 { break }
+                rendered.append(AgentSidebarRenderedActiveRow(
+                    session: entry.session,
+                    showsHeader: index == 0,
+                    isFirstHeader: rendered.isEmpty,
+                    headerTitle: overseersTitle,
+                    sectionID: index == 0 ? .overseers : nil,
+                    containingSection: .overseers,
+                    isSectionCollapsed: isSectionCollapsed,
+                    sectionRowCount: overseerEntries.count,
+                    sectionContainsActive: containsActive,
+                    sectionAttentionCount: attentionCount,
+                    suppressesInlinePinIndicator: false,
+                    hidesRow: isSectionCollapsed,
+                    occurrenceID: entry.id
+                ))
             }
         }
 
@@ -153,24 +174,41 @@ enum AgentSidebarOverseerSectionBuilder {
             else { return false }
             return matchesSearch?(row) ?? true
         }.sorted(by: newestFirst)
-        pendingHeader = elsewhereTitle
-        for row in elsewhere {
-            append(
-                row.withThreadPresentation(
-                    depth: 0,
-                    threadKey: nil,
-                    hasThreadChildren: false,
-                    isThreadCollapsed: false,
-                    hiddenThreadDescendantCount: 0,
-                    hiddenThreadDescendantAttentionCount: 0,
-                    threadActivityDate: row.lastUserMessageAt ?? row.activityDate
-                ),
-                id: .elsewhere(row.tabID)
-            )
+
+        if !elsewhere.isEmpty {
+            let isSectionCollapsed = effectiveCollapsedSections.contains(.overseenElsewhere)
+            let containsActive = currentTabID.map { active in elsewhere.contains { $0.tabID == active } } ?? false
+            let attentionCount = elsewhere.count(where: { attentionTabIDs.contains($0.tabID) })
+            for (index, row) in elsewhere.enumerated() {
+                if isSectionCollapsed, index > 0 { break }
+                rendered.append(AgentSidebarRenderedActiveRow(
+                    session: row.withThreadPresentation(
+                        depth: 0,
+                        threadKey: nil,
+                        hasThreadChildren: false,
+                        isThreadCollapsed: false,
+                        hiddenThreadDescendantCount: 0,
+                        hiddenThreadDescendantAttentionCount: 0,
+                        threadActivityDate: row.lastUserMessageAt ?? row.activityDate
+                    ),
+                    showsHeader: index == 0,
+                    isFirstHeader: rendered.isEmpty,
+                    headerTitle: elsewhereTitle,
+                    sectionID: index == 0 ? .overseenElsewhere : nil,
+                    containingSection: .overseenElsewhere,
+                    isSectionCollapsed: isSectionCollapsed,
+                    sectionRowCount: elsewhere.count,
+                    sectionContainsActive: containsActive,
+                    sectionAttentionCount: attentionCount,
+                    suppressesInlinePinIndicator: false,
+                    hidesRow: isSectionCollapsed,
+                    occurrenceID: .elsewhere(row.tabID)
+                ))
+            }
         }
 
         var seen = Set<UUID>()
-        let unique = rendered.map(\.session).filter { seen.insert($0.tabID).inserted }
+        let unique = rendered.filter { !$0.hidesRow }.map(\.session).filter { seen.insert($0.tabID).inserted }
         return AgentSidebarOverseerPresentation(renderedRows: rendered, orderedUniqueSessions: unique)
     }
 }

@@ -1,9 +1,18 @@
+import Foundation
+
 /// Presentation-only page limits on an already flattened sidebar tree.
 enum AgentSidebarSessionPaging {
     /// The active subtree can extend a page beyond the requested limit. Continue
-    /// from the rows already shown without charging for pins or their ancestors.
-    static func ordinaryCount(in rows: [AgentModeViewModel.SidebarSession]) -> Int {
-        pinBearingRows(in: rows).count(where: { !$0 })
+    /// from the rows already shown without charging for pins, their ancestors, or
+    /// collapsed section header carriers.
+    static func ordinaryCount(
+        in rows: [AgentModeViewModel.SidebarSession],
+        exemptRowIDs: Set<UUID> = []
+    ) -> Int {
+        let pinBearing = pinBearingRows(in: rows)
+        return rows.indices.count { index in
+            !pinBearing[index] && !exemptRowIDs.contains(rows[index].id)
+        }
     }
 
     private static func pinBearingRows(in rows: [AgentModeViewModel.SidebarSession]) -> [Bool] {
@@ -31,7 +40,8 @@ enum AgentSidebarSessionPaging {
     static func pageRows(
         containingUnpinned unpinnedLimit: Int,
         in rows: [AgentModeViewModel.SidebarSession],
-        throughIndex: Int? = nil
+        throughIndex: Int? = nil,
+        exemptRowIDs: Set<UUID> = []
     ) -> [AgentModeViewModel.SidebarSession] {
         let pinBearing = pinBearingRows(in: rows)
         let effectiveThroughIndex: Int = throughIndex.map { start in
@@ -46,7 +56,7 @@ enum AgentSidebarSessionPaging {
 
         var unpinnedSeen = 0
         return rows.indices.compactMap { index in
-            if !pinBearing[index] {
+            if !pinBearing[index], !exemptRowIDs.contains(rows[index].id) {
                 guard unpinnedSeen < unpinnedLimit || index <= effectiveThroughIndex else { return nil }
                 unpinnedSeen += 1
             }

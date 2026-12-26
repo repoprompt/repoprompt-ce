@@ -279,3 +279,111 @@ struct AgentSidebarCollapseAllButton: View {
         .animation(.easeInOut(duration: 0.15), value: state)
     }
 }
+
+// MARK: - Quick Sort & Section Menu
+
+/// Compact circular menu button tucked beside the search field.
+/// Uses the AppKit-backed `StableMenuButton` so live session updates cannot dismiss the menu mid-browse.
+struct AgentSidebarSortMenuButton: View {
+    let sortConfig: AgentSidebarSortConfiguration
+    let hasManualOrder: Bool
+    let hasCollapsibleSections: Bool
+    let allSectionsCollapsed: Bool
+    let isSearching: Bool
+    let metrics: AgentSidebarMetrics
+    let onSelectMode: (AgentSidebarSortMode) -> Void
+    let onSelectReversed: (Bool) -> Void
+    let onToggleAllSections: () -> Void
+    let onResetCustomOrder: () -> Void
+
+    @State private var isHovered = false
+
+    private var isCustomOrFiltered: Bool {
+        !sortConfig.isDefault
+    }
+
+    private var fillColor: Color {
+        if isCustomOrFiltered {
+            return Color.accentColor.opacity(isHovered ? 0.22 : 0.14)
+        }
+        return Color(NSColor.labelColor).opacity(isHovered ? 0.10 : 0.05)
+    }
+
+    private var iconColor: Color {
+        if isCustomOrFiltered {
+            return .accentColor
+        }
+        return isHovered ? Color(NSColor.labelColor) : .secondary
+    }
+
+    private func menuItems() -> [StableMenuItem] {
+        var items: [StableMenuItem] = [
+            .header("Sort By")
+        ]
+        for mode in AgentSidebarSortMode.allCases {
+            items.append(.action(
+                mode.title,
+                isSelected: sortConfig.mode == mode
+            ) {
+                onSelectMode(mode)
+            })
+        }
+
+        if sortConfig.mode.supportsDirection {
+            items.append(.separator)
+            items.append(.action(
+                sortConfig.mode.forwardDirectionLabel,
+                isSelected: !sortConfig.effectiveIsReversed
+            ) {
+                onSelectReversed(false)
+            })
+            items.append(.action(
+                sortConfig.mode.reversedDirectionLabel,
+                isSelected: sortConfig.effectiveIsReversed
+            ) {
+                onSelectReversed(true)
+            })
+        }
+
+        if hasCollapsibleSections {
+            items.append(.separator)
+            items.append(.action(
+                allSectionsCollapsed ? "Expand All Sections" : "Collapse All Sections",
+                isEnabled: !isSearching,
+                imageSystemName: allSectionsCollapsed ? "chevron.down.circle" : "chevron.right.circle"
+            ) {
+                onToggleAllSections()
+            })
+        }
+
+        if hasManualOrder {
+            items.append(.separator)
+            items.append(.action(
+                "Reset Custom Order",
+                imageSystemName: "arrow.counterclockwise"
+            ) {
+                onResetCustomOrder()
+            })
+        }
+
+        return items
+    }
+
+    var body: some View {
+        StableMenuButton(items: menuItems, triggerStyle: .plain) {
+            Image(systemName: "arrow.up.arrow.down")
+                .font(.system(size: metrics.searchIconSize, weight: .medium))
+                .foregroundStyle(iconColor)
+                .frame(width: metrics.searchHeight, height: metrics.searchHeight)
+                .background(
+                    Circle()
+                        .fill(fillColor)
+                )
+                .contentShape(Circle())
+        }
+        .onHover { isHovered = $0 }
+        .hoverTooltip("Sort: \(sortConfig.summaryLabel)", .bottom)
+        .accessibilityLabel("Sort sessions")
+        .accessibilityValue(sortConfig.summaryLabel)
+    }
+}

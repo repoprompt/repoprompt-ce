@@ -3,7 +3,7 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
-enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
+enum AgentSidebarDateSectionBucket: String, CaseIterable, Hashable, Codable, Identifiable {
     case pinned
     case today
     case yesterday

@@ -53,12 +53,24 @@ struct AgentSessionRow: View {
     /// The label itself comes from the shared menu model.
     var onOpenCreator: (() -> Void)?
     let isPinned: Bool
+    /// False when the row renders inside the dedicated `Pinned` section or `Pinned` tab so the
+    /// section header carries the pinned state without repeating a pin icon on every row.
+    var showsPinIndicator: Bool = true
     /// The chat's own colour. Its row background is always tinted with it, stronger when the chat is
     /// open or selected; no separate marker is drawn.
     var color: WorkspaceColor?
     /// Applies a colour chosen from the row's `Color` context submenu; nil clears it. When nil the
     /// submenu is not offered.
     var onSetColor: ((WorkspaceColor?) -> Void)?
+    /// Current custom sidebar group assigned to this row (nil if ungrouped).
+    var currentSidebarGroup: String?
+    /// Existing custom groups in this workspace for the `Group ▸` submenu.
+    var availableSidebarGroups: [String] = []
+    /// Whether this row sits in a manually reorderable section (`Pinned` or a custom group).
+    var canMoveUpInSection: Bool = false
+    var canMoveDownInSection: Bool = false
+    var onSetSidebarGroup: ((String?) -> Void)?
+    var onReorderInSection: ((AgentSidebarReorderDirection) -> Void)?
     let isMCPControlled: Bool
     let runState: AgentSessionRunState
     /// When non-nil, the session raised a completed/failed/waiting transition
@@ -170,6 +182,8 @@ struct AgentSessionRow: View {
     @State private var showRenameAlert = false
     @State private var showDeleteConfirmation = false
     @State private var renameText = ""
+    @State private var showNewGroupSheet = false
+    @State private var newGroupNameText = ""
     /// Presented Session-ID sheet request, carrying the direction and the exact row endpoint
     /// captured when the menu item was chosen.
     @State private var oversightSessionIDSheet: OversightIDSheetRequest?
@@ -450,6 +464,12 @@ struct AgentSessionRow: View {
                 items.append(.action(renameActionLabel) { beginRename() })
                 if onSetColor != nil {
                     items.append(colorSubmenuItem)
+                }
+                if threadDepth == 0, onSetSidebarGroup != nil {
+                    items.append(groupSubmenuItem)
+                }
+                if threadDepth == 0, onReorderInSection != nil, canMoveUpInSection || canMoveDownInSection {
+                    items.append(reorderSubmenuItem)
                 }
             }
 
@@ -880,6 +900,50 @@ struct AgentSessionRow: View {
         onSetColor?(newColor)
     }
 
+    private var groupSubmenuItem: StableMenuItem {
+        let current = currentSidebarGroup
+        var items: [StableMenuItem] = [
+            .action("None", isSelected: current == nil) {
+                guard allowsDirectMutations else { return }
+                onSetSidebarGroup?(nil)
+            }
+        ]
+        if !availableSidebarGroups.isEmpty {
+            items.append(.separator)
+            items += availableSidebarGroups.map { groupName in
+                .action(groupName, isSelected: current == groupName) {
+                    guard allowsDirectMutations else { return }
+                    onSetSidebarGroup?(groupName)
+                }
+            }
+        }
+        items.append(.separator)
+        items.append(.action("New Group\u{2026}", imageSystemName: "folder.badge.plus") {
+            guard allowsDirectMutations else { return }
+            newGroupNameText = ""
+            showNewGroupSheet = true
+        })
+        return .submenu("Group", accessibilityValue: current ?? "None", items: items)
+    }
+
+    private var reorderSubmenuItem: StableMenuItem {
+        let items: [StableMenuItem] = [
+            .action("Move to Top", isEnabled: canMoveUpInSection, imageSystemName: "arrow.up.to.line") {
+                guard allowsDirectMutations else { return }
+                onReorderInSection?(.top)
+            },
+            .action("Move Up", isEnabled: canMoveUpInSection, imageSystemName: "arrow.up") {
+                guard allowsDirectMutations else { return }
+                onReorderInSection?(.up)
+            },
+            .action("Move Down", isEnabled: canMoveDownInSection, imageSystemName: "arrow.down") {
+                guard allowsDirectMutations else { return }
+                onReorderInSection?(.down)
+            }
+        ]
+        return .submenu("Reorder", items: items)
+    }
+
     private var rowAccessibilityValue: String {
         var parts = [isSelected ? "Selected" : "Not selected"]
         if let worktree {
@@ -1037,6 +1101,21 @@ struct AgentSessionRow: View {
                     }
                 )
             }
+            .sheet(isPresented: $showNewGroupSheet) {
+                AgentSidebarGroupNameSheet(
+                    title: "New Sidebar Group",
+                    confirmLabel: "Create",
+                    groupNameText: $newGroupNameText,
+                    onConfirm: { name in
+                        guard allowsDirectMutations else { return }
+                        showNewGroupSheet = false
+                        onSetSidebarGroup?(name)
+                    },
+                    onCancel: {
+                        showNewGroupSheet = false
+                    }
+                )
+            }
             .sheet(item: $oversightSessionIDSheet) { request in
                 oversightSessionIDSheetView(for: request)
             }
@@ -1044,6 +1123,7 @@ struct AgentSessionRow: View {
                 guard !isEnabled else { return }
                 showDeleteConfirmation = false
                 showRenameAlert = false
+                showNewGroupSheet = false
                 oversightSessionIDSheet = nil
             }
     }
@@ -1080,7 +1160,7 @@ struct AgentSessionRow: View {
 
             rowTitle(oversightSummary: oversightSummary)
 
-            Spacer()
+            Spacer(minLength: 4)
             trailingControls
         }
         let framedRow = content
@@ -1145,20 +1225,6 @@ struct AgentSessionRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .layoutPriority(0)
-
-                if isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: pinFontSize))
-                        .foregroundStyle(.secondary)
-                }
-
-                if let attention = worktreeMergeAttention {
-                    mergeAttentionBadge(for: attention)
-                }
-
-                if isThreadCollapsed, hiddenThreadDescendantCount > 0 {
-                    hiddenCountChip
-                }
             }
 
             sidebarOversightFailureLine
@@ -1205,6 +1271,31 @@ struct AgentSessionRow: View {
                 }
 
                 agentSidebarRowActionButton(systemImage: "trash", isHovered: $isDeleteHovered, highlightColor: .red, tooltip: deleteActionLabel, action: requestDeleteConfirmation)
+            }
+        } else {
+            trailingPassiveIndicators
+        }
+    }
+
+    @ViewBuilder
+    private var trailingPassiveIndicators: some View {
+        let hasMergeAttention = worktreeMergeAttention != nil
+        let hasPassivePin = isPinned && showsPinIndicator
+        let hasHiddenChildren = isThreadCollapsed && hiddenThreadDescendantCount > 0
+        if hasMergeAttention || hasPassivePin || hasHiddenChildren {
+            HStack(spacing: 5) {
+                if let attention = worktreeMergeAttention {
+                    mergeAttentionBadge(for: attention)
+                }
+                if hasPassivePin {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: pinFontSize))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityLabel("Pinned")
+                }
+                if hasHiddenChildren {
+                    hiddenCountChip
+                }
             }
         }
     }

@@ -44,6 +44,11 @@ struct AgentSidebarActiveRowModel: Equatable {
     let showsSelectionPresentation: Bool
     let isInteractionEnabled: Bool
     let commandProgressKind: AgentSidebarBulkActionKind?
+    var showsPinIndicator: Bool = true
+    var containingSection: AgentSidebarSectionID?
+    var availableSidebarGroups: [String] = []
+    var canMoveUpInSection: Bool = false
+    var canMoveDownInSection: Bool = false
 
     var identity: AgentSidebarSelectionIdentity {
         .active(tabID: session.tabID)
@@ -78,6 +83,8 @@ final class AgentSidebarActiveRowActions {
     private weak var promptManager: PromptViewModel?
     /// Latest rendered selection order; shift-range and Cmd-A read it at gesture time.
     private(set) var renderedSelectionOrder: [AgentSidebarSelectionIdentity] = []
+    /// Latest root tab IDs grouped by section; context-menu & drag reorder read from here.
+    private(set) var renderedRootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
     private var renderedSessions: [AgentModeViewModel.SidebarSession] = []
     private var renderedOversightFacts: [UUID: AgentSidebarRowOversightFacts] = [:]
 
@@ -91,11 +98,13 @@ final class AgentSidebarActiveRowActions {
     func recordRender(
         sessions: [AgentModeViewModel.SidebarSession],
         renderedSelectionOrder: [AgentSidebarSelectionIdentity],
-        oversightFacts: [UUID: AgentSidebarRowOversightFacts]
+        oversightFacts: [UUID: AgentSidebarRowOversightFacts],
+        rootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
     ) {
         renderedSessions = sessions
         self.renderedSelectionOrder = renderedSelectionOrder
         renderedOversightFacts = oversightFacts
+        renderedRootTabIDsBySection = rootTabIDsBySection
     }
 
     /// Bounded current oversight facts for one row. Reads only in-memory projections.
@@ -241,6 +250,36 @@ final class AgentSidebarActiveRowActions {
             tabID: model.session.tabID, sessionID: sessionID, workspaceID: workspaceID
         )
     }
+
+    func setSidebarGroup(_ groupName: String?, for model: AgentSidebarActiveRowModel) {
+        guard let agentModeVM, let promptManager, let workspaceID = model.workspaceID else { return }
+        AgentSidebarTabOrganizationService.moveSessionToGroup(
+            tabID: model.session.tabID,
+            groupName: groupName,
+            insertIndex: nil,
+            orderedGroupTabIDs: groupName.flatMap { renderedRootTabIDsBySection[.group($0)] },
+            unpinIfUngrouped: false,
+            workspaceID: workspaceID,
+            agentModeVM: agentModeVM,
+            promptManager: promptManager
+        )
+    }
+
+    func reorderInSection(_ direction: AgentSidebarReorderDirection, for model: AgentSidebarActiveRowModel) {
+        guard let agentModeVM, let promptManager, let workspaceID = model.workspaceID,
+              let section = model.containingSection,
+              let sectionTabIDs = renderedRootTabIDsBySection[section]
+        else { return }
+        AgentSidebarTabOrganizationService.reorderSession(
+            tabID: model.session.tabID,
+            direction: direction,
+            in: section,
+            displayedSectionTabIDs: sectionTabIDs,
+            workspaceID: workspaceID,
+            agentModeVM: agentModeVM,
+            promptManager: promptManager
+        )
+    }
 }
 
 private struct AgentSidebarPreparationTaskID: Hashable {
@@ -320,6 +359,7 @@ struct AgentSidebarActiveRow: View, Equatable {
                 Task { await AgentSidebarCreatorNavigation.openIfAvailable(creatorSessionID) }
             },
             isPinned: session.isPinned,
+            showsPinIndicator: model.showsPinIndicator,
             color: session.color,
             onSetColor: { color in
                 guard let workspaceID = model.workspaceID else { return }
@@ -327,6 +367,16 @@ struct AgentSidebarActiveRow: View, Equatable {
                     color, workspaceID: workspaceID, tabID: session.tabID, expectedSessionID: session.sessionID
                 )
             },
+            currentSidebarGroup: session.searchFieldSource.sidebarGroup,
+            availableSidebarGroups: model.availableSidebarGroups,
+            canMoveUpInSection: model.canMoveUpInSection,
+            canMoveDownInSection: model.canMoveDownInSection,
+            onSetSidebarGroup: session.depth == 0
+                ? { groupName in actions.setSidebarGroup(groupName, for: model) }
+                : nil,
+            onReorderInSection: session.depth == 0 && (model.canMoveUpInSection || model.canMoveDownInSection)
+                ? { direction in actions.reorderInSection(direction, for: model) }
+                : nil,
             isMCPControlled: session.isMCPControlled,
             runState: model.runState,
             attentionRunState: model.attentionRunState,

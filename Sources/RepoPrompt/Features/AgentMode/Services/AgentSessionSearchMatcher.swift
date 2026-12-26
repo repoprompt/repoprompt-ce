@@ -217,10 +217,12 @@ struct AgentSessionSearchFieldSource: Equatable {
     var hasUnknownConversationContent: Bool = false
     var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary] = []
     var activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary] = []
-    /// Facets for `is:pinned` / `group:`, and the sidebar's group sections.
+    /// Facets for `is:pinned` / `group:`, and the sidebar's group & manual-order metadata.
     var isPinned: Bool = false
+    var pinnedOrder: Int?
     var sidebarGroup: String?
     var sidebarGroupOrder: Int?
+    var sidebarGroupItemOrder: Int?
 }
 
 struct AgentSessionSearchScore: Comparable, Equatable {
