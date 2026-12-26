@@ -221,11 +221,6 @@ extension AgentModeViewModel {
         ).identity
     }
 
-    func activeAgentWorkspaceLookupContext() async -> WorkspaceLookupContext {
-        guard let tabID = currentTabID else { return .visibleWorkspace }
-        return await agentWorkspaceLookupContext(tabID: tabID, session: sessions[tabID])
-    }
-
     func agentWorkspaceLookupContext(tabID: UUID, session: TabSession? = nil) async -> WorkspaceLookupContext {
         guard let source = providerWorkspaceSource(tabID: tabID, session: session) else { return .visibleWorkspace }
         return await source.lookupContext()

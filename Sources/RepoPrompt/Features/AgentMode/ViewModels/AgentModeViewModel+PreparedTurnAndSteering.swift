@@ -1635,9 +1635,4 @@ extension AgentModeViewModel {
             environment: managedInputEnvironment(), command: command
         )
     }
-
-    @MainActor
-    func stageClaudeResumeRecoveryHandoffIfNeeded(for session: TabSession) async -> Bool {
-        await prepareResumeRecoveryHandoff(for: session).permitsFreshSession
-    }
 }

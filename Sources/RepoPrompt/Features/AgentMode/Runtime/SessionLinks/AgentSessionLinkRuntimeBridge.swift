@@ -570,10 +570,6 @@ final class AgentSessionLinkRuntimeBridge {
             return .init(envelope.snapshot.status)
         }
 
-        func test_pairedSupplementalNeedsUser(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool? {
-            await authority.observationSnapshot(forTargetEndpoint: endpoint)?.supplementalNeedsUser
-        }
-
         /// Deterministic completion supersession; no production suspension is added.
         var test_afterTargetPublicationAcceptance: (@MainActor (UInt64) async -> Void)?
         /// Opt-in whole facts-only fanout wall duration, including actor hops and coalescer wait.

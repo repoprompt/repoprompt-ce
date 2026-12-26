@@ -568,31 +568,6 @@ extension AgentModeViewModel {
         return providerCleanupOutcome
     }
 
-    /// Last activity timestamp for sorting tabs in the UI
-    func lastActivityDate(for tabID: UUID) -> Date {
-        if let session = sessions[tabID] {
-            return session.lastActivityAt
-        }
-        if let tab = promptManager?.currentComposeTabs.first(where: { $0.id == tabID }) {
-            return tab.lastModified
-        }
-        return .distantPast
-    }
-
-    /// Last user message timestamp for sorting tabs (user messages and question responses count)
-    func lastUserMessageDate(for tabID: UUID) -> Date? {
-        if let session = sessions[tabID] {
-            if let cached = session.lastUserMessageAt {
-                return cached
-            }
-            if let computed = AgentTranscriptIO.lastUserInteractionDate(in: session.items) {
-                return computed
-            }
-            return sessionListSortDate(for: tabID)
-        }
-        return sessionListSortDate(for: tabID)
-    }
-
     /// Check if a tab has an agent session (in memory or persisted on disk)
     func hasAgentSession(for tabID: UUID) -> Bool {
         // Check in-memory sessions first (O(1) dictionary lookup)

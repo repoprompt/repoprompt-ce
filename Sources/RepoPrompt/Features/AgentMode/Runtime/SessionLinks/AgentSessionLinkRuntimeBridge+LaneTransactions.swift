@@ -534,8 +534,7 @@ extension AgentSessionLinkRuntimeBridge {
             _ firstTask: AgentSessionLaneCreateReceipt.FirstTask = .none,
             _ firstTaskReason: String? = nil
         ) async -> AgentSessionLaneCreateReceipt {
-            let candidates = host.agentSessionLinkCandidates()
-            let matchingNames = candidates.filter { $0.sessionID == sessionID }
+            let matchingNames = host.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: false)[sessionID] ?? []
             let count = await linkedCreatedLaneIDs(creatorSessionID: observerEndpoint.sessionID).ids.count
             var value = AgentSessionLaneCreateReceipt(
                 result: saved && linked ? .created : .creationIncomplete,
@@ -555,7 +554,7 @@ extension AgentSessionLinkRuntimeBridge {
             return await receipt(false, .shuttingDown)
         }
         guard await laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis) else { return await receipt(false, .denied) }
-        let matches = host.agentSessionLinkCandidates().filter { $0.sessionID == sessionID }
+        let matches = host.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: false)[sessionID] ?? []
         guard matches.count == 1, matches[0].tabID == tabID,
               let bindingToken,
               matches[0].restorationReadiness == .authoritative(
@@ -567,12 +566,10 @@ extension AgentSessionLinkRuntimeBridge {
             return await receipt(false, .addFailed)
         }
         let laneEndpoint = matches[0].domainEndpoint
-        guard let observer = host.agentSessionLinkCandidates().first(where: {
-            $0.domainEndpoint == observerEndpoint
-        }),
-            let proof = AgentSessionOversightRestorationProof(
-                observer: observer, target: matches[0], requireObserverAuthoritative: false
-            )
+        guard let observer = exactLiveCandidate(for: observerEndpoint, in: host),
+              let proof = AgentSessionOversightRestorationProof(
+                  observer: observer, target: matches[0], requireObserverAuthoritative: false
+              )
         else {
             restorePerfRecorder.laneCreationAddFailed(branch: .restorationProof)
             return await receipt(false, .addFailed)
@@ -801,7 +798,8 @@ extension AgentSessionLinkRuntimeBridge {
         }
         return resolveAddCandidate(
             sessionID: targetSessionID, expectedEndpoint: nil,
-            candidates: host.agentSessionLinkCandidates(), observerSessionID: observerSessionID
+            candidates: host.agentSessionLinkCandidates(forSessionIDs: [targetSessionID], includeLocation: true)[targetSessionID] ?? [],
+            observerSessionID: observerSessionID
         )
     }
 
@@ -856,7 +854,7 @@ extension AgentSessionLinkRuntimeBridge {
                 message: AgentSessionLinkResolveFailure.selfMonitor.uiMessage
             ))
         }
-        let matches = host.agentSessionLinkCandidates().filter { $0.sessionID == sessionID }
+        let matches = host.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID] ?? []
         guard !matches.isEmpty else {
             return .failure(AgentOversightResolutionMessage(
                 message: AgentSessionLinkResolveFailure.notFound.uiMessage
@@ -888,9 +886,7 @@ extension AgentSessionLinkRuntimeBridge {
     func liveCandidateDisplayName(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> String? {
-        host?.agentSessionLinkCandidates()
-            .first(where: { $0.domainEndpoint == endpoint })?
-            .resolvedDisplayName
+        host.flatMap { exactLiveCandidate(for: endpoint, in: $0) }?.resolvedDisplayName
     }
 
     // MARK: - References

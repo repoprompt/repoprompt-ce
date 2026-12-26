@@ -620,6 +620,7 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled, includeLocation { AgentSessionLinkCatalogReadProbe.record(1) }
         #endif
+        guard !isTerminating else { return nil }
         if let runtime = independentLinkRuntime(for: endpoint) {
             return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: includeLocation)
         }
