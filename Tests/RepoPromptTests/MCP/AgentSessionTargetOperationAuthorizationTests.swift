@@ -821,6 +821,49 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
     }
 
+    func testAdministrativePinPreviewRespectsGroupItemRanksAndStaleDropTargets() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let first = try XCTUnwrap(workspace.activeComposeTabID)
+        let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank, name: "Second")
+        let second = try XCTUnwrap(created).id
+        let model = window.agentModeViewModel
+        let a = try XCTUnwrap(model.test_ensureSessionBoundToTab(model.session(for: first)))
+        let b = try XCTUnwrap(model.test_ensureSessionBoundToTab(model.session(for: second)))
+        let organizer = OpenWindowsAgentSessionOrganizer { [window] }
+        func isCurrentOrdinaryTarget() -> Bool {
+            model.canPerformDirectSidebarCommand(
+                workspaceID: workspace.id, tabID: second, expectedSessionID: b,
+                prompt: window.promptManager, sourceSection: .allSessions
+            )
+        }
+        XCTAssertTrue(isCurrentOrdinaryTarget())
+        XCTAssertEqual(organizer.setGroup("Team", order: 0, sessionIDs: [a, b]), [a, b])
+        XCTAssertFalse(isCurrentOrdinaryTarget(), "Dropping on a row that moved must not ungroup or unpin the source")
+        XCTAssertEqual(organizer.setPinned(true, sessionIDs: [a, b]), [a, b])
+        XCTAssertEqual(organizer.setPinnedRanks([a: 9, b: 7]), [a, b])
+        XCTAssertEqual(organizer.pinnedSessionOrder(workspaceID: workspace.id), [b, a])
+        XCTAssertEqual(organizer.setGroups([a: ("Team", 0, 0), b: ("Team", 0, 1)]), [a, b])
+        model.ui.sessionSidebar.setSortMode(.name)
+        model.toggleSidebarGroupCollapsed("Team")
+        XCTAssertEqual(organizer.pinnedSessionOrder(workspaceID: workspace.id), [a, b])
+        XCTAssertEqual(organizer.pinnedSessionOrder(workspaceID: workspace.id, applyingTabRanks: [first: 1, second: 0]), [a, b])
+        let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        do {
+            _ = try await admin.execute(args: [
+                "op": .string("reorder_pinned_sessions"),
+                "expected_session_ids": .array([a, b].map { .string($0.uuidString) }),
+                "session_ids": .array([b, a].map { .string($0.uuidString) })
+            ])
+            XCTFail("Writing pin ranks cannot override manual group item ranks")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertTrue(message?.contains("groups or threads") == true)
+        }
+        XCTAssertEqual(organizer.state(of: a)?.pinnedOrder, 9)
+        XCTAssertEqual(organizer.state(of: b)?.pinnedOrder, 7)
+    }
+
     func testAdministrativePinsFollowSectionsAndRejectImpossibleOrdersBeforeWriting() async throws {
         let window = try await makeWindow(waitForInitialization: true)
         defer { WindowStatesManager.shared.unregisterWindowState(window) }

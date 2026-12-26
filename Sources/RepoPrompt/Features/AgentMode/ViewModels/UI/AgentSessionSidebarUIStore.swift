@@ -67,12 +67,20 @@ enum AgentSidebarTab: String, CaseIterable, Identifiable {
 struct AgentSessionSidebarSnapshot: Equatable {
     var searchText: String
     var sidebarTab: AgentSidebarTab = .all
+    var sortConfig: AgentSidebarSortConfiguration = .default
     var visibleSessionCount: Int
     var archivedVisibleSessionCount: Int
     var collapsedThreadKeys: Set<AgentSidebarThreadKey> = []
-    /// Collapsed sidebar group sections, by group name. Presentation-only, like thread collapse; the
-    /// list projection reads it so selection order matches what is shown.
-    var collapsedSidebarGroups: Set<String> = []
+    /// Collapsed sidebar sections (Pinned, custom groups, date buckets, overseer sections).
+    /// Presentation-only, like thread collapse; the list projection reads it so selection order
+    /// matches what is shown.
+    var collapsedSections: Set<AgentSidebarSectionID> = [.archived]
+    var calendarDay = Calendar.current.startOfDay(for: Date())
+    /// Convenience projection of collapsed custom group names.
+    var collapsedSidebarGroups: Set<String> {
+        Set(collapsedSections.compactMap(\.groupName))
+    }
+
     /// Thread keys that have already received one-shot default collapse handling
     /// during this view-model lifetime. Explicit user expand/collapse actions
     /// and Expand All mark keys handled so later renders do not immediately
@@ -142,6 +150,32 @@ final class AgentSessionSidebarUIStore {
         var next = snapshot
         next.sidebarTab = tab
         _ = publish(next, eventName: "sessionSidebar.tab", force: false, affectsRowContent: false)
+    }
+
+    func updateCalendarDay(_ date: Date) {
+        var next = snapshot
+        next.calendarDay = Calendar.current.startOfDay(for: date)
+        _ = publish(next, eventName: "sessionSidebar.day", force: false, affectsRowContent: false)
+    }
+
+    func setSortConfig(_ config: AgentSidebarSortConfiguration) {
+        var next = snapshot
+        next.sortConfig = config
+        _ = publish(next, eventName: "sessionSidebar.sort", force: false, affectsRowContent: false)
+    }
+
+    func setSortMode(_ mode: AgentSidebarSortMode) {
+        var next = snapshot
+        if next.sortConfig.mode != mode {
+            next.sortConfig = AgentSidebarSortConfiguration(mode: mode, isReversed: false)
+        }
+        _ = publish(next, eventName: "sessionSidebar.sortMode", force: false, affectsRowContent: false)
+    }
+
+    func setSortReversed(_ reversed: Bool) {
+        var next = snapshot
+        next.sortConfig.isReversed = next.sortConfig.mode.supportsDirection && reversed
+        _ = publish(next, eventName: "sessionSidebar.sortDirection", force: false, affectsRowContent: false)
     }
 
     func handleSelectionGesture(
@@ -308,13 +342,65 @@ final class AgentSessionSidebarUIStore {
     }
 
     func toggleGroupCollapsed(_ group: String) {
+        toggleSectionCollapsed(.group(group))
+    }
+
+    func toggleSectionCollapsed(_ section: AgentSidebarSectionID) {
         var next = snapshot
-        if next.collapsedSidebarGroups.remove(group) == nil {
-            next.collapsedSidebarGroups.insert(group)
+        if next.collapsedSections.remove(section) == nil {
+            next.collapsedSections.insert(section)
         }
         _ = publish(
             next,
-            eventName: "sessionSidebar.groupCollapse",
+            eventName: "sessionSidebar.sectionCollapse",
+            force: false,
+            affectsRowContent: false
+        )
+    }
+
+    func setSectionCollapsed(_ collapsed: Bool, for section: AgentSidebarSectionID) {
+        var next = snapshot
+        if collapsed {
+            next.collapsedSections.insert(section)
+        } else {
+            next.collapsedSections.remove(section)
+        }
+        _ = publish(
+            next,
+            eventName: "sessionSidebar.sectionCollapse.set",
+            force: false,
+            affectsRowContent: false
+        )
+    }
+
+    func setCollapsedSections(_ sections: Set<AgentSidebarSectionID>) {
+        var next = snapshot
+        next.collapsedSections = sections
+        _ = publish(
+            next,
+            eventName: "sessionSidebar.sectionCollapse.replace",
+            force: false,
+            affectsRowContent: false
+        )
+    }
+
+    func collapseSections(_ sections: [AgentSidebarSectionID]) {
+        var next = snapshot
+        next.collapsedSections.formUnion(sections)
+        _ = publish(
+            next,
+            eventName: "sessionSidebar.sectionCollapse.collapseAll",
+            force: false,
+            affectsRowContent: false
+        )
+    }
+
+    func expandSections(_ sections: [AgentSidebarSectionID]) {
+        var next = snapshot
+        next.collapsedSections.subtract(sections)
+        _ = publish(
+            next,
+            eventName: "sessionSidebar.sectionCollapse.expandAll",
             force: false,
             affectsRowContent: false
         )

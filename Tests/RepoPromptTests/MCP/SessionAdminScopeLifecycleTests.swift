@@ -5422,10 +5422,20 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             for id in sessionIDs
                 where states[id]?.sidebarGroup != group || states[id]?.sidebarGroupOrder != (group == nil ? nil : order)
             {
+                if states[id]?.sidebarGroup != group { states[id]?.sidebarGroupItemOrder = nil }
                 states[id]?.sidebarGroup = group
                 states[id]?.sidebarGroupOrder = group == nil ? nil : order
                 written.append(id)
                 changed.insert(id)
+            }
+            return changed
+        }
+
+        func setGroups(_ groups: [UUID: (name: String?, order: Int?, itemOrder: Int?)]) -> Set<UUID> {
+            var changed: Set<UUID> = []
+            for (id, group) in groups {
+                changed.formUnion(setGroup(group.name, order: group.order, sessionIDs: [id]))
+                states[id]?.sidebarGroupItemOrder = group.itemOrder
             }
             return changed
         }
@@ -6481,6 +6491,31 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         XCTAssertEqual(fixture.organizer.states[b]?.sidebarGroup, "Gamma")
         XCTAssertEqual(fixture.organizer.states[b]?.sidebarGroupOrder, 0, "old undo must preserve the later group's rank")
         XCTAssertEqual(fixture.organizer.written, [a])
+    }
+
+    func testMovingGroupsResetsItemRankAndUndoRespectsSubsequentReorder() async throws {
+        let fixture = Fixture()
+        let id = fixture.member("A")
+        try fixture.grant()
+        func assign(_ name: String) async throws -> String {
+            let result = try await fixture.call([
+                "op": .string("set_group"), "session_id": .string(id.uuidString), "group": .string(name)
+            ])
+            return try XCTUnwrap(result["undo_token"]?.stringValue)
+        }
+        _ = try await assign("Alpha")
+        fixture.organizer.states[id]?.sidebarGroupItemOrder = 5
+        let first = try await assign("Beta")
+        XCTAssertNil(fixture.organizer.states[id]?.sidebarGroupItemOrder)
+        _ = try await fixture.call(["op": .string("undo"), "undo_token": .string(first)])
+        XCTAssertEqual(fixture.organizer.states[id]?.sidebarGroup, "Alpha")
+        XCTAssertEqual(fixture.organizer.states[id]?.sidebarGroupItemOrder, 5)
+
+        let second = try await assign("Gamma")
+        fixture.organizer.states[id]?.sidebarGroupItemOrder = 2
+        _ = try await fixture.call(["op": .string("undo"), "undo_token": .string(second)])
+        XCTAssertEqual(fixture.organizer.states[id]?.sidebarGroup, "Gamma")
+        XCTAssertEqual(fixture.organizer.states[id]?.sidebarGroupItemOrder, 2)
     }
 
     func testSetGroupWithEmptyStringClearsTheGroup() async throws {

@@ -498,6 +498,52 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             await agentVM.prepareForWindowClose()
         }
 
+        func testDraftGroupAndClearedRankSurviveAnOlderProjection() throws {
+            var draft = ComposeTabState(name: "Draft")
+            draft.isForegroundAgentDraft = true
+            draft.sidebarGroup = "Before"
+            draft.sidebarGroupItemOrder = 4
+            var workspace = WorkspaceModel(name: "Drafts", repoPaths: [], composeTabs: [draft], activeComposeTabID: draft.id)
+            let manager = makeManager([workspace], windowID: WindowState.reserveWindowIDForTesting())
+            manager.activeWorkspace = workspace
+            let changed = manager.updateComposeTabPresentation(workspaceID: workspace.id, tabIDs: [draft.id]) { _, tab in
+                tab.sidebarGroup = "After"
+                tab.sidebarGroupOrder = 2
+                tab.sidebarGroupItemOrder = nil
+            }
+            XCTAssertEqual(changed, [draft.id])
+            workspace.composeTabs[0].name = "New title"
+            project([workspace], to: manager, sequence: 1)
+            let applied = try XCTUnwrap(manager.composeTab(with: draft.id))
+            XCTAssertEqual(applied.sidebarGroup, "After")
+            XCTAssertEqual(applied.sidebarGroupOrder, 2)
+            XCTAssertNil(applied.sidebarGroupItemOrder)
+            XCTAssertEqual(applied.name, "New title")
+        }
+
+        func testDraftRankOnlyAppliesWithinItsOwnGroup() throws {
+            var draft = ComposeTabState(name: "Draft")
+            draft.isForegroundAgentDraft = true
+            draft.sidebarGroup = "One"
+            var workspace = WorkspaceModel(name: "Drafts", repoPaths: [], composeTabs: [draft], activeComposeTabID: draft.id)
+            let manager = makeManager([workspace], windowID: WindowState.reserveWindowIDForTesting())
+            manager.activeWorkspace = workspace
+            _ = manager.updateComposeTabPresentation(workspaceID: workspace.id, tabIDs: [draft.id]) { _, tab in
+                tab.sidebarGroupItemOrder = 4
+            }
+            workspace.composeTabs[0].sidebarGroupOrder = 7
+            project([workspace], to: manager, sequence: 1)
+            let applied = try XCTUnwrap(manager.composeTab(with: draft.id))
+            XCTAssertEqual(applied.sidebarGroupItemOrder, 4)
+            XCTAssertEqual(applied.sidebarGroupOrder, 7)
+            workspace.composeTabs[0].sidebarGroup = "Two"
+            workspace.composeTabs[0].sidebarGroupItemOrder = 1
+            project([workspace], to: manager, sequence: 2)
+            let moved = try XCTUnwrap(manager.composeTab(with: draft.id))
+            XCTAssertEqual(moved.sidebarGroup, "Two")
+            XCTAssertEqual(moved.sidebarGroupItemOrder, 1)
+        }
+
         func testClearingDraftColorSurvivesOlderProjectionWithoutMaskingOtherFields() throws {
             var draft = ComposeTabState(name: "Draft", color: "teal")
             draft.isForegroundAgentDraft = true
