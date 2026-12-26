@@ -158,7 +158,7 @@ struct AgentSidebarSectionHeader<TrailingContent: View>: View {
     @ViewBuilder
     private var headerContextMenuOverlay: some View {
         if let contextMenuItems {
-            StableMenuContextRegion(anchor: contextMenuAnchor, items: contextMenuItems)
+            StableMenuContextRegion(anchor: contextMenuAnchor, identifier: .init("AgentSidebar.SectionMenu"), items: contextMenuItems)
                 .accessibilityHidden(true)
         }
     }

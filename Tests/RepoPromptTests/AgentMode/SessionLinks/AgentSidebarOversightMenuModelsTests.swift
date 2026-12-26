@@ -2863,8 +2863,13 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             (view as? StableMenuContextView).map { [$0] } ?? view.subviews.flatMap { regions(in: $0) }
         }
         let mountedRegions = regions(in: fixture.host).filter { !$0.visibleRect.isEmpty }
-        XCTAssertEqual(mountedRegions.count, 1, "The actual sidebar search must leave only the intended row region")
-        return try XCTUnwrap(mountedRegions.first, "Real sidebar must mount its native row region")
+        // Search leaves one pinned row and its section header. Inspect the native
+        // identifiers without opening either provider or warming up the cold row.
+        let rows = mountedRegions.filter { $0.identifier?.rawValue == "AgentSidebar.SessionMenu" }
+        let headers = mountedRegions.filter { $0.identifier?.rawValue == "AgentSidebar.SectionMenu" }
+        XCTAssertEqual(headers.count, 1, "The Pinned header must keep its own menu")
+        XCTAssertEqual(rows.count, 1, "The actual sidebar search must leave only the intended row region")
+        return try XCTUnwrap(rows.first, "Real sidebar must mount its native row region")
     }
 }
 

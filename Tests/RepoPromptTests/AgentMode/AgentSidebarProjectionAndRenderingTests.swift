@@ -1774,8 +1774,8 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     func testRowNativeViewsSurviveSidebarUpdatesDuringAPress() async throws {
         let fixture = try await makeFixture()
         let before = rowRegions(in: fixture.host)
-        // 500 active rows + 1 collapsible Pinned section header context menu region.
-        XCTAssertEqual(before.count, Self.rowCount + 1)
+        XCTAssertEqual(before.count(where: { $0.identifier?.rawValue == "AgentSidebar.SessionMenu" }), Self.rowCount)
+        XCTAssertEqual(before.count(where: { $0.identifier?.rawValue == "AgentSidebar.SectionMenu" }), 1)
 
         await fixture.state.promptManager.switchComposeTab(fixture.tabs[1].id)
         fixture.vm.ui.sessionSidebar.refresh()

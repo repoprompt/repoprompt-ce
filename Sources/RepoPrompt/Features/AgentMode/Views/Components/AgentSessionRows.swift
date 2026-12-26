@@ -1176,7 +1176,7 @@ struct AgentSessionRow: View {
             // `StableMenuPresenter` instead, so rebuilds cannot tear the menu down and window
             // close still can. The hit gate passes every non-context event through untouched.
             .overlay(
-                StableMenuContextRegion(anchor: contextMenuAnchor) {
+                StableMenuContextRegion(anchor: contextMenuAnchor, identifier: .init("AgentSidebar.SessionMenu")) {
                     sidebarContextMenuItems(currentContextMenuSnapshot())
                 }
                 .accessibilityHidden(true)

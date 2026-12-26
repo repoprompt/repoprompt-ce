@@ -576,15 +576,22 @@ package enum StableMenuDeferredPresentation {
 @MainActor
 package struct StableMenuContextRegion: NSViewRepresentable {
     package let anchor: StableMenuAnchor
+    private let identifier: NSUserInterfaceItemIdentifier?
     package let items: () -> [StableMenuItem]
 
-    package init(anchor: StableMenuAnchor, items: @escaping () -> [StableMenuItem]) {
+    package init(
+        anchor: StableMenuAnchor,
+        identifier: NSUserInterfaceItemIdentifier? = nil,
+        items: @escaping () -> [StableMenuItem]
+    ) {
         self.anchor = anchor
+        self.identifier = identifier
         self.items = items
     }
 
     package func makeNSView(context: Context) -> StableMenuContextView {
         let view = StableMenuContextView()
+        view.identifier = identifier
         view.itemsProvider = items
         view.arm()
         anchor.view = view
@@ -592,6 +599,7 @@ package struct StableMenuContextRegion: NSViewRepresentable {
     }
 
     package func updateNSView(_ nsView: StableMenuContextView, context: Context) {
+        nsView.identifier = identifier
         nsView.itemsProvider = items
         anchor.view = nsView
     }
