@@ -1033,9 +1033,9 @@ extension MCPServerViewModel {
                     maximumSeedCount: maximumSeedCount
                 )
             },
-            boundTabID: { [weak self] connectionID in
-                guard let self, let connectionID else { return nil }
-                return boundTabID(route: routeResources, forConnection: connectionID)
+            requireCurrentGitRead: { [weak self] read in
+                guard let self else { throw MCPFileToolAuthorityFailure.unavailable }
+                try requireCurrentGitRead(route: routeResources, read: read)
             },
             mapFileManagerErrorToMCP: { [weak self] error, action, path in
                 guard let self else { return MCPError.internalError("Window deallocated while mapping file manager error") }
@@ -1050,36 +1050,26 @@ extension MCPServerViewModel {
             logDebug: { message in
                 mcpServerViewModelDebugLog(message)
             },
-            commitPrimaryGitDiffArtifactsToCurrentTab: { [weak self] toolName, candidates, sourceSelection, capturedContext in
+            commitPrimaryGitDiffArtifactsToCurrentTab: { [weak self] read, candidates, sourceSelection in
                 guard let self else {
                     throw MCPError.internalError("Window deallocated while committing Git artifacts")
                 }
                 return try await commitPrimaryGitArtifactsToCurrentTab(
                     route: routeResources,
-                    toolName: toolName,
+                    read: read,
                     candidates: candidates,
-                    sourceSelection: sourceSelection,
-                    capturedContext: capturedContext
+                    sourceSelection: sourceSelection
                 )
             },
-            replaceAdvertisedGitArtifactsForCurrentTab: { [weak self] toolName, artifacts, expectedSelectionRevision, capturedContext in
+            replaceAdvertisedGitArtifactsForCurrentTab: { [weak self] read, artifacts, expectedSelectionRevision in
                 guard let self else {
                     throw MCPError.internalError("Window deallocated while registering Git artifact aliases")
                 }
                 return try await replaceAdvertisedGitArtifactsForCurrentTab(
                     route: routeResources,
-                    toolName: toolName,
+                    read: read,
                     artifacts: artifacts,
-                    expectedSelectionRevision: expectedSelectionRevision,
-                    capturedContext: capturedContext
-                )
-            },
-            invalidateAdvertisedGitArtifactsForCurrentTab: { [weak self] toolName, capturedContext in
-                guard let self else { return }
-                await invalidateAdvertisedGitArtifactsForCurrentTab(
-                    route: routeResources,
-                    toolName: toolName,
-                    capturedContext: capturedContext
+                    expectedSelectionRevision: expectedSelectionRevision
                 )
             }
         )

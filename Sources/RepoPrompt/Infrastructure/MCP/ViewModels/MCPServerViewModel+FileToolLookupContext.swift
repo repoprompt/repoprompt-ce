@@ -296,12 +296,13 @@ extension MCPServerViewModel {
     func requiredFileToolLookupContext(
         route routeResources: MCPHostRouteResources,
         from metadata: MCPRequestMetadata,
-        readinessTimeout: Duration = MCPTimeoutPolicy.fileToolAuthorityReadinessWaitTimeout
+        readinessTimeout: Duration = MCPTimeoutPolicy.fileToolAuthorityReadinessWaitTimeout,
+        toolName: String = "file_tool_lookup_scope"
     ) async throws -> MCPFrozenFileToolAuthority {
         let routed = try resolveTabContextSnapshot(
             route: routeResources,
             from: metadata,
-            toolName: "file_tool_lookup_scope"
+            toolName: toolName
         )
         let authorityConnectionID = fileToolAuthorityConnectionID(metadata: metadata, routed: routed)
         if let frozenAuthority = routed.snapshot.frozenFileToolAuthority {
@@ -504,6 +505,9 @@ extension MCPServerViewModel {
                 throw MCPFileToolAuthorityFailure.superseded
             }
             throw error
+        } catch let error as WorkspaceLookupContextResolutionError where toolName == MCPWindowToolName.git {
+            // Git reports which checkout could not be authorized, including cold bindings.
+            throw MCPError.invalidParams(error.localizedDescription)
         } catch {
             throw MCPFileToolAuthorityFailure.unavailable
         }
@@ -1080,7 +1084,7 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    private func fileToolRootCatalogTicketIsCurrent(
+    func fileToolRootCatalogTicketIsCurrent(
         _ ticket: WorkspaceSearchReadinessTicket
     ) -> Bool {
         do {

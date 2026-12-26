@@ -9,6 +9,21 @@ enum AgentSessionWorktreeBindingState: Equatable {
     case unhydrated
     case unavailable
 
+    /// A lookup may hydrate a cold tab, but it cannot retry a failed restoration or
+    /// reauthorize retained bindings after a live session lost its loaded state.
+    @MainActor
+    static func lookupRefusal(for session: AgentTabSession) -> Self? {
+        let readiness = session.qualifiedRestorationReadiness
+        if readiness.terminalFailure != nil || readiness.isInterrupted { return .unavailable }
+        if readiness.isAuthoritative, !session.hasLoadedPersistedState { return .unhydrated }
+        return nil
+    }
+
+    @MainActor
+    static func current(for session: AgentTabSession) -> Self {
+        lookupRefusal(for: session) ?? (session.hasLoadedPersistedState ? .hydrated(session.worktreeBindings) : .unhydrated)
+    }
+
     var bindings: [AgentSessionWorktreeBinding]? {
         guard case let .hydrated(bindings) = self else { return nil }
         return bindings
