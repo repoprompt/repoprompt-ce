@@ -187,8 +187,10 @@ struct MCPFileReadResources {
                       refreshed.workspaceRevision == expectedWorkspace.revisions.workingRevision,
                       refreshed.contextRevision == expectedContext, retained, rootSetIsCurrent
                 else { throw MCPFileToolAuthorityFailure.superseded }
-                if let lifetime, await !lifetime.isCurrent() {
-                    throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                if let lifetime {
+                    guard await lifetime.isCurrent(), lifetime.isGenerationCurrent() else {
+                        throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                    }
                 }
                 // Recheck synchronous revocations after the last actor hop as well.
                 guard lease.rootsAreCurrent, route.fileReadConnectionIsCurrent(connection),
@@ -201,7 +203,7 @@ struct MCPFileReadResources {
             if tool == MCPWindowToolName.getCodeStructure {
                 let codeMapsDisabled = settings.globalCodeMapsDisabled()
                 value = try await MCPFileToolProvider.executeGetCodeStructure(args: args, authority: .init(
-                    store: store, lookupContext: lookup, validate: validate,
+                    store: store, lookupContext: lookup,
                     resolveExplicit: { paths, rootScope, limit in
                         try await MCPCodeStructureRead.resolveFiles(
                             paths: paths, store: store, lookupRootScope: rootScope, maximumSeedCount: limit
@@ -258,6 +260,7 @@ struct MCPFileReadResources {
                 await beforeReplyValidationForTesting?()
             #endif
             try await validate()
+            try Task.checkCancellation()
             return value
         } catch is CancellationError {
             throw CancellationError()

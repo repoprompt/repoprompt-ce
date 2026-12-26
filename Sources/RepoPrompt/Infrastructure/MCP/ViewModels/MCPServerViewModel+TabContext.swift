@@ -248,38 +248,14 @@ extension MCPServerViewModel {
         invalidateReadFileAutoSelection(route: routeResources, connectionID: connectionID, context: context)
         endMirroringForConnection(route: routeResources, connectionID)
         routeResources.runRouteBindings.presentationWindowByConnection.removeValue(forKey: connectionID)
-        let updatedMappings = Self.runMappingsAfterBindingRelease(
-            contextRunID: context.runID,
-            connectionID: connectionID,
-            connectionIDByRunID: routeResources.runRouteBindings.connectionIDByRunID,
-            connectionIDToRunID: routeResources.runRouteBindings.connectionIDToRunID,
-            preserveConnectionRunIDMapping: preserveConnectionRunIDMapping
-        )
-        routeResources.runRouteBindings.connectionIDByRunID = updatedMappings.connectionIDByRunID
-        routeResources.runRouteBindings.connectionIDToRunID = updatedMappings.connectionIDToRunID
-        tabContextLog("releaseBinding connectionID=\(connectionID) tab=\(context.tabID) window=\(context.windowID) preserveRunMapping=\(preserveConnectionRunIDMapping)")
-    }
-
-    nonisolated static func runMappingsAfterBindingRelease(
-        contextRunID: UUID?,
-        connectionID: UUID,
-        connectionIDByRunID: [UUID: UUID],
-        connectionIDToRunID: [UUID: UUID],
-        preserveConnectionRunIDMapping: Bool
-    ) -> (connectionIDByRunID: [UUID: UUID], connectionIDToRunID: [UUID: UUID]) {
-        var byRun = connectionIDByRunID
-        var toRun = connectionIDToRunID
-        if let contextRunID {
-            if byRun[contextRunID] == connectionID {
-                byRun.removeValue(forKey: contextRunID)
-            }
-            if !preserveConnectionRunIDMapping, toRun[connectionID] == contextRunID {
-                toRun.removeValue(forKey: connectionID)
-            }
-        } else if !preserveConnectionRunIDMapping {
-            toRun.removeValue(forKey: connectionID)
+        let bindings = routeResources.runRouteBindings
+        if let runID = context.runID, bindings.connectionIDByRunID[runID] == connectionID {
+            bindings.connectionIDByRunID.removeValue(forKey: runID)
         }
-        return (byRun, toRun)
+        if !preserveConnectionRunIDMapping, context.runID == nil || bindings.connectionIDToRunID[connectionID] == context.runID {
+            bindings.connectionIDToRunID.removeValue(forKey: connectionID)
+        }
+        tabContextLog("releaseBinding connectionID=\(connectionID) tab=\(context.tabID) window=\(context.windowID) preserveRunMapping=\(preserveConnectionRunIDMapping)")
     }
 
     @MainActor
@@ -507,7 +483,7 @@ extension MCPServerViewModel {
     @MainActor
     func purgeClosedTabContext(route routeResources: MCPHostRouteResources, tabID: UUID) {
         gitArtifactAdvertisementRegistry.removeTab(tabID: tabID)
-        let boundConnections = routeResources.runRouteBindings.tabContextByConnectionID.compactMap { connectionID, context in
+        let boundConnections = routeResources.runRouteBindings.tabContextByConnectionID.snapshot.compactMap { connectionID, context in
             context.tabID == tabID ? connectionID : nil
         }
 

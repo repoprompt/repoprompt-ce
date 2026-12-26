@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
@@ -405,15 +406,47 @@ package actor ACPAgentSessionController {
 
     var state: State = .idle {
         didSet {
+            _ = idleRetirement.admitWork()
             // A controller that can no longer run turns advertises nothing, whichever path retired it
             // (prompt or protocol failure, process exit, shutdown).
             switch state {
             case .failed, .closing, .closed:
                 clearAdvertisedCommands()
+                resetAntigravityToolInventory()
             case .idle, .launching, .initialized, .openingSession, .sessionOpen, .promptRunning:
                 break
             }
         }
+    }
+
+    var idleRetirement = AgentIdleRetirement()
+
+    package func claimIdleRetirement() -> AgentIdleRetirement.Claim? {
+        guard !hasExecutionInFlight, heldSteeringReplacement == nil, supersededPromptTurnID == nil,
+              pendingPermissionRequests.isEmpty, antigravityOpenToolIDs.isEmpty,
+              !antigravityToolInventoryUncertain else { return nil }
+        return idleRetirement.claim()
+    }
+
+    package enum ToolInventory: Equatable {
+        case empty, open, uncertain
+    }
+
+    /// ACP updates lack a turn ID. Keep observed open-tool activity across prompt boundaries so
+    /// reconnect cannot retire a controller while a spanning native tool call is still open.
+    /// Tool IDs are opaque. Canonically equivalent Unicode spellings can name different calls.
+    var antigravityOpenToolIDs: Set<Data> = []
+    var antigravityToolInventoryUncertain = false
+
+    /// Native tools run inside this controller's process, so none is open before its first prompt
+    /// or after it can no longer run turns.
+    func resetAntigravityToolInventory() {
+        antigravityOpenToolIDs.removeAll()
+        antigravityToolInventoryUncertain = false
+    }
+
+    package var antigravityToolInventory: ToolInventory {
+        antigravityToolInventoryUncertain ? .uncertain : antigravityOpenToolIDs.isEmpty ? .empty : .open
     }
 
     /// Provider-owned execution readiness, independent of the app's published run state.
@@ -901,7 +934,7 @@ package actor ACPAgentSessionController {
                 return false
             }
         #endif
-        guard state == .sessionOpen, process != nil, sessionID != nil else { return false }
+        guard state == .sessionOpen, process != nil, sessionID != nil, idleRetirement.admitWork() else { return false }
         heldSteeringReplacement = nil
         didEmitTerminal = false
         lastPromptFailurePreservedSession = false
@@ -916,7 +949,7 @@ package actor ACPAgentSessionController {
     }
 
     package func bootstrap(permitsLaunch: (@Sendable () async -> Bool)? = nil) async throws -> BootstrapResult {
-        guard state == .idle else {
+        guard state == .idle, idleRetirement.admitWork() else {
             throw ControllerError.invalidState(expected: "idle", actual: state)
         }
         try ProviderProcessLaunchPolicy.check(allowsLaunchInTests: allowsProviderProcessLaunchForTesting)

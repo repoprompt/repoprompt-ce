@@ -22,6 +22,7 @@ extension ACPAgentSessionController {
         replacementToken: SteeringReplacementToken? = nil,
         acknowledgeBeforeTerminal: (@Sendable () async -> Void)? = nil
     ) async throws {
+        guard idleRetirement.admitWork() else { throw ControllerError.transportClosed }
         let promptTurnID = UUID()
         if !steeringActivePrompt {
             activePromptRequestKey = nil

@@ -34,9 +34,9 @@ struct AgentDirectProviderPermissionsView: View {
     @State private var toolsDisclosedProviderIDs: Set<AgentProviderBindingID> = []
 
     var body: some View {
-        let summaries = viewModel.summaries(availability: availability)
-        let connected = summaries.filter(\.isAvailable)
-        let disconnected = summaries.filter { !$0.isAvailable }
+        let summaries = viewModel.cachedSummaries(availability: availability)
+        let connected = (summaries ?? []).filter(\.isAvailable)
+        let disconnected = (summaries ?? []).filter { !$0.isAvailable }
 
         AgentPermissionSettingsGroupBox(
             title: "Provider Permissions",
@@ -44,7 +44,11 @@ struct AgentDirectProviderPermissionsView: View {
             accent: .secondary,
             contentSpacing: AgentPermissionSettingsLayout.controlSpacing
         ) {
-            if connected.isEmpty {
+            if summaries == nil {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if connected.isEmpty {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "info.circle")
                         .font(.title3)
@@ -95,6 +99,9 @@ struct AgentDirectProviderPermissionsView: View {
                 Spacer(minLength: 0)
             }
             .padding(.top, 2)
+        }
+        .task(id: viewModel.summariesKey(availability: availability)) {
+            await viewModel.refreshSummaries(availability: availability)
         }
     }
 

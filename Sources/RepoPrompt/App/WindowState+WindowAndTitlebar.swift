@@ -622,15 +622,9 @@ extension WindowState {
         }
     ) -> AgentChatOptionsMenuActions {
         AgentChatOptionsMenuActions(
-            togglePin: { [weak self] target in
-                self?.toggleAgentChatPinFromTitlebar(target: target)
-            },
-            rename: { [weak self] target in
-                self?.renameAgentChatFromTitlebar(target: target)
-            },
-            stash: { [weak self] target in
-                self?.stashAgentChatFromTitlebar(target: target)
-            },
+            togglePin: { [weak self] target in self?.toggleAgentChatPinFromTitlebar(target: target) },
+            rename: { [weak self] target in self?.renameAgentChatFromTitlebar(target: target) },
+            stash: { [weak self] target in self?.stashAgentChatFromTitlebar(target: target) },
             copyHandoffPrompt: { [weak self] target in
                 self?.copyAgentChatHandoffPromptFromTitlebar(
                     target: target,
@@ -639,17 +633,19 @@ extension WindowState {
                     copyToClipboard: copyToClipboard
                 )
             },
-            copySessionID: { [weak self] target in
-                self?.copyAgentSessionIDFromTitlebar(target: target, copyToClipboard: copyToClipboard)
-            },
-            delete: { [weak self] target in
-                self?.confirmDeleteAgentChatFromTitlebar(target: target)
-            },
+            copySessionID: { [weak self] target in self?.copyAgentSessionIDFromTitlebar(target: target, copyToClipboard: copyToClipboard) },
+            delete: { [weak self] target in self?.confirmDeleteAgentChatFromTitlebar(target: target) },
             windowColorMenu: { [weak self] workspaceID in
                 guard let self, workspaceAccent.state.workspaceID == workspaceID,
                       let select = workspaceAccent.menuAction
                 else { return nil }
                 return .init(current: workspaceAccent.state.color, select: select)
+            },
+            reconnect: { [weak self] target in
+                guard let self, let sessionID = target.agentSessionID else { return nil }
+                return AgentReconnectAction.resolve(in: agentModeViewModel, tabID: target.tabID, sessionID: sessionID, workspaceID: target.workspaceID) { [weak self] in
+                    self?.agentChatTitleClusterMenuTargetIsValid(target) == true
+                }
             }
         )
     }

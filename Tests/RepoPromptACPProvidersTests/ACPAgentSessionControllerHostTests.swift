@@ -25,6 +25,182 @@ private func collectACPEvents(
 }
 
 final class ACPAgentSessionControllerHostTests: XCTestCase {
+    func testIdleRetirementClaimProtectsActivePromptsAndLatePermissions() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPIdleRetirement-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("provider.py")
+        try #"""
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request.get("method")
+            if method == "initialize":
+                result = {"agentCapabilities": {"loadSession": True}}
+            elif method in ("session/new", "session/load"):
+                result = {"sessionId": "restored"}
+            elif method == "session/prompt":
+                result = {"stopReason": "end_turn"}
+            else:
+                result = {}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
+        let host = RecordingHost(expectsManualPermission: true)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let stream = await controller.currentEventsStream()
+            // Pause the reconnect caller between the actor probe and its final
+            // synchronous admission. A whole prompt can run in that interval.
+            let initialClaim = await controller.claimIdleRetirement()
+            let priorClaim = try XCTUnwrap(initialClaim)
+            try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Routine wake")) {
+                let duringPrompt = await controller.claimIdleRetirement()
+                XCTAssertNil(duringPrompt, "An acknowledged prompt has not reached terminal settlement yet")
+            }
+            XCTAssertFalse(priorClaim.commit(), "A new prompt superseded the idle probe")
+            // A completed turn ends at its terminal event; the warm session keeps its stream open.
+            for await event in stream {
+                if case .terminal = event { break }
+            }
+
+            let pending = await controller.claimIdleRetirement()
+            let claim = try XCTUnwrap(pending)
+            await controller.handlePermissionRequest(id: .int(42), params: [
+                "sessionId": "restored", "toolCall": ["toolCallId": "late", "status": "completed"]
+            ])
+            XCTAssertFalse(claim.commit())
+            let inventory = await controller.antigravityToolInventory
+            XCTAssertEqual(inventory, .empty)
+            let blocked = await controller.claimIdleRetirement()
+            XCTAssertNil(blocked, "The pending permission alone must block retirement after end_turn")
+            let permissions = await controller.permissionStorageKeyByApprovalID.count
+            XCTAssertEqual(permissions, 1)
+            await controller.cancelPendingPermissionRequestsLocally()
+            let fresh = await controller.claimIdleRetirement()
+            XCTAssertTrue(try XCTUnwrap(fresh).commit())
+            let prepared = await controller.prepareForNextTurn()
+            XCTAssertFalse(prepared, "A committed claim must exclude work before shutdown starts")
+            await controller.shutdown()
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    func testIdleRetirementClaimBlocksOpenAndUncertainAntigravityToolInventory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPIdleInventory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("provider.py")
+        try #"""
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request.get("method")
+            result = {"sessionId": "restored"} if method == "session/new" else {"stopReason": "end_turn"} if method == "session/prompt" else {}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            await controller.handleNotification(method: "session/update", params: [
+                "sessionId": "restored",
+                "update": ["sessionUpdate": "tool_call", "toolCallId": "cafe\u{0301}", "status": "running"]
+            ], inboundSequence: 1)
+            let openInventory = await controller.antigravityToolInventory
+            XCTAssertEqual(openInventory, .open)
+            let whileOpen = await controller.claimIdleRetirement()
+            XCTAssertNil(whileOpen)
+
+            // Canonically equivalent Unicode spellings are distinct opaque tool IDs.
+            await controller.handleNotification(method: "session/update", params: [
+                "sessionId": "restored",
+                "update": ["sessionUpdate": "tool_call_update", "toolCallId": "caf\u{00E9}", "status": "completed"]
+            ], inboundSequence: 2)
+            let stillOpen = await controller.antigravityToolInventory
+            XCTAssertEqual(stillOpen, .open)
+            let stillBlocked = await controller.claimIdleRetirement()
+            XCTAssertNil(stillBlocked)
+
+            await controller.handleNotification(method: "session/update", params: [
+                "sessionId": "restored",
+                "update": ["sessionUpdate": "tool_call_update", "toolCallId": "cafe\u{0301}", "status": "completed"]
+            ], inboundSequence: 3)
+            let clearedInventory = await controller.antigravityToolInventory
+            XCTAssertEqual(clearedInventory, .empty)
+            let afterClose = await controller.claimIdleRetirement()
+            XCTAssertNotNil(afterClose)
+
+            // Malformed update leaves open-tool inventory uncertain and invalidates prior idle claim.
+            await controller.handleNotification(method: "session/update", params: ["sessionId": "restored"], inboundSequence: 4)
+            let uncertainInventory = await controller.antigravityToolInventory
+            XCTAssertEqual(uncertainInventory, .uncertain)
+            XCTAssertFalse(try XCTUnwrap(afterClose).commit())
+            let whileUncertain = await controller.claimIdleRetirement()
+            XCTAssertNil(whileUncertain)
+            await controller.shutdown()
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    func testLoadedHistoryAndEndedProcessLeaveNoOpenAntigravityTools() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPLoadedInventory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("provider.py")
+        // The replayed call was interrupted in an earlier process, so no terminal update follows.
+        try #"""
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request.get("method")
+            result = {"agentCapabilities": {"loadSession": True}} if method == "initialize" else {}
+            if method == "session/load":
+                update = {"sessionUpdate": "tool_call", "toolCallId": "interrupted", "status": "in_progress"}
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "restored", "update": update}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let loaded = await controller.antigravityToolInventory
+            XCTAssertEqual(loaded, .empty, "Replayed history cannot be running in this process")
+            let claim = await controller.claimIdleRetirement()
+            XCTAssertNotNil(claim)
+
+            // A call made by this process still counts, and its status is matched like the tool policy's.
+            for (sequence, status) in ["In_Progress", "Completed", "in_progress"].enumerated() {
+                await controller.handleNotification(method: "session/update", params: [
+                    "sessionId": "restored",
+                    "update": ["sessionUpdate": "tool_call", "toolCallId": "live", "status": status]
+                ], inboundSequence: UInt64(100 + sequence))
+                let inventory = await controller.antigravityToolInventory
+                XCTAssertEqual(inventory, status == "Completed" ? .empty : .open, status)
+            }
+            await controller.shutdown()
+            let ended = await controller.antigravityToolInventory
+            XCTAssertEqual(ended, .empty, "No native tool outlives the process that ran it")
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
     func testPromptUsageRejectsMalformedCountersAndOverflowingTotals() async throws {
         let provider = FixtureProvider(providerID: .antigravity, script: "/dev/null", observations: "/dev/null")
         let request = ACPRunRequest(
@@ -1368,6 +1544,7 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     private var initialConfiguration: ACPSessionConfiguration?
     private let clearedExpectation: XCTestExpectation?
     private let allowsDiagnostics: Bool
+    private let expectsManualPermission: Bool
     private let beforeClear: (@Sendable () async -> Void)?
 
     private let beforeFilter: (@Sendable () async -> Void)?
@@ -1375,12 +1552,14 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     init(
         clearedExpectation: XCTestExpectation? = nil,
         allowsDiagnostics: Bool = false,
+        expectsManualPermission: Bool = false,
         beforeClear: (@Sendable () async -> Void)? = nil,
         beforeFilter: (@Sendable () async -> Void)? = nil
     ) {
         self.beforeFilter = beforeFilter
         self.clearedExpectation = clearedExpectation
         self.allowsDiagnostics = allowsDiagnostics
+        self.expectsManualPermission = expectsManualPermission
         self.beforeClear = beforeClear
     }
 
@@ -1514,7 +1693,8 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
         return false
     }
 
-    func permissionOneTimeAllow(options _: [(optionID: String, kind: String)], providerID _: ACPProviderID) -> String? {
+    func permissionOneTimeAllow(options: [(optionID: String, kind: String)], providerID: ACPProviderID) -> String? {
+        if expectsManualPermission, providerID == .antigravity, options.isEmpty { return nil }
         XCTFail("Unexpected permission policy")
         return nil
     }
