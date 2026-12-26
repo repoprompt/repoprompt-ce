@@ -1070,7 +1070,10 @@ extension AgentComposerView {
                 AgentFileMentionText.removingTaggedMention(
                     displayName: attachment.displayName,
                     relativePath: attachment.relativePath,
-                    from: localInputText
+                    from: localInputText,
+                    isEligibleModel: { id in
+                        actions.modelMentionCandidates(props.selectedAgent).contains { $0.compoundID == id }
+                    }
                 ),
                 isExternalUpdate: true
             )

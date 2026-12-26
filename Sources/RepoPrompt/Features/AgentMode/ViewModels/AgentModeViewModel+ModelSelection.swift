@@ -102,6 +102,23 @@ extension AgentModeViewModel {
         activeSession?.transcriptAnalyticsSnapshot ?? .init(selectedAgent: selectedAgent)
     }
 
+    func modelMentionCandidates(selectedAgent: AgentProviderKind?) -> [AgentModelTagCandidate] {
+        guard let settings = promptManager?.apiSettingsViewModel else { return [] }
+        let availability = settings.agentAvailability
+        return AgentModelTagSnapshotBuilder.buildCandidates(
+            availableAgents: availableAgents, selectedAgent: selectedAgent,
+            modelOptions: { agent, variants in
+                guard AgentModelCatalog.isAgentAvailable(agent, availability: availability) else { return [] }
+                return codexCoordinator.modelOptions(
+                    for: agent, availability: availability, codexDynamicModels: codexDynamicModels,
+                    includeClaudeEffortVariants: variants
+                )
+            },
+            oracleModels: settings.availableModels,
+            isOracleModelAvailable: settings.oracleModelIsAvailable
+        )
+    }
+
     func modelOptions(
         for agentKind: AgentProviderKind,
         includeClaudeEffortVariants: Bool = true

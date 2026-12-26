@@ -499,7 +499,6 @@ extension AgentModeViewModel {
     struct NativeSlashPreparedUserTurn: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
         let argumentsText: String
-        let providerText: String
         let bubbleWorkflow: AgentWorkflowDefinition?
         let shouldEnableCodexComputerUse: Bool
     }

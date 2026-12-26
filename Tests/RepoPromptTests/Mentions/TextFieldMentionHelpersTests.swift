@@ -2,6 +2,7 @@ import AppKit
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import XCTest
 
 @MainActor
@@ -24,7 +25,7 @@ final class TextFieldMentionHelpersTests: XCTestCase {
         helper.setSelectionStateForTesting(
             suggestions: [first, second],
             highlightedIndex: 0,
-            triggerRange: NSRange(location: 0, length: 2)
+            triggerRange: NSRange(location: 0, length: 2), textView: textView
         )
         var committed: MentionSuggestion?
 
@@ -465,11 +466,11 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
         ]
     }
 
-    func testShortQueriesMatchModelsQuicklyAndPreserveCatalogOrder() {
+    func testShortQueriesMatchModelsQuicklyAndPreserveCatalogOrder() async {
         let candidates = sampleCandidates()
         let service = AgentModelTagSuggestionService(candidatesProvider: { candidates })
 
-        let opusMatches = service.scoredSuggestions(for: "opus", limit: 10)
+        let opusMatches = await service.scoredSuggestions(for: "opus", limit: 10)
         XCTAssertEqual(
             opusMatches.map(\.suggestion.relativePath),
             [
@@ -482,34 +483,34 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
         XCTAssertEqual(opusMatches.first?.suggestion.subtitle, "Claude Code")
 
         // 2-3 character queries surface the right model immediately
-        let opMatches = service.scoredSuggestions(for: "op", limit: 5)
+        let opMatches = await service.scoredSuggestions(for: "op", limit: 5)
         XCTAssertEqual(opMatches.first?.suggestion.relativePath, "claudeCode:claude-opus-5-6")
 
-        let sonMatches = service.scoredSuggestions(for: "son", limit: 5)
+        let sonMatches = await service.scoredSuggestions(for: "son", limit: 5)
         XCTAssertEqual(sonMatches.first?.suggestion.relativePath, "claudeCode:sonnet")
 
-        let gpt54Matches = service.scoredSuggestions(for: "gpt54", limit: 5)
+        let gpt54Matches = await service.scoredSuggestions(for: "gpt54", limit: 5)
         XCTAssertEqual(
             gpt54Matches.map(\.suggestion.relativePath),
             ["codexExec:gpt-5.4", "openAI:gpt-5.4-high"]
         )
 
         // Token-boundary shorthand like @co or @g54 works cleanly
-        let coMatches = service.scoredSuggestions(for: "co", limit: 5)
+        let coMatches = await service.scoredSuggestions(for: "co", limit: 5)
         XCTAssertTrue(coMatches.contains { $0.suggestion.relativePath == "claudeCode:claude-opus-5-6" })
 
-        let g54Matches = service.scoredSuggestions(for: "g54", limit: 5)
+        let g54Matches = await service.scoredSuggestions(for: "g54", limit: 5)
         XCTAssertEqual(g54Matches.first?.suggestion.relativePath, "codexExec:gpt-5.4")
     }
 
-    func testProviderColonSyntaxTargetsSpecificProvider() {
+    func testProviderColonSyntaxTargetsSpecificProvider() async {
         let candidates = sampleCandidates()
         let service = AgentModelTagSuggestionService(candidatesProvider: { candidates })
 
-        let grokOpus = service.scoredSuggestions(for: "grok:opus", limit: 10)
+        let grokOpus = await service.scoredSuggestions(for: "grok:opus", limit: 10)
         XCTAssertEqual(grokOpus.map(\.suggestion.relativePath), ["grokBuild:claude-opus-5-6"])
 
-        let claudeAll = service.scoredSuggestions(for: "claude:", limit: 10)
+        let claudeAll = await service.scoredSuggestions(for: "claude:", limit: 10)
         // Provider default leads on `provider:`, followed by remaining models in catalog order
         XCTAssertEqual(
             claudeAll.map(\.suggestion.relativePath),
@@ -521,17 +522,21 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
         )
     }
 
-    func testFilenameQueriesDoNotProduceModelFalsePositives() {
+    func testFilenameQueriesDoNotProduceModelFalsePositives() async {
         let candidates = sampleCandidates()
         let service = AgentModelTagSuggestionService(candidatesProvider: { candidates })
 
-        XCTAssertTrue(service.scoredSuggestions(for: "Package.swift", limit: 10).isEmpty)
-        XCTAssertTrue(service.scoredSuggestions(for: "push-phone.sh", limit: 10).isEmpty)
-        XCTAssertTrue(service.scoredSuggestions(for: "AgentComposerView.swift", limit: 10).isEmpty)
-        XCTAssertTrue(service.scoredSuggestions(for: "README.md", limit: 10).isEmpty)
+        let results0 = await service.scoredSuggestions(for: "Package.swift", limit: 10)
+        XCTAssertTrue(results0.isEmpty)
+        let results1 = await service.scoredSuggestions(for: "push-phone.sh", limit: 10)
+        XCTAssertTrue(results1.isEmpty)
+        let results2 = await service.scoredSuggestions(for: "AgentComposerView.swift", limit: 10)
+        XCTAssertTrue(results2.isEmpty)
+        let results3 = await service.scoredSuggestions(for: "README.md", limit: 10)
+        XCTAssertTrue(results3.isEmpty)
     }
 
-    func testSessionCacheAvoidsRebuildingCandidatesAcrossKeystrokes() {
+    func testSessionCacheAvoidsRebuildingCandidatesAcrossKeystrokes() async {
         var providerInvocations = 0
         let candidates = sampleCandidates()
         let service = AgentModelTagSuggestionService(candidatesProvider: {
@@ -539,21 +544,22 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
             return candidates
         })
 
-        _ = service.scoredSuggestions(for: "o", limit: 5)
-        _ = service.scoredSuggestions(for: "op", limit: 5)
-        _ = service.scoredSuggestions(for: "opu", limit: 5)
-        _ = service.scoredSuggestions(for: "opus", limit: 5)
+        _ = await service.scoredSuggestions(for: "o", limit: 5)
+        _ = await service.scoredSuggestions(for: "op", limit: 5)
+        _ = await service.scoredSuggestions(for: "opu", limit: 5)
+        _ = await service.scoredSuggestions(for: "opus", limit: 5)
         XCTAssertEqual(providerInvocations, 1)
 
         service.invalidateCache()
-        _ = service.scoredSuggestions(for: "son", limit: 5)
+        _ = await service.scoredSuggestions(for: "son", limit: 5)
         XCTAssertEqual(providerInvocations, 2)
     }
 
-    func testEmptyQueryRespectsAdjustablePolicy() {
+    func testEmptyQueryRespectsAdjustablePolicy() async {
         let candidates = sampleCandidates()
         let defaultService = AgentModelTagSuggestionService(candidatesProvider: { candidates })
-        XCTAssertTrue(defaultService.scoredSuggestions(for: "", limit: 5).isEmpty)
+        let empty = await defaultService.scoredSuggestions(for: "", limit: 5)
+        XCTAssertTrue(empty.isEmpty)
 
         var emptyEnabledPolicy = AgentModelTagPolicy.default
         emptyEnabledPolicy.includeModelsOnEmptyQuery = true
@@ -561,7 +567,8 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
             candidatesProvider: { candidates },
             policy: emptyEnabledPolicy
         )
-        XCTAssertEqual(emptyEnabledService.scoredSuggestions(for: "", limit: 3).count, 3)
+        let top = await emptyEnabledService.scoredSuggestions(for: "", limit: 3)
+        XCTAssertEqual(top.count, 3)
     }
 
     func testSnapshotBuilderCombinesAgentAndOracleModelsWithoutDuplicatingCLIProviders() {
@@ -723,7 +730,8 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
         helper.setSelectionStateForTesting(
             suggestions: [modelSuggestion],
             highlightedIndex: 0,
-            triggerRange: NSRange(location: 4, length: 3)
+            triggerRange: NSRange(location: 4, length: 3), textView: textView,
+            catalog: { [self.opusCandidate] }
         )
 
         let handled = helper.handleCommandIfNeeded(
@@ -736,29 +744,98 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
         XCTAssertEqual(textView.string, "ask @claudeCode:opus[1m] ")
     }
 
-    func testSendPathExcludesModelTagsFromFilePathsAndResolvesMetadata() {
-        let message = "Compare @Sources/App.swift using @claudeCode:opus[1m]. and @openAI:gpt-5.4-high"
+    private var opusCandidate: AgentModelTagCandidate {
+        .init(
+            compoundID: "claudeCode:opus[1m]", displayName: "Claude Opus (1M)", providerDisplayName: "Claude Code",
+            providerID: "claudeCode", modelRaw: "opus[1m]", iconSystemName: "cpu", source: .agentProvider(.claudeCode)
+        )
+    }
 
-        let extractedFiles = AgentSessionProviderInputRuntime.extractTaggedPaths(from: message)
-        XCTAssertEqual(extractedFiles, ["Sources/App.swift"])
+    func testSendPathExcludesModelTagsFromFilePathsAndResolvesMetadata() throws {
+        let draft = "Compare @Sources/App.swift using @claudeCode:opus[1m]. and @openAI:gpt-5.4-high @claudeCode:opus[1m]"
+        let references = AgentModelMentions(draft: draft, files: []) { sampleCandidates() + [opusCandidate] }
+        let message = references.appendingMetadata(to: references.providerText)
+        XCTAssertEqual(AgentSessionProviderInputRuntime.extractTaggedPaths(from: message), ["Sources/App.swift"])
+        let block = try XCTUnwrap(references.metadata)
+        XCTAssertTrue(block.contains("ask_oracle model: gpt-5.4-high"))
+        XCTAssertEqual(block.components(separatedBy: "agent_run model_id: claudeCode:opus[1m]").count, 2)
+        XCTAssertEqual(message.components(separatedBy: "<tagged_models>").count, 2)
+        XCTAssertTrue(message.contains("`@claudeCode:opus[1m]`."))
+    }
 
-        let resolved = AgentModelMentionResolver.resolveMentions(in: message)
-        XCTAssertEqual(resolved.count, 2)
-        XCTAssertEqual(resolved[0].token, "claudeCode:opus[1m]")
-        XCTAssertEqual(resolved[0].agentRunModelID, "claudeCode:opus[1m]")
-        XCTAssertNil(resolved[0].askOracleModelID)
+    func testUnknownModelAndMismatchedProviderNeverBecomeToolArguments() {
+        let draft = "@anthropic:gpt-5.4-high @claudeCode:notes.swift @openAI:unknown @ollama:ollama_old"
+        let references = AgentModelMentions(draft: draft, files: []) { sampleCandidates() }
+        XCTAssertNil(references.metadata)
+        XCTAssertEqual(references.providerText, draft)
+        XCTAssertEqual(AgentSessionProviderInputRuntime.extractTaggedPaths(from: references.providerText), [
+            "anthropic:gpt-5.4-high", "claudeCode:notes.swift", "openAI:unknown", "ollama:ollama_old"
+        ])
+    }
 
-        XCTAssertEqual(resolved[1].token, "openAI:gpt-5.4-high")
-        XCTAssertNil(resolved[1].agentRunModelID)
-        XCTAssertEqual(resolved[1].askOracleModelID, "gpt-5.4-high")
+    func testFileCollisionRetainsExplicitChoiceAndNeedsNoModelCatalog() {
+        let path = "claudeCode:opus[1m]"
+        let row = MentionSuggestion(displayName: path, relativePath: path, kind: .file)
+        let models = [ScoredMentionSuggestion(suggestion: opusCandidate.makeSuggestion(), score: 1020, tieBreakerOrder: 0)]
+        let files = [ScoredMentionSuggestion(suggestion: row, score: 1000, tieBreakerOrder: 0)]
+        let merged = AgentMentionMerger.merge(models: models, files: files, query: path, maxResults: 5)
+        XCTAssertEqual(merged.map(\.kind), [.file, .model])
+        let picked = FileTagMentionHelper.committedReplacementText(for: row)
+        XCTAssertEqual(picked, "@claudeCode\\:opus\\[1m\\] ")
+        XCTAssertEqual(AgentSessionProviderInputRuntime.extractTaggedPaths(from: picked), [path])
+        let attachment = AgentTaggedFileAttachment(relativePath: "Sources/" + path, displayName: path)
+        let both = AgentModelMentions(draft: picked + "@" + path, files: [attachment]) { [opusCandidate] }
+        XCTAssertEqual(AgentSessionProviderInputRuntime.extractTaggedPaths(from: both.providerText), [path])
+        XCTAssertTrue(both.metadata?.contains("agent_run model_id: " + path) == true)
+        for message in ["plain text", "@Sources/App.swift", picked, "@" + path] {
+            let result = AgentModelMentions(draft: message, files: [attachment]) {
+                XCTFail("No model lookup for text or explicit files")
+                return []
+            }
+            XCTAssertNil(result.metadata)
+            XCTAssertEqual(result.providerText, message)
+        }
+    }
 
-        let block = AgentModelMentionResolver.taggedModelMetadataBlock(for: message)
-        XCTAssertNotNil(block)
-        XCTAssertTrue(block?.contains("<tagged_models>") == true)
-        XCTAssertTrue(block?.contains("agent_run model_id: claudeCode:opus[1m]") == true)
-        XCTAssertTrue(block?.contains("ask_oracle model: gpt-5.4-high") == true)
+    func testModelCommitRejectsEditedQueryOrRemovedChoice() {
+        let candidate = opusCandidate
+        for command in [#selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertNewline(_:))] {
+            for changed in [true, false] {
+                let view = AttachmentAwareTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 80))
+                view.string = "@op"
+                view.setSelectedRange(NSRange(location: 3, length: 0))
+                let helper = FileTagMentionHelper()
+                helper.setSelectionStateForTesting(
+                    suggestions: [candidate.makeSuggestion()], highlightedIndex: 0,
+                    triggerRange: NSRange(location: 0, length: 3), textView: view,
+                    catalog: { changed ? [candidate] : [] }
+                )
+                if changed {
+                    view.string = "@so"
+                    view.setSelectedRange(NSRange(location: 3, length: 0))
+                }
+                XCTAssertTrue(helper.handleCommandIfNeeded(
+                    textView: view, commandSelector: command, enabled: true, onCommit: { _ in XCTFail("Stale selection") }
+                ))
+                XCTAssertEqual(view.string, changed ? "@so" : "@op")
+                XCTAssertTrue(helper.suggestionsForTesting.isEmpty)
+            }
+        }
+    }
 
-        // Messages without model tags produce no metadata block
-        XCTAssertNil(AgentModelMentionResolver.taggedModelMetadataBlock(for: "Check @Sources/App.swift please"))
+    func testClickAfterSameLengthEditDismissesStaleRows() {
+        let view = AttachmentAwareTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 80))
+        view.string = "@op"
+        view.setSelectedRange(NSRange(location: 3, length: 0))
+        let helper = FileTagMentionHelper()
+        helper.setSelectionStateForTesting(
+            suggestions: [opusCandidate.makeSuggestion()], highlightedIndex: 0,
+            triggerRange: NSRange(location: 0, length: 3), textView: view
+        )
+        view.string = "@so"
+        view.setSelectedRange(NSRange(location: 3, length: 0))
+        helper.clickSuggestionForTesting(at: 0)
+        XCTAssertTrue(helper.suggestionsForTesting.isEmpty)
+        XCTAssertEqual(view.string, "@so")
     }
 }

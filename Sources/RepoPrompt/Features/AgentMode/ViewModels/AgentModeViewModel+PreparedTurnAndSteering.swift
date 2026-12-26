@@ -220,40 +220,19 @@ extension AgentModeViewModel {
     /// Non-mutating ordinary text composition, shared by submission and destination preview.
     func composeOrdinaryUserTurnText(
         _ text: String,
+        native: NativeSlashPreparedUserTurn? = nil,
+        mentions: AgentModelMentions? = nil,
         computerUseArmed: Bool,
         includesInterview: Bool,
         workflow: AgentWorkflowDefinition?,
         includeBuiltInCleanupGuidance: Bool
     ) -> String {
-        var effectiveUserText = text
-        if computerUseArmed {
-            effectiveUserText = CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: effectiveUserText)
-        }
-        if includesInterview {
-            effectiveUserText = """
-            <interview_first>
-            Before starting this task, interview me to make sure you fully understand what I need. Follow these rules exactly:
-            \("")
-            1. Ask ONE question at a time using the `ask_user` tool. Always include an `options` array with 2–4 concrete multiple-choice answers so I can respond quickly. Add a final option like "Other (I'll explain)" when my answer might not be listed.
-            2. After each answer, adapt your next question based on what I told you. Narrow in on specifics — don't repeat what you already know.
-            3. Ask 1–3 questions total. Stop early if the task is already clear enough.
-            4. After the interview, briefly summarize what you learned and how it shapes your approach, then proceed with the task.
-            \("")
-            Example flow:
-            - Q1: "What's the main goal?" → options: ["Add new feature", "Fix a bug", "Refactor existing code", "Other (I'll explain)"]
-            - User picks "Add new feature"
-            - Q2 (adapted): "Where should this feature live?" → options: ["Extend FooView", "New standalone view", "Backend service layer", "Other (I'll explain)"]
-            - ...and so on, each question building on previous answers.
-            </interview_first>
-            \("")
-            \(effectiveUserText)
-            """
-        }
-
-        return workflow?.wrapUserText(
-            effectiveUserText,
+        AgentSessionProviderInputRuntime.renderOrdinaryUserTurn(
+            native?.argumentsText ?? text, mentions: mentions,
+            computerUse: native?.command == .computerUse || (native == nil && computerUseArmed),
+            includesInterview: includesInterview, workflow: workflow,
             housekeeping: runtimeHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: includeBuiltInCleanupGuidance)
-        ) ?? effectiveUserText
+        )
     }
 
     @discardableResult
@@ -283,6 +262,7 @@ extension AgentModeViewModel {
         providerSwitchPreparation: AgentProviderSwitchSendPreparation? = nil,
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         preparedTaggedInput: String? = nil,
+        preparedMentions: AgentModelMentions? = nil,
         consumesComposerState: Bool = true,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
@@ -346,8 +326,18 @@ extension AgentModeViewModel {
         // A managed steer carries its own RepoPrompt-framed provider text and never consumes the
         // target user's interview preference.
         let computerUseArmedAtComposition = session.isCodexComputerUseArmed
+        // Capture the authored text once, before skill, handoff and file expansion.
+        // A re-prompt or managed turn already owns its provider-facing text.
+        let mentions: AgentModelMentions? = if isLocalComposerInput, managedTurn == nil, repromptedText == nil {
+            preparedMentions ?? AgentModelMentions(draft: nativePreparedTurn?.argumentsText ?? originalText, files: taggedFilesToSend) {
+                modelMentionCandidates(selectedAgent: session.selectedAgent)
+            }
+        } else {
+            nil
+        }
         let unexpandedWrappedText = composeOrdinaryUserTurnText(
-            managedTurn?.providerText ?? nativePreparedTurn?.providerText ?? trimmedText,
+            managedTurn?.providerText ?? trimmedText,
+            native: managedTurn == nil ? nativePreparedTurn : nil, mentions: mentions,
             computerUseArmed: nativePreparedTurn == nil && computerUseArmedAtComposition,
             includesInterview: managedTurn == nil && (remoteInterviewFirst ?? interviewFirst)
                 && (session.items.isEmpty || !session.items.contains(where: { $0.kind == .assistant })),
@@ -502,7 +492,7 @@ extension AgentModeViewModel {
                         managedTurn: managedTurn, stopFence: capturedStop, isLocalComposerInput: isLocalComposerInput,
                         remoteInterviewFirst: remoteInterviewFirst,
                         providerSwitchPreparation: preparation, providerSwitchClaim: claim,
-                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState
+                        preparedTaggedInput: preparedInput, preparedMentions: mentions, consumesComposerState: consumesComposerState
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { clearComposerDraftIfUnchanged(for: claim) }
                     return result
@@ -551,7 +541,7 @@ extension AgentModeViewModel {
         if managedTurn == nil, canonicalHost == nil || canonicalHost === runtimeHost {
             autoSelectTaggedFilesForTurn(
                 tabID: tabID,
-                text: originalText,
+                text: mentions?.providerText ?? originalText,
                 taggedFileAttachments: taggedFilesToSend
             )
         }
@@ -572,8 +562,10 @@ extension AgentModeViewModel {
         let steeringMessage: String? = if let managedTurn, managedTurn.externalInputMetadata != nil {
             managedTurn.providerText
         } else {
-            trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
+            trimmedText.isEmpty ? nil : (repromptedText == nil && mentions?.hasModels != true ? trimmedText : unexpandedWrappedText)
         }
+        let followUpDraft = preparedTaggedInput == nil && repromptedText == nil && mentions?.hasModels != true
+            ? wrappedText : restorationDraftText
         if canonicalLocalDispatch, let originalHost = canonicalHost, let claim = providerSwitchClaim {
             let afterRestartStop: (@MainActor () async -> Void)?
             let attachmentRestartFinished: (@MainActor () -> Void)?
@@ -588,7 +580,7 @@ extension AgentModeViewModel {
                 .init(
                     row: userItem, message: wrappedText, providerTaggedFiles: providerTaggedFiles,
                     restorationDraftText: restorationDraftText,
-                    followUpDraftText: preparedTaggedInput == nil && repromptedText == nil ? wrappedText : restorationDraftText,
+                    followUpDraftText: followUpDraft,
                     steeringDraftText: repromptedText == nil ? trimmedText : restorationDraftText,
                     workflow: restorationSelectedWorkflow, workflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
                     autoEffortSelection: autoEffortSelection, routerAudit: routerAudit, autoEffortAudit: autoEffortAudit,
@@ -1091,7 +1083,7 @@ extension AgentModeViewModel {
                 ?? AgentRunStartStopFence(session: session)
             session.pendingInstructions.append(.init(
                 providerText: wrappedText,
-                localDraftText: managedTurn == nil ? (preparedTaggedInput == nil && repromptedText == nil ? wrappedText : restorationDraftText) : nil,
+                localDraftText: managedTurn == nil ? followUpDraft : nil,
                 stopFence: followUpStopFence,
                 skipsSlashExpansion: providerSkipsSlashExpansion
             ))
@@ -1275,9 +1267,12 @@ extension AgentModeViewModel {
     func composeProviderSwitchPreviewDraft(_ composition: ProviderSwitchComposition, destination: AgentProviderKind, session: TabSession) -> String {
         let invocation = resolvedNativeSlashCommand(in: composition.draft, session: session, destination: destination)
         let native = invocation.flatMap { $0.command.behavior == .userTurnWrapper ? prepareNativeSlashPreparedUserTurn($0) : nil }
+        let mentions = AgentModelMentions(draft: native?.argumentsText ?? composition.draft, files: composition.taggedFiles) {
+            modelMentionCandidates(selectedAgent: destination)
+        }
         return composeOrdinaryUserTurnText(
-            native?.providerText ?? composition.draft,
-            computerUseArmed: native == nil && composition.computerUseArmed,
+            composition.draft, native: native, mentions: mentions,
+            computerUseArmed: composition.computerUseArmed,
             includesInterview: composition.includesInterview,
             workflow: composition.workflow, includeBuiltInCleanupGuidance: composition.includeCleanupGuidance
         )
@@ -1291,7 +1286,6 @@ extension AgentModeViewModel {
             NativeSlashPreparedUserTurn(
                 command: invocation.command,
                 argumentsText: invocation.argumentsText,
-                providerText: CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: invocation.argumentsText),
                 bubbleWorkflow: CodexComputerUseWorkflow.bubbleWorkflowDefinition(),
                 shouldEnableCodexComputerUse: true
             )
@@ -1299,7 +1293,6 @@ extension AgentModeViewModel {
             NativeSlashPreparedUserTurn(
                 command: invocation.command,
                 argumentsText: invocation.argumentsText,
-                providerText: invocation.argumentsText,
                 bubbleWorkflow: nil,
                 shouldEnableCodexComputerUse: false
             )
@@ -1452,9 +1445,7 @@ extension AgentModeViewModel {
         text: String,
         taggedFileAttachments: [AgentTaggedFileAttachment]
     ) -> [String] {
-        var rawPaths: [String] = []
-        rawPaths.reserveCapacity(AgentSessionProviderInputRuntime.extractTaggedPaths(from: text).count + taggedFileAttachments.count)
-        rawPaths.append(contentsOf: AgentSessionProviderInputRuntime.extractTaggedPaths(from: text))
+        var rawPaths = AgentSessionProviderInputRuntime.extractTaggedPaths(from: text)
         rawPaths.append(contentsOf: taggedFileAttachments.map(\.relativePath))
         return rawPaths
     }
