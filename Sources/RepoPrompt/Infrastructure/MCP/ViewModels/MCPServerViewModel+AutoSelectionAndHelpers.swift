@@ -12,7 +12,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import Foundation
 import JSONSchema
 import Logging
@@ -1094,14 +1093,17 @@ extension MCPFrozenFileToolAuthority {
         guard rootCatalogSnapshot.workspaceID == rootCatalogSnapshot.ticket.workspaceID else {
             throw MCPFileToolAuthorityFailure.superseded
         }
-        do {
-            try workspaceManager.validateWorkspaceSearchReadiness(
-                rootCatalogSnapshot.ticket,
-                admission: .rootCatalog
-            )
-        } catch {
-            throw MCPFileToolAuthorityFailure.superseded
+        func requireCurrentCatalog() throws {
+            do {
+                try workspaceManager.validateWorkspaceSearchReadiness(
+                    rootCatalogSnapshot.ticket,
+                    admission: .rootCatalog
+                )
+            } catch {
+                throw MCPFileToolAuthorityFailure.superseded
+            }
         }
+        try requireCurrentCatalog()
         guard await Set(store.rootRefs(scope: .visibleWorkspace)) == canonicalRoots else {
             throw MCPFileToolAuthorityFailure.mismatchedProjection
         }
@@ -1109,10 +1111,12 @@ extension MCPFrozenFileToolAuthority {
             guard let sessionRootLifetimeSnapshot else {
                 throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
             }
-            guard await sessionRootLifetimeSnapshot.isCurrent() else {
+            guard await sessionRootLifetimeSnapshot.isCurrent(), sessionRootLifetimeSnapshot.isGenerationCurrent() else {
                 throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
             }
         }
+        // A workspace switch can finish during either the store or the lifetime check.
+        try requireCurrentCatalog()
     }
 
     @MainActor

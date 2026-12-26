@@ -12,7 +12,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import Foundation
 import JSONSchema
 import Logging

@@ -98,7 +98,6 @@ final class WorkspaceFilesViewModel {
 
     let fileTogglePublisher = PassthroughSubject<FileViewModel, Never>()
     let folderDidFinishLoadingPublisher = PassthroughSubject<FolderViewModel, Never>()
-    @ObservationIgnored var cancellables = Set<AnyCancellable>()
     let folderRefreshPublisher = PassthroughSubject<FolderViewModel, Never>()
     let selectionClearedPublisher = PassthroughSubject<Void, Never>()
     let fileSystemChangedPublisher = PassthroughSubject<Void, Never>() // Publisher for file system changes

@@ -11,8 +11,7 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-@MainActor
-private final class MCPGitRequestContext {
+private actor MCPGitRequestContext {
     typealias WorktreeDTO = ToolResultDTOs.GitToolReplyDTO.WorktreeDTO
 
     let rootRefs: [WorkspaceRootRef]

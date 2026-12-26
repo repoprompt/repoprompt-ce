@@ -15,7 +15,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import RepoPromptInstrumentation
 import SwiftUI
 import UniformTypeIdentifiers

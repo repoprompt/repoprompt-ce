@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import SwiftUI
 
 /// Full-size viewer for an Agent Mode image attachment, opened from composer and transcript cards.
