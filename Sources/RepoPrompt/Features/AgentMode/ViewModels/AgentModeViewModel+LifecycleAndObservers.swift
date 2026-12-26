@@ -967,50 +967,6 @@ extension AgentModeViewModel {
         }
     }
 
-    func isComposeTabProtectedFromSidebarArchiveSuggestion(_ tabID: UUID) -> Bool {
-        guard let session = sessions[tabID] else { return true }
-        if session.localConversationOrigin == .foregroundDraft {
-            return true
-        }
-        if session.runState.isActive {
-            return true
-        }
-        if tabsWithActiveAgentRun.contains(tabID) {
-            return true
-        }
-        if session.mcpControlContext != nil {
-            return true
-        }
-        if session.hasPendingQuestionUI {
-            return true
-        }
-        if session.pendingApproval != nil {
-            return true
-        }
-        if session.hasPendingCodexHookReviewWait {
-            return true
-        }
-        if session.pendingPermissionsRequest != nil {
-            return true
-        }
-        if session.pendingMCPElicitationRequest != nil {
-            return true
-        }
-        if session.pendingApplyEditsReview != nil {
-            return true
-        }
-        if session.pendingUserInputRequest != nil {
-            return true
-        }
-        if session.waitingPrompt != nil {
-            return true
-        }
-        if session.instructionContinuation != nil {
-            return true
-        }
-        return false
-    }
-
     func sessionTreeCascadePlan(
         composeTabIDs: Set<UUID> = [],
         stashedTabIDs: Set<UUID> = [],

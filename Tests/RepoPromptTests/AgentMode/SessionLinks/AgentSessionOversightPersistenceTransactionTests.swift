@@ -458,10 +458,12 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         let storedTokenBefore = await fixture.store.token(for: fixture.pair)
         let tokenBefore = try XCTUnwrap(storedTokenBefore)
         let referenceBefore = await liveReference(fixture)
-        fixture.host.beforeUUIDCensus = { ids in
-            guard ids == [fixture.observer.sessionID, fixture.target.sessionID] else { return }
-            // Preflight succeeded; fresh pair resolution after the unchanged durable assertion fails.
-            fixture.host.candidates.removeAll { $0.sessionID == fixture.target.sessionID }
+        let (pair, store, host) = (fixture.pair, fixture.store, fixture.host)
+        var reasserted: AgentSessionOversightIntentToken?
+        fixture.bridge.test_afterAddInsertionBeforeEstablishment = { intent in
+            guard intent == pair else { return }
+            reasserted = await store.token(for: intent)
+            host.candidates.removeAll { $0.sessionID == pair.targetSessionID }
         }
 
         let outcome = await fixture.bridge.addMonitorLink(
@@ -472,6 +474,7 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
 
         let tokenAfter = await fixture.store.token(for: fixture.pair)
         let referenceAfter = await liveReference(fixture)
+        XCTAssertEqual(reasserted, tokenBefore, "The target must disappear after durable reassertion, beyond preflight.")
         XCTAssertEqual(outcome, .failed(.notFound))
         XCTAssertEqual(
             tokenAfter,

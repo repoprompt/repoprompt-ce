@@ -577,20 +577,6 @@ extension AgentModeViewModel {
         }
     }
 
-    func displaySidebarSessions(
-        for tabs: [ComposeTabState],
-        currentTabID: UUID?,
-        searchText: String? = nil,
-        diagnosticSource: String? = nil
-    ) -> [SidebarSession] {
-        filteredSidebarSessions(
-            for: tabs,
-            currentTabID: currentTabID,
-            searchText: searchText ?? sessionSidebarSearchText,
-            diagnosticSource: diagnosticSource
-        )
-    }
-
     func defaultCollapsedSidebarThreadKeys(
         for tabs: [ComposeTabState],
         searchText: String
@@ -1304,19 +1290,6 @@ extension AgentModeViewModel {
             currentTabID: currentTabID,
             visibleSessionCount: visibleSessionCount
         )
-    }
-
-    func sessionSidebarOrderedTabIDs(
-        for tabs: [ComposeTabState],
-        currentTabID: UUID?,
-        searchText: String? = nil
-    ) -> [UUID] {
-        filteredSidebarSessions(
-            for: tabs,
-            currentTabID: currentTabID,
-            searchText: searchText
-        )
-        .map(\.tabID)
     }
 
     func adjacentSidebarSessionTabID(
