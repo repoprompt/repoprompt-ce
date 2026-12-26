@@ -140,12 +140,6 @@ final class WorkspaceFilesViewModel {
     @ObservationIgnored @MainActor
     var rootHierarchyGenerations: [String: UInt64] = [:]
 
-    /// Snapshot of per-root generation values keyed by standardized root full path.
-    @MainActor
-    var hierarchyGenerationByRoot: [String: UInt64] {
-        rootHierarchyGenerations
-    }
-
     /// Monotonic signature that bumps whenever workspace file hierarchy changes.
     @MainActor
     func currentHierarchyGenerationSignature() -> UInt64 {
@@ -159,11 +153,6 @@ final class WorkspaceFilesViewModel {
 
     /// Tracks root shells currently attached in `rootFolders`; descendants remain store-owned.
     @ObservationIgnored var rootShellLoadedPaths = Set<String>()
-
-    /// A simple computed property to check if *any* folder is being loaded
-    var isAnyFolderLoading: Bool {
-        isLoading
-    }
 
     private(set) var rootFolders: [FolderViewModel] = [] {
         didSet {
@@ -223,40 +212,6 @@ final class WorkspaceFilesViewModel {
         // Mark snapshot cache as dirty
         invalidateStaticSnapshot(forRootFullPath: folder.standardizedFullPath)
         publishRootShellProjectionsChanged()
-    }
-
-    @MainActor
-    func removeRootFolder(_ folder: FolderViewModel) {
-        let stdPath = folder.standardizedFullPath
-        let rootKey = rootKey(forPath: folder.fullPath)
-        appliedIndexProjectionHandledGenerationByRootID.removeValue(forKey: folder.id)
-        unregisterExpansionTracking(for: folder)
-        rootFolders.removeAll { $0.id == folder.id }
-        rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
-        if workspaceFileContextRootsByRootKey[rootKey]?.id == folder.id {
-            workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
-        }
-        if preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == folder.id {
-            preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
-        }
-
-        // Topology: root disappeared - remove per-root generation entry
-        removeHierarchyGenerationEntry(forRootFullPath: stdPath)
-        // Mark global path snapshot dirty (don't bump removed root)
-        invalidateStaticSnapshot(forRootFullPath: nil)
-
-        if rootFolders.isEmpty {
-            allFoldersUnloadedPublisher.send(())
-        }
-        publishRootShellProjectionsChanged()
-    }
-
-    @MainActor
-    func refreshSortingIfNeeded(_ method: SortMethod) {
-        for root in rootFolders {
-            root.markDirtyRecursively() // Mark entire hierarchy as needing resort
-            root.sortChildrenIfNeeded(method)
-        }
     }
 
     /// Single entry point for changing the file tree sort method.
@@ -836,25 +791,6 @@ final class WorkspaceFilesViewModel {
         @ObservationIgnored var hiddenSessionSliceRebaseWillCommitHandler: (@Sendable (String) async -> Void)?
         @ObservationIgnored private var appliedIndexProjectionStateObserver: ((AppliedIndexProjectionDiagnosticsSnapshot) -> Void)?
 
-        func setAppliedIndexProjectionWillHandleHandlerForTesting(
-            _ handler: (@Sendable (UUID, UInt64) async -> Void)?
-        ) {
-            appliedIndexProjectionWillHandleHandler = handler
-        }
-
-        func setHiddenSessionSliceRebaseWillCommitHandlerForTesting(
-            _ handler: (@Sendable (String) async -> Void)?
-        ) {
-            hiddenSessionSliceRebaseWillCommitHandler = handler
-        }
-
-        func setAppliedIndexProjectionStateObserverForTesting(
-            _ observer: ((AppliedIndexProjectionDiagnosticsSnapshot) -> Void)?
-        ) {
-            appliedIndexProjectionStateObserver = observer
-            observer?(appliedIndexProjectionDiagnosticsSnapshot())
-        }
-
         @MainActor
         func debugApplyEditsRebaseProbePathSnapshot(
             fullPath rawFullPath: String,
@@ -903,11 +839,6 @@ final class WorkspaceFilesViewModel {
             appliedIndexProjectionStateObserver?(appliedIndexProjectionDiagnosticsSnapshot())
         }
 
-        func resetAppliedIndexProjectionLookupDiagnosticsForTesting() {
-            appliedIndexProjectionDirectFileIDLookupCount = 0
-            appliedIndexProjectionDirectFolderIDLookupCount = 0
-            appliedIndexProjectionDirectIDLookupMissCount = 0
-        }
     #endif
     @ObservationIgnored var workspaceStoreDeltaBridgeTask: Task<Void, Never>?
     @ObservationIgnored var codemapMarkerReadinessTask: Task<Void, Never>?
@@ -981,18 +912,6 @@ final class WorkspaceFilesViewModel {
         pendingPresentationTasks.removeAll()
         partitionStoreSaveCancellable?.cancel()
         fileSystemSettingsCancellable?.cancel()
-    }
-
-    /// Compatibility setter for narrow callers. Production composition installs
-    /// the batch provider below so a multi-tab projection shares one authority scan.
-    func setSessionWorktreeBindingsProvider(
-        _ provider: @escaping @MainActor (UUID) -> [AgentSessionWorktreeBinding]
-    ) {
-        sessionWorktreeBindingStatesProvider = { sessionIDs in
-            Dictionary(uniqueKeysWithValues: sessionIDs.map { sessionID in
-                (sessionID, .hydrated(provider(sessionID)))
-            })
-        }
     }
 
     func setSessionWorktreeBindingStatesProvider(

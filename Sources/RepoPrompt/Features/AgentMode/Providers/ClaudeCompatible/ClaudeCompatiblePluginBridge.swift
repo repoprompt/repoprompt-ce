@@ -77,20 +77,6 @@ enum ClaudeCompatiblePluginBridge {
         ClaudeCompatibleProviderRuntimeBridge.runtimeConfig(from: config, mode: explicitMode)
     }
 
-    static func agentModeRuntimeConfig(
-        agentKind: AgentProviderKind,
-        modelString: String?,
-        enableDebugLogging: Bool
-    ) -> ClaudeCompatiblePluginRuntimeConfig? {
-        guard let runtimeVariant = agentKind.claudeRuntimeVariant else { return nil }
-        let config = ClaudeCodeAgentConfig.agentMode(
-            modelString: modelString,
-            runtimeVariant: runtimeVariant,
-            enableDebugLogging: enableDebugLogging
-        )
-        return runtimeConfig(from: config, mode: .agentMode)
-    }
-
     static func discoveryRuntimeConfig(
         agentKind: AgentProviderKind,
         modelString: String?,
@@ -174,10 +160,6 @@ enum ClaudeCompatiblePluginBridge {
 
     static func streamResult(from providerResult: ClaudeCompatiblePluginStreamResult) -> AIStreamResult {
         ClaudeCompatibleProviderRuntimeBridge.streamResult(from: providerResult)
-    }
-
-    static func providerStreamResult(from streamResult: AIStreamResult) -> ClaudeCompatiblePluginStreamResult {
-        ClaudeCompatibleProviderRuntimeBridge.providerStreamResult(from: streamResult)
     }
 
     private static func unavailableReason(for agentKind: AgentProviderKind) -> String {

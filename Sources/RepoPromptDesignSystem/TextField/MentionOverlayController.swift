@@ -93,14 +93,6 @@ package final class MentionOverlayController {
         enforceScreenBounds()
     }
 
-    /// Pop the deepest overlay level (go up one folder).
-    package func popLevel() {
-        guard windows.count > 1 else { return }
-        let win = windows.removeLast()
-        win.orderOut(nil)
-        win.parent?.removeChildWindow(win)
-    }
-
     /// Close *all* overlay windows.
     package func hide() {
         for w in windows {
@@ -353,10 +345,6 @@ package final class MentionOverlayController {
     #if DEBUG
         package var visibleFrameOverrideForTesting: NSRect?
 
-        package var testWindowCount: Int {
-            windows.count
-        }
-
         package var testWindowFrames: [NSRect] {
             windows.map(\.frame)
         }
@@ -365,10 +353,6 @@ package final class MentionOverlayController {
             windows.map(\.placement)
         }
 
-        package func clickRowForTesting(level: Int, index: Int) {
-            guard windows.indices.contains(level) else { return }
-            windows[level].clickRowForTesting(index)
-        }
     #endif
 
     private func enforceScreenBounds() {
@@ -518,12 +502,6 @@ extension MentionOverlayController {
             model.visibleRowLimit = visibleRowLimit
             resizeWindow(for: max(model.suggestions.count, 1))
         }
-
-        #if DEBUG
-            func clickRowForTesting(_ index: Int) {
-                model.onRowClicked?(index)
-            }
-        #endif
 
         // MARK: – Layout
 

@@ -356,12 +356,6 @@ extension ServerNetworkManager {
         return await bootstrap.peerPID()
     }
 
-    /// Update service bindings - no longer needed but kept for compatibility
-    func updateServiceBindings(_ newBindings: [String: Binding<Bool>]) async {
-        // No-op since we don't use individual service bindings anymore
-        // All services are controlled by the master enabled state
-    }
-
     // MARK: - Admission helpers
 
     private static var emitResourceContent: Bool {
@@ -380,18 +374,6 @@ extension ServerNetworkManager {
             result: value,
             emitResources: emit
         )
-    }
-
-    /// Extract text content from tool result content blocks for observer callbacks
-    static func extractTextFromContentBlocks(_ blocks: [MCP.Tool.Content]) -> String {
-        blocks.compactMap { block -> String? in
-            switch block {
-            case .text(text: let text, annotations: _, _meta: _):
-                text
-            default:
-                nil
-            }
-        }.joined(separator: "\n")
     }
 
     private static func languageTag(forPath path: String) -> String {
@@ -583,19 +565,6 @@ extension ServerNetworkManager {
             )
         }
         return true
-    }
-
-    func releaseConnectionSlot(connectionID: UUID) async {
-        if let clientID = clientIDByConnection[connectionID] {
-            var set = activeConnectionsByClient[clientID] ?? []
-            set.remove(connectionID)
-            if set.isEmpty {
-                activeConnectionsByClient.removeValue(forKey: clientID)
-            } else {
-                activeConnectionsByClient[clientID] = set
-            }
-            clientIDByConnection.removeValue(forKey: connectionID)
-        }
     }
 
     /// Evict least valuable eligible connection for this client.

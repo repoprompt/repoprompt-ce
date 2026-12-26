@@ -138,24 +138,6 @@ extension FileSystemService {
         )
     }
 
-    package func directoryIsIncludedInOrdinaryCrawl(relativePath: String) async -> Bool {
-        let rulesSnapshot: IgnoreRulesSnapshot
-        if enableHierarchicalIgnores {
-            let parentPath = parentDirectory(of: relativePath)
-            guard let rules = try? await FileSystemRulesProvider(service: self)
-                .rulesForDirectory(parentPath)
-            else { return false }
-            rulesSnapshot = rules.snapshot()
-        } else {
-            rulesSnapshot = ignoreRules.snapshot()
-        }
-
-        return WorkspaceCatalogDirectoryReachability.shouldTraverse(
-            repositoryRelativeDirectory: relativePath,
-            rules: rulesSnapshot
-        )
-    }
-
     /// Check if a path is ignored using hierarchical rules (for delta events)
     package func isIgnoredHierarchical(relativePath: String, isDirectory overrideValue: Bool? = nil) async -> Bool {
         // Get the file type
@@ -265,11 +247,6 @@ extension FileSystemService {
             hasRepoIgnore: scan.hasRepoIgnore && respectRepoIgnore,
             hasCursorignore: scan.hasCursorignore && respectCursorignore
         )
-    }
-
-    /// If you had snapshot/merge logic:
-    package func snapshotIgnoreCache() -> [String: Bool] {
-        ignoreCacheStore.snapshotIgnoreCache()
     }
 
     package func snapshotIgnoreCacheWithPathKeys() -> [IgnoreCacheStore.PathKey: Bool] {
@@ -579,12 +556,6 @@ extension FileSystemService {
         perFolderIgnoreCache.removeAll()
         clearNoIgnoreFilesCache()
         cacheIgnoreRules(ignoreRules, for: "")
-    }
-
-    /// Mark a directory as having no ignore files
-    package func markNoIgnoreFiles(_ path: String, parentRules: IgnoreRules) {
-        markNoIgnoreFilesCached(path)
-        cacheIgnoreRules(parentRules, for: path)
     }
 
     /// Mark a directory as having no ignore files using cached parent rules

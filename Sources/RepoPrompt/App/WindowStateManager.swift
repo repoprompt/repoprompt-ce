@@ -1542,26 +1542,13 @@ final class WindowStatesManager {
             restoreCoordinator.phase
         }
 
-        var restoreCoordinatorSlotsForTesting: [WindowRestoreCoordinator.Slot] {
-            restoreCoordinator.slots
-        }
-
         var isSessionWritesSuppressedForTesting: Bool {
             suppressSessionWritesForRun
-        }
-
-        func captureCurrentSessionForTesting() -> WindowSessionSnapshot {
-            captureCurrentSession()
         }
 
         func setMCPApprovalHostForTesting(_ windowID: Int?) {
             precondition(!touchesProcessWideState)
             mcpApprovalHostWindowID = windowID
-        }
-
-        func recordUserFocusForTesting(windowID: Int, at date: Date = Date()) {
-            lastUserFocusedWindowID = windowID
-            lastUserFocusedAtByWindowID[windowID] = date
         }
 
         func setTerminatingForTesting(_ isTerminating: Bool) {

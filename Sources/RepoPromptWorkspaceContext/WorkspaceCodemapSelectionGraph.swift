@@ -59,7 +59,6 @@ package actor WorkspaceCodemapSelectionGraph {
     private var statusContinuations: [
         UUID: AsyncStream<WorkspaceCodemapGraphIncrementalAccounting>.Continuation
     ] = [:]
-    private var materializedQueryResultCount: UInt64 = 0
     private var diffPullCount: UInt64 = 0
     private var resyncPullCount: UInt64 = 0
     private var revokedPullCount: UInt64 = 0
@@ -1101,12 +1100,6 @@ package actor WorkspaceCodemapSelectionGraph {
             continuation.yield(accounting)
         }
     }
-
-    #if DEBUG
-        func hasActiveCandidateBuildForTesting() -> Bool {
-            activeCandidateTask != nil
-        }
-    #endif
 
     func shutdown(reason: WorkspaceCodemapGraphRevocationReason = .rootUnloaded) async {
         shuttingDown = true

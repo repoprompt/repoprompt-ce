@@ -342,42 +342,6 @@ extension MCPServerViewModel {
         return accepted
     }
 
-    private func applySelectionSlices(
-        route routeResources: MCPHostRouteResources,
-        entries: [WorkspaceSelectionSliceInput],
-        mode: SliceMutationMode
-    ) async throws -> MCPSelectionSlicesMutationResult {
-        do {
-            let metadata = await captureRequestMetadata()
-            let lookupContext = await resolveFileToolLookupContext(route: routeResources, from: metadata)
-            let lookupRootScope = lookupContext.rootScope
-            let resolvedContext = try resolveTabContextSnapshot(
-                route: routeResources,
-                from: metadata,
-                toolName: "applySelectionSlices"
-            )
-            return try await applySelectionSlicesVirtual(
-                route: routeResources,
-                resolvedContext: resolvedContext,
-                metadata: metadata,
-                entries: entries,
-                mode: mode,
-                lookupRootScope: lookupRootScope
-            )
-        } catch let sliceError as MCPSelectionSliceError {
-            switch sliceError {
-            case .workspaceUnavailable:
-                throw MCPError.internalError(sliceError.localizedDescription)
-            case .noWorkspaceLoaded:
-                throw MCPError.invalidParams(sliceError.localizedDescription)
-            }
-        } catch let mcpError as MCPError {
-            throw mcpError
-        } catch {
-            throw MCPError.internalError("Failed to update selection slices: \(error.localizedDescription)")
-        }
-    }
-
     @MainActor
     func computeSelectionSlicesVirtual(
         base: StoredSelection,
@@ -391,35 +355,6 @@ extension MCPServerViewModel {
             mode: mode,
             lookupRootScope: lookupRootScope
         )
-    }
-
-    private func applySelectionSlicesVirtual(
-        route routeResources: MCPHostRouteResources,
-        resolvedContext: ResolvedTabContextSnapshot,
-        metadata: RequestMetadata,
-        entries: [WorkspaceSelectionSliceInput],
-        mode: SliceMutationMode,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async throws -> MCPSelectionSlicesMutationResult {
-        var resolvedContext = resolvedContext
-        let computed = await computeSelectionSlicesVirtual(
-            base: resolvedContext.snapshot.selection,
-            entries: entries,
-            mode: mode,
-            lookupRootScope: lookupRootScope
-        )
-        if computed.mutated {
-            resolvedContext.snapshot.selection = computed.selection
-            let verification = await persistResolvedTabContextSnapshot(route: routeResources, resolvedContext, metadata: metadata, mutated: true)
-            _ = try MCPSelectionToolProvider.requireCanonicalSelection(
-                verification,
-                requested: computed.selection,
-                tabID: resolvedContext.snapshot.tabID,
-                operation: "selection slice update",
-                recovery: "Retry the selection slice mutation for the same context_id before continuing."
-            )
-        }
-        return computed.result
     }
 
     /// Root-aware path helpers (useful for multi-root disambiguation)
@@ -516,8 +451,7 @@ extension MCPServerViewModel {
             selection: resolved.snapshot.selection,
             store: promptVM.workspaceFileContextStore,
             lookupContext: lookupContext,
-            maximumSeedCount: maximumSeedCount,
-            recordVisited: recordCodeStructureSeedsVisited
+            maximumSeedCount: maximumSeedCount
         )
     }
 
@@ -530,15 +464,8 @@ extension MCPServerViewModel {
             paths: paths,
             store: promptVM.workspaceFileContextStore,
             lookupRootScope: lookupRootScope,
-            maximumSeedCount: maximumSeedCount,
-            recordVisited: recordCodeStructureSeedsVisited
+            maximumSeedCount: maximumSeedCount
         )
-    }
-
-    private func recordCodeStructureSeedsVisited(_ count: Int) {
-        #if DEBUG
-            codeStructureUniqueSeedCandidatesVisitedForTesting += count
-        #endif
     }
 
     func buildCodeStructureDTO(
@@ -549,20 +476,10 @@ extension MCPServerViewModel {
         lookupContext: WorkspaceLookupContext = .visibleWorkspace
     ) async throws -> ToolResultDTOs.CodeStructureReplyDTO {
         try Task.checkCancellation()
-        #if DEBUG
-            lastCodeStructureRequestForTesting = request
-        #endif
         return try await MCPCodeStructureRead.buildReply(
             fromRecords: files, request: request, includePathNotFoundIssue: includePathNotFoundIssue,
             requestedPaths: requestedPaths, lookupContext: lookupContext,
-            store: promptVM.workspaceFileContextStore, codeMapsDisabled: promptVM.codeMapsGloballyDisabled,
-            presentationWillStart: {
-                #if DEBUG
-                    await MainActor.run {
-                        self.codeStructureCoordinatorInvocationsForTesting += 1
-                    }
-                #endif
-            }
+            store: promptVM.workspaceFileContextStore, codeMapsDisabled: promptVM.codeMapsGloballyDisabled
         )
     }
 
@@ -746,7 +663,11 @@ extension MCPServerViewModel {
         ) {
             throw failure
         }
-        return try await fileActionExecution.perform(
+        let selection = WorkspaceFileEditHost.CreationSelection(
+            resolvedContext.snapshot.selection.selectedPaths,
+            lookup: lookupContext
+        )
+        return try await fileActionExecution(selection).perform(
             action: action, path: path, content: content, newPath: newPath, ifExists: ifExists,
             operationID: operationID, lookupContext: lookupContext
         ) { change in
@@ -755,8 +676,8 @@ extension MCPServerViewModel {
         }
     }
 
-    private var fileActionExecution: MCPFileActionExecution {
-        .init(store: promptVM.workspaceFileContextStore, selectionCoordinator: selectionCoordinator, mapError: { error, action, path in
+    private func fileActionExecution(_ selection: WorkspaceFileEditHost.CreationSelection) -> MCPFileActionExecution {
+        .init(store: promptVM.workspaceFileContextStore, creationSelection: selection, mapError: { error, action, path in
             await self.mapFileManagerErrorToMCP(error, action: action, path: path)
         })
     }
@@ -789,7 +710,8 @@ extension MCPServerViewModel {
         path rawPath: String,
         content: String,
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        mutationRootMappings: [DomainMutationPhysicalRootMapping]
+        mutationRootMappings: [DomainMutationPhysicalRootMapping],
+        creationSelection: WorkspaceFileEditHost.CreationSelection = .init()
     ) async throws -> WorkspaceFileWriteDestination {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let expandedPath = (trimmed as NSString).expandingTildeInPath
@@ -803,7 +725,7 @@ extension MCPServerViewModel {
             }
         }
 
-        let receipt = try await fileActionExecution.writeFile(
+        let receipt = try await fileActionExecution(creationSelection).writeFile(
             path: resolvedPath,
             content: content,
             overwrite: false,
@@ -866,85 +788,6 @@ extension MCPServerViewModel {
 
     // MARK: - Error handling helpers
 
-    nonisolated static func friendlySearchErrorParts(for pattern: String, isRegex: Bool, error: SearchPatternError) -> (issue: String, suggestion: String?) {
-        SearchPatternErrorFormatter.parts(for: pattern, isRegex: isRegex, error: error)
-    }
-
-    private static func friendlySearchError(for pattern: String, isRegex: Bool, error: SearchPatternError) -> String {
-        let base = error.localizedDescription
-        switch error {
-        case .unmatchedParentheses, .unmatchedBrackets, .invalidEscape, .invalidQuantifier:
-            if isRegex {
-                return base + " Tip: If you intended a literal search, set interpretation=\"literal\" (or regex=false). For regex, escape special characters: \"(\" as \"\\(\", \")\" as \"\\)\". Remember JSON doubles backslashes, so \"\\(\" in regex is written as \"\\\\(\" in JSON."
-            } else {
-                return base + " Tip: You're in literal mode. Backslashes are matched as normal characters. If you meant a regex, set interpretation=\"regex\" (or regex=true) and escape special characters (e.g., \"\\(\")."
-            }
-        default:
-            return base
-        }
-    }
-
-    nonisolated static func sanitizeSearchScopeInputs(_ inputs: [String]) -> [String] {
-        var seen = Set<String>()
-        var sanitized: [String] = []
-        sanitized.reserveCapacity(inputs.count)
-        for input in inputs {
-            let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if seen.insert(trimmed).inserted {
-                sanitized.append(trimmed)
-            }
-        }
-        return sanitized
-    }
-
-    nonisolated static func pathFilterSuggestion(
-        hadPathFilter: Bool,
-        scopedFileCount: Int?
-    ) -> String? {
-        guard hadPathFilter, (scopedFileCount ?? 0) == 0 else { return nil }
-        return "The specified path filter resolved to no files in the current workspace. Use get_file_tree to inspect the project structure and confirm the path."
-    }
-
-    private nonisolated static func parseContextAlias(_ args: [String: Value]) -> Int? {
-        // Direct key "-C"
-        if let alias = args["-C"] {
-            if let value = alias.intValue { return value }
-            if let string = alias.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-               let parsed = Int(string)
-            {
-                return parsed
-            }
-        }
-
-        // Support variants like "-C: 2" or "-C=3"
-        for (key, value) in args {
-            let lower = key.lowercased()
-            guard lower.hasPrefix("-c") else { continue }
-
-            if lower == "-c" {
-                if let intValue = value.intValue { return intValue }
-                if let string = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   let parsed = Int(string)
-                {
-                    return parsed
-                }
-                continue
-            }
-
-            var suffix = key.dropFirst(2)
-            while let first = suffix.first, first == ":" || first == "=" || first == " " {
-                suffix = suffix.dropFirst()
-            }
-            let trimmed = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let parsed = Int(trimmed) {
-                return parsed
-            }
-        }
-
-        return nil
-    }
-
     @MainActor
     func workspaceContextMessage(forOperation op: String? = nil, path: String? = nil) async -> String {
         let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
@@ -1004,43 +847,6 @@ extension MCPServerViewModel {
             atPaths: paths,
             profile: .mcpSelection,
             rootScope: lookupRootScope
-        )
-    }
-
-    var selectionCodemapAutoEnabled: Bool {
-        get async {
-            let selection = try? await storedSelectionForCurrentTabContext(route: routeResources, includeCodemapPathsWhenSelectedUsage: false)
-            return selection?.codemapAutoEnabled ?? false
-        }
-    }
-
-    func selectedFiles(route routeResources: MCPHostRouteResources) async throws -> [WorkspaceFileRecord] {
-        let selection = try await storedSelectionForCurrentTabContext(route: routeResources, includeCodemapPathsWhenSelectedUsage: false)
-        let paths = StoredSelectionPathNormalization.standardizedPaths(selection.selectedPaths)
-        let resolved = await promptVM.workspaceFileContextStore.lookupFiles(atPaths: paths, profile: .mcpSelection, rootScope: .allLoaded)
-        return paths.compactMap { resolved[$0] }
-    }
-
-    func selectionSnapshot(route routeResources: MCPHostRouteResources) async throws -> (selected: [WorkspaceFileRecord], codemap: [WorkspaceFileRecord], slices: [UUID: [LineRange]], autoEnabled: Bool) {
-        let selection = try await storedSelectionForCurrentTabContext(route: routeResources, includeCodemapPathsWhenSelectedUsage: false)
-        let selectedPaths = StoredSelectionPathNormalization.standardizedPaths(selection.selectedPaths)
-        let manualCodemapPaths = StoredSelectionPathNormalization.standardizedPaths(
-            selection.manualCodemapPaths
-        )
-        let resolved = await promptVM.workspaceFileContextStore.lookupFiles(
-            atPaths: selectedPaths + manualCodemapPaths,
-            profile: .mcpSelection,
-            rootScope: .allLoaded
-        )
-        var sliceSnapshot: [UUID: [LineRange]] = [:]
-        for (path, ranges) in StoredSelectionPathNormalization.standardizedSlices(selection.slices) {
-            if let file = resolved[path] { sliceSnapshot[file.id] = ranges }
-        }
-        return (
-            selected: selectedPaths.compactMap { resolved[$0] },
-            codemap: manualCodemapPaths.compactMap { resolved[$0] },
-            slices: sliceSnapshot,
-            autoEnabled: selection.codemapAutoEnabled
         )
     }
 }

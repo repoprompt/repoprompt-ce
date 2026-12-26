@@ -4,7 +4,6 @@ import RepoPromptInstrumentation
 
 package extension AgentTabSession {
     typealias ToolCorrelationScanResult = AgentToolCorrelationScanResult
-    typealias ToolCorrelationBoundary = AgentToolCorrelationBoundary
     typealias ToolCorrelationIndexes = AgentToolCorrelationIndexes
 
     static func normalizedToolCorrelationName(_ toolName: String?) -> String {

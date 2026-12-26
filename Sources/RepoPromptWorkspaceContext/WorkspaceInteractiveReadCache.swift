@@ -52,17 +52,6 @@ package enum WorkspaceInteractiveReadProcessor {
         }.value
     }
 
-    static func sliceOffActor(
-        _ prepared: WorkspaceInteractiveReadPreparedContent,
-        startLine1Based: Int?,
-        lineCount: Int?
-    ) async throws -> WorkspaceInteractiveReadSlice {
-        let priority = Task.currentPriority
-        return try await Task.detached(priority: priority) {
-            try slice(prepared, startLine1Based: startLine1Based, lineCount: lineCount)
-        }.value
-    }
-
     static func prepare(_ content: String) -> WorkspaceInteractiveReadPreparedContent {
         WorkspaceInteractiveReadPreparedContent(
             linesWithEndings: String.splitContentPreservingAllLineEndings(content).map { pair in

@@ -184,20 +184,6 @@ package struct AgentSidebarOversightMenuProps: Equatable {
         observerOptions.isEmpty && targetOptions.isEmpty
     }
 
-    /// Refreshes only the subject's pure eligibility, retaining all peer choices for recovery.
-    /// No peer walk: linked actions, ordering and accessibility labels stay unchanged.
-    package func withSubjectEligibility(for candidate: AgentSessionLinkEndpointCandidate) -> AgentSidebarOversightMenuProps {
-        var copy = self
-        copy.targetIneligibleReason = AgentSessionLinkEndpointEligibility.targetResolveFailure(for: candidate)?.uiMessage
-        copy.observerIneligibleReason = AgentSessionLinkEndpointEligibility.addDisabledReason(
-            candidate.eligibilityInput,
-            roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
-        )
-        copy.subjectTargetIsEligible = copy.targetIneligibleReason == nil
-        copy.subjectObserverIsEligible = copy.observerIneligibleReason == nil
-        return copy
-    }
-
     /// Returns a copy whose observer-eligibility reason has been overlaid, used by
     /// `AgentMonitorPillProps.withPersistence` so the persistence blocker reaches the
     /// sidebar's inverse menu with the same precedence it has on the pill's Add control.

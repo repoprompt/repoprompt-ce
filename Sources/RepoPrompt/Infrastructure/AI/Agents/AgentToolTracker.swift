@@ -515,14 +515,6 @@ final class AgentToolTrackingController {
         registrationTask = nil
     }
 
-    @MainActor func isTracking(runID: UUID, attemptID: UUID) -> Bool {
-        trackedRunID == runID && trackingAttemptID == attemptID && registrationTask == nil
-    }
-
-    var eventDeliveriesAreDrained: Bool {
-        eventDeliveryMailbox.isIdle
-    }
-
     func waitForPendingEventDeliveries() async {
         await eventDeliveryMailbox.waitUntilIdle()
     }

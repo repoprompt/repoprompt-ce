@@ -598,14 +598,6 @@ extension MCPServerViewModel {
         )
     }
 
-    #if DEBUG
-        func installStageProgressSinkForTesting(
-            _ sink: MCPAppPhysicalCapabilityAdapters.SendStageProgress?
-        ) {
-            stageProgressSinkForTesting = sink
-        }
-    #endif
-
     /// Sends a stage progress notification for the current connection.
     func sendStageProgress(connectionID: UUID?, tool: String, stage: String, message: String) async {
         #if DEBUG
@@ -622,139 +614,6 @@ extension MCPServerViewModel {
     }
 
     // ----------  Helper routines used by the above tool handlers ----------
-
-    /// Implementation of chat_list tool - delegated to OracleViewModel
-    @MainActor
-    private func tool_chatList(args: [String: Value]) async throws -> [String: Value] {
-        try await oracleVM.tool_chatList(args: args)
-    }
-
-    @MainActor
-    func refreshSelectionMetrics() async {
-        _ = promptVM.tokenCountingViewModel.latestPublishedTokenSnapshot(for: nil)
-    }
-
-    private func resolveSelectionPathsForChatSend(_ rawPaths: [String]) async -> (paths: [String], invalid: [String]) {
-        let store = promptVM.workspaceFileContextStore
-        var resolved: [String] = []
-        var invalid: [String] = []
-        var seen = Set<String>()
-
-        for raw in rawPaths {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if let file = await store.lookupFiles(atPaths: [trimmed], profile: .mcpSelection, rootScope: .visibleWorkspace)[trimmed] {
-                if seen.insert(file.standardizedFullPath).inserted { resolved.append(file.standardizedFullPath) }
-                continue
-            }
-            let folderResolution = await store.expandFolderInputToFiles(trimmed, rootScope: .visibleWorkspace, profile: .mcpSelection)
-            if folderResolution.handled {
-                for file in folderResolution.files where seen.insert(file.standardizedFullPath).inserted {
-                    resolved.append(file.standardizedFullPath)
-                }
-            } else {
-                invalid.append(raw)
-            }
-        }
-
-        return (resolved, invalid)
-    }
-
-    private func applyAutoSelectedFullFiles(route routeResources: MCPHostRouteResources, _ paths: [String]) async {
-        let normalizedPaths = paths
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !normalizedPaths.isEmpty else { return }
-        #if DEBUG || EDIT_FLOW_PERF
-            let fullFlowTotal = EditFlowPerf.begin(EditFlowPerf.Stage.ReadFile.AutoSelect.fullFlowTotal)
-            var fullFlowOutcome = "error"
-            defer {
-                EditFlowPerf.end(
-                    EditFlowPerf.Stage.ReadFile.AutoSelect.fullFlowTotal,
-                    fullFlowTotal,
-                    EditFlowPerf.Dimensions(outcome: fullFlowOutcome)
-                )
-            }
-        #endif
-
-        do {
-            let metadata = await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.AutoSelect.fullRequestMetadata) {
-                await captureRequestMetadata()
-            }
-            let lookupContext = await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.AutoSelect.fullLookupContext) {
-                await resolveFileToolLookupContext(route: routeResources, from: metadata)
-            }
-            let lookupRootScope = lookupContext.rootScope
-            var resolvedContext = try EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.AutoSelect.fullSnapshotResolution) {
-                try resolveTabContextSnapshot(
-                    route: routeResources,
-                    from: metadata,
-                    toolName: "autoSelectReadFile"
-                )
-            }
-            let ctx = resolvedContext.snapshot
-            let addResult = await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.AutoSelect.structuralAddTotal) {
-                await addStoredSelectionPaths(
-                    existing: ctx.selection,
-                    paths: normalizedPaths,
-                    rawPaths: normalizedPaths,
-                    mode: "full",
-                    lookupRootScope: lookupRootScope
-                )
-            }
-            let sliceRemovalInputs = normalizedPaths.map {
-                WorkspaceSelectionSliceInput(path: $0, ranges: [])
-            }
-            let clearedSelection: StoredSelection = await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.AutoSelect.fullSliceClearing) {
-                if sliceRemovalInputs.isEmpty {
-                    addResult.selection
-                } else {
-                    await computeSelectionSlicesVirtual(
-                        base: addResult.selection,
-                        entries: sliceRemovalInputs,
-                        mode: .remove,
-                        lookupRootScope: lookupRootScope
-                    ).selection
-                }
-            }
-            let finalSelectionEquality = EditFlowPerf.begin(EditFlowPerf.Stage.ReadFile.AutoSelect.finalSelectionEquality)
-            let shouldPersist = clearedSelection != ctx.selection
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.ReadFile.AutoSelect.finalSelectionEquality,
-                finalSelectionEquality,
-                EditFlowPerf.Dimensions(outcome: shouldPersist ? "changed" : "unchanged")
-            )
-            guard shouldPersist else {
-                #if DEBUG || EDIT_FLOW_PERF
-                    EditFlowPerf.measure(
-                        EditFlowPerf.Stage.ReadFile.AutoSelect.persistence,
-                        EditFlowPerf.Dimensions(outcome: "skipped")
-                    ) {}
-                    fullFlowOutcome = "unchanged"
-                #endif
-                return
-            }
-            resolvedContext.snapshot.selection = clearedSelection
-            let verification = await EditFlowPerf.measure(
-                EditFlowPerf.Stage.ReadFile.AutoSelect.persistence,
-                EditFlowPerf.Dimensions(outcome: "attempted")
-            ) {
-                await persistResolvedTabContextSnapshot(route: routeResources, resolvedContext, metadata: metadata, mutated: true)
-            }
-            _ = try MCPSelectionToolProvider.requireCanonicalSelection(
-                verification,
-                requested: clearedSelection,
-                tabID: resolvedContext.snapshot.tabID,
-                operation: "read_file auto-selection",
-                recovery: "Retry the read or manage_selection for the same context_id before relying on the selection."
-            )
-            #if DEBUG || EDIT_FLOW_PERF
-                fullFlowOutcome = "changed"
-            #endif
-        } catch {
-            mcpServerViewModelDebugLog("Auto full-file selection skipped due to selection apply error: \(error.localizedDescription)")
-        }
-    }
 
     func enqueueReadFileAutoSelection(
         route routeResources: MCPHostRouteResources,
@@ -956,35 +815,15 @@ extension MCPServerViewModel {
     }
 
     #if DEBUG
-        @MainActor
-        func setReadFileAutoSelectionPredecessorDrainWaiterRegisteredHandlerForTesting(
-            _ handler: (() -> Void)?
-        ) {
-            readFileAutoSelectionPredecessorDrainWaiterRegisteredHandlerStorageForTesting = handler
-        }
 
         @MainActor
         func setReadFileAutoSelectionCanonicalApplyGateForTesting(_ gate: (() async -> Void)?) {
             readFileAutoSelectionCoordinator(route: routeResources).setCanonicalApplyGateForTesting(gate)
         }
 
-        func fileSearchAutoSelectionTraceForTesting() -> DebugFileSearchAutoSelectionTrace? {
-            debugFileSearchAutoSelectionTrace
-        }
-
         @MainActor
         func setReadFileAutoSelectionMirrorGateForTesting(_ gate: (() async -> Void)?) {
             readFileAutoSelectionMirrorGateForTesting = gate
-        }
-
-        @MainActor
-        func setReadFileAutoSelectionPersistenceGateForTesting(_ gate: (() async -> Void)?) {
-            readFileAutoSelectionPersistenceWillResolveHandlerForTesting = gate
-        }
-
-        @MainActor
-        func setReadFileAutoSelectionFinalRevalidationHandlerForTesting(_ handler: (() async -> Void)?) {
-            readFileAutoSelectionFinalRevalidationHandlerForTesting = handler
         }
 
         struct DebugReadFileAutoSelectionTarget: @unchecked Sendable {
@@ -1087,18 +926,6 @@ extension MCPServerViewModel {
         }
 
         @MainActor
-        func debugInstallReadFileAutoSelectionForcedAuthoritativeProbe(
-            probeID: UUID,
-            for target: DebugReadFileAutoSelectionTarget
-        ) -> Bool {
-            debugBeginReadFileAutoSelectionProbe(
-                probeID: probeID,
-                forceAuthoritative: true,
-                for: target
-            ) != nil
-        }
-
-        @MainActor
         func debugReleaseReadFileAutoSelectionForcedAuthoritativeProbe(
             probeID: UUID,
             for target: DebugReadFileAutoSelectionTarget
@@ -1112,25 +939,6 @@ extension MCPServerViewModel {
             } else {
                 readFileAutoSelectionForcedAuthoritativeProbeIDsByContext[target.contextKey] = probeIDs
             }
-        }
-
-        @MainActor
-        func debugReadFileAutoSelectionForcedAuthoritativeProbeCount(
-            for target: DebugReadFileAutoSelectionTarget
-        ) -> Int {
-            readFileAutoSelectionForcedAuthoritativeProbeIDsByContext[target.contextKey]?.count ?? 0
-        }
-
-        @MainActor
-        func debugReadFileAutoSelectionForcedAuthoritativeProbeInstallCount() -> Int {
-            readFileAutoSelectionForcedAuthoritativeProbeInstallCount
-        }
-
-        @MainActor
-        func debugReadFileAutoSelectionCoverageCertificate(
-            for target: DebugReadFileAutoSelectionTarget
-        ) -> ReadFileAutoSelectionCoverageCertificate? {
-            readFileAutoSelectionCoverageCertificates[target.contextKey]
         }
 
         @MainActor

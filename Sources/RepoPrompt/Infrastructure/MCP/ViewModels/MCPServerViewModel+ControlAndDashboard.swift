@@ -331,33 +331,6 @@ extension MCPServerViewModel {
         }
 
         @MainActor
-        func test_beginAgentRunWaitScope(
-            metadata: RequestMetadata,
-            sessionIDs: Set<UUID>,
-            timeoutSeconds: TimeInterval
-        ) async -> AgentRunWaitScopeRegistration? {
-            await beginAgentRunWaitScope(
-                route: routeResources,
-                metadata: metadata,
-                sessionIDs: sessionIDs,
-                timeoutSeconds: timeoutSeconds
-            )
-        }
-
-        @MainActor
-        func test_endAgentRunWaitScope(
-            _ token: UUID,
-            completion: AgentRunWaitScopeCompletion
-        ) {
-            endAgentRunWaitScope(token, completion: completion)
-        }
-
-        @MainActor
-        func test_agentRunWaitScopeCount(parentRunID: UUID) -> Int {
-            toolExecutionRuntime.waitScopeCount(parentRunID: parentRunID)
-        }
-
-        @MainActor
         @discardableResult
         func test_setActiveToolSlot(
             toolName: String,
@@ -370,11 +343,6 @@ extension MCPServerViewModel {
             setActiveToolName(toolName)
             cancelCurrentTool = cancel
             return token
-        }
-
-        @MainActor
-        func test_activeToolConnectionID() -> UUID? {
-            activeToolConnectionID
         }
 
         @MainActor
@@ -618,13 +586,6 @@ extension MCPServerViewModel {
         await routeResources.unregisterCatalog(handle)
     }
 
-    @MainActor
-    private func handleLicenseStatusChanged() {
-        // RepoPrompt CE has no license gating; MCP tools remain available.
-    }
-
-    @MainActor
-    private func promptForLicenseActivation() {}
     /// Hard kill (Settings > Force Stop)
     func shutdownListener() async {
         await service.fullShutdown()
@@ -749,12 +710,6 @@ extension MCPServerViewModel {
         }
     }
 
-    /// Forcefully disconnect a specific connection (legacy - calls terminateConnection)
-    @MainActor
-    func bootConnection(_ id: UUID) {
-        terminateConnection(id, reason: .userBootFromDashboard)
-    }
-
     /// Terminates a connection with explicit kill semantics.
     /// CLI will exit without retrying.
     @MainActor
@@ -797,20 +752,6 @@ extension MCPServerViewModel {
     // MARK: TOOL capability
 
     // =====================================================================
-
-    enum ContextBuilderTabPlan: Equatable {
-        case explicitTab(UUID)
-        case invokingTabContextOrFallback
-    }
-
-    static func planContextBuilderTab(
-        explicitTabID: UUID?
-    ) -> ContextBuilderTabPlan {
-        if let explicitTabID {
-            return .explicitTab(explicitTabID)
-        }
-        return .invokingTabContextOrFallback
-    }
 
     static func resolveExplicitTabIDForAgentMode(
         rawTabID: String?,

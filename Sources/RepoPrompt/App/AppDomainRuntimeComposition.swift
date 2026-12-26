@@ -327,19 +327,6 @@ final class AppGlobalMCPServiceComposition {
         case registering
         case registered
         case failed(String)
-
-        var diagnosticDescription: String {
-            switch self {
-            case .idle:
-                "idle"
-            case .registering:
-                "registering"
-            case .registered:
-                "registered"
-            case let .failed(error):
-                "failed(\(error))"
-            }
-        }
     }
 
     /// Single process listener shared by explicit app startup and independent provider hosts.
@@ -433,10 +420,6 @@ final class AppGlobalMCPServiceComposition {
             }
         }
     #endif
-
-    func registrationStatus() -> RegistrationStatus {
-        status
-    }
 
     func ensureRegistered() async throws {
         #if DEBUG

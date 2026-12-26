@@ -191,17 +191,6 @@ package extension FontScalePreset {
         return NSFont.systemFont(ofSize: size, weight: weight)
     }
 
-    /// Generic monospaced AppKit font helper for code-like text.
-    func monospacedNSFont(
-        sizeAtNormal: CGFloat,
-        weight: NSFont.Weight = .regular
-    ) -> NSFont {
-        #if DEBUG
-            FontScalePerfDiagnosticsHook.recordHelper("monospacedNSFont", preset: self)
-        #endif
-        return NSFont.monospacedSystemFont(ofSize: scaledMetric(sizeAtNormal), weight: weight)
-    }
-
     /// Returns the *cached* preset (automatically refreshed by Settings).
     static var current: FontScalePreset {
         #if DEBUG
@@ -228,32 +217,6 @@ package extension FontScalePreset {
             FontScalePerfDiagnosticsHook.recordHelper("cachedRowHeight", preset: _cachedCurrent)
         #endif
         return _cachedCurrent.rowHeight
-    }
-
-    /// True when the cached preset is still the default `.normal`.
-    static var isDefaultPreset: Bool {
-        _cachedCurrent == .normal
-    }
-
-    /// Refreshes the cached preset from the JSON-backed global settings store.
-    @MainActor
-    static func refreshCachedPreset() {
-        #if DEBUG
-            let previous = _cachedCurrent
-        #endif
-        let stored = GlobalSettingsStore.shared.fontScaleBodySize()
-        _cachedCurrent = FontScalePreset(rawValue: stored) ?? .normal
-        #if DEBUG
-            FontScalePerfDiagnosticsHook.event(
-                "fontScale.cache.refresh",
-                fields: [
-                    "previous": String(describing: previous),
-                    "new": String(describing: _cachedCurrent),
-                    "changed": String(previous != _cachedCurrent),
-                    "raw": String(stored)
-                ]
-            )
-        #endif
     }
 
     /// Updates the cached preset directly when the live manager already resolved

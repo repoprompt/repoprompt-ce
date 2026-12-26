@@ -1403,20 +1403,6 @@ extension AgentModeViewModel {
         }
     }
 
-    #if DEBUG
-        static func test_mcpActiveInstructionDeliverySignalTiming(
-            selectedAgent: AgentProviderKind,
-            hasNativeSteeringRoute: Bool
-        ) -> MCPActiveInstructionDeliverySignalTiming {
-            if hasNativeSteeringRoute {
-                return .afterProviderSend
-            }
-            return selectedAgent == .codexExec
-                ? .afterProviderSend
-                : .afterOptimisticSubmit
-        }
-    #endif
-
     static let attachmentPathNoteHeader = AgentSessionProviderInputRuntime.attachmentPathNoteHeader
 
     @MainActor
@@ -1634,10 +1620,5 @@ extension AgentModeViewModel {
             sourceTitle: normalizedSessionTitle(workspaceManager?.composeTabName(with: session.tabID)),
             environment: managedInputEnvironment(), command: command
         )
-    }
-
-    @MainActor
-    func stageClaudeResumeRecoveryHandoffIfNeeded(for session: TabSession) async -> Bool {
-        await prepareResumeRecoveryHandoff(for: session).permitsFreshSession
     }
 }

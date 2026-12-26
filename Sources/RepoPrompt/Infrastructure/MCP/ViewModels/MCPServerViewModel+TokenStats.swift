@@ -40,60 +40,6 @@ extension MCPServerViewModel {
     ) -> ToolResultDTOs.TokenStats {
         ToolResultDTOs.TokenStats.from(breakdown: breakdown, files: filesTokens, content: filesContentTokens, codemaps: codemapsTokens)
     }
-
-    /// Computes workspace token stats (total breakdown including prompt, file tree, meta, git, etc.)
-    /// This is the shared helper used by both `workspace_context` and `manage_selection`
-    /// to ensure consistent token reporting.
-    ///
-    /// For virtual contexts (bound tabs), we compute totals from components since
-    /// TokenCalcService reflects the active tab, not necessarily the bound tab.
-    ///
-    /// - Parameters:
-    ///   - filesTokens: Token count from the current selection (tab-scoped, combined full+slices+codemaps)
-    ///   - filesContentTokens: Token count from full files and slices only (excludes codemaps)
-    ///   - codemapsTokens: Token count from codemaps only
-    ///   - promptTokensOverride: Override for prompt tokens (for virtual contexts)
-    ///   - fileTreeTokensOverride: Override for file tree tokens when freshly computed
-    ///   - metaTokensOverride: Override for stored prompts tokens (for virtual contexts)
-    ///   - gitTokensOverride: Override for git tokens (for virtual contexts)
-    ///   - otherTokensOverride: Override for other tokens (XML formatting + MCP metadata)
-    /// - Returns: Complete workspace token breakdown
-    @MainActor
-    func computeWorkspaceTokenStats(
-        filesTokens: Int,
-        filesContentTokens: Int? = nil,
-        codemapsTokens: Int? = nil,
-        promptTokensOverride: Int? = nil,
-        fileTreeTokensOverride: Int? = nil,
-        metaTokensOverride: Int? = nil,
-        gitTokensOverride: Int? = nil,
-        otherTokensOverride: Int? = nil
-    ) -> ToolResultDTOs.TokenStats {
-        // Get baseline from TokenCalcService (reflects active tab)
-        let breakdown = promptVM.tokenCountingViewModel.latestTokenBreakdown()
-
-        // Use overrides if provided (for virtual contexts), otherwise use breakdown
-        let promptTokens = promptTokensOverride ?? breakdown.prompt
-        let treeTokens = fileTreeTokensOverride ?? breakdown.fileTree
-        let metaTokens = metaTokensOverride ?? breakdown.meta
-        let gitTokens = gitTokensOverride ?? breakdown.git
-        // Note: Don't default to breakdown.other as it includes codemaps which are already in filesTokens
-        let otherTokens = otherTokensOverride ?? 0
-
-        return Self.makeTokenStats(
-            filesTokens: filesTokens,
-            filesContentTokens: filesContentTokens,
-            codemapsTokens: codemapsTokens,
-            breakdown: .init(
-                prompt: promptTokens,
-                duplicatePrompt: 0,
-                instructions: metaTokens,
-                fileTree: treeTokens,
-                gitDiff: gitTokens,
-                metadata: otherTokens
-            )
-        )
-    }
 }
 
 extension MCPServerViewModel {
@@ -446,14 +392,8 @@ extension MCPServerViewModel {
         }
         let generation = UUID()
         mcpVirtualTokenRefreshGenerationByTabID[context.tabID, default: [:]][signature] = generation
-        #if DEBUG
-            mcpVirtualTokenRefreshStartCount += 1
-        #endif
         mcpVirtualTokenRefreshTasksByTabID[context.tabID, default: [:]][signature] = Task { @MainActor [weak self] in
             guard let self else { return }
-            #if DEBUG
-                await debugBeforeVirtualTokenRefreshForTesting?()
-            #endif
             let evaluation = await evaluateVirtualPromptEntries(
                 for: effectiveSelection,
                 codeMapUsage: collections.codeMapUsage,

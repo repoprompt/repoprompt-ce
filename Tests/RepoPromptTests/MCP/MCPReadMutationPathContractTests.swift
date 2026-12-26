@@ -107,6 +107,13 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 preferredClientRoot: logicalRoot
             )
         ])
+        let origin = logicalRootURL.appendingPathComponent("Source.swift").path
+        var selected = [origin]
+        let creation = WorkspaceFileEditHost.CreationSelection(selected, lookup: lookupContext)
+        selected.removeAll()
+        XCTAssertEqual(creation.physicalPaths(for: "Bare.swift"), [physicalRootURL.appendingPathComponent("Source.swift").path])
+        XCTAssertTrue(creation.physicalPaths(for: origin).isEmpty)
+
         let displayAlias = ClientPathFormatter.nonAbsoluteRootAlias(
             root: logicalRoot,
             visibleRoots: namespace.clientRoots
@@ -130,8 +137,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             store: store,
             target: .create(path: translatedAbsolutePath),
             lookupRootScope: .visibleWorkspace,
-            createPathResolutionPolicy: .canonicalAliasFirst,
-            selectCreatedFiles: false
+            createPathResolutionPolicy: .canonicalAliasFirst
         )
         let absoluteResult = try await ApplyEditsService(engine: .default, host: absoluteHost).run(
             ApplyEditsRequest(
@@ -153,8 +159,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             store: store,
             target: .create(path: "Created.swift"),
             lookupRootScope: .visibleWorkspace,
-            createPathResolutionPolicy: .canonicalAliasFirst,
-            selectCreatedFiles: false
+            createPathResolutionPolicy: .canonicalAliasFirst
         )
         let result = try await ApplyEditsService(engine: .default, host: host).run(
             ApplyEditsRequest(
@@ -208,8 +213,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             store: store,
             target: .create(path: translatedOutsidePath),
             lookupRootScope: .visibleWorkspace,
-            createPathResolutionPolicy: .canonicalAliasFirst,
-            selectCreatedFiles: false
+            createPathResolutionPolicy: .canonicalAliasFirst
         )
         do {
             _ = try await ApplyEditsService(engine: .default, host: host).run(
@@ -700,8 +704,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 }
                 let host = WorkspaceFileEditHost(
                     store: fixture.store,
-                    target: .existing(match.file),
-                    selectCreatedFiles: false
+                    target: .existing(match.file)
                 )
                 let result = try await ApplyEditsService(engine: .default, host: host).run(
                     ApplyEditsRequest(
@@ -2489,8 +2492,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 store: store,
                 target: .existing(applyMatch.file),
                 lookupRootScope: .visibleWorkspace,
-                createPathResolutionPolicy: .canonicalAliasFirst,
-                selectCreatedFiles: false
+                createPathResolutionPolicy: .canonicalAliasFirst
             )
             let result = try await ApplyEditsService(engine: .default, host: host).run(
                 ApplyEditsRequest(
@@ -3084,8 +3086,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             let host = WorkspaceFileEditHost(
                 store: store,
                 target: .create(path: destination.path),
-                lookupRootScope: .visibleWorkspace,
-                selectCreatedFiles: false
+                lookupRootScope: .visibleWorkspace
             )
             do {
                 try await host.writeText(
@@ -3117,8 +3118,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let host = WorkspaceFileEditHost(
             store: store,
             target: .create(path: destination.path),
-            lookupRootScope: .visibleWorkspace,
-            selectCreatedFiles: false
+            lookupRootScope: .visibleWorkspace
         )
         do {
             try await host.writeText(
@@ -3164,8 +3164,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let host = WorkspaceFileEditHost(
             store: store,
             target: .create(path: destination.path),
-            lookupRootScope: .visibleWorkspace,
-            selectCreatedFiles: false
+            lookupRootScope: .visibleWorkspace
         )
         do {
             try await host.writeText(
@@ -3476,8 +3475,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let host = WorkspaceFileEditHost(
             store: store,
             target: target,
-            lookupRootScope: .visibleWorkspace,
-            selectCreatedFiles: false
+            lookupRootScope: .visibleWorkspace
         )
         if let forcedRenameError {
             await service.setCreateFileExclusiveRenameForTesting { _, _ in

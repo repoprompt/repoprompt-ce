@@ -163,13 +163,6 @@ public struct GitWorktreeContextSummary: Sendable, Equatable, Hashable {
         return nil
     }
 
-    public var breadcrumbText: String {
-        [repositoryDisplayName, worktreeName, branchDisplayText]
-            .compactMap(\.self)
-            .filter { !$0.isEmpty }
-            .joined(separator: " / ")
-    }
-
     public var checkoutDisplayText: String {
         isMain ? "main repository checkout" : "linked worktree"
     }

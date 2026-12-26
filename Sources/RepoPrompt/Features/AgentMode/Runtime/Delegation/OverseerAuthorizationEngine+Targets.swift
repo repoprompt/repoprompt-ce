@@ -24,21 +24,6 @@ extension OverseerAuthorizationEngine {
         return DomainAgentSessionOperationAuthorizer.authorize(operation: operation, caller: caller, target: provenance).isAuthorized
     }
 
-    /// `manage_worktree` binding authority for a mutation naming `targetSessionID`: an administrative
-    /// principal, the target itself, its spawn parent, or an overseer whose exact endpoint holds a live
-    /// Manage grant over it; full access waives the ownership restriction for routed Agent callers.
-    func authorizesWorktreeBinding(
-        caller: DomainAgentSessionCallerIdentity,
-        targetSessionID: UUID,
-        spawnParentSessionID: () async -> UUID?,
-        callerHoldsManageGrant: () async -> Bool
-    ) async -> Bool {
-        if authorizesWorktreeBindingWithoutLink(caller: caller, targetSessionID: targetSessionID, spawnParentSessionID: nil) { return true }
-        guard case let .agentSession(callerSessionID) = caller else { return false }
-        if await spawnParentSessionID() == callerSessionID { return true }
-        return await callerHoldsManageGrant()
-    }
-
     /// Synchronous commit fence for authority independent of a link. Provenance is immutable;
     /// full access is deliberately read live, even if it short-circuited entry admission.
     func authorizesWorktreeBindingWithoutLink(

@@ -36,18 +36,6 @@ package struct FileChange: Identifiable, Equatable, Codable {
         try container.encode(diffChunk.lines.map(\.rawContent), forKey: .chunk)
     }
 
-    /// New function to print all lines in the file change
-    package func printAllLines() {
-        print("File Change ID: \(id)")
-        print("Description: \(description)")
-        print("Start Line: \(startLine)")
-        print("Diff Chunk:")
-        for (index, line) in diffChunk.lines.enumerated() {
-            print("  Line \(index + 1): \(line.rawContent)")
-        }
-        print("") // Empty line for better readability
-    }
-
     /// A stable, human-readable identity built from the change's content.
     ///
     /// *Important*: use the immutable `diffChunk.startLine` rather than the

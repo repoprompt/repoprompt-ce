@@ -474,29 +474,6 @@ package enum AgentTranscriptSummaryTextFormatter {
         )
     }
 
-    package static func groupedHistorySystemText(summary: AgentTranscriptGroupedHistorySummary) -> String {
-        var parts: [String] = []
-        parts.append(summaryTitle(for: summary.toolSummary, fallbackCount: summary.hiddenToolCardCount))
-        if summary.hiddenToolCardCount > 0 {
-            let noun = summary.hiddenToolCardCount == 1 ? "tool call" : "tool calls"
-            parts.append("\(summary.hiddenToolCardCount) hidden \(noun)")
-        }
-        let subtitle = groupedSummarySubtitle(summary: summary)
-        if !subtitle.isEmpty {
-            parts.append(subtitle)
-        }
-        if let narration = summary.toolSummary?.shortNarration?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !narration.isEmpty
-        {
-            parts.append(narration)
-        }
-        let chipSummary = toolChipSummaryText(summary: summary.toolSummary)
-        if !chipSummary.isEmpty {
-            parts.append(chipSummary)
-        }
-        return parts.joined(separator: " • ")
-    }
-
     /// Handoff-optimized version: title + narration + tool names only (no counts, no folder paths).
     package static func groupedHistoryHandoffText(summary: AgentTranscriptGroupedHistorySummary) -> String {
         var parts: [String] = []
@@ -545,19 +522,6 @@ package enum AgentTranscriptSummaryTextFormatter {
     private static func handoffToolChipText(summary: AgentTranscriptClusterSummary?) -> String {
         guard let summary else { return "" }
         let tokens = toolNameTokens(summary)
-        return tokens.joined(separator: ", ")
-    }
-
-    private static func toolChipSummaryText(summary: AgentTranscriptClusterSummary?) -> String {
-        guard let summary else { return "" }
-        var tokens = toolNameTokens(summary)
-        for path in summary.keyPaths.prefix(3) {
-            let fileName = URL(fileURLWithPath: path).lastPathComponent
-            tokens.append(fileName.isEmpty ? path : fileName)
-        }
-        if tokens.count < summary.toolNames.count {
-            tokens.append("+\(summary.toolNames.count - tokens.count)")
-        }
         return tokens.joined(separator: ", ")
     }
 

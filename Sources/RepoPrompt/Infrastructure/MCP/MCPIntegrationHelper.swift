@@ -32,10 +32,6 @@ enum MCPIntegrationHelper {
         ClaudeCodeIntegrationConfiguration.processEnvironmentOverrides
     }
 
-    static var claudeMCPAddEnvironmentFlagArguments: [String] {
-        ClaudeCodeIntegrationConfiguration.mcpAddEnvironmentFlagArguments
-    }
-
     static let repoPromptMCPServerName = RepoPromptToolNameResolver.repoPromptMCPServerName
 
     /// Reserved, app-provisioned Computer Use companion MCP server name.
@@ -68,12 +64,6 @@ enum MCPIntegrationHelper {
             for: context,
             allowNativeBashTool: allowNativeBashTool
         )
-    }
-
-    /// Codex config overrides for headless agent runs.
-    /// Returns array of "-c" flag arguments.
-    static func codexConfigOverrides(for context: CLIToolContext) -> [String] {
-        CodexIntegrationConfiguration.configOverrides(for: context)
     }
 
     typealias RepoPromptPermissionAutoApprovalMatch = RepoPromptPermissionAutoApproval.Match
@@ -197,10 +187,6 @@ enum MCPIntegrationHelper {
         RepoPromptPermissionAutoApproval.repoPromptPermissionServerIdentifier(in: requestPayload)
     }
 
-    static func repoPromptPermissionContainsServerPrefixedToolName(in requestPayload: [String: Any]) -> Bool {
-        RepoPromptPermissionAutoApproval.repoPromptPermissionContainsServerPrefixedToolName(in: requestPayload)
-    }
-
     // MARK: – Installers -------------------------------------------------------
 
     /// Opens a Cursor deeplink that installs the MCP server config.
@@ -264,10 +250,6 @@ enum MCPIntegrationHelper {
         CodexIntegrationConfiguration.mcpServerEntries()
     }
 
-    static func codexMCPServerNames() -> [String] {
-        CodexIntegrationConfiguration.mcpServerNames()
-    }
-
     /// Installs the RepoPrompt MCP server into RepoPrompt's isolated Codex config.
     ///
     /// Invoked from the UI when users opt-in to the integration. Ensures our MCP server exists and is
@@ -307,14 +289,6 @@ enum MCPIntegrationHelper {
         CodexIntegrationConfiguration.ensureServerForDiscovery(launchSnapshot: launchSnapshot)
     }
 
-    static func codexConfigContainsRepoPrompt() -> Bool {
-        CodexIntegrationConfiguration.configContainsRepoPrompt()
-    }
-
-    static func removeCodexInstallEntry() {
-        CodexIntegrationConfiguration.removeInstallEntry()
-    }
-
     /// Ensures existing Codex CLI configs include the RepoPrompt V5 MCP policy:
     /// the preserved 10,000-active-second server timeout and enabled parallel tool calls.
     /// Codex has no per-tool timeout exemption, so the long timeout protects synchronous
@@ -336,11 +310,6 @@ enum MCPIntegrationHelper {
     }
 
     // MARK: – OpenCode CLI --------------------------------------------------------
-
-    /// Checks if the OpenCode config contains a RepoPrompt MCP server entry.
-    static func openCodeConfigContainsRepoPrompt() -> Bool {
-        OpenCodeIntegrationConfiguration.configContainsRepoPrompt()
-    }
 
     /// Installs the RepoPrompt MCP server into OpenCode CLI (`~/.config/opencode/opencode.json`).
     ///
@@ -382,14 +351,6 @@ enum MCPIntegrationHelper {
         }
     }
 
-    /// Returns the skill directory URLs for all skills in a parent directory.
-    private static func skillDirectoryURLs(in parentDir: URL, suffix: String) -> [URL] {
-        skillNames.map { name in
-            parentDir
-                .appendingPathComponent("\(name)\(suffix)", isDirectory: true)
-        }
-    }
-
     /// Returns legacy flat file URLs (for migration detection).
     private static func legacyFlatFileURLs(in directory: URL, suffix: String) -> [URL] {
         skillNames.map { name in
@@ -425,9 +386,6 @@ enum MCPIntegrationHelper {
         let version: Int?
         let variant: String? // "mcp" or "cli"
     }
-
-    /// Legacy alias for backwards compatibility
-    private typealias RepoPromptCommandMetadata = RepoPromptSkillMetadata
 
     /// Reads RepoPrompt metadata from a skill file's YAML frontmatter.
     /// Returns nil if the file doesn't exist or isn't a RepoPrompt-managed file.
@@ -1000,28 +958,6 @@ enum MCPIntegrationHelper {
 
     // MARK: - Agents Skills Installation Detection
 
-    /// Checks if global agents skills are installed.
-    /// Only returns true if at least one RepoPrompt-managed skill file exists.
-    /// - Parameter useCLIVariant: If true, checks for CLI variant skills.
-    /// - Returns: True if any managed skill files exist.
-    static func agentsSkillsInstalled(useCLIVariant: Bool) -> Bool {
-        let suffix = useCLIVariant ? "-cli" : ""
-        let skillsDir = agentsSkillsDirectoryURL()
-        return anyManagedSkillFilesExist(in: skillsDir, suffix: suffix)
-    }
-
-    /// Checks if per-project agents skills are installed.
-    /// Only returns true if at least one RepoPrompt-managed skill file exists.
-    /// - Parameters:
-    ///   - workspacePath: Path to the workspace/project folder.
-    ///   - useCLIVariant: If true, checks for CLI variant skills.
-    /// - Returns: True if any managed skill files exist.
-    static func agentsSkillsInstalled(workspacePath: String, useCLIVariant: Bool) -> Bool {
-        let suffix = useCLIVariant ? "-cli" : ""
-        let skillsDir = agentsSkillsDirectoryURL(workspacePath: workspacePath)
-        return anyManagedSkillFilesExist(in: skillsDir, suffix: suffix)
-    }
-
     // MARK: - Agents Skills Installation
 
     /// Shared implementation for installing skills to a directory using folder/SKILL.md structure.
@@ -1351,16 +1287,6 @@ enum MCPIntegrationHelper {
         CLIPathInstaller.cliCommandName
     }
 
-    /// The directory where the CLI will be installed.
-    static var cliInstallDirectory: String {
-        CLIPathInstaller.installDirectory
-    }
-
-    /// The full path where the CLI will be installed.
-    static var cliInstallPath: String {
-        CLIPathInstaller.installPath
-    }
-
     // MARK: - claude-rp Wrapper Installation ----------------------------------------
 
     /// Installs the claude-rp wrapper to /usr/local/bin.
@@ -1382,12 +1308,6 @@ enum MCPIntegrationHelper {
     @MainActor
     static func claudeRPInstallStatus() -> CLIPathInstaller.ClaudeRPInstallationStatus {
         CLIPathInstaller.checkClaudeRPStatus()
-    }
-
-    /// Human-readable description of the claude-rp wrapper status.
-    @MainActor
-    static func claudeRPStatusDescription() -> String {
-        CLIPathInstaller.claudeRPStatusDescription()
     }
 
     /// The claude-rp command name that will be installed (claude-rpce or claude-rpce-debug).

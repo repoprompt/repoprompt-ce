@@ -593,10 +593,6 @@ struct OrderedSearchBatchWindow {
         self.maxEnqueueLead = maxEnqueueLead
     }
 
-    var enqueueLead: Int {
-        nextBatchToEnqueue - nextBatchToDrain
-    }
-
     mutating func takeNextBatchToEnqueue() -> Int? {
         guard nextBatchToEnqueue < batchCount,
               nextBatchToEnqueue < nextBatchToDrain + maxEnqueueLead
@@ -1283,32 +1279,6 @@ package actor FileSearchActor {
 
         // Literal substring match (case insensitive)
         return path.lowercased().contains(pattern.lowercased())
-    }
-
-    private func searchContent(
-        pattern: String,
-        isRegex: Bool,
-        wasAutoCorrected: inout Bool?,
-        caseInsensitive: Bool,
-        wholeWord: Bool,
-        fuzzySpaceMatching: Bool,
-        contextLines: Int,
-        maxResults: Int,
-        in files: [SearchFileDescriptor]
-    ) async throws -> [SearchMatch] {
-        let result = try await searchContentWithErrors(
-            pattern: pattern,
-            isRegex: isRegex,
-            wasAutoCorrected: &wasAutoCorrected,
-            caseInsensitive: caseInsensitive,
-            wholeWord: wholeWord,
-            fuzzySpaceMatching: fuzzySpaceMatching,
-            contextLines: contextLines,
-            countOnly: false,
-            maxResults: maxResults,
-            in: files
-        )
-        return result.matches
     }
 
     private func searchContentWithErrors(

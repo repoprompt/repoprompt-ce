@@ -173,9 +173,6 @@ extension AgentModeViewModel {
             await handleStreamResult(result, session: session, runID: runID, runAttemptID: runAttemptID)
         }
 
-        static func test_claudeReasoningStatusPreview(from rawBuffer: String) -> String? {
-            AgentSessionStreamRuntime.claudeReasoningStatusPreview(from: rawBuffer)
-        }
     #endif
 
     private func handleStreamResult(_ result: AIStreamResult, session: TabSession, runID: UUID, runAttemptID: UUID) async {
@@ -656,10 +653,6 @@ extension AgentModeViewModel {
 
     // MARK: - Wait for Instruction (MCP Tool Support)
 
-    static func shouldHideAgentToolFromTranscript(_ name: String?) -> Bool {
-        AgentTranscriptIO.shouldHideToolFromTranscript(name)
-    }
-
     /// Wait for the user to provide the next instruction (called by MCP tools)
     func waitForNextUserInstruction(
         tabID: UUID,
@@ -777,44 +770,6 @@ extension AgentModeViewModel {
     }
 
     // MARK: - Ask User Question (MCP Tool Support)
-
-    /// Legacy single-question adapter retained until the public MCP ask_user schema migrates.
-    func askUserQuestion(
-        tabID: UUID,
-        question: String,
-        options: [String]? = nil,
-        context: String? = nil,
-        multiSelect: Bool = false,
-        timeoutSeconds: TimeInterval = ContextBuilderDefaults.questionTimeoutSeconds
-    ) async throws -> UserQuestionResponse {
-        let questionID = "response"
-        let interaction = AgentAskUserInteraction(
-            title: "Question",
-            context: context,
-            timeoutSeconds: timeoutSeconds,
-            questions: [
-                AgentAskUserQuestion(
-                    id: questionID,
-                    question: question,
-                    options: (options ?? []).map { AgentAskUserOption(label: $0) },
-                    allowsMultiple: multiSelect,
-                    allowsCustom: true
-                )
-            ]
-        )
-        let response = try await askUser(tabID: tabID, interaction: interaction)
-        if response.timedOut {
-            return .timeout(elapsedSeconds: response.elapsedSeconds)
-        }
-        if response.skipped {
-            return .skipped(elapsedSeconds: response.elapsedSeconds)
-        }
-        let answer = response.answersByQuestionID[questionID]
-        if answer?.skipped == true {
-            return .skipped(elapsedSeconds: response.elapsedSeconds)
-        }
-        return .answered(answer?.answers.joined(separator: "\n") ?? "", elapsedSeconds: response.elapsedSeconds)
-    }
 
     func canPresentAskUserInteraction(tabID: UUID) -> Bool {
         guard let session = sessions[tabID], let sessionID = session.activeAgentSessionID,
@@ -945,24 +900,6 @@ extension AgentModeViewModel {
         )
     }
 
-    private func buildInitialThreadContextBlock(tabID: UUID) async -> String? {
-        let context = await initialThreadContext(tabID: tabID, session: sessions[tabID])
-        let block = AgentSessionProviderInputRuntime.composeInitialThreadMessage(
-            initialMessage: "",
-            fileTree: context.fileTree,
-            promptText: context.promptText
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !block.isEmpty else { return nil }
-        return block
-    }
-
-    private func initialThreadContext(tabID: UUID, session: TabSession?) async -> (fileTree: String, promptText: String?) {
-        guard let input = captureInitialThreadInput(tabID: tabID, workspace: providerWorkspaceSource(tabID: tabID, session: session)) else {
-            return ("", nil)
-        }
-        return await providerInputRuntime.initialThreadContext(input)
-    }
-
     /// Capture presentation-owned prompt/selection values only; no provider input work or session mutation.
     func captureInitialThreadInput(
         tabID: UUID, workspace: AgentSessionProviderInputRuntime.WorkspaceSource?
@@ -976,17 +913,6 @@ extension AgentModeViewModel {
         let promptText = isActiveTab ? promptManager.promptText : tabState?.promptText
         let selection = tabState?.selection ?? StoredSelection()
         return .init(workspace: workspace, selection: selection, promptText: promptText)
-    }
-
-    nonisolated static func composeClaudeResumeRecoveryHandoffPayload(
-        sourceTabName: String, sourceAgentName: String, transcriptXML: String,
-        initialThreadContextBlock: String?, deliveryID: String
-    ) -> String {
-        AgentSessionHandoffRuntime.composeResumeRecoveryPayload(
-            sourceTabName: sourceTabName, sourceAgentName: sourceAgentName,
-            transcriptXML: transcriptXML, initialThreadContextBlock: initialThreadContextBlock,
-            deliveryID: deliveryID
-        )
     }
 
     nonisolated static func composeSessionHandoffPayload(
@@ -1038,11 +964,6 @@ extension AgentModeViewModel {
 
     func runState(for tabID: UUID) -> AgentSessionRunState {
         sessions[tabID]?.runState ?? .idle
-    }
-
-    func isTabWaiting(_ tabID: UUID) -> Bool {
-        guard let session = sessions[tabID] else { return false }
-        return session.runState == .waitingForUser || session.runState == .waitingForQuestion || session.runState == .waitingForApproval
     }
 
     /// Get pending structured ask_user interaction for a tab (for UI)

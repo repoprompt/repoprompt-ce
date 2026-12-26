@@ -526,23 +526,6 @@ public class AIQueriesService {
         return try await withTimeout(seconds: 30) { try await provider.testAPIKey() }
     }
 
-    func testModelCompletion(model: AIModel, message: AIMessage, expectedText: String) async throws -> Bool {
-        let provider = try await createProvider(model)
-        defer {
-            Task { await provider.dispose() }
-        }
-
-        let result = try await withTimeout(seconds: 30) {
-            try await provider.completeMessage(message, model: model, maxTokens: nil)
-        }
-        return result.text.lowercased().contains(expectedText.lowercased())
-    }
-
-    func testOllamaAPI(url: URL, model: AIModel = .ollama) async throws -> Bool {
-        let provider = try await AIProviderFactory.createProvider(for: .ollama, keyManager: keyManager, ollamaURL: url) as! OpenAIProvider
-        return try await withTimeout(seconds: 30) { try await provider.testAPIKey(model: model) }
-    }
-
     func testAzureOpenAIAPI(configuration: AzureOpenAIConfiguration) async throws -> Bool {
         let provider = try await AIProviderFactory.createProvider(for: .azure, keyManager: keyManager, azureConfiguration: configuration) as! AzureOpenAIProvider
         return try await withTimeout(seconds: 30) { try await provider.testAPIKey() }
@@ -555,24 +538,6 @@ public class AIQueriesService {
             try await AIProviderFactory.createProvider(for: .gemini, keyManager: keyManager) as! GeminiProvider
         }
         return try await withTimeout(seconds: 30) { try await provider.testAPIKey() }
-    }
-
-    func testOpenRouterAPI(with apiKey: String? = nil, model: AIModel = .openrouterGpt5) async throws -> Bool {
-        let provider: OpenRouterProvider = if let apiKey {
-            try await AIProviderFactory.createProvider(for: .openRouter, key: apiKey) as! OpenRouterProvider
-        } else {
-            try await AIProviderFactory.createProvider(for: .openRouter, keyManager: keyManager) as! OpenRouterProvider
-        }
-
-        do {
-            return try await withTimeout(seconds: 30) {
-                try await provider.testAPIKey(model: model)
-            }
-        } catch is TimeoutError {
-            throw NSError(domain: "OpenRouterError", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: "Request timed out after 30 seconds. The model may be invalid or unavailable."
-            ])
-        }
     }
 
     /// NEW: testDeepSeekAPI
@@ -662,69 +627,4 @@ public class AIQueriesService {
     }
 
     struct TimeoutError: Error {}
-
-    func testCustomProviderAPI(url: String, apiKey: String, model: String, httpCredentialConsentEndpoint: String? = nil) async throws -> Bool {
-        try await OpenAIProvider.testCustomProviderAPI(
-            url: url,
-            apiKey: apiKey,
-            model: model,
-            timeout: 30.0,
-            httpCredentialConsentEndpoint: httpCredentialConsentEndpoint
-        )
-    }
-}
-
-extension OpenAIProvider {
-    /// Quickly validates a custom OpenAI-compatible endpoint by making
-    /// a tiny completion request and ensuring \"hello\" is returned.
-    ///
-    /// - Parameters:
-    ///   - url:  Full base URL **including** or **excluding** the `/vN` suffix.
-    ///   - apiKey: The bearer/API key to use. Pass an empty string for key-less endpoints.
-    ///   - model: The model identifier to validate, e.g. \"gpt-4o\".
-    ///   - timeout: Optional timeout (seconds) – defaults to 8 s.
-    /// - Returns: `true` on success, otherwise an error is thrown.
-    static func testCustomProviderAPI(
-        url: String,
-        apiKey: String,
-        model: String,
-        timeout: TimeInterval = 8.0,
-        httpCredentialConsentEndpoint: String? = nil
-    ) async throws -> Bool {
-        // ── 1. Normalize and split base + version ────────────────────────────────
-        let split = OpenAIURLHelper.splitBaseURLAndVersion(url)
-        guard let baseURL = split.base else {
-            throw AIProviderError.missingURL
-        }
-
-        // ── 2. Spin-up a throw-away provider with optional overrideVersion ───
-        let provider = OpenAIProvider(
-            host: OpenAIProviderAppHost(),
-            apiKey: apiKey,
-            baseURL: baseURL,
-            configuredMaxTokens: 16, // keep the test cheap
-            overrideVersion: split.version,
-            httpCredentialConsentEndpoint: httpCredentialConsentEndpoint
-        )
-
-        // ── 3. Perform a tiny completion call ───────────────────────────────
-        let testMessage = AIMessage(
-            systemPrompt: "You are a helpful assistant.",
-            userMessage: "Say hello"
-        )
-
-        let modelEnum: AIModel = .openaiCustom(name: model)
-
-        do {
-            let result = try await provider.completeMessage(
-                testMessage,
-                model: modelEnum,
-                maxTokens: 10
-            )
-            return result.text.lowercased().contains("hello")
-        } catch {
-            // Bubble-up a consistent provider error
-            throw AIProviderError.apiError(source: error)
-        }
-    }
 }

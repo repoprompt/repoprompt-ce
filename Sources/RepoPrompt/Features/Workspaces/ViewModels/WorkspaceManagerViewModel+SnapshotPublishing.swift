@@ -335,31 +335,6 @@ extension WorkspaceManagerViewModel {
         )
     }
 
-    func hasAnyWorkspaceMatch(matchingWorkingDirs dirs: [String]) -> Bool {
-        Self.hasAnyWorkspaceMatch(matchingWorkingDirs: dirs, workspaces: workspaces)
-    }
-
-    nonisolated static func test_bindingCandidates(
-        matchingWorkingDirs dirs: [String],
-        workspaces: [WorkspaceModel],
-        activeWorkspaceID: UUID?,
-        includeHidden: Bool = false
-    ) -> [ComposeTabBindingCandidate] {
-        bindingCandidates(
-            matchingWorkingDirs: dirs,
-            workspaces: workspaces,
-            activeWorkspaceID: activeWorkspaceID,
-            includeHidden: includeHidden
-        )
-    }
-
-    nonisolated static func test_hasAnyWorkspaceMatch(
-        matchingWorkingDirs dirs: [String],
-        workspaces: [WorkspaceModel]
-    ) -> Bool {
-        hasAnyWorkspaceMatch(matchingWorkingDirs: dirs, workspaces: workspaces)
-    }
-
     nonisolated static func normalizedExactWorkspaceDirectorySet(_ paths: [String]) -> [String] {
         WorkspaceRootSetKey(paths: paths).normalizedPaths
     }
@@ -410,30 +385,6 @@ extension WorkspaceManagerViewModel {
         })
     }
 
-    nonisolated static func test_exactWorkspaceMatches(
-        forWorkingDirs workingDirs: [String],
-        workspaces: [WorkspaceModel],
-        includeHidden: Bool = true
-    ) -> [WorkspaceModel] {
-        exactWorkspaceMatches(
-            forNormalizedWorkingDirs: workingDirs,
-            workspaces: workspaces,
-            includeHidden: includeHidden
-        )
-    }
-
-    nonisolated static func test_supersetWorkspaceMatches(
-        forWorkingDirs workingDirs: [String],
-        workspaces: [WorkspaceModel],
-        includeHidden: Bool = true
-    ) -> [WorkspaceModel] {
-        supersetWorkspaceMatches(
-            forNormalizedWorkingDirs: workingDirs,
-            workspaces: workspaces,
-            includeHidden: includeHidden
-        )
-    }
-
     private nonisolated static func bindingCandidates(
         matchingWorkingDirs dirs: [String],
         workspaces: [WorkspaceModel],
@@ -461,17 +412,6 @@ extension WorkspaceManagerViewModel {
                 repoPaths: workspace.repoPaths
             )
         ]
-    }
-
-    private nonisolated static func hasAnyWorkspaceMatch(
-        matchingWorkingDirs dirs: [String],
-        workspaces: [WorkspaceModel]
-    ) -> Bool {
-        let normalizedDirs = normalizedBindingDirs(dirs)
-        guard !normalizedDirs.isEmpty else { return false }
-        return workspaces.contains { workspace in
-            workspaceMatchesWorkingDirs(workspace, normalizedDirs: normalizedDirs)
-        }
     }
 
     private nonisolated static func normalizedBindingDirs(_ dirs: [String]) -> [String] {
@@ -504,20 +444,6 @@ extension WorkspaceManagerViewModel {
         }
         let normalizedParent = parent.hasSuffix("/") ? parent : parent + "/"
         return child.hasPrefix(normalizedParent)
-    }
-
-    func composeTabNameLookup(forWorkspaceID workspaceID: UUID) -> [UUID: String] {
-        guard let index = workspaceIndexMap[workspaceID], workspaces.indices.contains(index) else {
-            return [:]
-        }
-        // Compose tab IDs are expected to be unique, but use a
-        // duplicate-tolerant (last-wins) init so we never SIGTRAP if a bug
-        // ever produces a duplicate — a stale name lookup is strictly
-        // better than a crash.
-        return Dictionary(
-            workspaces[index].composeTabs.map { ($0.id, $0.name) },
-            uniquingKeysWith: { _, last in last }
-        )
     }
 
     @MainActor
@@ -1017,10 +943,6 @@ extension WorkspaceManagerViewModel {
         )
     }
 
-    nonisolated static func normalizedPresetPath(_ rawPath: String) -> String? {
-        WorkspacePresetSelectionComparison.normalizedLegacyComparisonPath(rawPath)
-    }
-
     nonisolated static func isPresetSelectionDirty(
         presetPaths: [String],
         selectionPaths: [(absolute: String, relative: String)]
@@ -1029,11 +951,6 @@ extension WorkspaceManagerViewModel {
             presetPaths: presetPaths,
             selectionPaths: selectionPaths
         )
-    }
-
-    @MainActor
-    func dropSlicesForFileAcrossTabs(fullPath: String) {
-        rebaseSlicesForFileAcrossTabs(fullPath: fullPath) { _ in [] }
     }
 
     @MainActor

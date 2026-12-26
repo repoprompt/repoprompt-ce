@@ -13,14 +13,14 @@ package final class MCPCodeStructureSettlementRegistry: @unchecked Sendable {
 
     package init() {}
 
-    package enum BusyReason: Equatable, Sendable {
+    package enum BusyReason: Equatable {
         case detached
         case abandoned
         case settling
         case releasedProviderLimitReached
     }
 
-    package struct BusyContext: Equatable, Sendable {
+    package struct BusyContext: Equatable {
         package let reason: BusyReason
         package let originToolName: String
         package let originInvocationID: UUID
@@ -31,12 +31,12 @@ package final class MCPCodeStructureSettlementRegistry: @unchecked Sendable {
         package let releasedProviderCount: Int
     }
 
-    package enum Admission: Sendable {
+    package enum Admission {
         case admitted(Slot)
         case busy(BusyContext)
     }
 
-    package enum CompletionDirective: Equatable, Sendable {
+    package enum CompletionDirective: Equatable {
         case deliver
         case deferred
         case settleDetached
@@ -45,32 +45,32 @@ package final class MCPCodeStructureSettlementRegistry: @unchecked Sendable {
         case ignored
     }
 
-    package enum GraceExpiryDirective: Equatable, Sendable {
+    package enum GraceExpiryDirective: Equatable {
         case detach
         case forceDisconnect
         case settled
     }
 
-    package enum DetachActivationDirective: Equatable, Sendable {
+    package enum DetachActivationDirective: Equatable {
         case activated
         case settled(MCPToolExecutionSettlement)
         case notActivated
     }
 
-    package enum CancellationDirective: Equatable, Sendable {
+    package enum CancellationDirective: Equatable {
         case abandoned(MCPToolExecutionSettlement?)
         case alreadyDetached
         case forceDisconnect(MCPToolExecutionSettlement?)
         case settled
     }
 
-    package enum EarlyExitDisposition: Equatable, Sendable {
+    package enum EarlyExitDisposition: Equatable {
         case released
         case retained
         case alreadySettled
     }
 
-    package struct Snapshot: Equatable, Sendable {
+    package struct Snapshot: Equatable {
         package let activeCount: Int
         package let detachedCount: Int
         package let releasedCount: Int
@@ -301,19 +301,6 @@ package final class MCPCodeStructureSettlementRegistry: @unchecked Sendable {
             let releasedCount = entries.values.count(where: \.isReleased)
             return blockingCount > 0
                 && releasedCount + blockingCount > Self.releasedProviderLimit
-        }
-    }
-
-    package func awaitDrained(windowID: Int) async {
-        await withCheckedContinuation { continuation in
-            let shouldResume = lock.withLock {
-                guard entriesByWindowID[windowID]?.isEmpty == false else { return true }
-                drainWaitersByWindowID[windowID, default: []].append(continuation)
-                return false
-            }
-            if shouldResume {
-                continuation.resume()
-            }
         }
     }
 

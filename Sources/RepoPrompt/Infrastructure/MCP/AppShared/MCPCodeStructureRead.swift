@@ -13,8 +13,7 @@ enum MCPCodeStructureRead {
         selection: StoredSelection,
         store: WorkspaceFileContextStore,
         lookupContext: WorkspaceLookupContext,
-        maximumSeedCount: Int,
-        recordVisited: (Int) -> Void = { _ in }
+        maximumSeedCount: Int
     ) async throws -> [WorkspaceFileRecord] {
         precondition(maximumSeedCount > 0)
         try Task.checkCancellation()
@@ -30,7 +29,6 @@ enum MCPCodeStructureRead {
             maximumUniqueFileCount: maximumSeedCount
         )
         try Task.checkCancellation()
-        recordVisited(resolution.visitedUniqueFileCount)
         return resolution.files
     }
 
@@ -38,8 +36,7 @@ enum MCPCodeStructureRead {
         paths: [String],
         store: WorkspaceFileContextStore,
         lookupRootScope: WorkspaceLookupRootScope,
-        maximumSeedCount: Int,
-        recordVisited: (Int) -> Void = { _ in }
+        maximumSeedCount: Int
     ) async throws -> [WorkspaceFileRecord] {
         precondition(maximumSeedCount > 0)
         try Task.checkCancellation()
@@ -59,7 +56,6 @@ enum MCPCodeStructureRead {
                   seenStandardizedFullPaths.insert(file.standardizedFullPath).inserted
             else { continue }
             resolved.append(file)
-            recordVisited(1)
             if resolved.count > maximumSeedCount { return resolved }
         }
 
@@ -75,7 +71,6 @@ enum MCPCodeStructureRead {
             )
             try Task.checkCancellation()
             guard folderResolution.handled else { continue }
-            recordVisited(folderResolution.visitedUniqueFileCount)
             for file in folderResolution.files
                 where seenStandardizedFullPaths.insert(file.standardizedFullPath).inserted
             {
@@ -94,8 +89,7 @@ enum MCPCodeStructureRead {
         requestedPaths: [String],
         lookupContext: WorkspaceLookupContext,
         store: WorkspaceFileContextStore,
-        codeMapsDisabled: Bool,
-        presentationWillStart: @Sendable () async -> Void = {}
+        codeMapsDisabled: Bool
     ) async throws -> ToolResultDTOs.CodeStructureReplyDTO {
         try Task.checkCancellation()
         let worktreeScope = ToolResultDTOs.WorktreeScopeDTO.sessionBound(
@@ -131,7 +125,7 @@ enum MCPCodeStructureRead {
                 includePathNotFoundIssue: includePathNotFoundIssue,
                 rootScope: lookupContext.rootScope,
                 boundLogicalNames: boundLogicalNames,
-                presentationWillStart: presentationWillStart,
+                presentationWillStart: {},
                 phaseDidChange: { phase in
                     await MCPToolExecutionHandlerPhaseContext.report(phase.mcpToolExecutionHandlerPhase)
                 }

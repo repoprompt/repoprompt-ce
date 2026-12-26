@@ -357,10 +357,3 @@ extension MCPServerViewModel {
         }
     }
 }
-
-extension MCPServerViewModel {
-    @MainActor
-    func latestTokenBreakdown() -> TokenCountingViewModel.TokenBreakdown {
-        promptVM.tokenCountingViewModel.latestTokenBreakdown()
-    }
-}

@@ -1097,10 +1097,6 @@ extension WorkspaceFileContextStore {
         await fenceCodemapRootAuthority(rootIDs: rootIDs, command: .checkout)
     }
 
-    func fenceCodemapAuthorityForRepositoryAuthorityMutation(rootIDs: [UUID]) async {
-        await fenceCodemapRootAuthority(rootIDs: rootIDs, command: .repositoryAuthority)
-    }
-
     @discardableResult
     package func createFile(
         rootID: UUID,

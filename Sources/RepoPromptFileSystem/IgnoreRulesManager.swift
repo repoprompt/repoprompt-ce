@@ -74,18 +74,6 @@ package actor IgnoreRulesManager {
         }
     #endif
 
-    private let ioSemaphore = TaskSemaphore(4) // Max 4 concurrent file reads
-    /// Compile-result cache keyed by (dev, ino, mtime) to avoid duplicate work across symlinks.
-    private struct FileMetaKey: Hashable {
-        let dev: UInt64
-        let ino: UInt64
-        let mtime: UInt64
-    }
-
-    private var compiledCache = LRUCache<FileMetaKey, Task<CompiledIgnoreRules, Error>>(
-        capacity: 500
-    ) // metadata → task
-
     private let globalIgnoreProvider: @Sendable () -> String
     private let respectGitignore: @Sendable () async -> Bool
     private nonisolated let ignorePolicyResolver: @Sendable (URL) throws -> IgnoreRulePolicy
@@ -111,28 +99,6 @@ package actor IgnoreRulesManager {
     }
 
     // MARK: - File metadata helper
-
-    /// Compute a unique cache key based on (device, inode, modification time).
-    /// Falls back to a hash of the path if `stat()` fails.
-    private func fileMetaKey(for url: URL) -> FileMetaKey {
-        var st = stat()
-        if stat(url.path, &st) == 0 {
-            let dev = safeDeviceID(st.st_dev)
-            let ino = UInt64(st.st_ino)
-            #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
-                let mtime = UInt64(st.st_mtimespec.tv_sec)
-            #else
-                let mtime = UInt64(st.st_mtim.tv_sec)
-            #endif
-            return FileMetaKey(dev: dev, ino: ino, mtime: mtime)
-        }
-        // Fallback – rare (e.g. file deleted between calls)
-        return FileMetaKey(
-            dev: 0,
-            ino: UInt64(url.path.hashValue),
-            mtime: 0
-        )
-    }
 
     /// Loads .gitignore and/or .repo_ignore content from disk, merges them into a single IgnoreRules.
     package func resolvedIgnoreRules(
@@ -447,50 +413,5 @@ package actor IgnoreRulesManager {
 
     private func fetchGlobalDefaults() -> String {
         globalIgnoreProvider()
-    }
-
-    /// Asynchronously compile a `.gitignore` / `.repo_ignore` file.
-    /// The first caller starts the compilation task; subsequent callers await
-    /// the same task, ensuring the file is compiled exactly once.
-    package func compiledIgnoreFile(at url: URL) async throws -> CompiledIgnoreRules {
-        let key = fileMetaKey(for: url)
-
-        // Fast path: if we already have a task in-flight or completed, just await it.
-        if let existing = compiledCache[key] {
-            return try await existing.value
-        }
-
-        // Create a single shared compilation task.
-        let task = Task<CompiledIgnoreRules, Error> {
-            // Bounded parallelism
-            guard await ioSemaphore.acquire() else { throw CancellationError() }
-            do {
-                // Perform the (blocking) file read on the current executor – it's fine
-                // because we have limited the total number of concurrent reads.
-                let txt = try String(contentsOf: url, encoding: .utf8)
-
-                // Compile patterns
-                let compiled = GitignoreCompiler.compile(content: txt)
-
-                // Release the permit before returning
-                await ioSemaphore.release()
-                return compiled
-            } catch {
-                // Make sure we always release the permit
-                await ioSemaphore.release()
-                throw error
-            }
-        }
-
-        // Store the task so subsequent callers share it.
-        compiledCache[key] = task
-
-        do {
-            return try await task.value
-        } catch {
-            // On failure remove from cache so a later attempt can retry.
-            compiledCache.removeValue(forKey: key)
-            throw error
-        }
     }
 }

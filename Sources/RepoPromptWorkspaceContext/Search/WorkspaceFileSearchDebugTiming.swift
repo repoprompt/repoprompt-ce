@@ -67,36 +67,6 @@
         let counts: Counts
     }
 
-    struct WorkspaceCatalogSortAttributionSample: Equatable {
-        let directFileSortNanoseconds: UInt64
-        let directFolderSortNanoseconds: UInt64
-        let keyDerivationNanoseconds: UInt64
-        let projectionAssemblyNanoseconds: UInt64
-        let projectedFileSortNanoseconds: UInt64
-        let projectionMappingNanoseconds: UInt64
-        let directFileComparatorCalls: Int
-        let projectedFileComparatorCalls: Int
-        let folderComparatorCalls: Int
-        let directAndProjectedOrdersMatch: Bool
-        let firstMismatchIndex: Int?
-    }
-
-    struct WorkspaceCatalogSortAttributionProbe: Equatable {
-        enum Status: String, Equatable {
-            case completed
-            case empty
-            case unavailable
-        }
-
-        let status: Status
-        let sourceFileCount: Int
-        let sourceFolderCount: Int
-        let samples: [WorkspaceCatalogSortAttributionSample]
-        let directAndProjectedOrdersMatch: Bool
-        let firstMismatchIndex: Int?
-        let orderedFileIDs: [UUID]
-    }
-
     final class WorkspaceFileSearchCatalogBuildObserver: @unchecked Sendable {
         struct Snapshot {
             let filterNanoseconds: UInt64
@@ -540,55 +510,6 @@
                     $0.completionCount += 1
                 }
                 $0.totalExecutionNanoseconds &+= executionNanoseconds
-            }
-        }
-
-        func recordCodemapCollection(nanoseconds: UInt64, files: Int) {
-            withState {
-                $0.codemapCollectionPassCount += 1
-                $0.codemapFilesCollected += files
-                $0.codemapCollectionNanoseconds &+= nanoseconds
-            }
-        }
-
-        func beginCodemapRequestBuild(at startNanoseconds: UInt64) {
-            withState {
-                $0.codemapRequestBuildPassCount += 1
-                $0.activeCodemapRequestBuildStartNanoseconds = startNanoseconds
-            }
-        }
-
-        func recordCodemapRequestPrepared() {
-            withState { $0.codemapRequestsBuilt += 1 }
-        }
-
-        func finishCodemapRequestBuild(nanoseconds: UInt64) {
-            withState {
-                $0.codemapRequestBuildNanoseconds &+= nanoseconds
-                $0.activeCodemapRequestBuildStartNanoseconds = nil
-            }
-        }
-
-        func recordCodemapSubmission(nanoseconds: UInt64, requests: Int) {
-            withState {
-                $0.codemapSubmissionPassCount += 1
-                $0.codemapRequestsSubmitted += requests
-                $0.codemapSubmissionNanoseconds &+= nanoseconds
-            }
-        }
-
-        func recordCodemapScanStarted() {
-            withState { $0.codemapScansStarted += 1 }
-        }
-
-        func recordCodemapScanFinished(nanoseconds: UInt64, cancelled: Bool) {
-            withState {
-                if cancelled {
-                    $0.codemapScansCancelled += 1
-                } else {
-                    $0.codemapScansCompleted += 1
-                }
-                $0.codemapScanNanoseconds &+= nanoseconds
             }
         }
 

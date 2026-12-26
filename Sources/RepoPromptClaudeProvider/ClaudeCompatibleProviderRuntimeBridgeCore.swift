@@ -129,30 +129,6 @@ package enum ClaudeCompatibleProviderRuntimeBridge {
         )
     }
 
-    package static func providerStreamResult(from streamResult: RepoPromptDomainRuntime.AIStreamResult) -> ClaudeCompatiblePluginStreamResult {
-        ClaudeCompatiblePluginStreamResult(
-            type: streamResult.type,
-            text: streamResult.text,
-            reasoning: streamResult.reasoning,
-            promptTokens: streamResult.promptTokens,
-            completionTokens: streamResult.completionTokens,
-            cost: streamResult.cost,
-            toolName: streamResult.toolName,
-            toolArgs: streamResult.toolArgs,
-            toolOutput: streamResult.toolOutput,
-            toolInvocationID: streamResult.toolInvocationID,
-            claudeToolUseID: streamResult.claudeToolUseID,
-            toolResultJSON: streamResult.toolResultJSON,
-            toolArgsJSON: streamResult.toolArgsJSON,
-            toolIsError: streamResult.toolIsError,
-            providerSessionID: streamResult.providerSessionID,
-            stopReason: streamResult.stopReason,
-            modelContextWindow: streamResult.modelContextWindow,
-            contextUsedTokens: streamResult.contextUsedTokens,
-            contentMessageID: streamResult.contentMessageID
-        )
-    }
-
     package static func normalizedRequestedModel(_ rawModel: String?) -> String? {
         RepoPromptClaudeCompatibleProvider.ClaudeCompatibleModelNormalizer.normalizedRequestedModel(rawModel)
     }

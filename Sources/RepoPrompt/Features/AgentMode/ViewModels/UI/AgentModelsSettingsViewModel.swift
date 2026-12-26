@@ -179,10 +179,6 @@ final class AgentModelsSettingsViewModel {
         return false
     }
 
-    var isEditingGlobalSettings: Bool {
-        !isEditingWorkspaceSettings
-    }
-
     var effectiveScopeDescription: String {
         isEditingWorkspaceSettings ? "Using workspace overrides" : "Using global settings"
     }
@@ -208,10 +204,6 @@ final class AgentModelsSettingsViewModel {
 
     var hasConnectedCLIProvider: Bool {
         !AgentModelCatalog.selectableAgents(availability: availability).isEmpty
-    }
-
-    var currentOracleModelName: String {
-        displayName(forChatModelRaw: profileSnapshot.planningModelRaw, fallback: "Select an Oracle model")
     }
 
     var additionalOracleModelRaws: [String] {

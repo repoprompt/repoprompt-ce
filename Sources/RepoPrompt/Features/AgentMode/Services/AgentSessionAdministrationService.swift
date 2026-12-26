@@ -177,10 +177,6 @@ final class AgentSessionAdministrationCore: AgentSessionAdministrationService {
         }
     }
 
-    func hasHandler(for operation: DomainAgentSessionTargetOperation) -> Bool {
-        handlersByOperation[operation] != nil
-    }
-
     /// The decision is owned by the runtime's `OverseerAuthorizationEngine`; the core executes it.
     func authorize(_ request: AgentSessionAdministrationRequest) -> AgentSessionAdministrationAuthorization {
         scopes.authorization.authorizeAdministration(request, projector: projector)

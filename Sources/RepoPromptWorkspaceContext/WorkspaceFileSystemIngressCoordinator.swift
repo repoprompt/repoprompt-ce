@@ -203,23 +203,6 @@ package final class WorkspaceFileSystemIngressCoordinator: @unchecked Sendable {
         return state.isOpen && state.generation == subscription.generation
     }
 
-    /// Atomically hands an open subscription from hidden preparation to the
-    /// published-root drain without changing its accepted sequence identity.
-    @discardableResult
-    func replaceDrainHandler(
-        _ subscription: Subscription,
-        drainHandler: @escaping DrainHandler
-    ) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let state = rootStatesByID[subscription.rootID],
-              state.isOpen,
-              state.generation == subscription.generation
-        else { return false }
-        state.drainHandler = drainHandler
-        return true
-    }
-
     /// Freezes draining at a handler boundary while continuing to accept and
     /// order publications. Already accepted, not-yet-applied publications are
     /// retargeted to the replacement handler when draining resumes.
@@ -428,22 +411,6 @@ package final class WorkspaceFileSystemIngressCoordinator: @unchecked Sendable {
             )
         }
     #endif
-
-    func finishPublisherIngress(rootIDs: Set<UUID>) {
-        var continuations: [CheckedContinuation<Void, Never>] = []
-        lock.lock()
-        for rootID in rootIDs {
-            guard let state = rootStatesByID[rootID],
-                  !state.isOpen,
-                  state.pendingQueueCount == 0,
-                  state.applyingCount == 0
-            else { continue }
-            rootStatesByID.removeValue(forKey: rootID)
-            continuations.append(contentsOf: removeWaiters(rootID: rootID, stateIdentity: state.identity))
-        }
-        lock.unlock()
-        continuations.forEach { $0.resume() }
-    }
 
     private func waitUntilApplied(
         rootID: UUID,

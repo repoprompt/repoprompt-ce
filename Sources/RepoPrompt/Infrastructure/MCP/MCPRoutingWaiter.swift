@@ -148,11 +148,6 @@ actor MCPRoutingWaiter {
         return state.terminalOutcome
     }
 
-    /// Legacy compatibility API. Observation deliberately does not extend this absolute deadline.
-    func waitUntilRouted(runID: UUID, timeoutSeconds: TimeInterval) async -> Bool {
-        await waitForRoutingOutcome(runID: runID, timeoutSeconds: timeoutSeconds).routed
-    }
-
     /// Legacy typed API with one absolute deadline. Observation is diagnostic only;
     /// nonpositive timeout values preserve the documented indefinite-wait behavior.
     func waitForRoutingOutcome(
@@ -298,34 +293,6 @@ actor MCPRoutingWaiter {
         }
         await progressLifecycle?.fenceAfterWaitOutcome(outcome)
         return outcome
-    }
-
-    func waitUntilConnectionObserved(runID: UUID) async -> Bool {
-        guard let state = waitersByRunID[runID] else { return false }
-        if state.firstConnectionObservation != nil { return true }
-        if state.terminalOutcome != nil { return false }
-
-        let observerID = UUID()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard var current = waitersByRunID[runID] else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                if current.firstConnectionObservation != nil {
-                    continuation.resume(returning: true)
-                } else if current.terminalOutcome != nil {
-                    continuation.resume(returning: false)
-                } else {
-                    current.connectionObservationContinuations.append(
-                        ConnectionObservationContinuation(id: observerID, continuation: continuation)
-                    )
-                    waitersByRunID[runID] = current
-                }
-            }
-        } onCancel: {
-            Task { await self.cancelConnectionObservation(runID: runID, observerID: observerID) }
-        }
     }
 
     /// Records only the first exact run-owned policy match. Duplicate/replacement connections
@@ -506,15 +473,6 @@ actor MCPRoutingWaiter {
         waiter.continuation.resume(returning: .cancelled)
     }
 
-    private func cancelConnectionObservation(runID: UUID, observerID: UUID) {
-        guard var state = waitersByRunID[runID],
-              let index = state.connectionObservationContinuations.firstIndex(where: { $0.id == observerID })
-        else { return }
-        let observer = state.connectionObservationContinuations.remove(at: index)
-        waitersByRunID[runID] = state
-        observer.continuation.resume(returning: false)
-    }
-
     private func scheduleExpiry(runID: UUID) -> Task<Void, Never> {
         let sleep = clock.sleep
         return Task { [weak self] in
@@ -572,10 +530,6 @@ extension MCPRoutingWaiter {
         await shared.currentTerminalOutcome(runID: runID, expectedGeneration: expectedGeneration)
     }
 
-    static func waitUntilRouted(runID: UUID, timeoutSeconds: TimeInterval) async -> Bool {
-        await shared.waitUntilRouted(runID: runID, timeoutSeconds: timeoutSeconds)
-    }
-
     static func waitForRoutingOutcome(
         runID: UUID,
         timeoutSeconds: TimeInterval,
@@ -602,10 +556,6 @@ extension MCPRoutingWaiter {
             progressLifecycle: progressLifecycle,
             expectedGeneration: expectedGeneration
         )
-    }
-
-    static func waitUntilConnectionObserved(runID: UUID) async -> Bool {
-        await shared.waitUntilConnectionObserved(runID: runID)
     }
 
     @discardableResult

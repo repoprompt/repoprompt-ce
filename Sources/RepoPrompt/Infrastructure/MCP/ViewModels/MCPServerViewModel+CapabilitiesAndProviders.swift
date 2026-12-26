@@ -42,93 +42,10 @@ extension MCPServerViewModel {
             requestMetadataOverrideForTesting = metadata
         }
 
-        func setAgentRunDispatchOverrideForTesting(
-            _ override: AgentExternalMCPRunStarter.DispatchInstruction?
-        ) {
-            agentRunDispatchOverrideForTesting = override
-        }
-
-        func setBeforeAgentRunWaiterWakeForTesting(
-            _ hook: (@MainActor @Sendable (UUID, UUID) async -> Void)?
-        ) {
-            toolExecutionRuntime.beforeAgentRunWaiterWakeForTesting = hook
-        }
-
-        /// Explicit DEBUG-only local compatibility entry; never used by network adapters.
-        private func trustedLocalInvocationForTesting(toolName: String) async -> ToolInvocationContext {
-            let metadata: MCPRequestMetadata
-            if let override = requestMetadataOverrideForTesting {
-                metadata = override
-            } else if let invocation = MCPInvocationContextBridge.current {
-                metadata = invocation.metadata
-            } else {
-                // Test fixtures intentionally establish legacy routing scopes. Capture their
-                // evidence here, then label it local explicitly rather than trusting nil ingress.
-                let connectionID = ServerNetworkManager.currentConnectionID
-                let tabHint = ServerNetworkManager.currentTabContextHint
-                let explicitHint = ServerNetworkManager.currentExplicitWindowRoutingHint
-                let clientName = await ServerNetworkManager.shared.currentClientIdentifier()
-                let selectedWindowID = await ServerNetworkManager.shared.currentConnectionWindowID()
-                let purpose: MCPRunPurpose? = if let connectionID {
-                    await ServerNetworkManager.shared.runPurpose(for: connectionID)
-                } else { nil }
-                metadata = MCPRequestMetadata(
-                    connectionID: connectionID, clientName: clientName, windowID: selectedWindowID,
-                    runPurpose: purpose, tabContextHint: tabHint, explicitWindowRoutingHint: explicitHint
-                )
-            }
-            return ToolInvocationContext.trustedLocal(toolName: toolName, metadata: metadata)
-        }
-
-        func executeAgentRunForTesting(args: [String: Value]) async throws -> Value {
-            let context = await trustedLocalInvocationForTesting(toolName: MCPWindowToolName.agentRun)
-            return try await MCPInvocationContextBridge.withInvocation(context) {
-                try await agentRunToolService(route: routeResources).execute(args: args)
-            }
-        }
-
-        func executeAskOracleForTesting(args: [String: Value]) async throws -> Value {
-            let context = await trustedLocalInvocationForTesting(toolName: MCPWindowToolName.askOracle)
-            return try await MCPInvocationContextBridge.withInvocation(context) {
-                try await oracleToolService(route: routeResources, invocation: context).executeAskOracle(args: args, invocationContext: context)
-            }
-        }
-
-        func resolveAgentSessionLifecycleMutationTargetForTesting(
-            connectionID: UUID?
-        ) async throws -> AgentSessionLifecycleAuthority.MutationTarget {
-            try await resolveAgentSessionLifecycleMutationTarget(
-                route: routeResources,
-                args: [:],
-                connectionID: connectionID,
-                intent: .setStatus
-            )
-        }
-
-        func setOracleReviewPackagingTraceObserverForTesting(
-            _ observer: OracleReviewPackagingTraceContext.Observer?
-        ) {
-            oracleVM.setOracleReviewPackagingTraceObserverForTesting(observer)
-        }
-
         func setOraclePostPackagingTransportOverrideForTesting(
             _ override: OracleViewModel.OraclePostPackagingTransportOverride?
         ) {
             oracleVM.setOraclePostPackagingTransportOverrideForTesting(override)
-        }
-
-        func setContextBuilderFollowUpOverrideForTesting(
-            _ override: MCPAppPhysicalCapabilityAdapters.RunMCPPlanOrQuestion?
-        ) {
-            contextBuilderFollowUpOverrideForTesting = override
-        }
-
-        func setContextBuilderFinalReviewAuthorizationHooksForTesting(
-            before: MCPAppPhysicalCapabilityAdapters.BeforeContextBuilderFinalReviewAuthorization?,
-            after: MCPAppPhysicalCapabilityAdapters.DidFinalizeContextBuilderReview?
-        ) {
-            contextBuilderBeforeFinalReviewAuthorizationForTesting = before
-            contextBuilderDidFinalizeReviewForTesting = after
         }
 
         func setContextBuilderSelectionReplyObserverForTesting(
@@ -510,18 +427,6 @@ extension MCPServerViewModel {
             return unavailable(error.localizedDescription, sourceRunID)
         }
     }
-
-    #if DEBUG
-        func testCaptureAgentRunOracleReviewSource(
-            snapshot: AgentRunOracleReviewLaunchSnapshot,
-            targetWindow: WindowState
-        ) async -> AgentRunOracleReviewSource {
-            await captureAgentRunOracleReviewSource(
-                snapshot: snapshot,
-                targetWindow: targetWindow
-            )
-        }
-    #endif
 
     private func agentExploreToolService(route routeResources: MCPHostRouteResources) -> AgentExploreMCPToolService {
         var toolService = AgentExploreMCPToolService(
@@ -978,7 +883,6 @@ extension MCPServerViewModel {
             windowID: routeResources.identity.routeID,
             promptVM: promptVM,
             workspaceManager: workspaceManager,
-            selectionCoordinator: selectionCoordinator,
             applyEditsApprovalStore: applyEditsApprovalStore,
             captureRequestMetadata: { [weak self] in
                 guard let self else { return MCPServerViewModel.RequestMetadata(connectionID: nil, clientName: nil, windowID: nil) }
@@ -1008,22 +912,6 @@ extension MCPServerViewModel {
                 guard let self else { throw MCPError.internalError("Window deallocated while updating tab prompt") }
                 return try await updateCurrentTabPrompt(route: routeResources, toolName: toolName, mutation: mutation)
             },
-            selectedRecordsForCurrentTabContext: { [weak self] metadata, lookupContextOverride in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return try await selectedRecordsForCurrentTabContext(
-                    route: routeResources,
-                    metadataOverride: metadata,
-                    lookupContextOverride: lookupContextOverride
-                )
-            },
-            physicalSelectionForCurrentTabContext: { [weak self] metadata, lookupContextOverride in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return try await physicalSelectionForCurrentTabContext(
-                    route: routeResources,
-                    metadataOverride: metadata,
-                    lookupContextOverride: lookupContextOverride
-                )
-            },
             resolveSelectedFilesForCodeStructure: { [weak self] metadata, lookupContext, maximumSeedCount in
                 guard let self else { throw MCPError.internalError("Window deallocated while resolving selected code structure files") }
                 return try await resolveSelectedFilesForCodeStructure(
@@ -1033,9 +921,13 @@ extension MCPServerViewModel {
                     maximumSeedCount: maximumSeedCount
                 )
             },
-            boundTabID: { [weak self] connectionID in
-                guard let self, let connectionID else { return nil }
-                return boundTabID(route: routeResources, forConnection: connectionID)
+            requireCurrentGitRead: { [weak self] read in
+                guard let self else { throw MCPFileToolAuthorityFailure.unavailable }
+                try requireCurrentGitRead(route: routeResources, read: read)
+            },
+            requireCurrentRepositoryRoute: { [weak self] read in
+                guard let self else { throw MCPFileToolAuthorityFailure.unavailable }
+                try requireCurrentRepositoryRoute(route: routeResources, read: read)
             },
             mapFileManagerErrorToMCP: { [weak self] error, action, path in
                 guard let self else { return MCPError.internalError("Window deallocated while mapping file manager error") }
@@ -1050,36 +942,26 @@ extension MCPServerViewModel {
             logDebug: { message in
                 mcpServerViewModelDebugLog(message)
             },
-            commitPrimaryGitDiffArtifactsToCurrentTab: { [weak self] toolName, candidates, sourceSelection, capturedContext in
+            commitPrimaryGitDiffArtifactsToCurrentTab: { [weak self] read, candidates, sourceSelection in
                 guard let self else {
                     throw MCPError.internalError("Window deallocated while committing Git artifacts")
                 }
                 return try await commitPrimaryGitArtifactsToCurrentTab(
                     route: routeResources,
-                    toolName: toolName,
+                    read: read,
                     candidates: candidates,
-                    sourceSelection: sourceSelection,
-                    capturedContext: capturedContext
+                    sourceSelection: sourceSelection
                 )
             },
-            replaceAdvertisedGitArtifactsForCurrentTab: { [weak self] toolName, artifacts, expectedSelectionRevision, capturedContext in
+            replaceAdvertisedGitArtifactsForCurrentTab: { [weak self] read, artifacts, expectedSelectionRevision in
                 guard let self else {
                     throw MCPError.internalError("Window deallocated while registering Git artifact aliases")
                 }
                 return try await replaceAdvertisedGitArtifactsForCurrentTab(
                     route: routeResources,
-                    toolName: toolName,
+                    read: read,
                     artifacts: artifacts,
-                    expectedSelectionRevision: expectedSelectionRevision,
-                    capturedContext: capturedContext
-                )
-            },
-            invalidateAdvertisedGitArtifactsForCurrentTab: { [weak self] toolName, capturedContext in
-                guard let self else { return }
-                await invalidateAdvertisedGitArtifactsForCurrentTab(
-                    route: routeResources,
-                    toolName: toolName,
-                    capturedContext: capturedContext
+                    expectedSelectionRevision: expectedSelectionRevision
                 )
             }
         )
@@ -1296,10 +1178,6 @@ extension MCPServerViewModel {
                     metadata: metadata,
                     authority: authority
                 )
-            },
-            workspaceContextMessage: { [weak self] operation, path in
-                guard let self else { return "Window deallocated while resolving workspace context." }
-                return await workspaceContextMessage(forOperation: operation, path: path)
             }
         )
     }
@@ -1324,20 +1202,6 @@ extension MCPServerViewModel {
                     copyPresetOverride: copyPresetOverride,
                     presentationActiveContext: presentationActiveContext
                 )
-            },
-            selectedFilesWithStats: { [weak self] resolvedContext in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
-                return await selectedFilesWithStats(resolvedContext: resolvedContext)
-            },
-            selectionCollectionsForCurrentTabContext: { [weak self] in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selection collections") }
-                return try await selectionCollectionsForCurrentTabContext(route: routeResources)
-            },
-            buildCopyPresetContextDTO: { [weak self] active, effective in
-                guard let self else {
-                    return ToolResultDTOs.CopyPresetContextDTO(active: ToolResultDTOs.CopyPresetDescriptorDTO(id: active.id.uuidString, name: active.name, kind: active.builtInKind?.rawValue, isBuiltIn: active.isBuiltIn), effective: ToolResultDTOs.CopyPresetDescriptorDTO(id: effective.id.uuidString, name: effective.name, kind: effective.builtInKind?.rawValue, isBuiltIn: effective.isBuiltIn), isOverridden: active.id != effective.id)
-                }
-                return buildCopyPresetContextDTO(active: active, effective: effective)
             },
             buildCopyPresetsListDTO: { [weak self] in
                 guard let self else { return [] }
@@ -1368,18 +1232,15 @@ extension MCPServerViewModel {
                     lookupContextOverride: lookupContextOverride
                 )
             },
-            writePromptExportFile: { [weak self] path, content, lookupRootScope, mutationRootMappings in
+            writePromptExportFile: { [weak self] path, content, lookupRootScope, mutationRootMappings, selection in
                 guard let self else { throw MCPError.internalError("Window deallocated while exporting prompt") }
                 return try await writePromptExportFile(
                     path: path,
                     content: content,
                     lookupRootScope: lookupRootScope,
-                    mutationRootMappings: mutationRootMappings
+                    mutationRootMappings: mutationRootMappings,
+                    creationSelection: selection
                 )
-            },
-            latestTokenBreakdown: { [weak self] in
-                guard let self else { return TokenCountingViewModel.TokenBreakdown(total: 0, files: 0, prompt: 0, meta: 0, fileTree: 0, git: 0, other: 0) }
-                return latestTokenBreakdown()
             }
         )
     }
@@ -1612,15 +1473,6 @@ extension MCPServerViewModel {
     @MainActor
     var runRouteBindings: MCPRunRouteBindings {
         routeResources.runRouteBindings
-    }
-
-    var domainWindowDescriptor: DomainWindowDescriptor? {
-        get { routeResources.descriptor }
-        set { routeResources.descriptor = newValue }
-    }
-
-    var domainRoutingWindowIsClosing: Bool {
-        routeResources.isClosing
     }
 
     var isMultiWindowModeEffectivelyActive: Bool {

@@ -37,15 +37,6 @@ extension PromptViewModel {
         resolvePromptContext().codeMapUsage
     }
 
-    /// Returns the effective codeMapUsage for chat context.
-    func effectiveChatCodeMapUsage() -> CodeMapUsage {
-        // Mirror the copy resolver pattern for chat.
-        if codeMapsGloballyDisabled {
-            return .none
-        }
-        return codeMapUsageForChat
-    }
-
     /// Internal resolver that merges a preset with working customizations and current UI defaults.
     func resolvePromptContext(_ preset: CopyPreset, custom: CopyCustomizations?) -> PromptContextResolved {
         Self.resolvePromptContext(
@@ -112,23 +103,6 @@ extension PromptViewModel {
         copy.codeMapUsage = .none
         return copy
     }
-
-    /// Returns a copy of `cfg` with `codeMapUsage` overridden when provided.
-    /// Does not mutate any @Published/AppStorage state.
-    /// Used by context builder to normalize selection to `.auto` mode without affecting user's preset.
-    func contextWithCodeMapUsageOverride(
-        _ cfg: PromptContextResolved,
-        override: CodeMapUsage?
-    ) -> PromptContextResolved {
-        var copy = cfg
-        if codeMapsGloballyDisabled {
-            copy.codeMapUsage = .none
-            return copy
-        }
-        guard let override else { return copy }
-        copy.codeMapUsage = override
-        return copy
-    }
 }
 
 extension PromptViewModel {
@@ -185,23 +159,6 @@ extension PromptViewModel {
 
     func allLoadedWorkspaceLookupContext() -> WorkspaceLookupContext {
         WorkspaceLookupContext(rootScope: .allLoaded, bindingProjection: nil)
-    }
-
-    func preAssemblePromptContext(
-        cfg: PromptContextResolved,
-        selection: StoredSelection,
-        lookupContext: WorkspaceLookupContext,
-        includeLocalDefinitionsInFileTree: Bool = false,
-        reviewGitContext: FrozenPromptGitReviewContext? = nil
-    ) async -> PromptContextPreAssemblyResult {
-        let request = await makePromptContextPreAssemblyRequest(
-            cfg: cfg,
-            selection: selection,
-            lookupContext: lookupContext,
-            includeLocalDefinitionsInFileTree: includeLocalDefinitionsInFileTree,
-            reviewGitContext: reviewGitContext
-        )
-        return await PromptContextPreAssemblyService.resolve(request)
     }
 
     func withPreassembledPromptContext<Value>(
@@ -287,56 +244,6 @@ extension PromptViewModel {
             completeGitDiffProvider: { [gitVM] in
                 await gitVM.getDiffUsing(inclusionMode: .all, vs: effectiveBase, forceRefreshStatus: true)
             }
-        )
-    }
-
-    func preAssembleStrictPromptContext(
-        cfg: PromptContextResolved,
-        selection: StoredSelection,
-        lookupContext: WorkspaceLookupContext,
-        sourceTabID: UUID,
-        reviewGitContext: FrozenPromptGitReviewContext,
-        finalReviewAuthorization: ContextBuilderFinalReviewAuthorization
-    ) async throws -> PromptContextPreAssemblyResult {
-        let effectiveBase: String? = switch reviewGitContext.compareIntent {
-        case .uncommittedHEAD:
-            "HEAD"
-        case let .uncommittedMergeBase(symbolicBase):
-            symbolicBase
-        }
-        let gitVM = gitViewModel
-        let coordinator = AutomaticReviewGitDiffCoordinator(
-            dependencies: .live(store: workspaceFileContextStore)
-        )
-        #if DEBUG
-            let automaticReviewGitDiffProviderOverrideForTesting = automaticReviewGitDiffProviderOverrideForTesting
-        #endif
-        return try await PromptContextPreAssemblyService.resolveStrict(
-            PromptContextPreAssemblyRequest(
-                cfg: cfg,
-                selection: selection,
-                store: workspaceFileContextStore,
-                lookupContext: lookupContext,
-                filePathDisplay: filePathDisplayOption,
-                onlyIncludeRootsWithSelectedFiles: onlyIncludeRootsWithSelectedFiles,
-                showCodeMapMarkers: !codeMapsGloballyDisabled,
-                selectedGitDiffFolderPolicy: .expandFolders,
-                selectedGitDiffLookupProfile: .uiAssisted,
-                reviewGitContext: reviewGitContext,
-                sourceTabID: sourceTabID,
-                finalReviewAuthorization: finalReviewAuthorization,
-                selectedGitDiffProvider: { request in
-                    #if DEBUG
-                        if let automaticReviewGitDiffProviderOverrideForTesting {
-                            return await automaticReviewGitDiffProviderOverrideForTesting(request)
-                        }
-                    #endif
-                    return await coordinator.resolve(request)
-                },
-                completeGitDiffProvider: { [gitVM] in
-                    await gitVM.getDiffUsing(inclusionMode: .all, vs: effectiveBase, forceRefreshStatus: true)
-                }
-            )
         )
     }
 
@@ -426,19 +333,6 @@ extension PromptViewModel {
         } catch {
             return ""
         }
-    }
-
-    /// Estimates the token count for the current Copy context (what would be copied now)
-    /// Uses the resolved copy preset (including manual overrides) and builds the exact clipboard payload.
-    func calculateTokensForCopyContext() async -> Int {
-        await calculateTokensForCopyContext(using: currentCopyPreset())
-    }
-
-    /// Estimates the token count for a specific Copy preset without mutating UI state.
-    func calculateTokensForCopyContext(using preset: CopyPreset, promptTextOverride: String? = nil) async -> Int {
-        let cfg = resolvePromptContext(preset, custom: workingCopyCustomizations)
-        let text = await buildClipboard(for: cfg, promptTextOverride: promptTextOverride)
-        return estimateTokens(for: text)
     }
 
     private func chatPresetTokenBaselineKey(_ preset: ChatPreset) -> ChatPresetTokenBaselineKey {
@@ -597,12 +491,6 @@ extension PromptViewModel {
                 self.clipboardCommitCompletionForTesting?(didWrite)
             #endif
         }
-    }
-
-    /// Resolve, build and place the clipboard content.
-    /// The `openApplyXMLTab` parameter is retained for existing Agent call sites but is ignored now that the Apply XML UI is removed.
-    func performCopyUsingCurrentPreset(openApplyXMLTab: Bool = true) {
-        performCopy(using: currentCopyPreset(), openApplyXMLTab: openApplyXMLTab)
     }
 
     /// Applies the selected chat preset's mode to the current plan/chat/edit state.

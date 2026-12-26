@@ -32,10 +32,6 @@ final class ToolAvailabilityStore {
         readSnapshot(sharedEffectiveDisabledLock)
     }
 
-    nonisolated static func isSharedToolEnabledSnapshot(_ name: String) -> Bool {
-        !sharedEffectiveDisabledToolsSnapshot().contains(name)
-    }
-
     private nonisolated static func canonicalNames(_ names: Set<String>) -> Set<String> {
         Set(names.map { $0 == "agent_self" ? "self_compact" : $0 })
     }
@@ -196,14 +192,6 @@ final class ToolAvailabilityStore {
         !effectiveDisabledTools.contains(name)
     }
 
-    func globalSuppressionReason(for name: String) -> String? {
-        guard globallySuppressedTools.contains(name) else { return nil }
-        if name == "get_code_structure" {
-            return "Code Maps are globally disabled in Advanced Settings."
-        }
-        return "This tool is temporarily unavailable due to global settings."
-    }
-
     /// Toggle tool availability and persist change.
     func toggle(_ name: String, enabled: Bool) async {
         if enabled {
@@ -261,35 +249,6 @@ final class ToolAvailabilityStore {
                 }
                 return lhs.name < rhs.name
             }
-            scheduleBroadcast()
-        }
-    }
-
-    /// Removes tools that are no longer available
-    func unregisterTools(_ toolNames: [String]) {
-        guard !toolNames.isEmpty else { return }
-
-        var changed = false
-        let originalAllCount = allTools.count
-        if originalAllCount > 0 {
-            allTools.removeAll { toolNames.contains($0.name) }
-            changed = changed || allTools.count != originalAllCount
-        }
-
-        let originalSummaryCount = toolSummaries.count
-        if originalSummaryCount > 0 {
-            toolSummaries.removeAll { toolNames.contains($0.name) }
-            changed = changed || toolSummaries.count != originalSummaryCount
-        }
-
-        for name in toolNames {
-            if disabledTools.remove(name) != nil {
-                changed = true
-            }
-        }
-
-        if changed {
-            save()
             scheduleBroadcast()
         }
     }

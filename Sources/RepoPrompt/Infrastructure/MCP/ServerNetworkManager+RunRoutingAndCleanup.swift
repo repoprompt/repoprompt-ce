@@ -51,10 +51,6 @@ extension ServerNetworkManager {
             return .committed
         }
 
-        #if DEBUG
-            await debugSuspendConfirmOrFenceIfNeeded()
-        #endif
-
         let connectionID = await MainActor.run { () -> UUID? in
             let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
             else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
@@ -99,10 +95,6 @@ extension ServerNetworkManager {
                 return .committed
             }
         }
-
-        #if DEBUG
-            await debugSuspendConfirmOrFenceBeforeRevocationIfNeeded()
-        #endif
 
         // The MainActor sample above may have returned just before a policy application
         // completed its actor-owned commit tail. Probe that completed candidate before
@@ -785,17 +777,6 @@ extension ServerNetworkManager {
         return preferredExpectedPIDRunAffinity(for: clientName, clientPid: clientPid) != nil
     }
 
-    private func hasPendingAgentBootstrapIntent(
-        clientName: String,
-        sessionKey: String?,
-        clientPid: Int? = nil
-    ) -> Bool {
-        oldestPendingPolicyEntry(for: clientName) != nil
-            || !expectedAgentPIDs(for: clientName).isEmpty
-            || preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey) != nil
-            || preferredExpectedPIDRunAffinity(for: clientName, clientPid: clientPid) != nil
-    }
-
     private func clearLiveRunAffinity(for runID: UUID) {
         let clientNames = Array(liveRunAffinityByClientSession.keys)
         for clientName in clientNames {
@@ -897,12 +878,6 @@ extension ServerNetworkManager {
     func setConnectionApprovalHandler(_ handler: @escaping ConnectionApprovalHandler) {
         connectionLog("Setting connection approval handler")
         connectionApprovalHandler = handler
-    }
-
-    /// Unregister all enhanced tool event observers for a specific run.
-    /// This only removes observers and does not mutate run routing state.
-    func unregisterToolObservers(for runID: UUID) async {
-        await prepareToolObserverUnregistration(for: runID).value
     }
 
     /// Capture the original observers synchronously before a teardown can suspend or be replaced.

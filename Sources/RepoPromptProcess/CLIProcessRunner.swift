@@ -159,16 +159,6 @@ private actor ResolvedCommandCache {
     }
 }
 
-/// Diagnostics logger for lifecycle gate operations
-enum LifecycleGateDiagnostics {
-    static let enableLogging = false
-
-    static func log(_ message: String) {
-        guard enableLogging else { return }
-        print("[LifecycleGate] \(message)")
-    }
-}
-
 package enum CLIProcessRunnerError: Error, LocalizedError {
     case commandNotFound(String)
     case spawnFailed(String)

@@ -532,25 +532,6 @@ package actor GitWorkspaceMetadataMonitor {
     }
 
     #if DEBUG
-        /// Deterministic callback-equivalent injection. Acceptance advances
-        /// synchronously before actor delivery, matching the real FSEvents
-        /// callback ordering without introducing a polling test seam.
-        func injectAcceptedEventForTesting(
-            repositoryKey: GitWorkspaceAuthorityRepositoryKey,
-            kinds: Set<GitWorkspaceMetadataEventKind>
-        ) {
-            guard acceptedWatermarks.accept(repositoryKey) else { return }
-            acceptedEvent(repositoryKey: repositoryKey, sourceID: nil, kinds: kinds)
-        }
-
-        /// Models the callback acceptance cut before the actor-delivery task is
-        /// scheduled. This lets currentness tests deterministically exercise a
-        /// lagging consumer while the accepted watermark has already advanced.
-        func acceptEventWithoutDeliveryForTesting(
-            repositoryKey: GitWorkspaceAuthorityRepositoryKey
-        ) {
-            acceptedWatermarks.accept(repositoryKey)
-        }
 
         func injectEventForTesting(
             repositoryKey: GitWorkspaceAuthorityRepositoryKey,
@@ -560,13 +541,6 @@ package actor GitWorkspaceMetadataMonitor {
         ) {
             guard let source = records[repositoryKey]?.sourcesByTargetKey.values.first else { return }
             source.injectEventForTesting(path: path, flags: flags, eventID: eventID)
-        }
-
-        func flushForTesting(repositoryKey: GitWorkspaceAuthorityRepositoryKey) async {
-            guard let sources = records[repositoryKey]?.sourcesByTargetKey.values else { return }
-            for source in sources {
-                _ = await source.flush()
-            }
         }
 
         func setBeforeReleaseWaitForTesting(
@@ -587,18 +561,6 @@ package actor GitWorkspaceMetadataMonitor {
             )
         }
 
-        nonisolated static func prefixControlScopeMatchesForTesting(
-            repositoryRoot: URL,
-            prefix: GitRepositoryRelativeRootPrefix,
-            eventPath: String,
-            flags: FSEventStreamEventFlags
-        ) throws -> Bool {
-            let target = try resolvePrefixControlWatchTarget(
-                repositoryRoot: repositoryRoot,
-                prefix: prefix
-            )
-            return !target.matchingEventKinds(eventPath, flags: flags).isEmpty
-        }
     #endif
 
     private static func resolveWatchTargets(_ paths: [URL]) throws -> [WatchTarget] {

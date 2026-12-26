@@ -131,41 +131,12 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         activeTranscriptPresentation.visibleBlocks
     }
 
-    var workingTranscriptBlocks: [AgentTranscriptRenderBlock] {
-        activeTranscriptPresentation.workingBlocks
-    }
-
-    var activeArchivedHistoryState: AgentArchivedHistoryState {
-        activeTranscriptPresentation.archivedHistoryState
-    }
-
-    var activeCompressedHistoryRevealed: Bool {
-        activeTranscriptPresentation.isCompressedHistoryRevealed
-    }
-
-    var activeTranscriptRowAnchorIndex: [UUID: AgentTranscriptAnchor] {
-        activeTranscriptPresentation.rowAnchorIndex
-    }
-
-    var activeTranscriptAnchorBlockIndex: [AgentTranscriptAnchor: String] {
-        activeTranscriptPresentation.anchorBlockIndex
-    }
-
     var activeTranscriptPresentationRevision: Int {
         activeTranscriptPresentation.revision
     }
 
-    var activeTranscriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot {
-        activeTranscriptPresentation.performanceSnapshot
-    }
-
     var activeSessionBindingsAreHydrated: Bool {
         isActiveTranscriptPresentationHydrated(for: currentTabID)
-    }
-
-    /// Whether transcript rendering is currently hiding older compacted turns behind the archive reveal.
-    var isTranscriptWindowCappedWhileActive: Bool {
-        activeTranscriptPresentation.isWindowCappedWhileActive
     }
 
     /// Run state for the active tab
@@ -901,11 +872,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored weak var workspaceManager: WorkspaceManagerViewModel?
     @ObservationIgnored weak var mcpServer: MCPServerViewModel?
 
-    /// Narrow read-only drain probe for the self-compaction terminal worker.
-    func agentSelfCompactHasActiveMCPTools(runID: UUID) -> Bool {
-        mcpServer?.hasActiveToolExecutions(runID: runID) ?? false
-    }
-
     let dataService = AgentSessionDataService.shared
     @ObservationIgnored var sidebarPrioritizedIndexBuilder: SidebarPrioritizedIndexBuilder = { request in
         try await AgentSessionDataService.shared.buildPrioritizedSidebarIndex(request)
@@ -1121,7 +1087,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var retiringMCPSessionTargetDiscardSessionIDByRecoveryID: [UUID: UUID] = [:]
     @ObservationIgnored var provisionalRuntimeTargetIdentityByRecoveryID: [UUID: ProvisionalRuntimeTargetIdentity] = [:]
 
-    let sidebarAutoArchivePolicy = AgentModeSidebarAutoArchivePolicy()
     /// Last-published sidebar content fingerprint. Used by
     /// `syncSidebarUIState(refresh:reason:)` to skip duplicate forced refresh
     /// revisions when sidebar-visible content has not changed. Nil before the
@@ -1225,9 +1190,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     }
 
     nonisolated static let sessionSidebarRestoreRetryLimit = 1
-    nonisolated static let transcriptVisibleItemLimit = 50
-    private nonisolated static let detachedTranscriptVisibleItemBuffer = 5
-    private nonisolated static let detachedTranscriptEvictionChunkSize = 5
     nonisolated static let staleComposerSubmitTargetMessage = AgentSessionComposerSubmitRuntime.staleTargetMessage
 
     #if DEBUG

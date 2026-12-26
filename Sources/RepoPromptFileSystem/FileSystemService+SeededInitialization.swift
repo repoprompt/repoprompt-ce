@@ -409,16 +409,6 @@ package extension FileSystemService {
         return permit
     }
 
-    nonisolated func seededPublicationRecoveryCutIsCurrent(
-        _ proof: FileSystemSeedPublicationActivationProof
-    ) -> Bool {
-        guard let permit = acquireSeededPublicationRecoveryPermit(proof) else {
-            return false
-        }
-        permit.release()
-        return true
-    }
-
     #if DEBUG
         /// Test seam for the real service permit. The callback-side action may
         /// be queued by `onAcquired`; the production publication body remains
@@ -455,14 +445,6 @@ package extension FileSystemService {
         }
         seedInitializationState = nil
         return true
-    }
-
-    /// Compatibility helper for direct service tests. Store publication uses
-    /// the three-step activate/revalidate/finalize protocol above.
-    @discardableResult
-    func completeSeededPublication(initializationID: FileSystemSeedInitializationID) -> Bool {
-        guard let proof = activateSeededPublication(initializationID: initializationID) else { return false }
-        return finalizeSeededPublication(proof)
     }
 
     func abortSeededPreparation(initializationID: FileSystemSeedInitializationID) {

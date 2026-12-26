@@ -41,7 +41,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     typealias NativeToolLivenessState = AgentCodexNativeToolLivenessState
 
     typealias NativeSlashCommand = CodexNativeSlashCommand
-    typealias NativeSlashCommandBehavior = CodexNativeSlashCommandBehavior
     typealias NativeSlashCommandExecutionResult = CodexNativeSlashCommandExecutionResult
     typealias GoalSlashAction = CodexGoalSlashAction
     typealias GoalObjectiveComposition = CodexGoalObjectiveComposition
@@ -102,8 +101,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     typealias CodexRecoveryOutcome = RepoPromptAgentRuntime.CodexRecoveryOutcome
     typealias CodexNativeSessionFallbackReason = RepoPromptAgentRuntime.CodexNativeSessionFallbackReason
     typealias LiveBashRunningApplyResult = RepoPromptAgentRuntime.CodexLiveBashRunningApplyResult
-    typealias RunningBashProcessScanEntry = RepoPromptAgentRuntime.CodexRunningBashProcessScanEntry
-    typealias RunningBashProcessScan = RepoPromptAgentRuntime.CodexRunningBashProcessScan
 
     struct BufferedCodexTurnCompletion {
         let turnID: String
@@ -741,24 +738,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         } else {
             presentationRuntime.codexSelectionChanged(session)
         }
-    }
-
-    func restoreCodexSelection(
-        from agentSession: AgentSession,
-        session: AgentTabSession
-    ) {
-        guard session.selectedAgent == .codexExec else { return }
-        guard let modelRaw = agentSession.agentModel,
-              !modelRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            return
-        }
-        let parsed = CodexModelSpecifier(raw: modelRaw)
-        let normalizedModel = Self.normalizedCodexSelectionModelRaw(from: modelRaw)
-        session.selectedModelRaw = normalizedModel
-        session.selectedReasoningEffortRaw =
-            CodexReasoningEffort.parse(agentSession.agentReasoningEffort)?.rawValue
-                ?? parsed.reasoningEffort?.rawValue
     }
 
     func restoreCodexMetadata(

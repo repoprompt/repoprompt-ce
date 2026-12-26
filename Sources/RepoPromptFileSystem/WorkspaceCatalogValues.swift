@@ -30,16 +30,6 @@ package struct WorkspaceRootByteExactPathKey: Hashable, Comparable {
         }
         return Self(String(decoding: bytes[..<slash], as: UTF8.self))
     }
-
-    package func isSameOrDescendant(of ancestor: Self) -> Bool {
-        if ancestor.bytes.isEmpty {
-            return true
-        }
-        if bytes == ancestor.bytes {
-            return true
-        }
-        return bytes.starts(with: ancestor.bytes + [UInt8(ascii: "/")])
-    }
 }
 
 package struct WorkspaceRootByteExactPathSet: Equatable {
@@ -88,10 +78,6 @@ package struct WorkspaceRootByteExactPathSet: Equatable {
         valuesByKey.keys.sorted()
     }
 
-    package var stringValues: [String] {
-        sortedKeys.map(\.value)
-    }
-
     package func contains(_ key: WorkspaceRootByteExactPathKey) -> Bool {
         valuesByKey[key] != nil
     }
@@ -137,17 +123,6 @@ package struct WorkspaceRootCatalogProjectionEvidence: Equatable {
         self.policyIdentity = policyIdentity
         self.dispositionsByRelativePath = dispositionsByRelativePath
         self.ignoreRulesRevision = ignoreRulesRevision
-    }
-}
-
-package struct WorkspaceRootValidatedCatalogProjection {
-    package let discoverableRelativeFilePaths: WorkspaceRootByteExactPathSet
-    package let policyIgnoredCommittedRegularRelativePaths: WorkspaceRootByteExactPathSet
-    package let policyIdentity: WorkspaceRootCatalogPolicyIdentity
-    package init(discoverableRelativeFilePaths: WorkspaceRootByteExactPathSet, policyIgnoredCommittedRegularRelativePaths: WorkspaceRootByteExactPathSet, policyIdentity: WorkspaceRootCatalogPolicyIdentity) {
-        self.discoverableRelativeFilePaths = discoverableRelativeFilePaths
-        self.policyIgnoredCommittedRegularRelativePaths = policyIgnoredCommittedRegularRelativePaths
-        self.policyIdentity = policyIdentity
     }
 }
 

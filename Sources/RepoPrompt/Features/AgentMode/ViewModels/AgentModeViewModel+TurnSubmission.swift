@@ -29,11 +29,6 @@ extension AgentModeViewModel {
         mcpRuntime.hasCurrentRunCatalogRouteToken(token, tabID: tabID)
     }
 
-    /// Submit a user message to the agent
-    func submitUserMessage(_ text: String) {
-        _ = submitUserTurn(text: text)
-    }
-
     @discardableResult
     func submitUserTurn(text: String) -> UserTurnSubmissionResult {
         guard let tabID = currentTabID else {
@@ -1082,28 +1077,6 @@ extension AgentModeViewModel {
     ) -> Bool {
         selectedAgent != .codexExec || codexCompactionInFlight
     }
-
-    #if DEBUG
-        static func test_validatedSteeringOriginRunID(
-            capturedRunID: UUID?,
-            currentRunID: UUID?
-        ) -> UUID? {
-            validatedSteeringOriginRunID(
-                capturedRunID: capturedRunID,
-                currentRunID: currentRunID
-            )
-        }
-
-        static func test_shouldWakeParentAgentRunWaitersForActiveSubmit(
-            selectedAgent: AgentProviderKind,
-            codexCompactionInFlight: Bool
-        ) -> Bool {
-            shouldWakeParentAgentRunWaitersForActiveSubmit(
-                selectedAgent: selectedAgent,
-                codexCompactionInFlight: codexCompactionInFlight
-            )
-        }
-    #endif
 
     func removeUnconfirmedOptimisticCodexUserItem(
         session: TabSession,

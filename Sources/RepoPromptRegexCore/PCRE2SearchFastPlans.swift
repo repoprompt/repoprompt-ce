@@ -32,16 +32,6 @@ package struct PCRE2LineScanResult: Equatable {
     package let lineMatchCount: Int
 }
 
-package struct PCRE2LineRangeHit: Equatable {
-    package let lineNumber: Int
-    package let byteRange: Range<Int>
-}
-
-package struct PCRE2LineRangeScanResult: Equatable {
-    package let hits: [PCRE2LineRangeHit]
-    package let lineMatchCount: Int
-}
-
 package enum PCRE2LineMode: Equatable {
     case crlf
 }
@@ -76,81 +66,6 @@ package struct PCRE2ASCIIMarkerLinePattern: Equatable {
 
     package func countMatchingLines(in subject: String) -> Int? {
         scanMatchingLines(in: subject, collectMatches: false)?.lineMatchCount
-    }
-
-    package func scanMatchingLineRanges(
-        in subject: String,
-        maxCollectedMatches: Int,
-        shouldCancel: () -> Bool = { false }
-    ) -> PCRE2LineRangeScanResult? {
-        guard maxCollectedMatches > 0 else { return PCRE2LineRangeScanResult(hits: [], lineMatchCount: 0) }
-        if shouldCancel() { return PCRE2LineRangeScanResult(hits: [], lineMatchCount: 0) }
-        guard !markerBytes.isEmpty, !requiredPrefixBytes.isEmpty else { return nil }
-
-        func scan(_ buffer: UnsafeBufferPointer<UInt8>) -> PCRE2LineRangeScanResult? {
-            func collect(capacity requestedCapacity: Int) -> PCRE2LineRangeScanResult? {
-                let capacity = max(0, min(maxCollectedMatches, requestedCapacity))
-                var lineNumbers = Array(repeating: 0, count: capacity)
-                var lineStarts = Array(repeating: 0, count: capacity)
-                var lineEnds = Array(repeating: 0, count: capacity)
-                var collectedCount = 0
-                var lineCount = 0
-                var nonASCII: Int32 = 0
-                let rc = lineNumbers.withUnsafeMutableBufferPointer { lineNumberBuffer in
-                    lineStarts.withUnsafeMutableBufferPointer { lineStartBuffer in
-                        lineEnds.withUnsafeMutableBufferPointer { lineEndBuffer in
-                            markerBytes.withUnsafeBufferPointer { markerBuffer in
-                                requiredPrefixBytes.withUnsafeBufferPointer { prefixBuffer in
-                                    withPCRE2BytePointer(for: buffer) { subjectBase in
-                                        withPCRE2BytePointer(for: markerBuffer) { markerBase in
-                                            withPCRE2BytePointer(for: prefixBuffer) { prefixBase in
-                                                rp_pcre2_ascii_marker_line_range_scan_8(
-                                                    subjectBase,
-                                                    buffer.count,
-                                                    markerBase,
-                                                    markerBuffer.count,
-                                                    digitCount,
-                                                    prefixBase,
-                                                    prefixBuffer.count,
-                                                    caseInsensitive ? 1 : 0,
-                                                    lineNumberBuffer.baseAddress,
-                                                    lineStartBuffer.baseAddress,
-                                                    lineEndBuffer.baseAddress,
-                                                    lineNumberBuffer.count,
-                                                    &collectedCount,
-                                                    &lineCount,
-                                                    &nonASCII
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                guard rc == 0, nonASCII == 0 else { return nil }
-                let hits = (0 ..< collectedCount).map { index in
-                    PCRE2LineRangeHit(lineNumber: lineNumbers[index], byteRange: lineStarts[index] ..< lineEnds[index])
-                }
-                return PCRE2LineRangeScanResult(hits: hits, lineMatchCount: lineCount)
-            }
-
-            let speculativeCapacity = min(maxCollectedMatches, Self.speculativeCollectCapacity)
-            guard let speculative = collect(capacity: speculativeCapacity) else { return nil }
-            if speculative.lineMatchCount <= speculativeCapacity || speculativeCapacity == maxCollectedMatches {
-                return speculative
-            }
-            return collect(capacity: min(maxCollectedMatches, speculative.lineMatchCount))
-        }
-
-        if let contiguous = subject.utf8.withContiguousStorageIfAvailable({ buffer in
-            scan(buffer)
-        }) {
-            return contiguous
-        }
-        let bytes = Array(subject.utf8)
-        return bytes.withUnsafeBufferPointer { scan($0) }
     }
 
     package func scanMatchingLines(
@@ -340,67 +255,6 @@ package struct PCRE2ASCIIWholeWordLiteral: Equatable {
     }
 
     private static let cScanCollectByteLimit = 4 * 1024 * 1024
-
-    private static func matchesWholeWordNeedle(
-        at index: Int,
-        in buffer: UnsafeBufferPointer<UInt8>,
-        lineStart: Int,
-        needle: [UInt8],
-        caseInsensitive: Bool
-    ) -> Bool {
-        let first = caseInsensitive ? asciiLowercase(buffer[index]) : buffer[index]
-        guard first == needle[0] else { return false }
-        if needle.count > 1 {
-            for offset in 1 ..< needle.count {
-                let byte = buffer[index + offset]
-                if byte == 10 || byte == 13 { return false }
-                let hay = caseInsensitive ? asciiLowercase(byte) : byte
-                if hay != needle[offset] { return false }
-            }
-        }
-
-        let previousIsWord = index > lineStart && isASCIIWordByte(buffer[index - 1])
-        let nextIndex = index + needle.count
-        let nextIsWord = nextIndex < buffer.count && buffer[nextIndex] != 10 && buffer[nextIndex] != 13 && isASCIIWordByte(buffer[nextIndex])
-        return !previousIsWord && !nextIsWord
-    }
-
-    private static func lineContainsWholeWordNeedle(
-        _ buffer: UnsafeBufferPointer<UInt8>,
-        range: Range<Int>,
-        needle: [UInt8],
-        caseInsensitive: Bool
-    ) -> Bool {
-        let count = needle.count
-        guard count > 0, range.count >= count else { return false }
-        var index = range.lowerBound
-        let lastStart = range.upperBound - count
-        while index <= lastStart {
-            let current = caseInsensitive ? asciiLowercase(buffer[index]) : buffer[index]
-            if current == needle[0] {
-                var matched = true
-                if count > 1 {
-                    for offset in 1 ..< count {
-                        let hay = caseInsensitive ? asciiLowercase(buffer[index + offset]) : buffer[index + offset]
-                        if hay != needle[offset] {
-                            matched = false
-                            break
-                        }
-                    }
-                }
-                if matched {
-                    let previousIsWord = index > range.lowerBound && isASCIIWordByte(buffer[index - 1])
-                    let nextIndex = index + count
-                    let nextIsWord = nextIndex < range.upperBound && isASCIIWordByte(buffer[nextIndex])
-                    if !previousIsWord, !nextIsWord {
-                        return true
-                    }
-                }
-            }
-            index += 1
-        }
-        return false
-    }
 
     fileprivate static func isASCIIWordByte(_ byte: UInt8) -> Bool {
         (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 95
@@ -641,8 +495,8 @@ package struct PCRE2PathSuffixPattern: Equatable {
     }
 }
 
-extension PCRE2Regex.MatchSession {
-    package func scanMatchingLines(
+package extension PCRE2Regex.MatchSession {
+    func scanMatchingLines(
         in subject: String,
         options: PCRE2LineScanOptions,
         shouldCancel: () -> Bool = { false }

@@ -268,28 +268,6 @@ extension WorkspaceManagerViewModel {
 
     // ------------------------------------------------------------------
 
-    /// Returns the persisted last search query for the *active* workspace, or `nil`
-    /// if none is present.
-    func getLastSearchQuery() -> String? {
-        activeWorkspace?.lastSearchQuery
-    }
-
-    /// Persists the given query string on the currently active workspace.
-    /// No disk I/O is triggered here; the regular polling / save cycle will
-    /// flush the change later.
-    func setLastSearchQuery(_ query: String) {
-        guard let activeId = activeWorkspaceID,
-              let idx = workspaces.firstIndex(where: { $0.id == activeId })
-        else { return }
-
-        // Avoid needless mutations
-        if workspaces[idx].lastSearchQuery != query {
-            workspaces[idx].lastSearchQuery = query
-            workspaces[idx].dateModified = Date()
-            bumpStateVersion(for: activeId)
-        }
-    }
-
     @MainActor
     func setActiveChatTabs(_ tabIDs: Set<UUID>) {
         guard tabsWithActiveChat != tabIDs else { return }
@@ -371,19 +349,6 @@ extension WorkspaceManagerViewModel {
     func removeBeforeSaveListener(_ token: UUID) {
         beforeSaveListeners.removeAll { $0.token == token }
     }
-
-    #if DEBUG
-        /// Returns the number of registered workspace-switch listeners for lifecycle tests.
-        func test_workspaceDidSwitchListenerCount(label: String? = nil) -> Int {
-            guard let label else { return workspaceDidSwitchListeners.count }
-            return workspaceDidSwitchListeners.count { $0.label == label }
-        }
-
-        /// Returns the number of registered before-save listeners for lifecycle tests.
-        func test_beforeSaveListenerCount() -> Int {
-            beforeSaveListeners.count
-        }
-    #endif
 
     func notifyWorkspaceDidSwitch(_ workspace: WorkspaceModel?) {
         for (index, listenerRecord) in workspaceDidSwitchListeners.enumerated() {
@@ -1068,15 +1033,6 @@ extension WorkspaceManagerViewModel {
             .appendingPathComponent("_git_data", isDirectory: true)
     }
 
-    func gitDataTabDirectory(for workspace: WorkspaceModel, tabID: UUID) -> URL {
-        gitDataTabDirectory(for: workspace, tabID: tabID, baseRoot: currentBaseRoot)
-    }
-
-    nonisolated func gitDataTabDirectory(for workspace: WorkspaceModel, tabID: UUID, baseRoot: URL) -> URL {
-        gitDataDirectory(for: workspace, baseRoot: baseRoot)
-            .appendingPathComponent(tabID.uuidString, isDirectory: true)
-    }
-
     nonisolated func ensureBaseRootExists(at baseRoot: URL) throws {
         try AppProfileLocations.current.validateMetadataFile(baseRoot)
         let fm = FileManager.default
@@ -1179,10 +1135,6 @@ extension WorkspaceManagerViewModel {
 
         func debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: UUID) async {
             await domainWorkingCommitTasks[workspaceID]?.value
-        }
-
-        func cancelNextWorkingCommitAfterAuthorityOutcomeForTesting(workspaceID: UUID) {
-            cancelWorkingCommitAfterOutcomeWorkspaceIDsForTesting.insert(workspaceID)
         }
 
         func setWorkspaceSavePreparationDidFinishHandlerForTesting(

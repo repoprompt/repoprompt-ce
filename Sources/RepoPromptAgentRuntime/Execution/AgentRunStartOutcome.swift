@@ -198,9 +198,6 @@ package struct AgentDirectRunStartOptions: Equatable {
 
     package static let `default` = AgentDirectRunStartOptions()
 
-    /// Options for `agent_session_link.send`.
-    package static let crossSessionDelivery = AgentDirectRunStartOptions(ignoresPendingHandoff: true)
-
     /// Options for one overseer-requested provider control command.
     package static func providerControl(_ command: AgentProviderControlCommand) -> AgentDirectRunStartOptions {
         AgentDirectRunStartOptions(

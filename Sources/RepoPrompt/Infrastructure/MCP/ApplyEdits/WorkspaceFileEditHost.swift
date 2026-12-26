@@ -1,18 +1,31 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext
 
 struct WorkspaceFileEditHost: FileEditHost {
-    @MainActor
-    final class WriteReceipt {
-        private(set) var file: WorkspaceFileRecord?
+    final class WriteReceipt: Sendable {
+        private struct State {
+            var file: WorkspaceFileRecord?
+            var destination: WorkspaceFileWriteDestination?
+        }
 
-        private(set) var destination: WorkspaceFileWriteDestination?
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        var file: WorkspaceFileRecord? {
+            state.withLock(\.file)
+        }
+
+        var destination: WorkspaceFileWriteDestination? {
+            state.withLock(\.destination)
+        }
 
         func record(_ result: WorkspaceFileMutationWriteResult, file: WorkspaceFileRecord?) {
-            destination = result.destination
-            self.file = file
+            state.withLock {
+                $0.destination = result.destination
+                $0.file = file
+            }
         }
     }
 
@@ -21,13 +34,28 @@ struct WorkspaceFileEditHost: FileEditHost {
         case create(path: String)
     }
 
+    /// A relative create can run long after its tab lost focus. Project only the
+    /// original selected paths, and only when a new relative path actually needs them.
+    struct CreationSelection {
+        let paths: [String]
+        let lookup: WorkspaceLookupContext
+
+        init(_ paths: [String] = [], lookup: WorkspaceLookupContext = .visibleWorkspace) {
+            self.paths = paths
+            self.lookup = lookup
+        }
+
+        func physicalPaths(for path: String) -> Set<String> {
+            guard !(path as NSString).expandingTildeInPath.hasPrefix("/") else { return [] }
+            return Set(lookup.translateInputPaths(paths))
+        }
+    }
+
     let mutationService: WorkspaceFileMutationService
     let target: Target
-    let selectionCoordinator: WorkspaceSelectionCoordinator?
     let lookupRootScope: WorkspaceLookupRootScope
     let createPathResolutionPolicy: WorkspaceFileCreatePathResolutionPolicy
-    let capturedSelectedPaths: Set<String>?
-    let selectCreatedFiles: Bool
+    let creationSelection: CreationSelection
     let mutationRootMappings: [DomainMutationPhysicalRootMapping]
     let writeReceipt: WriteReceipt?
     /// Bounds only the Git-sync wait of the original-file read, which precedes every write.
@@ -36,22 +64,18 @@ struct WorkspaceFileEditHost: FileEditHost {
     init(
         store: WorkspaceFileContextStore,
         target: Target,
-        selectionCoordinator: WorkspaceSelectionCoordinator? = nil,
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        capturedSelectedPaths: Set<String>? = nil,
+        creationSelection: CreationSelection = .init(),
         createPathResolutionPolicy: WorkspaceFileCreatePathResolutionPolicy = .literalPreferredIfStronger,
-        selectCreatedFiles: Bool = true,
         mutationRootMappings: [DomainMutationPhysicalRootMapping] = [],
         writeReceipt: WriteReceipt? = nil,
         originalReadDeadline: MCPDomainAdmissionDeadline? = nil
     ) {
         mutationService = WorkspaceFileMutationService(store: store)
         self.target = target
-        self.selectionCoordinator = selectionCoordinator
         self.lookupRootScope = lookupRootScope
-        self.capturedSelectedPaths = capturedSelectedPaths
+        self.creationSelection = creationSelection
         self.createPathResolutionPolicy = createPathResolutionPolicy
-        self.selectCreatedFiles = selectCreatedFiles
         self.mutationRootMappings = mutationRootMappings
         self.writeReceipt = writeReceipt
         self.originalReadDeadline = originalReadDeadline
@@ -110,7 +134,7 @@ struct WorkspaceFileEditHost: FileEditHost {
                 content: content,
                 mutationRootMappings: mutationRootMappings
             )
-            await writeReceipt?.record(result, file: file)
+            writeReceipt?.record(result, file: file)
 
         case let .create(path):
             try Task.checkCancellation()
@@ -119,18 +143,11 @@ struct WorkspaceFileEditHost: FileEditHost {
                 content: content,
                 overwrite: overwrite,
                 rootScope: lookupRootScope,
-                selectedFileFullPaths: (path as NSString).expandingTildeInPath.hasPrefix("/") ? [] : selectedFileFullPaths(),
+                selectedFileFullPaths: creationSelection.physicalPaths(for: path),
                 pathResolutionPolicy: createPathResolutionPolicy,
                 mutationRootMappings: mutationRootMappings
             )
-            await writeReceipt?.record(writeResult, file: writeResult.materializedFile)
-            if selectCreatedFiles, let selectionCoordinator, let created = writeResult.materializedFile {
-                _ = await selectionCoordinator.addPathsToActiveSelection(
-                    paths: [created.standardizedFullPath],
-                    mode: "full",
-                    rootScope: lookupRootScope
-                )
-            }
+            writeReceipt?.record(writeResult, file: writeResult.materializedFile)
         }
     }
 
@@ -154,13 +171,5 @@ struct WorkspaceFileEditHost: FileEditHost {
             call.end(span, outcome)
             throw error
         }
-    }
-
-    @MainActor
-    private func selectedFileFullPaths() -> Set<String> {
-        if let capturedSelectedPaths { return capturedSelectedPaths }
-        guard let selectionCoordinator else { return [] }
-        let snapshot = selectionCoordinator.activeSelectionSnapshot(flushPendingUI: true)
-        return Set(StoredSelectionPathNormalization.standardizedPaths(snapshot.selection.selectedPaths))
     }
 }

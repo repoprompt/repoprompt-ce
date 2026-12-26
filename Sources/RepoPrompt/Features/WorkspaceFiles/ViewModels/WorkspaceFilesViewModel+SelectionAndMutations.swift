@@ -15,22 +15,6 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceFilesViewModel {
-    func toggleFolder(_ folder: FolderViewModel, fromSearch: Bool = false) {
-        guard !isLoading, folder.isValid else { return }
-
-        // Flip the entire subtree in a single main-actor pass; no yielding.
-        performSelectionBatch {
-            let newState: CheckboxState = (folder.checkboxState == .unchecked) ? .checked : .unchecked
-            setFolderStateOnSubtree(folder, newState: newState)
-        }
-
-        // One cheap recompute from this folder up to the root (O(depth)).
-        recomputeAncestorStates(startingAt: folder)
-
-        // Notify any listeners that the folder row can refresh UI affordances.
-        folderRefreshPublisher.send(folder)
-    }
-
     /**
      @MainActor
      func setFolderStateOnSubtree(_ folder: FolderViewModel, newState: CheckboxState) {
@@ -68,36 +52,6 @@ extension WorkspaceFilesViewModel {
                 }
             }
             current.updateCheckboxStateImmediately(newState: newState)
-        }
-    }
-
-    @MainActor
-    private func setFolderStateToUncheckedOnlyWhereChecked(_ folder: FolderViewModel) {
-        // Batch uncheck all checked files in the subtree
-        performSelectionBatch {
-            var stack: [FolderViewModel] = [folder]
-            while let current = stack.popLast() {
-                for child in current.children {
-                    switch child {
-                    case let .folder(subFolder):
-                        stack.append(subFolder)
-                    case let .file(childFile):
-                        if childFile.isChecked {
-                            childFile.setIsChecked(false)
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fast O(depth) recompute up the chain instead of full recursive walk
-        recomputeAncestorStates(startingAt: folder)
-    }
-
-    @MainActor
-    private func updateFolderStates() {
-        for rootFolder in rootFolders {
-            _ = updateFolderStateRecursive(rootFolder)
         }
     }
 
@@ -260,43 +214,6 @@ extension WorkspaceFilesViewModel {
         return nil
     }
 
-    @MainActor
-    private func clearFolderSelectionRecursive(_ folder: FolderViewModel) {
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [folder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            for child in current.children {
-                switch child {
-                case let .folder(childFolder):
-                    stack.append(childFolder)
-                case let .file(childFile):
-                    childFile.setIsChecked(false)
-                }
-            }
-        }
-    }
-
-    private func updateSelectedFiles() async {
-        let selected = await withTaskGroup(of: [FileViewModel].self) { group in
-            for folder in self.rootFolders {
-                group.addTask {
-                    await self.getAllSelectedFiles(in: folder)
-                }
-            }
-
-            var allSelected: [FileViewModel] = []
-            for await folderSelected in group {
-                allSelected.append(contentsOf: folderSelected)
-            }
-            return allSelected
-        }
-
-        // Keep both collections consistent
-        let newIDs = Set(selected.map(\.id))
-        commitSelectionState(selected, newIDs)
-    }
-
     func isFileSelected(_ requestedPath: String) -> Bool {
         let trimmedRequest = requestedPath.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -308,75 +225,6 @@ extension WorkspaceFilesViewModel {
             return true
         }
         return false
-    }
-
-    @MainActor
-    private func getAllSelectedFiles(in folder: FolderViewModel) async -> [FileViewModel] {
-        var files: [FileViewModel] = []
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [folder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            for child in current.children {
-                switch child {
-                case let .file(file) where file.isChecked:
-                    files.append(file)
-                case let .folder(subFolder):
-                    stack.append(subFolder)
-                default:
-                    break
-                }
-            }
-        }
-        return files
-    }
-
-    @MainActor
-    func updateParentFolders(for item: any FileSystemItemViewModel) async {
-        if let fileVM = item as? FileViewModel {
-            var curFolder = fileVM.parentFolder
-            while let folder = curFolder {
-                folder.updateCheckboxStateImmediately()
-                curFolder = folder.parent
-            }
-        } else if let folderVM = item as? FolderViewModel {
-            var curFolder = folderVM.parent
-            while let parentFolder = curFolder {
-                parentFolder.updateCheckboxStateImmediately()
-                curFolder = parentFolder.parent
-            }
-        }
-    }
-
-    func findParentFolder(for item: any FileSystemItemViewModel) async -> FolderViewModel? {
-        for rootFolder in rootFolders {
-            if let parent = await findParentFolderRecursive(rootFolder, item) {
-                return parent
-            }
-        }
-        return nil
-    }
-
-    private func findParentFolderRecursive(_ folder: FolderViewModel, _ item: any FileSystemItemViewModel) async -> FolderViewModel? {
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [folder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            for child in current.children {
-                switch child {
-                case let .folder(childFolder):
-                    if childFolder.id == item.id {
-                        return current
-                    }
-                    stack.append(childFolder)
-                case let .file(childFile):
-                    if childFile.id == item.id {
-                        return current
-                    }
-                }
-            }
-        }
-        return nil
     }
 
     private func createFileThroughWorkspaceStore(
@@ -436,17 +284,6 @@ extension WorkspaceFilesViewModel {
         try await workspaceFileContextStore.deleteFile(rootID: workspaceRoot.id, relativePath: correctedPath)
     }
 
-    private func moveItemToTrashThroughWorkspaceStore(
-        rootPath: String,
-        correctedPath: String
-    ) async throws {
-        let rootKey = StandardizedPath.absolute(rootPath)
-        guard let workspaceRoot = workspaceFileContextRootsByRootKey[rootKey] else {
-            throw FileManagerError.fileSystemServiceNotFoundWithContext("Workspace store root unavailable for '\(rootKey)'.")
-        }
-        try await workspaceFileContextStore.moveItemToTrash(rootID: workspaceRoot.id, relativePath: correctedPath)
-    }
-
     func createFile(atRelativePath userPath: String, content: String, selectAfterCreate: Bool = true) async throws {
         let selectedPaths = Set(selectedFiles.map(\.fullPath))
         guard let creationResult = await workspaceFileContextStore.findCreationPath(
@@ -493,225 +330,6 @@ extension WorkspaceFilesViewModel {
         }
     }
 
-    enum CreatePathResolutionPolicy {
-        case literalPreferredIfStronger
-        case canonicalAliasFirst
-    }
-
-    @MainActor
-    func writeFileFromTool(
-        userPath: String,
-        content: String,
-        ifExists: String,
-        selectAfterCreate: Bool,
-        pathResolutionPolicy: CreatePathResolutionPolicy = .literalPreferredIfStronger
-    ) async throws {
-        let resolverRoots = visibleRootFolders.map {
-            CreatePathPreflight.Root(id: $0.id, name: $0.name, fullPath: $0.fullPath)
-        }
-
-        let preflight: CreatePathPreflight.Result
-        do {
-            // Use relaxed mode: allow relative paths without alias if they can be resolved unambiguously
-            preflight = try CreatePathPreflight.validate(
-                userPath: userPath,
-                visibleRoots: resolverRoots,
-                mode: .allowImplicitRootIfUnambiguous
-            )
-        } catch let error as CreatePathPreflight.Error {
-            switch error {
-            case .emptyPath:
-                throw FileManagerError.fileSystemServiceNotFoundWithContext("path is required for file creation.")
-            case let .ambiguousAlias(alias, matchingRoots):
-                let rendered = matchingRoots.map(\.renderedLabel).joined(separator: "; ")
-                throw FileManagerError.fileSystemServiceNotFoundWithContext(
-                    "Ambiguous root alias '\(alias)'. It matches multiple loaded roots: \(rendered). " +
-                        "Use an absolute path or rename roots so aliases are unique."
-                )
-            case let .missingAliasWithMultipleRoots(loadedRoots):
-                // This case should no longer be thrown in relaxed mode, but keep for safety
-                let rootsList = loadedRoots.map(\.renderedLabel).joined(separator: "; ")
-                throw FileManagerError.fileSystemServiceNotFoundWithContext(
-                    "Multiple workspace roots are loaded; new files must use either an absolute path inside a loaded root " +
-                        "(e.g., '/path/to/root/new_file.swift') or a root-alias prefixed path 'RootName/...'. " +
-                        "Loaded roots: \(rootsList)"
-                )
-            }
-        }
-
-        let standardizedInput = preflight.normalizedPath
-        let policy = ifExists.lowercased()
-        if policy != "overwrite", policy != "error" {
-            throw FileManagerError.fileSystemServiceNotFoundWithContext(
-                "Invalid if_exists value '\(ifExists)'. Use 'error' or 'overwrite'."
-            )
-        }
-
-        if pathResolutionPolicy == .literalPreferredIfStronger, let literalCreateResult = resolvedLiteralCreateResult(
-            for: standardizedInput,
-            preflight: preflight
-        ) {
-            try await writeFileFromTool(
-                usingResolvedCreationResult: literalCreateResult,
-                userPath: userPath,
-                content: content,
-                ifExistsPolicy: policy,
-                selectAfterCreate: selectAfterCreate
-            )
-            return
-        }
-
-        // Safety: if the target is an existing folder, fail fast.
-        if findFolder(atPath: standardizedInput) != nil {
-            throw FileManagerError.fileSystemServiceNotFoundWithContext("'\(userPath)' resolves to a folder. Provide a file path.")
-        }
-
-        // Existing file: overwrite or error.
-        if await fileExistsStrictly(atPath: standardizedInput) {
-            if policy == "overwrite" {
-                try await editFile(atRelativePath: standardizedInput, newContent: content)
-                return
-            }
-            throw FileManagerError.fileSystemServiceNotFoundWithContext("path already exists: \(userPath)")
-        }
-
-        // Check if we need unambiguous resolution (multi-root + relative + no alias prefix)
-        let needsUnambiguousResolution =
-            !preflight.isAbsolute &&
-            preflight.aliasCheck == .notPrefixed &&
-            visibleRootFolders.count > 1
-
-        if needsUnambiguousResolution {
-            // Use the new unambiguous resolution path
-            try await createFileFromToolUnambiguously(
-                atUserPath: standardizedInput,
-                content: content,
-                selectAfterCreate: selectAfterCreate
-            )
-        } else {
-            // Standard creation path (single root, absolute path, or alias-prefixed)
-            try await createFile(atRelativePath: standardizedInput, content: content, selectAfterCreate: selectAfterCreate)
-        }
-    }
-
-    @MainActor
-    private func writeFileFromTool(
-        usingResolvedCreationResult creationResult: FileCreationResult,
-        userPath: String,
-        content: String,
-        ifExistsPolicy: String,
-        selectAfterCreate: Bool
-    ) async throws {
-        let correctedPath = creationResult.componentsToCreate.joined(separator: "/")
-        let absolutePath = StandardizedPath.join(
-            standardizedRoot: creationResult.rootFolder.rootPath,
-            standardizedRelativePath: correctedPath
-        )
-
-        switch existingItemKind(atAbsolutePath: absolutePath) {
-        case .folder:
-            throw FileManagerError.fileSystemServiceNotFoundWithContext("'\(userPath)' resolves to a folder. Provide a file path.")
-        case .file:
-            if ifExistsPolicy == "overwrite" {
-                try await editFileFromTool(atPath: absolutePath, newContent: content)
-                return
-            }
-            throw FileManagerError.fileSystemServiceNotFoundWithContext("path already exists: \(userPath)")
-        case nil:
-            break
-        }
-
-        try await performCreateFromResult(
-            creationResult: creationResult,
-            content: content,
-            selectAfterCreate: selectAfterCreate
-        )
-    }
-
-    /// Creates a file with unambiguous root resolution for multi-root workspaces.
-    /// Used when the user provides a relative path without a root alias.
-    @MainActor
-    private func createFileFromToolUnambiguously(
-        atUserPath userPath: String,
-        content: String,
-        selectAfterCreate: Bool
-    ) async throws {
-        let selectedPaths = Set(selectedFiles.map(\.fullPath))
-        guard let resolution = await workspaceFileContextStore.resolveCreationPath(
-            userPath: userPath,
-            rootScope: .visibleWorkspace,
-            selectedFileFullPaths: selectedPaths,
-            mode: .requireUnambiguous
-        ) else {
-            // Could not resolve within workspace
-            let roots = visibleRootFolders.map(\.name).joined(separator: ", ")
-            let msg = "Could not resolve a destination within the current workspace for '\(userPath)'. " +
-                "Loaded roots: \(roots). Use 'manage_workspaces' to switch to a workspace containing this path, " +
-                "or ensure the path is inside one of these folders."
-            throw FileManagerError.fileSystemServiceNotFoundWithContext(msg)
-        }
-
-        switch resolution {
-        case let .ambiguous(candidateRootPaths):
-            // Multiple roots match equally - ask user to disambiguate
-            let rootNames = candidateRootPaths.compactMap { path -> String? in
-                visibleRootFolders.first { $0.fullPath == path }?.name
-            }
-            let candidates = rootNames.isEmpty
-                ? candidateRootPaths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
-                : rootNames.joined(separator: ", ")
-
-            throw FileManagerError.fileSystemServiceNotFoundWithContext(
-                "Path '\(userPath)' could match multiple workspace roots: \(candidates). " +
-                    "Please disambiguate using 'RootName/\(userPath)' or provide an absolute path."
-            )
-
-        case let .unique(creationResult):
-            // Unambiguous - proceed with creation using the resolved result
-            try await performCreateFromResult(
-                creationResult: creationResult,
-                content: content,
-                selectAfterCreate: selectAfterCreate
-            )
-        }
-    }
-
-    /// Executes file creation using a pre-resolved FileCreationResult.
-    @MainActor
-    private func performCreateFromResult(
-        creationResult: FileCreationResult,
-        content: String,
-        selectAfterCreate: Bool
-    ) async throws {
-        // Find the actual root folder from our list
-        let standardizedCreationRootPath = (creationResult.rootFolder.fullPath as NSString).standardizingPath
-        guard let rootFolder = rootFolders.first(where: { $0.standardizedFullPath == standardizedCreationRootPath }) else {
-            let msg = "Internal error: computed creation root is not currently loaded."
-            throw FileManagerError.fileSystemServiceNotFoundWithContext(msg)
-        }
-
-        let correctedPath = creationResult.componentsToCreate.joined(separator: "/")
-
-        // Insert canonical key BEFORE the FS operation to avoid race with incoming FSEvents.
-        let creationKey = makeCreationKey(rootFullPath: rootFolder.fullPath, relPath: correctedPath)
-        if selectAfterCreate {
-            newlyCreatedFilePaths.insert(creationKey)
-        }
-        do {
-            try await createFileThroughWorkspaceStore(
-                rootFolder: rootFolder,
-                correctedPath: correctedPath,
-                content: content
-            )
-        } catch {
-            // Roll back the marker on failure to avoid stale selection entries.
-            if selectAfterCreate {
-                newlyCreatedFilePaths.remove(creationKey)
-            }
-            throw error
-        }
-    }
-
     // MARK: - Public file‑rename API
 
     @MainActor
@@ -725,49 +343,6 @@ extension WorkspaceFilesViewModel {
         let wasSelected = selectedFiles.contains { $0.standardizedFullPath == oldAbs }
         if wasSelected {
             newlyCreatedFilePaths.insert(selectionKey)
-        }
-
-        do {
-            try await moveFileThroughWorkspaceStore(
-                rootFolder: context.rootFolder,
-                oldRel: context.oldRel,
-                newRel: context.newRel
-            )
-        } catch {
-            if wasSelected {
-                newlyCreatedFilePaths.remove(selectionKey)
-            }
-            throw error
-        }
-
-        let standardizedRoot = context.rootFolder.standardizedFullPath
-        await migrateSlicesForRename(rootPath: standardizedRoot, from: context.oldRel, to: context.newRel)
-    }
-
-    @MainActor
-    func renameFileFromTool(oldPath: String, newPath: String) async throws {
-        let context = try await resolveMoveContext(oldPath: oldPath, newPath: newPath)
-        let selectionKey = makeCreationKey(rootFullPath: context.rootFolder.fullPath, relPath: context.newRel)
-        let oldAbs = StandardizedPath.join(
-            standardizedRoot: context.rootFolder.standardizedFullPath,
-            standardizedRelativePath: StandardizedPath.relative(context.oldRel)
-        )
-        let wasSelected = selectedFiles.contains { $0.standardizedFullPath == oldAbs }
-        if wasSelected {
-            newlyCreatedFilePaths.insert(selectionKey)
-        }
-
-        let destAbs = StandardizedPath.join(
-            standardizedRoot: context.rootFolder.standardizedFullPath,
-            standardizedRelativePath: StandardizedPath.relative(context.newRel)
-        )
-        if fileHierarchyIndex.filesByFullPath[destAbs] != nil ||
-            fileHierarchyIndex.foldersByFullPath[destAbs] != nil
-        {
-            if wasSelected {
-                newlyCreatedFilePaths.remove(selectionKey)
-            }
-            throw FileManagerError.fileSystemServiceNotFoundWithContext("destination already exists: \(newPath)")
         }
 
         do {
@@ -1000,79 +575,12 @@ extension WorkspaceFilesViewModel {
         return rootStd + "|" + relStd
     }
 
-    /// Returns the *top‑level* root folder that should own the new file,
-    /// together with the **relative path components** that still need to be
-    /// created inside that root.
-    ///
-    /// The routine now performs *two* scans per root:
-    ///   1. starting at component‑index 0 (the normal case)
-    ///   2. starting at component‑index 1  ➜  "ignore the 1st component"
-    ///
-    /// Whichever of the two yields the deeper match is kept.
-    /// Finally, all roots are compared and the best overall candidate is
-    /// returned.  If two (or more) roots tie after all heuristics, `nil` is
-    /// returned so the caller can ask the user to disambiguate.
-    /// Optimised lookup: try the absolute-path index first (O(1));
-    /// fall back to the legacy DFS only if the index misses.
-    ///
-    /// - Parameter relativePath: path **relative to the repo root** (no leading "/").
-    func findFolderRecursive(
-        in folder: FolderViewModel,
-        relativePath: String
-    ) -> FolderViewModel? {
-        // ❶ Fast path – absolute-path index
-        if !relativePath.isEmpty {
-            let absPath = (
-                (folder.rootPath as NSString)
-                    .appendingPathComponent(relativePath) as NSString
-            )
-            .standardizingPath
-            if let hit = fileHierarchyIndex.foldersByFullPath[absPath] {
-                return hit // ✅ O(1)
-            }
-        }
-
-        // ❷ Slow path – depth-first search (only during early loads)
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [folder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            if current.relativePath == relativePath { return current }
-            for child in current.children {
-                if case let .folder(sub) = child {
-                    stack.append(sub)
-                }
-            }
-        }
-        return nil
-    }
-
-    /// Search for a folder path among all root folders
-    func findFolderRecursive(inAnyRoot path: String) -> FolderViewModel? {
-        for root in rootFolders {
-            if let foundFolder = findFolderRecursive(in: root, relativePath: path) {
-                return foundFolder
-            }
-        }
-        return nil
-    }
-
     func editFile(atRelativePath relativePath: String, newContent: String) async throws {
         try await editFileInternal(
             atPath: relativePath,
             newContent: newContent,
             profile: .uiAssisted,
             exactMatchOnly: false
-        )
-    }
-
-    @MainActor
-    func editFileFromTool(atPath path: String, newContent: String) async throws {
-        try await editFileInternal(
-            atPath: path,
-            newContent: newContent,
-            profile: .mcpRead,
-            exactMatchOnly: true
         )
     }
 
@@ -1148,18 +656,6 @@ extension WorkspaceFilesViewModel {
         }
     }
 
-    func trashFileFromTool(atPath path: String) async throws {
-        let context = try await resolveDeleteContext(userPath: path, requiresAbsoluteForToolDelete: true)
-        do {
-            try await moveItemToTrashThroughWorkspaceStore(
-                rootPath: context.rootPath,
-                correctedPath: context.correctedPath
-            )
-        } catch {
-            throw FileSystemError.failedToDeleteFile(error)
-        }
-    }
-
     private func resolveDeleteContext(
         userPath: String,
         requiresAbsoluteForToolDelete: Bool = false
@@ -1177,11 +673,6 @@ extension WorkspaceFilesViewModel {
         }
 
         return (rootPath: location.rootPath, correctedPath: location.correctedPath)
-    }
-
-    @MainActor
-    func deleteAbsolutePathRequiredMessage(for userPath: String) -> String {
-        deletePathRejectionMessage(for: userPath, normalizedPath: normalizeUserInputPath(userPath))
     }
 
     @MainActor

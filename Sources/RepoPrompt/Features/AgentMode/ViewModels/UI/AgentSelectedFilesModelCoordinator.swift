@@ -658,10 +658,6 @@ final class AgentSelectedFilesModelCoordinator {
         }
     }
 
-    func resetDebugStats() {
-        debugStats = AgentSelectedFilesModelDebugStats()
-    }
-
     private func modelByPreservingKnownFileMetrics(
         in model: AgentContextExportModel,
         identity: AgentSelectedFilesModelIdentity,

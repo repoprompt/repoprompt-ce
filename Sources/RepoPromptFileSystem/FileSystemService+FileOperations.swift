@@ -261,15 +261,6 @@ extension FileSystemService {
         await awaitMutationDrain(conflictingWith: relativePaths, didRegister: nil)
     }
 
-    #if DEBUG
-        package func awaitMutationDrainForTesting(
-            conflictingWith relativePaths: Set<String>,
-            didRegister: @escaping @Sendable () -> Void
-        ) async {
-            await awaitMutationDrain(conflictingWith: relativePaths, didRegister: didRegister)
-        }
-    #endif
-
     private func awaitMutationDrain(
         conflictingWith relativePaths: Set<String>,
         didRegister: (@Sendable () -> Void)?
@@ -946,11 +937,6 @@ extension FileSystemService {
             [.fileModified(publication.relativePath, publication.modificationDate)],
             source: .syntheticMutation
         )
-    }
-
-    package func checkFilePermissions(atRelativePath relativePath: String) -> Bool {
-        let fullPath = fullPath(forRelativePath: relativePath)
-        return fm.isWritableFile(atPath: fullPath)
     }
 
     package func getFileModificationDate(atRelativePath relativePath: String) async throws -> Date {

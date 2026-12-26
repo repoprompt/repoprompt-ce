@@ -145,15 +145,6 @@ package extension FileSystemService {
         return path[idx] == "/"
     }
 
-    func relativePathFor(_ absolutePath: String) -> String {
-        switch mapToRelativeEventPath(absolutePath) {
-        case let .inside(relative):
-            relative
-        case let .outside(original):
-            original
-        }
-    }
-
     func parentDirectory(of relativePath: String) -> String {
         guard let slashIndex = relativePath.lastIndex(of: "/") else {
             return ""
@@ -205,16 +196,6 @@ package extension FileSystemService {
         }
         let idx = path.index(path.startIndex, offsetBy: base.count)
         return path[idx] == "/"
-    }
-}
-
-// MARK: - FileManager extension
-
-package extension FileManager {
-    func isFolder(atPath path: String) -> Bool {
-        var isDir: ObjCBool = false
-        fileExists(atPath: path, isDirectory: &isDir)
-        return isDir.boolValue
     }
 }
 

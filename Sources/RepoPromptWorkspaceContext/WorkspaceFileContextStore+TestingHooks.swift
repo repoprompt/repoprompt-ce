@@ -69,10 +69,6 @@ extension WorkspaceFileContextStore {
             codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase
         }
 
-        func codemapEligibilityFlightCountForTesting() -> Int {
-            codemapEligibilityFlightsByRootEpoch.count
-        }
-
         /// Counts of live per-subscriber stream continuations. A released
         /// subscriber's slot is removed via `onTermination`, so these should
         /// return to zero after the subscribing view model is released.
@@ -84,22 +80,6 @@ extension WorkspaceFileContextStore {
                 codemapMarkerReadinessContinuations.count,
                 codemapRootStatusContinuations.count
             )
-        }
-
-        func codemapGraphIndexBuildRetrySnapshotForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch
-        ) -> (attempt: Int, deadlineNanoseconds: UInt64)? {
-            codemapGraphIndexBuildRetriesByRootEpoch[rootEpoch].map {
-                (attempt: $0.attempt, deadlineNanoseconds: $0.deadlineNanoseconds)
-            }
-        }
-
-        func codemapGraphIndexRetryExhaustionForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch
-        ) -> (attempt: Int, uptimeNanoseconds: UInt64)? {
-            codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch].map {
-                (attempt: $0.attempt, uptimeNanoseconds: $0.uptimeNanoseconds)
-            }
         }
 
         package func debugAcquireCodemapGraphIndexAdmissionHold(
@@ -619,13 +599,6 @@ extension WorkspaceFileContextStore {
             return await engine.sourceMode(rootEpoch: rootEpoch)
         }
 
-        func codemapBindingEngineAccountingForTesting(
-            rootID: UUID
-        ) async -> WorkspaceCodemapBindingEngineAccounting? {
-            guard let owner = debugCodemapBindingEngine(rootID: rootID) else { return nil }
-            return await owner.engine.accounting()
-        }
-
         func debugSetCodemapGraphIndexExecutionStateForTesting(
             rootID: UUID,
             state: WorkspaceCodemapGraphIndexExecutionState
@@ -690,32 +663,12 @@ extension WorkspaceFileContextStore {
             rootLoadSettlementHandlerForTesting = handler
         }
 
-        func setSessionWorktreeDrainDidEnterLoadFlightWaitHandler(
-            _ handler: (@Sendable () -> Void)?
-        ) {
-            sessionWorktreeDrainDidEnterLoadFlightWaitHandler = handler
-        }
-
-        func sessionWorktreeDrainLoadFlightWaiterCountForTesting() -> Int {
-            sessionWorktreeDrainLoadFlightWaiterCount
-        }
-
         func setRootLoadDidJoinInFlightHandler(_ handler: (@Sendable (String) async -> Void)?) {
             rootLoadDidJoinInFlightHandler = handler
         }
 
         func setRootUnloadDidDetachHandler(_ handler: (@Sendable ([String]) async -> Void)?) {
             rootUnloadDidDetachHandler = handler
-        }
-
-        func setEnsureIndexedFilesEligibilityDidResolveHandler(_ handler: (@Sendable (UUID, String) async -> Void)?) {
-            ensureIndexedFilesEligibilityDidResolveHandler = handler
-        }
-
-        func setContextBuilderSelectionCandidateEligibilityDidResolveHandler(
-            _ handler: (@Sendable (UUID) async -> Void)?
-        ) {
-            contextBuilderSelectionCandidateEligibilityDidResolveHandler = handler
         }
 
         func setContextBuilderSelectionCandidateDidRegisterHandler(
@@ -787,10 +740,6 @@ extension WorkspaceFileContextStore {
             watcherSinkWillApplyHandler = handler
         }
 
-        func setPublisherIngressWillWaitHandler(_ handler: (@Sendable (Set<UUID>) async -> Void)?) {
-            publisherIngressWillWaitHandler = handler
-        }
-
         func setWatcherPublisherIngressDidOpenHandler(_ handler: (@Sendable (UUID, UUID) async -> Void)?) {
             watcherPublisherIngressDidOpenHandler = handler
         }
@@ -801,14 +750,6 @@ extension WorkspaceFileContextStore {
 
         func watcherInfrastructureFlightCountForTesting(rootID: UUID) -> Int {
             watcherInfrastructureFlightsByKey.keys.count(where: { $0.rootID == rootID })
-        }
-
-        func setWatcherServiceStateWillReconcileHandler(_ handler: (@Sendable (UUID, Bool) async -> Void)?) {
-            watcherServiceStateWillReconcileHandler = handler
-        }
-
-        func setWatcherStopWillBeginHandler(_ handler: (@Sendable (UUID) async -> Void)?) {
-            watcherStopWillBeginHandler = handler
         }
 
         func setWrappedWatcherRecoveryDidSnapshotManagedOnlyIgnoredFilePathsHandlerForTesting(
@@ -827,12 +768,6 @@ extension WorkspaceFileContextStore {
             _ handler: (@Sendable (UUID) async -> Void)?
         ) {
             wrappedWatcherRecoveryWillRestoreLatestManagedOnlyIgnoredFilePathsHandler = handler
-        }
-
-        func setRootUnloadTerminationDidCompleteHandler(
-            _ handler: (@Sendable (WorkspaceRootUnloadTerminationDiagnostics) async -> Void)?
-        ) {
-            rootUnloadTerminationDidCompleteHandler = handler
         }
 
         func setAppliedIngressDidCaptureWatermarksHandler(_ handler: (@Sendable ([UUID: UInt64]) async -> Void)?) {
@@ -957,28 +892,6 @@ extension WorkspaceFileContextStore {
             await gate.wait()
         }
 
-        func setWatcherActivationFailureForNewServicesForTesting(
-            _ failurePoint: FileSystemService.WatcherActivationFailurePoint?
-        ) {
-            watcherActivationFailurePointForNewServicesForTesting = failurePoint
-        }
-
-        func setSeededShardPreparationFailureForTesting(_ enabled: Bool) {
-            seededShardPreparationShouldFailForTesting = enabled
-        }
-
-        func setPendingSeededRootDidBecomeReadyHandler(
-            _ handler: (@Sendable (String) async -> Void)?
-        ) {
-            pendingSeededRootDidBecomeReadyHandler = handler
-        }
-
-        func setPendingSeededRootDidActivateHandler(
-            _ handler: (@Sendable (String) async -> Void)?
-        ) {
-            pendingSeededRootDidActivateHandler = handler
-        }
-
         func setSeededPublicationActivationFailureForTesting(_ shouldFail: Bool) {
             seededPublicationActivationShouldFailForTesting = shouldFail
         }
@@ -1020,15 +933,6 @@ extension WorkspaceFileContextStore {
 
         func waitForPublishedSeededAuthorityWaiterForTesting(rootID: UUID) async {
             while publishedSeededAuthorityWaitersByRootID[rootID]?.isEmpty != false {
-                await Task.yield()
-            }
-        }
-
-        func waitForPublishedSeededAuthorityMutationDepthForTesting(
-            rootID: UUID,
-            atLeast expectedDepth: Int
-        ) async {
-            while (publishedSeededAuthorityStatesByRootID[rootID]?.activeMutationDepth ?? 0) < expectedDepth {
                 await Task.yield()
             }
         }
@@ -1356,20 +1260,6 @@ extension WorkspaceFileContextStore {
             )
         }
 
-        func retainedReadSearchDiagnosticRootIDsForTesting() -> Set<UUID> {
-            Set(scopedIngressBarrierLaunchCountsByRootID.keys)
-                .union(scopedIngressBarrierJoinCountsByRootID.keys)
-                .union(scopedIngressBarrierSuccessorCountsByRootID.keys)
-                .union(scopedIngressBarrierCoalescedSuccessorCountsByRootID.keys)
-                .union(scopedIngressBarrierCompletionCountsByRootID.keys)
-                .union(scopedIngressBarrierNoopCountsByRootID.keys)
-                .union(scopedIngressBarrierTotalWaitMillisecondsByRootID.keys)
-                .union(scopedIngressBarrierMaxWaitMillisecondsByRootID.keys)
-                .union(lastCompletedScopedIngressBarrierByRootID.keys)
-                .union(publicationInvalidationHistoryByRootID.keys)
-                .union(rootCrawlCountsByRootID.keys)
-        }
-
         func recordScopedIngressBarrierCompletion(
             rootID: UUID,
             token: UInt64,
@@ -1448,14 +1338,6 @@ extension WorkspaceFileContextStore {
             return (now - start) / 1_000_000
         }
 
-        func searchDecodedContentCacheSnapshotForTesting() async -> WorkspaceSearchDecodedContentCache.Snapshot {
-            await searchDecodedContentCache.snapshotForTesting()
-        }
-
-        func interactiveReadCacheSnapshotForTesting() async -> WorkspaceInteractiveReadCache.Snapshot {
-            await interactiveReadCache.snapshotForTesting()
-        }
-
         package func searchLaneSnapshotForTesting() async -> StoreBackedWorkspaceSearchLane.Snapshot {
             await storeBackedSearchLane.snapshotForTesting()
         }
@@ -1466,52 +1348,11 @@ extension WorkspaceFileContextStore {
             await storeBackedSearchLane.configureForTesting(configuration)
         }
 
-        func resetSearchLaneConfigurationForTesting() async -> StoreBackedWorkspaceSearchLane.DebugConfigurationUpdateResult {
-            await storeBackedSearchLane.resetConfigurationForTesting()
-        }
-
-        func setSearchLanePermitAcquiredHandlerForTesting(
-            _ handler: (@Sendable () async -> Void)?
-        ) async {
-            await storeBackedSearchLane.setPermitAcquiredHandlerForTesting(handler)
-        }
-
-        func setStoreEditDeferredPublicationDidRegisterHandlerForTesting(
-            _ handler: (@Sendable (UUID, String) async -> Void)?
-        ) {
-            storeEditDeferredPublicationDidRegisterHandler = handler
-        }
-
         func setCreateFilePostDiskWriteHandlerForTesting(
             _ handler: (@Sendable (UUID, String) async throws -> Void)?
         ) {
             createFilePostDiskWriteHandlerForTesting = handler
         }
 
-        func setSearchContentReadChunkHandlerForTesting(
-            rootID: UUID,
-            _ handler: (@Sendable (String) async -> Void)?
-        ) async throws {
-            let state = try state(for: rootID)
-            await state.service.setContentReadChunkHandlerForTesting(handler)
-        }
-
-        func resetSearchContentFingerprintRequestCountForTesting(rootID: UUID) async throws {
-            let state = try state(for: rootID)
-            await state.service.resetContentFingerprintRequestCountForTesting()
-        }
-
-        func searchContentFingerprintRequestCountForTesting(rootID: UUID) async throws -> Int {
-            let state = try state(for: rootID)
-            return await state.service.contentFingerprintRequestCountSnapshotForTesting()
-        }
-
-        func setCachedSearchContentWatcherActiveOverrideForTesting(
-            rootID: UUID,
-            _ isActive: Bool?
-        ) async throws {
-            let state = try state(for: rootID)
-            await state.service.setCachedSearchContentWatcherActiveOverrideForTesting(isActive)
-        }
     #endif
 }

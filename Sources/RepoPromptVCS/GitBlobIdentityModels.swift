@@ -487,25 +487,3 @@ package struct GitBlobIdentityBatch: Equatable {
         self.failure = failure
     }
 }
-
-package struct GitBlobShadowDiagnostics: Equatable {
-    package let eligibleOpportunityCount: UInt64
-    package let digestMatchCount: UInt64
-    package let digestMismatchCount: UInt64
-
-    package init(
-        eligibleOpportunityCount: UInt64,
-        digestMatchCount: UInt64,
-        digestMismatchCount: UInt64
-    ) {
-        self.eligibleOpportunityCount = eligibleOpportunityCount
-        self.digestMatchCount = digestMatchCount
-        self.digestMismatchCount = digestMismatchCount
-    }
-}
-
-package enum GitBlobShadowValidationResult: Equatable {
-    case notEligible
-    case match
-    case mismatch
-}

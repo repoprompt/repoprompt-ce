@@ -16,12 +16,6 @@ import SwiftUI
 extension WorkspaceManagerViewModel {
     // MARK: - Folder Management
 
-    func unloadAllFolders(from workspace: WorkspaceModel) async {
-        if workspace.id == activeWorkspace?.id {
-            await fileManager.unloadAllRootFolders()
-        }
-    }
-
     func updateGlobalStoragePath(_ selectedURL: URL) throws {
         let locations = AppProfileLocations.current
         let newURL = locations.identity.buildFlavor == .debug
@@ -951,28 +945,6 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    /// Creates a new preset with auto-numbered name (Preset #1, #2, etc.)
-    func createNumericPreset(for workspace: WorkspaceModel) async {
-        guard let index = workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
-
-        // Find the next available number
-        var highestNumber = 0
-        for preset in workspaces[index].presets {
-            if preset.name.hasPrefix("Preset #") {
-                let numStr = preset.name.dropFirst(8).description
-                if let num = Int(numStr) {
-                    highestNumber = max(highestNumber, num)
-                }
-            }
-        }
-
-        let nextNumber = highestNumber + 1
-        let presetName = "Preset #\(nextNumber)"
-
-        await createPreset(for: workspace, name: presetName)
-        // Notification is already sent by createPreset after disk write
-    }
-
     func applyPreset(_ presetID: UUID) async {
         guard let active = activeWorkspace,
               let wsIndex = workspaces.firstIndex(where: { $0.id == active.id }),
@@ -1062,13 +1034,6 @@ extension WorkspaceManagerViewModel {
         )
     }
 
-    /// Sets a workspace's ephemeral property by ID
-    func setWorkspaceEphemeral(_ workspaceID: UUID, _ value: Bool) {
-        if let idx = workspaces.firstIndex(where: { $0.id == workspaceID }) {
-            workspaces[idx].isEphemeral = value
-        }
-    }
-
     // MARK: - Workspace and Preset Convenience Methods
 
     /// Creates a new workspace from a name and repo paths, then immediately switches to it.
@@ -1098,50 +1063,6 @@ extension WorkspaceManagerViewModel {
 
         let preset = ws.presets[index - 1]
         await applyPreset(preset.id)
-    }
-
-    /// Saves the current selection to a preset by index (1-based).
-    /// Previously in ContentView; now resides in the manager.
-    @MainActor
-    func saveToPreset(_ index: Int, isWindowFocused: Bool) {
-        guard isWindowFocused else { return }
-        guard let ws = activeWorkspace else { return }
-
-        let presets = ws.presets
-        if index <= presets.count, index > 0 {
-            // Overwrite existing preset
-            let oldPreset = presets[index - 1]
-            // Store absolute full paths to avoid cross-root ambiguity
-            let selection = fileManager.selectedFiles.map(\.fullPath)
-
-            guard let i = ws.presets.firstIndex(where: { $0.id == oldPreset.id }),
-                  let wsIndex = workspaces.firstIndex(where: { $0.id == ws.id }) else { return }
-
-            workspaces[wsIndex].presets[i].selectedFilePaths = selection
-            workspaces[wsIndex].presets[i].lastUpdated = Date()
-
-            // Save, flush, and notify other windows so they reload presets
-            Task {
-                do {
-                    let finalURL = try await saveWorkspaceToFileAsync(workspaces[wsIndex], source: .savePresetShortcut)
-                    await self.workspaceDiskWriter.flush(url: finalURL)
-                    await MainActor.run {
-                        NotificationCenter.default.post(
-                            name: .workspacePresetsDidChange,
-                            object: nil,
-                            userInfo: ["managerID": instanceID]
-                        )
-                    }
-                } catch {
-                    print("Error saving workspace after updating preset: \(error)")
-                }
-            }
-        } else {
-            // Create a new preset if there's no preset at this index
-            Task {
-                await createNumericPreset(for: ws)
-            }
-        }
     }
 
     /// Creates an ephemeral workspace (non-persisted)
@@ -1314,72 +1235,6 @@ extension WorkspaceManagerViewModel {
     }
 
     // MARK: - Exports
-
-    @MainActor
-    func exportUserDataToDownloadsFolderIfNeeded() async throws {
-        // 1) Check if we have any workspaces
-        guard !workspaces.isEmpty else {
-            print("No workspaces found; skipping export.")
-            return
-        }
-        // 2) Check if we have stored prompts
-        guard let promptData = UserDefaults.standard.data(forKey: "StoredPrompts"),
-              !promptData.isEmpty
-        else {
-            print("No stored prompts found; skipping export.")
-            return
-        }
-
-        let localWorkspaceIndexFileURL = workspaceIndexFileURL
-        let localWorkspaces = Array(workspaces)
-
-        let localWorkspaceDirs: [(wsId: UUID, workspaceDir: URL)] = localWorkspaces.map { ws in
-            (ws.id, self.workspaceDirectory(for: ws))
-        }
-
-        try await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            guard let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
-                throw NSError(domain: "WorkspaceManager", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "Could not find the user's Downloads folder."
-                ])
-            }
-            let exportFolder = downloads.appendingPathComponent(WorkspaceStoragePaths.userDataBackupDirectoryName, isDirectory: true)
-
-            if !fm.fileExists(atPath: exportFolder.path) {
-                try fm.createDirectory(
-                    at: exportFolder,
-                    withIntermediateDirectories: true,
-                    attributes: nil
-                )
-            }
-
-            // 1) Export stored prompts
-            let promptsDest = exportFolder.appendingPathComponent("StoredPrompts.json")
-            try promptData.write(to: promptsDest)
-
-            // 2) Export workspace index
-            let workspaceIndexDest = exportFolder.appendingPathComponent("workspacesIndex.json")
-            if fm.fileExists(atPath: localWorkspaceIndexFileURL.path) {
-                if fm.fileExists(atPath: workspaceIndexDest.path) {
-                    try fm.removeItem(at: workspaceIndexDest)
-                }
-                try fm.copyItem(at: localWorkspaceIndexFileURL, to: workspaceIndexDest)
-            }
-
-            // 3) Export each workspace folder
-            for info in localWorkspaceDirs {
-                let backupDir = exportFolder.appendingPathComponent("Workspace-\(info.wsId)")
-                if fm.fileExists(atPath: info.workspaceDir.path) {
-                    if fm.fileExists(atPath: backupDir.path) {
-                        try fm.removeItem(at: backupDir)
-                    }
-                    try fm.copyItem(at: info.workspaceDir, to: backupDir)
-                }
-            }
-
-        }.value
-    }
 
     // MARK: - RESTORE LOGIC
 

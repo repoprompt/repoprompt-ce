@@ -1059,21 +1059,6 @@ final class RemoteGatewayController: NSObject {
             || old.isLive != current.isLive
     }
 
-    private static func notificationCategory(
-        old: RemoteSessionSummary,
-        current: RemoteSessionSummary
-    ) -> RemoteNotificationCategory? {
-        if old.pendingInteraction == nil, let interaction = current.pendingInteraction {
-            return interaction.kind == .approval ? .approvalRequired : .agentNeedsInput
-        }
-        guard old.runState != current.runState else { return nil }
-        switch current.runState {
-        case .completed: return .completed
-        case .failed: return .failed
-        default: return nil
-        }
-    }
-
     private func syncDetachedSessionObservations(bypassRunningCheck: Bool = false) {
         guard bypassRunningCheck || isRunning else {
             detachedSessionObservations.removeAll()

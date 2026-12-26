@@ -857,8 +857,7 @@ extension AIModel {
         .ollama
     ]
 
-    // Priority lists (kept for backward compatibility)
-    static let diffPriorityModels: [AIModel] = mediumDiffPriority
+    /// Priority lists (kept for backward compatibility)
     static let wholePriorityModels: [AIModel] = mediumWholePriority
 
     // ==========================================================
@@ -1053,10 +1052,6 @@ extension AIModel {
 
     var isOpenRouterModel: Bool {
         Self.modelGroups[ProviderIndex.openRouter].contains(self) || (rawValue.hasPrefix("openrouter_custom_"))
-    }
-
-    var isOllamaModel: Bool {
-        self == .ollama
     }
 
     /// Check if a model is currently available based on its release date
@@ -1553,19 +1548,6 @@ extension AIModel {
         }
     }
 
-    static func pickerSortComparator(_ lhs: AIModel, _ rhs: AIModel) -> Bool {
-        if lhs.providerType != rhs.providerType {
-            return ModelPickerStringOrdering.precedes(
-                AIProviderType.displayName(for: lhs.providerType),
-                AIProviderType.displayName(for: rhs.providerType)
-            )
-        }
-        if lhs.providerType == .claudeCode {
-            return ClaudeCodeAIModelCatalog.modelPrecedes(lhs, rhs)
-        }
-        return semanticModelPrecedes(lhs, rhs)
-    }
-
     static func claudeCodeMenu(for models: [AIModel]) -> ClaudeCodePickerMenu {
         ClaudeCodeAIModelCatalog.menu(for: models)
     }
@@ -1624,10 +1606,6 @@ extension AIModel {
             )
         }
         return OpenCodePickerMenu(providerGroups: providerGroups, groups: groups)
-    }
-
-    static func openCodeMenuGroups(for models: [AIModel]) -> [OpenCodePickerMenuGroup] {
-        openCodeMenu(for: models).groups
     }
 
     static func codexMenuGroups(for models: [AIModel]) -> [CodexPickerMenuGroup] {

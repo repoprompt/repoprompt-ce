@@ -177,14 +177,6 @@ struct AgentContextExportRow: Identifiable, Equatable {
             case .full: "doc.text"
             }
         }
-
-        var badgeText: String? {
-            switch self {
-            case .codemap: "Codemap"
-            case .slices: "Slices"
-            case .full: nil
-            }
-        }
     }
 
     let id: ResolvedPromptFileEntryID
@@ -395,17 +387,6 @@ enum AgentContextExportResolver {
             codemapFileCount: codemapFileKeys.count,
             sliceRangeCount: sliceRangeCount
         )
-    }
-
-    static func explicitSelectionFileCount(_ selection: StoredSelection) -> Int {
-        selectionSummary(for: selection).totalExplicitFileCount
-    }
-
-    static func displayFileCount(
-        resolvedModel _: AgentContextExportModel?,
-        sourceSelection: StoredSelection
-    ) -> Int {
-        selectionSummary(for: sourceSelection).totalExplicitFileCount
     }
 
     static func selectionNeedsResolution(_ selection: StoredSelection, codeMapUsage: CodeMapUsage) -> Bool {

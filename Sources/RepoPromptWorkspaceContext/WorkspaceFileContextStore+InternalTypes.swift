@@ -516,20 +516,6 @@ extension WorkspaceFileContextStore {
         var task: Task<Void, Never>?
     }
 
-    struct CodemapPublishedStructureCapture {
-        let request: WorkspaceCodemapPublishedArtifactLookupRequest
-        let rootEpoch: WorkspaceCodemapRootEpoch
-        let authority: CodemapRootAuthority
-        let engine: WorkspaceCodemapBindingEngine
-        let logicalPath: WorkspaceCodemapLogicalPresentationPath
-    }
-
-    enum CodemapWarmPublishedMarkerReplayDisposition {
-        case applied
-        case alreadyCurrent
-        case stale
-    }
-
     struct CodemapPresentationRecord {
         let id: WorkspaceCodemapFrozenPresentationBundleID
         let rootEpoch: WorkspaceCodemapRootEpoch

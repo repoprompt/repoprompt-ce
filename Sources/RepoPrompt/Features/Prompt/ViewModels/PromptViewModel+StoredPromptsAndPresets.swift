@@ -13,89 +13,6 @@ import SwiftUI
 extension PromptViewModel {
     // MARK: - Git Diff Artifact Publishing
 
-    /// Publishes git diff artifacts to _git_data/ based on current UI settings.
-    /// Always creates a fresh snapshot tagged with the current tab ID.
-    /// - Parameters:
-    ///   - inclusionMode: Which files to include (selected or all)
-    ///   - vsBranch: Optional branch to compare against (defaults to gitViewModel.selectedDiffBranch)
-    ///   - publishMode: How detailed the artifacts should be (.quick, .standard, .deep)
-    /// - Returns: The snapshot manifest
-    @MainActor
-    func publishGitDiffArtifacts(
-        inclusionMode: GitDiffInclusionMode,
-        vsBranch: String? = nil,
-        publishMode: GitDiffPublishMode = .standard,
-        contextLines: Int = 3,
-        detectRenames: Bool = true
-    ) async throws -> GitDiffSnapshotManifest {
-        // Validate prerequisites
-        guard let workspace = workspaceManager?.activeWorkspace else {
-            throw GitArtifactPublishError.noActiveWorkspace
-        }
-        guard let gitRootPath = gitViewModel.gitRootPath else {
-            throw GitArtifactPublishError.noGitRepository
-        }
-        guard inclusionMode != .none else {
-            throw GitArtifactPublishError.noDiffModeSelected
-        }
-
-        let repoURL = URL(fileURLWithPath: gitRootPath)
-        let effectiveBranch = vsBranch ?? gitViewModel.selectedDiffBranch
-        let compareSpec: GitDiffCompareSpec = effectiveBranch.caseInsensitiveCompare("HEAD") == .orderedSame
-            ? .uncommitted(base: effectiveBranch)
-            : .uncommittedMergeBase(base: effectiveBranch)
-
-        // Determine scope and selected paths
-        let scope: GitDiffScope
-        let selectedAbsolutePaths: [String]
-
-        switch inclusionMode {
-        case .none:
-            throw GitArtifactPublishError.noDiffModeSelected
-        case .all:
-            scope = .all
-            selectedAbsolutePaths = []
-        case .selectedFiles:
-            scope = .selected
-            selectedAbsolutePaths = gitViewModel.selectedChangedAbsolutePathsForGitArtifacts()
-            guard !selectedAbsolutePaths.isEmpty else {
-                throw GitArtifactPublishError.noFilesSelected
-            }
-        }
-
-        // Get workspace directory for storing artifacts
-        guard let workspaceManager else {
-            throw GitArtifactPublishError.noActiveWorkspace
-        }
-        let workspaceDirectory = workspaceManager.workspaceDirectory(for: workspace)
-        let compareDisplay = compareSpec.displayString
-
-        // Publish the artifacts
-        let result = try await GitDiffSnapshotPublisher.shared.publish(
-            workspaceDirectory: workspaceDirectory,
-            repoURL: repoURL,
-            mode: publishMode,
-            compareSpec: compareSpec,
-            compareDisplay: compareDisplay,
-            compareInput: effectiveBranch,
-            scope: scope,
-            selectedAbsolutePaths: selectedAbsolutePaths,
-            contextLines: contextLines,
-            detectRenames: detectRenames,
-            snapshotIDOverride: nil,
-            tabID: activeComposeTabID
-        )
-
-        // Ensure _git_data is visible and refreshed
-        _ = try await fileManager.ensureGitDataRootLoaded(
-            workspace: workspace,
-            workspaceManager: workspaceManager
-        )
-        await fileManager.flushPendingDeltas(aggressive: true)
-
-        return result
-    }
-
     // MARK: - Computed Properties for Token Counting (Legacy Support)
 
     var tokenCount: String {
@@ -279,32 +196,6 @@ extension PromptViewModel {
             gitInclusion: resolved.gitInclusion,
             duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop
         )
-    }
-
-    func gatherFileContents() async -> [(FileViewModel, String)] {
-        await withTaskGroup(of: (FileViewModel, String)?.self) { group in
-            // Capture selected files on main thread
-            let selectedFiles = await MainActor.run { self.fileManager.selectedFiles }
-
-            // Load file contents concurrently
-            for file in selectedFiles where file.isChecked {
-                group.addTask {
-                    if let content = await file.latestContent {
-                        return (file, "File: \(file.name)\n\(content)")
-                    }
-                    return nil
-                }
-            }
-
-            // Gather results
-            var contents: [(FileViewModel, String)] = []
-            for await result in group {
-                if let result {
-                    contents.append(result)
-                }
-            }
-            return contents
-        }
     }
 
     func estimateTokens(for text: String) -> Int {
@@ -617,62 +508,9 @@ extension PromptViewModel {
         updateSelectedInstructions()
     }
 
-    func resetBuiltInPrompts() {
-        let builtInDefaults = [architectPrompt, engineerPrompt, mcpPairProgramPrompt, mcpAgentPrompt, reviewPrompt]
-        var didMutate = false
-
-        for defaultPrompt in builtInDefaults {
-            if let index = storedPrompts.firstIndex(where: { $0.id == defaultPrompt.id }) {
-                if storedPrompts[index] != defaultPrompt {
-                    storedPrompts[index] = defaultPrompt
-                    didMutate = true
-                }
-            } else {
-                storedPrompts.append(defaultPrompt)
-                didMutate = true
-            }
-        }
-
-        if didMutate {
-            reorderBuiltInPrompts()
-            saveStoredPrompts()
-            updateSelectedInstructions()
-        }
-    }
-
-    func reorderBuiltInPrompts() {
-        let builtInOrder = [
-            architectPrompt.id,
-            engineerPrompt.id,
-            mcpPairProgramPrompt.id,
-            mcpAgentPrompt.id,
-            reviewPrompt.id
-        ]
-
-        let orderedBuiltIns = builtInOrder.compactMap { id in
-            storedPrompts.first(where: { $0.id == id })
-        }
-
-        let remainingPrompts = storedPrompts.filter { prompt in
-            !builtInOrder.contains(prompt.id)
-        }
-
-        storedPrompts = orderedBuiltIns + remainingPrompts
-    }
-
     func selectNewPrompt(_ prompt: StoredPrompt, context: PromptSelectionContext = .copy) {
         var next = promptSelection(for: context)
         next.insert(prompt.id)
-        updatePromptSelection(next, for: context)
-    }
-
-    func togglePromptSelection(_ prompt: StoredPrompt, in context: PromptSelectionContext = .copy) {
-        var next = promptSelection(for: context)
-        if next.contains(prompt.id) {
-            next.remove(prompt.id)
-        } else {
-            next.insert(prompt.id)
-        }
         updatePromptSelection(next, for: context)
     }
 
@@ -863,10 +701,6 @@ extension PromptViewModel {
 
     // MARK: - AI Query & Chat Methods
 
-    func updateAIQueriesService(_ newService: AIQueriesService?) {
-        setAIQueriesService(newService)
-    }
-
     func cancelQuery() {
         guard isCancellable else { return }
         Task { @MainActor in
@@ -884,10 +718,6 @@ extension PromptViewModel {
             // Selection cleared - heavy recalculation
             tokenCountingViewModel.markDirty(.selection)
         }
-    }
-
-    func sendPromptToChatView() {
-        sendPromptAction?()
     }
 
     /// Current preset resolvers with fallbacks when managers are empty or IDs are nil
@@ -1033,42 +863,6 @@ extension PromptViewModel {
 
     // MARK: - Manual-by-Intent Methods
 
-    /// Ensures manual mode is active when user attempts to customize settings
-    /// Returns true if switched to manual, false if already manual or blocked
-    @MainActor
-    func ensureManualModeOnUserCustomization() -> Bool {
-        guard !isApplyingPresetOverrides else { return false }
-        if currentCopyPreset().builtInKind != .manual {
-            // When user customizes in a non-manual preset, switch to Manual
-            // but DON'T snapshot yet - the snapshot will happen when leaving Manual
-            selectCopyPreset(BuiltInCopyPresets.manual.id, applySettings: false, restoreManualSnapshot: false)
-            return true
-        }
-        return false
-    }
-
-    @MainActor
-    func ensureManualChatPresetOnUserCustomization() {
-        guard !isApplyingChatPreset else { return }
-        if currentChatPreset().id != ChatPreset.BuiltIn.manual.id {
-            // Same policy as copy: preserve current edited chat settings as Manual baseline
-            snapshotManualChatSettings(commit: true)
-            // also persist the "last non-manual" preset for banner/restore
-            persistLastNonManualChatPreset(current: currentChatPreset())
-            applyChatPreset(ChatPreset.BuiltIn.manual, using: ChatPreset.BuiltIn.manual.id)
-        }
-    }
-
-    @MainActor
-    func ensureManualPresetFor(context: PromptSelectionContext) {
-        switch context {
-        case .copy:
-            _ = ensureManualModeOnUserCustomization()
-        case .chat:
-            ensureManualChatPresetOnUserCustomization()
-        }
-    }
-
     // MARK: - Manual snapshots (persisted)
 
     func snapshotManualCopySettings(commit: Bool) {
@@ -1170,42 +964,6 @@ extension PromptViewModel {
         s.lastNonManualCopyPresetID = presetID
         settingsManager.updateCopySettings(s, commit: true)
         lastNonManualCopyPresetID = presetID
-    }
-
-    /// Switches to manual mode for editing (used by lock overlay)
-    @MainActor
-    func switchToManualForEditing() {
-        selectCopyPreset(BuiltInCopyPresets.manual.id)
-    }
-
-    /// Applies preset overrides to the current settings
-    @MainActor
-    func applyCopyPresetOverridesFromSelection(_ preset: CopyPreset) {
-        isApplyingPresetOverrides = true
-        defer { isApplyingPresetOverrides = false }
-
-        if let ft = preset.fileTreeMode {
-            fileTreeOption = ft
-            markSettingsDirty()
-        }
-        if let cm = preset.codeMapUsage {
-            codeMapUsage = cm
-            markSettingsDirty()
-        }
-        if let gi = preset.gitInclusion {
-            switch gi {
-            case .none:
-                gitViewModel.gitDiffInclusionMode = .none
-            case .selected:
-                gitViewModel.gitDiffInclusionMode = .selectedFiles
-            case .complete:
-                gitViewModel.gitDiffInclusionMode = .all
-            }
-        } else {
-            // New behavior: when a preset does not specify git inclusion,
-            // reset to the safe default (.none) so git doesn't stay "sticky"
-            gitViewModel.gitDiffInclusionMode = .none
-        }
     }
 
     func captureOraclePromptConfiguration(
@@ -1371,14 +1129,6 @@ extension PromptViewModel {
         return packaged.message
     }
 
-    func getSystemPrompt() -> String {
-        if fileManager.visibleRootFolders.isEmpty {
-            return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). The app works best if the user selects a folder. Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. You may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-        }
-
-        return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. If file changes are needed, describe them in prose or Markdown code blocks rather than machine-readable edit blocks. You may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-    }
-
     func getChatPrompt() -> String {
         Self.chatPrompt(hasRoots: !fileManager.visibleRootFolders.isEmpty)
     }
@@ -1405,14 +1155,6 @@ extension PromptViewModel {
 
         <chatName=\"Brief description of chat topic\"/>
         """
-    }
-
-    func getSystemPrompt(for model: AIModel) -> String {
-        if fileManager.visibleRootFolders.isEmpty {
-            return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). The app works best if the user selects a folder. Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. You may include one chat-name tag on its own line near the top: <chatName=\\\"Unique name describing user request\\\"/>"
-        }
-
-        return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. If file changes are needed, describe them in prose or Markdown code blocks rather than machine-readable edit blocks. You may include one chat-name tag on its own line near the top: <chatName=\\\"Unique name describing user request\\\"/>"
     }
 
     // MARK: - Model and Settings Management
@@ -1575,23 +1317,6 @@ extension PromptViewModel {
         }
     }
 
-    func hasValidModelSelected() async -> Bool {
-        await refreshAvailableModels()
-        guard !preferredModel.isEmpty, !availableModels.isEmpty else { return false }
-        return isModelCurrentlyUsable(preferredModel)
-    }
-
-    /// Checks if a model is available for use.
-    /// Uses provider-based validation for stability when model definitions change.
-    @MainActor
-    func isModelCurrentlyUsable(_ rawValue: String) -> Bool {
-        guard !rawValue.isEmpty else { return false }
-        guard let model = AIModel.fromModelName(rawValue) else {
-            return !availableModels.isEmpty
-        }
-        return isModelAvailable(model)
-    }
-
     @MainActor
     func isModelAvailable(_ model: AIModel) -> Bool {
         // Custom models are always considered available if parseable
@@ -1625,9 +1350,5 @@ extension PromptViewModel {
             selectedPromptIDsArraySnapshot = selectedPromptIDs.sorted { $0.uuidString < $1.uuidString }
         }
         return selectedPromptIDsArraySnapshot
-    }
-
-    func canonicalTabIndex(from name: String) -> Int? {
-        ComposeTabState.defaultTitleIndex(name)
     }
 }

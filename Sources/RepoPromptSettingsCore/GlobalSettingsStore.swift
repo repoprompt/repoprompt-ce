@@ -390,10 +390,6 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         }
     }
 
-    package func recentSettingsWriteDiagnostics() -> [GlobalSettingsWriteDiagnostic] {
-        settingsWriteDiagnostics
-    }
-
     package func dismissCurrentPersistenceBlockForSession() {
         sessionDismissedPersistenceBlockReason = persistenceBlockReason
     }
@@ -1614,20 +1610,6 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         }
     }
 
-    package func setCodexHookApprovalStrictModeEnabled(
-        _ enabled: Bool,
-        workspaceID: UUID?,
-        commit: Bool = true
-    ) {
-        if let workspaceID,
-           codexHookApprovalStrictModeWorkspaceOverride(workspaceID: workspaceID) != nil
-        {
-            setCodexHookApprovalStrictModeOverride(enabled, for: workspaceID, commit: commit)
-        } else {
-            setGlobalCodexHookApprovalStrictModeEnabled(enabled, commit: commit)
-        }
-    }
-
     package func setCodexHookApprovalStrictModeOverride(
         _ override: Bool?,
         for workspaceID: UUID,
@@ -1807,24 +1789,8 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         scalarPreferences.agentMode?.restrictMCPAgentDiscoveryToRoleLabels ?? false
     }
 
-    package func setRestrictMCPAgentDiscoveryToRoleLabels(_ enabled: Bool, commit: Bool = true) {
-        let oldValue = restrictMCPAgentDiscoveryToRoleLabels()
-        updateAgentModeScalar(commit: commit) { settings in
-            settings.restrictMCPAgentDiscoveryToRoleLabels = enabled
-        }
-        if oldValue != enabled {
-            postAgentModelsSettingsDidChange(scope: .global)
-        }
-    }
-
     package func modelDiffOverrides() -> [String: Bool] {
         scalarPreferences.modelOverrides?.diffOverrides ?? [:]
-    }
-
-    package func setModelDiffOverrides(_ overrides: [String: Bool], commit: Bool = true) {
-        updateModelOverridesScalar(commit: commit) { settings in
-            settings.diffOverrides = overrides
-        }
     }
 
     package func modelStreamOverrides() -> [String: Bool] {
@@ -2300,20 +2266,6 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     }
 
     // MARK: - Global Context Builder Agent Selection (Single Source of Truth)
-
-    /// Returns the raw persisted global Context Builder selection without synthesizing a fallback.
-    /// Startup restoration needs to distinguish a real saved value from the catalog's historical
-    /// Claude Code / Opus default so it can validate availability and use recommendations instead.
-    package func persistedGlobalContextBuilderAgentSelection() -> (agentRaw: String?, modelRaw: String?) {
-        guard let agentRaw = globalDefaults.discoverAgentRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !agentRaw.isEmpty
-        else {
-            return (nil, nil)
-        }
-        let modelRaw = globalDefaults.discoverModelsByAgent?[agentRaw]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (agentRaw, modelRaw?.isEmpty == false ? modelRaw : nil)
-    }
 
     /// Returns whether the user has explicitly set the global Context Builder agent defaults.
     /// Used by recommendation engine to determine if auto-apply should be allowed.

@@ -938,9 +938,6 @@ final class DomainWorkspacePresentationBridge {
             projectionObservationSubject.eraseToAnyPublisher()
         }
 
-        func suppressSelfEchoForTesting(_ event: DomainWorkspaceEvent) async -> Bool {
-            await suppressSelfEcho(for: event, runID: nil)
-        }
     #endif
 
     /// Records a completed manager application for the still-current incarnation (DEBUG only).

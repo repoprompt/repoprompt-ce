@@ -55,8 +55,6 @@ extension MCPServerViewModel {
     /// does not change persisted `WorkspaceModel` / `ComposeTabState` schemas.
     typealias TabContextSnapshot = MCPTabContextSnapshot
 
-    typealias TabContextSnapshotSource = MCPTabContextSnapshotSource
-
     enum MCPTabContextSelectionMirrorPolicy {
         struct Result: Equatable {
             let selection: StoredSelection
@@ -99,8 +97,6 @@ extension MCPServerViewModel {
     }
 
     typealias TabContextHint = MCPTabContextHint
-
-    typealias TabContextResolution = MCPTabContextResolution
 
     typealias ConnectionBindingSnapshot = MCPConnectionBindingSnapshot
 
@@ -183,16 +179,6 @@ extension MCPServerViewModel {
         }
 
         return true
-    }
-
-    @MainActor
-    private func removeRunIDMapping(route routeResources: MCPHostRouteResources, runID: UUID, connectionID: UUID) {
-        if routeResources.runRouteBindings.connectionIDByRunID[runID] == connectionID {
-            routeResources.runRouteBindings.connectionIDByRunID.removeValue(forKey: runID)
-        }
-        if routeResources.runRouteBindings.connectionIDToRunID[connectionID] == runID {
-            routeResources.runRouteBindings.connectionIDToRunID.removeValue(forKey: connectionID)
-        }
     }
 
     @MainActor
@@ -391,13 +377,6 @@ extension MCPServerViewModel {
         return ctx.tabID
     }
 
-    #if DEBUG
-        @MainActor
-        func debugSelectionRevisionForBoundConnection(_ connectionID: UUID) -> UInt64? {
-            routeResources.runRouteBindings.tabContextByConnectionID[connectionID]?.selectionRevision
-        }
-    #endif
-
     @MainActor
     func connectionBindingSnapshot(route routeResources: MCPHostRouteResources, forConnection connectionID: UUID) -> MCPConnectionBindingSnapshot {
         if let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
@@ -448,21 +427,6 @@ extension MCPServerViewModel {
             explicitlyBound: false,
             runID: nil
         )
-    }
-
-    @MainActor
-    func clearExplicitBinding(route routeResources: MCPHostRouteResources, forConnection connectionID: UUID) -> MCPConnectionBindingSnapshot? {
-        guard let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
-              context.windowID == routeResources.identity.routeID,
-              context.runID == nil,
-              context.explicitlyBound
-        else {
-            return nil
-        }
-
-        let snapshot = connectionBindingSnapshot(route: routeResources, forConnection: connectionID)
-        releaseBinding(route: routeResources, connectionID: connectionID)
-        return snapshot
     }
 
     @MainActor

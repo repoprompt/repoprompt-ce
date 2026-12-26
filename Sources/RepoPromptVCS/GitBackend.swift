@@ -137,10 +137,6 @@ package actor GitBackend: VCSBackend {
         try await gitService.inspectMergeState(at: repoURL)
     }
 
-    package func applyNoCommitWorktreeMerge(sourceHead: String, at targetRepoURL: URL) async throws -> GitWorktreeMergeState {
-        try await gitService.applyNoCommitWorktreeMerge(sourceHead: sourceHead, at: targetRepoURL)
-    }
-
     package func applyAndCommitWorktreeMerge(
         sourceHead: String,
         message: String,
@@ -163,10 +159,6 @@ package actor GitBackend: VCSBackend {
             message: message,
             beforeCommit: beforeCommit
         )
-    }
-
-    package func commitWorktreeMerge(message: String, at targetRepoURL: URL) async throws -> String {
-        try await gitService.commitWorktreeMerge(message: message, at: targetRepoURL)
     }
 
     package func continueWorktreeMerge(message: String, at targetRepoURL: URL) async throws -> String {

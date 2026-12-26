@@ -508,18 +508,6 @@ final class AgentSessionProviderInputRuntime {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    @MainActor
-    static func augmentUserMessageWithTaggedFileContents(
-        _ text: String,
-        taggedFileAttachments: [AgentTaggedFileAttachment] = [],
-        store: WorkspaceFileContextStore,
-        lookupContext: WorkspaceLookupContext = .visibleWorkspace
-    ) async -> String {
-        await prepareTaggedFileContents(
-            text, taggedFileAttachments: taggedFileAttachments, context: .init(store: store, lookup: lookupContext)
-        ).warningText
-    }
-
     func buildHeadlessAgentMessage(
         session: AgentTabSession,
         initialMessageForRun: String,

@@ -5,10 +5,6 @@ import RepoPromptAIContracts
 
 @MainActor
 extension AgentModeViewModel {
-    func toggleAutoEdit() {
-        setAutoEditEnabled(!autoEditEnabled)
-    }
-
     func setAutoEditEnabled(_ enabled: Bool) {
         guard let tabID = currentTabID else {
             ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(enabled)

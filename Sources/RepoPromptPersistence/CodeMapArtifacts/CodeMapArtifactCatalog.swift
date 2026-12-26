@@ -108,60 +108,6 @@ package struct CodeMapArtifactCatalogScanHooks {
     }
 }
 
-package enum CodeMapArtifactCatalogScanVisit: Equatable {
-    case boundary
-    case junk
-    case temporary(removed: Bool)
-    case privateDeletion(removed: Bool, storedByteCount: UInt64?)
-    case liveRecord(CodeMapArtifactCatalogRecord, metadataByteCount: UInt64)
-    case corruptLiveMetadata(
-        shard: String,
-        name: String,
-        metadataByteCount: UInt64,
-        writtenByteCount: UInt64
-    )
-    case liveArtifact(
-        CodeMapArtifactOrphanCandidate,
-        containerByteCount: UInt64,
-        verificationReadByteCount: UInt64
-    )
-    case quarantineTombstone(
-        CodeMapArtifactQuarantineCandidate,
-        metadataByteCount: UInt64,
-        readByteCount: UInt64,
-        writtenByteCount: UInt64
-    )
-    case corruptQuarantineMetadata(epochSeconds: UInt64, shard: String, name: String, metadataByteCount: UInt64)
-    case quarantineArtifact(epochSeconds: UInt64, shard: String, name: String, storedByteCount: UInt64)
-
-    package var readByteCount: UInt64 {
-        switch self {
-        case let .liveRecord(_, count), let .corruptLiveMetadata(_, _, count, _),
-             let .quarantineTombstone(_, _, count, _), let .corruptQuarantineMetadata(_, _, _, count):
-            count
-        case let .liveArtifact(_, _, count):
-            count
-        case .quarantineArtifact:
-            0
-        case .boundary, .junk, .temporary, .privateDeletion:
-            0
-        }
-    }
-}
-
-package enum CodeMapArtifactCatalogScanStep: Equatable {
-    case visit(CodeMapArtifactCatalogScanVisit, chargeEntry: Bool)
-    case needsMoreBytes(UInt64, chargeEntry: Bool)
-    case complete
-}
-
-package enum CodeMapArtifactQuarantineRecoveryResult: Equatable {
-    case written(metadataByteCount: Int, writtenByteCount: Int, readByteCount: Int)
-    case existing(metadataByteCount: Int)
-    case leased
-    case missingOrChanged
-}
-
 /// Actor-confined, descriptor-backed traversal state. Each call advances at
 /// most one non-dot directory entry. Directory streams remain open across
 /// calls, so a continuation never re-enumerates or sorts a prior prefix.
@@ -212,13 +158,13 @@ package final class CodeMapArtifactCatalogScanSession {
     }
 
     fileprivate let namespace: CodeMapArtifactCatalogScanNamespace
-    fileprivate var levels: [Level]
-    fileprivate var pending: Pending?
-    fileprivate var visitedEntryCount = 0
-    fileprivate var visitedEpochCount = 0
+    private var levels: [Level]
+    private var pending: Pending?
+    private var visitedEntryCount = 0
+    private var visitedEpochCount = 0
     fileprivate var completed = false
 
-    fileprivate init(namespace: CodeMapArtifactCatalogScanNamespace, root: CatalogDirectory) throws {
+    private init(namespace: CodeMapArtifactCatalogScanNamespace, root: CatalogDirectory) throws {
         self.namespace = namespace
         levels = try [Level(directory: root, components: [], ownsDescriptor: false)]
     }
@@ -384,135 +330,6 @@ package struct CodeMapArtifactCatalog {
         layout = try Self.openLayout(rootURL: rootURL)
     }
 
-    package func beginScan(_ namespace: CodeMapArtifactCatalogScanNamespace) throws -> CodeMapArtifactCatalogScanSession {
-        let root: CatalogDirectory = switch namespace {
-        case .liveCatalog: layout.catalog
-        case .liveArtifacts: layout.artifacts
-        case .quarantineCatalog, .quarantineArtifacts: layout.quarantine
-        }
-        return try CodeMapArtifactCatalogScanSession(namespace: namespace, root: root)
-    }
-
-    /// Advances a retained descriptor traversal by exactly one non-dot entry.
-    /// If a leaf cannot fit the caller's remaining byte allowance, it remains
-    /// pending and the directory cursor is not advanced again until resumed.
-    package func nextScanStep(
-        _ session: CodeMapArtifactCatalogScanSession,
-        maximumReadByteCount: UInt64,
-        epochSeconds: UInt64
-    ) throws -> CodeMapArtifactCatalogScanStep {
-        if session.completed {
-            return .complete
-        }
-        if let pending = session.pending {
-            return try processPendingScanEntry(
-                pending,
-                session: session,
-                maximumReadByteCount: maximumReadByteCount,
-                epochSeconds: epochSeconds
-            )
-        }
-
-        while let level = session.levels.last {
-            try validateScanLevel(level)
-            errno = 0
-            guard let entry = readdir(level.stream) else {
-                guard errno == 0 else { throw Self.ioError("paged-directory-read") }
-                session.levels.removeLast()
-                continue
-            }
-            let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
-            }
-            guard name != ".", name != ".." else { continue }
-            session.visitedEntryCount += 1
-            let maximum = session.namespace == .liveArtifacts || session.namespace == .quarantineArtifacts
-                ? policy.maximumArtifactScanCount
-                : policy.maximumCatalogRecordCount
-            guard session.visitedEntryCount <= maximum else {
-                throw CodeMapArtifactCatalogError.boundedScanExceeded
-            }
-
-            let components = level.components
-            if components.isEmpty,
-               session.namespace == .quarantineCatalog || session.namespace == .quarantineArtifacts,
-               Self.canonicalEpoch(name) != nil
-            {
-                session.visitedEpochCount += 1
-                guard session.visitedEpochCount <= policy.maximumQuarantineEpochCount else {
-                    throw CodeMapArtifactCatalogError.boundedScanExceeded
-                }
-            }
-            if shouldDescend(namespace: session.namespace, components: components, name: name) {
-                guard let child = try openDirectory(parent: level.directory, name: name, create: false) else {
-                    return .visit(.junk, chargeEntry: true)
-                }
-                try session.levels.append(.init(
-                    directory: child,
-                    components: components + [name],
-                    ownsDescriptor: true,
-                    parent: level.directory,
-                    componentName: name
-                ))
-                return .visit(.boundary, chargeEntry: true)
-            }
-            guard isLeaf(namespace: session.namespace, components: components) else {
-                return .visit(.junk, chargeEntry: true)
-            }
-
-            if let pid = CodeMapSecureFileRemoval.privateRemovalPID(name) {
-                let recovery = try recoverPrivateDeletion(
-                    parent: level.directory,
-                    name: name,
-                    pid: pid
-                )
-                return .visit(
-                    .privateDeletion(
-                        removed: recovery.removed,
-                        storedByteCount: recovery.storedByteCount
-                    ),
-                    chargeEntry: true
-                )
-            }
-            if let pid = Self.temporaryPID(name) {
-                var removed = false
-                if !Self.processIsActive(pid) {
-                    removed = try withMaintenanceLock {
-                        try removeRecoverableRegularFile(parent: level.directory, name: name)?.removed ?? false
-                    }
-                }
-                return .visit(.temporary(removed: removed), chargeEntry: true)
-            }
-
-            let pending = CodeMapArtifactCatalogScanSession.Pending(
-                parent: level.directory,
-                components: components,
-                name: name,
-                charged: false
-            )
-            session.pending = pending
-            return try processPendingScanEntry(
-                pending,
-                session: session,
-                maximumReadByteCount: maximumReadByteCount,
-                epochSeconds: epochSeconds
-            )
-        }
-        session.completed = true
-        return .complete
-    }
-
-    private func validateScanLevel(_ level: CodeMapArtifactCatalogScanSession.Level) throws {
-        guard try Self.directoryIdentity(level.directory.rawValue) == level.directory.identity else {
-            throw CodeMapArtifactCatalogError.insecureEntry
-        }
-        guard let parent = level.parent, let componentName = level.componentName else { return }
-        var status = stat()
-        guard fstatat(parent.rawValue, componentName, &status, AT_SYMLINK_NOFOLLOW) == 0,
-              CatalogDirectoryIdentity(status) == level.directory.identity
-        else { throw CodeMapArtifactCatalogError.insecureEntry }
-    }
-
     private func shouldDescend(
         namespace: CodeMapArtifactCatalogScanNamespace,
         components: [String],
@@ -538,282 +355,6 @@ package struct CodeMapArtifactCatalog {
         switch namespace {
         case .liveCatalog, .liveArtifacts: components.count == 1
         case .quarantineCatalog, .quarantineArtifacts: components.count == 3
-        }
-    }
-
-    private func processPendingScanEntry(
-        _ pending: CodeMapArtifactCatalogScanSession.Pending,
-        session: CodeMapArtifactCatalogScanSession,
-        maximumReadByteCount: UInt64,
-        epochSeconds: UInt64
-    ) throws -> CodeMapArtifactCatalogScanStep {
-        let components = pending.components
-        let name = pending.name
-        let shard = components.last ?? ""
-        let chargeEntry = !pending.charged
-        guard let file = try openSecureScanFile(parent: pending.parent, name: name) else {
-            session.pending = nil
-            return .visit(.junk, chargeEntry: chargeEntry)
-        }
-        let byteCount = UInt64(file.identity.size)
-        func deferForBytes(_ required: UInt64) -> CodeMapArtifactCatalogScanStep {
-            if chargeEntry {
-                session.pending = .init(
-                    parent: pending.parent,
-                    components: pending.components,
-                    name: pending.name,
-                    charged: true
-                )
-            }
-            return .needsMoreBytes(required, chargeEntry: chargeEntry)
-        }
-        switch session.namespace {
-        case .liveCatalog:
-            guard let digest = Self.digestFromMetadataName(name), digest.hasPrefix(shard) else {
-                session.pending = nil
-                return .visit(.junk, chargeEntry: chargeEntry)
-            }
-            guard byteCount <= UInt64(policy.maximumMetadataRecordByteCount) else {
-                let written = try quarantineUnknownMetadata(
-                    parent: pending.parent,
-                    shardName: shard,
-                    name: name,
-                    epochSeconds: epochSeconds
-                )
-                session.pending = nil
-                return .visit(
-                    .corruptLiveMetadata(
-                        shard: shard,
-                        name: name,
-                        metadataByteCount: 0,
-                        writtenByteCount: written
-                    ),
-                    chargeEntry: chargeEntry
-                )
-            }
-            guard byteCount <= maximumReadByteCount else { return deferForBytes(byteCount) }
-            do {
-                try scanHooks?.afterMetadataAdmission?(pending.parent.rawValue, name, byteCount)
-                let data = try readSecureFile(
-                    file: file,
-                    parent: pending.parent,
-                    name: name,
-                    maximumByteCount: policy.maximumMetadataRecordByteCount
-                )
-                let record = try Self.decodeRecord(data)
-                guard record.state == .live, record.digest == digest, record.key.shard == shard else {
-                    throw CodeMapArtifactCatalogError.invalidMetadata
-                }
-                session.pending = nil
-                return .visit(
-                    .liveRecord(record, metadataByteCount: UInt64(data.count)),
-                    chargeEntry: chargeEntry
-                )
-            } catch let error as CodeMapArtifactCatalogError
-                where error == .ioFailure(operation: "file-open", code: ENOENT)
-            {
-                session.pending = nil
-                return .visit(.junk, chargeEntry: chargeEntry)
-            } catch {
-                let written = (try? quarantineUnknownMetadata(
-                    parent: pending.parent,
-                    shardName: shard,
-                    name: name,
-                    epochSeconds: epochSeconds
-                )) ?? 0
-                session.pending = nil
-                return .visit(
-                    .corruptLiveMetadata(
-                        shard: shard,
-                        name: name,
-                        metadataByteCount: byteCount,
-                        writtenByteCount: written
-                    ),
-                    chargeEntry: chargeEntry
-                )
-            }
-
-        case .liveArtifacts:
-            guard Self.isCanonicalDigest(name), name.hasPrefix(shard) else {
-                session.pending = nil
-                return .visit(.junk, chargeEntry: chargeEntry)
-            }
-            let verificationBytes = CodeMapArtifactFileStore.maintenanceOrphanReadByteCount(
-                containerByteCount: byteCount,
-                containerPolicy: policy.containerPolicy
-            )
-            let repeatedVerification = CodeMapArtifactFileStore.maintenanceVerificationReadByteCount(
-                containerByteCount: byteCount
-            )
-            let (requiredBytes, overflow) = verificationBytes.addingReportingOverflow(repeatedVerification)
-            let boundedRequiredBytes = overflow ? UInt64.max : requiredBytes
-            guard boundedRequiredBytes <= maximumReadByteCount else { return deferForBytes(boundedRequiredBytes) }
-            session.pending = nil
-            return .visit(
-                .liveArtifact(
-                    CodeMapArtifactOrphanCandidate(shard: shard, digest: name),
-                    containerByteCount: byteCount,
-                    verificationReadByteCount: verificationBytes
-                ),
-                chargeEntry: chargeEntry
-            )
-
-        case .quarantineCatalog:
-            guard components.count == 3, let epoch = Self.canonicalEpoch(components[0]) else {
-                session.pending = nil
-                return .visit(.junk, chargeEntry: chargeEntry)
-            }
-            guard let parts = Self.quarantineTombstoneParts(name), parts.digest.hasPrefix(shard) else {
-                session.pending = nil
-                return .visit(.junk, chargeEntry: chargeEntry)
-            }
-            guard byteCount <= UInt64(policy.maximumMetadataRecordByteCount) else {
-                if let repaired = try repairCorruptQuarantineMetadata(
-                    parent: pending.parent,
-                    epochSeconds: epoch,
-                    shard: shard,
-                    name: name,
-                    parts: parts
-                ) {
-                    session.pending = nil
-                    return .visit(
-                        .quarantineTombstone(
-                            CodeMapArtifactQuarantineCandidate(tombstone: repaired.tombstone),
-                            metadataByteCount: UInt64(repaired.metadataByteCount),
-                            readByteCount: 0,
-                            writtenByteCount: UInt64(repaired.metadataByteCount)
-                        ),
-                        chargeEntry: chargeEntry
-                    )
-                }
-                session.pending = nil
-                return .visit(
-                    .corruptQuarantineMetadata(
-                        epochSeconds: epoch,
-                        shard: shard,
-                        name: name,
-                        metadataByteCount: 0
-                    ),
-                    chargeEntry: chargeEntry
-                )
-            }
-            guard byteCount <= maximumReadByteCount else { return deferForBytes(byteCount) }
-            do {
-                try scanHooks?.afterMetadataAdmission?(pending.parent.rawValue, name, byteCount)
-                let data = try readSecureFile(
-                    file: file,
-                    parent: pending.parent,
-                    name: name,
-                    maximumByteCount: policy.maximumMetadataRecordByteCount
-                )
-                let tombstone = try Self.decodeTombstone(data)
-                guard tombstone.epochSeconds == epoch,
-                      tombstone.digest == parts.digest,
-                      tombstone.token == parts.token,
-                      tombstone.shard == shard
-                else { throw CodeMapArtifactCatalogError.invalidMetadata }
-                session.pending = nil
-                return .visit(
-                    .quarantineTombstone(
-                        CodeMapArtifactQuarantineCandidate(tombstone: tombstone),
-                        metadataByteCount: UInt64(data.count),
-                        readByteCount: UInt64(data.count),
-                        writtenByteCount: 0
-                    ),
-                    chargeEntry: chargeEntry
-                )
-            } catch let error as CodeMapArtifactCatalogError
-                where error == .ioFailure(operation: "file-open", code: ENOENT)
-            {
-                session.pending = nil
-                return .visit(.junk, chargeEntry: chargeEntry)
-            } catch {
-                if let repaired = try repairCorruptQuarantineMetadata(
-                    parent: pending.parent,
-                    epochSeconds: epoch,
-                    shard: shard,
-                    name: name,
-                    parts: parts
-                ) {
-                    session.pending = nil
-                    return .visit(
-                        .quarantineTombstone(
-                            CodeMapArtifactQuarantineCandidate(tombstone: repaired.tombstone),
-                            metadataByteCount: UInt64(repaired.metadataByteCount),
-                            readByteCount: byteCount,
-                            writtenByteCount: UInt64(repaired.metadataByteCount)
-                        ),
-                        chargeEntry: chargeEntry
-                    )
-                }
-                session.pending = nil
-                return .visit(
-                    .corruptQuarantineMetadata(
-                        epochSeconds: epoch,
-                        shard: shard,
-                        name: name,
-                        metadataByteCount: byteCount
-                    ),
-                    chargeEntry: chargeEntry
-                )
-            }
-
-        case .quarantineArtifacts:
-            guard components.count == 3, let epoch = Self.canonicalEpoch(components[0]),
-                  Self.quarantineArtifactParts(name) != nil
-            else {
-                session.pending = nil
-                return .visit(.junk, chargeEntry: chargeEntry)
-            }
-            session.pending = nil
-            return .visit(
-                .quarantineArtifact(
-                    epochSeconds: epoch,
-                    shard: shard,
-                    name: name,
-                    storedByteCount: byteCount
-                ),
-                chargeEntry: chargeEntry
-            )
-        }
-    }
-
-    private func repairCorruptQuarantineMetadata(
-        parent: CatalogDirectory,
-        epochSeconds: UInt64,
-        shard: String,
-        name: String,
-        parts: (digest: String, token: String)
-    ) throws -> (tombstone: CodeMapArtifactQuarantineTombstone, metadataByteCount: Int)? {
-        do {
-            return try withMaintenanceAndExclusiveLease(shard: shard, digest: parts.digest) {
-                guard let identity = try? secureFileIdentity(parent: parent, name: name),
-                      identity.isSecureRegular(in: parent.identity.device)
-                else { return nil }
-                let tombstone = CodeMapArtifactQuarantineTombstone(
-                    epochSeconds: epochSeconds,
-                    digest: parts.digest,
-                    token: parts.token,
-                    reason: .recoveredMetadataOnly,
-                    key: nil,
-                    containerByteCount: 0,
-                    payloadByteCount: 0,
-                    outcomeClass: nil,
-                    hasArtifact: true
-                )
-                let epoch = try requireDirectory(parent: layout.quarantine, name: String(epochSeconds))
-                let quarantineCatalog = try requireDirectory(parent: epoch, name: "catalog")
-                guard try removeSecureRegularFile(parent: parent, name: name) else { return nil }
-                let written = try writeTombstone(
-                    tombstone,
-                    quarantineCatalog: quarantineCatalog
-                )
-                return (tombstone, written)
-            }
-        } catch let error as CodeMapArtifactCatalogError
-            where error == .ioFailure(operation: "lease-busy", code: EWOULDBLOCK)
-        {
-            return nil
         }
     }
 
@@ -853,27 +394,6 @@ package struct CodeMapArtifactCatalog {
         precondition(record.state == .live)
         return try withMaintenanceLock {
             try upsertLiveRecordAssumingMaintenanceLock(record)
-        }
-    }
-
-    package func updateLiveRecordIfPresent(_ record: CodeMapArtifactCatalogRecord) throws -> CodeMapArtifactCatalogRecord? {
-        precondition(record.state == .live)
-        return try withMaintenanceLock {
-            guard let current = try readLiveRecord(key: record.key),
-                  current.containerByteCount == record.containerByteCount,
-                  current.payloadByteCount == record.payloadByteCount,
-                  current.outcomeClass == record.outcomeClass,
-                  current.creationEpochSeconds == record.creationEpochSeconds
-            else { return nil }
-            var merged = current
-            if (record.lastAccessEpochSeconds, record.lastAccessSequence) >
-                (current.lastAccessEpochSeconds, current.lastAccessSequence)
-            {
-                merged.lastAccessEpochSeconds = record.lastAccessEpochSeconds
-                merged.lastAccessSequence = record.lastAccessSequence
-                try writeRecord(merged, parent: layout.catalog, filename: "\(record.digest).meta")
-            }
-            return merged
         }
     }
 
@@ -1083,83 +603,6 @@ package struct CodeMapArtifactCatalog {
         }
     }
 
-    package func recoverArtifactOnlyTombstone(
-        epochSeconds: UInt64,
-        shard: String,
-        artifactName: String,
-        byteCount: UInt64
-    ) throws -> CodeMapArtifactQuarantineRecoveryResult {
-        guard let parts = Self.quarantineArtifactParts(artifactName),
-              parts.digest.hasPrefix(shard)
-        else { return .missingOrChanged }
-        do {
-            return try withMaintenanceAndExclusiveLease(shard: shard, digest: parts.digest) {
-                guard let epoch = try openDirectory(
-                    parent: layout.quarantine,
-                    name: String(epochSeconds),
-                    create: false
-                ),
-                    let artifacts = try openDirectory(parent: epoch, name: "artifacts", create: false),
-                    let artifactShard = try openDirectory(parent: artifacts, name: shard, create: false),
-                    let identity = try? secureFileIdentity(parent: artifactShard, name: artifactName),
-                    identity.isSecureRegular(in: artifactShard.identity.device),
-                    identity.size >= 0,
-                    UInt64(identity.size) == byteCount
-                else { return .missingOrChanged }
-                let quarantineCatalog = try requireDirectory(parent: epoch, name: "catalog")
-                let catalogShard = try requireDirectory(parent: quarantineCatalog, name: shard)
-                let recovered = CodeMapArtifactQuarantineTombstone(
-                    epochSeconds: epochSeconds,
-                    digest: parts.digest,
-                    token: parts.token,
-                    reason: .recoveredArtifactOnly,
-                    key: nil,
-                    containerByteCount: byteCount,
-                    payloadByteCount: 0,
-                    outcomeClass: nil,
-                    hasArtifact: true
-                )
-                let metadataName = recovered.metadataName
-                do {
-                    let existingData = try readSecureFile(
-                        parent: catalogShard,
-                        name: metadataName,
-                        maximumByteCount: policy.maximumMetadataRecordByteCount
-                    )
-                    if let existing = try? Self.decodeTombstone(existingData),
-                       existing.epochSeconds == epochSeconds,
-                       existing.digest == parts.digest,
-                       existing.token == parts.token,
-                       existing.artifactName == artifactName
-                    {
-                        return .existing(metadataByteCount: existingData.count)
-                    }
-                    guard try removeSecureRegularFile(parent: catalogShard, name: metadataName) else {
-                        return .missingOrChanged
-                    }
-                    let written = try writeTombstone(
-                        recovered,
-                        quarantineCatalog: quarantineCatalog
-                    )
-                    return .written(
-                        metadataByteCount: written,
-                        writtenByteCount: written,
-                        readByteCount: existingData.count
-                    )
-                } catch let error as CodeMapArtifactCatalogError
-                    where error == .ioFailure(operation: "file-open", code: ENOENT)
-                {
-                    let written = try writeTombstone(recovered, quarantineCatalog: quarantineCatalog)
-                    return .written(metadataByteCount: written, writtenByteCount: written, readByteCount: 0)
-                }
-            }
-        } catch let error as CodeMapArtifactCatalogError
-            where error == .ioFailure(operation: "lease-busy", code: EWOULDBLOCK)
-        {
-            return .leased
-        }
-    }
-
     package func sweep(_ candidate: CodeMapArtifactQuarantineCandidate) throws -> CodeMapArtifactCatalogMutationResult {
         try withMaintenanceAndDigestMutation(shard: candidate.shard, digest: candidate.tombstone.digest) {
             guard let epoch = try openDirectory(
@@ -1299,27 +742,6 @@ package struct CodeMapArtifactCatalog {
         result.append(body.data)
         result.append(Data(SHA256.hash(data: body.data)))
         return result.data
-    }
-
-    package static func tombstoneByteCount(
-        epochSeconds: UInt64,
-        record: CodeMapArtifactCatalogRecord?,
-        digest: String,
-        reason: CodeMapArtifactQuarantineReason,
-        containerByteCount: UInt64,
-        hasArtifact: Bool
-    ) throws -> UInt64 {
-        try UInt64(encodeTombstone(CodeMapArtifactQuarantineTombstone(
-            epochSeconds: epochSeconds,
-            digest: digest,
-            token: "00000000-0000-0000-0000-000000000000",
-            reason: reason,
-            key: record?.key,
-            containerByteCount: containerByteCount,
-            payloadByteCount: record == nil ? 0 : min(record?.payloadByteCount ?? 0, containerByteCount),
-            outcomeClass: record?.outcomeClass,
-            hasArtifact: hasArtifact
-        )).count)
     }
 
     package static func decodeTombstone(_ data: Data) throws -> CodeMapArtifactQuarantineTombstone {
@@ -1639,55 +1061,6 @@ package struct CodeMapArtifactCatalog {
     }
 
     // MARK: - Scan helpers
-
-    private func recoverPrivateDeletion(
-        parent: CatalogDirectory,
-        name: String,
-        pid: pid_t
-    ) throws -> (removed: Bool, storedByteCount: UInt64?) {
-        try withMaintenanceLock {
-            if Self.processIsActive(pid) {
-                do {
-                    guard let file = try openSecureScanFile(parent: parent, name: name) else {
-                        return (false, nil)
-                    }
-                    return (false, UInt64(file.identity.size))
-                } catch CodeMapArtifactCatalogError.insecureEntry {
-                    return (false, nil)
-                } catch let error as CodeMapArtifactCatalogError
-                    where error == .ioFailure(operation: "scan-leaf-open", code: ELOOP)
-                {
-                    return (false, nil)
-                }
-            }
-            guard let recovery = try removeRecoverableRegularFile(parent: parent, name: name) else {
-                return (false, nil)
-            }
-            return (recovery.removed, recovery.removed ? recovery.byteCount : nil)
-        }
-    }
-
-    private func removeRecoverableRegularFile(
-        parent: CatalogDirectory,
-        name: String
-    ) throws -> (removed: Bool, byteCount: UInt64)? {
-        do {
-            guard let file = try openSecureScanFile(parent: parent, name: name) else { return nil }
-            let byteCount = UInt64(file.identity.size)
-            let removed = try removeSecureRegularFile(
-                parent: parent,
-                name: name,
-                heldDescriptor: file.rawValue
-            )
-            return (removed, byteCount)
-        } catch CodeMapArtifactCatalogError.insecureEntry {
-            return nil
-        } catch let error as CodeMapArtifactCatalogError
-            where error == .ioFailure(operation: "scan-leaf-open", code: ELOOP)
-        {
-            return nil
-        }
-    }
 
     private func quarantineUnknownMetadata(
         parent: CatalogDirectory,
@@ -2019,29 +1392,6 @@ package struct CodeMapArtifactCatalog {
         return isCanonicalDigest(digest) ? digest : nil
     }
 
-    private static func quarantineTombstoneParts(_ value: String) -> (digest: String, token: String)? {
-        let components = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard components.count == 3,
-              components[1] == "tomb",
-              isCanonicalDigest(String(components[0]))
-        else { return nil }
-        let token = String(components[2])
-        guard token == token.lowercased(),
-              let uuid = UUID(uuidString: token), uuid.uuidString.lowercased() == token
-        else { return nil }
-        return (String(components[0]), token)
-    }
-
-    private static func quarantineArtifactParts(_ value: String) -> (digest: String, token: String)? {
-        let components = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard components.count == 2, isCanonicalDigest(String(components[0])) else { return nil }
-        let token = String(components[1])
-        guard token == token.lowercased(),
-              let uuid = UUID(uuidString: token), uuid.uuidString.lowercased() == token
-        else { return nil }
-        return (String(components[0]), token)
-    }
-
     private static func isCanonicalDigest(_ value: String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { byte in
             (UInt8(ascii: "0") ... UInt8(ascii: "9")).contains(byte) ||
@@ -2062,18 +1412,6 @@ package struct CodeMapArtifactCatalog {
 
     private static func isSafeComponent(_ value: String) -> Bool {
         !value.isEmpty && value != "." && value != ".." && !value.contains("/") && !value.contains("\0")
-    }
-
-    private static func temporaryPID(_ value: String) -> pid_t? {
-        let pieces = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard pieces.count == 4, pieces[0].isEmpty, pieces[1] == "tmp",
-              let pid = pid_t(pieces[2]), pid > 0
-        else { return nil }
-        let token = String(pieces[3])
-        guard token == token.lowercased(), let uuid = UUID(uuidString: token),
-              uuid.uuidString.lowercased() == token
-        else { return nil }
-        return pid
     }
 
     private static func processIsActive(_ pid: pid_t) -> Bool {

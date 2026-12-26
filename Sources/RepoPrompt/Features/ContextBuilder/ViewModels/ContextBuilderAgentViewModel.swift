@@ -215,23 +215,6 @@ final class ContextBuilderAgentViewModel {
             sessions[tabID] = TabSession(tabID: tabID, perfRecorder: perfRecorder)
         }
 
-        func hasFollowUpOracleGroupTaskForTesting(tabID: UUID) -> Bool {
-            sessions[tabID]?.followUpOracleGroupTask != nil
-        }
-
-        func retireStaleRunRecordForTesting(
-            _ record: ContextBuilderRunRecord,
-            waiterResolution: ContextBuilderRunWaiterResolution = .snapshot,
-            cancelExecution: Bool = true
-        ) {
-            retireContextBuilderRunRecordWithoutPublishing(
-                record,
-                waiterResolution: waiterResolution,
-                cancelExecution: cancelExecution,
-                source: "contextBuilder.testing.staleRetirement"
-            )
-        }
-
         @discardableResult
         func registerRunRecordForTesting(
             _ record: ContextBuilderRunRecord,
@@ -963,23 +946,6 @@ final class ContextBuilderAgentViewModel {
         codexModelsSubscriptionTask = nil
     }
 
-    #if DEBUG
-        func test_startCodexModelsSubscriptionIfNeeded() {
-            startCodexModelsSubscriptionIfNeeded()
-        }
-
-        var test_hasCodexModelsSubscriptionTask: Bool {
-            codexModelsSubscriptionTask != nil
-        }
-
-        func test_cancelAndDrainCodexModelsSubscription() async {
-            let task = codexModelsSubscriptionTask
-            task?.cancel()
-            codexModelsSubscriptionTask = nil
-            await task?.value
-        }
-    #endif
-
     func updateOpenCodeModelPolling() {
         if selectedAgent == .openCode {
             startOpenCodeModelsSubscriptionIfNeeded()
@@ -1303,42 +1269,6 @@ final class ContextBuilderAgentViewModel {
 
     func removeSession(forTabID tabID: UUID) {
         sessions.removeValue(forKey: tabID)
-    }
-
-    func setGeneratedAnswerRoute(_ route: ContextBuilderGeneratedAnswerRoute?) {
-        generatedAnswerRoute = route
-    }
-
-    func setIsBackgroundPlanGenerating(_ generating: Bool) {
-        isBackgroundPlanGenerating = generating
-    }
-
-    func setBackgroundPlanError(_ error: String?) {
-        backgroundPlanError = error
-    }
-
-    func setBackgroundPlanResponsePreviewText(_ text: String?) {
-        backgroundPlanResponsePreviewText = text
-    }
-
-    func setBackgroundPlanReasoningPreviewText(_ text: String?) {
-        backgroundPlanReasoningPreviewText = text
-    }
-
-    func setIsMCPControlledRun(_ controlled: Bool) {
-        isMCPControlledRun = controlled
-    }
-
-    func setMCPResponseType(_ responseType: String?) {
-        mcpResponseType = responseType
-    }
-
-    func setMCPPlanModel(_ model: String?) {
-        mcpPlanModel = model
-    }
-
-    func setPendingAskUser(_ state: AgentAskUserPendingState?) {
-        pendingAskUser = state
     }
 
     func insertActiveContextBuilderRunTab(_ tabID: UUID) {

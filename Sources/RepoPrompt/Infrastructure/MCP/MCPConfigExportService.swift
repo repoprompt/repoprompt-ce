@@ -90,10 +90,6 @@ actor MCPConfigExportService {
         static let identity = MCPFilesystemIdentity.repoPromptCE(.release)
     #endif
 
-    static var discoveryConfigFileName: String {
-        identity.stableWrapperConfigFileName
-    }
-
     static var stableWrapperConfigURL: URL {
         identity.stableWrapperConfigURL()
     }
@@ -155,15 +151,6 @@ actor MCPConfigExportService {
             }
             """
         )
-    }
-
-    func writeTempFile(prefix: String, contents: String) throws -> URL {
-        let baseDir = fileManager.temporaryDirectory
-            .appendingPathComponent("RepoPromptDiscover", isDirectory: true)
-        try fileManager.createDirectory(at: baseDir, withIntermediateDirectories: true)
-        let fileURL = baseDir.appendingPathComponent("\(prefix)-\(UUID().uuidString).txt")
-        try contents.write(to: fileURL, atomically: true, encoding: .utf8)
-        return fileURL
     }
 
     private func prepareSecureDirectory(at targetURL: URL) throws {

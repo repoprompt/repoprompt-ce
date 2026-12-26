@@ -136,12 +136,6 @@ package actor GitService {
             }
         }
 
-        package struct WorktreeLayoutCacheSnapshot: Equatable {
-            package let entryCount: Int
-            package let retainedPaths: Set<String>
-            package let invalidatedPaths: Set<String>
-            package let paths: Set<String>
-        }
     #endif
 
     /// Cached Git repository layouts to avoid repeated filesystem checks.
@@ -248,21 +242,6 @@ package actor GitService {
         }
     }
 
-    #if DEBUG
-        package func worktreeLayoutCacheSnapshotForTesting() -> WorktreeLayoutCacheSnapshot {
-            WorktreeLayoutCacheSnapshot(
-                entryCount: worktreeLayoutCache.count,
-                retainedPaths: Set(worktreeLayoutCache.compactMap { key, value in
-                    value.retainCount > 0 ? key : nil
-                }),
-                invalidatedPaths: Set(worktreeLayoutCache.compactMap { key, value in
-                    value.isInvalidated ? key : nil
-                }),
-                paths: Set(worktreeLayoutCache.keys)
-            )
-        }
-    #endif
-
     package let worktreeMutationCoordinator = GitWorktreeMutationCoordinator()
     package let inheritedProcessEnvironment: [String: String]
     package let gitExecutableURL: URL
@@ -327,12 +306,6 @@ package actor GitService {
     }
 
     #if DEBUG
-        package func setReceiptCreationFailureForTesting(
-            correlationID: UUID,
-            point: ReceiptCreationFailurePointForTesting?
-        ) {
-            receiptCreationFailureHook.set(correlationID: correlationID, point: point)
-        }
 
         package func setWorktreeMutationLockAcquiredHandlerForTesting(
             _ handler: (@Sendable (UUID?) async -> Void)?
@@ -353,18 +326,6 @@ package actor GitService {
                 onSpawn(spawned.stdout, spawned.stderr)
                 return spawned
             }
-        }
-
-        package func setTargetEvidenceDidSealBeforeCommandHandlerForTesting(
-            _ handler: (@Sendable () async throws -> Void)?
-        ) {
-            targetEvidenceDidSealBeforeCommandHandlerForTesting = handler
-        }
-
-        /// Test-only injection of a pipe-drain construction failure after a
-        /// successful spawn, to exercise the reap-before-completion invariant.
-        package func setDrainCreationFailureForTesting(_ error: (any Error)?) {
-            drainCreationFailureForTesting = error
         }
 
         /// Test-only entry to the admitted git-data path with a controllable
@@ -414,12 +375,6 @@ package actor GitService {
                 admissionPriority: .rootBootstrap,
                 commandFamily: .repositoryRead
             )
-        }
-
-        package func waitForWorktreeMutationWaiterForTesting(at repoURL: URL) async {
-            let mutationKey = getLayout(for: repoURL)?.commonDir.standardizedFileURL.path
-                ?? repoURL.standardizedFileURL.path
-            await worktreeMutationCoordinator.waitForQueuedWaiterForTesting(key: mutationKey)
         }
 
         package nonisolated func consumeReceiptCreationFailureForTesting(

@@ -600,14 +600,5 @@ package actor StoreBackedWorkspaceSearchLane {
             return .applied(snapshotForTesting())
         }
 
-        func resetConfigurationForTesting() -> DebugConfigurationUpdateResult {
-            configureForTesting(.production)
-        }
-
-        func setPermitAcquiredHandlerForTesting(
-            _ handler: (@Sendable () async -> Void)?
-        ) {
-            permitAcquiredHandlerForTesting = handler
-        }
     #endif
 }

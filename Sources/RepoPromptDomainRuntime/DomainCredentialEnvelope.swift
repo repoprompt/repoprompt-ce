@@ -1,6 +1,6 @@
 import Foundation
 
-package struct DomainCredentialScope: Codable, Hashable, Sendable {
+package struct DomainCredentialScope: Codable, Hashable {
     package let providerIdentifier: String
     package let runID: UUID
     package let launchID: UUID?
@@ -34,7 +34,7 @@ package struct DomainCredentialScope: Codable, Hashable, Sendable {
     }
 }
 
-package struct DomainCredentialEnvelopeDescriptor: Hashable, Sendable {
+package struct DomainCredentialEnvelopeDescriptor: Hashable {
     package let envelopeID: UUID
     package let runtimeID: UUID
     package let runtimeGeneration: UInt64
@@ -56,7 +56,7 @@ package struct DomainCredentialEnvelopeDescriptor: Hashable, Sendable {
     }
 }
 
-package enum DomainCredentialPayloadError: Error, Equatable, Sendable {
+package enum DomainCredentialPayloadError: Error, Equatable {
     case alreadyConsumed
 }
 
@@ -123,29 +123,11 @@ private final class DomainSecureCredentialBuffer: @unchecked Sendable {
         storage.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
         isZeroed = true
     }
-
-    #if DEBUG
-        func testSnapshot() -> [UInt8] {
-            lock.lock()
-            defer { lock.unlock() }
-            let bytes = storage.assumingMemoryBound(to: UInt8.self)
-            return Array(UnsafeBufferPointer(start: bytes, count: byteCount))
-        }
-
-        func testIsZeroed() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            guard isZeroed else { return false }
-            let bytes = storage.assumingMemoryBound(to: UInt8.self)
-            return UnsafeBufferPointer(start: bytes, count: byteCount).allSatisfy { $0 == 0 }
-        }
-    #endif
 }
 
 package final class DomainCredentialPayload: @unchecked Sendable, CustomStringConvertible {
     private let storage: DomainSecureCredentialBuffer
     private let originalByteCount: Int
-    private let expiresAt: ContinuousClock.Instant
     private let lifetimeLock = NSLock()
     private var expiryTask: Task<Void, Never>?
 
@@ -155,7 +137,6 @@ package final class DomainCredentialPayload: @unchecked Sendable, CustomStringCo
     ) {
         self.storage = storage
         originalByteCount = storage.byteCount
-        self.expiresAt = expiresAt
         let taskStorage = storage
         expiryTask = Task {
             do {
@@ -190,23 +171,9 @@ package final class DomainCredentialPayload: @unchecked Sendable, CustomStringCo
     package var description: String {
         "<redacted credential payload: \(originalByteCount) bytes>"
     }
-
-    #if DEBUG
-        package func test_ownedStorageBytes() -> [UInt8] {
-            storage.testSnapshot()
-        }
-
-        package func test_isOwnedStorageZeroed() -> Bool {
-            storage.testIsZeroed()
-        }
-
-        package func test_expiresAt() -> ContinuousClock.Instant {
-            expiresAt
-        }
-    #endif
 }
 
-package enum DomainCredentialEnvelopeError: Error, Equatable, Sendable {
+package enum DomainCredentialEnvelopeError: Error, Equatable {
     case unavailable
     case payloadTooLarge
     case tooManyOutstandingEnvelopes
@@ -222,14 +189,14 @@ package actor DomainCredentialEnvelopeStore {
     package static let maximumOutstandingEnvelopeCount = 256
     package static let maximumTombstoneCount = 256
 
-    private enum State: Sendable, Equatable {
+    private enum State: Equatable {
         case active
         case consumed
         case expired
         case revoked
     }
 
-    private struct Record: Sendable {
+    private struct Record {
         let descriptor: DomainCredentialEnvelopeDescriptor
         var storage: DomainSecureCredentialBuffer?
         var state: State
@@ -256,7 +223,7 @@ package actor DomainCredentialEnvelopeStore {
         let oracleIdentityCount = [
             scope.oracleGroupID != nil,
             scope.oracleLaneID != nil,
-            scope.oracleGroupClaimID != nil,
+            scope.oracleGroupClaimID != nil
         ].count(where: { $0 })
         guard oracleIdentityCount == 0 || (oracleIdentityCount == 3 && scope.launchID != nil) else {
             throw DomainCredentialEnvelopeError.scopeMismatch
@@ -413,42 +380,15 @@ package actor DomainCredentialEnvelopeStore {
     }
 
     #if DEBUG
-        package func test_ownedStorageBytes(envelopeID: UUID) -> [UInt8]? {
-            records[envelopeID]?.storage?.testSnapshot()
-        }
-
-        package func test_isOwnedStorageZeroed(envelopeID: UUID) -> Bool? {
-            guard let record = records[envelopeID] else { return nil }
-            return record.storage?.testIsZeroed() ?? (record.state != .active)
-        }
 
         package func test_recordCount() -> Int {
             records.count
         }
 
-        package func test_activeEnvelopeCount() -> Int {
-            activeEnvelopeCount
-        }
-
-        package func test_tombstoneCount() -> Int {
-            terminalOrder.count
-        }
-
-        package func test_terminalStorageCount() -> Int {
-            records.values.reduce(into: 0) { count, record in
-                if record.state != .active, record.storage != nil {
-                    count += 1
-                }
-            }
-        }
-
-        package func test_expiryTaskCount() -> Int {
-            expiryTasks.count
-        }
     #endif
 }
 
-package struct DomainChildLaunchLanePlan: Hashable, Sendable {
+package struct DomainChildLaunchLanePlan: Hashable {
     package let launchID: UUID
     package let providerIdentifier: String
     package let oracleLaneID: OracleLaneID?
@@ -464,14 +404,14 @@ package struct DomainChildLaunchLanePlan: Hashable, Sendable {
     }
 }
 
-package enum DomainChildLaunchPlanError: Error, Equatable, Sendable {
+package enum DomainChildLaunchPlanError: Error, Equatable {
     case invalidLaneCount
     case invalidLanePrefix
     case duplicateLaunchID
     case carrierMismatch
 }
 
-package struct DomainChildLaunchPlan: Sendable {
+package struct DomainChildLaunchPlan {
     package let runID: UUID
     package let oracleGroupID: OracleGroupID?
     package let oracleGroupClaimID: UUID?
@@ -513,7 +453,7 @@ package struct DomainChildLaunchPlan: Sendable {
     }
 }
 
-package struct DomainChildLaunchCarrierBundle: Sendable {
+package struct DomainChildLaunchCarrierBundle {
     package let plan: DomainChildLaunchPlan
     package let carriers: [DomainChildLaunchCarrier]
 
@@ -522,11 +462,11 @@ package struct DomainChildLaunchCarrierBundle: Sendable {
               carriers.map(\.runID).allSatisfy({ $0 == plan.runID }),
               carriers.map(\.launchID) == plan.lanes.map(\.launchID),
               carriers.map(\.providerIdentifier) == plan.lanes.map { Optional($0.providerIdentifier) },
-              carriers.map(\.oracleLaneID) == plan.lanes.map(\.oracleLaneID),
-              carriers.allSatisfy({
-                  $0.oracleGroupID == plan.oracleGroupID
-                      && $0.oracleGroupClaimID == plan.oracleGroupClaimID
-              })
+            carriers.map(\.oracleLaneID) == plan.lanes.map(\.oracleLaneID),
+            carriers.allSatisfy({
+                $0.oracleGroupID == plan.oracleGroupID
+                    && $0.oracleGroupClaimID == plan.oracleGroupClaimID
+            })
         else {
             throw DomainChildLaunchPlanError.carrierMismatch
         }
@@ -543,7 +483,7 @@ package struct DomainChildLaunchCarrierBundle: Sendable {
     }
 }
 
-package struct DomainChildLaunchCarrier: Sendable {
+package struct DomainChildLaunchCarrier {
     package static let endpointEnvironmentKey = "REPOPROMPT_MCP_PRIVATE_ENDPOINT"
     package static let launchTokenEnvironmentKey = "REPOPROMPT_MCP_LAUNCH_TOKEN"
     package static let credentialEnvelopeEnvironmentKey = "REPOPROMPT_MCP_CREDENTIAL_ENVELOPE"
@@ -588,7 +528,7 @@ package struct DomainChildLaunchCarrier: Sendable {
     }
 }
 
-package struct DomainPrivateChildLaunchHarness: Sendable {
+package struct DomainPrivateChildLaunchHarness {
     package typealias IssueLaunchToken = @Sendable (
         _ request: DomainRunLaunchReservationRequest
     ) async throws -> DomainRunLaunchToken
@@ -618,7 +558,7 @@ package struct DomainPrivateChildLaunchHarness: Sendable {
         let oracleIdentityCount = [
             request.oracleGroupID != nil,
             request.oracleLaneID != nil,
-            request.oracleGroupClaimID != nil,
+            request.oracleGroupClaimID != nil
         ].count(where: { $0 })
         guard oracleIdentityCount == 0 || oracleIdentityCount == 3 else {
             throw DomainRunLaunchTokenError.incompleteOracleIdentity
@@ -637,8 +577,10 @@ package struct DomainPrivateChildLaunchHarness: Sendable {
                 (scope.launchID == nil || scope.launchID == request.launchID)
                     && (scope.oracleGroupID == nil || scope.oracleGroupID == request.oracleGroupID)
                     && (scope.oracleLaneID == nil || scope.oracleLaneID == request.oracleLaneID)
-                    && (scope.oracleGroupClaimID == nil
-                        || scope.oracleGroupClaimID == request.oracleGroupClaimID)
+                    && (
+                        scope.oracleGroupClaimID == nil
+                            || scope.oracleGroupClaimID == request.oracleGroupClaimID
+                    )
             }
             guard scope.providerIdentifier == request.providerIdentifier,
                   scope.runID == request.runID,

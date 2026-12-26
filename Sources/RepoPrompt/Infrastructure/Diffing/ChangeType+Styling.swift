@@ -9,12 +9,4 @@ extension ChangeType {
         case .remove: .red
         }
     }
-
-    func printDetails() {
-        print("Change Type:")
-        print("  Raw Value: \(rawValue)")
-        print("  Display String: \(displayString)")
-        print("  Color: \(color)")
-        print("")
-    }
 }
