@@ -1049,6 +1049,7 @@ extension AgentComposerView {
     }
 
     func handleFileTagCommitted(_ suggestion: MentionSuggestion) {
+        guard suggestion.kind != .model else { return }
         guard let tabID = currentTabID, canMutateAttachments(tabID: tabID) else { return }
         let attachmentDisplayName = AgentFileMentionText.attachmentDisplayName(for: suggestion)
         actions.commitTaggedFile(tabID, suggestion, attachmentDisplayName)

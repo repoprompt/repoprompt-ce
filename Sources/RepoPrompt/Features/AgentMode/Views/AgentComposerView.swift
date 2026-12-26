@@ -866,6 +866,18 @@ struct AgentComposerView: View, Equatable {
             fileTagLookupContextIdentity: AnyHashable(props.fileTagLookupContextIdentity),
             fileTagLookupContextProvider: { [tabID = props.currentTabID] in await actions.agentWorkspaceLookupContext(tabID) },
             fileMentionPickerConfiguration: globalSettings.fileMentionPickerConfiguration(),
+            modelTagCandidatesProvider: { [actions, promptManager, availableAgents = props.availableAgents, selectedAgent = props.selectedAgent] in
+                let apiSettings = promptManager.apiSettingsViewModel
+                return AgentModelTagSnapshotBuilder.buildCandidates(
+                    availableAgents: availableAgents,
+                    selectedAgent: selectedAgent,
+                    modelOptions: actions.modelOptions,
+                    oracleModels: apiSettings?.availableModels ?? promptManager.availableModels,
+                    isOracleModelAvailable: { model in
+                        apiSettings?.oracleModelIsAvailable(model) ?? true
+                    }
+                )
+            },
             onFileTagCommitted: handleFileTagCommitted(_:),
             slashSkillSuggestionsProvider: { await actions.slashSkillSuggestions($0) }
         )

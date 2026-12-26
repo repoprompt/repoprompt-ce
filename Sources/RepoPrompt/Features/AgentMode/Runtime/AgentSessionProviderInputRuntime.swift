@@ -61,7 +61,12 @@ final class AgentSessionProviderInputRuntime {
         let withTaggedFiles = tagged.warningText
         guard isCurrent() else { return withTaggedFiles }
         onTaggedFileFailures(tagged.failures)
-        let rendered = Self.renderProviderMessage(text: withTaggedFiles, attachments: attachments, agent: agent)
+        let withTaggedModels: String = if let taggedModelsBlock = AgentModelMentionResolver.taggedModelMetadataBlock(for: text) {
+            withTaggedFiles + "\n\n" + taggedModelsBlock
+        } else {
+            withTaggedFiles
+        }
+        let rendered = Self.renderProviderMessage(text: withTaggedModels, attachments: attachments, agent: agent)
         if let session, !ignoresPendingHandoff {
             return handoff.prependPendingHandoffIfNeeded(rendered, session: session)
         }
@@ -293,6 +298,7 @@ final class AgentSessionProviderInputRuntime {
                 if !lowered.hasPrefix("/"),
                    !lowered.hasPrefix("~"),
                    !lowered.hasPrefix("file://"),
+                   !AgentModelMentionResolver.isKnownModelTagToken(token),
                    seen.insert(token).inserted
                 {
                     ordered.append(token)

@@ -19,6 +19,8 @@ final class FileTagMentionHelper {
     }
 
     private var service: AgentFileTagSuggestionService?
+    private let modelService = AgentModelTagSuggestionService()
+    private var modelTagPolicy: AgentModelTagPolicy = .default
     private weak var fileTagStore: WorkspaceFileContextStore?
     private var fileTagSearchService: WorkspaceSearchService?
     private weak var fileTagSelectionCoordinator: WorkspaceSelectionCoordinator?
@@ -46,21 +48,34 @@ final class FileTagMentionHelper {
         selectionCoordinator: WorkspaceSelectionCoordinator?,
         lookupContextIdentity: AnyHashable?,
         lookupContextProvider: (() async -> WorkspaceLookupContext)?,
-        configuration: FileMentionPickerConfiguration
+        configuration: FileMentionPickerConfiguration,
+        modelCandidatesProvider: (() -> [AgentModelTagCandidate])? = nil,
+        modelTagPolicy: AgentModelTagPolicy = .default
     ) {
         guard enabled else {
             let hadState = (service != nil || fileTagStore != nil || triggerRange != nil || refreshTask != nil || suggestionTask != nil)
             service = nil
+            modelService.updateCandidatesProvider(nil)
+            modelService.invalidateCache()
             fileTagStore = nil
             fileTagSearchService = nil
             fileTagSelectionCoordinator = nil
             fileTagLookupContextIdentity = nil
             fileTagLookupContextProvider = nil
             self.configuration = .compact
+            self.modelTagPolicy = .default
             if hadState {
                 dismiss()
             }
             return
+        }
+
+        // Adopt refreshed model-provider closure silently without resetting live typing debounce
+        // or invalidating the active session's cached model snapshot on every SwiftUI updateNSView.
+        modelService.updateCandidatesProvider(modelCandidatesProvider)
+        if self.modelTagPolicy != modelTagPolicy {
+            self.modelTagPolicy = modelTagPolicy
+            modelService.updatePolicy(modelTagPolicy)
         }
 
         var shouldRefreshNow = false
@@ -164,6 +179,10 @@ final class FileTagMentionHelper {
     }
 
     #if DEBUG
+        var suggestionsForTesting: [MentionSuggestion] {
+            suggestions
+        }
+
         func setSelectionStateForTesting(
             suggestions: [MentionSuggestion],
             highlightedIndex: Int,
@@ -188,6 +207,7 @@ final class FileTagMentionHelper {
         commitFinalizationTask = nil
         isFinalizingCommittedMention = false
         suggestionRequestID &+= 1
+        modelService.invalidateCache()
         overlay.hide()
         suggestions.removeAll()
         highlightedIndex = 0
@@ -227,9 +247,23 @@ final class FileTagMentionHelper {
         suggestionTask?.cancel()
         suggestionRequestID &+= 1
         let requestID = suggestionRequestID
+        let maxResults = configuration.maxResults
+        let policy = modelTagPolicy
         suggestionTask = Task { @MainActor [weak self, weak textView] in
             guard let self else { return }
-            let freshSuggestions = await service.suggestions(for: requestedQuery)
+            let modelMatches = modelService.scoredSuggestions(for: requestedQuery, limit: maxResults)
+            // Skip workspace file search when an explicit `provider:model` query already matched models.
+            let shouldSkipFileSearch = requestedQuery.contains(":") && !modelMatches.isEmpty
+            let fileMatches: [ScoredMentionSuggestion] = shouldSkipFileSearch
+                ? []
+                : await service.scoredSuggestions(for: requestedQuery)
+            let freshSuggestions = AgentMentionMerger.merge(
+                models: modelMatches,
+                files: fileMatches,
+                query: requestedQuery,
+                maxResults: maxResults,
+                policy: policy
+            )
             guard !Task.isCancelled,
                   suggestionRequestID == requestID
             else { return }
@@ -345,6 +379,12 @@ final class FileTagMentionHelper {
     }
 
     static func committedReplacementText(for suggestion: MentionSuggestion) -> String {
+        if suggestion.kind == .model {
+            let trimmedCommit = suggestion.commitDisplayText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let modelID = (trimmedCommit?.isEmpty == false ? trimmedCommit : nil)
+                ?? suggestion.relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "@\(modelID) "
+        }
         if let commitDisplayText = suggestion.commitDisplayText?
             .trimmingCharacters(in: .whitespacesAndNewlines),
             !commitDisplayText.isEmpty
@@ -367,6 +407,7 @@ final class FileTagMentionHelper {
         commitFinalizationTask = nil
         isFinalizingCommittedMention = true
         suggestionRequestID &+= 1
+        modelService.invalidateCache()
         overlay.hide()
         suggestions.removeAll()
         highlightedIndex = 0
