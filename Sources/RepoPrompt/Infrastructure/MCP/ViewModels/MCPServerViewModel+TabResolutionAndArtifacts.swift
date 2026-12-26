@@ -257,37 +257,66 @@ extension MCPServerViewModel {
     }
 
     @MainActor
+    func requireCurrentGitRead(route routeResources: MCPHostRouteResources, read: MCPWindowGitRead) throws {
+        try Task.checkCancellation()
+        let catalog = read.authority.rootCatalogSnapshot
+        guard !routeResources.isClosing,
+              let manager = workspaceManager,
+              manager.activeWorkspaceID == catalog.workspaceID,
+              manager.activeWorkspace?.repoPaths == read.repoPaths,
+              fileToolRootCatalogTicketIsCurrent(catalog.ticket),
+              read.authority.sessionRootLifetimeSnapshot?.isGenerationCurrent() != false
+        else { throw MCPFileToolAuthorityFailure.superseded }
+
+        let connectionID = read.metadata.connectionID
+        let bindings = routeResources.runRouteBindings
+        if let connectionID {
+            if let window = bindings.presentationWindowByConnection[connectionID], window != windowID {
+                throw MCPFileToolAuthorityFailure.superseded
+            }
+            if let run = bindings.connectionIDToRunID[connectionID], run != read.routed?.snapshot.runID {
+                throw MCPFileToolAuthorityFailure.superseded
+            }
+            if let bound = bindings.tabContextByConnectionID[connectionID] {
+                guard let routed = read.routed, !routed.isRunlessOneShotHint,
+                      bound.worktreeBindingState == routed.snapshot.worktreeBindingState
+                else { throw MCPFileToolAuthorityFailure.superseded }
+            }
+        }
+
+        guard let routed = read.routed else { return }
+        let snapshot = routed.snapshot
+        guard snapshot.workspaceID == catalog.workspaceID,
+              snapshot.windowID == windowID,
+              snapshot.fileToolAuthoritySourceIdentity == read.authority.sourceIdentity,
+              let source = read.bindingSource,
+              fileToolBindingSourceIsCurrent(source, for: snapshot),
+              fileToolLookupSnapshotIsCurrent(
+                  route: routeResources,
+                  snapshot,
+                  connectionID: fileToolAuthorityConnectionID(metadata: read.metadata, routed: routed)
+              )
+        else { throw MCPFileToolAuthorityFailure.superseded }
+    }
+
+    @MainActor
     func commitPrimaryGitArtifactsToCurrentTab(
         route routeResources: MCPHostRouteResources,
-        toolName: String,
+        read: MCPWindowGitRead,
         candidates: [GitDiffPublishedArtifact],
-        sourceSelection: StoredSelection? = nil,
-        capturedContext: DomainReadAppExecutionContext? = nil
+        sourceSelection: StoredSelection?
     ) async throws -> PrimaryGitArtifactCommitResult {
-        // Domain reads commit against the tab context captured at resolve time; re-resolving the
-        // current request here could publish primary artifacts into a different tab than the read
-        // that produced them. Only the legacy non-domain path may resolve the current request.
-        let connectionID: UUID
-        let context: MCPTabContextSnapshot
-        if let capturedContext {
-            guard let capturedConnectionID = capturedContext.metadata.connectionID else {
-                throw MCPError.internalError(
-                    "Connection identity is unavailable for Git artifact publication"
-                )
-            }
-            connectionID = capturedConnectionID
-            context = capturedContext.resolvedTabContext.snapshot
-        } else {
-            (connectionID, context) = try await contextForCurrentRequest(route: routeResources, toolName: toolName)
-        }
-        guard let workspaceID = context.workspaceID,
+        // Commit against the captured tab and lookup, never the current connection's new target.
+        try requireCurrentGitRead(route: routeResources, read: read)
+        guard let connectionID = read.metadata.connectionID,
+              let context = read.routed?.snapshot,
+              let workspaceID = context.workspaceID,
               let selectionCoordinator
         else {
             throw MCPError.internalError("Canonical tab selection is unavailable for Git artifact publication")
         }
-
         let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: context.tabID)
-        let lookupContext = await lookupContext(for: context)
+        let lookupContext = read.authority.lookupContext
         let contextSelection = sourceSelection ?? Self.logicalizeSelectionForPersistence(
             context.selection,
             lookupContext: lookupContext
@@ -340,22 +369,12 @@ extension MCPServerViewModel {
             throw MCPError.internalError("Canonical Git artifact selection verification failed")
         }
 
-        // The legacy path always mirrors the connection (contextForCurrentRequest registers it),
-        // so a missing entry means the tab moved. A captured domain read never registered a
-        // mirror, so absence is expected there; a present-but-moved mirror stays a hard failure.
+        // Do not mirror a completed mutation into a replacement binding, even to the same tab.
+        try requireCurrentGitRead(route: routeResources, read: read)
         if var latest = routeResources.runRouteBindings.tabContextByConnectionID[connectionID] {
-            guard latest.tabID == context.tabID,
-                  latest.windowID == context.windowID,
-                  latest.workspaceID == context.workspaceID,
-                  latest.runID == context.runID
-            else {
-                throw MCPError.internalError("Git artifact publication tab context is no longer current")
-            }
             latest.selection = canonicalSelection
             latest.selectionRevision = committedRevision
             routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = latest
-        } else if capturedContext == nil {
-            throw MCPError.internalError("Git artifact publication tab context is no longer current")
         }
 
         return PrimaryGitArtifactCommitResult(
@@ -369,29 +388,31 @@ extension MCPServerViewModel {
     @MainActor
     func replaceAdvertisedGitArtifactsForCurrentTab(
         route routeResources: MCPHostRouteResources,
-        toolName: String,
+        read: MCPWindowGitRead,
         artifacts: [GitDiffPublishedArtifact],
-        expectedSelectionRevision: UInt64? = nil,
-        capturedContext: DomainReadAppExecutionContext? = nil
+        expectedSelectionRevision: UInt64?
     ) async throws -> MCPGitArtifactAdvertisementSnapshot {
-        // Domain reads advertise against the tab context captured at resolve time; re-resolving
-        // the current request here could target a different tab than the read that produced the
-        // artifacts. Only the legacy non-domain path may resolve the current request.
-        let connectionID: UUID
-        let context: MCPTabContextSnapshot
-        if let capturedContext {
-            guard let capturedConnectionID = capturedContext.metadata.connectionID else {
-                throw MCPError.internalError(
-                    "Connection identity is unavailable for Git artifact advertisement"
-                )
-            }
-            connectionID = capturedConnectionID
-            context = capturedContext.resolvedTabContext.snapshot
-        } else {
-            (connectionID, context) = try await contextForCurrentRequest(route: routeResources, toolName: toolName)
+        try requireCurrentGitRead(route: routeResources, read: read)
+        guard let connectionID = read.metadata.connectionID,
+              let context = read.routed?.snapshot,
+              let workspaceID = context.workspaceID
+        else {
+            throw MCPError.internalError("Git artifact advertisement requires a connection, workspace and tab")
         }
-        guard let workspaceID = context.workspaceID else {
-            throw MCPError.internalError("Workspace identity is unavailable for Git artifact advertisement")
+        let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: context.tabID)
+        let generation = gitArtifactAdvertisementRegistry.generation(for: identity)
+        // A late failure may revoke only the grant it observed, never a newer reply's aliases.
+        var advertised = false
+        defer {
+            if !advertised, let generation,
+               (try? requireCurrentGitRead(route: routeResources, read: read)) != nil,
+               gitArtifactAdvertisementContextIsCurrent(
+                   route: routeResources, connectionID: connectionID,
+                   expected: context, expectedSelectionRevision: expectedSelectionRevision
+               )
+            {
+                gitArtifactAdvertisementRegistry.invalidate(identity: identity, generation: generation)
+            }
         }
         let reviewContext = await promptVM.freezePromptGitReviewContext(
             workspaceID: workspaceID,
@@ -403,7 +424,6 @@ extension MCPServerViewModel {
         guard let capability = reviewContext.artifactCapability else {
             throw MCPError.internalError("Git artifact capability is unavailable for advertisement")
         }
-        let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: context.tabID)
         let advertisedArtifacts = artifacts.filter {
             $0.selectionDisposition == .primaryAutoSelect
                 || $0.selectionDisposition == .advertisedSelectable
@@ -421,7 +441,6 @@ extension MCPServerViewModel {
                       standardizedRelativePath: artifact.gitDataRelativePath
                   )
             else {
-                gitArtifactAdvertisementRegistry.invalidate(identity: identity)
                 throw MCPError.internalError(
                     "Git artifact advertisement contains an invalid selectable alias"
                 )
@@ -441,7 +460,6 @@ extension MCPServerViewModel {
         let dispositions = authorization.dispositionsByAbsolutePath
         for artifact in advertisedArtifacts {
             guard let disposition = dispositions[artifact.absolutePath] else {
-                gitArtifactAdvertisementRegistry.invalidate(identity: identity)
                 throw MCPError.internalError(
                     "Git artifact advertisement authorization returned no disposition for \(artifact.clientAlias ?? "_git_data/<invalid>")"
                 )
@@ -454,7 +472,6 @@ extension MCPServerViewModel {
             } else {
                 "artifact was not authorized"
             }
-            gitArtifactAdvertisementRegistry.invalidate(identity: identity)
             throw MCPError.internalError(
                 "Git artifact advertisement rejected \(artifact.clientAlias ?? "_git_data/<invalid>"): \(diagnostic)"
             )
@@ -465,7 +482,9 @@ extension MCPServerViewModel {
                 capability: capability,
                 store: promptVM.workspaceFileContextStore
             )
+        try requireCurrentGitRead(route: routeResources, read: read)
         guard visibleRootsAreCurrent,
+              generation == gitArtifactAdvertisementRegistry.generation(for: identity),
               gitArtifactAdvertisementContextIsCurrent(
                   route: routeResources,
                   connectionID: connectionID,
@@ -473,17 +492,18 @@ extension MCPServerViewModel {
                   expectedSelectionRevision: expectedSelectionRevision
               )
         else {
-            gitArtifactAdvertisementRegistry.invalidate(identity: identity)
             throw MCPError.internalError(
                 "Git artifact advertisement context changed during authorization"
             )
         }
 
-        return try gitArtifactAdvertisementRegistry.replace(
+        let grant = try gitArtifactAdvertisementRegistry.replace(
             identity: identity,
             capability: capability,
             artifacts: artifacts
         )
+        advertised = true
+        return grant
     }
 
     @MainActor
@@ -520,26 +540,6 @@ extension MCPServerViewModel {
             ?? manager.activeWorkspace?.composeTabs.first?.id
         return activeTabID == expected.tabID
             && tab.activeAgentSessionID == expected.activeAgentSessionID
-    }
-
-    @MainActor
-    func invalidateAdvertisedGitArtifactsForCurrentTab(
-        route routeResources: MCPHostRouteResources,
-        toolName: String,
-        capturedContext: DomainReadAppExecutionContext? = nil
-    ) async {
-        let context: MCPTabContextSnapshot? = if let capturedContext {
-            capturedContext.resolvedTabContext.snapshot
-        } else {
-            await (try? contextForCurrentRequest(route: routeResources, toolName: toolName))?.1
-        }
-        guard let context, let workspaceID = context.workspaceID else { return }
-        gitArtifactAdvertisementRegistry.invalidate(
-            identity: WorkspaceSelectionIdentity(
-                workspaceID: workspaceID,
-                tabID: context.tabID
-            )
-        )
     }
 
     @MainActor

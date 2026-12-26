@@ -68,7 +68,7 @@ extension AgentSessionRuntimeHost {
                 gitRootRetentions.append(retained)
                 try await requireCurrent()
                 return retained.root
-            }, commitArtifacts: { candidates in
+            }, commitArtifacts: { candidates, _ in
                 let current = try await origin.currentWorkspace()
                 let merge = WorkspaceGitDiffArtifactSelectionService().mergePrimaryArtifacts(existing: origin.tab.selection, candidates: candidates)
                 let committed = try await self.commitToolSelection(
@@ -109,8 +109,8 @@ extension AgentSessionRuntimeHost {
         )
         let result: Result<Value, Error>
         do {
-            result = try await .success(MCPGitToolProvider().executeDomainRead(
-                context: domain, appContext: nil, args: args, sideEffects: effects, host: config
+            result = try await .success(MCPGitToolProvider.executeDomainRead(
+                args: args, sideEffects: effects, host: config
             ))
         } catch {
             result = .failure(error)

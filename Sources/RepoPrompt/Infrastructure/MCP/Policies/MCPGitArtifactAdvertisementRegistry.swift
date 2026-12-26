@@ -247,6 +247,10 @@ final class MCPGitArtifactAdvertisementRegistry {
         )
     }
 
+    func generation(for identity: WorkspaceSelectionIdentity) -> UInt64? {
+        grantsByIdentity[identity]?.generation
+    }
+
     func isCurrent(_ snapshot: MCPGitArtifactAdvertisementSnapshot) -> Bool {
         guard let grant = grantsByIdentity[snapshot.identity] else { return false }
         return grant.generation == snapshot.generation

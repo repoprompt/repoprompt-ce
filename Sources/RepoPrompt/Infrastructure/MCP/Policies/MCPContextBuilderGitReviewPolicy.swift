@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 enum MCPContextBuilderGitReviewOperation: String {
     case status, diff, log, show, blame
@@ -148,7 +149,44 @@ struct MCPContextBuilderGitReviewPolicy {
         }
     }
 
-    func validatePublishedOutcomes(
+    enum PublishedArtifactRoot {
+        case loaded(WorkspaceRootRef)
+        case unavailable(String)
+    }
+
+    /// The root is needed for selection, but even a warning-only reply can expose
+    /// the published diff. Validate the frozen checkout after either load outcome.
+    func resolvePublishedArtifactRoot(
+        using load: @MainActor @Sendable () async throws -> WorkspaceRootRef,
+        outcomes: [MCPContextBuilderGitPublishedOutcome],
+        publishedArtifactSetCount: Int,
+        fence: MCPContextBuilderGitPublicationFence?,
+        store: WorkspaceFileContextStore
+    ) async throws -> PublishedArtifactRoot {
+        try Task.checkCancellation()
+        let result: PublishedArtifactRoot
+        do {
+            result = try await .loaded(load())
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            result = .unavailable(error.localizedDescription)
+        }
+
+        try Task.checkCancellation()
+        if let fence {
+            try await validatePublishedOutcomes(
+                outcomes,
+                publishedArtifactSetCount: publishedArtifactSetCount,
+                fence: fence,
+                store: store
+            )
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    private func validatePublishedOutcomes(
         _ outcomes: [MCPContextBuilderGitPublishedOutcome],
         publishedArtifactSetCount: Int,
         fence: MCPContextBuilderGitPublicationFence,
