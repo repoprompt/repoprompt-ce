@@ -811,20 +811,6 @@ actor InteractiveMCPClientSession {
         }
     }
 
-    #if DEBUG
-        static func debugAwaitInitialization(
-            timeoutNanoseconds: UInt64,
-            timeoutSleep: @escaping TimeoutSleep,
-            operation: @escaping @Sendable () async throws -> Initialize.Result
-        ) async throws -> Initialize.Result {
-            try await awaitInitialization(
-                timeoutNanoseconds: timeoutNanoseconds,
-                timeoutSleep: timeoutSleep,
-                operation: operation
-            )
-        }
-    #endif
-
     /// Disconnects from the MCP server.
     func disconnect() async {
         await client?.disconnect()
@@ -1982,14 +1968,6 @@ actor InteractiveMCPClientSession {
                 resolved.requestToolName,
                 resolved.isSharedOrdinaryExportEnvelope
             )
-        }
-
-        func test_pendingToolCallResponseTaskCount() -> Int {
-            pendingToolCallResponseTasks.count
-        }
-
-        func test_markToolsDirty() {
-            markToolsDirty()
         }
 
         func test_implicitBlockingLifecycleIntent(

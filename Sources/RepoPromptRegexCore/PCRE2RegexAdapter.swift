@@ -346,20 +346,4 @@ package enum RepoPromptPCRE2Adapter {
             pattern: repairedPattern
         )
     }
-
-    package static func compileSearchRegexWithRepairs(
-        pattern: String,
-        caseInsensitive: Bool,
-        wholeWord: Bool,
-        multilineAnchors: Bool,
-        jitMode: PCRE2JITMode? = nil
-    ) throws -> PCRE2Regex {
-        try compileSearchRegexWithRepairsResult(
-            pattern: pattern,
-            caseInsensitive: caseInsensitive,
-            wholeWord: wholeWord,
-            multilineAnchors: multilineAnchors,
-            jitMode: jitMode
-        ).regex
-    }
 }

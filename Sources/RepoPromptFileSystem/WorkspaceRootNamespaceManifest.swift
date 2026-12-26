@@ -206,27 +206,6 @@ package final class WorkspaceRootNamespaceManifestReader: @unchecked Sendable {
         return try nextLocked()
     }
 
-    package func beginExclusiveConsumption() throws -> WorkspaceRootNamespaceManifestReaderConsumptionToken {
-        lock.lock()
-        defer { lock.unlock() }
-        guard exclusiveConsumerID == nil else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "reader is owned by an exclusive transaction"
-            )
-        }
-        guard validationState == .reading,
-              recordCount == 0,
-              previousPath == nil
-        else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "reader transaction requires a pristine source"
-            )
-        }
-        let token = WorkspaceRootNamespaceManifestReaderConsumptionToken(id: UUID())
-        exclusiveConsumerID = token.id
-        return token
-    }
-
     package func next(
         exclusive token: WorkspaceRootNamespaceManifestReaderConsumptionToken
     ) throws -> WorkspaceRootNamespaceRecord? {
@@ -238,34 +217,6 @@ package final class WorkspaceRootNamespaceManifestReader: @unchecked Sendable {
             )
         }
         return try nextLocked()
-    }
-
-    package func completeExclusiveConsumption(
-        _ token: WorkspaceRootNamespaceManifestReaderConsumptionToken
-    ) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard exclusiveConsumerID == token.id else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "invalid reader transaction ownership"
-            )
-        }
-        guard validationState == .verified else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "source reader did not reach verified EOF"
-            )
-        }
-        exclusiveConsumerID = nil
-    }
-
-    package func abandonExclusiveConsumption(
-        _ token: WorkspaceRootNamespaceManifestReaderConsumptionToken
-    ) {
-        lock.lock()
-        defer { lock.unlock() }
-        if exclusiveConsumerID == token.id {
-            exclusiveConsumerID = nil
-        }
     }
 
     private func nextLocked() throws -> WorkspaceRootNamespaceRecord? {

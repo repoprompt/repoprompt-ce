@@ -318,35 +318,6 @@ package struct GitDiffSnapshotStore {
         }
     }
 
-    /// Search for a snapshot ID across all repos
-    /// Returns tuples of (repoKey, manifest) for repos that contain this snapshot
-    package func findSnapshot(workspaceDirectory: URL, snapshotID: String) -> [(repoKey: String?, manifest: GitDiffSnapshotManifest)] {
-        var results: [(repoKey: String?, manifest: GitDiffSnapshotManifest)] = []
-        for repoKey in listRepoKeys(workspaceDirectory: workspaceDirectory) {
-            if let manifest = try? readManifest(workspaceDirectory: workspaceDirectory, repoKey: repoKey, snapshotID: snapshotID) {
-                results.append((repoKey, manifest))
-            }
-        }
-        // Also check legacy location
-        if let manifest = try? readManifest(workspaceDirectory: workspaceDirectory, snapshotID: snapshotID) {
-            results.append((nil, manifest))
-        }
-        return results
-    }
-
-    package func locateSnapshotRefs(workspaceDirectory: URL, snapshotID: String) -> [GitDiffSnapshotRef] {
-        var results: [GitDiffSnapshotRef] = []
-        for repoKey in listRepoKeys(workspaceDirectory: workspaceDirectory) {
-            if (try? readManifest(workspaceDirectory: workspaceDirectory, repoKey: repoKey, snapshotID: snapshotID)) != nil {
-                results.append(GitDiffSnapshotRef(repoKey: repoKey, snapshotID: snapshotID))
-            }
-        }
-        if (try? readManifest(workspaceDirectory: workspaceDirectory, snapshotID: snapshotID)) != nil {
-            results.append(GitDiffSnapshotRef(repoKey: nil, snapshotID: snapshotID))
-        }
-        return results
-    }
-
     package func locateRepoScopedSnapshotRefs(workspaceDirectory: URL, snapshotID: String) -> [GitDiffSnapshotRef] {
         var results: [GitDiffSnapshotRef] = []
         for repoKey in listRepoKeys(workspaceDirectory: workspaceDirectory) {
@@ -355,16 +326,6 @@ package struct GitDiffSnapshotStore {
             }
         }
         return results
-    }
-
-    package func manifestMatchesRepo(_ manifest: GitDiffSnapshotManifest, repo: GitRepoDescriptor) -> Bool {
-        if let manifestRepoKey = manifest.repoKey, manifestRepoKey == repo.repoKey {
-            return true
-        }
-        guard let manifestRepoRoot = manifest.repoRoot else { return false }
-        let manifestPath = (manifestRepoRoot as NSString).standardizingPath
-        let repoPath = (repo.rootPath as NSString).standardizingPath
-        return manifestPath == repoPath
     }
 
     package func purgeLegacyGitDiffSnapshots(workspaceDirectory: URL) throws -> LegacyPurgeResult {
@@ -722,32 +683,6 @@ package struct GitDiffSnapshotStore {
         removeEmptyParentDirectories(from: dir.deletingLastPathComponent(), stopAt: gitDataRoot)
 
         return true
-    }
-
-    /// Clears all git diff snapshots and the CURRENT pointer for a workspace.
-    /// - Parameter workspaceDirectory: The workspace directory containing the _git_data folder.
-    /// - Returns: The number of snapshots deleted.
-    package func clearAllSnapshots(workspaceDirectory: URL) throws -> Int {
-        let root = snapshotsRoot(workspaceDirectory: workspaceDirectory)
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: root.path) else { return 0 }
-
-        // Count snapshots before deletion (include legacy diff-snapshots layout)
-        let entries = (try? listSnapshotEntries(workspaceDirectory: workspaceDirectory)) ?? []
-        var count = entries.count
-        let legacyRoot = root.appendingPathComponent("diff-snapshots", isDirectory: true)
-        if fileManager.fileExists(atPath: legacyRoot.path) {
-            let legacyEntries = (try? listSnapshotEntries(in: legacyRoot, allowLegacyPaths: true)) ?? []
-            count += legacyEntries.count
-        }
-
-        // Remove snapshot contents but keep the _git_data root
-        let contents = (try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        for item in contents {
-            try? fileManager.removeItem(at: item)
-        }
-
-        return count
     }
 
     package func updateCurrentToNewest(workspaceDirectory: URL, excluding deletedIDs: Set<String> = []) throws {

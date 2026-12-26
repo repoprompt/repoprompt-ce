@@ -233,15 +233,6 @@ package struct WorkspaceRootSeedCompatibilityKey: Hashable {
         )
     }
 
-    /// Delta reuse deliberately excludes the committed tree object from compatibility.
-    /// The planner proves that difference with a bounded tree-to-tree delta; every policy,
-    /// prefix, repository, and matcher field must still match exactly.
-    func isDeltaCompatible(with other: Self) -> Bool {
-        Self.deltaCompatibilityFieldEvaluations(base: other, target: self).allSatisfy {
-            $0.decision == .match
-        }
-    }
-
     private static func deltaCompatibilityFieldEvaluations(
         base: Self,
         target: Self

@@ -1970,22 +1970,6 @@ enum MCPCommandParser {
         return String(trimmed[i...])
     }
 
-    /// Checks if a token is a numeric literal (including negative numbers like "-5", "-10").
-    /// Used to distinguish negative numbers from short flags.
-    private static func isNumericLiteralToken(_ s: String) -> Bool {
-        guard !s.isEmpty else { return false }
-        var chars = s.makeIterator()
-        let first = chars.next()!
-        // Allow optional leading minus
-        let startChar = (first == "-") ? chars.next() : first
-        guard let start = startChar, start.isNumber else { return false }
-        // Rest must be digits or decimal point
-        while let ch = chars.next() {
-            if !ch.isNumber, ch != "." { return false }
-        }
-        return true
-    }
-
     /// Checks if a token looks like a flag (--something or -x where x is a letter).
     /// Used to distinguish actual flags from values that happen to start with a dash.
     /// Examples:

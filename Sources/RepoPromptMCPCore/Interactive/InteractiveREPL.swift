@@ -1278,14 +1278,4 @@ actor InteractiveREPL {
         }
         return nil
     }
-
-    private func parseWorkspaceName(fromListWindowsText text: String, windowID: Int) -> String? {
-        // Matches: "- Window `3` • WS: Foo • Roots: 2"
-        let pattern = #"^- Window `\#(windowID)` • WS: (.+?) • Roots:"#
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { return nil }
-        let range = NSRange(text.startIndex ..< text.endIndex, in: text)
-        guard let match = re.firstMatch(in: text, range: range),
-              let r = Range(match.range(at: 1), in: text) else { return nil }
-        return String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }

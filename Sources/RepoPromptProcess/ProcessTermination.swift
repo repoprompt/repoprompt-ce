@@ -291,10 +291,6 @@ package enum ProcessTermination {
         appTerminationFastPathEnabled.withLock { $0 = false }
     }
 
-    static func cooperativeCancellationWaitTimeout() -> TimeInterval {
-        currentTiming().cooperativeWaitTimeout
-    }
-
     #if DEBUG
         /// Test seam (#481): invoked once per cleanup poll sleep, inside the task that performs
         /// cleanup, so a regression test can bound reaper iterations after cancellation.

@@ -774,20 +774,6 @@ package enum DurableArtifactSecureIO {
         ) == 0 else { throw ioError("rename-swap") }
     }
 
-    package static func replacingRename(
-        fromParent: DurableArtifactDirectory,
-        from: String,
-        toParent: DurableArtifactDirectory,
-        to: String
-    ) throws {
-        guard renameat(
-            fromParent.descriptor.rawValue,
-            from,
-            toParent.descriptor.rawValue,
-            to
-        ) == 0 else { throw ioError("rename-replace") }
-    }
-
     package static func removeIfSame(
         parent: DurableArtifactDirectory,
         name: String,

@@ -686,10 +686,6 @@ package extension AgentSession {
         return items.count
     }
 
-    func visibleItemCount(showCompressedHistory: Bool) -> Int {
-        showCompressedHistory ? effectiveCanonicalItemCount : effectiveDefaultPresentedItemCount
-    }
-
     var resolvedProviderCleanupHandle: ProviderConversationCleanupHandle? {
         guard !subscriptionAccountBinding.blocksProviderOperations else { return nil }
         return ProviderConversationCleanupHandle.resolved(

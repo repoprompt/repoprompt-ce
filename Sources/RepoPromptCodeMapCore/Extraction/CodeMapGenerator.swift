@@ -267,16 +267,6 @@ struct CodeMapGenerator {
             NSMaxRange(inner) <= NSMaxRange(outer)
     }
 
-    /// Determines if a language should skip synthetic main class creation
-    private static func shouldSkipSyntheticMainClass(for language: LanguageType) -> Bool {
-        switch language {
-        case .swift, .ts, .tsx, .js, .c, .cpp, .go, .rust, .python, .php, .ruby:
-            true // These languages should populate functions[] and globalVars[] directly
-        default:
-            false
-        }
-    }
-
     private struct GenerationOutput {
         let imports: [String]
         let exports: [String]
@@ -2565,26 +2555,6 @@ struct CodeMapGenerator {
         guard range.location != NSNotFound,
               let swiftRange = Range(range, in: content) else { return "" }
         return String(content[swiftRange])
-    }
-
-    /// Helper to map file extensions to our SupportedLang enum.
-    private static func supportedLang(for fileExtension: String) -> LanguageType? {
-        switch fileExtension {
-        case "swift": .swift
-        case "cs": .c_sharp
-        case "java": .java
-        case "c": .c
-        case "cpp": .cpp
-        case "py": .python
-        case "js": .js
-        case "go": .go
-        case "rs": .rust
-        case "ts": .ts
-        case "tsx": .tsx
-        case "php": .php
-        case "rb": .ruby
-        default: nil
-        }
     }
 
     /// Extracts a clean function name for TS/TSX from the capture text or declaration.

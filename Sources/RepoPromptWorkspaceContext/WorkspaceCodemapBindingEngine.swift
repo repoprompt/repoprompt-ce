@@ -675,9 +675,6 @@ package actor WorkspaceCodemapBindingEngine {
     }
 
     #if DEBUG
-        func graphPullTaskCountForTesting() -> Int {
-            graphPullTasksByRootEpoch.count
-        }
 
         /// Root capability bookkeeping, so a scenario can observe that unload terminalized the
         /// epoch instead of leaving an active record behind.
@@ -924,106 +921,6 @@ package actor WorkspaceCodemapBindingEngine {
                 }
             }
         }
-    }
-
-    /// Resolves an already-published clean Git artifact without demand admission, manifest
-    /// adoption, source classification, source-authority capture, or worktree materialization.
-    /// Targeted invalidation removes the path graphIndex or changes its generation, so the
-    /// durable record remains authoritative only while the captured path identity is current.
-    func lookupPublishedArtifact(
-        _ request: WorkspaceCodemapPublishedArtifactLookupRequest
-    ) async -> WorkspaceCodemapPublishedArtifactLookupResult {
-        guard !Task.isCancelled else { return .cancelled }
-        let contextResult = publishedArtifactLookupContext(request)
-        let context: PublishedArtifactLookupContext
-        switch contextResult {
-        case let .success(value):
-            context = value
-        case let .failure(reason):
-            recordPublishedArtifactLookupMiss(request: request, reason: reason)
-            return .miss(reason)
-        }
-
-        let resolution: CodeMapArtifactCoordinatorResolution
-        let source: WorkspaceCodemapPublishedArtifactLookupSource
-        do {
-            switch try await runtime.coordinator.resolve(CodeMapArtifactBuildRequest(
-                ownerID: request.ownerID,
-                priority: .demand,
-                target: .artifactKey(context.record.artifactKey)
-            )) {
-            case let .ready(value):
-                resolution = value
-                source = .graphIndexCAS
-            case .miss:
-                switch try await runtime.coordinator.resolve(CodeMapArtifactBuildRequest(
-                    ownerID: request.ownerID,
-                    priority: .demand,
-                    target: .locator(context.record.locatorIdentity)
-                )) {
-                case let .ready(value):
-                    guard value.handle.key == context.record.artifactKey else {
-                        recordPublishedArtifactLookupMiss(request: request, reason: .currentnessMismatch)
-                        return .miss(.currentnessMismatch)
-                    }
-                    resolution = value
-                    source = .locatorCAS
-                case .miss:
-                    recordPublishedArtifactLookupMiss(request: request, reason: .artifactMissing)
-                    return .miss(.artifactMissing)
-                }
-            }
-        } catch is CancellationError {
-            return .cancelled
-        } catch {
-            recordPublishedArtifactLookupMiss(request: request, reason: .artifactMissing)
-            return .miss(.artifactMissing)
-        }
-
-        guard !Task.isCancelled else { return .cancelled }
-        #if DEBUG
-            await hooks.afterPublishedArtifactLookupBeforeCurrentnessValidation(context.rootEpoch)
-        #endif
-        guard publishedArtifactLookupIsCurrent(context, request: request),
-              (try? VerifiedGitBlobCodeMapLocatorAssociation.revalidatePersisted(
-                  identity: context.record.locatorIdentity,
-                  artifactKey: context.record.artifactKey,
-                  casHandle: resolution.handle
-              )) != nil,
-              publishedArtifactOutcomeMatches(
-                  resolution.handle.outcome,
-                  manifestOutcome: context.record.outcome
-              )
-        else {
-            #if DEBUG
-                incrementCounter(\.publishedArtifactPostLookupCurrentnessRejections)
-                emit(
-                    .publishedArtifactPostLookupCurrentnessRejection,
-                    rootEpoch: context.rootEpoch,
-                    artifact: resolution.handle.key,
-                    publishedArtifactLookupSource: source
-                )
-            #endif
-            recordPublishedArtifactLookupMiss(request: request, reason: .currentnessMismatch)
-            return .miss(.currentnessMismatch)
-        }
-
-        switch source {
-        case .graphIndexCAS:
-            incrementCounter(\.publishedArtifactGraphIndexCASHits)
-        case .locatorCAS:
-            incrementCounter(\.publishedArtifactLocatorCASHits)
-        }
-        emit(
-            .publishedArtifactLookupHit,
-            rootEpoch: context.rootEpoch,
-            artifact: resolution.handle.key,
-            publishedArtifactLookupSource: source
-        )
-        return .hit(WorkspaceCodemapPublishedArtifactLookupHit(
-            handle: resolution.handle,
-            source: source
-        ))
     }
 
     @discardableResult

@@ -663,10 +663,6 @@ extension FileSystemService {
             pendingFSEvents.count
         }
 
-        public func lastPublishedDeltaCoalescingDiagnosticsForTesting() -> PublishedDeltaCoalescingDiagnostics? {
-            lastPublishedDeltaCoalescingDiagnostics
-        }
-
         package func freshnessWorkDiagnosticsSnapshot() -> FreshnessWorkDiagnosticsSnapshot {
             FreshnessWorkDiagnosticsSnapshot(
                 flushCallCount: freshnessFlushCallCount,
@@ -679,9 +675,6 @@ extension FileSystemService {
             )
         }
 
-        public func coalescedPublishableDeltasForTesting(_ deltas: [FileSystemDelta]) -> [FileSystemDelta] {
-            coalescedPublishableDeltas(from: deltas)
-        }
     #endif
 
     package func coalescedPublishableDeltas(from deltas: [FileSystemDelta]) -> [FileSystemDelta] {
@@ -1499,25 +1492,6 @@ extension FileSystemService {
     package func recordFolderVerified(_ folder: String) {
         lastVerifiedAtByFolder[folder] = currentTime()
         fileEventCountSinceLastScan[folder] = 0
-    }
-
-    /// Check if a folder should receive a safety-net scan based on event count and time
-    /// Returns true if we should schedule a scan
-    package func shouldScheduleSafetyNetScan(for parent: String) -> Bool {
-        guard !parent.isEmpty else { return false }
-
-        // Increment event count
-        let count = (fileEventCountSinceLastScan[parent] ?? 0) + 1
-        fileEventCountSinceLastScan[parent] = count
-
-        // Check thresholds
-        let lastVerified = lastVerifiedAtByFolder[parent] ?? 0
-        let elapsed = currentTime() - lastVerified
-
-        let stale = elapsed >= safetyNetMinInterval
-        let highChurn = count >= safetyNetEventThreshold
-
-        return stale || highChurn
     }
 
     package func handleBatchedEvents(

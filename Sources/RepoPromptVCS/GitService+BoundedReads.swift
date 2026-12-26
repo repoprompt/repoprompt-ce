@@ -44,34 +44,6 @@ package extension GitService {
         return try GitObjectID(objectFormat: format, lowercaseHex: value)
     }
 
-    func listTree(
-        _ treeOID: GitObjectID,
-        in layout: GitRepositoryLayout,
-        prefix: GitRepositoryRelativeRootPrefix,
-        limits: GitWorktreeInitializationLimits = .treeInventory,
-        priority: GitProcessAdmissionPriority = .rootBootstrap
-    ) async throws -> GitTreeInventorySnapshot {
-        var args = [
-            "ls-tree", "-r", "-t", "-z", "--full-tree",
-            "--format=%(objectmode) %(objecttype) %(objectname)%x09%(path)",
-            treeOID.lowercaseHex
-        ]
-        appendLiteralPrefix(prefix, to: &args)
-        let data = try await runBoundedAuthorityGit(
-            args,
-            layout: layout,
-            limits: limits,
-            priority: priority,
-            family: .treeInventory
-        )
-        return try GitTreeInventoryParser.parseTreeInventory(
-            data,
-            treeOID: treeOID,
-            rootPrefix: prefix,
-            limits: limits
-        )
-    }
-
     func diffTrees(
         baseTreeOID: GitObjectID,
         targetTreeOID: GitObjectID,
@@ -151,36 +123,6 @@ package extension GitService {
             rootPrefix: prefix,
             limits: limits,
             sparseCheckoutEnabled: sparseCheckoutEnabled
-        )
-    }
-
-    func worktreeStatus(
-        in layout: GitRepositoryLayout,
-        prefix: GitRepositoryRelativeRootPrefix,
-        includeUntracked: Bool = true,
-        includeIgnored: Bool = true,
-        limits: GitWorktreeInitializationLimits = .status,
-        priority: GitProcessAdmissionPriority = .rootBootstrap
-    ) async throws -> GitStatusPorcelainV2Snapshot {
-        var args = [
-            "status", "--porcelain=v2", "-z",
-            includeUntracked ? "--untracked-files=all" : "--untracked-files=no"
-        ]
-        if includeIgnored {
-            args.append("--ignored=matching")
-        }
-        appendLiteralPrefix(prefix, to: &args)
-        let data = try await runBoundedAuthorityGit(
-            args,
-            layout: layout,
-            limits: limits,
-            priority: priority,
-            family: .status
-        )
-        return try GitTreeInventoryParser.validateStatusSnapshot(
-            data,
-            rootPrefix: prefix,
-            limits: limits
         )
     }
 

@@ -409,16 +409,6 @@ package extension FileSystemService {
         return permit
     }
 
-    nonisolated func seededPublicationRecoveryCutIsCurrent(
-        _ proof: FileSystemSeedPublicationActivationProof
-    ) -> Bool {
-        guard let permit = acquireSeededPublicationRecoveryPermit(proof) else {
-            return false
-        }
-        permit.release()
-        return true
-    }
-
     #if DEBUG
         /// Test seam for the real service permit. The callback-side action may
         /// be queued by `onAcquired`; the production publication body remains

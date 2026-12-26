@@ -141,12 +141,6 @@ package actor WorkspaceSearchService {
             rebuildIndexReportedGenerationTransformForTesting = transform
         }
 
-        func setSearchDidCaptureGenerationHandler(
-            _ handler: (@Sendable (UInt64?) async -> Void)?
-        ) {
-            searchDidCaptureGenerationHandler = handler
-        }
-
         func setCatalogChangeWillHandleHandler(
             _ handler: (@Sendable (WorkspaceSearchCatalogChangeEvent) async -> Void)?
         ) {
@@ -171,24 +165,6 @@ package actor WorkspaceSearchService {
             automaticRebuildDidCommitHandler = handler
         }
 
-        static func authoritativeGlobalResultsForTesting(
-            from snapshot: WorkspaceSearchCatalogSnapshot,
-            query: String,
-            limit: Int
-        ) -> [WorkspaceSearchCatalogEntry] {
-            let boundedLimit = max(0, limit)
-            guard boundedLimit > 0 else { return [] }
-            let orderedEntries = orderEntries(snapshot.entries)
-            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                return Array(orderedEntries.prefix(boundedLimit))
-            }
-            let index = PathSearchIndex(paths: orderedEntries.map(\.pathSearchIndexKey))
-            return index.searchSynchronously(trimmed, limit: boundedLimit).compactMap { candidate in
-                guard orderedEntries.indices.contains(candidate.index) else { return nil }
-                return orderedEntries[candidate.index]
-            }
-        }
     #endif
 
     package func startKeepingFresh(

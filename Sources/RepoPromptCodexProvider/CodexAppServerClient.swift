@@ -2332,16 +2332,9 @@ package actor CodexAppServerClient {
     }
 
     #if DEBUG
-        package func debugProcessID() -> pid_t? {
-            activeTransport?.process.pid
-        }
 
         package func debugIsProcessRunning() -> Bool {
             activeTransport != nil && !didTerminateTransport
-        }
-
-        package func debugNextRequestID() -> Int {
-            nextRequestID
         }
 
         package func debugTransportGeneration() -> UInt64 {
@@ -2352,28 +2345,8 @@ package actor CodexAppServerClient {
             lastTransportTerminationReason
         }
 
-        package func debugProcessExitObserver() -> ChildProcessExitObserver? {
-            activeTransport?.exitObservation?.observer
-        }
-
-        package func debugDeliverObservedProcessExit(
-            _ outcome: ChildProcessExitObserver.Outcome,
-            observer: ChildProcessExitObserver,
-            generation: UInt64
-        ) async {
-            await handleObservedProcessExit(
-                outcome,
-                observer: observer,
-                generation: generation
-            )
-        }
-
         package static func debugDefaultProcessAppearsAlive(_ process: SpawnedProcess) -> Bool {
             defaultProcessAppearsAlive(process)
-        }
-
-        package func debugTerminalObserverJoinCount() -> Int {
-            terminalObserverJoinCount
         }
 
         package func debugDecodeRecoveryAttempts(generation: UInt64? = nil) -> Int {
@@ -2389,30 +2362,8 @@ package actor CodexAppServerClient {
             handleJSONLine(line, generation: transportGeneration)
         }
 
-        package static func debugMaxDecodeRecoveryAttemptsPerGeneration() -> Int {
-            maxDecodeRecoveryAttemptsPerGeneration
-        }
-
         package func debugPendingRequestCount() -> Int {
             pendingRequests.count
-        }
-
-        package func debugNotificationSubscriberCount() -> Int {
-            notificationContinuations.count
-        }
-
-        package func debugServerRequestSubscriberCount() -> Int {
-            serverRequestContinuations.count
-        }
-
-        package func debugBeginTransportFailure() {
-            let generation = transportGeneration
-            beginTransportTermination(
-                flushStdout: false,
-                expectedGeneration: generation,
-                requestFailure: .processNotRunning,
-                reason: .stdoutEOF
-            )
         }
 
         package func debugTimeoutTaskCount() -> Int {

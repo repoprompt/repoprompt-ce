@@ -42,11 +42,6 @@ actor MCPCommandRunner {
         parseContext.currentDirectory
     }
 
-    /// Updates the current directory.
-    func setCurrentDirectory(_ path: String) {
-        parseContext.currentDirectory = path
-    }
-
     // MARK: - Execution
 
     /// Runs a single input line (may contain ; or && chaining).
@@ -110,32 +105,6 @@ actor MCPCommandRunner {
             failedSegments: failedCount,
             totalSegments: totalCount
         )
-    }
-
-    /// Runs multiple lines sequentially.
-    func runLines(_ lines: [String]) async -> (allSucceeded: Bool, summaries: [LineExecutionResult]) {
-        var summaries: [LineExecutionResult] = []
-        var anyFailed = false
-
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Skip empty lines and comments
-            if trimmed.isEmpty || trimmed.hasPrefix("#") {
-                continue
-            }
-
-            let summary = await runLine(trimmed)
-            summaries.append(summary)
-
-            if !summary.succeeded {
-                anyFailed = true
-                if settings.failFast {
-                    break
-                }
-            }
-        }
-
-        return (!anyFailed, summaries)
     }
 
     // MARK: - Command Execution

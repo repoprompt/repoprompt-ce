@@ -1,6 +1,6 @@
 import Foundation
 
-package struct MCPDomainAdmissionDeadline: Sendable {
+package struct MCPDomainAdmissionDeadline {
     package struct Expired: Error, Equatable {}
 
     package let instant: Duration
@@ -51,7 +51,7 @@ package struct MCPDomainAdmissionDeadline: Sendable {
     }
 }
 
-package struct MCPDomainConnectionCallAdmissionEntry: Sendable {
+package struct MCPDomainConnectionCallAdmissionEntry {
     package let limiters: MCPDomainConnectionCallLimiters
     package let replacementGeneration: UInt64
 }
@@ -102,7 +102,7 @@ package final class MCPDomainConnectionCallAdmissionRegistry: @unchecked Sendabl
     }
 }
 
-package enum MCPDomainConnectionCallLane: String, CaseIterable, Sendable {
+package enum MCPDomainConnectionCallLane: String, CaseIterable {
     case ordinary
     case control
     case smallRead = "small_read"
@@ -132,7 +132,7 @@ package extension MCPToolAdmissionClass {
     }
 }
 
-package struct MCPDomainConnectionCallLimiterWatchdogDiagnostics: Sendable {
+package struct MCPDomainConnectionCallLimiterWatchdogDiagnostics {
     package let admittedCallCount: Int
 }
 
@@ -444,483 +444,477 @@ package actor MCPDomainConnectionCallLimiters {
 }
 
 #if DEBUG
-package struct MCPDomainConnectionCallLimiterDebugSnapshot: Equatable, Sendable {
-    package let ordinary: MCPDomainAsyncLimiter.DebugSnapshot
-    package let control: MCPDomainAsyncLimiter.DebugSnapshot
-    package let smallRead: MCPDomainAsyncLimiter.DebugSnapshot
-    package let fileRead: MCPDomainAsyncLimiter.DebugSnapshot
-    package let gitRead: MCPDomainAsyncLimiter.DebugSnapshot
-    package let fileSearch: MCPDomainAsyncLimiter.DebugSnapshot
+    package struct MCPDomainConnectionCallLimiterDebugSnapshot: Equatable {
+        package let ordinary: MCPDomainAsyncLimiter.DebugSnapshot
+        package let control: MCPDomainAsyncLimiter.DebugSnapshot
+        package let smallRead: MCPDomainAsyncLimiter.DebugSnapshot
+        package let fileRead: MCPDomainAsyncLimiter.DebugSnapshot
+        package let gitRead: MCPDomainAsyncLimiter.DebugSnapshot
+        package let fileSearch: MCPDomainAsyncLimiter.DebugSnapshot
 
-    package var laneCount: Int {
-        MCPDomainConnectionCallLane.allCases.count
-    }
+        package var laneCount: Int {
+            MCPDomainConnectionCallLane.allCases.count
+        }
 
-    package var limit: Int {
-        ordinary.limit + control.limit + smallRead.limit + fileRead.limit + gitRead.limit + fileSearch.limit
-    }
+        package var limit: Int {
+            ordinary.limit + control.limit + smallRead.limit + fileRead.limit + gitRead.limit + fileSearch.limit
+        }
 
-    package var permits: Int {
-        ordinary.permits + control.permits + smallRead.permits + fileRead.permits + gitRead.permits + fileSearch.permits
-    }
+        package var permits: Int {
+            ordinary.permits + control.permits + smallRead.permits + fileRead.permits + gitRead.permits + fileSearch.permits
+        }
 
-    package var activePermitCount: Int {
-        ordinary.activePermitCount + control.activePermitCount + smallRead.activePermitCount + fileRead.activePermitCount + gitRead.activePermitCount + fileSearch.activePermitCount
-    }
+        package var activePermitCount: Int {
+            ordinary.activePermitCount + control.activePermitCount + smallRead.activePermitCount + fileRead.activePermitCount + gitRead.activePermitCount + fileSearch.activePermitCount
+        }
 
-    package var waiterCount: Int {
-        ordinary.waiterCount + control.waiterCount + smallRead.waiterCount + fileRead.waiterCount + gitRead.waiterCount + fileSearch.waiterCount
-    }
+        package var waiterCount: Int {
+            ordinary.waiterCount + control.waiterCount + smallRead.waiterCount + fileRead.waiterCount + gitRead.waiterCount + fileSearch.waiterCount
+        }
 
-    package var inFlight: Int {
-        ordinary.inFlight + control.inFlight + smallRead.inFlight + fileRead.inFlight + gitRead.inFlight + fileSearch.inFlight
-    }
+        package var inFlight: Int {
+            ordinary.inFlight + control.inFlight + smallRead.inFlight + fileRead.inFlight + gitRead.inFlight + fileSearch.inFlight
+        }
 
-    package var oldestWaiterAgeMilliseconds: UInt64? {
-        [
-            ordinary.oldestWaiterAgeMilliseconds,
-            control.oldestWaiterAgeMilliseconds,
-            smallRead.oldestWaiterAgeMilliseconds,
-            fileRead.oldestWaiterAgeMilliseconds,
-            gitRead.oldestWaiterAgeMilliseconds,
-            fileSearch.oldestWaiterAgeMilliseconds
-        ]
-        .compactMap(\.self)
-        .max()
-    }
+        package var oldestWaiterAgeMilliseconds: UInt64? {
+            [
+                ordinary.oldestWaiterAgeMilliseconds,
+                control.oldestWaiterAgeMilliseconds,
+                smallRead.oldestWaiterAgeMilliseconds,
+                fileRead.oldestWaiterAgeMilliseconds,
+                gitRead.oldestWaiterAgeMilliseconds,
+                fileSearch.oldestWaiterAgeMilliseconds
+            ]
+            .compactMap(\.self)
+            .max()
+        }
 
-    package var cancelledWaiterCount: Int {
-        ordinary.cancelledWaiterCount + control.cancelledWaiterCount + smallRead.cancelledWaiterCount + fileRead.cancelledWaiterCount + gitRead.cancelledWaiterCount + fileSearch.cancelledWaiterCount
-    }
+        package var cancelledWaiterCount: Int {
+            ordinary.cancelledWaiterCount + control.cancelledWaiterCount + smallRead.cancelledWaiterCount + fileRead.cancelledWaiterCount + gitRead.cancelledWaiterCount + fileSearch.cancelledWaiterCount
+        }
 
-    package var isClosed: Bool {
-        ordinary.isClosed && control.isClosed && smallRead.isClosed && fileRead.isClosed && gitRead.isClosed && fileSearch.isClosed
-    }
+        package var isClosed: Bool {
+            ordinary.isClosed && control.isClosed && smallRead.isClosed && fileRead.isClosed && gitRead.isClosed && fileSearch.isClosed
+        }
 
-    package var isIdle: Bool {
-        ordinary.isIdle && control.isIdle && smallRead.isIdle && fileRead.isIdle && gitRead.isIdle && fileSearch.isIdle
+        package var isIdle: Bool {
+            ordinary.isIdle && control.isIdle && smallRead.isIdle && fileRead.isIdle && gitRead.isIdle && fileSearch.isIdle
+        }
     }
-}
 #endif
 
 /// Cancellation-aware async semaphore used to serialize calls per connection.
 package actor MCPDomainAsyncLimiter {
-private struct Waiter {
-    let id: UUID
-    let continuation: CheckedContinuation<Void, Error>
-    let enqueuedAtNanoseconds: UInt64
-    var previousID: UUID?
-    var nextID: UUID?
-}
-
-private let limit: Int
-private var permits: Int
-private var activePermitCount = 0
-private var inFlight = 0
-private var isClosed = false
-private var waiterByID: [UUID: Waiter] = [:]
-private var firstWaiterID: UUID?
-private var lastWaiterID: UUID?
-private var idleWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
-private var cancelledWaiterCount = 0
-private let idleWaitSleep: @Sendable (Duration) async throws -> Void
-
-#if DEBUG
-    package struct DebugSnapshot: Equatable, Sendable {
-        package let limit: Int
-        package let permits: Int
-        package let activePermitCount: Int
-        package let waiterCount: Int
-        package let inFlight: Int
-        package let oldestWaiterAgeMilliseconds: UInt64?
-        package let cancelledWaiterCount: Int
-        package let isClosed: Bool
-        package let isIdle: Bool
-
-        package init(
-            limit: Int,
-            permits: Int,
-            activePermitCount: Int,
-            waiterCount: Int,
-            inFlight: Int,
-            oldestWaiterAgeMilliseconds: UInt64?,
-            cancelledWaiterCount: Int,
-            isClosed: Bool,
-            isIdle: Bool
-        ) {
-            self.limit = limit
-            self.permits = permits
-            self.activePermitCount = activePermitCount
-            self.waiterCount = waiterCount
-            self.inFlight = inFlight
-            self.oldestWaiterAgeMilliseconds = oldestWaiterAgeMilliseconds
-            self.cancelledWaiterCount = cancelledWaiterCount
-            self.isClosed = isClosed
-            self.isIdle = isIdle
-        }
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+        let enqueuedAtNanoseconds: UInt64
+        var previousID: UUID?
+        var nextID: UUID?
     }
 
-    private let debugNowNanoseconds: @Sendable () -> UInt64
-    private var debugStateObserver: ((DebugSnapshot) -> Void)?
-    private var debugImmediatePermitAcquiredHandler: (@Sendable () async -> Void)?
-    private var debugQueuedPermitHandoffHandler: (@Sendable () async -> Void)?
-#endif
-
-#if DEBUG
-    package init(
-        limit: Int,
-        debugNowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
-        idleWaitSleep: @escaping @Sendable (Duration) async throws -> Void = { duration in
-            try await Task.sleep(for: duration)
-        }
-    ) {
-        self.limit = max(1, limit)
-        permits = max(1, limit)
-        self.debugNowNanoseconds = debugNowNanoseconds
-        self.idleWaitSleep = idleWaitSleep
-    }
-#else
-    package init(limit: Int) {
-        self.limit = max(1, limit)
-        permits = max(1, limit)
-        idleWaitSleep = { duration in
-            try await Task.sleep(for: duration)
-        }
-    }
-#endif
-
-private enum PermitAcquisitionRace: Sendable {
-    case acquired
-    case failed(any Error)
-}
-
-private func acquirePermit(admissionDeadline: MCPDomainAdmissionDeadline?) async throws {
-    guard let admissionDeadline else {
-        try await acquirePermitWithoutDeadline()
-        return
-    }
-    try admissionDeadline.check()
-    let (first, remaining) = await withTaskGroup(of: PermitAcquisitionRace.self) { group in
-        group.addTask {
-            do {
-                try await self.acquirePermitWithoutDeadline()
-                return .acquired
-            } catch {
-                return .failed(error)
-            }
-        }
-        group.addTask {
-            do {
-                try await admissionDeadline.waitUntilExpired()
-            } catch {
-                return .failed(error)
-            }
-        }
-
-        let first = await group.next()!
-        group.cancelAll()
-        var remaining: [PermitAcquisitionRace] = []
-        while let result = await group.next() {
-            remaining.append(result)
-        }
-        return (first, remaining)
-    }
-
-    switch first {
-    case .acquired:
-        break
-    case let .failed(error):
-        if remaining.contains(where: { result in
-            if case .acquired = result { return true }
-            return false
-        }) {
-            releasePermit()
-        }
-        throw error
-    }
-
-    do {
-        try admissionDeadline.check()
-    } catch {
-        releasePermit()
-        throw error
-    }
-}
-
-private func acquirePermitWithoutDeadline() async throws {
-    try Task.checkCancellation()
-    guard !isClosed else { throw CancellationError() }
-
-    if permits > 0 {
-        permits -= 1
-        activePermitCount += 1
-        notifyDebugStateChanged()
-        #if DEBUG
-            if let debugImmediatePermitAcquiredHandler {
-                await debugImmediatePermitAcquiredHandler()
-            }
-        #endif
-        return
-    }
-
-    let waiterID = UUID()
-    try await withTaskCancellationHandler {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            guard !isClosed else {
-                continuation.resume(throwing: CancellationError())
-                return
-            }
-            appendWaiter(Waiter(
-                id: waiterID,
-                continuation: continuation,
-                enqueuedAtNanoseconds: currentDebugNanoseconds(),
-                previousID: lastWaiterID,
-                nextID: nil
-            ))
-            notifyDebugStateChanged()
-        }
-    } onCancel: {
-        Task { await self.cancelWaiter(waiterID) }
-    }
+    private let limit: Int
+    private var permits: Int
+    private var activePermitCount = 0
+    private var inFlight = 0
+    private var isClosed = false
+    private var waiterByID: [UUID: Waiter] = [:]
+    private var firstWaiterID: UUID?
+    private var lastWaiterID: UUID?
+    private var idleWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var cancelledWaiterCount = 0
+    private let idleWaitSleep: @Sendable (Duration) async throws -> Void
 
     #if DEBUG
-        if let debugQueuedPermitHandoffHandler {
-            await debugQueuedPermitHandoffHandler()
+        package struct DebugSnapshot: Equatable {
+            package let limit: Int
+            package let permits: Int
+            package let activePermitCount: Int
+            package let waiterCount: Int
+            package let inFlight: Int
+            package let oldestWaiterAgeMilliseconds: UInt64?
+            package let cancelledWaiterCount: Int
+            package let isClosed: Bool
+            package let isIdle: Bool
+
+            package init(
+                limit: Int,
+                permits: Int,
+                activePermitCount: Int,
+                waiterCount: Int,
+                inFlight: Int,
+                oldestWaiterAgeMilliseconds: UInt64?,
+                cancelledWaiterCount: Int,
+                isClosed: Bool,
+                isIdle: Bool
+            ) {
+                self.limit = limit
+                self.permits = permits
+                self.activePermitCount = activePermitCount
+                self.waiterCount = waiterCount
+                self.inFlight = inFlight
+                self.oldestWaiterAgeMilliseconds = oldestWaiterAgeMilliseconds
+                self.cancelledWaiterCount = cancelledWaiterCount
+                self.isClosed = isClosed
+                self.isIdle = isIdle
+            }
+        }
+
+        private let debugNowNanoseconds: @Sendable () -> UInt64
+        private var debugStateObserver: ((DebugSnapshot) -> Void)?
+        private var debugImmediatePermitAcquiredHandler: (@Sendable () async -> Void)?
+        private var debugQueuedPermitHandoffHandler: (@Sendable () async -> Void)?
+    #endif
+
+    #if DEBUG
+        package init(
+            limit: Int,
+            debugNowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+            idleWaitSleep: @escaping @Sendable (Duration) async throws -> Void = { duration in
+                try await Task.sleep(for: duration)
+            }
+        ) {
+            self.limit = max(1, limit)
+            permits = max(1, limit)
+            self.debugNowNanoseconds = debugNowNanoseconds
+            self.idleWaitSleep = idleWaitSleep
+        }
+    #else
+        package init(limit: Int) {
+            self.limit = max(1, limit)
+            permits = max(1, limit)
+            idleWaitSleep = { duration in
+                try await Task.sleep(for: duration)
+            }
         }
     #endif
-    do {
+
+    private enum PermitAcquisitionRace {
+        case acquired
+        case failed(any Error)
+    }
+
+    private func acquirePermit(admissionDeadline: MCPDomainAdmissionDeadline?) async throws {
+        guard let admissionDeadline else {
+            try await acquirePermitWithoutDeadline()
+            return
+        }
+        try admissionDeadline.check()
+        let (first, remaining) = await withTaskGroup(of: PermitAcquisitionRace.self) { group in
+            group.addTask {
+                do {
+                    try await self.acquirePermitWithoutDeadline()
+                    return .acquired
+                } catch {
+                    return .failed(error)
+                }
+            }
+            group.addTask {
+                do {
+                    try await admissionDeadline.waitUntilExpired()
+                } catch {
+                    return .failed(error)
+                }
+            }
+
+            let first = await group.next()!
+            group.cancelAll()
+            var remaining: [PermitAcquisitionRace] = []
+            while let result = await group.next() {
+                remaining.append(result)
+            }
+            return (first, remaining)
+        }
+
+        switch first {
+        case .acquired:
+            break
+        case let .failed(error):
+            if remaining.contains(where: { result in
+                if case .acquired = result { return true }
+                return false
+            }) {
+                releasePermit()
+            }
+            throw error
+        }
+
+        do {
+            try admissionDeadline.check()
+        } catch {
+            releasePermit()
+            throw error
+        }
+    }
+
+    private func acquirePermitWithoutDeadline() async throws {
         try Task.checkCancellation()
         guard !isClosed else { throw CancellationError() }
-    } catch {
-        releasePermit()
-        throw error
+
+        if permits > 0 {
+            permits -= 1
+            activePermitCount += 1
+            notifyDebugStateChanged()
+            #if DEBUG
+                if let debugImmediatePermitAcquiredHandler {
+                    await debugImmediatePermitAcquiredHandler()
+                }
+            #endif
+            return
+        }
+
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !isClosed else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                appendWaiter(Waiter(
+                    id: waiterID,
+                    continuation: continuation,
+                    enqueuedAtNanoseconds: currentDebugNanoseconds(),
+                    previousID: lastWaiterID,
+                    nextID: nil
+                ))
+                notifyDebugStateChanged()
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterID) }
+        }
+
+        #if DEBUG
+            if let debugQueuedPermitHandoffHandler {
+                await debugQueuedPermitHandoffHandler()
+            }
+        #endif
+        do {
+            try Task.checkCancellation()
+            guard !isClosed else { throw CancellationError() }
+        } catch {
+            releasePermit()
+            throw error
+        }
     }
-}
 
-private func appendWaiter(_ waiter: Waiter) {
-    if let lastWaiterID, var lastWaiter = waiterByID[lastWaiterID] {
-        lastWaiter.nextID = waiter.id
-        waiterByID[lastWaiterID] = lastWaiter
-    } else {
-        firstWaiterID = waiter.id
+    private func appendWaiter(_ waiter: Waiter) {
+        if let lastWaiterID, var lastWaiter = waiterByID[lastWaiterID] {
+            lastWaiter.nextID = waiter.id
+            waiterByID[lastWaiterID] = lastWaiter
+        } else {
+            firstWaiterID = waiter.id
+        }
+        waiterByID[waiter.id] = waiter
+        lastWaiterID = waiter.id
     }
-    waiterByID[waiter.id] = waiter
-    lastWaiterID = waiter.id
-}
 
-@discardableResult
-private func removeWaiter(_ waiterID: UUID) -> Waiter? {
-    guard let waiter = waiterByID.removeValue(forKey: waiterID) else { return nil }
-    if let previousID = waiter.previousID, var previous = waiterByID[previousID] {
-        previous.nextID = waiter.nextID
-        waiterByID[previousID] = previous
-    } else {
-        firstWaiterID = waiter.nextID
+    @discardableResult
+    private func removeWaiter(_ waiterID: UUID) -> Waiter? {
+        guard let waiter = waiterByID.removeValue(forKey: waiterID) else { return nil }
+        if let previousID = waiter.previousID, var previous = waiterByID[previousID] {
+            previous.nextID = waiter.nextID
+            waiterByID[previousID] = previous
+        } else {
+            firstWaiterID = waiter.nextID
+        }
+        if let nextID = waiter.nextID, var next = waiterByID[nextID] {
+            next.previousID = waiter.previousID
+            waiterByID[nextID] = next
+        } else {
+            lastWaiterID = waiter.previousID
+        }
+        return waiter
     }
-    if let nextID = waiter.nextID, var next = waiterByID[nextID] {
-        next.previousID = waiter.previousID
-        waiterByID[nextID] = next
-    } else {
-        lastWaiterID = waiter.previousID
+
+    private func popFirstWaiter() -> Waiter? {
+        guard let firstWaiterID else { return nil }
+        return removeWaiter(firstWaiterID)
     }
-    return waiter
-}
 
-private func popFirstWaiter() -> Waiter? {
-    guard let firstWaiterID else { return nil }
-    return removeWaiter(firstWaiterID)
-}
-
-private func cancelWaiter(_ waiterID: UUID) {
-    guard let waiter = removeWaiter(waiterID) else { return }
-    cancelledWaiterCount += 1
-    waiter.continuation.resume(throwing: CancellationError())
-    notifyDebugStateChanged()
-}
-
-private func releasePermit() {
-    if let waiter = popFirstWaiter() {
-        waiter.continuation.resume()
-    } else {
-        activePermitCount = max(0, activePermitCount - 1)
-        permits = min(permits + 1, limit)
-    }
-    notifyDebugStateChanged()
-}
-
-/// Rejects new acquisitions and promptly cancels every queued waiter.
-package func cancelAll() {
-    isClosed = true
-    while let waiter = popFirstWaiter() {
+    private func cancelWaiter(_ waiterID: UUID) {
+        guard let waiter = removeWaiter(waiterID) else { return }
         cancelledWaiterCount += 1
         waiter.continuation.resume(throwing: CancellationError())
+        notifyDebugStateChanged()
     }
-    notifyDebugStateChanged()
-    resumeIdleWaitersIfNeeded()
-}
 
-/// Waits until active owners and cancelled queued callers have left `withPermit`.
-/// Returns `false` when the caller cancels its join; active owners are never force-released.
-package func waitUntilIdle() async -> Bool {
-    guard !Task.isCancelled else { return false }
-    guard !isIdle else { return true }
-    let waiterID = UUID()
-    return await withTaskCancellationHandler {
-        await withCheckedContinuation { continuation in
-            guard !Task.isCancelled else {
-                continuation.resume(returning: false)
-                return
-            }
-            guard !isIdle else {
-                continuation.resume(returning: true)
-                return
-            }
-            idleWaiters[waiterID] = continuation
+    private func releasePermit() {
+        if let waiter = popFirstWaiter() {
+            waiter.continuation.resume()
+        } else {
+            activePermitCount = max(0, activePermitCount - 1)
+            permits = min(permits + 1, limit)
         }
-    } onCancel: {
-        Task { await self.cancelIdleWaiter(waiterID) }
+        notifyDebugStateChanged()
     }
-}
 
-/// Gives active owners a bounded cooperative cleanup grace. A timed-out owner remains
-/// attached only to this closed limiter and may settle later without blocking teardown.
-package func waitUntilIdle(timeout: Duration) async -> Bool {
-    guard !Task.isCancelled else { return false }
-    guard !isIdle else { return true }
-    let sleep = idleWaitSleep
-    return await withTaskGroup(of: Bool?.self) { group in
-        group.addTask { [weak self] in
-            guard let self else { return true }
-            return await waitUntilIdle()
+    /// Rejects new acquisitions and promptly cancels every queued waiter.
+    package func cancelAll() {
+        isClosed = true
+        while let waiter = popFirstWaiter() {
+            cancelledWaiterCount += 1
+            waiter.continuation.resume(throwing: CancellationError())
         }
-        group.addTask {
-            do {
-                try await sleep(timeout)
-                return false
-            } catch {
-                return nil
-            }
-        }
-        let first = await group.next() ?? false
-        group.cancelAll()
-        return first ?? false
-    }
-}
-
-/// Number of active and queued operations (0 means idle).
-package func activeCount() -> Int {
-    inFlight
-}
-
-private var isIdle: Bool {
-    inFlight == 0 && activePermitCount == 0 && waiterByID.isEmpty
-}
-
-private func cancelIdleWaiter(_ waiterID: UUID) {
-    idleWaiters.removeValue(forKey: waiterID)?.resume(returning: false)
-}
-
-private func resumeIdleWaitersIfNeeded() {
-    guard isIdle, !idleWaiters.isEmpty else { return }
-    let continuations = Array(idleWaiters.values)
-    idleWaiters.removeAll()
-    for continuation in continuations {
-        continuation.resume(returning: true)
-    }
-}
-
-#if DEBUG
-    package func debugSnapshot() -> DebugSnapshot {
-        makeDebugSnapshot()
-    }
-
-    package func setDebugStateObserver(
-        _ observer: ((DebugSnapshot) -> Void)?
-    ) {
-        debugStateObserver = observer
-        observer?(makeDebugSnapshot())
-    }
-
-    package func setDebugQueuedPermitHandoffHandler(
-        _ handler: (@Sendable () async -> Void)?
-    ) {
-        debugQueuedPermitHandoffHandler = handler
-    }
-
-    package func setDebugImmediatePermitAcquiredHandler(
-        _ handler: (@Sendable () async -> Void)?
-    ) {
-        debugImmediatePermitAcquiredHandler = handler
-    }
-
-    private func makeDebugSnapshot() -> DebugSnapshot {
-        let now = debugNowNanoseconds()
-        let oldestWaiterAgeMilliseconds = firstWaiterID
-            .flatMap { waiterByID[$0] }
-            .map { Self.elapsedMilliseconds(since: $0.enqueuedAtNanoseconds, now: now) }
-        return DebugSnapshot(
-            limit: limit,
-            permits: permits,
-            activePermitCount: activePermitCount,
-            waiterCount: waiterByID.count,
-            inFlight: inFlight,
-            oldestWaiterAgeMilliseconds: oldestWaiterAgeMilliseconds,
-            cancelledWaiterCount: cancelledWaiterCount,
-            isClosed: isClosed,
-            isIdle: isIdle
-        )
-    }
-
-    private static func elapsedMilliseconds(since start: UInt64, now: UInt64) -> UInt64 {
-        guard now >= start else { return 0 }
-        return (now - start) / 1_000_000
-    }
-
-    private func currentDebugNanoseconds() -> UInt64 {
-        debugNowNanoseconds()
-    }
-
-    private func notifyDebugStateChanged() {
-        debugStateObserver?(makeDebugSnapshot())
-    }
-#else
-    private func currentDebugNanoseconds() -> UInt64 {
-        0
-    }
-
-    private func notifyDebugStateChanged() {}
-#endif
-
-/// Executes an operation with a permit, limiting concurrency.
-package func withPermit<T: Sendable>(
-    admissionDeadline: MCPDomainAdmissionDeadline? = nil,
-    _ op: @Sendable () async throws -> T
-) async throws -> T {
-    inFlight += 1
-    notifyDebugStateChanged()
-    defer {
-        inFlight -= 1
         notifyDebugStateChanged()
         resumeIdleWaitersIfNeeded()
     }
 
-    try await acquirePermit(admissionDeadline: admissionDeadline)
-    defer { releasePermit() }
-    try Task.checkCancellation()
-    return try await op()
-}
-
-package func withPermit<T: Sendable>(
-    admissionDeadline: MCPDomainAdmissionDeadline? = nil,
-    cancellationResult: @Sendable () -> T,
-    _ op: @Sendable () async -> T
-) async -> T {
-    do {
-        return try await withPermit(admissionDeadline: admissionDeadline) {
-            await op()
+    /// Waits until active owners and cancelled queued callers have left `withPermit`.
+    /// Returns `false` when the caller cancels its join; active owners are never force-released.
+    package func waitUntilIdle() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard !isIdle else { return true }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                guard !isIdle else {
+                    continuation.resume(returning: true)
+                    return
+                }
+                idleWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelIdleWaiter(waiterID) }
         }
-    } catch {
-        return cancellationResult()
     }
-}
+
+    /// Gives active owners a bounded cooperative cleanup grace. A timed-out owner remains
+    /// attached only to this closed limiter and may settle later without blocking teardown.
+    package func waitUntilIdle(timeout: Duration) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard !isIdle else { return true }
+        let sleep = idleWaitSleep
+        return await withTaskGroup(of: Bool?.self) { group in
+            group.addTask { [weak self] in
+                guard let self else { return true }
+                return await waitUntilIdle()
+            }
+            group.addTask {
+                do {
+                    try await sleep(timeout)
+                    return false
+                } catch {
+                    return nil
+                }
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first ?? false
+        }
+    }
+
+    /// Number of active and queued operations (0 means idle).
+    package func activeCount() -> Int {
+        inFlight
+    }
+
+    private var isIdle: Bool {
+        inFlight == 0 && activePermitCount == 0 && waiterByID.isEmpty
+    }
+
+    private func cancelIdleWaiter(_ waiterID: UUID) {
+        idleWaiters.removeValue(forKey: waiterID)?.resume(returning: false)
+    }
+
+    private func resumeIdleWaitersIfNeeded() {
+        guard isIdle, !idleWaiters.isEmpty else { return }
+        let continuations = Array(idleWaiters.values)
+        idleWaiters.removeAll()
+        for continuation in continuations {
+            continuation.resume(returning: true)
+        }
+    }
+
+    #if DEBUG
+        package func debugSnapshot() -> DebugSnapshot {
+            makeDebugSnapshot()
+        }
+
+        package func setDebugStateObserver(
+            _ observer: ((DebugSnapshot) -> Void)?
+        ) {
+            debugStateObserver = observer
+            observer?(makeDebugSnapshot())
+        }
+
+        package func setDebugImmediatePermitAcquiredHandler(
+            _ handler: (@Sendable () async -> Void)?
+        ) {
+            debugImmediatePermitAcquiredHandler = handler
+        }
+
+        private func makeDebugSnapshot() -> DebugSnapshot {
+            let now = debugNowNanoseconds()
+            let oldestWaiterAgeMilliseconds = firstWaiterID
+                .flatMap { waiterByID[$0] }
+                .map { Self.elapsedMilliseconds(since: $0.enqueuedAtNanoseconds, now: now) }
+            return DebugSnapshot(
+                limit: limit,
+                permits: permits,
+                activePermitCount: activePermitCount,
+                waiterCount: waiterByID.count,
+                inFlight: inFlight,
+                oldestWaiterAgeMilliseconds: oldestWaiterAgeMilliseconds,
+                cancelledWaiterCount: cancelledWaiterCount,
+                isClosed: isClosed,
+                isIdle: isIdle
+            )
+        }
+
+        private static func elapsedMilliseconds(since start: UInt64, now: UInt64) -> UInt64 {
+            guard now >= start else { return 0 }
+            return (now - start) / 1_000_000
+        }
+
+        private func currentDebugNanoseconds() -> UInt64 {
+            debugNowNanoseconds()
+        }
+
+        private func notifyDebugStateChanged() {
+            debugStateObserver?(makeDebugSnapshot())
+        }
+    #else
+        private func currentDebugNanoseconds() -> UInt64 {
+            0
+        }
+
+        private func notifyDebugStateChanged() {}
+    #endif
+
+    /// Executes an operation with a permit, limiting concurrency.
+    package func withPermit<T: Sendable>(
+        admissionDeadline: MCPDomainAdmissionDeadline? = nil,
+        _ op: @Sendable () async throws -> T
+    ) async throws -> T {
+        inFlight += 1
+        notifyDebugStateChanged()
+        defer {
+            inFlight -= 1
+            notifyDebugStateChanged()
+            resumeIdleWaitersIfNeeded()
+        }
+
+        try await acquirePermit(admissionDeadline: admissionDeadline)
+        defer { releasePermit() }
+        try Task.checkCancellation()
+        return try await op()
+    }
+
+    package func withPermit<T: Sendable>(
+        admissionDeadline: MCPDomainAdmissionDeadline? = nil,
+        cancellationResult: @Sendable () -> T,
+        _ op: @Sendable () async -> T
+    ) async -> T {
+        do {
+            return try await withPermit(admissionDeadline: admissionDeadline) {
+                await op()
+            }
+        } catch {
+            return cancellationResult()
+        }
+    }
 }
