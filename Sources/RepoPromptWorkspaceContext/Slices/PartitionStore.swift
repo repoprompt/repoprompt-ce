@@ -155,13 +155,6 @@ package actor PartitionStore {
         private var didPersistHandlerForTesting: (@Sendable () -> Void)?
         private var didValidateCurrentHandlerForTesting: (@Sendable () -> Void)?
 
-        func setDidPersistHandlerForTesting(_ handler: (@Sendable () -> Void)?) {
-            didPersistHandlerForTesting = handler
-        }
-
-        func setDidValidateCurrentHandlerForTesting(_ handler: (@Sendable () -> Void)?) {
-            didValidateCurrentHandlerForTesting = handler
-        }
     #endif
 
     init(baseURL: URL? = nil, profileLocations: AppProfileLocations = .current) {

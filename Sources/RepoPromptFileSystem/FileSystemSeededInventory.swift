@@ -622,13 +622,6 @@ package final class FileSystemVisitedInventory {
     }
 
     #if DEBUG
-        package func applySeededChangeForTesting(relativePath: String, isDirectory: Bool?) {
-            if let isDirectory {
-                setItem(relativePath: relativePath, isDirectory: isDirectory)
-            } else {
-                _ = removeItem(relativePath: relativePath)
-            }
-        }
 
         package var seededReplayStorageStatisticsForTesting: FileSystemSeededInventoryReplayStorageStatistics {
             seededChanges.statistics

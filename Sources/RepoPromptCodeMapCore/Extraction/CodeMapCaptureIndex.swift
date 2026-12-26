@@ -89,19 +89,6 @@ struct CodeMapCaptureIndex {
         return result.captures
     }
 
-    /// Returns all captures (of any name) that are fully contained within the parent range
-    func allCaptures(containedIn parent: NSRange) -> [CodeMapIndexedCapture] {
-        guard let performanceCollector else {
-            return containedCaptures(in: all, parent: parent)
-        }
-
-        performanceCollector.captureIndexAllContainedLookupCount += 1
-        let result = countedContainedCaptures(in: all, parent: parent)
-        performanceCollector.captureIndexAllContainedCandidateVisits += result.visits
-        recordMaximumCandidateVisits(result.visits, in: performanceCollector)
-        return result.captures
-    }
-
     /// Returns the smallest capture with the given name that fully contains the target range.
     func smallestCapture(named name: String, containing target: NSRange) -> CodeMapIndexedCapture? {
         guard let performanceCollector else {

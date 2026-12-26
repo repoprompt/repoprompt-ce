@@ -828,46 +828,6 @@ enum LanguageTypeExtractor {
         return nil
     }
 
-    private static func findTopLevelSubstring(
-        _ needle: String,
-        in text: String,
-        startingAt start: String.Index? = nil
-    ) -> String.Index? {
-        guard !needle.isEmpty else { return nil }
-        let needleChars = Array(needle)
-        var angleDepth = 0
-        var parenDepth = 0
-        var braceDepth = 0
-        var bracketDepth = 0
-        var i = start ?? text.startIndex
-        while i < text.endIndex {
-            let ch = text[i]
-            switch ch {
-            case "<": angleDepth += 1
-            case ">": angleDepth = max(0, angleDepth - 1)
-            case "(": parenDepth += 1
-            case ")": parenDepth = max(0, parenDepth - 1)
-            case "{": braceDepth += 1
-            case "}": braceDepth = max(0, braceDepth - 1)
-            case "[": bracketDepth += 1
-            case "]": bracketDepth = max(0, bracketDepth - 1)
-            default: break
-            }
-            if angleDepth == 0, parenDepth == 0, braceDepth == 0, bracketDepth == 0 {
-                if ch == needleChars.first,
-                   let endIndex = text.index(i, offsetBy: needleChars.count, limitedBy: text.endIndex)
-                {
-                    let candidate = text[i ..< endIndex]
-                    if candidate.elementsEqual(needleChars) {
-                        return i
-                    }
-                }
-            }
-            i = text.index(after: i)
-        }
-        return nil
-    }
-
     private static func findMatchingParen(in text: String, startIndex: String.Index) -> String.Index? {
         var depth = 0
         var i = startIndex
@@ -1543,11 +1503,6 @@ enum LanguageTypeExtractor {
         return result.isEmpty ? nil : result
     }
 
-    /// Checks if a capture group at the given index has a value.
-    private static func matchHasGroup(_ match: RegexMatch, _ groupIndex: Int) -> Bool {
-        groupIndex < match.output.count && match.output[groupIndex].substring != nil
-    }
-
     /// Gets the captured substring at the given index, or nil if not captured.
     private static func capture(_ match: RegexMatch, at index: Int) -> String? {
         guard index < match.output.count,
@@ -1683,74 +1638,6 @@ enum LanguageTypeExtractor {
         return results
     }
 
-    fileprivate static func splitTopLevelTokens(_ text: String) -> [String] {
-        var tokens: [String] = []
-        var current = ""
-        var parenDepth = 0
-        var bracketDepth = 0
-        var braceDepth = 0
-        var angleDepth = 0
-        var inString: Character? = nil
-        var escaped = false
-
-        for ch in text {
-            if let stringDelimiter = inString {
-                current.append(ch)
-                if escaped {
-                    escaped = false
-                } else if ch == "\\" {
-                    escaped = true
-                } else if ch == stringDelimiter {
-                    inString = nil
-                }
-                continue
-            }
-
-            if ch == "\"" || ch == "'" {
-                inString = ch
-                current.append(ch)
-                continue
-            }
-
-            switch ch {
-            case "(":
-                parenDepth += 1
-            case ")":
-                parenDepth = max(0, parenDepth - 1)
-            case "[":
-                bracketDepth += 1
-            case "]":
-                bracketDepth = max(0, bracketDepth - 1)
-            case "{":
-                braceDepth += 1
-            case "}":
-                braceDepth = max(0, braceDepth - 1)
-            case "<":
-                angleDepth += 1
-            case ">":
-                angleDepth = max(0, angleDepth - 1)
-            default:
-                break
-            }
-
-            if ch.isWhitespace, parenDepth == 0, bracketDepth == 0, braceDepth == 0, angleDepth == 0 {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-                continue
-            }
-
-            current.append(ch)
-        }
-
-        if !current.isEmpty {
-            tokens.append(current)
-        }
-
-        return tokens.filter { !$0.isEmpty }
-    }
-
     fileprivate static func extractSwiftParameterTypes(_ paramList: String) -> [String] {
         let params = paramList.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         var types: [String] = []
@@ -1838,10 +1725,6 @@ extension LanguageTypeExtractor {
 
         static func extractReturnType(from signature: String, stats: CodeMapPerformanceCollector? = nil) -> String? {
             LanguageTypeExtractor.extractTSReturnType(from: signature, stats: stats)
-        }
-
-        static func parseParameterTypes(from paramList: String) -> [String] {
-            LanguageTypeExtractor.parseTSParameterList(paramList)
         }
     }
 }

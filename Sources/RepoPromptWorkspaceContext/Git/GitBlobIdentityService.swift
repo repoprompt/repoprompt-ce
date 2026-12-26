@@ -97,40 +97,6 @@ package actor GitBlobIdentityService {
         return attempt.batch
     }
 
-    /// Shadow-only validation. It consumes a caller's single securely validated raw buffer and
-    /// never installs a locator or artifact. This deliberately remains disconnected from serving.
-    func shadowValidate(
-        classification: GitBlobIdentityClassification,
-        validatedWorktreeBytes: Data
-    ) -> GitBlobShadowValidationResult {
-        guard case let .oidEligible(oid) = classification.outcome else { return .notEligible }
-        eligibleOpportunityCount &+= 1
-        let header = Data("blob \(validatedWorktreeBytes.count)\0".utf8)
-        var input = Data(capacity: header.count + validatedWorktreeBytes.count)
-        input.append(header)
-        input.append(validatedWorktreeBytes)
-        let actual: String = switch oid.objectFormat {
-        case .sha1:
-            Insecure.SHA1.hash(data: input).map { String(format: "%02x", $0) }.joined()
-        case .sha256:
-            SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
-        }
-        if actual == oid.lowercaseHex {
-            digestMatchCount &+= 1
-            return .match
-        }
-        digestMismatchCount &+= 1
-        return .mismatch
-    }
-
-    func shadowDiagnostics() -> GitBlobShadowDiagnostics {
-        GitBlobShadowDiagnostics(
-            eligibleOpportunityCount: eligibleOpportunityCount,
-            digestMatchCount: digestMatchCount,
-            digestMismatchCount: digestMismatchCount
-        )
-    }
-
     private func classifyAttempt(
         workspaceRoot: URL,
         relativePaths: [String]

@@ -188,11 +188,6 @@ package final class IgnoreRules {
         return nil
     }
 
-    /// Fast aggregate check used by directory traversal code.
-    package func hasAnyNegativePatterns() -> Bool {
-        tail.hasNegative
-    }
-
     /// Returns true if any negative rule requires us to keep scanning the
     /// directory located at `path` (relative to the repository root).
     package func requiresTraversal(for path: String) -> Bool {
@@ -398,10 +393,6 @@ package struct IgnoreRulesSnapshot {
             }
         }
         return nil
-    }
-
-    package func hasAnyNegativePatterns() -> Bool {
-        hasNegative
     }
 
     package func requiresTraversal(for path: String) -> Bool {

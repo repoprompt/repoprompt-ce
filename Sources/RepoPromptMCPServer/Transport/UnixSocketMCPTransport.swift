@@ -1357,19 +1357,8 @@ public actor UnixSocketMCPTransport: Transport {
     #if DEBUG
         private struct DebugExistingFDConnectFailure: Swift.Error {}
 
-        package func debugSocketHasCloseOnExec() -> Bool? {
-            guard socketFD >= 0 else { return nil }
-            let flags = fcntl(socketFD, F_GETFD)
-            guard flags >= 0 else { return nil }
-            return flags & FD_CLOEXEC != 0
-        }
-
         package func debugFailNextExistingFDConnectBeforeReaderStart() {
             failNextExistingFDConnectBeforeReaderStart = true
-        }
-
-        package func debugDeferNextReceiveOverflowTeardown() {
-            deferNextReceiveOverflowTeardown = true
         }
 
         package func debugHoldReaderTerminalCallback() {
@@ -1418,27 +1407,6 @@ public actor UnixSocketMCPTransport: Transport {
             debugWriteHooks.setExecutionWatchdogDidSeal(handler)
         }
 
-        package func debugTriggerReadErrorForCleanupTest(_ code: POSIXErrorCode = .EIO) {
-            guard let identity = activeReaderOwnership?.identity else { return }
-            handleReaderTerminal(.error(POSIXError(code)), from: identity)
-        }
-
-        package func debugCleanupSnapshot() -> UnixSocketMCPTransportCleanupSnapshot {
-            UnixSocketMCPTransportCleanupSnapshot(
-                hasActiveReader: activeReaderOwnership != nil,
-                pendingReaderCancellationCount: pendingReaderCancellations.count,
-                earlyReaderCancellationCount: earlyReaderCancellations.count,
-                readerIsRetained: debugLastReader != nil,
-                terminalCallbackCount: debugTerminalCallbackCount,
-                pendingTerminalCallbackCount: callbackGate.pendingCount(.terminal),
-                cancellationCallbackCount: debugCancellationCallbackCount,
-                finalizationCount: debugReaderFinalizationCount,
-                descriptorCloseCount: debugDescriptorCloseCount,
-                staleCancellationCount: debugStaleCancellationCount,
-                staleTerminalCount: debugStaleTerminalCount,
-                socketIsOwned: socketFD >= 0
-            )
-        }
     #endif
 
     private nonisolated func scheduleReaderTerminalCallback(_ callback: @escaping @Sendable () -> Void) {

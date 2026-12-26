@@ -74,22 +74,6 @@ package enum CodexCommandExecutionTranscriptProjector {
         return applyCommandExecutionRunningUpdate(update, to: &items, index: &index, debugLog: debugLog)
     }
 
-    package static func applyCommandExecutionRunningUpdates(
-        _ updates: [CodexCommandExecutionRunningUpdate],
-        to items: inout [AgentChatItem],
-        debugLog: ((String) -> Void)? = nil
-    ) -> Int {
-        guard !updates.isEmpty else { return 0 }
-        var index: CommandExecutionRunningItemIndex? = nil
-        var appliedCount = 0
-        for update in updates {
-            if applyCommandExecutionRunningUpdate(update, to: &items, index: &index, debugLog: debugLog) {
-                appliedCount &+= 1
-            }
-        }
-        return appliedCount
-    }
-
     package static func applyCommandExecutionRunningUpdate(
         _ update: CodexCommandExecutionRunningUpdate,
         to items: inout [AgentChatItem],

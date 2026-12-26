@@ -365,58 +365,6 @@ package actor WorkspaceRootNamespaceManifestWriter {
         }
     }
 
-    /// Transactionally derives a namespace artifact from one pristine forward
-    /// reader. The reader is exclusively owned until authenticated EOF, and all
-    /// provisional records remain in an isolated, unpublishable spill writer.
-    package func appendValidatedContents(
-        from reader: WorkspaceRootNamespaceManifestReader
-    ) async throws {
-        guard case .open = state, !hasDirectRecords else {
-            throw WorkspaceRootNamespaceManifestError.closed
-        }
-        state = .transactionActive
-
-        let token: WorkspaceRootNamespaceManifestReaderConsumptionToken
-        do {
-            token = try reader.beginExclusiveConsumption()
-        } catch {
-            state = .open
-            throw error
-        }
-
-        var stagingWriter: SpillBackedSortedArtifactWriter<WorkspaceRootNamespaceSpillFormat>?
-        do {
-            let staging = try await writer.makeIsolatedWriter()
-            stagingWriter = staging
-            await writer.cancel()
-
-            #if DEBUG
-                if let transactionDidAcquireSourceHandlerForTesting {
-                    await transactionDidAcquireSourceHandlerForTesting()
-                }
-            #endif
-
-            while let record = try reader.next(exclusive: token) {
-                try await staging.append(record)
-                #if DEBUG
-                    if let transactionDidStageRecordHandlerForTesting {
-                        await transactionDidStageRecordHandlerForTesting()
-                    }
-                #endif
-            }
-            try reader.completeExclusiveConsumption(token)
-            state = .transactionVerified(staging)
-        } catch {
-            reader.abandonExclusiveConsumption(token)
-            if let stagingWriter {
-                await stagingWriter.cancel()
-            }
-            await writer.cancel()
-            state = .closed
-            throw error
-        }
-    }
-
     package func finish() async throws -> WorkspaceRootNamespaceManifestLease {
         let publishingWriter: SpillBackedSortedArtifactWriter<WorkspaceRootNamespaceSpillFormat>
         switch state {
@@ -446,18 +394,4 @@ package actor WorkspaceRootNamespaceManifestWriter {
         state = .closed
         await writerToCancel.cancel()
     }
-
-    #if DEBUG
-        package func setTransactionDidAcquireSourceHandlerForTesting(
-            _ handler: (@Sendable () async -> Void)?
-        ) {
-            transactionDidAcquireSourceHandlerForTesting = handler
-        }
-
-        package func setTransactionDidStageRecordHandlerForTesting(
-            _ handler: (@Sendable () async -> Void)?
-        ) {
-            transactionDidStageRecordHandlerForTesting = handler
-        }
-    #endif
 }

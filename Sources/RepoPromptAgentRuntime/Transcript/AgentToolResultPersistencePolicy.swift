@@ -625,10 +625,6 @@ package enum AgentToolResultPersistencePolicy {
         )
     }
 
-    package static func sanitizeTranscript(_ transcript: AgentTranscript) -> AgentTranscript {
-        sanitizeTranscriptWithMetrics(transcript).transcript
-    }
-
     package static func sanitizeTranscriptForPersistence(_ transcript: AgentTranscript) -> AgentTranscript {
         sanitizeTranscriptForPersistenceWithMetrics(transcript).transcript
     }
@@ -2361,15 +2357,6 @@ package enum AgentToolResultPersistencePolicy {
             .warning
         default:
             .unknown
-        }
-    }
-
-    private static func isTerminalAgentRunStatusWord(_ statusWord: String) -> Bool {
-        switch statusWord {
-        case "completed", "failed", "cancelled", "expired":
-            true
-        default:
-            false
         }
     }
 

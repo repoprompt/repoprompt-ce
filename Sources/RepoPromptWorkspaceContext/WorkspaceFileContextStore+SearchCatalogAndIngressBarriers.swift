@@ -1100,13 +1100,6 @@ extension WorkspaceFileContextStore {
         #endif
     }
 
-    /// Compatibility wrapper for callers that still consume the original diagnostic shape.
-    func flushPendingServiceEventsForAllRoots() async -> [(rootPath: String, pendingRawEventCountBeforeFlush: Int)] {
-        await awaitAppliedIngressForAllRoots().map { sample in
-            (sample.rootPath, sample.pendingRawEventCountBeforeFlush)
-        }
-    }
-
     #if DEBUG
         func gitignorePolicyIdentityForTesting(rootID: UUID) -> WorkspaceGitignorePolicyIdentity? {
             guard let root = rootStatesByID[rootID]?.root else { return nil }
@@ -1199,100 +1192,6 @@ extension WorkspaceFileContextStore {
             return LoadedRootCatalogReconciliation(succeeded: false, deltas: deltas)
         }
         return LoadedRootCatalogReconciliation(succeeded: true, deltas: deltas)
-    }
-
-    func ensureIndexedFiles(paths: [String]) async -> [String] {
-        struct EligibleFile {
-            let fullPath: String
-            let rootID: UUID
-            let rootPath: String
-            let relativePath: String
-        }
-
-        var eligibleFiles: [EligibleFile] = []
-        for rawPath in paths {
-            let fullPath = StandardizedPath.absolute(rawPath)
-            guard fileIDsByStandardizedFullPath[fullPath] == nil,
-                  let root = loadedRoot(containing: fullPath),
-                  let service = rootStatesByID[root.id]?.service
-            else { continue }
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: fullPath, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
-            let relativePath = relativePath(for: fullPath, rootPath: root.standardizedFullPath)
-            guard !relativePath.isEmpty,
-                  await service.catalogEligibleRegularFileExists(relativePath: relativePath)
-            else { continue }
-            #if DEBUG
-                if let ensureIndexedFilesEligibilityDidResolveHandler {
-                    await ensureIndexedFilesEligibilityDidResolveHandler(root.id, fullPath)
-                }
-            #endif
-            eligibleFiles.append(EligibleFile(
-                fullPath: fullPath,
-                rootID: root.id,
-                rootPath: root.standardizedFullPath,
-                relativePath: relativePath
-            ))
-        }
-
-        var codemapFencesByRootID: [UUID: CodemapRootMutationFenceToken] = [:]
-        for rootID in Set(eligibleFiles.map(\.rootID)) {
-            if let fence = await beginCodemapRootMutationFence(
-                rootID: rootID,
-                command: .catalogAdvanced
-            ) {
-                codemapFencesByRootID[rootID] = fence
-            }
-        }
-        var indexed: [String] = []
-        var upsertedFilesByRoot: [UUID: [WorkspaceFileRecord]] = [:]
-        defer {
-            for (rootID, fence) in codemapFencesByRootID {
-                finishCodemapRootMutationFence(
-                    fence,
-                    didCommitMutation: upsertedFilesByRoot[rootID]?.isEmpty == false
-                )
-            }
-        }
-        for eligible in eligibleFiles {
-            guard codemapFencesByRootID[eligible.rootID] != nil,
-                  fileIDsByStandardizedFullPath[eligible.fullPath] == nil,
-                  folderIDsByStandardizedFullPath[eligible.fullPath] == nil,
-                  var state = rootStatesByID[eligible.rootID],
-                  state.root.id == eligible.rootID,
-                  state.root.standardizedFullPath == eligible.rootPath,
-                  rootIDsByStandardizedPath[eligible.rootPath] == eligible.rootID,
-                  loadedRoot(containing: eligible.fullPath)?.id == eligible.rootID,
-                  state.fileIDsByRelativePath[eligible.relativePath] == nil,
-                  state.folderIDsByRelativePath[eligible.relativePath] == nil
-            else { continue }
-            var indexes = RootIndexBuffers()
-            let hierarchy = eligible.relativePath.split(separator: "/").count
-            indexFiles(
-                [FSItemDTO(relativePath: eligible.relativePath, isDirectory: false, hierarchy: hierarchy)],
-                root: state.root,
-                state: &state,
-                indexes: &indexes
-            )
-            guard !indexes.filesByID.isEmpty else { continue }
-            commit(indexes)
-            rootStatesByID[eligible.rootID] = state
-            indexed.append(eligible.fullPath)
-            upsertedFilesByRoot[eligible.rootID, default: []].append(contentsOf: indexes.filesByID.values)
-        }
-        if !indexed.isEmpty {
-            let affectedKinds = Set(upsertedFilesByRoot.keys.compactMap { rootStatesByID[$0]?.root.kind })
-            invalidatePathMatchSnapshot(
-                affectedRootKinds: affectedKinds,
-                reason: .explicitMaterialization,
-                affectedRootIDs: Set(upsertedFilesByRoot.keys)
-            )
-            for (rootID, files) in upsertedFilesByRoot {
-                guard let root = rootStatesByID[rootID]?.root else { continue }
-                publishAppliedIndexEvent(root: root, upsertedFiles: files)
-            }
-        }
-        return indexed
     }
 
     func loadedRoot(containing fullPath: String) -> WorkspaceRootRecord? {

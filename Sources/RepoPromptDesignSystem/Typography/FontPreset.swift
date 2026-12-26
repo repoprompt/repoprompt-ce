@@ -235,27 +235,6 @@ package extension FontScalePreset {
         _cachedCurrent == .normal
     }
 
-    /// Refreshes the cached preset from the JSON-backed global settings store.
-    @MainActor
-    static func refreshCachedPreset() {
-        #if DEBUG
-            let previous = _cachedCurrent
-        #endif
-        let stored = GlobalSettingsStore.shared.fontScaleBodySize()
-        _cachedCurrent = FontScalePreset(rawValue: stored) ?? .normal
-        #if DEBUG
-            FontScalePerfDiagnosticsHook.event(
-                "fontScale.cache.refresh",
-                fields: [
-                    "previous": String(describing: previous),
-                    "new": String(describing: _cachedCurrent),
-                    "changed": String(previous != _cachedCurrent),
-                    "raw": String(stored)
-                ]
-            )
-        #endif
-    }
-
     /// Updates the cached preset directly when the live manager already resolved
     /// the canonical value from the shared settings store.
     static func updateCachedPreset(_ preset: FontScalePreset) {

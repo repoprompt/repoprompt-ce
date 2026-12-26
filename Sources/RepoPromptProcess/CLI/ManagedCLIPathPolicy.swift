@@ -98,15 +98,6 @@ package enum ManagedCLIPathPolicy {
         return Set(paths.map(standardized))
     }
 
-    package static func isRecognizedCECommand(
-        _ command: String,
-        currentBundledCLIPath: String?,
-        fileManager: FileManager = .default
-    ) -> Bool {
-        managedDestinations(currentBundledCLIPath: currentBundledCLIPath, fileManager: fileManager)
-            .contains(standardized(command))
-    }
-
     package static var exactLegacyPathCommandNames: [String] {
         ["rp-cli-ce-debug", "rp-ce-cli", "rp-ce-cli-debug"]
     }

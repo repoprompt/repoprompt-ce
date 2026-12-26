@@ -145,12 +145,6 @@ package enum AgentOversightUICopy {
     /// Unified capitalization for every "Copy Session ID" surface.
     package static let copySessionIDTitle = "Copy Session ID"
 
-    /// Disabled placeholder shown in the Oversee-by menu when the row's exact target
-    /// endpoint exists but cannot currently accept a new inbound link.
-    package static func unavailableReasonItem(_ reason: String) -> String {
-        reason
-    }
-
     // MARK: - Session-ID sheet
 
     /// Outbound sheet (the row picks what it oversees): the row is `{observer}`.

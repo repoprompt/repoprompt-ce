@@ -292,24 +292,6 @@ package struct IgnoreCacheStore {
     }
 
     // MARK: - Global (actor-owned) final cache -------------------------------
-
-    package mutating func isIgnoredGlobal(
-        _ relPath: String,
-        isDirectory: Bool,
-        ignoreRules: IgnoreRules
-    ) -> Bool {
-        let key = PathKey(path: relPath, isDirectory: isDirectory)
-        if let cached = ignoreCheckCache[key] {
-            return cached
-        }
-
-        let ignored = ignoreRules.isIgnored(
-            relativePath: relPath,
-            isDirectory: isDirectory
-        )
-        ignoreCheckCache[key] = ignored
-        return ignored
-    }
 }
 
 extension IgnoreCacheStore.PathKey: Sendable {}

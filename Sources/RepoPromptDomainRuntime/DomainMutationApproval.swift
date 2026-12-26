@@ -1,12 +1,12 @@
 import Foundation
 
-package enum DomainMutationApprovalRisk: String, Codable, CaseIterable, Sendable {
+package enum DomainMutationApprovalRisk: String, Codable, CaseIterable {
     case low
     case medium
     case high
 }
 
-package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
+package struct DomainMutationApprovalRequest: Hashable, Identifiable {
     package let id: UUID
     package let principalSummary: String
     package let toolName: String
@@ -40,7 +40,7 @@ package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
     }
 }
 
-package enum DomainMutationApprovalResult: Hashable, Sendable {
+package enum DomainMutationApprovalResult: Hashable {
     case approved(alwaysAllow: Bool)
     case denied
     case timeout
@@ -48,7 +48,7 @@ package enum DomainMutationApprovalResult: Hashable, Sendable {
     case presenterUnavailable
 }
 
-package struct DomainMutationApprovalPresenter: Sendable {
+package struct DomainMutationApprovalPresenter {
     package let present: @Sendable (DomainMutationApprovalRequest) async -> Bool
     package let dismiss: @Sendable (UUID) async -> Void
 
@@ -61,7 +61,7 @@ package struct DomainMutationApprovalPresenter: Sendable {
     }
 }
 
-package struct DomainMutationApprovalBrokerSnapshot: Sendable {
+package struct DomainMutationApprovalBrokerSnapshot {
     package let activeRequestID: UUID?
     package let queuedRequestIDs: [UUID]
     package let presenterGeneration: UInt64
@@ -96,15 +96,6 @@ package actor DomainMutationApprovalBroker {
         presenterGeneration &+= 1
         if active == nil, !queue.isEmpty {
             Task { await self.activateNextIfNeeded() }
-        }
-    }
-
-    package func unregisterPresenter() async {
-        presenter = nil
-        presenterGeneration &+= 1
-        let ids = queue.map(\.request.id) + [active?.request.id].compactMap { $0 }
-        for id in ids {
-            await finish(id: id, result: .presenterUnavailable)
         }
     }
 
@@ -165,7 +156,7 @@ package actor DomainMutationApprovalBroker {
         isShuttingDown = true
         timeoutTask?.cancel()
         timeoutTask = nil
-        let ids = queue.map(\.request.id) + [active?.request.id].compactMap { $0 }
+        let ids = queue.map(\.request.id) + [active?.request.id].compactMap(\.self)
         for id in ids {
             await finish(id: id, result: .cancelled, activateNext: false)
         }

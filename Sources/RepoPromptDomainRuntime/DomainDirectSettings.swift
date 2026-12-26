@@ -1,7 +1,7 @@
 import Foundation
 import MCP
 
-package enum DomainSettingValue: Codable, Equatable, Sendable {
+package enum DomainSettingValue: Codable, Equatable {
     case bool(Bool)
     case integer(Int)
     case number(Double)
@@ -38,7 +38,7 @@ package enum DomainSettingValue: Codable, Equatable, Sendable {
     }
 }
 
-package enum DomainSettingValueKind: String, Codable, Sendable {
+package enum DomainSettingValueKind: String, Codable {
     case boolean
     case integer
     case number
@@ -46,7 +46,7 @@ package enum DomainSettingValueKind: String, Codable, Sendable {
     case stringArray = "string[]"
 }
 
-package struct DomainSettingDescriptor: Codable, Equatable, Sendable {
+package struct DomainSettingDescriptor: Codable, Equatable {
     package let key: String
     package let group: String
     package let valueKind: DomainSettingValueKind
@@ -86,7 +86,7 @@ package struct DomainSettingDescriptor: Codable, Equatable, Sendable {
 /// Protocol-neutral catalog shared by app and standalone settings adapters.
 package enum DomainAppSettingsCatalog {
     package static let groups = [
-        "ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode",
+        "ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode"
     ]
 
     package static let descriptors: [DomainSettingDescriptor] = [
@@ -119,12 +119,14 @@ package enum DomainAppSettingsCatalog {
         DomainSettingDescriptor(key: "file_system.global_ignore_defaults", group: "file_system", valueKind: .string, defaultValue: .string(""), description: "App-wide gitignore-style patterns."),
         bool("file_system.enable_hierarchical_ignores", "file_system", true, "Whether nested ignore files are honored."),
         bool("file_system.skip_symlinks", "file_system", false, "Whether symbolic links are skipped."),
-        bool("file_system.show_empty_folders", "file_system", true, "Whether empty folders are shown."),
+        bool("file_system.show_empty_folders", "file_system", true, "Whether empty folders are shown.")
     ]
 
     private static let byKey = Dictionary(uniqueKeysWithValues: descriptors.map { ($0.key, $0) })
 
-    package static func descriptor(for key: String) -> DomainSettingDescriptor? { byKey[key] }
+    package static func descriptor(for key: String) -> DomainSettingDescriptor? {
+        byKey[key]
+    }
 
     package static func descriptors(in group: String?) throws -> [DomainSettingDescriptor] {
         guard let group else { return descriptors }
@@ -155,8 +157,8 @@ package enum DomainAppSettingsCatalog {
         switch value {
         case let .string(value):
             if descriptor.maximumStringLength != nil {
-                normalized = .string(
-                    try normalizeString(value, descriptor: descriptor, rejectsEmpty: true)
+                normalized = try .string(
+                    normalizeString(value, descriptor: descriptor, rejectsEmpty: true)
                 )
             } else {
                 normalized = .string(value)
@@ -165,8 +167,8 @@ package enum DomainAppSettingsCatalog {
             if let maximum = descriptor.maximumArrayCount, values.count > maximum {
                 throw DomainDirectSettingsError.invalidValue(descriptor.key)
             }
-            normalized = .stringArray(
-                try values.map { try normalizeString($0, descriptor: descriptor, rejectsEmpty: true) }
+            normalized = try .stringArray(
+                values.map { try normalizeString($0, descriptor: descriptor, rejectsEmpty: true) }
             )
         default:
             normalized = value
@@ -221,7 +223,7 @@ package enum DomainAppSettingsCatalog {
     }
 }
 
-package enum DomainDirectSettingsError: Error, LocalizedError, Equatable, Sendable {
+package enum DomainDirectSettingsError: Error, LocalizedError, Equatable {
     case unknownKey(String)
     case unknownGroup(String)
     case invalidValue(String)
@@ -245,7 +247,7 @@ package enum DomainDirectSettingsError: Error, LocalizedError, Equatable, Sendab
     }
 }
 
-private struct DomainDirectSettingsDocument: Codable, Sendable {
+private struct DomainDirectSettingsDocument: Codable {
     static let version = 2
     let version: Int
     let profileIdentifier: String
@@ -254,7 +256,7 @@ private struct DomainDirectSettingsDocument: Codable, Sendable {
     let updatedAt: Date
 }
 
-enum DomainDirectSettingsBootstrapEvent: Equatable, Sendable {
+enum DomainDirectSettingsBootstrapEvent: Equatable {
     case loadStarted
     case waiterJoined
     case loadPublished
@@ -361,13 +363,5 @@ package actor DomainDirectSettingsStore {
         revision = nextRevision
         persistedDigest = DomainContentDigest.sha256(data)
         return revision
-    }
-}
-
-extension DomainDirectSettingsStore {
-    func test_setBootstrapEventHandler(
-        _ handler: (@Sendable (DomainDirectSettingsBootstrapEvent) async -> Void)?
-    ) {
-        bootstrapEventHandler = handler
     }
 }

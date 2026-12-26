@@ -1,14 +1,14 @@
 import Foundation
 import RepoPromptShared
 
-package enum DomainClientPrincipalKind: String, Codable, CaseIterable, Sendable {
+package enum DomainClientPrincipalKind: String, Codable, CaseIterable {
     case appProxy = "app_proxy"
     case directStdio = "direct_stdio"
     case runScoped = "run_scoped"
     case ttyAdministrator = "tty_administrator"
 }
 
-package enum DomainClientPrincipalAssurance: String, Codable, CaseIterable, Sendable {
+package enum DomainClientPrincipalAssurance: String, Codable, CaseIterable {
     case displayNameOnly = "display_name_only"
     case verifiedProcess = "verified_process"
     case hostLaunchToken = "host_launch_token"
@@ -16,13 +16,13 @@ package enum DomainClientPrincipalAssurance: String, Codable, CaseIterable, Send
 }
 
 /// Why a kernel-observed peer failed verification. Explains a denial; never grants authority.
-package enum DomainClientPrincipalVerificationFailure: String, Codable, Sendable {
+package enum DomainClientPrincipalVerificationFailure: String, Codable {
     /// The peer is running an executable that no longer exists on disk, as when an app update
     /// deletes the old bundle of a helper that is still running.
     case executableMissing = "executable_missing"
 }
 
-package struct DomainClientPrincipal: Codable, Hashable, Sendable {
+package struct DomainClientPrincipal: Codable, Hashable {
     package let principalID: UUID
     package let stableKey: String?
     package let displayName: String
@@ -66,7 +66,7 @@ package struct DomainClientPrincipal: Codable, Hashable, Sendable {
     }
 }
 
-package struct DomainToolInvocationSecurityContext: Hashable, Sendable {
+package struct DomainToolInvocationSecurityContext: Hashable {
     /// Authoritative server-owned durable request namespace. Public operation_id remains correlation-only.
     package static func durableMutationRequestKey(
         connectionID: UUID,
@@ -116,7 +116,7 @@ package struct DomainToolInvocationSecurityContext: Hashable, Sendable {
         self.connectionID = connectionID
         self.connectionGeneration = connectionGeneration
         self.invocationID = invocationID
-        self.mutationRequestKey = Self.durableMutationRequestKey(
+        mutationRequestKey = Self.durableMutationRequestKey(
             connectionID: connectionID,
             connectionGeneration: connectionGeneration,
             invocationID: invocationID
@@ -130,17 +130,12 @@ package struct DomainToolInvocationSecurityContext: Hashable, Sendable {
         self.ephemeralGrantedToolNames = ephemeralGrantedToolNames
         self.ephemeralGrantedOperations = ephemeralGrantedOperations
     }
-
-    #if DEBUG
-        /// Journal-unit-test escape hatch. Production/package callers cannot replace authoritative request identity.
-        internal mutating func overrideMutationRequestKeyForTesting(_ mutationRequestKey: String) {
-            self.mutationRequestKey = mutationRequestKey
-        }
-    #endif
 }
 
 package enum MCPDomainInvocationSecurityContext {
     // Boxed: runtime-sized payloads must not use `@TaskLocal` directly (#1039).
     package static let currentTaskLocal = BoxedTaskLocal<DomainToolInvocationSecurityContext?>(nil)
-    package static var current: DomainToolInvocationSecurityContext? { currentTaskLocal.get() }
+    package static var current: DomainToolInvocationSecurityContext? {
+        currentTaskLocal.get()
+    }
 }

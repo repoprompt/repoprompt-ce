@@ -171,11 +171,6 @@ package final class AgentRunAttemptLifecycle {
         )
     }
 
-    @discardableResult
-    package func acceptProgress(_ signal: AgentRunProgressSignal) -> AgentRunProgressAcceptance {
-        tracker.accept(signal)
-    }
-
     // MARK: Run identity
 
     package func installRunID(_ runID: UUID) {

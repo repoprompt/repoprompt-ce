@@ -428,15 +428,6 @@ package actor BootstrapSocketServer {
         isRunning && listenFD >= 0
     }
 
-    #if DEBUG
-        package func debugListenerHasCloseOnExec() -> Bool? {
-            guard isRunning, listenFD >= 0 else { return nil }
-            let flags = fcntl(listenFD, F_GETFD)
-            guard flags >= 0 else { return false }
-            return (flags & FD_CLOEXEC) != 0
-        }
-    #endif
-
     /// Stops the bootstrap socket server.
     package func stop() {
         // Record intent even if start() has not run yet. Actor message ordering can

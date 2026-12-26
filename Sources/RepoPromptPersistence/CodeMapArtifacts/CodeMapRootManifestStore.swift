@@ -734,22 +734,6 @@ package actor CodeMapRootManifestStore {
         }
     #endif
 
-    package func decodeFailureAccounting() -> CodeMapRootManifestDecodeFailureAccounting {
-        CodeMapRootManifestDecodeFailureAccounting(
-            counts: decodeFailureCounts,
-            regenerationBackpressureCount: regenerationBackpressureCount
-        )
-    }
-
-    package func maintenanceStatus() -> CodeMapRootManifestMaintenanceStatus {
-        CodeMapRootManifestMaintenanceStatus(
-            hasPendingCommittedWork: committedMaintenanceDebt.work != nil,
-            attempt: committedMaintenanceDebt.attempt,
-            isScheduled: committedMaintenanceDebt.isScheduled,
-            isExhausted: committedMaintenanceDebt.isExhausted
-        )
-    }
-
     #if DEBUG
         package func decodedManifestCacheEntryCountForTesting() -> Int {
             decodedManifestCache.count
@@ -763,24 +747,6 @@ package actor CodeMapRootManifestStore {
             debugScanDecodeCount
         }
 
-        package func committedMaintenanceRetryStateForTesting() -> (
-            pendingCount: UInt64,
-            attempt: Int,
-            isScheduled: Bool
-        ) {
-            (
-                committedMaintenanceDebt.work == nil ? 0 : 1,
-                committedMaintenanceDebt.attempt,
-                committedMaintenanceDebt.isScheduled
-            )
-        }
-
-        package func waitForCommittedMaintenanceRetryForTesting() async {
-            while true {
-                guard case let .scheduled(_, _, task) = committedMaintenanceDebt else { return }
-                await task.value
-            }
-        }
     #endif
 
     package func endManifestWriterSession(_ token: CodeMapRootManifestWriterSessionToken) {
@@ -994,33 +960,6 @@ package actor CodeMapRootManifestStore {
             }
         }
         accessRefreshTask = nil
-    }
-
-    #if DEBUG
-        package func waitForPendingAccessRefreshesForTesting() async {
-            while true {
-                if let task = accessRefreshTask {
-                    await task.value
-                    continue
-                }
-                guard !pendingAccessRefreshes.isEmpty else { return }
-                await drainPendingAccessRefreshes()
-            }
-        }
-    #endif
-
-    package func replaceCurrentManifest(
-        namespace: CodeMapRootManifestNamespace,
-        authority: CodeMapRootManifestAuthority,
-        records: [CodeMapRootManifestRecord],
-        lastAccessEpochSeconds: UInt64
-    ) async throws -> CodeMapRootManifestWriteResult {
-        try await updateCurrentManifest(
-            namespace: namespace,
-            authority: authority,
-            records: records,
-            lastAccessEpochSeconds: lastAccessEpochSeconds
-        )
     }
 
     /// Atomically replaces the complete namespace snapshot. The name emphasizes that callers must

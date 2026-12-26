@@ -354,10 +354,6 @@ package final class WorkspaceSelectionCoordinator {
         )
     }
 
-    func virtualSelectionSnapshot(tabID: UUID, selection: StoredSelection) -> Snapshot {
-        Snapshot(tabID: tabID, selection: selection, isVirtual: true)
-    }
-
     /// Keeps a canonical MCP selection authoritative while an already-enqueued UI snapshot
     /// still reflects the pre-mutation file-tree state. A genuinely newer UI mutation advances
     /// `liveUISelectionRevision` and is allowed to become canonical, including ABA transitions.
@@ -715,25 +711,6 @@ package final class WorkspaceSelectionCoordinator {
     }
 
     @discardableResult
-    func persistVirtualSelection(
-        _ selection: StoredSelection,
-        for identity: WorkspaceSelectionIdentity,
-        source: Source = .virtual
-    ) async -> StoredSelection {
-        await persistSelection(
-            selection,
-            for: identity,
-            source: source,
-            mirrorToUIIfActive: false
-        )
-    }
-
-    @discardableResult
-    func replaceActiveSelection(_ selection: StoredSelection) async -> StoredSelection {
-        await persistActiveSelection(selection, source: .runtimeMutation)
-    }
-
-    @discardableResult
     package func addPathsToActiveSelection(
         paths: [String],
         mode: String = "full",
@@ -741,26 +718,6 @@ package final class WorkspaceSelectionCoordinator {
     ) async -> WorkspaceAddSelectionResult {
         let current = activeSelectionSnapshot(flushPendingUI: true).selection
         let result = await mutationService.addPaths(
-            existing: current,
-            paths: paths,
-            rawPaths: paths,
-            mode: mode,
-            rootScope: rootScope
-        )
-        if result.mutated {
-            _ = await persistActiveSelection(result.selection, source: .runtimeMutation)
-        }
-        return result
-    }
-
-    @discardableResult
-    func removePathsFromActiveSelection(
-        paths: [String],
-        mode: String = "full",
-        rootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> WorkspaceRemoveSelectionResult {
-        let current = activeSelectionSnapshot(flushPendingUI: true).selection
-        let result = await mutationService.removePaths(
             existing: current,
             paths: paths,
             rawPaths: paths,
@@ -804,75 +761,6 @@ package final class WorkspaceSelectionCoordinator {
     }
 
     @discardableResult
-    func removePathsInActiveSelection(
-        paths: [String],
-        mode: String = "full",
-        rootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        lookupContext explicitLookupContext: WorkspaceLookupContext? = nil
-    ) async -> WorkspaceRemoveSelectionResult {
-        guard let identity = activeSelectionIdentity() else {
-            return WorkspaceRemoveSelectionResult(selection: StoredSelection(), invalidPaths: [], resolvedMap: [:], mutated: false)
-        }
-        let lookupContext = explicitLookupContext ?? WorkspaceLookupContext(rootScope: rootScope, bindingProjection: nil)
-        let currentSelection = activeSelectionSnapshot(flushPendingUI: true).selection
-        let current = lookupContext.physicalizeSelection(currentSelection)
-        let translatedPaths = lookupContext.translateInputPaths(paths)
-        let result = await mutationService.removePaths(
-            existing: current,
-            paths: translatedPaths,
-            rawPaths: paths,
-            mode: mode,
-            rootScope: lookupContext.rootScope
-        )
-        let logicalSelection = lookupContext.logicalizeSelection(result.selection)
-        guard result.mutated else {
-            return WorkspaceRemoveSelectionResult(
-                selection: logicalSelection,
-                invalidPaths: result.invalidPaths,
-                resolvedMap: result.resolvedMap,
-                mutated: false
-            )
-        }
-        let persistenceResult = await persistSelectionResult(
-            logicalSelection,
-            for: identity,
-            source: .runtimeMutation,
-            expectedCurrentSelection: currentSelection
-        )
-        let outcome = mutationPersistenceOutcome(
-            persistenceResult,
-            sourceSelection: currentSelection,
-            identity: identity,
-            kind: .remove
-        )
-        return WorkspaceRemoveSelectionResult(
-            selection: outcome.selection,
-            invalidPaths: result.invalidPaths,
-            resolvedMap: result.resolvedMap,
-            mutated: outcome.mutated
-        )
-    }
-
-    @discardableResult
-    func promotePathsInActiveSelection(
-        paths: [String],
-        rootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        lookupContext explicitLookupContext: WorkspaceLookupContext? = nil
-    ) async -> (selection: StoredSelection, invalidPaths: [String], mutated: Bool) {
-        guard let identity = activeSelectionIdentity() else {
-            return (StoredSelection(), [], false)
-        }
-        let currentSelection = activeSelectionSnapshot(flushPendingUI: true).selection
-        return await promotePathsInSelection(
-            paths: paths,
-            for: identity,
-            expectedCurrentSelection: currentSelection,
-            rootScope: rootScope,
-            lookupContext: explicitLookupContext
-        )
-    }
-
-    @discardableResult
     package func promotePathsInSelection(
         paths: [String],
         for identity: WorkspaceSelectionIdentity,
@@ -906,31 +794,6 @@ package final class WorkspaceSelectionCoordinator {
             kind: .promote
         )
         return (outcome.selection, result.invalidPaths, outcome.mutated)
-    }
-
-    @discardableResult
-    func demotePathsInActiveSelection(
-        paths: [String],
-        rootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        lookupContext explicitLookupContext: WorkspaceLookupContext? = nil
-    ) async -> WorkspaceDemoteSelectionResult {
-        guard let identity = activeSelectionIdentity() else {
-            return WorkspaceDemoteSelectionResult(
-                selection: StoredSelection(),
-                invalidPaths: [],
-                codemapUnavailable: [],
-                mutated: false,
-                validCandidateCount: 0
-            )
-        }
-        let currentSelection = activeSelectionSnapshot(flushPendingUI: true).selection
-        return await demotePathsInSelection(
-            paths: paths,
-            for: identity,
-            expectedCurrentSelection: currentSelection,
-            rootScope: rootScope,
-            lookupContext: explicitLookupContext
-        )
     }
 
     @discardableResult
@@ -978,30 +841,6 @@ package final class WorkspaceSelectionCoordinator {
             codemapUnavailable: result.codemapUnavailable,
             mutated: outcome.mutated,
             validCandidateCount: result.validCandidateCount
-        )
-    }
-
-    @discardableResult
-    func clearSlicesInActiveSelection(
-        paths: [String],
-        rootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        lookupContext explicitLookupContext: WorkspaceLookupContext? = nil
-    ) async -> WorkspaceSliceSelectionMutationResult {
-        guard let identity = activeSelectionIdentity() else {
-            return WorkspaceSliceSelectionMutationResult(
-                selection: StoredSelection(),
-                invalidPaths: [],
-                resolvedMap: [:],
-                mutated: false
-            )
-        }
-        let currentSelection = activeSelectionSnapshot(flushPendingUI: true).selection
-        return await clearSlicesInSelection(
-            paths: paths,
-            for: identity,
-            expectedCurrentSelection: currentSelection,
-            rootScope: rootScope,
-            lookupContext: explicitLookupContext
         )
     }
 

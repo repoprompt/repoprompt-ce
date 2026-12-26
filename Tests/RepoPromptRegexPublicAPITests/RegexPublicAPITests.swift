@@ -5,9 +5,14 @@ import XCTest
 /// External-consumer verification suite for the `RepoPromptRegex` library product.
 ///
 /// Deliberately imports `RepoPromptRegexCore` without `@testable` and uses only the
-/// `public` facade (`CompiledRegex`, `RegexMatchResult`, `RegexMatchSession`,
+/// `public` facade (`RegexToolkit`, `CompiledRegex`, `RegexMatchResult`, `RegexMatchSession`,
 /// `RegexCompileOptions`, `RegexMatchLimits`, `RegexJITMode`, `RegexJITStatus`, `RegexError`).
 final class RegexPublicAPITests: XCTestCase {
+    func testPatternValidationIsAvailableToLibraryConsumers() {
+        XCTAssertTrue(RegexToolkit.isValidPattern(#"^item-(\d+)$"#))
+        XCTAssertFalse(RegexToolkit.isValidPattern("("))
+    }
+
     func testCompileMatchUnicodeCapturesAndTextExtraction() throws {
         let regex = try CompiledRegex(#"^(é)(.)(?:-(opt))?$"#, jit: .disabled)
         XCTAssertEqual(regex.pattern, #"^(é)(.)(?:-(opt))?$"#)

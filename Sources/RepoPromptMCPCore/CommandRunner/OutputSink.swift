@@ -12,23 +12,6 @@ enum OutputSink {
     case stdout
     case file(path: String, handle: FileHandle)
 
-    /// Writes a line of text to the sink.
-    mutating func writeLine(_ text: String) {
-        switch self {
-        case .stdout:
-            print(text)
-        case let .file(path, handle):
-            let data = (text + "\n").data(using: .utf8) ?? Data()
-            do {
-                try handle.write(contentsOf: data)
-            } catch {
-                // Fallback to stdout on write failure
-                fputs("Error writing to \(path): \(error)\n", Darwin.stderr)
-                print(text)
-            }
-        }
-    }
-
     /// Writes text without a trailing newline.
     mutating func write(_ text: String) {
         switch self {

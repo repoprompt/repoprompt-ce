@@ -750,28 +750,6 @@ package enum AgentTranscriptCompactor {
         }
     }
 
-    /// Returns the index of the oldest turn eligible for tier downshifting.
-    /// The newest turn is always excluded — its inline activities must survive compaction.
-    /// While the newest turn is active/pending, keep the latest full-detail continuation suffix
-    /// intact so a restored response turn and subsequent steering/user rows do not collapse
-    /// before the agent has a chance to answer.
-    private static func oldestTierDownshiftableTurnIndex(
-        in turns: [AgentTranscriptTurn],
-        protectedTurnID: UUID?,
-        protectedToolTailTurnIDs: Set<UUID>
-    ) -> Int? {
-        let lastTurnIndex = turns.count - 1
-        let activeContinuationProtectedTurnIDs = activeContinuationProtectedTurnIDs(in: turns)
-        return turns.enumerated().first(where: { index, turn in
-            index != lastTurnIndex
-                && turn.isCompleted
-                && (turn.retentionTier == .full || turn.retentionTier == .condensed)
-                && turn.id != protectedTurnID
-                && !activeContinuationProtectedTurnIDs.contains(turn.id)
-                && !protectedToolTailTurnIDs.contains(turn.id)
-        })?.offset
-    }
-
     private static func activeContinuationProtectedTurnIDs(in turns: [AgentTranscriptTurn]) -> Set<UUID> {
         guard turns.count >= 2 else { return [] }
         let newestIndex = turns.count - 1

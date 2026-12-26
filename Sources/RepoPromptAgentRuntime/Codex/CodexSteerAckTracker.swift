@@ -98,18 +98,6 @@ package final class CodexSteerAckTracker: Sendable {
             state.withLock { $0.attempts[attemptID]?.observers.count ?? 0 }
         }
 
-        @discardableResult
-        package func test_cancelOpenAttempts() -> [UUID] {
-            let attemptIDs = test_openAttemptIDs
-            for attemptID in attemptIDs {
-                cancel(attemptID: attemptID)
-            }
-            return attemptIDs
-        }
-
-        package func test_setTerminalStateTimeoutSeconds(_ timeoutSeconds: TimeInterval) {
-            state.withLock { $0.terminalStateTimeoutSeconds = timeoutSeconds }
-        }
     #endif
 
     package func beginAttempt() -> UUID {

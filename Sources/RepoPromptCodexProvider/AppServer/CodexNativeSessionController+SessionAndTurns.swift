@@ -923,31 +923,6 @@ package extension CodexNativeSessionController {
         return turnID
     }
 
-    func refreshActiveTurnForInterruptIfPossible() async -> InterruptActiveTurnRefreshResult {
-        guard threadID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
-            return .failed
-        }
-        let timeout = min(options.requestTimeout ?? 5, 5)
-        do {
-            let snapshot = try await readThreadSnapshot(includeTurns: true, timeout: timeout)
-            guard snapshot.hasCompleteTurnMetadata else { return .refreshed(nil) }
-            reconcileActiveTurnRoutingState(from: snapshot)
-            return .refreshed(snapshot.currentTurnID)
-        } catch {
-            logCodexDebug("[CodexNativeController] interrupt active-turn refresh failed: \(error.localizedDescription)")
-            return .failed
-        }
-    }
-
-    func reconcileActiveTurnRoutingState(from snapshot: ThreadSnapshot) {
-        threadID = snapshot.conversationID
-        threadPath = snapshot.rolloutPath
-        routingCurrentTurnID = snapshot.currentTurnID
-        activeTurnIDs = Set(snapshot.activeTurnIDs)
-        activeTurnOrder = snapshot.activeTurnIDs
-        activeTurnIDsWithObservedActivity = Set(snapshot.activeTurnIDs)
-    }
-
     static func activeTurnMismatchActualTurnID(fromErrorDescription description: String) -> String? {
         let expectedMarker = "expected active turn id `"
         let foundMarker = "` but found `"

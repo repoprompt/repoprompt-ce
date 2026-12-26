@@ -302,10 +302,6 @@ package actor GitStatusActor {
         }
     }
 
-    package func gitEnabledRootPaths() -> [String] {
-        workspaceRoots.filter { rootInfos[$0]?.isRepo ?? false }
-    }
-
     package func setSelectedRoot(_ rootPath: String?) async {
         guard !isShutDown, selectedRootPath != rootPath else { return }
         selectedRootPath = rootPath
@@ -330,10 +326,6 @@ package actor GitStatusActor {
         guard !isShutDown, selectedDiffBranch != branch else { return }
         selectedDiffBranch = branch
         await refresh(trigger: .branchChanged)
-    }
-
-    package func getSelectedDiffBranch() -> String {
-        selectedDiffBranch
     }
 
     package func loadGitBranchSwitchOptions(forRootPath rootPath: String) async throws -> GitBranchSwitchOptions {
@@ -748,10 +740,5 @@ package actor GitStatusActor {
         } catch {
             return nil
         }
-    }
-
-    /// Get the latest snapshot synchronously (useful for checking current state)
-    package func getLatestSnapshot() -> GitStatusSnapshot? {
-        latestSnapshot
     }
 }

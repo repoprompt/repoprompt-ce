@@ -1102,12 +1102,6 @@ package actor WorkspaceCodemapSelectionGraph {
         }
     }
 
-    #if DEBUG
-        func hasActiveCandidateBuildForTesting() -> Bool {
-            activeCandidateTask != nil
-        }
-    #endif
-
     func shutdown(reason: WorkspaceCodemapGraphRevocationReason = .rootUnloaded) async {
         shuttingDown = true
         revoke(reason)
