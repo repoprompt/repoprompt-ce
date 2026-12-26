@@ -924,12 +924,6 @@ extension ACPAgentSessionController {
         cancelPendingPermissionRequestsLocally()
     }
 
-    #if DEBUG
-        package func debugPromptSettlementWaiterCount() -> Int {
-            promptSettlementWaitersByTurnID.values.reduce(0) { $0 + $1.count }
-        }
-    #endif
-
     package func abandonSteeringReplacement(token: SteeringReplacementToken) {
         guard let held = heldSteeringReplacement, held.token == token else { return }
         heldSteeringReplacement = nil

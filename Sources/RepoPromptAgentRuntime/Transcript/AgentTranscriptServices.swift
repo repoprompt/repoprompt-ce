@@ -221,10 +221,6 @@ package enum AgentTranscriptIO {
         return !oldFullTurnIDs.elementsEqual(newFullTurnIDs)
     }
 
-    static func compactedPrefixTurns(in transcript: AgentTranscript) -> [AgentTranscriptTurn] {
-        Array(transcript.turns.prefix { $0.retentionTier != .full })
-    }
-
     static func workingDetailTranscript(from transcript: AgentTranscript) -> AgentTranscript {
         AgentTranscript(
             version: transcript.version,

@@ -97,17 +97,6 @@ package struct CodeMapArtifactFileStore {
         return totalOverflow ? .max : total
     }
 
-    package static func maintenanceOrphanReadByteCount(
-        containerByteCount: UInt64,
-        containerPolicy: CodeMapArtifactContainerPolicy
-    ) -> UInt64 {
-        let verified = maintenanceVerificationReadByteCount(containerByteCount: containerByteCount)
-        let embeddedKeyMaximum = UInt64((CodeMapArtifactContainer.magic.count + 12) * 2) +
-            UInt64(containerPolicy.maximumHeaderByteCount)
-        let (total, overflow) = verified.addingReportingOverflow(embeddedKeyMaximum)
-        return overflow ? .max : total
-    }
-
     package init(
         rootURL: URL,
         containerPolicy: CodeMapArtifactContainerPolicy = .default,
@@ -204,90 +193,6 @@ package struct CodeMapArtifactFileStore {
             }
             return .corrupt
         }
-    }
-
-    /// Verifies a metadata-less artifact by recovering its canonical key from
-    /// the bounded container header. The filename and shard remain authority
-    /// for storage location, and the recovered key must derive both exactly.
-    package func reconcileOrphan(
-        _ candidate: CodeMapArtifactOrphanCandidate,
-        quarantineCorruption: Bool = true,
-        epochSeconds: UInt64
-    ) throws -> CodeMapArtifactOrphanReconciliationResult {
-        guard Self.isCanonicalShard(candidate.shard),
-              Self.isCanonicalDigest(candidate.digest),
-              candidate.digest.hasPrefix(candidate.shard)
-        else { throw CodeMapArtifactFileStoreError.invalidRoot }
-
-        let layout = try openLayout()
-        guard let shard = try openOwnedDirectory(
-            parent: layout.artifacts,
-            name: candidate.shard,
-            create: false
-        ) else { return .miss }
-        let descriptor = openat(
-            shard.rawValue,
-            candidate.digest,
-            O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
-        )
-        if descriptor < 0, errno == ENOENT {
-            return .miss
-        }
-        guard descriptor >= 0 else { throw Self.ioError("orphan-open") }
-        defer { Darwin.close(descriptor) }
-        let identity = try Self.validatedFileIdentity(
-            descriptor,
-            parent: shard,
-            name: candidate.digest,
-            expectedMode: Self.fileMode
-        )
-
-        let result: CodeMapArtifactOrphanReconciliationResult
-        do {
-            guard identity.size >= 0,
-                  identity.size <= Int64(containerPolicy.maximumContainerByteCount),
-                  let byteCount = Int(exactly: identity.size)
-            else { throw CodeMapArtifactContainerError.invalidPayloadLength }
-            let key = try embeddedKey(
-                descriptor,
-                fileByteCount: byteCount,
-                expectedShard: candidate.shard,
-                expectedDigest: candidate.digest
-            )
-            switch try readLeaf(parent: shard, key: key) {
-            case .missing:
-                result = .miss
-            case let .valid(_, decoded):
-                result = .verified(
-                    key: key,
-                    file: CodeMapArtifactVerifiedFile(
-                        outcome: decoded.outcome,
-                        payloadByteCount: decoded.payloadByteCount,
-                        containerByteCount: decoded.containerByteCount
-                    )
-                )
-            case .corrupt:
-                result = .corrupt
-            }
-        } catch is CodeMapArtifactContainerError {
-            result = .corrupt
-        } catch is CodeMapCanonicalIdentityError {
-            result = .corrupt
-        }
-
-        if result == .corrupt, quarantineCorruption {
-            try? withMaintenanceLock(layout: layout) {
-                try quarantineUnknownArtifact(
-                    parent: shard,
-                    identity: identity,
-                    shardName: candidate.shard,
-                    artifactName: candidate.digest,
-                    layout: layout,
-                    epochSeconds: epochSeconds
-                )
-            }
-        }
-        return result
     }
 
     /// Called only while the catalog maintenance lock is held. The returned
@@ -857,42 +762,6 @@ package struct CodeMapArtifactFileStore {
             }
         }
         throw CodeMapArtifactFileStoreError.ioFailure(operation: "orphan-quarantine-retry", code: EBUSY)
-    }
-
-    private func embeddedKey(
-        _ descriptor: Int32,
-        fileByteCount: Int,
-        expectedShard: String,
-        expectedDigest: String
-    ) throws -> CodeMapArtifactKey {
-        let prefixByteCount = CodeMapArtifactContainer.magic.count + 12
-        guard fileByteCount >= prefixByteCount else { throw CodeMapArtifactContainerError.truncated }
-        let prefix = try Self.preReadExactly(descriptor, byteCount: prefixByteCount, offset: 0)
-        guard prefix.prefix(CodeMapArtifactContainer.magic.count) == CodeMapArtifactContainer.magic else {
-            throw CodeMapArtifactContainerError.invalidMagic
-        }
-        let versionOffset = CodeMapArtifactContainer.magic.count
-        guard Self.readUInt32(prefix, at: versionOffset) == CodeMapArtifactContainer.containerVersion else {
-            throw CodeMapArtifactContainerError.unsupportedContainerVersion
-        }
-        let headerByteCount = Int(Self.readUInt32(prefix, at: versionOffset + 4))
-        let keyByteCount = Int(Self.readUInt32(prefix, at: versionOffset + 8))
-        guard headerByteCount >= prefixByteCount,
-              headerByteCount <= containerPolicy.maximumHeaderByteCount,
-              headerByteCount <= fileByteCount,
-              keyByteCount > 0,
-              keyByteCount <= headerByteCount - prefixByteCount
-        else { throw CodeMapArtifactContainerError.invalidKeyLength }
-        let keyPrefix = try Self.preReadExactly(
-            descriptor,
-            byteCount: prefixByteCount + keyByteCount,
-            offset: 0
-        )
-        let key = try CodeMapArtifactKey(canonicalBytes: keyPrefix.subdata(in: prefixByteCount ..< keyPrefix.count))
-        guard key.shard == expectedShard, key.storageDigestHex == expectedDigest else {
-            throw CodeMapArtifactContainerError.filenameDigestMismatch
-        }
-        return key
     }
 
     private func preflightContainer(

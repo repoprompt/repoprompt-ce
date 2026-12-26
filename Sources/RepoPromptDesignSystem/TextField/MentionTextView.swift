@@ -52,45 +52,6 @@ package final class MentionTextView: NSTextView {
 
     // MARK: – TextKit safety / repair --------------------------------------
 
-    /// Repairs TextKit invariants for this text view:
-    /// - LayoutManager must include this view's textContainer
-    /// - LayoutManager must not keep *other* containers that still reference this text view
-    /// This avoids `glyphRangeForTextContainer:` crashes AND prevents multi-container drift.
-    package func repairTextKitIfNeeded() {
-        // If we're not in a window (or are being removed), don't mutate TextKit internals.
-        guard window != nil, !isTearingDown else { return }
-        guard let lm = layoutManager, let container = textContainer else { return }
-
-        // 1) Ensure our container is registered.
-        if !lm.textContainers.contains(where: { $0 === container }) {
-            lm.addTextContainer(container)
-        }
-
-        // 2) Ensure the container points back to this view.
-        if container.textView !== self {
-            container.textView = self
-        }
-
-        let containers = lm.textContainers
-        let extras = containers.enumerated().filter { _, c in
-            c !== container && c.textView === self
-        }
-        guard !extras.isEmpty else { return }
-
-        // 3) Only remove extra containers when it's safe (not first responder).
-        let canRemoveExtras = (window?.firstResponder !== self)
-        if canRemoveExtras {
-            for (idx, _) in extras.reversed() {
-                lm.removeTextContainer(at: idx)
-            }
-        } else {
-            // Detach the view pointer to avoid container detachment crashes mid-command.
-            for (_, c) in extras {
-                c.textView = nil
-            }
-        }
-    }
-
     // MARK: – Teardown
 
     package func beginTeardown() {
@@ -233,56 +194,6 @@ package final class MentionTextView: NSTextView {
 
     // MARK: – Insert token ---------------------------------------------------
 
-    package func insertMentionToken(_ suggestion: MentionSuggestion) {
-        guard let replaceRange = mentionReplacementRange() else {
-            resetTransientEditingState()
-            return
-        }
-        let start = replaceRange.location
-        let tokenText = "@\(suggestion.relativePath)"
-
-        // Inherit the attributes that are active at the insertion point so we
-        // don't override the dynamic (light/dark-aware) foreground colour or
-        // any user-selected font styling.
-        var baseAttributes: [NSAttributedString.Key: Any] = typingAttributes
-        if
-            let ts = textStorage,
-            ts.length > 0,
-            start > 0
-        {
-            // Use the attrs of the preceding character as a closer match when
-            // we are not at the very start of the document.
-            baseAttributes = ts.attributes(at: start - 1, effectiveRange: nil)
-        }
-
-        let attr = NSMutableAttributedString(
-            string: tokenText,
-            attributes: baseAttributes
-        )
-
-        let payload = MentionTokenPayload(
-            relativePath: suggestion.relativePath,
-            kind: suggestion.kind
-        )
-        attr.addAttribute(
-            .mentionToken,
-            value: payload,
-            range: NSRange(location: 0, length: attr.length)
-        )
-
-        textStorage?.replaceCharacters(in: replaceRange, with: attr)
-
-        // Move caret & add trailing space
-        let insertionPoint = min(start + attr.length, currentStringLength())
-        setSelectedRange(NSRange(location: insertionPoint, length: 0))
-        insertText(" ", replacementRange: currentClampedSelection())
-
-        // Inform AppKit that the text changed so delegates/bindings update
-        didChangeText()
-
-        endMentionSession()
-    }
-
     // MARK: – Focus handling -------------------------------------------------
 
     override package func resignFirstResponder() -> Bool {
@@ -412,12 +323,5 @@ package final class MentionTextView: NSTextView {
         let textLength = currentStringLength()
         guard start >= 0, start <= textLength else { return nil }
         return start
-    }
-
-    private func mentionReplacementRange() -> NSRange? {
-        guard let start = clampedMentionStartLocation() else { return nil }
-        let selection = currentClampedSelection()
-        guard selection.length == 0, selection.location >= start else { return nil }
-        return NSRange(location: start, length: selection.location - start)
     }
 }

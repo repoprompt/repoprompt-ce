@@ -1386,29 +1386,6 @@ package final class DurableArtifactObjectWriter {
         try writeAuthenticated(header.data)
     }
 
-    package func appendRecord(_ canonicalBytes: Data) throws {
-        guard !finished else { throw DurableArtifactStoreError.invalidFraming }
-        guard UInt64(canonicalBytes.count) <= policy.maximumRecordByteCount else {
-            throw DurableArtifactStoreError.invalidFraming
-        }
-        if let previousRecord, !previousRecord.lexicographicallyPrecedes(canonicalBytes) {
-            throw DurableArtifactStoreError.unsortedRecords
-        }
-        var frame = DurableArtifactBinaryWriter()
-        frame.append(UInt8(1))
-        frame.append(UInt64(canonicalBytes.count))
-        frame.append(canonicalBytes)
-        try writeAuthenticated(frame.data)
-        let (nextCount, countOverflow) = recordCount.addingReportingOverflow(1)
-        let (nextPayload, payloadOverflow) = payloadByteCount.addingReportingOverflow(UInt64(canonicalBytes.count))
-        if countOverflow || payloadOverflow {
-            throw DurableArtifactStoreError.framingOverflow
-        }
-        recordCount = nextCount
-        payloadByteCount = nextPayload
-        previousRecord = canonicalBytes
-    }
-
     package func finish() throws -> (digest: DurableArtifactDigest, byteCount: UInt64) {
         guard !finished else { throw DurableArtifactStoreError.invalidFraming }
         finished = true

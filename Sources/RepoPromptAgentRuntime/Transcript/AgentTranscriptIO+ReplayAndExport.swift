@@ -1155,21 +1155,6 @@ extension AgentTranscriptIO {
         }
     }
 
-    #if DEBUG
-        package static func debugFilterIntermediateAssistantNarrationForTesting(_ rows: [AgentChatItem], turnID: UUID = UUID()) -> [AgentChatItem] {
-            let entries = rows.map { row in
-                HandoffExportEntry(
-                    migratedItem: row,
-                    sourceRowID: row.id,
-                    xmlItems: [row],
-                    turnID: turnID,
-                    isToolBoundary: row.kind == .toolCall
-                )
-            }
-            return filterIntermediateAssistantNarration(entries).flatMap(\.xmlItems)
-        }
-    #endif
-
     static func isDisplayableAssistantEntry(_ entry: HandoffExportEntry) -> Bool {
         guard let item = entry.xmlItems.first else { return false }
         return item.hasDisplayableAssistantBody

@@ -148,13 +148,6 @@ package final class IdentityTransitionDiagnostics: @unchecked Sendable {
         }
     }
 
-    package func readEvents() -> [IdentityTransitionDiagnosticEvent] {
-        guard let fileURL else { return [] }
-        lock.lock()
-        defer { lock.unlock() }
-        return loadLedger(from: fileURL)?.events ?? []
-    }
-
     private func loadLedger(from fileURL: URL) -> Ledger? {
         guard let data = try? Data(contentsOf: fileURL) else { return nil }
         let decoder = JSONDecoder()

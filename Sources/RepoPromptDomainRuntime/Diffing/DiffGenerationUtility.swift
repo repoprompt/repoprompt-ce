@@ -861,36 +861,6 @@ package class DiffGenerationUtility {
         return (bestIndex, bestScore)
     }
 
-    private static func findBestEndMatch(selector: [LineData], in content: [LineData]) async -> Int {
-        var bestScore = 0.0
-        var bestMatches: [(index: Int, score: Double)] = []
-
-        // Guard: if selector is longer than content, no possible match.
-        guard selector.count <= content.count else {
-            return -1
-        }
-
-        for i in 0 ... (content.count - selector.count) {
-            let contentSlice = Array(content[i ..< (i + selector.count)])
-            let score = calculateMatchScore(selector: selector, content: contentSlice)
-
-            if score > bestScore {
-                bestScore = score
-                bestMatches = [(i, score)]
-            } else if score == bestScore {
-                bestMatches.append((i, score))
-            }
-        }
-
-        // If no matches found, avoid force unwrapping on an empty array
-        guard !bestMatches.isEmpty else {
-            return -1
-        }
-
-        // If multiple best matches, choose one closest to the start
-        return bestMatches.min(by: { $0.index < $1.index })!.index
-    }
-
     private static func calculateMatchScore(selector: [LineData], content: [LineData]) -> Double {
         zip(selector, content).reduce(0.0) { score, pair in
             let (selectorLine, contentLine) = pair

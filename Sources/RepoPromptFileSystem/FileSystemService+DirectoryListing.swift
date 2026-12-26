@@ -120,12 +120,6 @@ package extension FileSystemService {
         ".bundle", ".gem"
     ]
 
-    /// Mark it static so it doesn't require an instance of `self`.
-    private static func listDirectory(_ path: String) throws -> [DirEntry] {
-        let result = try listDirectoryWithIgnoreDetection(path)
-        return result.entries
-    }
-
     #if DEBUG
         /// DEBUG build: use the injected filesystem provider (`fm`) instead of
         /// POSIX `opendir`, so tests can supply virtual files and ignore rules.

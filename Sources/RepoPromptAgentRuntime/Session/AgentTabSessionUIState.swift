@@ -371,11 +371,6 @@ package extension AgentTabSession {
         return result
     }
 
-    func bashLiveExecution(for transcriptItemID: UUID) -> AgentBashLiveExecutionState? {
-        guard let key = uiState.bashLiveExecutionKeyByTranscriptItemID[transcriptItemID] else { return nil }
-        return uiState.bashLiveExecutionByKey[key]
-    }
-
     func setBashLiveExecution(_ state: AgentBashLiveExecutionState) {
         uiState.bashLiveExecutionByKey[state.executionKey] = state
         uiState.bashLiveExecutionKeyByTranscriptItemID[state.transcriptItemID] = state.executionKey

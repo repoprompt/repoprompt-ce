@@ -991,19 +991,6 @@ package actor GitWorkspaceStateAuthority {
         ))
     }
 
-    func collectAndInstall(
-        scopeKey: GitWorkspaceAuthorityScopeKey,
-        collector: @Sendable () async throws -> GitWorkspaceAuthoritySnapshot
-    ) async throws -> Result<GitWorkspaceAuthorityLease, GitWorkspaceAuthorityUnavailableReason> {
-        let token: GitWorkspaceAuthorityCaptureToken
-        switch beginCollection(scopeKey: scopeKey) {
-        case let .success(value): token = value
-        case let .failure(reason): return .failure(reason)
-        }
-        let snapshot = try await collector()
-        return install(snapshot, capturedUsing: token)
-    }
-
     @discardableResult
     package func install(
         _ snapshot: GitWorkspaceAuthoritySnapshot,
@@ -1520,29 +1507,6 @@ package actor GitWorkspaceStateAuthority {
         Dictionary(grouping: reusableSnapshotsByIdentity.values) {
             $0.snapshot.compatibilityKey.repositoryNamespace
         }.mapValues(\.count)
-    }
-
-    private func removeReusableSnapshot(_ identity: WorkspaceRootReusableSnapshotIdentity) async {
-        guard let removed = reusableSnapshotsByIdentity.removeValue(forKey: identity) else { return }
-        reusableSnapshotEstimatedBytes = max(0, reusableSnapshotEstimatedBytes - removed.snapshot.estimatedByteCount)
-        reusableSnapshotArtifactBytes = reusableSnapshotArtifactBytes >= removed.snapshot.artifactByteCount
-            ? reusableSnapshotArtifactBytes - removed.snapshot.artifactByteCount
-            : 0
-        let matchingScopes = reusableSnapshotAliasesByScope.compactMap { scopeKey, alias in
-            alias.snapshotIdentity == identity ? scopeKey : nil
-        }
-        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
-        var affectedRepositories = Set<GitWorkspaceAuthorityRepositoryKey>()
-        for scopeKey in matchingScopes {
-            if let alias = removeReusableSnapshotAlias(for: scopeKey) {
-                tokensToRelease.append(alias.observationToken)
-                affectedRepositories.insert(alias.observationToken.repositoryKey)
-            }
-        }
-        for repositoryKey in affectedRepositories {
-            tokensToRelease.append(contentsOf: detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey))
-        }
-        await releaseTokens(tokensToRelease, revalidating: affectedRepositories)
     }
 
     private func removeUnaliasedReusableSnapshot(

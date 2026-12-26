@@ -13,17 +13,6 @@ package final class CodexNativeSessionController {
 
     package let perfRecorder: any CodexSessionPerfRecording
 
-    #if DEBUG
-        package func debugRecordLifecyclePhaseForTesting() async {
-            await recordLifecyclePhase(
-                .runtimeResolution,
-                outcome: .succeeded,
-                startMS: perfRecorder.timestampMSIfEnabled(),
-                includeTransportGeneration: false
-            )
-        }
-    #endif
-
     static let logger = Logger(
         subsystem: "com.repoprompt.agents",
         category: "CodexNativeSessionController"

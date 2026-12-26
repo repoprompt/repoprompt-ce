@@ -19,23 +19,6 @@ package enum ACPRuntimeEventParsing {
         return count
     }
 
-    /// Unlike text extraction, this proves that no sibling content was discarded.
-    package static func isCompleteTextContent(_ value: Any?) -> Bool {
-        if value is String {
-            return true
-        }
-        if let block = value as? [String: Any] {
-            return block.count == 2 && block["type"] as? String == "text" && block["text"] is String
-        }
-        if let blocks = value as? [Any], !blocks.isEmpty {
-            return blocks.allSatisfy { block in
-                guard let text = block as? [String: Any] else { return false }
-                return text.count == 2 && text["type"] as? String == "text" && text["text"] is String
-            }
-        }
-        return false
-    }
-
     package static func extractContentText(from value: Any?) -> String? {
         guard let value else { return nil }
         if let dict = value as? [String: Any] {

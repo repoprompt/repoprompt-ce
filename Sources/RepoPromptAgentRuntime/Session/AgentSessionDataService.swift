@@ -684,17 +684,10 @@ package actor AgentSessionDataService {
             metadataIndexUpdateTasksByFolder[canonicalMetadataFolderKey(folder)]?.task
         }
 
-        package func test_markMetadataIndexReconciledThisProcess(forAgentSessionsFolder folder: URL) {
-            metadataIndexReconciledThisProcess.insert(canonicalMetadataFolderKey(folder))
-        }
-
         package func test_cachedMetadataIndexEntryCount(forAgentSessionsFolder folder: URL) -> Int? {
             metadataIndexCacheByFolder[canonicalMetadataFolderKey(folder)]?.entries.count
         }
 
-        package func test_isMetadataIndexReconciliationScheduled(forAgentSessionsFolder folder: URL) -> Bool {
-            metadataIndexReconciliationTasksByFolder[canonicalMetadataFolderKey(folder)] != nil
-        }
     #endif
 
     // MARK: - Folder Helpers

@@ -107,27 +107,6 @@ package enum ProcessLauncher {
             case attributes(errno: Int32)
         }
 
-        package static func debugSpawn(
-            command: String,
-            arguments: [String],
-            environment: [String: String],
-            workingDirectory: String?,
-            initializationFailure: DebugInitializationFailure
-        ) throws -> SpawnedProcess {
-            let failure: InitializationFailure = switch initializationFailure {
-            case let .fileActions(errno): .fileActions(errno: errno)
-            case let .attributes(errno): .attributes(errno: errno)
-            }
-            return try spawn(
-                command: command,
-                arguments: arguments,
-                environment: environment,
-                workingDirectory: workingDirectory,
-                initializationFailure: failure,
-                purpose: .tool,
-                allowsProviderProcessLaunchForTesting: false
-            )
-        }
     #endif
 
     private enum InitializationFailure {

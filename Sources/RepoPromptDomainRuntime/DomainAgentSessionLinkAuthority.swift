@@ -43,8 +43,8 @@ package final class DomainAgentSessionLinkCapabilityElevation: @unchecked Sendab
 package actor DomainAgentSessionLinkAuthority {
     #if DEBUG
         /// W0(d) feasibility only, not a product metric, cache or decision input.
-        package struct TestScanMeasurement: Sendable {
-            package enum Kind: Sendable { case inboundInventory, presentationSnapshot }
+        package struct TestScanMeasurement {
+            package enum Kind { case inboundInventory, presentationSnapshot }
             package let kind: Kind
             package let recordVisits: Int
             package let elapsed: Duration
@@ -52,9 +52,6 @@ package actor DomainAgentSessionLinkAuthority {
 
         private var test_scanObserver: (@Sendable (TestScanMeasurement) -> Void)?
 
-        package func test_observeScans(_ observer: (@Sendable (TestScanMeasurement) -> Void)?) {
-            test_scanObserver = observer
-        }
     #endif
 
     private var scopeConsent: DomainDelegationScopeLinkConsent?

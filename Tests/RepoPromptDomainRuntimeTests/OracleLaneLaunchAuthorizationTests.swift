@@ -376,6 +376,30 @@ final class OracleLaneLaunchAuthorizationTests: XCTestCase {
         XCTAssertEqual(counts.pendingRunContexts, 0)
     }
 
+    func testRedeemedCredentialPayloadCanBeConsumedOnlyOnce() async throws {
+        let runtime = makeRuntime(mode: .standalone, profile: "consume-envelope")
+        defer { Task { await runtime.shutdown() } }
+        let store = runtime.credentialEnvelopeStore
+        let scope = DomainCredentialScope(
+            providerIdentifier: "fixture",
+            runID: UUID(),
+            principalID: UUID(),
+            purpose: "launch"
+        )
+        let bytes: [UInt8] = [1, 0, 2]
+        let descriptor = try await store.issue(bytes: bytes, scope: scope)
+        let payload = try await store.redeem(descriptor, scope: scope)
+
+        try payload.withConsumedBytes { buffer in
+            XCTAssertEqual(Array(buffer), bytes)
+        }
+        XCTAssertThrowsError(try payload.withConsumedBytes { _ in
+            XCTFail("Consumption must revoke further access")
+        }) { error in
+            XCTAssertEqual(error as? DomainCredentialPayloadError, .alreadyConsumed)
+        }
+    }
+
     func testCredentialEnvelopeRejectsPartialOracleIdentity() async throws {
         let runtime = makeRuntime(mode: .standalone, profile: "partial-envelope-identity")
         defer { Task { await runtime.shutdown() } }

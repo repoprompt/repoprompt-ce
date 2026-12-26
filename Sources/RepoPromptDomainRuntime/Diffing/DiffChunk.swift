@@ -29,14 +29,6 @@ package struct DiffChunk: Equatable {
         lines.count(where: { $0.type == .context || $0.type == .addition })
     }
 
-    package func withEncodedIndentation() -> DiffChunk {
-        let encodedLines = lines.map { line in
-            let prefix = line.prefix
-            return DiffLine(content: prefix + String.encodeIndentation(line.content))
-        }
-        return DiffChunk(lines: encodedLines, startLine: startLine)
-    }
-
     package func withDecodedIndentation() -> DiffChunk {
         let decodedLines = lines.map { line in
             let prefix = line.prefix
@@ -67,7 +59,6 @@ package struct DiffChunk: Equatable {
         lhs.lines == rhs.lines
     }
 }
-
 
 package struct DiffLine: Equatable {
     package enum LineType: Equatable {

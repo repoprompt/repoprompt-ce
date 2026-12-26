@@ -273,15 +273,4 @@ package actor GitWorktreeMutationCoordinator {
         waitersByKey[key] = waiters.isEmpty ? nil : waiters
         waiter.continuation.resume(throwing: CancellationError())
     }
-
-    #if DEBUG
-        package func waitForQueuedWaiterForTesting(key: String) async {
-            if waitersByKey[key]?.isEmpty == false {
-                return
-            }
-            await withCheckedContinuation { continuation in
-                queuedWaiterObservationContinuationsByKey[key, default: []].append(continuation)
-            }
-        }
-    #endif
 }

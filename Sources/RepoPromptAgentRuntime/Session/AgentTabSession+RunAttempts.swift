@@ -157,13 +157,6 @@ package extension AgentTabSession {
     }
 
     @discardableResult
-    func acceptRunProgress(_ signal: AgentRunProgressSignal) -> AgentRunProgressAcceptance {
-        let result = runLifecycle.acceptProgress(signal)
-        recordRunProgressDiagnostic(result, kind: signal.kind, stage: signal.stage)
-        return result
-    }
-
-    @discardableResult
     func endRunAttempt(ifCurrent ownership: AgentRunOwnership, source: String) -> Bool {
         guard runLifecycle.endAttempt(ifCurrent: ownership) else { return false }
         if activeRunAttemptStartSequenceIndex?.attemptID == ownership.attemptID {
