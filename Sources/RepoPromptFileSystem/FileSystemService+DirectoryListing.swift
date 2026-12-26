@@ -91,35 +91,6 @@ package extension FileSystemService {
         package let hasCursorignore: Bool
     }
 
-    /// A collection of common directory names we *always* skip
-    /// in order to avoid scanning huge or irrelevant caches.
-    static let universalIgnoreDirs: Set<String> = [
-        // Version Control
-        ".git", ".svn", ".hg",
-
-        // Node.js / JavaScript
-        "node_modules", ".npm", ".pnpm-store", ".yarn", ".cache", "bower_components",
-
-        // Python
-        "__pycache__", ".pytest_cache", ".mypy_cache", ".venv", "venv",
-        // Some folks also skip .ipynb_checkpoints if using Jupyter
-
-        // Java / JVM
-        ".gradle", ".m2", ".idea",
-
-        // .NET / C#
-        ".nuget",
-
-        // Rust
-        ".cargo", // 'target' is also used by Java, so it's already listed above
-
-        // C/C++
-        ".ccache", "gch",
-
-        // Ruby
-        ".bundle", ".gem"
-    ]
-
     #if DEBUG
         /// DEBUG build: use the injected filesystem provider (`fm`) instead of
         /// POSIX `opendir`, so tests can supply virtual files and ignore rules.
@@ -527,90 +498,6 @@ package extension FileSystemService {
             hasRepoIgnore: hasRepoIgnore,
             hasCursorignore: hasCursorignore
         )
-    }
-
-    /// Reads a directory using `scandir(3)`, skipping "." and "..".
-    /// Mark it static so it doesn't require an instance of `self`.
-    private static func scandirListDirectory(_ path: String) throws -> [DirEntry] {
-        var namelist: UnsafeMutablePointer<UnsafeMutablePointer<dirent>?>? = nil
-
-        let count = scandir(path, &namelist, nil, nil)
-        guard count >= 0 else {
-            throw NSError(
-                domain: "scandirListDirectory",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to open directory: \(path)"]
-            )
-        }
-        defer {
-            // Free the memory allocated by scandir
-            for i in 0 ..< count {
-                free(namelist![Int(i)])
-            }
-            free(namelist)
-        }
-
-        var entries = [DirEntry]()
-        entries.reserveCapacity(Int(count))
-
-        for i in 0 ..< count {
-            // Each scandir record remains owned by this loop until the deferred free.
-            let entryPtr = namelist![Int(i)]!
-
-            // Safely convert d_name -> Swift String
-            guard let decoded = decodeDirentName(entryPtr) else {
-                continue
-            }
-            let rawName = decoded.name
-
-            // Skip "." and ".."
-            guard rawName != ".", rawName != ".." else {
-                continue
-            }
-            if Self.isRepoPromptTempFilename(rawName) {
-                continue
-            }
-
-            let dType = decoded.dType
-            var isDir = false
-            var isSym = false
-
-            switch Int32(dType) {
-            case DT_DIR:
-                isDir = true
-            case DT_LNK:
-                isSym = true
-                let fullPath = (path as NSString).appendingPathComponent(rawName)
-                var st = stat()
-                if stat(fullPath, &st) == 0,
-                   (st.st_mode & S_IFMT) == S_IFDIR
-                {
-                    isDir = true
-                }
-            case DT_UNKNOWN:
-                // If d_type is unknown, do a stat() fallback
-                let fullPath = (path as NSString).appendingPathComponent(rawName)
-                var st = stat()
-                if stat(fullPath, &st) == 0,
-                   (st.st_mode & S_IFMT) == S_IFDIR
-                {
-                    isDir = true
-                }
-            default:
-                // e.g. DT_REG (regular file), DT_FIFO, DT_CHR, etc.
-                break
-            }
-
-            // Finally, record the entry
-            entries.append(DirEntry(
-                name: rawName,
-                nameBytes: decoded.bytes,
-                isDir: isDir,
-                isSym: isSym
-            ))
-        }
-
-        return entries
     }
 
     /// Physical directory identity (stable for cycle checks).

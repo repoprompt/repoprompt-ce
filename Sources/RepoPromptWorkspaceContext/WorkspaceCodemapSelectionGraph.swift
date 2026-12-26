@@ -59,7 +59,6 @@ package actor WorkspaceCodemapSelectionGraph {
     private var statusContinuations: [
         UUID: AsyncStream<WorkspaceCodemapGraphIncrementalAccounting>.Continuation
     ] = [:]
-    private var materializedQueryResultCount: UInt64 = 0
     private var diffPullCount: UInt64 = 0
     private var resyncPullCount: UInt64 = 0
     private var revokedPullCount: UInt64 = 0

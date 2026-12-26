@@ -839,25 +839,6 @@ import SwiftUI
                 ]
             }
 
-            struct DebugExactRoutingSessionFixtureSession {
-                let sessionFingerprint: String
-                let expectedLastConnectionID: UUID
-                let rawSessionToken: String
-            }
-
-            struct DebugExactRoutingSessionFixture {
-                let restoreID: UUID
-                let sessionA: DebugExactRoutingSessionFixtureSession
-                let sessionB: DebugExactRoutingSessionFixtureSession
-                let reboundConnectionID: UUID
-            }
-
-            struct DebugExactRoutingSessionFixtureState: Equatable {
-                let persistedRecordCountByFingerprint: [String: Int]
-                let lastWindowEntryCountByFingerprint: [String: Int]
-                let liveRunAffinityEntryCountByFingerprint: [String: Int]
-            }
-
             struct DebugExactRoutingSessionFixtureRestorePoint {
                 let routingState: MCPRoutingState
                 let lastWindowByClientSession: [String: [String: Int]]

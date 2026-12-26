@@ -335,10 +335,6 @@ extension WorkspaceManagerViewModel {
         )
     }
 
-    func hasAnyWorkspaceMatch(matchingWorkingDirs dirs: [String]) -> Bool {
-        Self.hasAnyWorkspaceMatch(matchingWorkingDirs: dirs, workspaces: workspaces)
-    }
-
     nonisolated static func normalizedExactWorkspaceDirectorySet(_ paths: [String]) -> [String] {
         WorkspaceRootSetKey(paths: paths).normalizedPaths
     }
@@ -416,17 +412,6 @@ extension WorkspaceManagerViewModel {
                 repoPaths: workspace.repoPaths
             )
         ]
-    }
-
-    private nonisolated static func hasAnyWorkspaceMatch(
-        matchingWorkingDirs dirs: [String],
-        workspaces: [WorkspaceModel]
-    ) -> Bool {
-        let normalizedDirs = normalizedBindingDirs(dirs)
-        guard !normalizedDirs.isEmpty else { return false }
-        return workspaces.contains { workspace in
-            workspaceMatchesWorkingDirs(workspace, normalizedDirs: normalizedDirs)
-        }
     }
 
     private nonisolated static func normalizedBindingDirs(_ dirs: [String]) -> [String] {

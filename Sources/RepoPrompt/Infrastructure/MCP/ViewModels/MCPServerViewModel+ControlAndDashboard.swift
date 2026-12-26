@@ -710,12 +710,6 @@ extension MCPServerViewModel {
         }
     }
 
-    /// Forcefully disconnect a specific connection (legacy - calls terminateConnection)
-    @MainActor
-    func bootConnection(_ id: UUID) {
-        terminateConnection(id, reason: .userBootFromDashboard)
-    }
-
     /// Terminates a connection with explicit kill semantics.
     /// CLI will exit without retrying.
     @MainActor

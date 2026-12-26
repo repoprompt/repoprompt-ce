@@ -510,11 +510,6 @@ actor MCPService: Sendable {
         )
     }
 
-    /// Forcefully disconnect a specific connection (legacy - use terminateConnection)
-    func bootConnection(id: UUID) async {
-        await controller.bootConnection(id: id)
-    }
-
     /// Terminates a connection with explicit kill semantics.
     /// CLI will exit without retrying.
     func terminateConnection(id: UUID, reason: TerminationReason, message: String? = nil) async {

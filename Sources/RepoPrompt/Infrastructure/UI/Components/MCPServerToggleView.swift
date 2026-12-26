@@ -295,30 +295,6 @@ struct MCPServerPopoverContent: View {
         }
     }
 
-    private var proLockSection: some View {
-        VStack(alignment: .center, spacing: rowSpacing) {
-            Image(systemName: "lock.circle.fill")
-                .font(.system(size: 40 * fontPreset.scaleFactor))
-                .foregroundColor(.orange)
-
-            Text("Feature")
-                .font(fontPreset.headlineFont)
-
-            Text("MCP Server integration is available in RepoPrompt CE")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("OK") {
-                showProAlert = true
-            }
-            .buttonStyle(CustomButtonStyle())
-            .frame(minHeight: buttonMinHeight)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
-    }
-
     private var serverControlSection: some View {
         VStack(alignment: .leading, spacing: rowSpacing) {
             // Status and Toggle
@@ -1007,21 +983,6 @@ struct MCPServerPopoverContent: View {
         )
     }
 
-    private func showPlanningModelHelp() {
-        let alert = NSAlert()
-        alert.messageText = "About Fallback Model"
-        alert.informativeText = """
-        When Model Presets are enabled but none are configured, MCP chat will use the fallback model you pick here.
-
-        Tips:
-        • Choose a model with strong reasoning for planning-oriented workflows.
-        • This setting only applies when there are no presets; once presets exist, they control model selection.
-        """
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-    }
-
     // MARK: – Clipboard helper
 
     /// Copies a JSON configuration block that points to the **stable user-space
@@ -1042,32 +1003,5 @@ struct MCPServerPopoverContent: View {
     /// Returns true on success.  Will NOT create the \"Claude\" directory if missing.
     private func installInClaude() -> Bool {
         MCPIntegrationHelper.installInClaude()
-    }
-}
-
-private struct StatusButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        HoverableButton(configuration: configuration) { hovering in
-            configuration.label
-                .font(.system(size: 12, weight: .medium))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule()
-                        .fill(
-                            hovering ? Color.primary.opacity(0.05) : Color.primary.opacity(0.02)
-                        )
-                )
-                .overlay(
-                    Capsule()
-                        .stroke(Color.primary.opacity(hovering ? 0.15 : 0.08), lineWidth: 1)
-                )
-                .foregroundColor(.primary.opacity(0.8))
-                .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
-                .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
-                .animation(.easeOut(duration: 0.1), value: hovering)
-        }
     }
 }

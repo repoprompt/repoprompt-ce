@@ -1542,10 +1542,6 @@ final class WindowStatesManager {
             restoreCoordinator.phase
         }
 
-        var restoreCoordinatorSlotsForTesting: [WindowRestoreCoordinator.Slot] {
-            restoreCoordinator.slots
-        }
-
         var isSessionWritesSuppressedForTesting: Bool {
             suppressSessionWritesForRun
         }

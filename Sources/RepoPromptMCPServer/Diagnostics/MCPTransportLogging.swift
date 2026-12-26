@@ -41,13 +41,3 @@ package func mcpConnectionLog(_ message: @autoclosure () -> String) {
         }
     #endif
 }
-
-/// Logs MCP routing debug messages when enabled.
-@inline(__always)
-package func mcpRoutingDebugLog(_ message: @autoclosure () -> String) {
-    #if DEBUG
-        if MCPDebugLogging.enabled, MCPDebugLogging.routing {
-            print("[MCPRouting] \(message())")
-        }
-    #endif
-}

@@ -117,24 +117,6 @@ protocol WorkspaceCatalogService: AnyObject {
 }
 
 @MainActor
-protocol WorkspaceActivationService: AnyObject {
-    func activate(workspaceID: UUID) async -> Result<RemoteWorkspaceActivationResult, RemoteWorkspaceActivationError>
-}
-
-struct RemoteWorkspaceActivationResult: Equatable {
-    let workspaceID: UUID
-    let composeTabID: UUID?
-    let windowID: Int?
-    let reusedExistingWindow: Bool
-}
-
-enum RemoteWorkspaceActivationError: Error, Equatable {
-    case invalidWorkspaceID
-    case workspaceNotFound
-    case activationBlocked(String)
-}
-
-@MainActor
 protocol SessionQueryService: AnyObject {
     func remoteSessions() async -> [RemoteSessionRecord]
     func bootstrapRemoteSessions() async -> [RemoteSessionRecord]
@@ -155,11 +137,6 @@ extension SessionQueryService {
 @MainActor
 protocol WorkflowCatalogService: AnyObject {
     func remoteCatalog() async -> RemoteCatalogRecord
-}
-
-@MainActor
-protocol RemoteStateProjectionService: AnyObject {
-    func snapshot() async -> RemoteSnapshot
 }
 
 /// The only production-facing composition point needed by the gateway. It
@@ -517,36 +494,6 @@ final class WorkspaceManagerRemoteCatalogService: WorkspaceCatalogService {
             }
         }
         return Array(records.values)
-    }
-}
-
-@MainActor
-final class WorkspaceManagerRemoteActivationService: WorkspaceActivationService {
-    private weak var manager: WorkspaceManagerViewModel?
-
-    init(manager: WorkspaceManagerViewModel) {
-        self.manager = manager
-    }
-
-    func activate(workspaceID: UUID) async -> Result<RemoteWorkspaceActivationResult, RemoteWorkspaceActivationError> {
-        guard let manager, let workspace = manager.workspace(withID: workspaceID) else {
-            return .failure(.workspaceNotFound)
-        }
-
-        let existingWindow = WindowStatesManager.shared.findWindowState(showing: workspaceID)
-        let result = await manager.switchWorkspace(to: workspace, saveState: true, reason: "remote")
-        guard result.didSwitch || manager.activeWorkspaceID == workspaceID else {
-            return .failure(.activationBlocked(result.message ?? "Workspace activation was blocked."))
-        }
-
-        return .success(
-            RemoteWorkspaceActivationResult(
-                workspaceID: workspaceID,
-                composeTabID: workspace.activeComposeTabID ?? workspace.composeTabs.first?.id,
-                windowID: existingWindow?.windowID,
-                reusedExistingWindow: existingWindow != nil
-            )
-        )
     }
 }
 
@@ -1168,34 +1115,6 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
                 unavailableReason: isMutable ? nil : "Tool controls are locked during an active Codex run."
             )
         }
-    }
-}
-
-@MainActor
-final class AppRemoteStateProjectionService: RemoteStateProjectionService {
-    private let builder: RemoteSnapshotBuilder
-    private let desktop: RemoteDesktopSummary
-    private let connection: RemoteConnectionSummary
-    private let authorization: RemoteAuthorizationState
-
-    init(
-        builder: RemoteSnapshotBuilder,
-        desktop: RemoteDesktopSummary,
-        connection: RemoteConnectionSummary = .init(state: .connected),
-        authorization: RemoteAuthorizationState = .init()
-    ) {
-        self.builder = builder
-        self.desktop = desktop
-        self.connection = connection
-        self.authorization = authorization
-    }
-
-    func snapshot() async -> RemoteSnapshot {
-        await builder.build(
-            desktop: desktop,
-            connection: connection,
-            authorization: authorization
-        )
     }
 }
 

@@ -14,10 +14,6 @@ enum AttachmentTileGeometry {
         }
     }
 
-    var showsLabels: Bool {
-        self == .strip
-    }
-
     var faceCornerRadius: CGFloat {
         8
     }

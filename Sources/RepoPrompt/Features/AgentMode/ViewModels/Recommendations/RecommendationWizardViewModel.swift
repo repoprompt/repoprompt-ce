@@ -147,13 +147,6 @@ final class RecommendationWizardViewModel {
 
     // MARK: - Computed Properties
 
-    /// Whether to show a badge on the toolbar button.
-    var shouldShowBadge: Bool {
-        guard let wsID = workspaceManager?.activeWorkspaceID else { return false }
-        guard hasActiveRecommendations else { return false }
-        return !engine.hasCompletedRecently(workspaceID: wsID)
-    }
-
     /// Current step in the wizard.
     var currentStep: RecommendationWizardStep? {
         guard currentStepIndex >= 0, currentStepIndex < steps.count else { return nil }
@@ -206,11 +199,6 @@ final class RecommendationWizardViewModel {
     /// Whether we can go to the previous step.
     var canGoBack: Bool {
         currentStepIndex > 0
-    }
-
-    /// Whether we're on the last step.
-    var isLastStep: Bool {
-        currentStepIndex == steps.count - 1
     }
 
     /// True when the applied recommendations are limited to a provider subset.

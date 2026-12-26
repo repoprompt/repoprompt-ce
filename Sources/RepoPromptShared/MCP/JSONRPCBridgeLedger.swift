@@ -500,13 +500,6 @@ public struct JSONRPCBridgeLedgerSnapshot: Equatable, Sendable {
     public let hasForwardedProtocolFrame: Bool
     public let terminalReason: String?
 
-    public var canReconnect: Bool {
-        unreplayableActiveRequestCount == 0
-            && responseInDeliveryCount == 0
-            && pendingTransactionCount == 0
-            && terminalReason == nil
-    }
-
     public func canFinishSocketDrain(partialByteCount: Int) -> Bool {
         terminalReason == nil
             && activeRequestCount == 0

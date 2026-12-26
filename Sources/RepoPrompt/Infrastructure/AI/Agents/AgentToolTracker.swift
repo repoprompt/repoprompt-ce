@@ -515,10 +515,6 @@ final class AgentToolTrackingController {
         registrationTask = nil
     }
 
-    var eventDeliveriesAreDrained: Bool {
-        eventDeliveryMailbox.isIdle
-    }
-
     func waitForPendingEventDeliveries() async {
         await eventDeliveryMailbox.waitUntilIdle()
     }

@@ -679,18 +679,6 @@ extension WorkspaceCodemapBindingEngine {
         let casFastPath: Bool
     }
 
-    struct PublishedArtifactLookupContext {
-        let rootEpoch: WorkspaceCodemapRootEpoch
-        let sessionID: UUID
-        let sessionGeneration: UInt64
-        let invalidationGeneration: UInt64
-        let pipelineSessionID: UUID
-        let pipelineIdentity: CodeMapPipelineIdentity
-        let repositoryRelativePath: String
-        let pathGeneration: UInt64
-        let record: CodeMapRootManifestRecord
-    }
-
     enum CleanArtifactFastPathResult {
         case ready(ResolvedArtifact)
         case miss(CodeMapArtifactCoordinatorMiss)

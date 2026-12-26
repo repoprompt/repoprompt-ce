@@ -21,13 +21,6 @@ package protocol FolderRecord: Sendable {
     var rootPath: String { get }
 }
 
-/// Read-only view of the file hierarchy index
-protocol FileHierarchyReadable {
-    var filesByFullPath: [String: FileRecord] { get }
-    var foldersByFullPath: [String: FolderRecord] { get }
-    var rootFolders: [FolderRecord] { get }
-}
-
 // MARK: - Frozen value types (copy-only, thread-safe)
 
 // These structs copy only primitive string fields from the view models.

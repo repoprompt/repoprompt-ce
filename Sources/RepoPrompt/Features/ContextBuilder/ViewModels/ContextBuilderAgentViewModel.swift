@@ -946,14 +946,6 @@ final class ContextBuilderAgentViewModel {
         codexModelsSubscriptionTask = nil
     }
 
-    #if DEBUG
-
-        var test_hasCodexModelsSubscriptionTask: Bool {
-            codexModelsSubscriptionTask != nil
-        }
-
-    #endif
-
     func updateOpenCodeModelPolling() {
         if selectedAgent == .openCode {
             startOpenCodeModelsSubscriptionIfNeeded()

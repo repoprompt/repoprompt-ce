@@ -15,40 +15,6 @@ private func togglePillContent(isOn: Bool, cornerRadius: CGFloat, @ViewBuilder c
 
 // MARK: - Auto Edit Pill
 
-struct AgentAutoEditPill: View {
-    let isOn: Bool
-    let onToggle: () -> Void
-
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
-
-    private var tooltipText: String {
-        if isOn {
-            return "Auto Edit is on: apply_edits writes files immediately after the agent proposes them."
-        }
-        return "Auto Edit is off: apply_edits requires approval. If sandbox permissions still allow file edits, those changes bypass RepoPrompt review."
-    }
-
-    var body: some View {
-        let cornerRadius = AgentPillMetrics.cornerRadius()
-        let dotSize = fontPreset.scaledMetric(CGFloat(7))
-        Button(action: onToggle) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(isOn ? Color.green : Color.secondary.opacity(0.35))
-                    .frame(width: dotSize, height: dotSize)
-                Text("Auto Edit")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                    .foregroundStyle(isOn ? Color.green : .secondary)
-            }
-            .padding(.horizontal, AgentPillMetrics.horizontalPadding())
-            .frame(height: AgentPillMetrics.height())
-            .agentPillSurface(cornerRadius: cornerRadius, strokeColor: isOn ? Color.green.opacity(0.35) : Color.secondary.opacity(0.15), lineWidth: isOn ? 0.8 : 0.5)
-        }
-        .buttonStyle(.plain)
-        .hoverTooltip(tooltipText, .top)
-    }
-}
-
 // MARK: - Interview Pill
 
 struct AgentInterviewPill: View {

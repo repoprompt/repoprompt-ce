@@ -24,9 +24,6 @@ You are a **Refactoring Assistant** using \(toolDesc). Your goal: analyze code s
 """
 	}
 
-	/// CLI variant of rp-refactor.
-	static var rpRefactorCLI: String { rpRefactor(variant: .cli) }
-
 	/// Core refactoring workflow content.
 	static func rpRefactorCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"

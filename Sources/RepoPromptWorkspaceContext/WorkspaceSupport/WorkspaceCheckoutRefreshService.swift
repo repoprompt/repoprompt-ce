@@ -17,10 +17,6 @@ package struct WorkspaceCheckoutRefreshResult: Equatable {
     package let searchIndexRefreshBehavior: WorkspaceCheckoutSearchIndexRefreshBehavior
     package let pathLookupGeneration: UInt64?
 
-    package var didRefreshLoadedRoot: Bool {
-        !refreshedRootIDs.isEmpty
-    }
-
     package init(
         requestedRootPath: String,
         refreshedRootIDs: [UUID],

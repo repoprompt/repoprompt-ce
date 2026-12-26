@@ -5,10 +5,6 @@ import RepoPromptFoundation
 /// Preserve the measured pre-extraction NSError bridge. These are Swift case ordinals,
 /// not the independent HTTP status carried by each case; userInfo remains empty.
 extension CustomOpenAIProviderError: CustomNSError {
-    package static var errorDomain: String {
-        "RepoPromptApp.CustomOpenAIProviderError"
-    }
-
     package var errorCode: Int {
         switch self {
         case .invalidToken: 0
@@ -21,10 +17,6 @@ extension CustomOpenAIProviderError: CustomNSError {
         case .serviceUnavailable: 7
         case .requestTooLarge: 8
         }
-    }
-
-    package var errorUserInfo: [String: Any] {
-        [:]
     }
 }
 

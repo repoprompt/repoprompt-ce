@@ -192,48 +192,6 @@ package actor GitDiffDataMaintenance {
         writeRetentionIndex(entries, workspaceDirectory: workspaceDirectory)
     }
 
-    /// Delete all snapshots associated with a specific tab.
-    /// Called when a compose tab is closed.
-    @discardableResult
-    package func deleteSnapshotsForTab(workspaceDirectory: URL, tabID: UUID) async -> Int {
-        var deletedCount = 0
-
-        // Collect all entries across all repos
-        let repoKeys = store.listRepoKeys(workspaceDirectory: workspaceDirectory)
-        var affectedRepos: Set<String> = []
-
-        for repoKey in repoKeys {
-            guard let entries = try? store.listSnapshotEntries(workspaceDirectory: workspaceDirectory, repoKey: repoKey) else {
-                continue
-            }
-
-            for entry in entries {
-                // Check if this snapshot belongs to the closing tab
-                if entry.manifest.tabID == tabID {
-                    if (try? store.deleteSnapshot(workspaceDirectory: workspaceDirectory, repoKey: repoKey, snapshotID: entry.snapshotID)) == true {
-                        deletedCount += 1
-                        affectedRepos.insert(repoKey)
-                    }
-                }
-            }
-        }
-
-        // Update CURRENT pointers for affected repos
-        for repoKey in affectedRepos {
-            try? store.updateCurrentToNewest(workspaceDirectory: workspaceDirectory, repoKey: repoKey)
-        }
-
-        // Clean up empty directories
-        cleanupEmptyDirectories(workspaceDirectory: workspaceDirectory, affectedRepos: affectedRepos)
-
-        if deletedCount > 0 {
-            invalidateRetentionIndex(workspaceDirectory: workspaceDirectory)
-            gitDiffDataMaintenanceDebugLog("Deleted \(deletedCount) snapshot(s) for closed tab \(tabID.uuidString.prefix(8))")
-        }
-
-        return deletedCount
-    }
-
     /// Delete all snapshots associated with multiple tabs in a single scan.
     /// More efficient than calling deleteSnapshotsForTab multiple times.
     @discardableResult

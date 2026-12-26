@@ -27,17 +27,3 @@ extension AIMessage {
         return model.defaultTemperature
     }
 }
-
-struct OverallSummary: Codable {
-    let overall_summary: String
-}
-
-struct AIResponse: Identifiable, Equatable {
-    let id = UUID()
-    let fileName: String
-    let relativePath: String
-    var fileContent: [String]
-    var changes: [FileChange]
-    var appliedChanges: Set<UUID> = []
-    var rejectedChanges: Set<UUID> = []
-}

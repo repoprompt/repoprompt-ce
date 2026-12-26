@@ -23,20 +23,6 @@ package class ChangeManager {
         // adjustChangePositions()
     }
 
-    private func adjustChangePositions() {
-        let optimalLines = OptimalLineFinderUtility.findOptimalLinesInParallel(for: changes, in: fileContent)
-        for i in 0 ..< changes.count {
-            if let optimalLine = optimalLines[changes[i].id] {
-                changes[i] = FileChange(
-                    id: changes[i].id,
-                    startLine: optimalLine,
-                    description: changes[i].description,
-                    diffChunk: changes[i].diffChunk
-                )
-            }
-        }
-    }
-
     package func applyChange(_ change: FileChange) -> (updatedContent: [String], appliedChangeIds: Set<UUID>, error: Error?) {
         guard let index = changes.firstIndex(where: { $0.id == change.id }) else {
             return (fileContent, Set(), DiffApplicationError.invalidChange)
@@ -137,11 +123,6 @@ package class ChangeManager {
     package func currentContentLines() -> [String] {
         fileContent
     }
-}
-
-package enum ChangeApplicationError: Error {
-    case invalidChange
-    case changeNotApplied
 }
 
 package class ChangeGroup {

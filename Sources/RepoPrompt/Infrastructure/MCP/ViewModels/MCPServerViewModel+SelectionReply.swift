@@ -14,18 +14,6 @@ extension MCPServerViewModel {
         let selectionRevision: UInt64
     }
 
-    enum StabilizedSelectionReadSnapshotError: LocalizedError, Equatable {
-        case canonicalTabUnavailable(workspaceID: UUID?, tabID: UUID)
-
-        var errorDescription: String? {
-            switch self {
-            case let .canonicalTabUnavailable(workspaceID, tabID):
-                let workspace = workspaceID?.uuidString ?? "unknown"
-                return "Canonical selection is unavailable for workspace \(workspace), tab \(tabID.uuidString). Rebind the tab context and retry."
-            }
-        }
-    }
-
     @MainActor
     private func canonicalSelectionReadSnapshot(
         for context: MCPTabContextSnapshot

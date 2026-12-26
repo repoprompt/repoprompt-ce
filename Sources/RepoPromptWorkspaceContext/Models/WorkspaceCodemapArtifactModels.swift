@@ -502,30 +502,6 @@ struct WorkspaceCodemapArtifactRenderedCodemap: Equatable {
     let tokenCount: Int
 }
 
-struct WorkspaceCodemapArtifactPresentation: Equatable {
-    let identity: WorkspaceCodemapArtifactBindingIdentity
-    let displayPath: String
-    let completion: WorkspaceCodemapArtifactCompletion
-
-    func renderedCodemap() -> WorkspaceCodemapArtifactRenderedCodemap? {
-        guard completion.token.identity == identity,
-              completion.sourceProof == completion.token.sourceExpectation,
-              completion.language.codeMapPipelineLanguageID == completion.artifactKey.pipelineIdentity.languageID,
-              completion.rawSHA256 == completion.artifactKey.rawSHA256,
-              case let .ready(artifact) = completion.outcome
-        else { return nil }
-
-        let text = CodeMapAPIContentFormatter.pathAndImportsBlock(
-            displayPath: displayPath,
-            imports: artifact.imports
-        ) + artifact.apiDescription
-        return WorkspaceCodemapArtifactRenderedCodemap(
-            text: text,
-            tokenCount: TokenCalculationService.estimateTokens(for: text)
-        )
-    }
-}
-
 private extension LanguageType {
     var codeMapPipelineLanguageID: CodeMapPipelineLanguageID {
         switch self {

@@ -138,9 +138,6 @@ extension ChatPreset {
         private static let planUUID = UUID(uuidString: "A2222222-2222-2222-2222-222222222222")!
         static let reviewUUID = UUID(uuidString: "A4444444-4444-4444-4444-444444444444")!
         private static let reviewPromptId = UUID(uuidString: "D7F1B2E4-3C5A-6B8D-CF8E-1F5D0E2A4C6B")!
-        private static let mcpAgentUUID = UUID(uuidString: "A5555555-5555-5555-5555-555555555555")!
-        private static let mcpPairUUID = UUID(uuidString: "A6666666-6666-6666-6666-666666666666")!
-        private static let mcpPlanUUID = UUID(uuidString: "A7777777-7777-7777-7777-777777777777")!
 
         /// Manual preset - Full UI control
         static let manual = ChatPreset(

@@ -247,16 +247,6 @@ func parseJSONObject(_ jsonString: String?) -> [String: Any]? {
     return dict
 }
 
-func compactSingleLine(_ text: String, maxLength: Int) -> String {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let singleLine = trimmed.replacingOccurrences(of: "\n", with: " ")
-    if singleLine.count <= maxLength {
-        return singleLine
-    }
-    let endIndex = singleLine.index(singleLine.startIndex, offsetBy: maxLength)
-    return String(singleLine[..<endIndex]) + "..."
-}
-
 enum AgentAssistantLineDerivation {
     struct PreviewSummary: Equatable {
         let lineCount: Int
@@ -438,24 +428,6 @@ struct AskUserQuestionResultView: View {
 // MARK: - Shared Components
 
 // CollapsibleUserMessage is now in Common/CollapsibleUserMessage.swift
-
-struct AgentTranscriptCodePreview: View {
-    let content: String
-    let language: String?
-    let previewLineCount: Int
-    var allowInteraction = true
-    @AgentTranscriptDisclosure("CodePreview") private var isExpanded = false
-
-    var body: some View {
-        CollapsibleCodeBlock(
-            content: content,
-            language: language,
-            previewLineCount: previewLineCount,
-            allowInteraction: allowInteraction,
-            expansion: $isExpanded
-        )
-    }
-}
 
 // MARK: - Tagged Files Badge
 

@@ -13,67 +13,6 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceFilesViewModel {
-    private func resolveExactExistingFileForToolEdit(atPath path: String) -> FileViewModel? {
-        let normalized = normalizeUserInputPath(path).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return nil }
-        let standardized = (normalized as NSString).standardizingPath
-
-        if let issue = exactPathResolutionIssue(for: standardized, kind: .file) {
-            switch issue {
-            case .ambiguousAlias, .ambiguousRootMatch:
-                return nil
-            default:
-                break
-            }
-        }
-
-        if standardized.hasPrefix("/") {
-            if let exact = fileHierarchyIndex.filesByFullPath[standardized] {
-                return exact
-            }
-            if let aliasResolution = resolveLeadingSlashRootAlias(from: standardized, requireRemainder: false) {
-                switch aliasResolution {
-                case let .prefixed(root, _, remainder):
-                    let abs = ((root.standardizedFullPath as NSString).appendingPathComponent(remainder) as NSString).standardizingPath
-                    return fileHierarchyIndex.filesByFullPath[abs]
-                case .bareRoot, .ambiguous, .notAliasPrefixed:
-                    return nil
-                }
-            }
-            return nil
-        }
-
-        switch resolveVisibleRootAlias(standardized, requireRemainder: true, disambiguateRealSubpath: false) {
-        case let .prefixed(root, _, remainder):
-            let abs = ((root.standardizedFullPath as NSString).appendingPathComponent(remainder) as NSString).standardizingPath
-            if let exact = fileHierarchyIndex.filesByFullPath[abs] {
-                return exact
-            }
-            let literalMatches = literalRelativeFileMatches(for: standardized)
-            return literalMatches.count == 1 ? literalMatches.first : nil
-        case .ambiguous:
-            return nil
-        case .notAliasPrefixed, .bareRoot:
-            break
-        }
-
-        let literalMatches = literalRelativeFileMatches(for: standardized)
-        return literalMatches.count == 1 ? literalMatches.first : nil
-    }
-
-    @MainActor
-    func fileExistsStrictly(atPath path: String) async -> Bool {
-        await resolveExistingFileForToolEdit(atPath: path) != nil
-    }
-
-    @MainActor
-    func resolveExistingFileForToolEdit(atPath path: String) async -> FileViewModel? {
-        if let exact = resolveExactExistingFileForToolEdit(atPath: path) {
-            return exact
-        }
-        return await materializeFileForUserInput(path, profile: .moveSourceExact)
-    }
-
     /// Finds a file view-model for the given path.
     ///
     /// This method now uses the bulk findFiles implementation for consistency.
@@ -266,47 +205,10 @@ extension WorkspaceFilesViewModel {
 
     // MARK: - Root Alias Resolution
 
-    enum RootAliasResolutionError: LocalizedError {
-        case issue(PathResolutionIssue)
-
-        var errorDescription: String? {
-            switch self {
-            case let .issue(issue):
-                PathResolutionIssueRenderer.message(for: issue)
-            }
-        }
-    }
-
-    enum VisibleAliasResolution {
-        case notAliasPrefixed
-        case resolved(String)
-        case ambiguous(alias: String, matchingRoots: [String])
-    }
-
-    struct VisibleRootSnapshot: Hashable {
-        let id: UUID
-        let name: String
-        let fullPath: String
-        let standardizedFullPath: String
-    }
-
-    struct FolderInputResolution {
-        let files: [FileViewModel]
-        let handled: Bool
-        let displayPath: String?
-        let issue: PathResolutionIssue?
-    }
-
     struct ExplicitSystemPathResolution {
         let root: FolderViewModel
         let standardizedAbsolutePath: String
         let standardizedRelativePath: String
-    }
-
-    enum RootAliasPrefixCheck {
-        case notPrefixed
-        case uniqueRoot(root: VisibleRootSnapshot, alias: String)
-        case ambiguous(alias: String, matchingRoots: [String])
     }
 
     func visibleWorkspaceRoots() -> [WorkspaceRootRef] {
@@ -731,15 +633,6 @@ extension WorkspaceFilesViewModel {
     // MARK: - Δ‑set coalescing  (file & folder events)
 
     #if DEBUG
-        struct RootReferenceCleanupMetrics: Equatable {
-            let totalFolderKeys: Int
-            let matchedFolderKeys: Int
-            let cleanupCandidateFolderKeys: Int
-            let totalFileKeys: Int
-            let matchedFileKeys: Int
-            let cleanupCandidateFileKeys: Int
-            let usedFallbackGlobalScan: Bool
-        }
 
         struct AppliedIndexProjectionIndexSnapshot: Equatable {
             let filePathsByID: [UUID: String]
@@ -787,20 +680,6 @@ extension WorkspaceFilesViewModel {
                 }
             }
             rebuildFileHierarchyIndex(for: folder)
-        }
-
-        @MainActor
-        func receiveWatcherFileSystemDeltasForTesting(
-            _ deltas: [FileSystemDelta],
-            forRootFolder folder: FolderViewModel,
-            capturedGeneration: UInt64
-        ) async {
-            let ingress = await deferredReplay.ingestLiveDeltas(
-                deltas,
-                forRootKey: folder.standardizedFullPath,
-                rootGeneration: capturedGeneration
-            )
-            await handleDeferredReplayIngressResult(ingress)
         }
 
         /// Attach the selection callback and toggle a file into `selectedFiles`

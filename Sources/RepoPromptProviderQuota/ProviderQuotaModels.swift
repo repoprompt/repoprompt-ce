@@ -140,13 +140,6 @@ package enum ProviderQuotaSource: Equatable {
     case claudeCLIUsage
     case providerRead(ProviderUsageProviderID)
     case providerPush(ProviderUsageProviderID)
-
-    package var isPushUpdate: Bool {
-        switch self {
-        case .codexAppServerNotification, .claudeSDKEvent, .providerPush: true
-        case .codexAppServerRead, .claudeOAuthRead, .claudeCLIUsage, .providerRead: false
-        }
-    }
 }
 
 /// Opaque, provider-assigned bucket identity. Never parsed and never ordered by RPCE.

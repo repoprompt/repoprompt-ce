@@ -200,23 +200,6 @@ enum WorkspaceCodemapLiveCompletionDisposition: Sendable {
     case rejected(WorkspaceCodemapLiveCompletionRejection)
 }
 
-enum WorkspaceCodemapLiveUnavailableRejection: Equatable, Sendable {
-    case rootNotRegistered
-    case rootAuthorityInvalid
-    case pendingRequestMissing
-    case staleTicket
-    case catalogGenerationMismatch
-    case rootAuthorityMismatch
-    case contributionGenerationMismatch
-    case invalidReason
-}
-
-enum WorkspaceCodemapLiveUnavailableDisposition: Equatable, Sendable {
-    case accepted
-    case exactDuplicate
-    case rejected(WorkspaceCodemapLiveUnavailableRejection)
-}
-
 struct WorkspaceCodemapLiveManifestAdoptionTicket: Hashable, Sendable {
     let operationID: UUID
     let rootEpoch: WorkspaceCodemapRootEpoch
