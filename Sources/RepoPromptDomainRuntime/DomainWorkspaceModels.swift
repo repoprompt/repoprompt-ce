@@ -97,40 +97,358 @@ package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Senda
     }
 }
 
-/// The admission pass validates the entire immutable document with the same parser
-/// used for payloads. Keep only the original bytes until a context is requested.
-fileprivate final class LazyWorkspaceContextsIndex: @unchecked Sendable {
-    private enum State {
-        case unparsed(Data)
-        case parsed([UUID: (bytes: Data, digest: String)])
+#if DEBUG
+    package struct DomainContextCacheStatsForTesting: Equatable, Sendable {
+        package let payloadEntries: Int
+        package let payloadBytes: Int
+        package let payloadHits: Int
+        package let payloadMisses: Int
+        package let payloadExtractions: Int
+        package let digestTableEntries: Int
+        package let digestTableEstimatedBytes: Int
+        package let digestTableHits: Int
+        package let digestTableMisses: Int
+        package let digestTableExtractions: Int
     }
 
-    private let lock: OSAllocatedUnfairLock<State>
+    package struct DomainContextCacheLimitsForTesting: Equatable, Sendable {
+        package let maxPayloadEntries: Int
+        package let maxPayloadBytes: Int
+        package let maxDigestTableEntries: Int
+        package let maxDigestTableEstimatedBytes: Int
+
+        package init(
+            maxPayloadEntries: Int,
+            maxPayloadBytes: Int,
+            maxDigestTableEntries: Int,
+            maxDigestTableEstimatedBytes: Int
+        ) {
+            self.maxPayloadEntries = maxPayloadEntries
+            self.maxPayloadBytes = maxPayloadBytes
+            self.maxDigestTableEntries = maxDigestTableEntries
+            self.maxDigestTableEstimatedBytes = maxDigestTableEstimatedBytes
+        }
+    }
+
+    package enum DomainContextCacheDiagnosticsForTesting {
+        package static func reset() {
+            DomainWorkspaceContextCache.shared.resetForTesting()
+        }
+
+        package static func stats() -> DomainContextCacheStatsForTesting {
+            DomainWorkspaceContextCache.shared.statsForTesting()
+        }
+
+        package static func limits() -> DomainContextCacheLimitsForTesting {
+            DomainWorkspaceContextCache.shared.limitsForTesting()
+        }
+
+        package static func setLimits(_ limits: DomainContextCacheLimitsForTesting) {
+            DomainWorkspaceContextCache.shared.setLimitsForTesting(limits)
+        }
+    }
+#endif
+
+/// Process-wide bounded caches separating single-context canonical JSON payloads
+/// from digest-only `[UUID: String]` tables. Evicting an entry is always lossless
+/// because each `LazyWorkspaceContextsIndex` retains the document's shared `Data`
+/// buffer and re-extracts identically on demand.
+private final class DomainWorkspaceContextCache: Sendable {
+    static let shared = DomainWorkspaceContextCache()
+
+    struct PayloadKey: Hashable {
+        let workspaceDigest: String
+        let workspaceByteCount: Int
+        let contextID: UUID
+    }
+
+    struct DigestTableKey: Hashable {
+        let workspaceDigest: String
+        let workspaceByteCount: Int
+    }
+
+    private struct PayloadEntry {
+        let bytes: Data
+        let digest: String
+    }
+
+    private struct DigestTableEntry {
+        let digests: [UUID: String]
+        let estimatedBytes: Int
+    }
+
+    private struct State {
+        var payloads: [PayloadKey: PayloadEntry] = [:]
+        var payloadOrder: [PayloadKey] = []
+        var totalPayloadBytes = 0
+        var maxPayloadEntries = 32
+        var maxPayloadBytes = 4 * 1024 * 1024
+
+        var digestTables: [DigestTableKey: DigestTableEntry] = [:]
+        var digestTableOrder: [DigestTableKey] = []
+        var totalDigestTableEstimatedBytes = 0
+        var maxDigestTableEntries = 8
+        var maxDigestTableEstimatedBytes = 4 * 1024 * 1024
+
+        #if DEBUG
+            var payloadHits = 0
+            var payloadMisses = 0
+            var payloadExtractions = 0
+            var digestTableHits = 0
+            var digestTableMisses = 0
+            var digestTableExtractions = 0
+        #endif
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    private init() {}
+
+    func payload(for key: PayloadKey) -> (bytes: Data, digest: String)? {
+        lock.withLock { state in
+            guard let entry = state.payloads[key] else {
+                #if DEBUG
+                    state.payloadMisses += 1
+                #endif
+                return nil
+            }
+            #if DEBUG
+                state.payloadHits += 1
+            #endif
+            state.payloadOrder.removeAll { $0 == key }
+            state.payloadOrder.append(key)
+            return (entry.bytes, entry.digest)
+        }
+    }
+
+    func cachedPayloadDigest(for key: PayloadKey) -> String? {
+        lock.withLock { state in
+            guard let entry = state.payloads[key] else { return nil }
+            state.payloadOrder.removeAll { $0 == key }
+            state.payloadOrder.append(key)
+            return entry.digest
+        }
+    }
+
+    func storePayload(_ payload: (bytes: Data, digest: String), for key: PayloadKey) {
+        lock.withLock { state in
+            #if DEBUG
+                state.payloadExtractions += 1
+            #endif
+            guard state.maxPayloadEntries > 0, payload.bytes.count <= state.maxPayloadBytes else {
+                return
+            }
+            if let existing = state.payloads.removeValue(forKey: key) {
+                state.totalPayloadBytes -= existing.bytes.count
+                state.payloadOrder.removeAll { $0 == key }
+            }
+            state.payloads[key] = PayloadEntry(bytes: payload.bytes, digest: payload.digest)
+            state.payloadOrder.append(key)
+            state.totalPayloadBytes += payload.bytes.count
+            evictPayloadsLocked(&state)
+        }
+    }
+
+    func digestTable(for key: DigestTableKey) -> [UUID: String]? {
+        lock.withLock { state in
+            guard let entry = state.digestTables[key] else {
+                #if DEBUG
+                    state.digestTableMisses += 1
+                #endif
+                return nil
+            }
+            #if DEBUG
+                state.digestTableHits += 1
+            #endif
+            state.digestTableOrder.removeAll { $0 == key }
+            state.digestTableOrder.append(key)
+            return entry.digests
+        }
+    }
+
+    func storeDigestTable(_ digests: [UUID: String], for key: DigestTableKey) {
+        let estimatedBytes = max(64, digests.count * 128)
+        lock.withLock { state in
+            #if DEBUG
+                state.digestTableExtractions += 1
+            #endif
+            guard state.maxDigestTableEntries > 0,
+                  estimatedBytes <= state.maxDigestTableEstimatedBytes
+            else {
+                return
+            }
+            if let existing = state.digestTables.removeValue(forKey: key) {
+                state.totalDigestTableEstimatedBytes -= existing.estimatedBytes
+                state.digestTableOrder.removeAll { $0 == key }
+            }
+            state.digestTables[key] = DigestTableEntry(digests: digests, estimatedBytes: estimatedBytes)
+            state.digestTableOrder.append(key)
+            state.totalDigestTableEstimatedBytes += estimatedBytes
+            evictDigestTablesLocked(&state)
+        }
+    }
+
+    private func evictPayloadsLocked(_ state: inout State) {
+        while state.payloads.count > state.maxPayloadEntries
+            || state.totalPayloadBytes > state.maxPayloadBytes,
+            let oldest = state.payloadOrder.first
+        {
+            state.payloadOrder.removeFirst()
+            if let removed = state.payloads.removeValue(forKey: oldest) {
+                state.totalPayloadBytes -= removed.bytes.count
+            }
+        }
+    }
+
+    private func evictDigestTablesLocked(_ state: inout State) {
+        while state.digestTables.count > state.maxDigestTableEntries
+            || state.totalDigestTableEstimatedBytes > state.maxDigestTableEstimatedBytes,
+            let oldest = state.digestTableOrder.first
+        {
+            state.digestTableOrder.removeFirst()
+            if let removed = state.digestTables.removeValue(forKey: oldest) {
+                state.totalDigestTableEstimatedBytes -= removed.estimatedBytes
+            }
+        }
+    }
+
+    #if DEBUG
+        func resetForTesting() {
+            lock.withLock { state in
+                state.payloads.removeAll()
+                state.payloadOrder.removeAll()
+                state.totalPayloadBytes = 0
+                state.digestTables.removeAll()
+                state.digestTableOrder.removeAll()
+                state.totalDigestTableEstimatedBytes = 0
+                state.payloadHits = 0
+                state.payloadMisses = 0
+                state.payloadExtractions = 0
+                state.digestTableHits = 0
+                state.digestTableMisses = 0
+                state.digestTableExtractions = 0
+            }
+        }
+
+        func statsForTesting() -> DomainContextCacheStatsForTesting {
+            lock.withLock { state in
+                DomainContextCacheStatsForTesting(
+                    payloadEntries: state.payloads.count,
+                    payloadBytes: state.totalPayloadBytes,
+                    payloadHits: state.payloadHits,
+                    payloadMisses: state.payloadMisses,
+                    payloadExtractions: state.payloadExtractions,
+                    digestTableEntries: state.digestTables.count,
+                    digestTableEstimatedBytes: state.totalDigestTableEstimatedBytes,
+                    digestTableHits: state.digestTableHits,
+                    digestTableMisses: state.digestTableMisses,
+                    digestTableExtractions: state.digestTableExtractions
+                )
+            }
+        }
+
+        func limitsForTesting() -> DomainContextCacheLimitsForTesting {
+            lock.withLock { state in
+                DomainContextCacheLimitsForTesting(
+                    maxPayloadEntries: state.maxPayloadEntries,
+                    maxPayloadBytes: state.maxPayloadBytes,
+                    maxDigestTableEntries: state.maxDigestTableEntries,
+                    maxDigestTableEstimatedBytes: state.maxDigestTableEstimatedBytes
+                )
+            }
+        }
+
+        func setLimitsForTesting(_ limits: DomainContextCacheLimitsForTesting) {
+            lock.withLock { state in
+                state.maxPayloadEntries = limits.maxPayloadEntries
+                state.maxPayloadBytes = limits.maxPayloadBytes
+                state.maxDigestTableEntries = limits.maxDigestTableEntries
+                state.maxDigestTableEstimatedBytes = limits.maxDigestTableEstimatedBytes
+                evictPayloadsLocked(&state)
+                evictDigestTablesLocked(&state)
+            }
+        }
+    #endif
+}
+
+/// The admission pass validates the entire immutable document with the same parser
+/// used for payloads. Keep only the shared document bytes on each instance and
+/// extract individual payloads or digest-only tables on demand through bounded
+/// process-wide caches.
+private final class LazyWorkspaceContextsIndex: Sendable {
+    private let workspaceBytes: Data
+    private let extractLock = NSLock()
 
     let workspaceDigest: String
 
     init(workspaceBytes: Data, workspaceDigest: String) {
+        self.workspaceBytes = workspaceBytes
         self.workspaceDigest = workspaceDigest
-        lock = OSAllocatedUnfairLock(initialState: .unparsed(workspaceBytes))
+    }
+
+    func hasEqualWorkspaceIdentity(to other: LazyWorkspaceContextsIndex) -> Bool {
+        if self === other { return true }
+        return workspaceDigest == other.workspaceDigest && workspaceBytes.count == other.workspaceBytes.count
     }
 
     func payload(for contextID: UUID) throws -> (bytes: Data, digest: String) {
-        let table: [UUID: (bytes: Data, digest: String)]
-        switch lock.withLock({ $0 }) {
-        case let .parsed(existing):
-            table = existing
-        case let .unparsed(workspaceBytes):
-            let extracted = try DomainWorkspaceDocumentDecoder.extractAllContextPayloads(from: workspaceBytes)
-            table = lock.withLock { state in
-                if case let .parsed(existing) = state { return existing }
-                state = .parsed(extracted)
-                return extracted
-            }
+        let key = DomainWorkspaceContextCache.PayloadKey(
+            workspaceDigest: workspaceDigest,
+            workspaceByteCount: workspaceBytes.count,
+            contextID: contextID
+        )
+        if let cached = DomainWorkspaceContextCache.shared.payload(for: key) {
+            return cached
         }
-        guard let payload = table[contextID] else {
+        extractLock.lock()
+        defer { extractLock.unlock() }
+        if let cached = DomainWorkspaceContextCache.shared.payload(for: key) {
+            return cached
+        }
+        let extracted = try DomainWorkspaceDocumentDecoder.extractContextPayload(
+            from: workspaceBytes,
+            contextID: contextID
+        )
+        DomainWorkspaceContextCache.shared.storePayload(extracted, for: key)
+        return extracted
+    }
+
+    func digest(for contextID: UUID) throws -> String {
+        let payloadKey = DomainWorkspaceContextCache.PayloadKey(
+            workspaceDigest: workspaceDigest,
+            workspaceByteCount: workspaceBytes.count,
+            contextID: contextID
+        )
+        if let cachedDigest = DomainWorkspaceContextCache.shared.cachedPayloadDigest(for: payloadKey) {
+            return cachedDigest
+        }
+        let digests = try allDigests()
+        guard let digest = digests[contextID] else {
             throw DomainWorkspaceDocumentError.invalidContext(contextID)
         }
-        return payload
+        return digest
+    }
+
+    func allDigests() throws -> [UUID: String] {
+        let key = DomainWorkspaceContextCache.DigestTableKey(
+            workspaceDigest: workspaceDigest,
+            workspaceByteCount: workspaceBytes.count
+        )
+        if let cached = DomainWorkspaceContextCache.shared.digestTable(for: key) {
+            return cached
+        }
+        extractLock.lock()
+        defer { extractLock.unlock() }
+        if let cached = DomainWorkspaceContextCache.shared.digestTable(for: key) {
+            return cached
+        }
+        let extracted = try DomainWorkspaceDocumentDecoder.extractAllContextDigests(from: workspaceBytes)
+        DomainWorkspaceContextCache.shared.storeDigestTable(extracted, for: key)
+        return extracted
+    }
+
+    func transientAllPayloadsForEncoding() throws -> [UUID: (bytes: Data, digest: String)] {
+        try DomainWorkspaceDocumentDecoder.extractAllContextPayloads(from: workspaceBytes)
     }
 }
 
@@ -223,12 +541,25 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
     package var contentDigest: String {
         switch payload {
         case let .materialized(_, digest):
-            return digest
+            digest
         case let .deferred(index, contextID):
             // If canonical serialization ever fails, invalidate on any document change.
             // Reading or exporting that context still throws rather than returning empty bytes.
-            return (try? index.payload(for: contextID).digest) ?? index.workspaceDigest
+            (try? index.digest(for: contextID)) ?? index.workspaceDigest
         }
+    }
+
+    fileprivate var deferredIndex: LazyWorkspaceContextsIndex? {
+        guard case let .deferred(index, _) = payload else { return nil }
+        return index
+    }
+
+    fileprivate func deferredIndexIfShared(across contexts: [DomainContextMetadata]) -> LazyWorkspaceContextsIndex? {
+        guard let index = deferredIndex else { return nil }
+        for context in contexts where context.deferredIndex !== index {
+            return nil
+        }
+        return index
     }
 
     package init(
@@ -290,10 +621,15 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
         else { return false }
         if case let .deferred(lhsIndex, lhsID) = lhs.payload,
            case let .deferred(rhsIndex, rhsID) = rhs.payload,
-           lhsIndex === rhsIndex,
            lhsID == rhsID
         {
-            return true
+            if lhsIndex.hasEqualWorkspaceIdentity(to: rhsIndex) {
+                return true
+            }
+            guard let lhsDigest = try? lhsIndex.digest(for: lhsID),
+                  let rhsDigest = try? rhsIndex.digest(for: rhsID)
+            else { return false }
+            return lhsDigest == rhsDigest
         }
         guard let lhsResolved = try? lhs.payload.resolve(),
               let rhsResolved = try? rhs.payload.resolve()
@@ -303,6 +639,25 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
 }
 
 package struct DomainWorkspaceMetadata: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case workspaceID
+        case schemaVersion
+        case dateModified
+        case lastUsed
+        case name
+        case repoPaths
+        case color
+        case customStoragePath
+        case isSystemWorkspace
+        case isHiddenInMenus
+        case consolidatedIntoWorkspaceID
+        case isEphemeral
+        case isSavedWorkspace
+        case activeContextID
+        case contexts
+        case agentIdentityClaims
+    }
+
     package let workspaceID: UUID
     package let schemaVersion: Int
     package let dateModified: Date
@@ -319,6 +674,48 @@ package struct DomainWorkspaceMetadata: Codable, Equatable, Sendable {
     package let activeContextID: UUID?
     package let contexts: [DomainContextMetadata]
     package let agentIdentityClaims: [DomainProtectedAgentIdentity]
+
+    package func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(workspaceID, forKey: .workspaceID)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(dateModified, forKey: .dateModified)
+        try container.encode(lastUsed, forKey: .lastUsed)
+        try container.encode(name, forKey: .name)
+        try container.encode(repoPaths, forKey: .repoPaths)
+        try container.encodeIfPresent(color, forKey: .color)
+        try container.encodeIfPresent(customStoragePath, forKey: .customStoragePath)
+        try container.encode(isSystemWorkspace, forKey: .isSystemWorkspace)
+        try container.encode(isHiddenInMenus, forKey: .isHiddenInMenus)
+        try container.encodeIfPresent(consolidatedIntoWorkspaceID, forKey: .consolidatedIntoWorkspaceID)
+        try container.encode(isEphemeral, forKey: .isEphemeral)
+        try container.encodeIfPresent(isSavedWorkspace, forKey: .isSavedWorkspace)
+        try container.encodeIfPresent(activeContextID, forKey: .activeContextID)
+        if contexts.count > 1,
+           let sharedIndex = contexts.first?.deferredIndexIfShared(across: contexts)
+        {
+            try autoreleasepool {
+                let payloads = try sharedIndex.transientAllPayloadsForEncoding()
+                let materialized = try contexts.map { context -> DomainContextMetadata in
+                    guard let payload = payloads[context.identity.contextID] else {
+                        throw DomainWorkspaceDocumentError.invalidContext(context.identity.contextID)
+                    }
+                    return DomainContextMetadata(
+                        identity: context.identity,
+                        name: context.name,
+                        activeAgentSessionID: context.activeAgentSessionID,
+                        activeChatSessionID: context.activeChatSessionID,
+                        documentBytes: payload.bytes,
+                        contentDigest: payload.digest
+                    )
+                }
+                try container.encode(materialized, forKey: .contexts)
+            }
+        } else {
+            try container.encode(contexts, forKey: .contexts)
+        }
+        try container.encode(agentIdentityClaims, forKey: .agentIdentityClaims)
+    }
 
     package init(
         workspaceID: UUID,
@@ -399,6 +796,24 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
 
     package var executionContentDigest: String {
         executionDigestBox.resolve()
+    }
+
+    package func hasSameExecutionContent(as other: DomainWorkspaceDocument) -> Bool {
+        executionDigestBox.isEqual(to: other.executionDigestBox)
+    }
+
+    /// Returns canonical SHA-256 digests for all compose contexts without materializing
+    /// or retaining serialized per-tab JSON payloads.
+    package func contextDigests() -> [UUID: String] {
+        if let first = metadata.contexts.first,
+           let sharedIndex = first.deferredIndexIfShared(across: metadata.contexts),
+           let digests = try? sharedIndex.allDigests()
+        {
+            return digests
+        }
+        return Dictionary(uniqueKeysWithValues: metadata.contexts.map {
+            ($0.identity.contextID, $0.contentDigest)
+        })
     }
 
     package init(workspaceID: UUID, fileURL: URL, documentBytes: Data, metadata: DomainWorkspaceMetadata) {
@@ -902,22 +1317,75 @@ private enum DomainWorkspaceDocumentDecoder {
         return DomainContentDigest.sha256(normalizedBytes)
     }
 
-    static func extractAllContextPayloads(from data: Data) throws -> [UUID: (bytes: Data, digest: String)] {
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawTabs = object["composeTabs"] as? [Any]
-        else { throw DomainWorkspaceDocumentError.invalidTopLevel }
-        var result: [UUID: (bytes: Data, digest: String)] = [:]
-        result.reserveCapacity(rawTabs.count)
-        for raw in rawTabs {
-            guard let context = raw as? [String: Any],
-                  let idString = context["id"] as? String,
-                  let contextID = UUID(uuidString: idString)
-            else { throw DomainWorkspaceDocumentError.invalidContext(nil) }
-            guard result[contextID] == nil else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
-            let bytes = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
-            result[contextID] = (bytes, DomainContentDigest.sha256(bytes))
+    static func extractContextPayload(from data: Data, contextID targetID: UUID) throws -> (bytes: Data, digest: String) {
+        try autoreleasepool {
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawTabs = object["composeTabs"] as? [Any]
+            else { throw DomainWorkspaceDocumentError.invalidTopLevel }
+            var seenIDs = Set<UUID>()
+            seenIDs.reserveCapacity(rawTabs.count)
+            var matchedContext: [String: Any]?
+            for raw in rawTabs {
+                guard let context = raw as? [String: Any],
+                      let idString = context["id"] as? String,
+                      let contextID = UUID(uuidString: idString)
+                else { throw DomainWorkspaceDocumentError.invalidContext(nil) }
+                guard seenIDs.insert(contextID).inserted else {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+                if contextID == targetID {
+                    matchedContext = context
+                }
+            }
+            guard let matchedContext else {
+                throw DomainWorkspaceDocumentError.invalidContext(targetID)
+            }
+            let bytes = try JSONSerialization.data(withJSONObject: matchedContext, options: [.sortedKeys])
+            return (bytes, DomainContentDigest.sha256(bytes))
         }
-        return result
+    }
+
+    static func extractAllContextDigests(from data: Data) throws -> [UUID: String] {
+        try autoreleasepool {
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawTabs = object["composeTabs"] as? [Any]
+            else { throw DomainWorkspaceDocumentError.invalidTopLevel }
+            var result: [UUID: String] = [:]
+            result.reserveCapacity(rawTabs.count)
+            for raw in rawTabs {
+                guard let context = raw as? [String: Any],
+                      let idString = context["id"] as? String,
+                      let contextID = UUID(uuidString: idString)
+                else { throw DomainWorkspaceDocumentError.invalidContext(nil) }
+                guard result[contextID] == nil else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
+                let digest: String = try autoreleasepool {
+                    let bytes = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
+                    return DomainContentDigest.sha256(bytes)
+                }
+                result[contextID] = digest
+            }
+            return result
+        }
+    }
+
+    static func extractAllContextPayloads(from data: Data) throws -> [UUID: (bytes: Data, digest: String)] {
+        try autoreleasepool {
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawTabs = object["composeTabs"] as? [Any]
+            else { throw DomainWorkspaceDocumentError.invalidTopLevel }
+            var result: [UUID: (bytes: Data, digest: String)] = [:]
+            result.reserveCapacity(rawTabs.count)
+            for raw in rawTabs {
+                guard let context = raw as? [String: Any],
+                      let idString = context["id"] as? String,
+                      let contextID = UUID(uuidString: idString)
+                else { throw DomainWorkspaceDocumentError.invalidContext(nil) }
+                guard result[contextID] == nil else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
+                let bytes = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
+                result[contextID] = (bytes, DomainContentDigest.sha256(bytes))
+            }
+            return result
+        }
     }
 
     private static func persistedDate(forKey key: String, in object: [String: Any]) -> Date? {

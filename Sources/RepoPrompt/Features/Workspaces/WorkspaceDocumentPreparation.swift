@@ -35,6 +35,7 @@ extension DomainWorkspaceAuthorityClient {
 actor WorkspaceDocumentPreparation {
     struct Catalog {
         let models: [UUID: WorkspaceModel]
+        let decodedByteCosts: [UUID: Int]
         let failedIDs: Set<UUID>
         let wasOnMainThread: Bool
     }
@@ -130,6 +131,19 @@ actor WorkspaceDocumentPreparation {
                 }
             }
         }
+        // Estimate retained memory here. The main actor only publishes the prepared batch
+        // and updates the bounded LRU, without walking the selections in each tab again.
+        var costs: [UUID: Int] = [:]
+        costs.reserveCapacity(models.count)
+        for record in records {
+            try Task.checkCancellation()
+            let id = record.document.workspaceID
+            guard let model = models[id] else { continue }
+            costs[id] = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(
+                for: model,
+                inputByteCount: record.document.documentBytes.count
+            )
+        }
         try Task.checkCancellation()
         let isMainThread = Self.currentIsMainThread()
         #if DEBUG
@@ -140,7 +154,7 @@ actor WorkspaceDocumentPreparation {
                 "onMainThread": String(isMainThread)
             ])
         #endif
-        return Catalog(models: models, failedIDs: failedIDs, wasOnMainThread: isMainThread)
+        return Catalog(models: models, decodedByteCosts: costs, failedIDs: failedIDs, wasOnMainThread: isMainThread)
     }
 
     /// Decodes an entire workspace catalog off the main thread, throwing the exact error of the

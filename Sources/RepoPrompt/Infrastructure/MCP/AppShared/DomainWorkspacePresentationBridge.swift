@@ -1379,7 +1379,7 @@ final class DomainWorkspacePresentationBridge {
                         AgentModePerfDiagnostics.increment("workspace.prepare.projectionReplanned")
                     }
                 #endif
-                catalogStore?.storeDecodedModels(prepared.models, for: recordsToDecode)
+                catalogStore?.storeDecodedModels(prepared, for: recordsToDecode)
                 nextModels.merge(prepared.models) { _, prepared in prepared }
                 failedIDs.formUnion(prepared.failedIDs)
             } catch {

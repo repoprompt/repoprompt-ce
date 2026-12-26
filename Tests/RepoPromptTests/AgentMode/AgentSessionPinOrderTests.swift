@@ -3,7 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
@@ -1082,3 +1082,104 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         )
     }
 }
+
+#if DEBUG
+    final class AgentHostExecutionLineageTests: XCTestCase {
+        override func setUp() {
+            super.setUp()
+            DomainContextCacheDiagnosticsForTesting.reset()
+        }
+
+        override func tearDown() {
+            DomainContextCacheDiagnosticsForTesting.reset()
+            super.tearDown()
+        }
+
+        func testExecutionLineageAvoidsContextPayloadExtractionAndFailsClosed() throws {
+            let workspaceID = UUID()
+            let tabIDs = [UUID(), UUID(), UUID()]
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("lineage-\(workspaceID).json")
+
+            func makeDocument(color: String?, prompt0: String) throws -> DomainWorkspaceDocument {
+                let tabs: [[String: Any]] = tabIDs.enumerated().map { index, id in
+                    [
+                        "id": id.uuidString,
+                        "name": "Tab \(index)",
+                        "promptText": index == 0 ? prompt0 : "unchanged-\(index)"
+                    ]
+                }
+                var payload: [String: Any] = [
+                    "id": workspaceID.uuidString,
+                    "name": "Lineage Workspace",
+                    "repoPaths": ["/Users/dev/repo"],
+                    "composeTabs": tabs
+                ]
+                if let color { payload["color"] = color }
+                let bytes = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+                return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
+            }
+
+            func makeSnapshot(
+                document: DomainWorkspaceDocument,
+                workingRevision: UInt64,
+                executionRevision: UInt64,
+                workspaceHealth: DomainAuthorityHealth = .writable,
+                removedContextIndex: Int? = nil
+            ) -> DomainWorkspaceSnapshot {
+                let revisions = DomainRevisionState(workingRevision: workingRevision, savedRevision: 1, dirtyRevision: nil)
+                let contexts = document.metadata.contexts.enumerated().map { index, metadata in
+                    DomainContextSnapshot(
+                        metadata: metadata,
+                        revisions: revisions,
+                        health: removedContextIndex == index ? .removed : workspaceHealth
+                    )
+                }
+                return DomainWorkspaceSnapshot(
+                    document: document,
+                    revisions: revisions,
+                    executionRevision: executionRevision,
+                    health: workspaceHealth,
+                    contexts: contexts
+                )
+            }
+
+            let baseDoc1 = try makeDocument(color: "blue", prompt0: "prompt-v1")
+            let baseDoc2 = try makeDocument(color: "blue", prompt0: "prompt-v1")
+            let presentationDoc = try makeDocument(color: "green", prompt0: "prompt-v1")
+            let editedDoc = try makeDocument(color: "blue", prompt0: "prompt-v2")
+
+            let baseline = makeSnapshot(document: baseDoc1, workingRevision: 2, executionRevision: 2)
+            let identicalCopy = makeSnapshot(document: baseDoc2, workingRevision: 2, executionRevision: 2)
+            let presentationOnly = makeSnapshot(document: presentationDoc, workingRevision: 3, executionRevision: 2)
+            let revertedAfterEdit = makeSnapshot(document: baseDoc2, workingRevision: 4, executionRevision: 3)
+            let regressedRevision = makeSnapshot(document: baseDoc2, workingRevision: 1, executionRevision: 2)
+            let changedContentSameExecRev = makeSnapshot(document: editedDoc, workingRevision: 3, executionRevision: 2)
+            let removedWorkspace = makeSnapshot(
+                document: baseDoc1, workingRevision: 2, executionRevision: 2, workspaceHealth: .removed
+            )
+            let removedContext = makeSnapshot(
+                document: baseDoc1, workingRevision: 2, executionRevision: 2, removedContextIndex: 1
+            )
+
+            // 1. Identical independently decoded snapshots stay in lineage without extracting context payloads.
+            XCTAssertTrue(identicalCopy.isInSameExecutionLineage(as: baseline))
+            // 2. Presentation-only edits (color change) stay in lineage without extracting context payloads.
+            XCTAssertTrue(presentationOnly.isInSameExecutionLineage(as: baseline))
+            let stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadExtractions, 0)
+            XCTAssertEqual(stats.digestTableExtractions, 0)
+
+            // 3. Removed workspace or removed context MUST fail closed even when compared to itself.
+            XCTAssertFalse(removedWorkspace.isInSameExecutionLineage(as: removedWorkspace))
+            XCTAssertFalse(removedContext.isInSameExecutionLineage(as: removedContext))
+
+            // 4. Edit-then-revert (same bytes, advanced executionRevision) MUST fail closed.
+            XCTAssertFalse(revertedAfterEdit.isInSameExecutionLineage(as: baseline))
+
+            // 5. Regressed workingRevision or changed execution content MUST fail closed.
+            XCTAssertFalse(regressedRevision.isInSameExecutionLineage(as: baseline))
+            XCTAssertFalse(changedContentSameExecRev.isInSameExecutionLineage(as: baseline))
+        }
+    }
+#endif

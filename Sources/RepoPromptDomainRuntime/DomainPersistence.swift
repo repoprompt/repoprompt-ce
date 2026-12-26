@@ -1923,9 +1923,7 @@ package struct DomainPersistenceCoordinator {
                     savedDigest: DomainContentDigest.sha256(Data()),
                     workingDocument: document.documentBytes,
                     contextRevisions: contextRevisions,
-                    contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
-                        ($0.identity.contextID, $0.contentDigest)
-                    }),
+                    contextDigests: document.contextDigests(),
                     contextTombstones: [:],
                     operations: [operation],
                     pendingSave: DomainPendingSave(
@@ -1952,9 +1950,7 @@ package struct DomainPersistenceCoordinator {
                             dirtyRevision: nil
                         )
                     },
-                    contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
-                        ($0.identity.contextID, $0.contentDigest)
-                    }),
+                    contextDigests: document.contextDigests(),
                     contextTombstones: [:],
                     operations: [operation],
                     updatedAt: now
@@ -2137,9 +2133,7 @@ package struct DomainPersistenceCoordinator {
                 savedDigest: durable.savedDigest,
                 workingDocument: workingDocument,
                 contextRevisions: effectiveContexts,
-                contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
-                    ($0.identity.contextID, $0.contentDigest)
-                }),
+                contextDigests: document.contextDigests(),
                 contextTombstones: contextTombstones,
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
@@ -2274,9 +2268,7 @@ package struct DomainPersistenceCoordinator {
                 savedDigest: durable.savedDigest,
                 workingDocument: document.documentBytes,
                 contextRevisions: contextRevisions,
-                contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
-                    ($0.identity.contextID, $0.contentDigest)
-                }),
+                contextDigests: document.contextDigests(),
                 contextTombstones: contextTombstones,
                 operations: operations,
                 pendingSave: DomainPendingSave(
@@ -2310,9 +2302,7 @@ package struct DomainPersistenceCoordinator {
                         dirtyRevision: nil
                     )
                 },
-                contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
-                    ($0.identity.contextID, $0.contentDigest)
-                }),
+                contextDigests: document.contextDigests(),
                 contextTombstones: contextTombstones,
                 operations: operations,
                 updatedAt: now
@@ -2392,9 +2382,7 @@ package struct DomainPersistenceCoordinator {
                         dirtyRevision: nil
                     )
                 },
-                contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
-                    ($0.identity.contextID, $0.contentDigest)
-                }),
+                contextDigests: document.contextDigests(),
                 contextTombstones: contextTombstones,
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
@@ -2465,9 +2453,7 @@ package struct DomainPersistenceCoordinator {
                 savedDigest: externalSavedDigest,
                 workingDocument: workingDocument,
                 contextRevisions: contextRevisions,
-                contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
-                    ($0.identity.contextID, $0.contentDigest)
-                }),
+                contextDigests: document.contextDigests(),
                 contextTombstones: contextTombstones,
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
@@ -2835,9 +2821,7 @@ package struct DomainPersistenceCoordinator {
                 contextRevisions: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
                     ($0.identity.contextID, revisions)
                 }),
-                contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
-                    ($0.identity.contextID, $0.contentDigest)
-                }),
+                contextDigests: document.contextDigests(),
                 contextTombstones: [:],
                 operations: [],
                 updatedAt: identity.createdAt

@@ -1285,7 +1285,7 @@ extension WorkspaceManagerViewModel {
         workspaceDiskWriter: WorkspaceDiskWriter<WorkspaceAppDiskWritePolicy> = WorkspaceDiskWriterComposition.processWriter
     ) throws -> WorkspaceFileLoadResult {
         try AppProfileLocations.current.validateMetadataFile(fileURL)
-        let cachedResult = try WorkspaceFileDecodeCache.shared.loadWorkspace(at: fileURL)
+        var cachedResult = try WorkspaceFileDecodeCache.shared.loadWorkspace(at: fileURL)
         if let customRoot = cachedResult.workspace.customStoragePath {
             try AppProfileLocations.current.validateCustomWorkspaceDirectory(customRoot)
         }
@@ -1297,22 +1297,23 @@ extension WorkspaceManagerViewModel {
            !cachedResult.workspace.isEphemeral,
            !cachedResult.workspace.composeTabsDecodeWasLossy,
            cachedResult.normalizationRequiresSave,
-           WorkspaceFileDecodeCache.shared.claimNormalizationSave(for: cachedResult.cacheKey)
+           let claimID = WorkspaceFileDecodeCache.shared.claimNormalizationSave(for: &cachedResult)
         {
             let workspaceToSave = cachedResult.workspace
             let saveURL = URL(fileURLWithPath: cachedResult.cacheKey.standardizedPath)
             let cacheKey = cachedResult.cacheKey
             normalizationSaveTask = Task.detached(priority: .utility) {
+                defer {
+                    WorkspaceFileDecodeCache.shared.finishNormalizationSave(for: cacheKey, claimID: claimID)
+                }
                 do {
-                    guard WorkspaceFileDecodeCache.shared.isNormalizationSaveClaimed(for: cacheKey),
+                    guard WorkspaceFileDecodeCache.shared.isNormalizationSaveClaimed(for: cacheKey, claimID: claimID),
                           let currentKey = try? WorkspaceFileDecodeCache.shared.metadataKey(for: saveURL),
                           currentKey == cacheKey
-                    else {
-                        WorkspaceFileDecodeCache.shared.finishNormalizationSave(for: cacheKey)
-                        return
-                    }
+                    else { return }
                     let encoded = try JSONEncoder().encode(workspaceToSave)
                     let metadata = WorkspaceManagerViewModel.metadata(for: workspaceToSave, source: .normalizationWriteback)
+                    guard WorkspaceFileDecodeCache.shared.isNormalizationSaveClaimed(for: cacheKey, claimID: claimID) else { return }
                     _ = await workspaceDiskWriter.writeNormalizationIfUnchanged(
                         data: encoded,
                         url: saveURL,
@@ -1323,7 +1324,6 @@ extension WorkspaceManagerViewModel {
                 } catch {
                     print("💾 Failed to persist normalized workspace \(saveURL.lastPathComponent): \(error)")
                 }
-                WorkspaceFileDecodeCache.shared.finishNormalizationSave(for: cacheKey)
             }
         } else {
             normalizationSaveTask = nil
