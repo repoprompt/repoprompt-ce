@@ -881,6 +881,7 @@ final class MCPGitToolProvider {
             let root: WorkspaceRootRef
             do {
                 root = try await host.ensureGitDataRoot()
+                try Task.checkCancellation()
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -899,7 +900,6 @@ final class MCPGitToolProvider {
                 )
             }
 
-            try Task.checkCancellation()
             if let publicationFence = contextBuilderAdmission.publicationFence {
                 do {
                     try await contextBuilderPolicy.validatePublishedOutcomes(

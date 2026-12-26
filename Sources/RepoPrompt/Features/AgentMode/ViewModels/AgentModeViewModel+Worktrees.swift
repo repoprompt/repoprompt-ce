@@ -24,12 +24,12 @@ extension AgentModeViewModel {
         switch persistentBindingResolution(for: sessionID, using: resolutionSnapshot) {
         case let .unique(authoritativeTabID):
             if let live = sessions[authoritativeTabID], live.activeAgentSessionID == sessionID {
-                return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
+                return .current(for: live)
             }
             // Retain the scalar API's explicit-tab compatibility for a unique
             // persisted claim whose live session has not yet joined the map.
             if let tabID, let live = sessions[tabID], live.activeAgentSessionID == sessionID {
-                return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
+                return .current(for: live)
             }
             return .unhydrated
         case .notFound, .ambiguous:
@@ -90,6 +90,7 @@ extension AgentModeViewModel {
               tabID == writer.binding.tabID,
               manager.composeTab(for: .init(workspaceID: workspaceID, tabID: writer.binding.tabID))?.activeAgentSessionID == sessionID,
               let query = writer.query(), query.commandRejection == nil,
+              writer.session.hasLoadedPersistedState,
               !writer.session.worktreeBindingTransitionInProgress,
               let host = writer.scope.executableHost,
               let activation = host.workspaceActivation,
@@ -147,6 +148,11 @@ extension AgentModeViewModel {
             return shared
         }
         guard let tabID else { return .unavailable }
+        if let live = sessions[tabID], live.activeAgentSessionID == sessionID,
+           let blocked = AgentSessionWorktreeBindingState.lookupRefusal(for: live)
+        {
+            return blocked
+        }
         let session = await ensureSessionReady(tabID: tabID)
         guard session.activeAgentSessionID == sessionID,
               !session.worktreeBindingTransitionInProgress

@@ -1174,6 +1174,7 @@ final class MCPGitToolAdmissionControllerTests: XCTestCase {
         func testElectionUnhydratedBindingStateFailsClosedInsteadOfCountingZero() async throws {
             try await withElectionFixture { fixture in
                 try fixture.bind([(fixture.alpha, fixture.alphaPrime)])
+                let originalBindings = fixture.session.worktreeBindings
                 fixture.session.hasLoadedPersistedState = false
                 defer { fixture.session.hasLoadedPersistedState = true }
                 XCTAssertEqual(
@@ -1188,6 +1189,33 @@ final class MCPGitToolAdmissionControllerTests: XCTestCase {
                     XCTAssertTrue(message.contains("rather than falling back to the canonical checkout"), message)
                     XCTAssertFalse(message.contains("DefaultRepositoryRequired"), message)
                 }
+                XCTAssertFalse(fixture.session.hasLoadedPersistedState)
+                XCTAssertEqual(fixture.session.worktreeBindings, originalBindings)
+            }
+        }
+
+        func testElectionMissingPayloadIsNotAnEmptySetOfBindings() async throws {
+            try await withElectionFixture(restoredPayload: false) { fixture in
+                let vm = fixture.driver.window.agentModeViewModel
+                fixture.session.recordRestorationInterrupted()
+                let interrupted = await vm.resolveWorktreeBindingStateEnsuringOwnership(
+                    sessionID: fixture.sessionID, tabID: fixture.session.tabID
+                )
+                XCTAssertEqual(interrupted, .unavailable)
+                XCTAssertTrue(fixture.session.qualifiedRestorationReadiness.isInterrupted)
+
+                fixture.session.resetInterruptedRestorationToPending()
+                fixture.session.recordRestorationTerminal(.missingPayload)
+                XCTAssertTrue(fixture.session.hasLoadedPersistedState)
+                XCTAssertEqual(vm.worktreeBindingState(forAgentSessionID: fixture.sessionID), .unavailable)
+                do {
+                    let reply = try await fixture.git(["op": .string("status")])
+                    XCTFail("A missing payload cannot authorize the primary checkout: \(Self.json(reply))")
+                } catch {
+                    let message = Self.errorText(error)
+                    XCTAssertTrue(message.contains("rather than falling back to the canonical checkout"), message)
+                }
+                XCTAssertEqual(fixture.session.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
             }
         }
 
@@ -1557,6 +1585,7 @@ final class MCPGitToolAdmissionControllerTests: XCTestCase {
             gammaLinkedToAlpha: Bool = false,
             adversarialOrder: Bool = true,
             requiresCanonicalMutation: Bool = false,
+            restoredPayload: Bool = true,
             _ body: @escaping @MainActor (ElectionFixture) async throws -> Void
         ) async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: rootNames, configuration: { $0 }) { driver in
@@ -1607,7 +1636,9 @@ final class MCPGitToolAdmissionControllerTests: XCTestCase {
                     let sessionID = UUID()
                     vm.test_installLiveSession(session)
                     _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
-                    session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    if restoredPayload {
+                        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    }
                     vm.test_setAgentSessionSaver { _, _, _ in saveURL }
                     fixtureSession = (session, sessionID)
                 }
