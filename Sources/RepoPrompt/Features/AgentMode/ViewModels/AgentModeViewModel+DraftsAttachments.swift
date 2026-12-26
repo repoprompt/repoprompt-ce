@@ -439,17 +439,6 @@ extension AgentModeViewModel {
         persistenceRuntime.scheduleSave(for: tabID)
     }
 
-    func clearPendingFileAttachments(tabID: UUID) {
-        let session = session(for: tabID)
-        guard !session.pendingFileAttachments.isEmpty else {
-            return
-        }
-        session.pendingFileAttachments.removeAll()
-        session.isDirty = true
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
-    }
-
     func addPendingTaggedFile(tabID: UUID, relativePath: String, displayName: String? = nil) {
         let trimmedPath = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else { return }
@@ -486,22 +475,6 @@ extension AgentModeViewModel {
         guard session.pendingTaggedFileAttachments.count != beforeCount else {
             return
         }
-        session.isDirty = true
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
-    }
-
-    func syncPendingTaggedFilesFromDraft(tabID: UUID, text: String) {
-        let session = session(for: tabID)
-        guard !session.pendingTaggedFileAttachments.isEmpty else { return }
-        let tokens = Set(AgentSessionProviderInputRuntime.extractTaggedPaths(from: text).map(AgentSessionProviderInputRuntime.unescapeTaggedPath(_:)))
-        let beforeCount = session.pendingTaggedFileAttachments.count
-        session.pendingTaggedFileAttachments.removeAll { attachment in
-            let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(attachment.relativePath)
-            let normalizedDisplayName = AgentSessionProviderInputRuntime.unescapeTaggedPath(attachment.displayName)
-            return !tokens.contains(normalizedPath) && !tokens.contains(normalizedDisplayName)
-        }
-        guard session.pendingTaggedFileAttachments.count != beforeCount else { return }
         session.isDirty = true
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)

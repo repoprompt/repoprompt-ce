@@ -29,11 +29,6 @@ extension AgentModeViewModel {
         mcpRuntime.hasCurrentRunCatalogRouteToken(token, tabID: tabID)
     }
 
-    /// Submit a user message to the agent
-    func submitUserMessage(_ text: String) {
-        _ = submitUserTurn(text: text)
-    }
-
     @discardableResult
     func submitUserTurn(text: String) -> UserTurnSubmissionResult {
         guard let tabID = currentTabID else {

@@ -117,8 +117,7 @@ extension AgentSessionLinkRuntimeBridge {
         targetSessionIDs: Set<UUID>,
         observerSessionID: UUID
     ) async -> AgentMonitorPassiveNoticeOutcome {
-        guard let endpoint = host?.agentSessionLinkCandidates()
-            .first(where: { $0.sessionID == observerSessionID })?.domainEndpoint
+        guard let endpoint = host?.agentSessionLinkCandidates(forSessionIDs: [observerSessionID], includeLocation: false)[observerSessionID]?.first?.domainEndpoint
         else { return .failed(message: "That Agent session is no longer active.") }
         return await setAutoWakeTargetSelection(
             targetSessionIDs: targetSessionIDs,
@@ -132,10 +131,8 @@ extension AgentSessionLinkRuntimeBridge {
     /// session and never to the observer above it. Unlink recovery therefore has to ask for the
     /// observer's value by ID instead of reading the props it was invoked from.
     func autoWakeTargetSelection(observerSessionID: UUID) -> Set<UUID> {
-        guard !isFrozenForTermination,
-              let host,
-              let observer = host.agentSessionLinkCandidates()
-              .first(where: { $0.sessionID == observerSessionID })
+        guard !isFrozenForTermination, let host,
+              let observer = host.agentSessionLinkCandidates(forSessionIDs: [observerSessionID], includeLocation: false)[observerSessionID]?.first
         else { return [] }
         return host.agentSessionLinkAutoWakeTargetSessionIDs(for: observer)
     }
@@ -160,11 +157,10 @@ extension AgentSessionLinkRuntimeBridge {
     private func managementEndpointsAreEligible(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
-        host: any AgentSessionOversightLaunchHost
+        host: any AgentSessionLinkEndpointQueryHost
     ) -> Bool {
-        let candidates = host.agentSessionLinkCandidates()
-        guard let observer = candidates.first(where: { $0.domainEndpoint == observerEndpoint }),
-              let target = candidates.first(where: { $0.domainEndpoint == targetEndpoint })
+        guard let observer = exactLiveCandidate(for: observerEndpoint, in: host),
+              let target = exactLiveCandidate(for: targetEndpoint, in: host)
         else { return false }
         return AgentSessionLinkEndpointEligibility.observerOperationEligibility(
             observer.eligibilityInput,
@@ -195,18 +191,10 @@ extension AgentSessionLinkRuntimeBridge {
         // Authority validation suspends; termination may freeze the bridge before release.
         guard !isFrozenForTermination, self.host === host else { return [] }
         let registry = AgentSessionDeletionRegistry.shared
-        let candidates = host.agentSessionLinkCandidates()
-        return surviving.compactMap { survivor in
-            let (lease, state) = survivor
+        return surviving.compactMap { lease, state in
             guard !registry.blocksNewOversight(sessionID: lease.observer.sessionID),
                   !registry.blocksNewOversight(sessionID: lease.target.sessionID),
-                  let observer = candidates.first(where: { $0.domainEndpoint == lease.observer }),
-                  AgentSessionLinkEndpointEligibility.observerOperationEligibility(
-                      observer.eligibilityInput,
-                      roleAllowsOutboundMonitoring: observer.roleAllowsOutboundMonitoring
-                  ) == .eligible,
-                  let target = candidates.first(where: { $0.domainEndpoint == lease.target }),
-                  targetResolveFailure(for: target, observerSessionID: lease.observer.sessionID) == nil
+                  managementEndpointsAreEligible(observerEndpoint: lease.observer, targetEndpoint: lease.target, host: host)
             else { return nil }
             return state
         }
@@ -242,16 +230,10 @@ extension AgentSessionLinkRuntimeBridge {
                       || registry.blocksNewOversight(sessionID: $0.target.sessionID)
               })
         else { return nil }
-        let candidates = host.agentSessionLinkCandidates()
         var inspections: [UUID: AgentSessionLinkPendingInteractionInspection] = [:]
         for lease in leases {
-            guard let candidate = candidates.first(where: { $0.domainEndpoint == lease.target }),
-                  targetResolveFailure(for: candidate, observerSessionID: lease.observer.sessionID) == nil,
-                  let observer = candidates.first(where: { $0.domainEndpoint == lease.observer }),
-                  AgentSessionLinkEndpointEligibility.observerOperationEligibility(
-                      observer.eligibilityInput,
-                      roleAllowsOutboundMonitoring: observer.roleAllowsOutboundMonitoring
-                  ) == .eligible
+            guard managementEndpointsAreEligible(observerEndpoint: lease.observer, targetEndpoint: lease.target, host: host),
+                  let candidate = exactLiveCandidate(for: lease.target, in: host)
             else { return nil }
             if managedIDs.contains(lease.target.sessionID) {
                 inspections[lease.target.sessionID] = host.agentSessionLinkPendingInteraction(for: candidate)
