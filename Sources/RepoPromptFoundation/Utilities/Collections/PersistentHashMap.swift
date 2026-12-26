@@ -290,10 +290,6 @@ extension PersistentHashMap: Sequence {
         Iterator(stack: root.map { [(node: $0, index: 0)] } ?? [])
     }
 
-    package var underestimatedCount: Int {
-        count
-    }
-
     package var keys: LazyMapSequence<Self, Key> {
         lazy.map(\.key)
     }
@@ -376,10 +372,6 @@ package struct PersistentHashSet<Element: Hashable> {
 extension PersistentHashSet: Sequence {
     package func makeIterator() -> LazyMapSequence<PersistentHashMap<Element, Bool>, Element>.Iterator {
         storage.keys.makeIterator()
-    }
-
-    package var underestimatedCount: Int {
-        count
     }
 }
 

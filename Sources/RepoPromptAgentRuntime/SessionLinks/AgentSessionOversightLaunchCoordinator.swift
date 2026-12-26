@@ -269,10 +269,6 @@ package final class AgentSessionOversightLaunchCoordinator {
         markDirty()
     }
 
-    package var currentTopologyState: AgentSessionOversightRestoreTopologyState {
-        topology
-    }
-
     /// The one reconciliation trigger. Every event funnels here; none of them carries authority.
     package func markDirty() {
         guard !isFrozen else { return }

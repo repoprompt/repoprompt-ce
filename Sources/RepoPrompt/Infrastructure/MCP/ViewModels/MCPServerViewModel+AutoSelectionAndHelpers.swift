@@ -342,42 +342,6 @@ extension MCPServerViewModel {
         return accepted
     }
 
-    private func applySelectionSlices(
-        route routeResources: MCPHostRouteResources,
-        entries: [WorkspaceSelectionSliceInput],
-        mode: SliceMutationMode
-    ) async throws -> MCPSelectionSlicesMutationResult {
-        do {
-            let metadata = await captureRequestMetadata()
-            let lookupContext = await resolveFileToolLookupContext(route: routeResources, from: metadata)
-            let lookupRootScope = lookupContext.rootScope
-            let resolvedContext = try resolveTabContextSnapshot(
-                route: routeResources,
-                from: metadata,
-                toolName: "applySelectionSlices"
-            )
-            return try await applySelectionSlicesVirtual(
-                route: routeResources,
-                resolvedContext: resolvedContext,
-                metadata: metadata,
-                entries: entries,
-                mode: mode,
-                lookupRootScope: lookupRootScope
-            )
-        } catch let sliceError as MCPSelectionSliceError {
-            switch sliceError {
-            case .workspaceUnavailable:
-                throw MCPError.internalError(sliceError.localizedDescription)
-            case .noWorkspaceLoaded:
-                throw MCPError.invalidParams(sliceError.localizedDescription)
-            }
-        } catch let mcpError as MCPError {
-            throw mcpError
-        } catch {
-            throw MCPError.internalError("Failed to update selection slices: \(error.localizedDescription)")
-        }
-    }
-
     @MainActor
     func computeSelectionSlicesVirtual(
         base: StoredSelection,
@@ -391,35 +355,6 @@ extension MCPServerViewModel {
             mode: mode,
             lookupRootScope: lookupRootScope
         )
-    }
-
-    private func applySelectionSlicesVirtual(
-        route routeResources: MCPHostRouteResources,
-        resolvedContext: ResolvedTabContextSnapshot,
-        metadata: RequestMetadata,
-        entries: [WorkspaceSelectionSliceInput],
-        mode: SliceMutationMode,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async throws -> MCPSelectionSlicesMutationResult {
-        var resolvedContext = resolvedContext
-        let computed = await computeSelectionSlicesVirtual(
-            base: resolvedContext.snapshot.selection,
-            entries: entries,
-            mode: mode,
-            lookupRootScope: lookupRootScope
-        )
-        if computed.mutated {
-            resolvedContext.snapshot.selection = computed.selection
-            let verification = await persistResolvedTabContextSnapshot(route: routeResources, resolvedContext, metadata: metadata, mutated: true)
-            _ = try MCPSelectionToolProvider.requireCanonicalSelection(
-                verification,
-                requested: computed.selection,
-                tabID: resolvedContext.snapshot.tabID,
-                operation: "selection slice update",
-                recovery: "Retry the selection slice mutation for the same context_id before continuing."
-            )
-        }
-        return computed.result
     }
 
     /// Root-aware path helpers (useful for multi-root disambiguation)

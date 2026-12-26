@@ -4,8 +4,6 @@ import RepoPromptWorkspaceCore
 
 #if DEBUG
     enum PromptTokenRecountDiagnostics {
-        typealias SelectedPathsState = PromptTokenRecountSelectedPathsState
-
         static func start() -> Double? {
             WorkspaceRestorePerfLog.timestampMSIfEnabled()
         }

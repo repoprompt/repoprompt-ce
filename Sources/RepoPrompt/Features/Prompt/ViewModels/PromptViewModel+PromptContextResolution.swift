@@ -335,19 +335,6 @@ extension PromptViewModel {
         }
     }
 
-    /// Estimates the token count for the current Copy context (what would be copied now)
-    /// Uses the resolved copy preset (including manual overrides) and builds the exact clipboard payload.
-    func calculateTokensForCopyContext() async -> Int {
-        await calculateTokensForCopyContext(using: currentCopyPreset())
-    }
-
-    /// Estimates the token count for a specific Copy preset without mutating UI state.
-    func calculateTokensForCopyContext(using preset: CopyPreset, promptTextOverride: String? = nil) async -> Int {
-        let cfg = resolvePromptContext(preset, custom: workingCopyCustomizations)
-        let text = await buildClipboard(for: cfg, promptTextOverride: promptTextOverride)
-        return estimateTokens(for: text)
-    }
-
     private func chatPresetTokenBaselineKey(_ preset: ChatPreset) -> ChatPresetTokenBaselineKey {
         ChatPresetTokenBaselineKey(
             id: preset.id,

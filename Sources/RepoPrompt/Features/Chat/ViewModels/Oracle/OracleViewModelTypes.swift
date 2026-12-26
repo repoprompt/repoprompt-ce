@@ -133,32 +133,6 @@ final class MessageReaper {
     }
 }
 
-/// High-level modes a chat turn can operate in.
-enum ChatMode: String, Codable {
-    case chat
-    case plan
-    case review
-
-    init(from decoder: Decoder) throws {
-        let rawValue = try decoder.singleValueContainer().decode(String.self)
-        switch rawValue {
-        case "plan": self = .plan
-        case "review": self = .review
-        case "chat", "edit": self = .chat
-        default: self = .chat
-        }
-    }
-
-    /// Human-readable description for logging / UI.
-    var description: String {
-        switch self {
-        case .chat: "Standard conversation mode"
-        case .plan: "High-level planning (read-only)"
-        case .review: "Code review mode (diff-focused, no edits)"
-        }
-    }
-}
-
 /// Stores ephemeral message state that shouldn't be cleared when the messages array is cleared
 @MainActor
 class EphemeralMessageState {

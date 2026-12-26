@@ -238,10 +238,6 @@ struct UserScrollInteractionState {
     var lastIntent: DetachedManualScrollDirection = .unknown
     var lastIntentAt: Date?
 
-    var isSessionActive: Bool {
-        session != nil
-    }
-
     mutating func reset() {
         phase = .idle
         session = nil

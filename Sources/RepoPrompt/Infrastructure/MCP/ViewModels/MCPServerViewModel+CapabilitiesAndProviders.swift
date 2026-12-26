@@ -42,12 +42,6 @@ extension MCPServerViewModel {
             requestMetadataOverrideForTesting = metadata
         }
 
-        func setOracleReviewPackagingTraceObserverForTesting(
-            _ observer: OracleReviewPackagingTraceContext.Observer?
-        ) {
-            oracleVM.setOracleReviewPackagingTraceObserverForTesting(observer)
-        }
-
         func setOraclePostPackagingTransportOverrideForTesting(
             _ override: OracleViewModel.OraclePostPackagingTransportOverride?
         ) {
@@ -1485,15 +1479,6 @@ extension MCPServerViewModel {
     @MainActor
     var runRouteBindings: MCPRunRouteBindings {
         routeResources.runRouteBindings
-    }
-
-    var domainWindowDescriptor: DomainWindowDescriptor? {
-        get { routeResources.descriptor }
-        set { routeResources.descriptor = newValue }
-    }
-
-    var domainRoutingWindowIsClosing: Bool {
-        routeResources.isClosing
     }
 
     var isMultiWindowModeEffectivelyActive: Bool {

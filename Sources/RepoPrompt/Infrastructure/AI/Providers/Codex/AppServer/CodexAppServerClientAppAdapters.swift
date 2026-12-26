@@ -558,16 +558,6 @@ extension CodexNativeSessionController {
             await tail?.value
         }
 
-        static func test_parseExecCommandEndEventResultJSON(params: [String: Any]) -> String? {
-            let controller = CodexNativeSessionController(
-                client: CodexAppServerClient(),
-                runID: UUID(),
-                tabID: UUID(),
-                windowID: 1,
-                workspacePaths: .uniform(nil)
-            )
-            return controller.test_parseExecCommandEndEventResultJSON(params: params)
-        }
     #endif
 }
 

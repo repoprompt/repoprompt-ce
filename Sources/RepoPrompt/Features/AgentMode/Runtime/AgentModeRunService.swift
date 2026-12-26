@@ -54,9 +54,6 @@ final class AgentModeRunService {
 
     #if DEBUG
         var testBeforeCancellationCommit: (@MainActor (AgentTabSession) async -> Void)?
-        var testACPRunner: ACPIntegratedAgentModeRunner {
-            acpRunner
-        }
 
         var testAfterACPExistingControllerProbe: ((ACPIntegratedAgentModeRunner.ExistingControllerProbe) -> Void)? {
             get { acpRunner.testAfterExistingControllerProbe }
@@ -66,13 +63,6 @@ final class AgentModeRunService {
         var testAtACPStartupBoundary: ((ACPIntegratedAgentModeRunner.StartupBoundary) -> Void)? {
             get { acpRunner.testAtStartupBoundary }
             set { acpRunner.testAtStartupBoundary = newValue }
-        }
-
-        func test_consumeClaudeTerminalEvents(
-            _ events: AsyncStream<NativeAgentRuntimeEvent>, session: AgentTabSession,
-            runID: UUID, owner: AgentRunOwnership
-        ) async -> AgentRunTerminalCommitRevision? {
-            await claudeRunner.testConsumeAndFinalizeEvents(events, session: session, runID: runID, owner: owner)
         }
 
         func test_publishNaturalCompletion(_ session: AgentTabSession, supportsFollowUp: Bool = false) async {

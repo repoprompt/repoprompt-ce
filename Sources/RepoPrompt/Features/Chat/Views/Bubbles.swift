@@ -244,57 +244,6 @@ private struct FileSelectionIndicator: View {
     }
 }
 
-/// A compact circular progress indicator that places an SF-symbol
-/// in the centre of the ring. The ring animates any time the
-/// `progress` value changes. This implementation uses a slimmer ring
-/// and a smaller centered icon for a more subtle look.
-private struct MiniProgressRing: View {
-    /// 0 – 1 (outside these bounds will be clamped)
-    var progress: Double
-    /// SF-symbol to draw inside the ring
-    var iconSystemName: String
-    /// Overall diameter
-    var size: CGFloat = 14
-
-    private var clampedProgress: Double {
-        min(max(progress, 0), 1)
-    }
-
-    /// Ring thickness – reduced for slimmer look
-    private var lineWidth: CGFloat {
-        size * 0.14
-    }
-
-    /// Icon size – slightly smaller to add inner padding
-    private var iconSize: CGFloat {
-        size * 0.48
-    }
-
-    var body: some View {
-        ZStack {
-            // Background track
-            Circle()
-                .stroke(lineWidth: lineWidth)
-                .foregroundColor(Color.secondary.opacity(0.25))
-
-            // Animated progress arc
-            Circle()
-                .trim(from: 0, to: clampedProgress)
-                .stroke(style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                .foregroundColor(Color.accentColor)
-                .rotationEffect(.degrees(-90))
-                .animation(.easeInOut(duration: 0.25), value: clampedProgress)
-
-            // Centre icon
-            Image(systemName: iconSystemName)
-                .resizable()
-                .scaledToFit()
-                .frame(width: iconSize, height: iconSize)
-        }
-        .frame(width: size, height: size)
-    }
-}
-
 private extension AIChatMessage {
     /// Restoring a transcript can reconstruct a message with the same ID and
     /// revision. Preserve exact text for Markdown rendering and copying.
@@ -640,20 +589,6 @@ private struct FileAttachmentStrip: View {
                 }
             }
         }
-    }
-}
-
-private struct BubbleContainer<Content: View>: View {
-    let message: AIChatMessage
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            content
-        }
-        .padding(12)
-        .background(message.isUser ? BubbleColors.userBubbleBackground : BubbleColors.assistantBubbleBackground)
-        .cornerRadius(20)
     }
 }
 
@@ -1003,25 +938,6 @@ private extension String {
 }
 
 // MARK: - Additional Views
-
-/// A small bubble view for displaying errors (e.g. unloadable files).
-private struct ErrorMessagesBubbleView: View {
-    let errors: [String]
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(errors, id: \.self) { errorMsg in
-                Text(errorMsg)
-                    .font(fontPreset.captionFont)
-            }
-        }
-        .padding(8)
-        .background(BubbleColors.errorBackground)
-        .cornerRadius(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
 
 // MARK: – Content-sized text view (reports both width and height)
 

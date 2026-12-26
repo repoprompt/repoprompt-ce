@@ -121,10 +121,6 @@ extension AgentModeViewModel {
     typealias AgentComposerSubmitClaimRejection = AgentSessionComposerSubmitClaimRejection
     typealias AgentComposerSubmitClaimResult = AgentSessionComposerSubmitClaimResult
 
-    typealias RunInteractionStateChangeReason = AgentRunInteractionStateChangeReason
-
-    typealias AgentInteractionTransport = AgentRunInteractionTransport
-
     typealias UIRefreshScope = AgentSessionPresentationRefreshScope
 
     struct AssistantPresentationRequest: Equatable {
@@ -494,8 +490,6 @@ extension AgentModeViewModel {
     /// provider-neutral domain command vocabulary directly.
     typealias AttachmentTurnDisposition = DomainAgentRunAttachmentTurnDisposition
 
-    typealias AttachmentTurnState = AgentAttachmentTurnState
-
     struct NativeSlashPreparedUserTurn: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
         let argumentsText: String
@@ -512,17 +506,11 @@ extension AgentModeViewModel {
 
     typealias CodexNativeStartupDisposition = AgentCodexNativeStartupDisposition
 
-    typealias CodexOversizedResumeTarget = AgentCodexOversizedResumeTarget
-
-    typealias CodexResumeTimeoutState = AgentCodexResumeTimeoutState
-
     typealias CodexNativeToolLivenessState = AgentCodexNativeToolLivenessState
 
     typealias BashLiveExecutionState = AgentBashLiveExecutionState
 
     typealias AgentTranscriptAutoFollowArmingState = RepoPromptAgentRuntime.AgentTranscriptAutoFollowArmingState
-
-    typealias DerivedTranscriptSyncState = AgentDerivedTranscriptSyncState
 
     struct ActiveTranscriptFollowBindingState: Equatable {
         var tabID: UUID?
@@ -737,7 +725,6 @@ extension AgentModeViewModel {
     typealias DraftRestorationEvent = AgentComposerDraftRestorationEvent
 
     typealias SlashSkillToken = AgentSlashSkillToken
-    typealias ResolvedSlashSkillInvocation = AgentResolvedSlashSkillInvocation
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     struct ResolvedNativeSlashCommand: Equatable {

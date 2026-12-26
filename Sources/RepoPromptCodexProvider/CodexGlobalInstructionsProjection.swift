@@ -13,18 +13,6 @@ package enum CodexGlobalInstructionsProjection {
         case destinationMutationFailed(URL, any Error)
         case manifestMutationFailed(URL, any Error)
 
-        package var errorUserInfo: [String: Any] {
-            var info: [String: Any] = [NSLocalizedDescriptionKey: errorDescription ?? ""]
-            switch self {
-            case let .sourceUnreadable(_, error), let .inspectionFailed(_, error),
-                 let .destinationMutationFailed(_, error), let .manifestMutationFailed(_, error):
-                info[NSUnderlyingErrorKey] = error as NSError
-            default:
-                break
-            }
-            return info
-        }
-
         package var errorDescription: String? {
             switch self {
             case let .sourceUnreadable(url, detail):

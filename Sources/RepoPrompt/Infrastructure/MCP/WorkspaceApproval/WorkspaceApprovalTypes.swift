@@ -86,15 +86,6 @@ public enum WorkspaceApprovalRiskLevel: String, Codable, Sendable {
             "⚠️ This operation cannot be undone. Workspace data may be permanently deleted."
         }
     }
-
-    /// Color indicator for the risk level.
-    var colorName: String {
-        switch self {
-        case .low: "green"
-        case .medium: "orange"
-        case .high: "red"
-        }
-    }
 }
 
 // MARK: - Approval Request

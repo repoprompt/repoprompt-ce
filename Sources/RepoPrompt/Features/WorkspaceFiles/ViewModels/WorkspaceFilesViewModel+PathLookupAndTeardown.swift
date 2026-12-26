@@ -137,22 +137,6 @@ extension WorkspaceFilesViewModel {
         absolutePath(rootPath: location.rootPath, correctedPath: location.correctedPath)
     }
 
-    func resolveFile(rootPath: String, correctedPath: String) -> FileViewModel? {
-        findFileByFullPath(absolutePath(rootPath: rootPath, correctedPath: correctedPath))
-    }
-
-    func resolveFile(at location: PathLocation) -> FileViewModel? {
-        resolveFile(rootPath: location.rootPath, correctedPath: location.correctedPath)
-    }
-
-    func resolveFolder(rootPath: String, correctedPath: String) -> FolderViewModel? {
-        findFolderByFullPath(absolutePath(rootPath: rootPath, correctedPath: correctedPath))
-    }
-
-    func resolveFolder(at location: PathLocation) -> FolderViewModel? {
-        resolveFolder(rootPath: location.rootPath, correctedPath: location.correctedPath)
-    }
-
     /// Toggles a single file while routing the change through the batching
     /// helpers, guaranteeing no duplicate IDs end up in `selectedFiles`.
     func setFileToggled(_ file: FileViewModel, isToggled: Bool) {
@@ -484,31 +468,6 @@ extension WorkspaceFilesViewModel {
             folderPaths: cleanup.folderPaths,
             filePaths: cleanup.filePaths
         )
-    }
-
-    private func removeFileHierarchyIndexEntries(for folder: FolderViewModel) {
-        var visitedFolderIDs = Set<UUID>()
-        removeFileHierarchyIndexEntries(for: folder, visitedFolderIDs: &visitedFolderIDs)
-    }
-
-    private func removeFileHierarchyIndexEntries(
-        for folder: FolderViewModel,
-        visitedFolderIDs: inout Set<UUID>
-    ) {
-        guard visitedFolderIDs.insert(folder.id).inserted else { return }
-
-        // Remove this folder from index
-        fileHierarchyIndex.removeFolder(forKey: folder.standardizedFullPath)
-
-        // Recurse through all children
-        for child in folder.children {
-            switch child {
-            case let .folder(subFolder):
-                removeFileHierarchyIndexEntries(for: subFolder, visitedFolderIDs: &visitedFolderIDs)
-            case let .file(fileViewModel):
-                fileHierarchyIndex.removeFile(forKey: fileViewModel.standardizedFullPath)
-            }
-        }
     }
 
     /// Snapshot of all file view models from the index (no tree traversal).

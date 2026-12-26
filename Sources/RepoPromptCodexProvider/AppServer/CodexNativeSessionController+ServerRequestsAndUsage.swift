@@ -258,10 +258,6 @@ package extension CodexNativeSessionController {
             }
         }
 
-        var test_authoritativeLifecycleTurnID: String? {
-            authoritativeLifecycleTurnID
-        }
-
         var test_routingCurrentTurnID: String? {
             routingCurrentTurnID
         }
@@ -299,39 +295,6 @@ package extension CodexNativeSessionController {
             fallbackEffort: String?
         ) -> ThreadSnapshot {
             parseThreadSnapshot(from: result, fallbackEffort: fallbackEffort)
-        }
-
-        static var test_maxRunningAggregatedOutputCharacters: Int {
-            CodexRolloutSignals.maxRunningAggregatedOutputCharacters
-        }
-
-        func test_parseExecCommandEndEventResultJSON(params: [String: Any]) -> String? {
-            parseExecCommandEndEvent(params: params)?.resultJSON
-        }
-
-        struct TestToolLifecycleEvent: Equatable {
-            package let kind: String
-            package let name: String
-            package let invocationID: UUID?
-            package let argsJSON: String?
-            package let resultJSON: String?
-            package let isError: Bool?
-
-            package init(
-                kind: String,
-                name: String,
-                invocationID: UUID?,
-                argsJSON: String?,
-                resultJSON: String?,
-                isError: Bool?
-            ) {
-                self.kind = kind
-                self.name = name
-                self.invocationID = invocationID
-                self.argsJSON = argsJSON
-                self.resultJSON = resultJSON
-                self.isError = isError
-            }
         }
 
         func test_beginBindingSession() async throws {

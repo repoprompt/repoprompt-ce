@@ -1901,10 +1901,6 @@ import RepoPromptWorkspaceContext
             )
         }
 
-        static var requiredBoundaryPhasesForTesting: [WorktreeStartupPhase] {
-            requiredBoundaryPhases
-        }
-
         private static func durationPayload(_ events: [WorktreeStartupPhase: UInt64]) -> [String: UInt64] {
             var values: [String: UInt64] = [:]
             func add(_ name: String, _ start: WorktreeStartupPhase, _ end: WorktreeStartupPhase) {

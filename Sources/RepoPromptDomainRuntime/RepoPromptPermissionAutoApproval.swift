@@ -106,12 +106,6 @@ package enum RepoPromptPermissionAutoApproval {
         return nil
     }
 
-    package static func repoPromptPermissionContainsServerPrefixedToolName(in requestPayload: [String: Any]) -> Bool {
-        permissionRequestToolNameCandidates(input: requestPayload).contains { toolName in
-            RepoPromptToolNameResolver.isRepoPromptToolNameWithServerPrefix(toolName)
-        }
-    }
-
     private static func isForeignServerQualifiedToolName(_ rawName: String) -> Bool {
         guard let lowered = RepoPromptToolNameResolver.trimmedLowercasedToolName(rawName) else { return false }
         let name = RepoPromptToolNameResolver.stripFunctionsPrefix(from: lowered)

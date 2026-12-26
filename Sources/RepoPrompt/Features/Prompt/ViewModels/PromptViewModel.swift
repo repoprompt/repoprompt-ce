@@ -411,12 +411,6 @@ final class PromptViewModel {
         }
     }
 
-    /// Legacy enum wrapper over contextBuilderAgentModelRaw.
-    var contextBuilderAgentModel: AgentModel {
-        get { AgentModel.resolvedModel(forRaw: contextBuilderAgentModelRaw, agentKind: contextBuilderAgent) ?? .defaultModel }
-        set { selectContextBuilderAgentModel(rawModel: newValue.rawValue) }
-    }
-
     var contextBuilderAgentModelDisplayName: String {
         AgentModelCatalog.displayName(
             for: contextBuilderAgentModelRaw,

@@ -1435,8 +1435,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     typealias ConnectionApprovalHandler = @Sendable (UUID, MCP.Client.Info) async -> Bool
     var connectionApprovalHandler: ConnectionApprovalHandler?
 
-    private var serviceBindings: [String: Binding<Bool>] = [:]
-
     // Throttle kill signal cleanup (filesystem operations) to reduce overhead
     var lastKillSignalCleanupAt: Date = .distantPast
     let killSignalCleanupInterval: TimeInterval = 60.0

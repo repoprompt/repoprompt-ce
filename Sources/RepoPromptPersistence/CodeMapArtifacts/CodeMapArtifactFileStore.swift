@@ -68,12 +68,6 @@ package struct CodeMapArtifactQuarantinedFile: Equatable {
     package let byteCount: UInt64
 }
 
-package enum CodeMapArtifactOrphanReconciliationResult: Equatable {
-    case miss
-    case corrupt
-    case verified(key: CodeMapArtifactKey, file: CodeMapArtifactVerifiedFile)
-}
-
 package enum CodeMapArtifactFileWriteResult: Equatable {
     case inserted
     case alreadyPresent
@@ -88,14 +82,6 @@ package struct CodeMapArtifactFileStore {
     package let rootURL: URL
     package let containerPolicy: CodeMapArtifactContainerPolicy
     private let removalHooks: CodeMapSecureFileRemovalHooks?
-
-    package static func maintenanceVerificationReadByteCount(containerByteCount: UInt64) -> UInt64 {
-        let prefix = UInt64(CodeMapArtifactContainer.magic.count + 12)
-        let (doubled, overflow) = containerByteCount.multipliedReportingOverflow(by: 2)
-        guard !overflow else { return .max }
-        let (total, totalOverflow) = doubled.addingReportingOverflow(prefix)
-        return totalOverflow ? .max : total
-    }
 
     package init(
         rootURL: URL,
@@ -123,31 +109,6 @@ package struct CodeMapArtifactFileStore {
             .appendingPathComponent("artifacts", isDirectory: true)
             .appendingPathComponent(key.shard, isDirectory: true)
             .appendingPathComponent(key.storageDigestHex, isDirectory: false)
-    }
-
-    package func maintenanceVerificationReadByteCount(key: CodeMapArtifactKey) throws -> UInt64? {
-        let layout = try openLayout()
-        guard let shard = try openOwnedDirectory(parent: layout.artifacts, name: key.shard, create: false) else {
-            return nil
-        }
-        let descriptor = openat(
-            shard.rawValue,
-            key.storageDigestHex,
-            O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
-        )
-        if descriptor < 0, errno == ENOENT {
-            return nil
-        }
-        guard descriptor >= 0 else { throw Self.ioError("maintenance-cost-open") }
-        defer { Darwin.close(descriptor) }
-        let identity = try Self.validatedFileIdentity(
-            descriptor,
-            parent: shard,
-            name: key.storageDigestHex,
-            expectedMode: Self.fileMode
-        )
-        guard identity.size >= 0 else { throw CodeMapArtifactFileStoreError.insecureLeaf }
-        return Self.maintenanceVerificationReadByteCount(containerByteCount: UInt64(identity.size))
     }
 
     package func read(key: CodeMapArtifactKey) throws -> CodeMapArtifactFileReadResult {

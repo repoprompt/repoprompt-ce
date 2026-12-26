@@ -898,24 +898,12 @@ extension APISettingsViewModel {
 
     #if DEBUG
 
-        var test_hasCodexModelsSubscriptionTask: Bool {
-            codexModelsTask != nil
-        }
-
-        var test_hasPreparedForWindowClose: Bool {
-            hasPreparedForWindowClose
-        }
-
         var test_hasFinishedInitialStoredDataLoad: Bool {
             hasLoadedStoredData && !isLoadingStoredData
         }
 
         var test_initialLoadTask: Task<Void, Never>? {
             initialLoadTask
-        }
-
-        var test_hasContextBuilderProviderValidationTask: Bool {
-            contextBuilderProviderValidationTask != nil
         }
 
     #endif

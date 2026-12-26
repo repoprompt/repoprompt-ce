@@ -38,18 +38,6 @@ final class TokenCountingViewModel {
             .joined(separator: "\n\n")
     }
 
-    /// Total display tokens for files in the current mode.
-    /// In .selected mode, this combines non-API file tokens + codemap tokens.
-    /// Use this for consistent file token display across UI surfaces.
-    var totalFileTokensDisplay: Int {
-        totalTokenCountFilesOnly + codeMapTokenCount
-    }
-
-    /// Formatted string for total file tokens display.
-    var fileTokensDisplayString: String {
-        String(format: "%.2fk", Double(totalFileTokensDisplay) / 1000.0)
-    }
-
     let tokenCalculationCompletedPublisher = PassthroughSubject<Void, Never>()
 
     // MARK: - Dirty Flags

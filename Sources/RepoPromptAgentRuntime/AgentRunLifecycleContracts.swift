@@ -85,10 +85,6 @@ package enum AgentRunLivenessSignalKind: String, Equatable, Hashable {
     case toolActivity
     case interaction
     case heartbeat
-
-    package var isRealProgress: Bool {
-        self != .heartbeat
-    }
 }
 
 package enum AgentRunRetryIntent: String, Equatable, Hashable {

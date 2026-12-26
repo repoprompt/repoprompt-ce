@@ -375,45 +375,6 @@ package struct CodeMapRootManifestMaintenanceResult: Equatable {
     package let accounting: CodeMapRootManifestAccounting
 }
 
-package struct CodeMapRootManifestDecodeFailureAccounting: Equatable {
-    package init(
-        counts: [CodeMapRootManifestDecodeFailure: UInt64],
-        regenerationBackpressureCount: UInt64
-    ) {
-        self.counts = counts
-        self.regenerationBackpressureCount = regenerationBackpressureCount
-    }
-
-    package let counts: [CodeMapRootManifestDecodeFailure: UInt64]
-    package let regenerationBackpressureCount: UInt64
-
-    package var totalCount: UInt64 {
-        counts.values.reduce(0) { partial, count in
-            let (sum, overflow) = partial.addingReportingOverflow(count)
-            return overflow ? .max : sum
-        }
-    }
-}
-
-package struct CodeMapRootManifestMaintenanceStatus: Equatable {
-    package init(
-        hasPendingCommittedWork: Bool,
-        attempt: Int,
-        isScheduled: Bool,
-        isExhausted: Bool
-    ) {
-        self.hasPendingCommittedWork = hasPendingCommittedWork
-        self.attempt = attempt
-        self.isScheduled = isScheduled
-        self.isExhausted = isExhausted
-    }
-
-    package let hasPendingCommittedWork: Bool
-    package let attempt: Int
-    package let isScheduled: Bool
-    package let isExhausted: Bool
-}
-
 private enum ManifestAuthorityReplacementPolicy {
     case unconstrained
     case exactPredecessor(CodeMapRootManifestAuthority?)
@@ -460,22 +421,6 @@ private enum ManifestCommittedMaintenanceDebt {
         case let .pending(_, attempt), let .scheduled(_, attempt, _), let .running(_, attempt),
              let .exhausted(_, attempt):
             attempt
-        }
-    }
-
-    var isScheduled: Bool {
-        if case .scheduled = self {
-            true
-        } else {
-            false
-        }
-    }
-
-    var isExhausted: Bool {
-        if case .exhausted = self {
-            true
-        } else {
-            false
         }
     }
 }

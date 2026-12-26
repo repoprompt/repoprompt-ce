@@ -437,58 +437,6 @@ extension WorkspaceFileContextStore {
         }
     #endif
 
-    func directFolderChildren(
-        rootID: UUID,
-        relativePath: String = ""
-    ) -> WorkspaceDirectFolderChildrenSnapshot? {
-        guard let state = rootStatesByID[rootID] else { return nil }
-        let key = StandardizedPath.relative(relativePath)
-        guard let folderID = state.folderIDsByRelativePath[key] else { return nil }
-        return directFolderChildren(folderID: folderID)
-    }
-
-    func directFolderChildren(folderID: UUID) -> WorkspaceDirectFolderChildrenSnapshot? {
-        guard isDiscoverableFolderID(folderID),
-              let folder = foldersByID[folderID],
-              let state = rootStatesByID[folder.rootID]
-        else { return nil }
-        let childFolders = (state.childFolderIDsByFolderID[folderID] ?? [])
-            .filter(isDiscoverableFolderID)
-            .compactMap { foldersByID[$0] }
-            .sorted(by: compareDirectChildFolders)
-        let childFiles = (state.childFileIDsByFolderID[folderID] ?? [])
-            .filter(isDiscoverableFileID)
-            .compactMap { filesByID[$0] }
-            .sorted(by: compareDirectChildFiles)
-        return WorkspaceDirectFolderChildrenSnapshot(
-            generation: scopedSnapshotGeneration(scope: .allLoaded),
-            root: state.root,
-            folder: folder,
-            childFolders: childFolders,
-            childFiles: childFiles
-        )
-    }
-
-    func compareDirectChildFolders(_ lhs: WorkspaceFolderRecord, _ rhs: WorkspaceFolderRecord) -> Bool {
-        if lhs.name != rhs.name {
-            return lhs.name.utf8.lexicographicallyPrecedes(rhs.name.utf8)
-        }
-        if lhs.standardizedRelativePath != rhs.standardizedRelativePath {
-            return lhs.standardizedRelativePath.utf8.lexicographicallyPrecedes(rhs.standardizedRelativePath.utf8)
-        }
-        return lhs.id.uuidString < rhs.id.uuidString
-    }
-
-    func compareDirectChildFiles(_ lhs: WorkspaceFileRecord, _ rhs: WorkspaceFileRecord) -> Bool {
-        if lhs.name != rhs.name {
-            return lhs.name.utf8.lexicographicallyPrecedes(rhs.name.utf8)
-        }
-        if lhs.standardizedRelativePath != rhs.standardizedRelativePath {
-            return lhs.standardizedRelativePath.utf8.lexicographicallyPrecedes(rhs.standardizedRelativePath.utf8)
-        }
-        return lhs.id.uuidString < rhs.id.uuidString
-    }
-
     @discardableResult
     package func warmPathLookupIndexes(rootScope: WorkspaceLookupRootScope = .visibleWorkspace) async -> UInt64 {
         while true {

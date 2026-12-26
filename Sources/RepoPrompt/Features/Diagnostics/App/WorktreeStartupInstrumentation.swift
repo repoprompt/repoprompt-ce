@@ -331,19 +331,8 @@ extension WorktreeStartupContext {
 
 enum WorktreeStartupInstrumentation {
     #if DEBUG
-        typealias ReceiptSourceLayoutState = WorkspaceReceiptSourceLayoutState
-
-        typealias ReceiptDestinationEligibility = WorkspaceReceiptDestinationEligibility
-
-        typealias ReceiptParentLookupRoute = WorkspaceReceiptParentLookupRoute
-
-        typealias ReceiptParentLookupFailure = WorkspaceReceiptParentLookupFailure
-
-        typealias ReceiptGateState = WorkspaceReceiptGateState
 
         typealias ReceiptMatchState = WorkspaceReceiptMatchState
-
-        typealias ReceiptCreationOutcome = WorkspaceReceiptCreationOutcome
 
         typealias ReceiptFinalObservation = WorkspaceReceiptFinalObservation
 

@@ -12,11 +12,7 @@ import RepoPromptWorkspaceCore
 import SwiftUI
 
 #if DEBUG
-    func routingLog(_ message: @autoclosure () -> String) {
-        // print("[WindowRouting] \(message())")
-    }
 #else
-    func routingLog(_ message: @autoclosure () -> String) {}
 #endif
 
 public typealias MCPWorkspaceSummary = RepoPromptShared.MCPWorkspaceSummary

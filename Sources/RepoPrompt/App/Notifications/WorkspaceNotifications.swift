@@ -13,7 +13,6 @@ extension Notification.Name {
     /// userInfo: ["managerID": UUID, "workspaceID": UUID]
     static let workspaceRepoPathsDidChange = Notification.Name("workspaceRepoPathsDidChange")
     static let workspacePresetsDidChange = Notification.Name("workspacePresetsDidChange")
-    static let missingBookmarksDidChange = Notification.Name("WorkspaceManagerMissingBookmarksDidChange")
     /// Application update
     static let appWillRestartForUpdate = Notification.Name("appWillRestartForUpdate")
     /// Posted when a window's sticky instance number changes.

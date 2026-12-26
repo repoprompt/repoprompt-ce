@@ -1248,23 +1248,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         }
     }
 
-    private func sendControlRequestWithoutResponse(request: [String: Any]) throws {
-        guard process != nil else {
-            throw ControllerError.processNotRunning
-        }
-        let requestID = makeControlRequestID()
-        let payload = try ClaudeSDKProtocolCodec.encodeControlRequest(requestID: requestID, request: request)
-        writeRawEventLogRecord(
-            kind: "control.request.sent",
-            payload: [
-                "requestID": requestID,
-                "request": request,
-                "expectsResponse": false
-            ] as [String: Any]
-        )
-        try sendLine(payload)
-    }
-
     private func sendLine(_ lineData: Data, shutdownOnFailure: Bool = true, nonblockingWrite: Bool = false) throws {
         #if DEBUG
             if let configurationTestWrite {
@@ -2487,14 +2470,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             configurationTestControlRequest = controlRequest
         }
 
-        package func test_determineTurnStatus(payload: [String: Any], stopReasonHint: String? = nil) -> TurnStatus {
-            determineTurnStatus(from: payload, stopReasonHint: stopReasonHint)
-        }
-
-        package func test_setTurnWasInterrupted(_ value: Bool) {
-            turnWasInterrupted = value
-        }
-
         package func test_effectiveLaunchEnvironment(
             base: [String: String],
             resolverOverrides: [String: String] = [:],
@@ -2515,11 +2490,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             return liveFlagSettingsRequiresProcessRestart(for: nextLaunchEnvironment)
         }
 
-        /// Build the initialize control request payload for testing.
-        package func test_buildInitializeRequest(systemPromptOverride: String? = nil) -> [String: Any] {
-            Self.buildInitializeRequest(systemPromptOverride: systemPromptOverride)
-        }
-
         /// Build the initial flag-settings control request payload for testing.
         package func test_buildApplyFlagSettingsRequest(
             model: String? = nil,
@@ -2535,22 +2505,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel).request
         }
 
-        /// Build the initial permission-mode control request payload for testing.
-        package func test_buildSetPermissionModeRequest(permissionMode: String? = nil) -> [String: Any]? {
-            Self.buildSetPermissionModeRequest(permissionMode: permissionMode ?? config.permissionMode)
-        }
-
         /// Build CLI arguments for testing (verifies prompt flags are absent).
         package func test_buildArguments(
             existingSessionID: String?,
             model: String?
         ) -> [String] {
             buildArguments(existingSessionID: existingSessionID, model: model)
-        }
-
-        @discardableResult
-        package func test_beginTurnTracking() -> UUID {
-            beginTurnTracking()
         }
 
         package func test_handleControlRequest(
@@ -3257,13 +3217,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         let value = nextControlRequestID
         nextControlRequestID += 1
         return "rp-claude-\(value)"
-    }
-
-    @discardableResult
-    private func beginTurnTracking() -> UUID {
-        let id = UUID()
-        correlation.register(id)
-        return id
     }
 
     // MARK: - Legacy positional settlement

@@ -261,7 +261,4 @@ Report the final export path, prompt type, whether you used the fast path or `co
 """
 	}
 
-	/// CLI variant of rp-oracle-export - uses rpce-cli commands.
-	static var rpOracleExportCLI: String { rpOracleExport(variant: .cli) }
-
 }

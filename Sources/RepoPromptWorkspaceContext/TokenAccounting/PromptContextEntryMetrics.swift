@@ -117,8 +117,4 @@ package struct PromptContextEntryMetricsSnapshot: Equatable {
     package func metric(forStandardizedFullPath standardizedFullPath: String) -> PromptContextEntryMetric? {
         metricsByStandardizedFullPath[standardizedFullPath]
     }
-
-    var renderedDisplayPathsByStandardizedFullPath: [String: String] {
-        metricsByStandardizedFullPath.mapValues(\.renderedDisplayPath)
-    }
 }

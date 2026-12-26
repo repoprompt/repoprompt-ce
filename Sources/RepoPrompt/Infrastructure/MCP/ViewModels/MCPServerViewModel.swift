@@ -65,10 +65,6 @@ enum ReadFileAutoSelectionCoverageCertificateLookup: Equatable {
 #if DEBUG
     fileprivate var selectionDebugLoggingEnabled = false
 
-    func setSelectionDebugLogging(enabled: Bool) {
-        selectionDebugLoggingEnabled = enabled
-    }
-
     func selectionLog(_ message: @autoclosure () -> String) {
         if selectionDebugLoggingEnabled {
             print("[Selection] \(message())")
@@ -274,31 +270,10 @@ final class MCPServerViewModel {
         }
     }
 
-    #if DEBUG
-        struct FileToolLookupContextCacheStats: Equatable {
-            let hits: Int
-            let misses: Int
-            let coalescedWaits: Int
-            let staleCompletions: Int
-        }
-    #endif
-
     struct MCPSelectionSlicesMutationResult: Equatable {
         let invalidPaths: [String]
         let resolvedMap: [String: String]
         let snapshot: [UUID: [LineRange]]
-    }
-
-    enum MCPSelectionSliceError: LocalizedError {
-        case workspaceUnavailable
-        case noWorkspaceLoaded
-
-        var errorDescription: String? {
-            switch self {
-            case .workspaceUnavailable: "No active workspace is available."
-            case .noWorkspaceLoaded: "No workspace is currently loaded in this window."
-            }
-        }
     }
 
     private static let enableSteeringDebugLogging = false
