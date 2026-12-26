@@ -1,73 +1,170 @@
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
-import RepoPromptInstrumentation
 import SwiftUI
 
-// Custom groups sit between ungrouped pins and date sections. A grouped thread stays in its
-// group even when pinned. Rows keep their own ids so grouping preserves row identity.
+// Unified collapsible section headers and group-name sheet for the Agent Mode sidebar.
+// Non-UI section sorting and partitioning live in `Models/AgentSidebarSectionProjection.swift`.
 //
-// SEARCH-HELPER: sidebar groups, group sections, collapsible group header.
+// SEARCH-HELPER: sidebar section header, collapsible section header, group name sheet.
 
-extension AgentSidebarDateSectionBuilder {
-    /// Rendered active rows with group sections. With no grouped rows this is exactly
-    /// `renderedActiveRows(for: activeSections(for:))`, so ungrouped workspaces are unchanged.
-    ///
-    /// A collapsed group keeps only its first row as a carrier for the header (`hidesRow`).
-    static func renderedActiveRowsWithGroups(
-        for rows: [AgentModeViewModel.SidebarSession],
-        collapsedGroups: Set<String>,
-        searchText: String = "",
-        now: Date = Date(),
-        calendar: Calendar = .current,
-        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    ) -> [AgentSidebarRenderedActiveRow] {
-        // Search temporarily expands groups without changing the user's saved collapse preference.
-        // Rendering and selection/navigation all use this same effective set.
-        let collapsedGroups = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? collapsedGroups : []
-        guard rows.contains(where: { $0.depth == 0 && $0.searchFieldSource.sidebarGroup != nil }) else {
-            return renderedActiveRows(for: activeSections(for: rows, now: now, calendar: calendar, perfRecorder: perfRecorder))
+/// Unified collapsible header for every sidebar section (Pinned, custom groups, Today/Yesterday/Previous,
+/// Sessions, Overseers, and Archived). Shares the exact `AgentSidebarMetrics` grid so chevrons line up
+/// with the search icon and row status plates, and titles line up with row titles.
+struct AgentSidebarSectionHeader<TrailingContent: View>: View {
+    let title: String
+    let rowCount: Int
+    let isCollapsed: Bool
+    var isFirst: Bool = false
+    var containsActive: Bool = false
+    var attentionCount: Int = 0
+    var subtitleBadge: String?
+    var isDropTargeted: Bool = false
+    var isToggleDisabled: Bool = false
+    var contextMenuItems: (() -> [StableMenuItem])?
+    let onToggle: () -> Void
+    @ViewBuilder let trailingContent: () -> TrailingContent
+
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    @State private var isHovered = false
+    @StateObject private var contextMenuAnchor = StableMenuAnchor()
+
+    private var metrics: AgentSidebarMetrics {
+        AgentSidebarMetrics(preset: fontPreset)
+    }
+
+    init(
+        title: String,
+        rowCount: Int,
+        isCollapsed: Bool,
+        isFirst: Bool = false,
+        containsActive: Bool = false,
+        attentionCount: Int = 0,
+        subtitleBadge: String? = nil,
+        isDropTargeted: Bool = false,
+        isToggleDisabled: Bool = false,
+        contextMenuItems: (() -> [StableMenuItem])? = nil,
+        onToggle: @escaping () -> Void,
+        @ViewBuilder trailingContent: @escaping () -> TrailingContent = { EmptyView() }
+    ) {
+        self.title = title
+        self.rowCount = rowCount
+        self.isCollapsed = isCollapsed
+        self.isFirst = isFirst
+        self.containsActive = containsActive
+        self.attentionCount = attentionCount
+        self.subtitleBadge = subtitleBadge
+        self.isDropTargeted = isDropTargeted
+        self.isToggleDisabled = isToggleDisabled
+        self.contextMenuItems = contextMenuItems
+        self.onToggle = onToggle
+        self.trailingContent = trailingContent
+    }
+
+    private var accessibilityText: String {
+        var parts = ["\(title)", "\(rowCount) \(rowCount == 1 ? "session" : "sessions")", isCollapsed ? "collapsed" : "expanded"]
+        if isCollapsed, attentionCount > 0 {
+            parts.append("\(attentionCount) needing attention")
         }
+        return parts.joined(separator: ", ")
+    }
 
-        var rowsByGroup: [String: [AgentModeViewModel.SidebarSession]] = [:]
-        var orderEntries: [(group: String, order: Int?)] = []
-        var ungrouped: [AgentModeViewModel.SidebarSession] = []
-        for thread in activeGroups(for: rows, now: now, calendar: calendar) {
-            guard let name = thread.rows.first?.searchFieldSource.sidebarGroup else {
-                ungrouped.append(contentsOf: thread.rows)
-                continue
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onToggle) {
+                headerLabel
             }
-            rowsByGroup[name, default: []].append(contentsOf: thread.rows)
-            orderEntries.append((name, thread.rows.first?.searchFieldSource.sidebarGroupOrder))
-        }
+            .buttonStyle(.plain)
+            .disabled(isToggleDisabled)
 
-        var sections = activeSections(for: ungrouped, now: now, calendar: calendar, perfRecorder: perfRecorder)
-        var rendered: [AgentSidebarRenderedActiveRow] = []
-        if sections.first?.bucket == .pinned {
-            appendActiveRows(for: [sections.removeFirst()], to: &rendered)
+            trailingContent()
         }
-        for name in DomainAgentSessionSidebarGroup.orderedGroups(orderEntries) {
-            let groupRows = rowsByGroup[name] ?? []
-            let collapsed = collapsedGroups.contains(name)
-            for (rowIndex, session) in groupRows.enumerated() {
-                if collapsed, rowIndex > 0 { break }
-                rendered.append(AgentSidebarRenderedActiveRow(
-                    session: session,
-                    showsHeader: rowIndex == 0,
-                    isFirstHeader: rendered.isEmpty,
-                    headerTitle: name,
-                    groupName: rowIndex == 0 ? name : nil,
-                    isGroupCollapsed: collapsed,
-                    groupRowCount: groupRows.count,
-                    hidesRow: collapsed
-                ))
+        .padding(.horizontal, metrics.rowHorizontalPadding)
+        .padding(.vertical, fontPreset.scaledClamped(3, max: 4))
+        .background(headerBackground)
+        .padding(.top, isFirst ? metrics.firstSectionHeaderTopPadding : fontPreset.scaledClamped(12, max: 18))
+        .padding(.bottom, fontPreset.scaledClamped(2, max: 4))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onHover { isHovered = $0 }
+        .overlay(headerContextMenuOverlay)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var headerLabel: some View {
+        let chevronColor: Color = isHovered && !isToggleDisabled ? .secondary : .secondary.opacity(0.6)
+        let titleColor: Color = isHovered && !isToggleDisabled ? .primary : .secondary
+        return HStack(spacing: 5) {
+            HStack(spacing: metrics.rowSpacing) {
+                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
+                    .foregroundStyle(chevronColor)
+                    .frame(width: AgentSidebarMetrics.statusPlateSize)
+                Text(title)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
             }
+            Text("\(rowCount)")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .regular).monospacedDigit())
+                .foregroundStyle(.tertiary)
+
+            collapsedStatusDot
+            subtitleBadgeView
+            Spacer(minLength: 0)
         }
-        appendActiveRows(for: sections, to: &rendered)
-        return rendered
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var collapsedStatusDot: some View {
+        if isCollapsed, attentionCount > 0 {
+            Circle()
+                .fill(Color.orange)
+                .frame(width: 6, height: 6)
+                .hoverTooltip("\(attentionCount) \(attentionCount == 1 ? "session needs" : "sessions need") attention")
+        } else if isCollapsed, containsActive {
+            Circle()
+                .fill(Color.accentColor.opacity(0.8))
+                .frame(width: 5, height: 5)
+                .hoverTooltip("Contains active session")
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleBadgeView: some View {
+        if let subtitleBadge {
+            Text(subtitleBadge)
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color(NSColor.labelColor).opacity(0.06))
+                )
+        }
+    }
+
+    private var headerBackground: some View {
+        let radius = fontPreset.scaledClamped(8, max: 10)
+        return RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .fill(isDropTargeted ? Color.accentColor.opacity(0.14) : Color.clear)
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+            )
+    }
+
+    @ViewBuilder
+    private var headerContextMenuOverlay: some View {
+        if let contextMenuItems {
+            StableMenuContextRegion(anchor: contextMenuAnchor, items: contextMenuItems)
+                .accessibilityHidden(true)
+        }
     }
 }
 
-/// Header for one sidebar group: title, row count, and a collapse chevron.
+/// Backwards-compatible convenience alias for custom group headers.
 struct AgentSidebarGroupSectionHeader: View {
     let title: String
     let rowCount: Int
@@ -75,38 +172,57 @@ struct AgentSidebarGroupSectionHeader: View {
     var isFirst: Bool = false
     let onToggle: () -> Void
 
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    var body: some View {
+        AgentSidebarSectionHeader(
+            title: title,
+            rowCount: rowCount,
+            isCollapsed: isCollapsed,
+            isFirst: isFirst,
+            onToggle: onToggle
+        )
+    }
+}
 
-    private var metrics: AgentSidebarMetrics {
-        AgentSidebarMetrics(preset: fontPreset)
+/// Compact sheet for creating or renaming a custom sidebar group.
+struct AgentSidebarGroupNameSheet: View {
+    let title: String
+    let confirmLabel: String
+    @Binding var groupNameText: String
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
+
+    @FocusState private var isFocused: Bool
+
+    private var normalizedName: String? {
+        DomainAgentSessionSidebarGroup.normalizedName(groupNameText)
     }
 
     var body: some View {
-        Button(action: onToggle) {
-            HStack(spacing: 4) {
-                HStack(spacing: metrics.rowSpacing) {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: AgentSidebarMetrics.statusPlateSize)
-                    Text(title)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Text("\(rowCount)")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .regular))
-                    .foregroundStyle(.tertiary)
-                Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
+                .font(.headline)
+
+            TextField("Group name", text: $groupNameText)
+                .textFieldStyle(.roundedBorder)
+                .focused($isFocused)
+                .onSubmit(submitIfValid)
+
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button(confirmLabel, action: submitIfValid)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(normalizedName == nil)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, metrics.rowHorizontalPadding)
-        .padding(.top, isFirst ? metrics.firstSectionHeaderTopPadding : fontPreset.scaledClamped(14, max: 20))
-        .padding(.bottom, fontPreset.scaledClamped(4, max: 6))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityAddTraits(.isHeader)
-        .accessibilityLabel("\(title), \(rowCount) sessions, \(isCollapsed ? "collapsed" : "expanded")")
+        .padding(18)
+        .frame(width: 300)
+        .onAppear { isFocused = true }
+    }
+
+    private func submitIfValid() {
+        guard let name = normalizedName else { return }
+        onConfirm(name)
     }
 }

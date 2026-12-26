@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 // Overseers tab layout. Only this tab nests by oversight; All, Pinned and Active keep the ordinary
 // sidebar. Each overseer is a top-level row with the sessions it oversees one level beneath it.
@@ -44,8 +45,12 @@ enum AgentSidebarOverseerSectionBuilder {
         relations: Set<AgentSidebarOverseerRelation>,
         matchesSearch: ((AgentModeViewModel.SidebarSession) -> Bool)?,
         collapsedKeys: Set<AgentSidebarThreadKey>,
+        collapsedSections: Set<AgentSidebarSectionID> = [],
         currentTabID: UUID?,
-        attentionTabIDs: Set<UUID>
+        attentionTabIDs: Set<UUID>,
+        sortConfig: AgentSidebarSortConfiguration = .default,
+        attentionStates: [UUID: AgentSessionRunState] = [:],
+        liveStates: [UUID: AgentSessionRunState] = [:]
     ) -> AgentSidebarOverseerPresentation {
         var rowBySessionID: [UUID: AgentModeViewModel.SidebarSession] = [:]
         var position: [UUID: Int] = [:]
@@ -65,12 +70,39 @@ enum AgentSidebarOverseerSectionBuilder {
         func rank(_ row: AgentModeViewModel.SidebarSession) -> Int {
             row.sessionID.flatMap { position[$0] } ?? .max
         }
-        /// Pinned first, then newest activity, then sidebar order.
-        func newestFirst(_ lhs: AgentModeViewModel.SidebarSession, _ rhs: AgentModeViewModel.SidebarSession) -> Bool {
+        /// Sort within each relationship level. A child never moves its overseer,
+        /// and a shared child keeps one occurrence under every relevant overseer.
+        func precedes(_ lhs: AgentModeViewModel.SidebarSession, _ rhs: AgentModeViewModel.SidebarSession) -> Bool {
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            switch sortConfig.mode {
+            case .name:
+                let comparison = lhs.title.localizedStandardCompare(rhs.title)
+                if comparison != .orderedSame {
+                    return sortConfig.effectiveIsReversed ? comparison == .orderedDescending : comparison == .orderedAscending
+                }
+                return rank(lhs) < rank(rhs)
+            case .attention:
+                let left = AgentSidebarRowSorter.attentionTier(
+                    live: liveStates[lhs.tabID] ?? lhs.searchFieldSource.runState, unseen: attentionStates[lhs.tabID]
+                )
+                let right = AgentSidebarRowSorter.attentionTier(
+                    live: liveStates[rhs.tabID] ?? rhs.searchFieldSource.runState, unseen: attentionStates[rhs.tabID]
+                )
+                if left != right { return left < right }
+            case .custom:
+                if lhs.isPinned {
+                    let left = lhs.searchFieldSource.pinnedOrder ?? .max
+                    let right = rhs.searchFieldSource.pinnedOrder ?? .max
+                    if left != right { return left < right }
+                }
+            case .recentActivity:
+                break
+            }
             let lhsDate = lhs.lastUserMessageAt ?? lhs.activityDate
             let rhsDate = rhs.lastUserMessageAt ?? rhs.activityDate
-            if lhsDate != rhsDate { return lhsDate > rhsDate }
+            if lhsDate != rhsDate {
+                return sortConfig.effectiveIsReversed ? lhsDate < rhsDate : lhsDate > rhsDate
+            }
             return rank(lhs) < rank(rhs)
         }
 
@@ -80,29 +112,19 @@ enum AgentSidebarOverseerSectionBuilder {
             guard let sessionID = row.sessionID, rowBySessionID[sessionID]?.id == row.id else { return false }
             return overseen[sessionID]?.isEmpty == false
         }
-        let orderedRoots = rootRows.filter(\.isPinned) + rootRows.filter { !$0.isPinned }
+        let orderedRoots = rootRows.sorted(by: precedes)
         let rootSessionIDs = Set(orderedRoots.compactMap(\.sessionID))
 
+        let effectiveCollapsedSections = matchesSearch == nil ? collapsedSections : []
         var rendered: [AgentSidebarRenderedActiveRow] = []
-        var pendingHeader: String? = overseersTitle
-        func append(_ session: AgentModeViewModel.SidebarSession, id: AgentSidebarActiveOccurrenceID) {
-            let header = pendingHeader
-            pendingHeader = nil
-            rendered.append(AgentSidebarRenderedActiveRow(
-                session: session,
-                showsHeader: header != nil,
-                isFirstHeader: header != nil && rendered.isEmpty,
-                headerTitle: header ?? "",
-                occurrenceID: id
-            ))
-        }
 
+        var overseerEntries: [(session: AgentModeViewModel.SidebarSession, id: AgentSidebarActiveOccurrenceID)] = []
         for root in orderedRoots {
             guard let rootSessionID = root.sessionID else { continue }
             let allChildren = (overseen[rootSessionID] ?? [])
                 .compactMap { rowBySessionID[$0] }
                 .filter { $0.sessionID != rootSessionID }
-                .sorted(by: newestFirst)
+                .sorted(by: precedes)
             let children: [AgentModeViewModel.SidebarSession]
             if let matchesSearch {
                 if matchesSearch(root) {
@@ -118,18 +140,21 @@ enum AgentSidebarOverseerSectionBuilder {
             let containsCurrent = currentTabID.map { current in children.contains { $0.tabID == current } } ?? false
             let isCollapsed = !children.isEmpty && matchesSearch == nil
                 && collapsedKeys.contains(key) && !containsCurrent
-            append(root.withThreadPresentation(
-                depth: 0,
-                threadKey: key,
-                hasThreadChildren: !children.isEmpty,
-                isThreadCollapsed: isCollapsed,
-                hiddenThreadDescendantCount: isCollapsed ? children.count : 0,
-                hiddenThreadDescendantAttentionCount: isCollapsed ? children.count(where: { attentionTabIDs.contains($0.tabID) }) : 0,
-                threadActivityDate: root.lastUserMessageAt ?? root.activityDate
-            ), id: .overseerRoot(root.tabID))
+            overseerEntries.append((
+                root.withThreadPresentation(
+                    depth: 0,
+                    threadKey: key,
+                    hasThreadChildren: !children.isEmpty,
+                    isThreadCollapsed: isCollapsed,
+                    hiddenThreadDescendantCount: isCollapsed ? children.count : 0,
+                    hiddenThreadDescendantAttentionCount: isCollapsed ? children.count(where: { attentionTabIDs.contains($0.tabID) }) : 0,
+                    threadActivityDate: root.lastUserMessageAt ?? root.activityDate
+                ),
+                .overseerRoot(root.tabID)
+            ))
             guard !isCollapsed else { continue }
             for child in children {
-                append(
+                overseerEntries.append((
                     child.withThreadPresentation(
                         depth: 1,
                         threadKey: nil,
@@ -139,8 +164,35 @@ enum AgentSidebarOverseerSectionBuilder {
                         hiddenThreadDescendantAttentionCount: 0,
                         threadActivityDate: child.lastUserMessageAt ?? child.activityDate
                     ),
-                    id: .overseen(overseerTabID: root.tabID, tabID: child.tabID)
-                )
+                    .overseen(overseerTabID: root.tabID, tabID: child.tabID)
+                ))
+            }
+        }
+
+        if !overseerEntries.isEmpty {
+            let isSectionCollapsed = effectiveCollapsedSections.contains(.overseers)
+            let containsActive = currentTabID.map { active in overseerEntries.contains { $0.session.tabID == active } } ?? false
+            let attentionCount = overseerEntries.reduce(0) { count, entry in
+                count + (attentionTabIDs.contains(entry.session.tabID) ? 1 : 0)
+                    + entry.session.hiddenThreadDescendantAttentionCount
+            }
+            for (index, entry) in overseerEntries.enumerated() {
+                if isSectionCollapsed, index > 0 { break }
+                rendered.append(AgentSidebarRenderedActiveRow(
+                    session: entry.session,
+                    showsHeader: index == 0,
+                    isFirstHeader: rendered.isEmpty,
+                    headerTitle: overseersTitle,
+                    sectionID: index == 0 ? .overseers : nil,
+                    containingSection: .overseers,
+                    isSectionCollapsed: isSectionCollapsed,
+                    sectionRowCount: overseerEntries.count,
+                    sectionContainsActive: containsActive,
+                    sectionAttentionCount: attentionCount,
+                    suppressesInlinePinIndicator: false,
+                    hidesRow: isSectionCollapsed,
+                    occurrenceID: entry.id
+                ))
             }
         }
 
@@ -152,25 +204,42 @@ enum AgentSidebarOverseerSectionBuilder {
                   !observerIDs.contains(where: { rowBySessionID[$0] != nil })
             else { return false }
             return matchesSearch?(row) ?? true
-        }.sorted(by: newestFirst)
-        pendingHeader = elsewhereTitle
-        for row in elsewhere {
-            append(
-                row.withThreadPresentation(
-                    depth: 0,
-                    threadKey: nil,
-                    hasThreadChildren: false,
-                    isThreadCollapsed: false,
-                    hiddenThreadDescendantCount: 0,
-                    hiddenThreadDescendantAttentionCount: 0,
-                    threadActivityDate: row.lastUserMessageAt ?? row.activityDate
-                ),
-                id: .elsewhere(row.tabID)
-            )
+        }.sorted(by: precedes)
+
+        if !elsewhere.isEmpty {
+            let isSectionCollapsed = effectiveCollapsedSections.contains(.overseenElsewhere)
+            let containsActive = currentTabID.map { active in elsewhere.contains { $0.tabID == active } } ?? false
+            let attentionCount = elsewhere.count(where: { attentionTabIDs.contains($0.tabID) })
+            for (index, row) in elsewhere.enumerated() {
+                if isSectionCollapsed, index > 0 { break }
+                rendered.append(AgentSidebarRenderedActiveRow(
+                    session: row.withThreadPresentation(
+                        depth: 0,
+                        threadKey: nil,
+                        hasThreadChildren: false,
+                        isThreadCollapsed: false,
+                        hiddenThreadDescendantCount: 0,
+                        hiddenThreadDescendantAttentionCount: 0,
+                        threadActivityDate: row.lastUserMessageAt ?? row.activityDate
+                    ),
+                    showsHeader: index == 0,
+                    isFirstHeader: rendered.isEmpty,
+                    headerTitle: elsewhereTitle,
+                    sectionID: index == 0 ? .overseenElsewhere : nil,
+                    containingSection: .overseenElsewhere,
+                    isSectionCollapsed: isSectionCollapsed,
+                    sectionRowCount: elsewhere.count,
+                    sectionContainsActive: containsActive,
+                    sectionAttentionCount: attentionCount,
+                    suppressesInlinePinIndicator: false,
+                    hidesRow: isSectionCollapsed,
+                    occurrenceID: .elsewhere(row.tabID)
+                ))
+            }
         }
 
         var seen = Set<UUID>()
-        let unique = rendered.map(\.session).filter { seen.insert($0.tabID).inserted }
+        let unique = rendered.filter { !$0.hidesRow }.map(\.session).filter { seen.insert($0.tabID).inserted }
         return AgentSidebarOverseerPresentation(renderedRows: rendered, orderedUniqueSessions: unique)
     }
 }

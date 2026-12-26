@@ -93,14 +93,33 @@ struct AgentSidebarRenderedActiveRow: Identifiable {
     let showsHeader: Bool
     let isFirstHeader: Bool
     let headerTitle: String
-    /// Set on the first row of a sidebar group section; its header is collapsible.
-    var groupName: String?
-    var isGroupCollapsed = false
-    var groupRowCount = 0
-    /// A collapsed group's first row carries only the header.
+    /// Typed section identifier for the header when `showsHeader` is true.
+    var sectionID: AgentSidebarSectionID?
+    /// Section this row belongs to (present on every row for drag/drop and pin suppression).
+    var containingSection: AgentSidebarSectionID?
+    var isSectionCollapsed = false
+    var sectionRowCount = 0
+    var sectionContainsActive = false
+    var sectionAttentionCount = 0
+    /// True when the row renders inside the dedicated `Pinned` section so inline pin icons hide.
+    var suppressesInlinePinIndicator = false
+    /// A collapsed section's first row carries only the header.
     var hidesRow = false
     /// Set only when a session can render more than once (Overseers tab).
     var occurrenceID: AgentSidebarActiveOccurrenceID?
+
+    /// Convenience accessor for custom group headers.
+    var groupName: String? {
+        sectionID?.groupName
+    }
+
+    var isGroupCollapsed: Bool {
+        sectionID?.groupName != nil && isSectionCollapsed
+    }
+
+    var groupRowCount: Int {
+        sectionID?.groupName != nil ? sectionRowCount : 0
+    }
 
     var id: AgentSidebarActiveOccurrenceID {
         occurrenceID ?? .canonical(session.id)
@@ -215,6 +234,8 @@ extension AgentModeViewModel {
         var liveOverseerRelations: Set<AgentSidebarOverseerRelation> = []
         /// Live running/waiting tabs; non-empty only while the Active tab is selected.
         var liveActiveTabIDs: Set<UUID> = []
+        /// Live run states keyed by tab ID; populated only when Attention sort mode is active.
+        var liveAttentionRunStates: [UUID: AgentSessionRunState] = [:]
         /// Live unsent foreground draft tabs (opened via New Session before first send).
         var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
@@ -227,6 +248,14 @@ extension AgentModeViewModel {
         let filteredSessions: [SidebarSession]
         let pagedSessions: [SidebarSession]
         let effectiveVisibleSessionCount: Int
+        /// Count of filtered rows eligible for paging (excludes rows hidden inside collapsed sections).
+        var expandableSessionCount: Int?
+        var sectionSummaries: [AgentSidebarSectionID: AgentSidebarSectionSummary] = [:]
+        var collapsedHeaderRowIDs: Set<UUID> = []
+        var availableSectionIDs: [AgentSidebarSectionID] = []
+        var availableGroupNames: [String] = []
+        var hasManualOrder: Bool = false
+        var isRestoringBaseline: Bool = false
         let archivedSessionTabsForHeader: [StashedTab]
         let pagedArchivedSessionTabsForRows: [StashedTab]
         let archivedDateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
@@ -239,11 +268,11 @@ extension AgentModeViewModel {
         var overseerRenderedRows: [AgentSidebarRenderedActiveRow]?
 
         var hasMoreSessions: Bool {
-            filteredSessions.count > effectiveVisibleSessionCount
+            (expandableSessionCount ?? filteredSessions.count) > effectiveVisibleSessionCount
         }
 
         var remainingSessionCount: Int {
-            max(0, filteredSessions.count - effectiveVisibleSessionCount)
+            max(0, (expandableSessionCount ?? filteredSessions.count) - effectiveVisibleSessionCount)
         }
 
         var hasMoreArchivedSessions: Bool {
@@ -296,6 +325,7 @@ extension AgentModeViewModel {
         let pinnedOrder: Int?
         let sidebarGroup: String?
         let sidebarGroupOrder: Int?
+        var sidebarGroupItemOrder: Int?
         let color: String?
         let lastModified: Date
     }

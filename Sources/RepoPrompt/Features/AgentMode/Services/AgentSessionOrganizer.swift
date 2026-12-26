@@ -21,6 +21,7 @@ struct AgentSessionOrganizeState: Equatable {
     var pinnedOrder: Int?
     var sidebarGroup: String?
     var sidebarGroupOrder: Int?
+    var sidebarGroupItemOrder: Int?
     /// `idle` when there is no live run; `unknown` when it cannot be established.
     var runState: DomainDelegationScopeTargetState
 }
@@ -124,7 +125,7 @@ protocol AgentSessionOrganizingMetadataBackend: AnyObject {
     func setPinnedRanks(_ ranks: [UUID: Int?]) -> Set<UUID>
     /// Returns the sessions whose group changed.
     func setGroup(_ group: String?, order: Int?, sessionIDs: [UUID]) -> Set<UUID>
-    func setGroups(_ groups: [UUID: (name: String?, order: Int?)]) -> Set<UUID>
+    func setGroups(_ groups: [UUID: (name: String?, order: Int?, itemOrder: Int?)]) -> Set<UUID>
     /// Group order is a workspace presentation edit, not a session payload write. The backend
     /// compares the captured mirrors and authority at commit, and acknowledges its one writer.
     func commitGroupOrderValues(
@@ -156,14 +157,6 @@ protocol AgentSessionOrganizingLifecycleBackend: AnyObject {
 extension AgentSessionOrganizingMetadataBackend {
     func rename(_ names: [UUID: String]) -> Set<UUID> {
         Set(names.compactMap { id, name in rename(id, to: name) ? id : nil })
-    }
-
-    func setGroups(_ groups: [UUID: (name: String?, order: Int?)]) -> Set<UUID> {
-        var changed: Set<UUID> = []
-        for (id, group) in groups {
-            changed.formUnion(setGroup(group.name, order: group.order, sessionIDs: [id]))
-        }
-        return changed
     }
 
     func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID> {
@@ -308,7 +301,10 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingReadBackend,
             }
         }
         let rows = targetWindow.agentModeViewModel.sidebarSessions(for: tabs)
-        return AgentModeViewModel.sidebarDisplayOrder(rows, collapsedGroups: [])
+        // The tools edit Custom Order. Preview the same expanded thread and group layout
+        // even when this window is currently displaying a different temporary sort.
+        let ordered = AgentSidebarRowSorter.sort(rows, config: .init(mode: .custom))
+        return AgentModeViewModel.sidebarDisplayOrder(ordered, collapsedGroups: [])
             .filter { $0.isPinned && $0.sessionID != nil }
     }
 
@@ -387,6 +383,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingReadBackend,
                 guard tabIDs.contains(tab.id) else { return false }
                 let nextOrder = group == nil ? nil : order
                 guard tab.sidebarGroup != group || tab.sidebarGroupOrder != nextOrder else { return false }
+                if tab.sidebarGroup != group { tab.sidebarGroupItemOrder = nil }
                 tab.sidebarGroup = group
                 tab.sidebarGroupOrder = nextOrder
                 return true
@@ -398,11 +395,14 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingReadBackend,
         return changed
     }
 
-    func setGroups(_ groups: [UUID: (name: String?, order: Int?)]) -> Set<UUID> {
+    func setGroups(_ groups: [UUID: (name: String?, order: Int?, itemOrder: Int?)]) -> Set<UUID> {
         writeActiveTabField(Array(groups.keys)) { tab, id in
             guard let group = groups[id] else { return false }
             let order = group.name == nil ? nil : group.order
-            guard tab.sidebarGroup != group.name || tab.sidebarGroupOrder != order else { return false }
+            let itemOrder = group.name == nil ? nil : group.itemOrder
+            guard tab.sidebarGroup != group.name || tab.sidebarGroupOrder != order ||
+                tab.sidebarGroupItemOrder != itemOrder else { return false }
+            tab.sidebarGroupItemOrder = itemOrder
             tab.sidebarGroup = group.name
             tab.sidebarGroupOrder = order
             return true
@@ -1004,6 +1004,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingReadBackend,
             pinnedOrder: location.tab.pinnedOrder,
             sidebarGroup: location.tab.sidebarGroup,
             sidebarGroupOrder: location.tab.sidebarGroupOrder,
+            sidebarGroupItemOrder: location.tab.sidebarGroupItemOrder,
             runState: runState
         )
     }
