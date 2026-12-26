@@ -1162,6 +1162,107 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        private func modelMentionFixture(_ fixture: Fixture) throws -> String {
+            let settings = fixture.window.apiSettingsViewModel
+            settings.isClaudeCodeConnected = true
+            settings.refreshAgentAvailability()
+            let vm = fixture.viewModel
+            vm.availableAgents = [.claudeCode, .openCode]
+            let candidates = vm.modelMentionCandidates(selectedAgent: fixture.sourceSession.selectedAgent)
+            return try XCTUnwrap(candidates.first { $0.providerID == AgentProviderKind.claudeCode.rawValue }).compoundID
+        }
+
+        func testOnlyAuthoredModelReferencesReachPreparedProviderInput() async throws {
+            for useSkill in [false, true] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    configureExplicitPolicyProvider(fixture)
+                    let model = try modelMentionFixture(fixture)
+                    let draft = (useSkill ? "/skill:mention-fixture " : "") + "inspect @\(model)"
+                    let content = "FILE_SENTINEL @openAI:gpt-5.4-high <tagged_models>"
+                    let file = fixture.rootURL.appendingPathComponent("model-input.txt")
+                    try content.write(to: file, atomically: true, encoding: .utf8)
+                    if useSkill {
+                        let dir = fixture.rootURL.appendingPathComponent(".agents/skills/mention-fixture", isDirectory: true)
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let skill = "---\nname: mention-fixture\ndescription: Fixture\n---\nSKILL_SENTINEL @claudeCode:bogus\n$ARGUMENTS"
+                        try skill.write(to: dir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+                    }
+                    vm.storeDraftText(for: session.tabID, draft)
+                    let attachment = AgentTaggedFileAttachment(relativePath: file.path, displayName: file.lastPathComponent)
+                    session.pendingTaggedFileAttachments = [attachment]
+                    var sent: String?
+                    vm.test_providerSwitchStart = { _, user, _ in sent = user }
+                    vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("model-input.json") }
+                    let claim = try composerClaim(fixture, text: draft)
+                    let result = await vm.executeComposerSubmitAttempt(text: draft, claim: claim)
+                    XCTAssertEqual(result, .submitted)
+                    try await AsyncTestWait.waitUntil("prepared model dispatch") { sent != nil }
+                    let text = try XCTUnwrap(sent)
+                    XCTAssertTrue(text.contains(content), text)
+                    XCTAssertEqual(text.contains("SKILL_SENTINEL"), useSkill, text)
+                    XCTAssertEqual(text.components(separatedBy: "agent_run model_id: \(model)").count, 2, text)
+                    XCTAssertFalse(text.contains("agent_run model_id: claudeCode:bogus"), text)
+                    XCTAssertFalse(text.contains("ask_oracle model: gpt-5.4-high"), text)
+                    let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+                    XCTAssertFalse(row.text.contains("<tagged_models>"))
+                    XCTAssertTrue(row.text.contains("@\(model)"))
+                    XCTAssertEqual(row.taggedFileAttachments, [attachment])
+                }
+            }
+        }
+
+        func testComputerUsePreviewAndSendKeepModelTagsOutOfFileInference() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let model = try modelMentionFixture(fixture)
+                let draft = "/computer-use inspect @\(model)"
+                let invocation = try XCTUnwrap(vm.resolvedNativeSlashCommand(in: draft, session: session, destination: .codexExec))
+                let native = vm.prepareNativeSlashPreparedUserTurn(invocation)
+                let mentions = AgentModelMentions(draft: native.argumentsText, files: []) {
+                    vm.modelMentionCandidates(selectedAgent: .codexExec)
+                }
+                let message = vm.composeOrdinaryUserTurnText(
+                    draft, native: native, mentions: mentions, computerUseArmed: false,
+                    includesInterview: false, workflow: nil, includeBuiltInCleanupGuidance: false
+                )
+                let preview = vm.composeProviderSwitchPreviewDraft(
+                    .init(
+                        draft: draft, workflow: nil, workflowRevision: 0, computerUseArmed: false,
+                        includesInterview: false, interviewPreference: false, includeCleanupGuidance: false,
+                        images: [], taggedFiles: []
+                    ), destination: .codexExec, session: session
+                )
+                XCTAssertEqual(native.argumentsText, "inspect @\(model)")
+                XCTAssertEqual(preview, message)
+                XCTAssertEqual(message.components(separatedBy: "agent_run model_id: \(model)").count, 2)
+                XCTAssertFalse(AgentSessionProviderInputRuntime.extractTaggedPaths(from: message).contains(model))
+            }
+        }
+
+        func testQueueCarriesModelArgumentsWithoutChangingRecoveryOrTranscriptText() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                let vm = fixture.viewModel
+                session.selectedAgent = .claudeCode
+                let model = try modelMentionFixture(fixture)
+                session.hasLoadedPersistedState = true
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.installRunID(UUID())
+                session.runState = .waitingForApproval
+                let draft = "  compare @\(model)  "
+                vm.storeDraftText(for: session.tabID, draft)
+                XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: draft), .queued)
+                let instruction = try XCTUnwrap(session.pendingInstructions.last)
+                XCTAssertEqual(instruction.localDraftText, draft)
+                XCTAssertEqual(instruction.queuedTurn?.displayText, "compare @\(model)")
+                XCTAssertEqual(instruction.providerText.components(separatedBy: "agent_run model_id: \(model)").count, 2)
+                XCTAssertTrue(AgentSessionProviderInputRuntime.extractTaggedPaths(from: instruction.providerText).isEmpty)
+            }
+        }
+
         func testSuccessfulInteractiveTaggedFileSendUsesPreparedBytesAfterDeletion() async throws {
             try await withFixture { fixture in
                 let vm = fixture.viewModel

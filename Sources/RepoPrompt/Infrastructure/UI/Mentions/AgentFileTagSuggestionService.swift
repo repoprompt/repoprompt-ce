@@ -51,6 +51,10 @@ final class AgentFileTagSuggestionService {
     }
 
     func suggestions(for rawQuery: String) async -> [MentionSuggestion] {
+        await scoredSuggestions(for: rawQuery).map(\.suggestion)
+    }
+
+    func scoredSuggestions(for rawQuery: String) async -> [ScoredMentionSuggestion] {
         guard let store else { return [] }
 
         let lookupContext = await currentLookupContext()
@@ -63,13 +67,21 @@ final class AgentFileTagSuggestionService {
         if query.isEmpty {
             let selected = await selectedSuggestionsForEmptyQuery(store: store, lookupContext: lookupContext)
             if !selected.isEmpty {
-                return Array(selected.prefix(maxResults))
+                return selected.prefix(maxResults).enumerated().map { index, suggestion in
+                    ScoredMentionSuggestion(suggestion: suggestion, score: 1000, tieBreakerOrder: index)
+                }
             }
             let currentGeneration = await store.catalogGeneration(rootScope: lookupContext.rootScope)
             if !cachedCandidates.isEmpty,
                cachedGenerationSignature == currentGeneration
             {
-                return Array(cachedCandidates.prefix(maxResults)).map { makeSuggestion(from: $0) }
+                return cachedCandidates.prefix(maxResults).enumerated().map { index, candidate in
+                    ScoredMentionSuggestion(
+                        suggestion: makeSuggestion(from: candidate),
+                        score: 500,
+                        tieBreakerOrder: index
+                    )
+                }
             }
             cachedCandidates.removeAll()
             cachedGenerationSignature = nil
@@ -267,7 +279,7 @@ final class AgentFileTagSuggestionService {
         return file.standardizedRelativePath
     }
 
-    private func scoredSuggestions(from candidates: [FileCandidate], query: RepoSearchQuery) -> [MentionSuggestion] {
+    private func scoredSuggestions(from candidates: [FileCandidate], query: RepoSearchQuery) -> [ScoredMentionSuggestion] {
         let scoringCandidates = candidates.map {
             RepoSearchBatchScorer.Candidate(
                 name: $0.matchName,
@@ -303,7 +315,14 @@ final class AgentFileTagSuggestionService {
 
         return scored
             .prefix(maxResults)
-            .map { makeSuggestion(from: $0.candidate) }
+            .enumerated()
+            .map { index, entry in
+                ScoredMentionSuggestion(
+                    suggestion: makeSuggestion(from: entry.candidate),
+                    score: entry.score,
+                    tieBreakerOrder: index
+                )
+            }
     }
 
     /// Build the suggestion list for a bare `@` from the active stored selection.

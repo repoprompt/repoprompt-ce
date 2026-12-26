@@ -50,18 +50,36 @@ struct MentionSuggestionRowView: View {
                 .frame(width: 22, height: 22)
 
             // Text content
-            VStack(alignment: .leading, spacing: 1) {
-                Text(suggestion.displayName)
-                    .font(.system(size: FontScalePreset.current.rawValue))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                if let subtitle = suggestion.subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: max(FontScalePreset.current.rawValue - 3, 9)))
-                        .foregroundStyle(.secondary)
+            if suggestion.kind == .model {
+                HStack(spacing: 6) {
+                    Text(suggestion.displayName)
+                        .font(.system(size: FontScalePreset.current.rawValue))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .layoutPriority(1)
+
+                    if let subtitle = suggestion.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: max(FontScalePreset.current.rawValue - 1, 10)))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(suggestion.displayName)
+                        .font(.system(size: FontScalePreset.current.rawValue))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let subtitle = suggestion.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: max(FontScalePreset.current.rawValue - 3, 9)))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
 
@@ -90,10 +108,14 @@ struct MentionSuggestionRowView: View {
     // MARK: - Icon helpers
 
     private var iconName: String {
+        if let customIcon = suggestion.iconSystemName, !customIcon.isEmpty {
+            return customIcon
+        }
         switch suggestion.kind {
-        case .folder: "folder.fill"
-        case .file: "doc.text.fill"
-        case .skill: "terminal"
+        case .folder: return "folder.fill"
+        case .file: return "doc.text.fill"
+        case .skill: return "terminal"
+        case .model: return "sparkles"
         }
     }
 
@@ -102,6 +124,7 @@ struct MentionSuggestionRowView: View {
         case .folder: .blue
         case .file: Color(.secondaryLabelColor)
         case .skill: Color(.secondaryLabelColor)
+        case .model: .accentColor
         }
     }
 }

@@ -1048,6 +1048,7 @@ extension AgentComposerView {
     }
 
     func handleFileTagCommitted(_ suggestion: MentionSuggestion) {
+        guard suggestion.kind != .model else { return }
         guard let tabID = currentTabID, canMutateAttachments(tabID: tabID) else { return }
         let attachmentDisplayName = AgentFileMentionText.attachmentDisplayName(for: suggestion)
         actions.commitTaggedFile(tabID, suggestion, attachmentDisplayName)
@@ -1068,7 +1069,10 @@ extension AgentComposerView {
                 AgentFileMentionText.removingTaggedMention(
                     displayName: attachment.displayName,
                     relativePath: attachment.relativePath,
-                    from: localInputText
+                    from: localInputText,
+                    isEligibleModel: { id in
+                        actions.modelMentionCandidates(props.selectedAgent).contains { $0.compoundID == id }
+                    }
                 ),
                 isExternalUpdate: true
             )

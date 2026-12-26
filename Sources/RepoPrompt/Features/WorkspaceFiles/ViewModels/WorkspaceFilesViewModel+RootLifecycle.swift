@@ -1051,7 +1051,7 @@ extension WorkspaceFilesViewModel {
                     refreshRootFolderState()
                 }
                 return
-            case .skill:
+            case .skill, .model:
                 return
             }
         }
@@ -1095,7 +1095,7 @@ extension WorkspaceFilesViewModel {
                     refreshRootFolderState()
                 }
                 return
-            case .skill:
+            case .skill, .model:
                 return
             }
         }
