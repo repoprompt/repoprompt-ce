@@ -343,12 +343,6 @@ extension AgentModeChatDetailView {
         requestScroll(proxy, intent: .bottom(animated: false, reason: .nearBottomReengaged), immediate: true)
     }
 
-    func forceRepinDetachedAtActualBottom(proxy: ScrollViewProxy) {
-        pinToLiveBottom()
-        beginRepinGrace(reason: .nearBottomReengaged)
-        requestScroll(proxy, intent: .bottom(animated: false, reason: .nearBottomReengaged), immediate: true)
-    }
-
     var shouldBreakPinnedProgrammaticScrollForFreshUpwardIntent: Bool {
         isPinnedToLiveBottom
             && !userDetachedAutoFollow

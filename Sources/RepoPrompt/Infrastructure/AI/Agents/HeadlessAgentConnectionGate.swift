@@ -336,10 +336,6 @@ actor HeadlessAgentConnectionGate {
             waiter.cancel()
         }
 
-        func debugWaitingCount() -> Int {
-            waitingContinuations.count
-        }
-
         func debugActiveConnectionID() -> UUID? {
             activeConnectionID
         }

@@ -44,42 +44,6 @@ extension AgentModelCatalog {
         return false
     }
 
-    @discardableResult
-    static func updateClaudeLastUsedEffortIfEncoded(
-        agentKind: AgentProviderKind,
-        rawModel: String,
-        defaults: UserDefaults = .standard
-    ) -> ClaudeCodeEffortLevel? {
-        guard agentKind.usesClaudeTooling else { return nil }
-        let specifier = ClaudeModelSpecifier(raw: rawModel)
-        guard let effort = specifier.effortLevel,
-              claudeEffort(effort, isSupportedForBaseModelRaw: specifier.baseModel, agentKind: agentKind),
-              updateLastUsedEffortIfEncoded(agentKind: agentKind, rawModel: rawModel, defaults: defaults)
-        else {
-            return nil
-        }
-        return effort
-    }
-
-    static func expandedClaudeOptions(from baseOptions: [AgentModelOption], agentKind: AgentProviderKind) -> [AgentModelOption] {
-        baseOptions.flatMap { option -> [AgentModelOption] in
-            if option.isPlaceholderDefault {
-                return [option]
-            }
-            let efforts = supportedClaudeEfforts(forBaseModelRaw: option.rawValue, agentKind: agentKind)
-            guard !efforts.isEmpty else { return [option] }
-            return efforts.map { effort in
-                AgentModelOption(
-                    rawValue: ClaudeModelSpecifier.encodedRaw(baseModelRaw: option.rawValue, effort: effort),
-                    displayName: "\(option.displayName) \(effort.displayName)",
-                    description: option.description,
-                    isPlaceholderDefault: false,
-                    isProviderDefault: false
-                )
-            }
-        }
-    }
-
     static let claudeMenuEffortOrder: [ClaudeCodeEffortLevel] = [.low, .medium, .high, .xhigh, .max]
 
     static func supportedClaudeEfforts(forBaseModelRaw baseModelRaw: String, agentKind: AgentProviderKind?) -> [ClaudeCodeEffortLevel] {
@@ -508,21 +472,6 @@ extension AgentModelCatalog {
 
     // MARK: - MCP Exact Lookup Helpers
 
-    /// Case-insensitive exact lookup of an agent kind by its raw id string.
-    /// Returns `nil` for unknown or empty strings.
-    static func selectableAgent(
-        matching raw: String,
-        availability: AvailabilityContext = .current
-    ) -> AgentProviderKind? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        guard let match = AgentProviderKind.allCases.first(where: {
-            $0.rawValue.caseInsensitiveCompare(trimmed) == .orderedSame
-        }) else { return nil }
-        guard isAgentAvailable(match, availability: availability) else { return nil }
-        return match
-    }
-
     /// Case-insensitive exact lookup of a model option by its raw id string
     /// within the options available for a specific agent kind.
     static func modelOption(
@@ -790,16 +739,6 @@ extension AgentModelCatalog {
         return false
     }
 
-    /// Resolves a task label to the best available agent+model using explicit candidate chains.
-    static func resolveTaskLabel(
-        _ label: String,
-        availability: AvailabilityContext = .current
-    ) -> NormalizedAgentSelection? {
-        let lowered = label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let entry = taskLabels.first(where: { $0.label == lowered }) else { return nil }
-        return resolveTaskLabelKind(entry.kind, availability: availability)
-    }
-
     /// Resolves a task label kind to the best available agent+model.
     static func resolveTaskLabelKind(
         _ kind: TaskLabelKind,
@@ -812,23 +751,6 @@ extension AgentModelCatalog {
             }
         }
         return nil
-    }
-
-    /// Builds discovery task labels with resolved selections for MCP list_agents output.
-    static func discoveryTaskLabels(
-        availability: AvailabilityContext = .current
-    ) -> [DiscoveryTaskLabel] {
-        taskLabels.compactMap { entry in
-            guard let resolved = resolveTaskLabelKind(entry.kind, availability: availability) else { return nil }
-            let selectionID = AgentModelSelectionID(agentRaw: resolved.agent.rawValue, modelRaw: resolved.modelRaw)
-            let name = displayName(for: resolved.modelRaw, agentKind: resolved.agent, availability: availability)
-            return DiscoveryTaskLabel(
-                label: entry.label,
-                description: entry.description,
-                resolvedSelection: resolved,
-                resolvedDisplayName: "\(resolved.agent.displayName) \(name)"
-            )
-        }
     }
 
     // MARK: - Discovery APIs

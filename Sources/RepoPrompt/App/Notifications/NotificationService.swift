@@ -120,11 +120,6 @@ final class NotificationService: NSObject {
         return authorizationStatus
     }
 
-    /// Check current authorization status.
-    func checkAuthorizationStatus() async -> Bool {
-        await refreshAuthorizationStatus().allowsDelivery
-    }
-
     func prepareForTermination() async {
         await agentNotifications.resetBadgeForTermination()
     }

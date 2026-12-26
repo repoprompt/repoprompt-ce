@@ -52,11 +52,6 @@ final class AgentRunCoordinator {
 
     private init() {}
 
-    /// Register routing state for a runID before any routing signals are expected.
-    func registerRouting(runID: UUID) async {
-        await MCPRoutingWaiter.register(runID: runID)
-    }
-
     /// Cleanup routing state for a runID (idempotent backstop).
     func cleanupRouting(runID: UUID) async {
         await MCPRoutingWaiter.cleanup(runID: runID)
@@ -125,11 +120,6 @@ final class AgentRunCoordinator {
             runType: runType,
             workspacePath: workspacePath
         )
-    }
-
-    /// Run the provider and return its streaming result as-is.
-    func runStream(provider: HeadlessAgentProvider, message: AgentMessage, runID: UUID?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
-        try await provider.streamAgentMessage(message, runID: runID)
     }
 
     /// Cleanup ownership:

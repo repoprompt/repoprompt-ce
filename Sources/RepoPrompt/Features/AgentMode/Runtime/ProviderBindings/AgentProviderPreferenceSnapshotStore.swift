@@ -269,14 +269,6 @@ final class AgentProviderPreferenceSnapshotStore {
         return .codex
     }
 
-    func setCodexBashToolEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.bashTool(enabled: enabled))
-    }
-
-    func setCodexSearchToolEnabled(_ enabled: Bool) {
-        applyCodexToolSettingMutation(.searchTool(enabled: enabled))
-    }
-
     func setCodexGoalSupportEnabled(_ enabled: Bool) {
         applyCodexToolSettingMutation(.goalSupport(enabled: enabled))
     }
@@ -309,29 +301,11 @@ final class AgentProviderPreferenceSnapshotStore {
         applyCodexToolSettingMutation(.toolSuggestions(enabled: enabled))
     }
 
-    func setCodexMCPServerEnabled(normalizedName: String, enabled: Bool) {
-        applyCodexToolSettingMutation(
-            .mcpServer(normalizedName: normalizedName, enabled: enabled)
-        )
-    }
-
     @discardableResult
     func applyClaudeToolSettingMutation(_ mutation: ClaudeToolSettingMutation) -> AgentProviderBindingID {
         Self.writeClaudeToolSettingMutation(mutation, defaults: defaults, securePermissions: securePermissions)
         bumpRevision(for: .claude)
         return .claude
-    }
-
-    func setClaudeBashToolEnabled(_ enabled: Bool) {
-        applyClaudeToolSettingMutation(.bashTool(enabled: enabled))
-    }
-
-    func setClaudeMCPStrictModeEnabled(_ enabled: Bool) {
-        applyClaudeToolSettingMutation(.mcpStrictMode(enabled: enabled))
-    }
-
-    func setClaudeToolSearchEnabled(_ enabled: Bool) {
-        applyClaudeToolSettingMutation(.toolSearch(enabled: enabled))
     }
 
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
@@ -355,10 +329,6 @@ final class AgentProviderPreferenceSnapshotStore {
             defaults: defaults
         )
         bumpRevision(for: .claude)
-    }
-
-    func setClaudeAgentModePromptDelivery(_ delivery: ClaudeAgentToolPreferences.AgentModePromptDelivery) {
-        applyClaudeToolSettingMutation(.agentModePromptDelivery(delivery: delivery))
     }
 
     func bumpRevision(for providerID: AgentProviderBindingID) {

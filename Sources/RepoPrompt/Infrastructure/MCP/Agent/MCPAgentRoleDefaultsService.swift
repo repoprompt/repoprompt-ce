@@ -232,21 +232,6 @@ enum MCPAgentRoleDefaultsService {
         )
     }
 
-    /// Resolve just the effective normalized selection for runtime role-label resolution.
-    static func effectiveNormalizedSelection(
-        for role: AgentModelCatalog.TaskLabelKind,
-        availability: AgentModelCatalog.AvailabilityContext = .current,
-        workspaceID: UUID? = nil,
-        settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
-    ) -> AgentModelCatalog.NormalizedAgentSelection? {
-        effectiveSelection(
-            for: role,
-            availability: availability,
-            workspaceID: workspaceID,
-            settingsStore: settingsStore
-        )?.effective
-    }
-
     /// Validate an explicit role pin independently of whether a recommended default exists.
     static func executableStoredSelection(
         for role: AgentModelCatalog.TaskLabelKind,

@@ -392,14 +392,8 @@ extension MCPServerViewModel {
         }
         let generation = UUID()
         mcpVirtualTokenRefreshGenerationByTabID[context.tabID, default: [:]][signature] = generation
-        #if DEBUG
-            mcpVirtualTokenRefreshStartCount += 1
-        #endif
         mcpVirtualTokenRefreshTasksByTabID[context.tabID, default: [:]][signature] = Task { @MainActor [weak self] in
             guard let self else { return }
-            #if DEBUG
-                await debugBeforeVirtualTokenRefreshForTesting?()
-            #endif
             let evaluation = await evaluateVirtualPromptEntries(
                 for: effectiveSelection,
                 codeMapUsage: collections.codeMapUsage,

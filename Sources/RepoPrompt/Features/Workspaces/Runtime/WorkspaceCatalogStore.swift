@@ -365,22 +365,6 @@ final class WorkspaceCatalogStore {
         return recordCommittedMetadataOutcome(outcome)
     }
 
-    @discardableResult
-    func touchLastUsed(
-        workspaceID: UUID,
-        date: Date = Date(),
-        origin: DomainCommandOrigin = .standalone,
-        operationID: UUID = UUID()
-    ) async -> DomainCommandOutcome {
-        let outcome = await store.touchWorkspaceLastUsed(
-            workspaceID: workspaceID,
-            date: date,
-            origin: origin,
-            operationID: operationID
-        )
-        return recordCommittedMetadataOutcome(outcome)
-    }
-
     // MARK: - Event Application
 
     private func consume(_ event: DomainWorkspaceEvent, runID: UUID) async {

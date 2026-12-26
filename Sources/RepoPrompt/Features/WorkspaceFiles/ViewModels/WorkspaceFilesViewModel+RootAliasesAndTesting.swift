@@ -169,66 +169,9 @@ extension WorkspaceFilesViewModel {
         // Fallback: nothing to do
     }
 
-    private func updateParentFoldersAfterRemoval(_ folder: FolderViewModel) {
-        var visitedFolderIDs = Set<UUID>()
-        var current: FolderViewModel? = folder
-        while let folderVM = current, visitedFolderIDs.insert(folderVM.id).inserted {
-            folderVM.updateCheckboxStateImmediately()
-            current = findParentFolder(for: folderVM)
-        }
-    }
-
-    func findParentFolder(for folder: FolderViewModel) -> FolderViewModel? {
-        for rootFolder in rootFolders {
-            if let parent = findParentFolderRecursive(rootFolder, folder) {
-                return parent
-            }
-        }
-        return nil
-    }
-
-    private func findParentFolderRecursive(_ currentFolder: FolderViewModel, _ targetFolder: FolderViewModel) -> FolderViewModel? {
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [currentFolder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            for child in current.children {
-                if case let .folder(childFolder) = child {
-                    if childFolder.id == targetFolder.id {
-                        return current
-                    }
-                    stack.append(childFolder)
-                }
-            }
-        }
-        return nil
-    }
-
-    func findParentFolder(forRelativePath relativePath: String) -> FolderViewModel? {
-        let components = relativePath.split(separator: "/")
-        guard components.count > 1 else { return nil }
-
-        let parentPath = components.dropLast().joined(separator: "/")
-
-        for rootFolder in rootFolders {
-            if let folder = findFolderRecursive(in: rootFolder, relativePath: parentPath) {
-                return folder
-            }
-        }
-        return nil
-    }
-
     func isFolderAlreadyLoaded(_ url: URL) -> Bool {
         let standardizedPath = (url.path as NSString).standardizingPath
         return rootFolders.contains { $0.standardizedFullPath == standardizedPath }
-    }
-
-    func expandAllChildren(of folder: FolderViewModel) {
-        setExpandedStateRecursively(folder, expanded: true)
-    }
-
-    func collapseAllChildren(of folder: FolderViewModel) {
-        setExpandedStateRecursively(folder, expanded: false)
     }
 
     /// Reorder root folders to match the desired order from workspace configuration.
@@ -290,44 +233,9 @@ extension WorkspaceFilesViewModel {
         return otherRoots + gitDataRoots
     }
 
-    /// Helper used by expand/collapse "all" operations.
-    private func setExpandedStateRecursively(_ folder: FolderViewModel, expanded: Bool) {
-        // Recurse into children first so we don't lose references if the parent prunes `subfolders` on collapse.
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [(FolderViewModel, Bool)] = [(folder, false)]
-        while let (current, didVisitChildren) = stack.popLast() {
-            if didVisitChildren {
-                current.setExpanded(expanded)
-                continue
-            }
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            stack.append((current, true))
-            let children = current.subfolders
-            for sub in children {
-                stack.append((sub, false))
-            }
-        }
-    }
-
     func refreshRootFolderState() {
         for rootFolder in rootFolders {
             _ = updateFolderStateRecursive(rootFolder)
-        }
-    }
-
-    private func removeEmptyFolders(in folder: FolderViewModel, allowSorting: Bool = true) {
-        if !showEmptyFolders {
-            let isRoot = rootFolders.contains { $0.id == folder.id }
-            let removed = folder.removeEmptyFoldersRecursively(isRoot: isRoot, allowSorting: allowSorting)
-
-            // Cancel expansion tracking per removed folder VM *before* removing from index
-            for (fullPath, _) in removed {
-                let standardizedFull = (fullPath as NSString).standardizingPath
-                if let vm = fileHierarchyIndex.foldersByFullPath[standardizedFull] {
-                    unregisterExpansionTracking(for: vm) // Avoid leaks & stale expansion cache
-                }
-                fileHierarchyIndex.removeFolder(forKey: standardizedFull, expectedRootKey: folder.rootPath)
-            }
         }
     }
 
@@ -479,21 +387,8 @@ extension WorkspaceFilesViewModel {
         }
     }
 
-    private func visibleRootSnapshot(_ root: WorkspaceRootRef) -> VisibleRootSnapshot {
-        VisibleRootSnapshot(
-            id: root.id,
-            name: root.name,
-            fullPath: root.fullPath,
-            standardizedFullPath: root.standardizedFullPath
-        )
-    }
-
     private func workspaceRootRef(for root: FolderViewModel) -> WorkspaceRootRef {
         WorkspaceRootRef(id: root.id, name: root.name, fullPath: root.fullPath)
-    }
-
-    private func visibleWorkspaceRoot(forStandardizedFullPath path: String) -> WorkspaceRootRef? {
-        visibleWorkspaceRoots().first { $0.standardizedFullPath == path }
     }
 
     func clientDisplayPath(root: WorkspaceRootRef, relativePath: String) -> String {
@@ -599,14 +494,6 @@ extension WorkspaceFilesViewModel {
         mcpDisplayPath(forAbsolutePath: folder.standardizedFullPath)
     }
 
-    @MainActor
-    func mcpUnresolvedDisplayPath(for userPath: String) -> String? {
-        if let resolution = resolveExplicitSystemPath(userPath) {
-            return mcpDisplayPath(forAbsolutePath: resolution.standardizedAbsolutePath)
-        }
-        return unresolvedWorkspaceDisplayPath(for: userPath)
-    }
-
     nonisolated static func mcpDisplayPath(
         fullPath: String,
         visibleRoots: [WorkspaceRootRef],
@@ -650,66 +537,6 @@ extension WorkspaceFilesViewModel {
     func clientDisplayPath(for folder: FolderViewModel) -> String {
         let root = workspaceRootRef(for: folder)
         return clientDisplayPath(root: root, relativePath: folder.relativePath)
-    }
-
-    @MainActor
-    func unresolvedWorkspaceDisplayPath(for userPath: String) -> String? {
-        let trimmedInput = userPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedInput.isEmpty else { return nil }
-
-        let standardized = (normalizeUserInputPath(trimmedInput) as NSString).standardizingPath
-        let roots = visibleWorkspaceRoots()
-        guard !roots.isEmpty else { return nil }
-
-        func hasExistingAncestor(relativePath: String, root: WorkspaceRootRef) -> Bool {
-            let standardizedRelative = (relativePath as NSString)
-                .standardizingPath
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !standardizedRelative.isEmpty else { return true }
-
-            var ancestor = ((standardizedRelative as NSString).deletingLastPathComponent as NSString)
-                .standardizingPath
-            while !ancestor.isEmpty, ancestor != "." {
-                let absolute = ((root.standardizedFullPath as NSString).appendingPathComponent(ancestor) as NSString).standardizingPath
-                if findFolderByFullPath(absolute) != nil {
-                    return true
-                }
-                ancestor = ((ancestor as NSString).deletingLastPathComponent as NSString).standardizingPath
-            }
-            return false
-        }
-
-        if standardized.hasPrefix("/") {
-            guard let root = roots
-                .filter({ standardized == $0.standardizedFullPath || standardized.hasPrefix($0.standardizedFullPath.hasSuffix("/") ? $0.standardizedFullPath : $0.standardizedFullPath + "/") })
-                .max(by: { $0.standardizedFullPath.count < $1.standardizedFullPath.count })
-            else {
-                return nil
-            }
-            let relative = RelativePath.fromStandardized(
-                standardizedAbsolutePath: standardized,
-                standardizedRootPath: root.standardizedFullPath
-            )
-            return hasExistingAncestor(relativePath: relative, root: root)
-                ? clientDisplayPath(root: root, relativePath: relative)
-                : nil
-        }
-
-        switch resolveVisibleRootAlias(standardized, requireRemainder: false, disambiguateRealSubpath: false) {
-        case let .bareRoot(root, _):
-            return clientDisplayPath(root: root, relativePath: "")
-        case let .prefixed(root, _, remainder):
-            return hasExistingAncestor(relativePath: remainder, root: root)
-                ? clientDisplayPath(root: root, relativePath: remainder)
-                : nil
-        case .ambiguous, .notAliasPrefixed:
-            break
-        }
-
-        guard roots.count == 1, let root = roots.first else { return nil }
-        return hasExistingAncestor(relativePath: standardized, root: root)
-            ? clientDisplayPath(root: root, relativePath: standardized)
-            : nil
     }
 
     enum ExactPathLookupKind {
@@ -850,151 +677,6 @@ extension WorkspaceFilesViewModel {
         )
     }
 
-    func checkVisibleRootAliasPrefix(
-        _ userPath: String,
-        requireRemainder: Bool
-    ) -> RootAliasPrefixCheck {
-        switch resolveVisibleRootAlias(userPath, requireRemainder: requireRemainder, disambiguateRealSubpath: false) {
-        case .notAliasPrefixed:
-            .notPrefixed
-        case .bareRoot where requireRemainder:
-            .notPrefixed
-        case let .bareRoot(root, alias):
-            .uniqueRoot(root: visibleRootSnapshot(root), alias: alias)
-        case let .prefixed(root, alias, _):
-            .uniqueRoot(root: visibleRootSnapshot(root), alias: alias)
-        case let .ambiguous(alias, matchingRoots):
-            .ambiguous(alias: alias, matchingRoots: matchingRoots.map(\.renderedLabel))
-        }
-    }
-
-    func resolveVisibleAliasPrefixedAbsolutePathResolution(
-        _ userPath: String,
-        requireRemainder: Bool
-    ) -> VisibleAliasResolution {
-        switch resolveVisibleRootAlias(userPath, requireRemainder: requireRemainder, disambiguateRealSubpath: false) {
-        case .notAliasPrefixed, .bareRoot:
-            return .notAliasPrefixed
-        case let .prefixed(root, _, remainder):
-            let standardizedRemainder = StandardizedPath.relative(remainder)
-            let abs = StandardizedPath.absolute(StandardizedPath.join(
-                standardizedRoot: root.standardizedFullPath,
-                standardizedRelativePath: standardizedRemainder
-            ))
-            return .resolved(abs)
-        case let .ambiguous(alias, matchingRoots):
-            return .ambiguous(alias: alias, matchingRoots: matchingRoots.map(\.renderedLabel))
-        }
-    }
-
-    func resolveVisibleAliasPrefixedAbsolutePathIfPossible(
-        _ userPath: String,
-        requireRemainder: Bool
-    ) throws -> String? {
-        switch resolveVisibleAliasPrefixedAbsolutePathResolution(userPath, requireRemainder: requireRemainder) {
-        case .notAliasPrefixed:
-            return nil
-        case let .resolved(abs):
-            return abs
-        case let .ambiguous(alias, matchingRoots):
-            let matchingRootsRefs = matchingRoots.compactMap { label in
-                visibleWorkspaceRoots().first(where: { $0.renderedLabel == label })
-            }
-            throw RootAliasResolutionError.issue(.ambiguousAlias(alias: alias, matchingRoots: matchingRootsRefs))
-        }
-    }
-
-    private func findDeepestMatchingSubfolder(_ fullOrRelativePath: String) -> FolderViewModel? {
-        let standardizedPath = (fullOrRelativePath as NSString).standardizingPath
-        let pathComponents = standardizedPath
-            .split(separator: "/")
-            .map(String.init)
-
-        var currentFolder: FolderViewModel? = nil
-        for root in rootFolders {
-            if standardizedPath.hasPrefix(root.standardizedFullPath) || root.name == pathComponents.first {
-                currentFolder = root
-                break
-            }
-        }
-
-        for component in pathComponents {
-            guard let folderSoFar = currentFolder else { break }
-            if let childFolder = folderSoFar.children
-                .compactMap({ item -> FolderViewModel? in
-                    if case let .folder(f) = item { return f }
-                    return nil
-                })
-                .first(where: { $0.name == component })
-            {
-                currentFolder = childFolder
-            } else {
-                break
-            }
-        }
-
-        return currentFolder
-    }
-
-    func applyPresetFileSelections(_ filePaths: [String]) async {
-        await clearSelection()
-
-        // Use bulk lookup for efficiency
-        let fileVMs = await findFiles(atPaths: filePaths)
-
-        // Batch-toggle files in original order with a single flush
-        await MainActor.run {
-            self.performSelectionBatch {
-                for path in filePaths {
-                    if let fileVM = fileVMs[path], !fileVM.isChecked {
-                        fileVM.setIsChecked(true)
-                    }
-                }
-            }
-        }
-    }
-
-    func applyWorkspaceState(_ workspace: WorkspaceModel) async {
-        // Clear previous expansion state
-        for rootFolder in rootFolders {
-            rootFolder.collapseRecursively()
-        }
-
-        let activeTab = workspace.composeTabs.first { $0.id == workspace.activeComposeTabID } ?? workspace.composeTabs.first
-        let expandedFolders = activeTab?.expandedFolders ?? []
-        let selectedPaths = activeTab?.selection.selectedPaths ?? []
-
-        // Apply new expansion state
-        for folderPath in expandedFolders {
-            if let folderVM = findFolderByFullPath(folderPath) {
-                folderVM.setExpanded(true)
-            }
-        }
-
-        await clearSelection()
-
-        // Use bulk lookup for efficiency
-        let fileVMs = await findFiles(atPaths: selectedPaths)
-
-        // Batch toggle all target files once
-        await MainActor.run {
-            self.performSelectionBatch {
-                for filePath in selectedPaths {
-                    if let fileVM = fileVMs[filePath], !fileVM.isChecked {
-                        fileVM.setIsChecked(true)
-                    }
-                }
-            }
-        }
-        refreshRootFolderState()
-    }
-
-    func noteFoldersLoaded(paths: [String]) {
-        for p in paths {
-            rootShellLoadedPaths.insert((p as NSString).standardizingPath)
-        }
-    }
-
     func isRootFolderLoaded(_ path: String) -> Bool {
         let stdPath = (path as NSString).standardizingPath
         return rootShellLoadedPaths.contains(stdPath)
@@ -1048,10 +730,6 @@ extension WorkspaceFilesViewModel {
 
     // MARK: - Δ‑set coalescing  (file & folder events)
 
-    private func coalesceDeltas(_ deltas: [FileSystemDelta], inRoot standardizedRoot: String? = nil) -> [FileSystemDelta] {
-        FileSystemDeltaPreparation.coalesce(deltas, inRoot: standardizedRoot)
-    }
-
     #if DEBUG
         struct RootReferenceCleanupMetrics: Equatable {
             let totalFolderKeys: Int
@@ -1068,11 +746,6 @@ extension WorkspaceFilesViewModel {
             let folderPathsByID: [UUID: String]
             let fileIDsByPath: [String: UUID]
             let folderIDsByPath: [String: UUID]
-        }
-
-        @MainActor
-        func currentSlicesByRootForTesting() -> [String: [String: PartitionStore.StoredSlices]] {
-            currentSlicesByRoot
         }
 
         @MainActor
@@ -1095,64 +768,8 @@ extension WorkspaceFilesViewModel {
         }
 
         @MainActor
-        func coalesceDeltasForTesting(_ deltas: [FileSystemDelta], inRoot standardizedRoot: String? = nil) -> [FileSystemDelta] {
-            coalesceDeltas(deltas, inRoot: standardizedRoot)
-        }
-
-        @MainActor
-        func rootReferenceCleanupMetricsForTesting(_ folder: FolderViewModel) -> RootReferenceCleanupMetrics {
-            let rootPrefix = folder.standardizedFullPath
-            let folderKeys = Array(fileHierarchyIndex.foldersByFullPath.keys)
-            let fileKeys = Array(fileHierarchyIndex.filesByFullPath.keys)
-            let cleanup = rootReferenceCleanupPlan(for: folder)
-            return RootReferenceCleanupMetrics(
-                totalFolderKeys: folderKeys.count,
-                matchedFolderKeys: folderKeys.count(where: { StandardizedPath.isDescendant($0, of: rootPrefix) }),
-                cleanupCandidateFolderKeys: cleanup.folderPaths.count,
-                totalFileKeys: fileKeys.count,
-                matchedFileKeys: fileKeys.count(where: { StandardizedPath.isDescendant($0, of: rootPrefix) }),
-                cleanupCandidateFileKeys: cleanup.filePaths.count,
-                usedFallbackGlobalScan: cleanup.usedFallbackGlobalScan
-            )
-        }
-
-        @MainActor
         func latestIndexRebuildPerfSampleForTesting() -> IndexRebuildPerfSample? {
             lastIndexRebuildPerfSample
-        }
-
-        @MainActor
-        func latestDeltaReplayPerfSampleForTesting() -> DeltaReplayPerfSample? {
-            lastDeltaReplayPerfSample
-        }
-
-        @MainActor
-        func latestImmediateReplayPerfSampleForTesting() -> ImmediateReplayPerfSample? {
-            lastImmediateReplayPerfSample
-        }
-
-        func resetReplayPerfSamplesForTesting() {
-            lastIndexRebuildPerfSample = nil
-            lastDeltaReplayPerfSample = nil
-            lastImmediateReplayPerfSample = nil
-            currentRootReplayPerfSample = nil
-        }
-
-        @MainActor
-        func seedSelectionSlicesForTesting(_ ranges: [LineRange], for file: FileViewModel) {
-            setSelectionSlices(ranges, forFileID: file.id)
-        }
-
-        @MainActor
-        func setDeltaReplayTuningForTesting(
-            chunkSize: Int?,
-            interChunkDelayNanoseconds: UInt64?
-        ) {
-            deltaReplayChunkSizeOverride = chunkSize
-            deltaReplayInterChunkDelayNanosecondsOverride = interChunkDelayNanoseconds
-            Task { [deferredReplay] in
-                await deferredReplay.updateImmediateReplayChunkSizeOverride(chunkSize)
-            }
         }
 
         @MainActor
@@ -1173,16 +790,6 @@ extension WorkspaceFilesViewModel {
         }
 
         @MainActor
-        @discardableResult
-        func ensureReplayIngressRegistrationForTesting(forRootFolder folder: FolderViewModel) async -> UInt64 {
-            let rootKey = folder.standardizedFullPath
-            let generation = currentRootReplayIngressGeneration(forRootKey: rootKey)
-                ?? advanceRootReplayIngressGeneration(forRootKey: rootKey)
-            await deferredReplay.registerActiveRootGeneration(generation, forRootKey: rootKey)
-            return generation
-        }
-
-        @MainActor
         func receiveWatcherFileSystemDeltasForTesting(
             _ deltas: [FileSystemDelta],
             forRootFolder folder: FolderViewModel,
@@ -1194,16 +801,6 @@ extension WorkspaceFilesViewModel {
                 rootGeneration: capturedGeneration
             )
             await handleDeferredReplayIngressResult(ingress)
-        }
-
-        @MainActor
-        func injectIndexedFileForTesting(_ file: FileViewModel) {
-            fileHierarchyIndex.insertFile(file, rootKey: file.standardizedRootFolderPath)
-        }
-
-        @MainActor
-        func injectIndexedFolderForTesting(_ folder: FolderViewModel) {
-            fileHierarchyIndex.insertFolder(folder, rootKey: StandardizedPath.absolute(folder.rootPath))
         }
 
         /// Attach the selection callback and toggle a file into `selectedFiles`
@@ -1218,59 +815,5 @@ extension WorkspaceFilesViewModel {
             setFileToggled(file, isToggled: true)
         }
 
-        @MainActor
-        func enqueuePendingDeltasForTesting(_ deltas: [FileSystemDelta], forRootFolder folder: FolderViewModel) async {
-            _ = await deferredReplay.enqueueDeferredDeltas(deltas, forRootKey: folder.standardizedFullPath)
-        }
-
-        @MainActor
-        func applyFileSystemDeltasForTesting(
-            _ deltas: [FileSystemDelta],
-            forRootFolder folder: FolderViewModel
-        ) async {
-            await applyFileSystemDeltas(
-                deltas,
-                forRootKey: folder.standardizedFullPath,
-                deferIfUnfocused: false
-            )
-        }
-
-        @MainActor
-        func receiveLiveFileSystemDeltasForTesting(
-            _ deltas: [FileSystemDelta],
-            forRootFolder folder: FolderViewModel
-        ) async {
-            await applyFileSystemDeltas(
-                deltas,
-                forRootKey: folder.standardizedFullPath,
-                deferIfUnfocused: true
-            )
-        }
-
-        @MainActor
-        func pendingDeltaCountForTesting(forRootFolder folder: FolderViewModel) async -> Int {
-            await deferredReplay.pendingDeltaCount(forRootKey: folder.standardizedFullPath)
-        }
-
-        #if DEBUG
-            @MainActor
-            func deferredReplayBufferDiagnosticsForTesting() async -> DeferredReplayBufferDiagnostics {
-                await deferredReplay.diagnosticsSnapshot()
-            }
-        #endif
-
-        @MainActor
-        func waitForDeltaReplayCompletionForTesting() async {
-            while true {
-                if let task = deltaReplayTask {
-                    await task.value
-                    continue
-                }
-                if await !(deferredReplay.hasPendingWork()), !isReplayingDeltas {
-                    return
-                }
-                await Task.yield()
-            }
-        }
     #endif
 }

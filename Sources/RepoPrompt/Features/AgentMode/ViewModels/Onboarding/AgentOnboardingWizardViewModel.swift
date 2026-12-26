@@ -399,16 +399,6 @@ final class AgentOnboardingWizardViewModel {
         }
     }
 
-    func installGlobalSkills() {
-        let count = MCPIntegrationHelper.installAgentsSkills(useCLIVariant: false)
-        showInstallFeedback(count > 0 ? "Skills installed to ~/.agents/skills" : "Install failed", isError: count == 0)
-    }
-
-    func installCodexSkills() {
-        let count = MCPIntegrationHelper.installCodexCommands(useCLIVariant: false)
-        showInstallFeedback(count > 0 ? "Codex skills installed" : "Install failed", isError: count == 0)
-    }
-
     func showInstallFeedbackPublic(_ message: String, isError: Bool = false) {
         showInstallFeedback(message, isError: isError)
     }
@@ -431,36 +421,6 @@ final class AgentOnboardingWizardViewModel {
     }
 
     // MARK: - Deep-Link Helpers
-
-    func openCLIProviders(windowID: Int? = nil) {
-        var userInfo: [String: Any] = [:]
-        if let id = windowID { userInfo["windowID"] = id }
-        NotificationCenter.default.post(name: .showCLIProvidersTab, object: nil, userInfo: userInfo)
-    }
-
-    func openMCPSettings(windowID: Int? = nil) {
-        var userInfo: [String: Any] = [:]
-        if let id = windowID { userInfo["windowID"] = id }
-        NotificationCenter.default.post(name: .showMCPSettingsTab, object: nil, userInfo: userInfo)
-    }
-
-    func openContextBuilderSettings(windowID: Int? = nil) {
-        var userInfo: [String: Any] = [:]
-        if let id = windowID { userInfo["windowID"] = id }
-        NotificationCenter.default.post(name: .showContextBuilderSettingsTab, object: nil, userInfo: userInfo)
-    }
-
-    func openUpdatesSettings(windowID: Int? = nil) {
-        var userInfo: [String: Any] = [:]
-        if let id = windowID { userInfo["windowID"] = id }
-        NotificationCenter.default.post(name: .showLicenseUpdatesTab, object: nil, userInfo: userInfo)
-    }
-
-    func openDocsPage() {
-        if let url = URL(string: "https://repoprompt.com/docs") {
-            NSWorkspace.shared.open(url)
-        }
-    }
 
     func openWorkflowDocs() {
         if let url = URL(string: "https://repoprompt.com/docs#s=workflows") {

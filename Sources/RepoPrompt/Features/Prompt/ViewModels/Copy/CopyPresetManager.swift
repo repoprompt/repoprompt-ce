@@ -157,42 +157,6 @@ class CopyPresetManager {
         presetVisibility[preset.id] ?? true
     }
 
-    /// Load visibility settings from Application Support JSON.
-    private func loadVisibility() {
-        presetVisibility = presetFileStore.loadWorkflowPresets().copyVisibility
-    }
-
-    /// Create a preset from current settings
-    func createPresetFromSettings(
-        name: String,
-        description: String? = nil,
-        icon: String? = nil,
-        includeFiles: Bool,
-        includeUserPrompt: Bool,
-        includeMetaPrompts: Bool,
-        includeFileTree: Bool,
-        fileTreeMode: FileTreeOption,
-        codeMapUsage: CodeMapUsage,
-        gitInclusion: GitInclusion
-    ) -> CopyPreset {
-        let preset = CopyPreset(
-            name: name,
-            description: description,
-            icon: icon,
-            isBuiltIn: false,
-            includeFiles: includeFiles,
-            includeUserPrompt: includeUserPrompt,
-            includeMetaPrompts: includeMetaPrompts,
-            includeFileTree: includeFileTree,
-            fileTreeMode: fileTreeMode,
-            codeMapUsage: codeMapUsage,
-            gitInclusion: gitInclusion
-        )
-
-        add(preset)
-        return preset
-    }
-
     // MARK: - Validation
 
     /// Check if a preset name is already in use
@@ -222,11 +186,6 @@ class CopyPresetManager {
         overrides[id] != nil && !overrides[id]!.isEmpty
     }
 
-    /// Get overrides for a preset
-    func getOverrides(_ id: UUID) -> CopyPresetOverrides? {
-        overrides[id]
-    }
-
     /// Update or insert overrides for a preset
     func upsertOverrides(_ override: CopyPresetOverrides) {
         guard let base = builtInPresets.first(where: { $0.id == override.presetID }) else { return }
@@ -239,13 +198,6 @@ class CopyPresetManager {
                 overrides[override.presetID] = trimmed
             }
         }
-    }
-
-    /// Update overrides using a mutation closure
-    func updateOverrides(for id: UUID, mutate: (inout CopyPresetOverrides) -> Void) {
-        var override = overrides[id] ?? CopyPresetOverrides.empty(for: id)
-        mutate(&override)
-        upsertOverrides(override)
     }
 
     /// Clear all overrides for a preset
@@ -288,16 +240,6 @@ class CopyPresetManager {
             gitInclusion: overrides.gitInclusion ?? base.gitInclusion,
             storedPromptIds: overrides.storedPromptIds ?? base.storedPromptIds,
             notes: base.notes
-        )
-    }
-
-    /// Load overrides from Application Support JSON.
-    private func loadOverrides() {
-        let overridesList = presetFileStore.loadWorkflowPresets().copyOverrides
-        let currentBuiltInIDs = Set(BuiltInCopyPresets.all.map(\.id))
-        overrides = Dictionary(
-            overridesList.filter { currentBuiltInIDs.contains($0.presetID) }.map { ($0.presetID, $0) },
-            uniquingKeysWith: { _, new in new }
         )
     }
 

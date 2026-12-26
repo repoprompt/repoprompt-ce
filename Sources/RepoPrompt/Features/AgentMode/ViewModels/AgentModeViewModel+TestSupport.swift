@@ -70,10 +70,6 @@ extension AgentModeViewModel {
             agentSessionDeleter = deleter
         }
 
-        func test_setComposeTabRemovalTeardownObserver(_ observer: @escaping @MainActor (UUID) async -> Void) {
-            test_composeTabRemovalTeardownObserver = observer
-        }
-
         func test_setBeforeMCPSessionTargetDiscardAuthorityEstablishment(
             _ observer: (@MainActor (UUID) async -> Void)?
         ) {
@@ -158,13 +154,6 @@ extension AgentModeViewModel {
             runID: UUID, owner: AgentRunOwnership
         ) async -> AgentRunTerminalCommitRevision? {
             await runService.test_consumeClaudeTerminalEvents(events, session: session, runID: runID, owner: owner)
-        }
-
-        func test_startFollowUpRun(
-            for session: TabSession,
-            initialMessage: String
-        ) async {
-            await startFollowUpRun(for: session, instruction: .providerOnly(initialMessage))
         }
 
         var test_isCursorModelPollingActive: Bool {
@@ -320,12 +309,6 @@ extension AgentModeViewModel {
             persistentBindingResolution(for: sessionID)
         }
 
-        func test_worktreeBindingStates(
-            forAgentSessionIDs sessionIDs: Set<UUID>
-        ) -> [UUID: AgentSessionWorktreeBindingState] {
-            worktreeBindingStates(forAgentSessionIDs: sessionIDs)
-        }
-
         /// The single production mutation point for a session's worktree bindings.
         ///
         /// Exposed so the oversight location tests drive the real commit — including its
@@ -348,41 +331,12 @@ extension AgentModeViewModel {
             test_persistentBindingResolutionSnapshotBuildCount
         }
 
-        func test_bindingTransitionToken(for session: TabSession) -> PersistentBindingTransitionToken {
-            session.persistentBindingTransitionToken()
-        }
-
-        func test_isBindingTransitionCurrent(_ token: PersistentBindingTransitionToken) -> Bool {
-            persistentBindingTransitionIsCurrent(token)
-        }
-
-        func test_canCommitHydration(
-            payloadSessionID: UUID,
-            token: AgentPersistedHydrationCommitToken
-        ) -> Bool {
-            payloadSessionID == token.requestedSessionID
-                && persistentBindingTransitionIsCurrent(token.transition)
-        }
-
         func test_rebindPersistentSession(
             _ sessionID: UUID,
             to session: TabSession,
             visitIntent: UUID? = nil
         ) async throws -> AgentPersistentSessionBindingIdentity {
             try await rebindPersistentSession(sessionID, to: session, visitIntent: visitIntent)
-        }
-
-        func test_saveCommitToken(for session: TabSession, workspaceID: UUID) -> SessionSaveCommitToken? {
-            guard let workspace = workspaceManager?.workspace(withID: workspaceID) else { return nil }
-            return persistenceRuntime.makeSaveCommitToken(for: session, workspace: workspace)
-        }
-
-        func test_isSaveCommitTokenCurrent(_ token: SessionSaveCommitToken) -> Bool {
-            persistenceRuntime.isSaveCommitTokenCurrent(token, requireWorkspaceMatch: false)
-        }
-
-        func test_shouldAcceptSidebarIndexEntry(_ entry: AgentSessionIndexEntry) -> Bool {
-            shouldAcceptSidebarIndexEntry(entry)
         }
 
         /// Delivers the real index-batch resume synchronously (models a batch already queued ahead of
@@ -434,33 +388,6 @@ extension AgentModeViewModel {
             )
         }
 
-        func test_prepareWorkspaceSwitchSessionDiscard(
-            _ session: TabSession,
-            reason: String = "Cancelled due to workspace switch"
-        ) -> WorkspaceSwitchSessionDiscardContext {
-            prepareWorkspaceSwitchSessionDiscard(session, reason: reason)
-        }
-
-        func test_finalizeWorkspaceSwitchSessionDiscard(
-            _ context: WorkspaceSwitchSessionDiscardContext
-        ) -> WorkspaceSwitchSessionCleanupTarget {
-            finalizeWorkspaceSwitchSessionDiscard(context)
-        }
-
-        func test_scheduleWorkspaceSwitchBackgroundCleanup(
-            targets: [WorkspaceSwitchSessionCleanupTarget],
-            reason: String = "workspace_switch"
-        ) {
-            workspaceSwitchProvider.scheduleBackgroundCleanup(targets: targets, reason: reason)
-        }
-
-        func test_assembleWorkspaceSwitchCleanupTargets(
-            preparedContexts: [WorkspaceSwitchSessionDiscardContext],
-            reason: String = "Cancelled due to workspace switch"
-        ) -> [WorkspaceSwitchSessionCleanupTarget] {
-            assembleWorkspaceSwitchCleanupTargets(preparedContexts: preparedContexts, reason: reason)
-        }
-
         func test_setActiveWorkspaceIDForSessionIndex(_ workspaceID: UUID?) {
             test_activeWorkspaceIDForSessionIndexOverride = workspaceID
         }
@@ -503,13 +430,6 @@ extension AgentModeViewModel {
             sessionIndexStore.setSessionListCacheReadyDirectly(true)
         }
 
-        func test_sessionTreeCascadePlan(
-            forComposeTabIDs tabIDs: Set<UUID>,
-            reason: PromptViewModel.ComposeTabRemovalReason
-        ) -> PromptViewModel.AgentSessionCascadePlan {
-            sessionTreeCascadePlan(composeTabIDs: tabIDs, includingStashed: reason == .close)
-        }
-
         func test_flushPendingUIRefresh() {
             flushPendingUIRefresh(cancelScheduled: true)
         }
@@ -535,8 +455,5 @@ extension AgentModeViewModel {
             mcpControlledTabIDs = tabIDs
         }
 
-        func test_setActiveSessionLoadInProgressTabID(_ tabID: UUID?) {
-            activeSessionLoadInProgressTabID = tabID
-        }
     #endif
 }

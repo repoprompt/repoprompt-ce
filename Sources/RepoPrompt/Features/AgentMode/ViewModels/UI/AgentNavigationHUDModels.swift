@@ -410,10 +410,6 @@ enum AgentNavigationHUDSnapshotBuilder {
             .sorted(by: allAgentsSort)
     }
 
-    static func allAgentsSortedAndCapped(_ items: [AgentNavigationHUDItem], now: Date = Date()) -> [AgentNavigationHUDItem] {
-        Array(allAgentsSorted(items, now: now).prefix(allAgentsCap))
-    }
-
     private static func isIncludedInAllAgentsHUD(_ item: AgentNavigationHUDItem, now: Date) -> Bool {
         if item.runState?.isActive == true { return true }
         if item.attentionState != nil { return true }

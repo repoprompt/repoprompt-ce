@@ -29,7 +29,6 @@ public final class WorkspaceApprovalManager {
     private static let settingsKey = "workspace.approvalSettings"
     @ObservationIgnored private let broker = AppDomainRuntimeComposition.shared.runtime.mutationApprovalBroker
     @ObservationIgnored private var requestsByID: [UUID: WorkspaceApprovalRequest] = [:]
-    @ObservationIgnored private var outstandingRequestIDs: Set<UUID> = []
     @ObservationIgnored private var presenterRegistered = false
 
     private init() {
@@ -52,11 +51,7 @@ public final class WorkspaceApprovalManager {
 
         await ensurePresenterRegistered()
         requestsByID[request.id] = request
-        outstandingRequestIDs.insert(request.id)
-        defer {
-            requestsByID.removeValue(forKey: request.id)
-            outstandingRequestIDs.remove(request.id)
-        }
+        defer { requestsByID.removeValue(forKey: request.id) }
 
         let result = await broker.request(DomainMutationApprovalRequest(
             id: request.id,
@@ -86,7 +81,6 @@ public final class WorkspaceApprovalManager {
     public func cancelPending(requestID: UUID) {
         clearPresentedRequestIfMatching(requestID)
         requestsByID.removeValue(forKey: requestID)
-        outstandingRequestIDs.remove(requestID)
         Task { await broker.cancel(requestID: requestID) }
     }
 
@@ -123,24 +117,12 @@ public final class WorkspaceApprovalManager {
         }
     }
 
-    public func cancelAllPending() {
-        let ids = outstandingRequestIDs
-        requestsByID.removeAll()
-        outstandingRequestIDs.removeAll()
-        pendingRequest = nil
-        presentedTargetWindowID = nil
-        isApprovalOverlayVisible = false
-        guard !ids.isEmpty else { return }
-        Task { await broker.cancel(requestIDs: ids) }
-    }
-
     public func cancelPending(forWindowID windowID: Int) {
         let ids = Set(requestsByID.values.compactMap { request in
             request.windowID == windowID ? request.id : nil
         })
         for id in ids {
             requestsByID.removeValue(forKey: id)
-            outstandingRequestIDs.remove(id)
             clearPresentedRequestIfMatching(id)
         }
         guard !ids.isEmpty else { return }

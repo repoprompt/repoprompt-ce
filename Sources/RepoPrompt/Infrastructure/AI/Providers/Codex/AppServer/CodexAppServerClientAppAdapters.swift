@@ -7,12 +7,6 @@ import RepoPromptProcess
 import RepoPromptWorkspaceContext
 
 extension CodexAppServerClient {
-    #if DEBUG
-        static func testProcessEnvironmentForCurrentLaunch(baseEnvironment: [String: String]) -> [String: String] {
-            DomainChildLaunchEnvironmentBridge.mergingCurrentCarrier(into: baseEnvironment)
-        }
-    #endif
-
     init(
         writeFrameHandler: @escaping @Sendable (Int32, Data) throws -> Void = { descriptor, frame in
             try FDWriteSupport.writeAll(frame, to: descriptor)

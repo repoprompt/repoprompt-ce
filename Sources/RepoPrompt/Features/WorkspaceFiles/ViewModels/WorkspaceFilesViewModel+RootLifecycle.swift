@@ -23,24 +23,6 @@ extension WorkspaceFilesViewModel {
         Array(expandedFolderPaths)
     }
 
-    /// Legacy name kept for call sites
-    func gatherExpandedFolderPaths() -> [String] {
-        snapshotExpandedFolderFullPaths()
-    }
-
-    /// Return cached expanded folder paths relative to their roots
-    func gatherExpandedFolderPathsRelative() -> [String] {
-        var results: [String] = []
-        for path in expandedFolderPaths {
-            if let root = rootFolders.first(where: { path.hasPrefix($0.standardizedFullPath) }) {
-                var rel = String(path.dropFirst(root.standardizedFullPath.count))
-                if rel.hasPrefix("/") { rel.removeFirst() }
-                results.append(rel)
-            }
-        }
-        return results
-    }
-
     /// Recursively register expansion tracking for the given folder and its subtree.
     func registerExpansionTracking(for folder: FolderViewModel) {
         var visitedFolderIDs = Set<UUID>()
@@ -790,13 +772,6 @@ extension WorkspaceFilesViewModel {
     }
 
     @MainActor
-    func unloadUncommittedPreloadedWorkspaceRoots() async {
-        let roots = Array(preloadedWorkspaceFileContextRootsByRootKey.values)
-        preloadedWorkspaceFileContextRootsByRootKey.removeAll()
-        await unloadPresentationRoots(roots.map(\.id))
-    }
-
-    @MainActor
     func loadSupplementalRoot(
         at url: URL,
         for workspace: WorkspaceModel,
@@ -999,22 +974,6 @@ extension WorkspaceFilesViewModel {
 
     // ------------------------------------------------------------------
     // MARK: Mention support
-
-    /// ------------------------------------------------------------------
-    /// Toggles selection for a file or *entire* folder by relative path.
-    /// Called by the "@-mention" text editor when a token is committed.
-    @MainActor
-    func togglePath(_ relativePath: String) {
-        if let file = findFileByRelativePath(relativePath) {
-            toggleFile(file, fromSearch: true)
-            refreshRootFolderState()
-            return
-        }
-        if let folder = findFolderByRelativePath(relativePath) {
-            folder.forceCheckRecursive()
-            refreshRootFolderState()
-        }
-    }
 
     // ------------------------------------------------------------------
     // MARK: Explicit helpers for mention tokens (add / remove)

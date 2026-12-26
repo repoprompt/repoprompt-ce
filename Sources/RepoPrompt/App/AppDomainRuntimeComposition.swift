@@ -434,10 +434,6 @@ final class AppGlobalMCPServiceComposition {
         }
     #endif
 
-    func registrationStatus() -> RegistrationStatus {
-        status
-    }
-
     func ensureRegistered() async throws {
         #if DEBUG
             registrationOwnersForTesting += 1

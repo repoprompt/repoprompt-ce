@@ -652,9 +652,6 @@ extension MCPServerViewModel {
         guard fileToolLookupSnapshotIsCurrent(route: routeResources, resolved.snapshot, connectionID: connectionID),
               fileToolBindingSourceIsCurrent(source, for: resolved.snapshot)
         else {
-            #if DEBUG
-                fileToolLookupContextStaleCompletionCount += 1
-            #endif
             return try unavailableFileToolLookupContext(rootCatalogSnapshot: rootCatalogSnapshot)
         }
         let cacheKey = FileToolLookupContextCacheKey(
@@ -696,9 +693,6 @@ extension MCPServerViewModel {
                       fileToolBindingSourceIsCurrent(source, for: resolved.snapshot)
                 else {
                     fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
-                    #if DEBUG
-                        fileToolLookupContextStaleCompletionCount += 1
-                    #endif
                     return try unavailableFileToolLookupContext(rootCatalogSnapshot: rootCatalogSnapshot)
                 }
                 var currentCachedContext: WorkspaceLookupContext?
@@ -710,14 +704,8 @@ extension MCPServerViewModel {
                       }), let currentCachedContext
                 else {
                     fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
-                    #if DEBUG
-                        fileToolLookupContextStaleCompletionCount += 1
-                    #endif
                     return try unavailableFileToolLookupContext(rootCatalogSnapshot: rootCatalogSnapshot)
                 }
-                #if DEBUG
-                    fileToolLookupContextCacheHitCount += 1
-                #endif
                 try Task.checkCancellation()
                 return currentCachedContext
             }
@@ -731,27 +719,12 @@ extension MCPServerViewModel {
         {
             pending.waiterCount += 1
             pendingFileToolLookupContextResolutionByConnectionID[routeResources.connectionKey(connectionID)] = pending
-            #if DEBUG
-                fileToolLookupContextCoalescedWaitCount += 1
-                if let debugFileToolLookupContextDidCoalesceForTesting {
-                    await debugFileToolLookupContextDidCoalesceForTesting()
-                }
-            #endif
             pendingResolution = pending
         } else {
             supersedePendingFileToolLookupContextResolution(route: routeResources, connectionID: connectionID)
-            #if DEBUG
-                fileToolLookupContextCacheMissCount += 1
-                let beforeResolution = debugBeforeFileToolLookupContextResolutionForTesting
-            #endif
             let resolutionID = UUID()
             let resolutionTask: Task<FileToolLookupResolution, Never> = Task { @MainActor in
                 do {
-                    #if DEBUG
-                        if let beforeResolution {
-                            await beforeResolution()
-                        }
-                    #endif
                     return try await .success(authoritativeFileToolLookupContext(
                         source: source,
                         rootCatalogSnapshot: rootCatalogSnapshot
@@ -827,9 +800,6 @@ extension MCPServerViewModel {
             if ownsPendingResolution {
                 pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
             }
-            #if DEBUG
-                fileToolLookupContextStaleCompletionCount += 1
-            #endif
             return try unavailableFileToolLookupContext(rootCatalogSnapshot: rootCatalogSnapshot)
         }
         let adjustedLookupContext = publishedEntry?.context
@@ -858,9 +828,6 @@ extension MCPServerViewModel {
             if ownsPendingResolution {
                 pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
             }
-            #if DEBUG
-                fileToolLookupContextStaleCompletionCount += 1
-            #endif
             return try unavailableFileToolLookupContext(rootCatalogSnapshot: rootCatalogSnapshot)
         }
 
@@ -1002,9 +969,6 @@ extension MCPServerViewModel {
             agentWorktreeBindingStateProvider?(sessionID, snapshot.tabID) == hydratedState
             || agentWorktreeBindingStateProvider == nil
         else {
-            #if DEBUG
-                fileToolLookupContextStaleCompletionCount += 1
-            #endif
             return false
         }
         snapshot.worktreeBindingState = hydratedState

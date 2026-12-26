@@ -22,48 +22,6 @@ import SwiftUI
 
 #if DEBUG
     extension ServerNetworkManager {
-        func debugSuspendNextPendingPolicyObservation() {
-            debugShouldSuspendNextPendingPolicyObservation = true
-        }
-
-        func debugIsPendingPolicyObservationSuspended() -> Bool {
-            debugPendingPolicyObservationIsSuspended
-        }
-
-        func debugResumePendingPolicyObservation() {
-            debugShouldSuspendNextPendingPolicyObservation = false
-            debugPendingPolicyObservationIsSuspended = false
-            let waiters = debugPendingPolicyObservationResumeWaiters
-            debugPendingPolicyObservationResumeWaiters.removeAll()
-            waiters.forEach { $0.resume() }
-        }
-
-        func debugSuspendNextPendingPolicyRouteInstallation() {
-            debugShouldSuspendNextPendingPolicyRouteInstallation = true
-        }
-
-        func debugIsPendingPolicyRouteInstallationSuspended() -> Bool {
-            debugPendingPolicyRouteInstallationIsSuspended
-        }
-
-        func debugResumePendingPolicyRouteInstallation() {
-            debugShouldSuspendNextPendingPolicyRouteInstallation = false
-            debugPendingPolicyRouteInstallationIsSuspended = false
-            let waiters = debugPendingPolicyRouteInstallationResumeWaiters
-            debugPendingPolicyRouteInstallationResumeWaiters.removeAll()
-            waiters.forEach { $0.resume() }
-        }
-
-        func debugInvalidatePendingPolicyApplication(connectionID: UUID) {
-            pendingConnections.removeValue(forKey: connectionID)
-        }
-
-        func debugSupersedePendingPolicyApplicationOwnership(connectionID: UUID, runID: UUID) {
-            let applicationID = UUID()
-            pendingPolicyApplicationIDByConnectionID[connectionID] = applicationID
-            pendingPolicyApplicationIDByRunID[runID] = applicationID
-        }
-
         func debugSuspendNextPendingPolicyCommit() {
             debugShouldSuspendNextPendingPolicyCommit = true
         }
@@ -77,38 +35,6 @@ import SwiftUI
             debugPendingPolicyCommitIsSuspended = false
             let waiters = debugPendingPolicyCommitResumeWaiters
             debugPendingPolicyCommitResumeWaiters.removeAll()
-            waiters.forEach { $0.resume() }
-        }
-
-        func debugSuspendNextConfirmOrFence() {
-            debugShouldSuspendNextConfirmOrFence = true
-        }
-
-        func debugIsConfirmOrFenceSuspended() -> Bool {
-            debugConfirmOrFenceIsSuspended
-        }
-
-        func debugResumeConfirmOrFence() {
-            debugShouldSuspendNextConfirmOrFence = false
-            debugConfirmOrFenceIsSuspended = false
-            let waiters = debugConfirmOrFenceResumeWaiters
-            debugConfirmOrFenceResumeWaiters.removeAll()
-            waiters.forEach { $0.resume() }
-        }
-
-        func debugSuspendNextConfirmOrFenceBeforeRevocation() {
-            debugShouldSuspendNextConfirmOrFenceBeforeRevocation = true
-        }
-
-        func debugIsConfirmOrFenceBeforeRevocationSuspended() -> Bool {
-            debugConfirmOrFenceBeforeRevocationIsSuspended
-        }
-
-        func debugResumeConfirmOrFenceBeforeRevocation() {
-            debugShouldSuspendNextConfirmOrFenceBeforeRevocation = false
-            debugConfirmOrFenceBeforeRevocationIsSuspended = false
-            let waiters = debugConfirmOrFenceBeforeRevocationResumeWaiters
-            debugConfirmOrFenceBeforeRevocationResumeWaiters.removeAll()
             waiters.forEach { $0.resume() }
         }
 
@@ -128,26 +54,6 @@ import SwiftUI
             waiters.forEach { $0.resume() }
         }
 
-        func debugSuspendPendingPolicyObservationIfNeeded() async {
-            guard debugShouldSuspendNextPendingPolicyObservation else { return }
-            debugShouldSuspendNextPendingPolicyObservation = false
-            debugPendingPolicyObservationIsSuspended = true
-            await withCheckedContinuation { continuation in
-                debugPendingPolicyObservationResumeWaiters.append(continuation)
-            }
-            debugPendingPolicyObservationIsSuspended = false
-        }
-
-        func debugSuspendPendingPolicyRouteInstallationIfNeeded() async {
-            guard debugShouldSuspendNextPendingPolicyRouteInstallation else { return }
-            debugShouldSuspendNextPendingPolicyRouteInstallation = false
-            debugPendingPolicyRouteInstallationIsSuspended = true
-            await withCheckedContinuation { continuation in
-                debugPendingPolicyRouteInstallationResumeWaiters.append(continuation)
-            }
-            debugPendingPolicyRouteInstallationIsSuspended = false
-        }
-
         func debugSuspendPendingPolicyCommitIfNeeded() async {
             guard debugShouldSuspendNextPendingPolicyCommit else { return }
             debugShouldSuspendNextPendingPolicyCommit = false
@@ -158,26 +64,6 @@ import SwiftUI
             debugPendingPolicyCommitIsSuspended = false
         }
 
-        func debugSuspendConfirmOrFenceIfNeeded() async {
-            guard debugShouldSuspendNextConfirmOrFence else { return }
-            debugShouldSuspendNextConfirmOrFence = false
-            debugConfirmOrFenceIsSuspended = true
-            await withCheckedContinuation { continuation in
-                debugConfirmOrFenceResumeWaiters.append(continuation)
-            }
-            debugConfirmOrFenceIsSuspended = false
-        }
-
-        func debugSuspendConfirmOrFenceBeforeRevocationIfNeeded() async {
-            guard debugShouldSuspendNextConfirmOrFenceBeforeRevocation else { return }
-            debugShouldSuspendNextConfirmOrFenceBeforeRevocation = false
-            debugConfirmOrFenceBeforeRevocationIsSuspended = true
-            await withCheckedContinuation { continuation in
-                debugConfirmOrFenceBeforeRevocationResumeWaiters.append(continuation)
-            }
-            debugConfirmOrFenceBeforeRevocationIsSuspended = false
-        }
-
         func debugSuspendRunCatalogPublicationBeforeMainActorIfRequested() async {
             guard debugShouldSuspendNextRunCatalogPublicationBeforeMainActor else { return }
             debugShouldSuspendNextRunCatalogPublicationBeforeMainActor = false
@@ -186,20 +72,6 @@ import SwiftUI
                 debugRunCatalogPublicationBeforeMainActorResumeWaiters.append(continuation)
             }
             debugRunCatalogPublicationBeforeMainActorIsSuspended = false
-        }
-
-        func debugPendingPolicyReplacementScheduleCount(
-            existing: UUID,
-            replacement: UUID,
-            runID: UUID
-        ) -> Int {
-            debugPendingPolicyReplacementSchedules.count {
-                $0.existing == existing && $0.replacement == replacement && $0.runID == runID
-            }
-        }
-
-        func debugClearPendingPolicyReplacementSchedules() {
-            debugPendingPolicyReplacementSchedules.removeAll()
         }
 
         func debugPendingPolicySnapshot(for clientName: String) -> [(windowID: Int, tabID: UUID?, runID: UUID?, oneShot: Bool, purpose: MCPRunPurpose)] {
@@ -262,58 +134,6 @@ import SwiftUI
                 outcome: outcomeDescription,
                 runID: outcomeRunID
             )
-        }
-
-        func debugBootstrapPolicyAdmissionStatus(
-            bootstrapClientName: String?,
-            connectionID: UUID,
-            sessionKey: String? = nil,
-            clientPid: Int,
-            isReplacementForSession: Bool = false,
-            timeout: TimeInterval = 0.05
-        ) async -> String {
-            let readiness = await awaitAgentBootstrapPolicyBeforeAcceptIfNeeded(
-                bootstrapClientName: bootstrapClientName,
-                connectionID: connectionID,
-                sessionKey: sessionKey,
-                clientPid: clientPid,
-                isReplacementForSession: isReplacementForSession,
-                timeout: timeout
-            )
-            switch readiness {
-            case .notRequired:
-                return "notRequired"
-            case .ready:
-                return "ready"
-            case .timedOut:
-                return "timedOut"
-            }
-        }
-
-        func debugAgentPolicyAdmissionStatus(
-            clientName: String,
-            bootstrapClientName: String? = nil,
-            connectionID: UUID,
-            sessionKey: String? = nil,
-            clientPid: Int,
-            timeout: TimeInterval = 0.05
-        ) async -> String {
-            let readiness = await awaitAgentPolicyAdmissionIfNeeded(
-                clientName: clientName,
-                bootstrapClientName: bootstrapClientName,
-                connectionID: connectionID,
-                sessionKey: sessionKey,
-                clientPid: clientPid,
-                timeout: timeout
-            )
-            switch readiness {
-            case .notRequired:
-                return "notRequired"
-            case .ready:
-                return "ready"
-            case .timedOut:
-                return "timedOut"
-            }
         }
 
         func debugExpectedAgentPIDs(for clientName: String, runID: UUID? = nil) -> Set<pid_t> {
@@ -398,41 +218,6 @@ import SwiftUI
             }
         }
 
-        func debugRestorePersistedAgentModePolicy(
-            clientName: String,
-            connectionID: UUID,
-            windowID: Int,
-            runID: UUID?,
-            runPurpose _: MCPRunPurpose?
-        ) async -> (didRestore: Bool, restrictedTools: Set<String>, additionalTools: Set<String>, purpose: MCPRunPurpose, cachedPolicyPurpose: MCPRunPurpose?) {
-            setConnectionWindowMapping(connectionID, windowID: windowID)
-            let cachedPurpose = runID.flatMap { runPolicyStateByRunID[$0]?.purpose }
-            let didRestore: Bool
-            if let runID,
-               runPolicyStateByRunID[runID] != nil,
-               shouldAllowPersistedAgentModeRestore(clientName: clientName, purpose: cachedPurpose ?? .unknown)
-            {
-                updateLiveRunAffinity(
-                    clientName: clientName,
-                    sessionKey: capabilityTokenByConnection[connectionID],
-                    runID: runID,
-                    windowID: windowID,
-                    purpose: cachedPurpose
-                )
-                didRestore = await mapConnectionToRunID(connectionID, runID: runID, windowID: windowID)
-            } else {
-                didRestore = false
-            }
-            let state = debugConnectionPolicyState(for: connectionID)
-            return (
-                didRestore: didRestore,
-                restrictedTools: state.restrictedTools,
-                additionalTools: state.additionalTools,
-                purpose: state.purpose,
-                cachedPolicyPurpose: cachedPurpose
-            )
-        }
-
         func debugEffectivePolicyState(for connectionID: UUID) -> (restrictedTools: Set<String>, additionalTools: Set<String>, purpose: MCPRunPurpose, taskLabelKind: AgentModelCatalog.TaskLabelKind?) {
             let policy = effectivePolicyState(for: connectionID)
             return (
@@ -443,37 +228,9 @@ import SwiftUI
             )
         }
 
-        func debugCanRestoreLiveRunAffinity(hasCachedPolicy: Bool) -> Bool {
-            let runID = UUID()
-            if hasCachedPolicy {
-                seedRunPolicyState(
-                    runID: runID,
-                    windowID: 1,
-                    workspaceID: nil,
-                    tabID: nil,
-                    restrictedTools: [],
-                    additionalTools: nil,
-                    purpose: .agentModeRun,
-                    updatedAt: Date()
-                )
-            }
-            let canRestore = runPolicyStateByRunID[runID] != nil
-            runPolicyStateByRunID.removeValue(forKey: runID)
-            return canRestore
-        }
-
         #if DEBUG
             private nonisolated func debugDateMilliseconds(_ date: Date) -> Int {
                 Int((date.timeIntervalSince1970 * 1000).rounded())
-            }
-
-            private nonisolated func debugConnectionStateString(_ state: ConnectionStateSnapshot) -> String {
-                switch state {
-                case .connecting: "connecting"
-                case .ready: "ready"
-                case .failed: "failed"
-                case .cancelled: "cancelled"
-                }
             }
 
             private nonisolated func debugBindingKindString(_ kind: MCPServerViewModel.ConnectionBindingSnapshot.BindingKind) -> String {
@@ -584,12 +341,6 @@ import SwiftUI
                     "dropped_event_count": debugRunRoutingHistoryDroppedCount,
                     "history_capacity": debugRunRoutingHistoryLimit
                 ]
-            }
-
-            func debugClearRunRoutingHistoryForTesting() {
-                debugRunRoutingHistory.removeAll()
-                debugRunRoutingHistorySeq = 0
-                debugRunRoutingHistoryDroppedCount = 0
             }
 
             func debugRecordConnectionEvent(
@@ -1318,262 +1069,6 @@ import SwiftUI
                     "code": code,
                     "error": message
                 ]
-            }
-
-            func debugSeedExactRoutingSessionFixture() -> DebugExactRoutingSessionFixture {
-                let clientID = AgentProviderKind.codexMCPClientID
-                let sessionAToken = "debug-exact-routing-session-a"
-                let sessionBToken = "debug-exact-routing-session-b"
-                let sessionAConnectionID = UUID(uuidString: "11111111-1111-4111-8111-111111111111")!
-                let sessionBConnectionID = UUID(uuidString: "22222222-2222-4222-8222-222222222222")!
-                let reboundConnectionID = UUID(uuidString: "33333333-3333-4333-8333-333333333333")!
-                let restoreID = UUID()
-                debugExactRoutingSessionRestorePoints[restoreID] = DebugExactRoutingSessionFixtureRestorePoint(
-                    routingState: routingState,
-                    lastWindowByClientSession: lastWindowByClientSession,
-                    liveRunAffinityByClientSession: liveRunAffinityByClientSession,
-                    pendingConnections: pendingConnections,
-                    activeConnectionsByClient: activeConnectionsByClient,
-                    clientIDByConnection: clientIDByConnection,
-                    capabilityTokenByConnection: capabilityTokenByConnection,
-                    connectionIDBySessionToken: connectionIDBySessionToken
-                )
-
-                debugRemoveExactRoutingSessionFixtureToken(sessionAToken)
-                debugRemoveExactRoutingSessionFixtureToken(sessionBToken)
-                debugRemoveExactRoutingSessionFixtureRuntimeResidue(for: sessionAConnectionID)
-                debugRemoveExactRoutingSessionFixtureRuntimeResidue(for: sessionBConnectionID)
-                debugRemoveExactRoutingSessionFixtureRuntimeResidue(for: reboundConnectionID)
-
-                routingState.records[clientID, default: []].append(contentsOf: [
-                    MCPRoutingState.ClientRecord(
-                        clientID: clientID,
-                        lastTransport: .network,
-                        sessionKey: sessionAToken,
-                        lastWindowID: 9101,
-                        lastWorkspaceID: nil,
-                        lastWorkspaceInstanceNumber: nil,
-                        lastConnectionUUID: sessionAConnectionID,
-                        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_001)
-                    ),
-                    MCPRoutingState.ClientRecord(
-                        clientID: clientID,
-                        lastTransport: .network,
-                        sessionKey: sessionBToken,
-                        lastWindowID: 9102,
-                        lastWorkspaceID: nil,
-                        lastWorkspaceInstanceNumber: nil,
-                        lastConnectionUUID: sessionBConnectionID,
-                        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_002)
-                    )
-                ])
-                lastWindowByClientSession[clientID, default: [:]][sessionAToken] = 9101
-                lastWindowByClientSession[clientID, default: [:]][sessionBToken] = 9102
-                liveRunAffinityByClientSession[clientID, default: [:]][sessionAToken] = LiveRunAffinity(
-                    windowID: 9101,
-                    runID: UUID(uuidString: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")!,
-                    purpose: .agentModeRun,
-                    lastSeenAt: Date(timeIntervalSince1970: 1_700_000_001)
-                )
-                liveRunAffinityByClientSession[clientID, default: [:]][sessionBToken] = LiveRunAffinity(
-                    windowID: 9102,
-                    runID: UUID(uuidString: "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB")!,
-                    purpose: .agentModeRun,
-                    lastSeenAt: Date(timeIntervalSince1970: 1_700_000_002)
-                )
-                saveRoutingState()
-
-                return DebugExactRoutingSessionFixture(
-                    restoreID: restoreID,
-                    sessionA: DebugExactRoutingSessionFixtureSession(
-                        sessionFingerprint: debugSessionFingerprint(forToken: sessionAToken)!,
-                        expectedLastConnectionID: sessionAConnectionID,
-                        rawSessionToken: sessionAToken
-                    ),
-                    sessionB: DebugExactRoutingSessionFixtureSession(
-                        sessionFingerprint: debugSessionFingerprint(forToken: sessionBToken)!,
-                        expectedLastConnectionID: sessionBConnectionID,
-                        rawSessionToken: sessionBToken
-                    ),
-                    reboundConnectionID: reboundConnectionID
-                )
-            }
-
-            func debugSetExactRoutingSessionFixtureTargetActive(
-                _ session: DebugExactRoutingSessionFixtureSession,
-                active: Bool
-            ) {
-                let clientID = AgentProviderKind.codexMCPClientID
-                if active {
-                    clientIDByConnection[session.expectedLastConnectionID] = clientID
-                    activeConnectionsByClient[clientID, default: []].insert(session.expectedLastConnectionID)
-                } else {
-                    debugRemoveExactRoutingSessionFixtureRuntimeResidue(for: session.expectedLastConnectionID)
-                }
-            }
-
-            func debugSetExactRoutingSessionFixtureTargetPending(
-                _ session: DebugExactRoutingSessionFixtureSession,
-                pending: Bool
-            ) {
-                if pending {
-                    pendingConnections[session.expectedLastConnectionID] = AgentProviderKind.codexMCPClientID
-                } else {
-                    pendingConnections.removeValue(forKey: session.expectedLastConnectionID)
-                }
-            }
-
-            func debugSetExactRoutingSessionFixtureReboundActive(
-                _ fixture: DebugExactRoutingSessionFixture,
-                active: Bool
-            ) {
-                let clientID = AgentProviderKind.codexMCPClientID
-                let reboundConnectionID = fixture.reboundConnectionID
-                if active {
-                    debugRemoveExactRoutingSessionFixtureRuntimeResidue(for: reboundConnectionID)
-                    debugRemoveExactRoutingSessionFixtureTokenBindings(fixture.sessionA.rawSessionToken)
-                    clientIDByConnection[reboundConnectionID] = clientID
-                    activeConnectionsByClient[clientID, default: []].insert(reboundConnectionID)
-                    capabilityTokenByConnection[reboundConnectionID] = fixture.sessionA.rawSessionToken
-                    connectionIDBySessionToken[fixture.sessionA.rawSessionToken] = reboundConnectionID
-                } else {
-                    debugRemoveExactRoutingSessionFixtureRuntimeResidue(for: reboundConnectionID)
-                    debugRemoveExactRoutingSessionFixtureTokenBindings(fixture.sessionA.rawSessionToken)
-                }
-            }
-
-            func debugExactRoutingSessionFixtureState() -> DebugExactRoutingSessionFixtureState {
-                var persistedRecordCountByFingerprint: [String: Int] = [:]
-                var lastWindowEntryCountByFingerprint: [String: Int] = [:]
-                var liveRunAffinityEntryCountByFingerprint: [String: Int] = [:]
-                func increment(_ sessionToken: String?, counts: inout [String: Int]) {
-                    guard let sessionToken,
-                          !sessionToken.isEmpty,
-                          let fingerprint = debugSessionFingerprint(forToken: sessionToken)
-                    else { return }
-                    counts[fingerprint, default: 0] += 1
-                }
-                for records in routingState.records.values {
-                    for record in records {
-                        increment(record.sessionKey, counts: &persistedRecordCountByFingerprint)
-                    }
-                }
-                for sessionMap in lastWindowByClientSession.values {
-                    for sessionToken in sessionMap.keys {
-                        increment(sessionToken, counts: &lastWindowEntryCountByFingerprint)
-                    }
-                }
-                for sessionMap in liveRunAffinityByClientSession.values {
-                    for sessionToken in sessionMap.keys {
-                        increment(sessionToken, counts: &liveRunAffinityEntryCountByFingerprint)
-                    }
-                }
-                return DebugExactRoutingSessionFixtureState(
-                    persistedRecordCountByFingerprint: persistedRecordCountByFingerprint,
-                    lastWindowEntryCountByFingerprint: lastWindowEntryCountByFingerprint,
-                    liveRunAffinityEntryCountByFingerprint: liveRunAffinityEntryCountByFingerprint
-                )
-            }
-
-            func debugRestoreExactRoutingSessionFixture(_ fixture: DebugExactRoutingSessionFixture) -> Bool {
-                guard let restorePoint = debugExactRoutingSessionRestorePoints.removeValue(forKey: fixture.restoreID) else {
-                    return false
-                }
-                routingState = restorePoint.routingState
-                lastWindowByClientSession = restorePoint.lastWindowByClientSession
-                liveRunAffinityByClientSession = restorePoint.liveRunAffinityByClientSession
-                pendingConnections = restorePoint.pendingConnections
-                activeConnectionsByClient = restorePoint.activeConnectionsByClient
-                clientIDByConnection = restorePoint.clientIDByConnection
-                capabilityTokenByConnection = restorePoint.capabilityTokenByConnection
-                connectionIDBySessionToken = restorePoint.connectionIDBySessionToken
-                saveRoutingState()
-                return debugEncodedRoutingState(routingState) == debugEncodedRoutingState(restorePoint.routingState)
-                    && lastWindowByClientSession == restorePoint.lastWindowByClientSession
-                    && debugLiveRunAffinitiesEqual(liveRunAffinityByClientSession, restorePoint.liveRunAffinityByClientSession)
-                    && pendingConnections == restorePoint.pendingConnections
-                    && activeConnectionsByClient == restorePoint.activeConnectionsByClient
-                    && clientIDByConnection == restorePoint.clientIDByConnection
-                    && capabilityTokenByConnection == restorePoint.capabilityTokenByConnection
-                    && connectionIDBySessionToken == restorePoint.connectionIDBySessionToken
-            }
-
-            private func debugRemoveExactRoutingSessionFixtureToken(_ sessionToken: String) {
-                for clientID in Array(routingState.records.keys) {
-                    guard let records = routingState.records[clientID] else { continue }
-                    let retainedRecords = records.filter { $0.sessionKey != sessionToken }
-                    if retainedRecords.isEmpty {
-                        routingState.records.removeValue(forKey: clientID)
-                    } else {
-                        routingState.records[clientID] = retainedRecords
-                    }
-                }
-                for clientID in Array(lastWindowByClientSession.keys) {
-                    lastWindowByClientSession[clientID]?.removeValue(forKey: sessionToken)
-                    if lastWindowByClientSession[clientID]?.isEmpty == true {
-                        lastWindowByClientSession.removeValue(forKey: clientID)
-                    }
-                }
-                for clientID in Array(liveRunAffinityByClientSession.keys) {
-                    liveRunAffinityByClientSession[clientID]?.removeValue(forKey: sessionToken)
-                    if liveRunAffinityByClientSession[clientID]?.isEmpty == true {
-                        liveRunAffinityByClientSession.removeValue(forKey: clientID)
-                    }
-                }
-                debugRemoveExactRoutingSessionFixtureTokenBindings(sessionToken)
-            }
-
-            private func debugRemoveExactRoutingSessionFixtureTokenBindings(_ sessionToken: String) {
-                connectionIDBySessionToken.removeValue(forKey: sessionToken)
-                for connectionID in capabilityTokenByConnection.compactMap({ connectionID, token in
-                    token == sessionToken ? connectionID : nil
-                }) {
-                    capabilityTokenByConnection.removeValue(forKey: connectionID)
-                }
-            }
-
-            private func debugRemoveExactRoutingSessionFixtureRuntimeResidue(for connectionID: UUID) {
-                pendingConnections.removeValue(forKey: connectionID)
-                clientIDByConnection.removeValue(forKey: connectionID)
-                capabilityTokenByConnection.removeValue(forKey: connectionID)
-                for sessionToken in connectionIDBySessionToken.compactMap({ sessionToken, mappedConnectionID in
-                    mappedConnectionID == connectionID ? sessionToken : nil
-                }) {
-                    connectionIDBySessionToken.removeValue(forKey: sessionToken)
-                }
-                for clientID in Array(activeConnectionsByClient.keys) {
-                    activeConnectionsByClient[clientID]?.remove(connectionID)
-                    if activeConnectionsByClient[clientID]?.isEmpty == true {
-                        activeConnectionsByClient.removeValue(forKey: clientID)
-                    }
-                }
-            }
-
-            private func debugEncodedRoutingState(_ state: MCPRoutingState) -> Data? {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                encoder.dateEncodingStrategy = .iso8601
-                return try? encoder.encode(state)
-            }
-
-            private func debugLiveRunAffinitiesEqual(
-                _ lhs: [String: [String: LiveRunAffinity]],
-                _ rhs: [String: [String: LiveRunAffinity]]
-            ) -> Bool {
-                guard Set(lhs.keys) == Set(rhs.keys) else { return false }
-                for clientID in lhs.keys {
-                    guard let leftSessions = lhs[clientID], let rightSessions = rhs[clientID] else { return false }
-                    guard Set(leftSessions.keys) == Set(rightSessions.keys) else { return false }
-                    for sessionToken in leftSessions.keys {
-                        guard let left = leftSessions[sessionToken], let right = rightSessions[sessionToken] else { return false }
-                        guard left.windowID == right.windowID,
-                              left.runID == right.runID,
-                              left.purpose == right.purpose,
-                              left.lastSeenAt == right.lastSeenAt
-                        else { return false }
-                    }
-                }
-                return true
             }
 
             func debugSeedRoutingAffinityPayload(connectionID: UUID, windowID: Int) async -> [String: Any] {

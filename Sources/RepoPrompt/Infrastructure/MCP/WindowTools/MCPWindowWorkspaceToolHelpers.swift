@@ -125,35 +125,4 @@ enum MCPWindowWorkspaceToolHelpers {
 
         return nil
     }
-
-    static func applyCodeStructureOutputBudget(
-        _ candidates: [CodeStructureBudgetCandidate],
-        maxResults: Int,
-        tokenBudget: Int = codeStructureTokenBudget,
-        separatorTokens: Int = codeStructureSeparatorTokenCost
-    ) -> CodeStructureBudgetSelection {
-        let effectiveMaxResults = max(0, maxResults)
-        let effectiveTokenBudget = max(0, tokenBudget)
-        let countCapped = Array(candidates.prefix(effectiveMaxResults))
-        let omittedByMaxResults = max(0, candidates.count - countCapped.count)
-
-        var includedKeys: [String] = []
-        var usedTokens = 0
-
-        for candidate in countCapped {
-            let isFirstEntry = includedKeys.isEmpty
-            let entryCost = isFirstEntry ? candidate.estimatedTokens : candidate.estimatedTokens + max(0, separatorTokens)
-            if !isFirstEntry, usedTokens + entryCost > effectiveTokenBudget {
-                break
-            }
-            includedKeys.append(candidate.key)
-            usedTokens += entryCost
-        }
-
-        return CodeStructureBudgetSelection(
-            includedKeys: includedKeys,
-            omittedByMaxResults: omittedByMaxResults,
-            omittedByTokenBudget: max(0, countCapped.count - includedKeys.count)
-        )
-    }
 }

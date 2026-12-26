@@ -103,17 +103,6 @@ enum AgentModelCatalog {
             self.customClaudeCompatibleConfigured = customClaudeCompatibleConfigured
         }
 
-        func isCompatibleBackendConfigured(_ id: ClaudeCodeCompatibleBackendID) -> Bool {
-            switch id {
-            case .glmZAI:
-                zaiConfigured
-            case .kimi:
-                kimiConfigured
-            case .custom:
-                customClaudeCompatibleConfigured
-            }
-        }
-
         func assumingAvailable(_ agentKind: AgentProviderKind) -> AvailabilityContext {
             AvailabilityContext(
                 claudeCodeAvailable: claudeCodeAvailable || agentKind == .claudeCode,

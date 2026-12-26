@@ -55,10 +55,6 @@ enum CLIPathInstaller {
     private static let claudeRPDisallowedTools = ["Read", "Write", "Edit", "Glob", "Grep"]
     private static let claudeRPManagedMarker = ManagedCLIPathPolicy.currentClaudeWrapperMarker
 
-    private static func isManagedClaudeRPScript(_ content: String) -> Bool {
-        ManagedCLIPathPolicy.isManagedWrapper(content)
-    }
-
     /// Path to the stable MCP config file used by claude-rp wrapper.
     private static var claudeRPConfigPath: String {
         MCPConfigExportService.stableWrapperConfigURL.path

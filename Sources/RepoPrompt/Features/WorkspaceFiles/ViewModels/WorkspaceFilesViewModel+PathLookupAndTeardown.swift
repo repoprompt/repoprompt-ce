@@ -63,63 +63,6 @@ extension WorkspaceFilesViewModel {
 
     // MARK: - Helper for AI Response Processing
 
-    /// Refreshes a specific path in our index by checking disk.
-    /// `relativePath`     – path **relative to `root`** (no leading "/")
-    /// If the folder hierarchy or the file is not yet represented in the UI it
-    /// gets created and inserted on-the-fly.
-    @MainActor
-    private func refreshSpecificPath(
-        _ relativePath: String,
-        inRoot root: FolderViewModel
-    ) async {
-        // ────────────────────── sanity checks ──────────────────────
-        let trimmedRel = relativePath
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedRel.isEmpty else { return }
-
-        // Split once, we need both the folder path & file name.
-        let comps = trimmedRel.split(separator: "/").map(String.init)
-        guard comps.last != nil else { return }
-        let folderPath = comps.dropLast().joined(separator: "/") // may be ""
-
-        // Absolute path on disk (standardised for *all* map look-ups)
-        let absPathRaw = (root.fullPath as NSString).appendingPathComponent(trimmedRel)
-        let absPath = (absPathRaw as NSString).standardizingPath
-
-        // ────────────────────── 1) Ensure folder chain ──────────────
-        if !folderPath.isEmpty {
-            // createMissingParentFolder builds *all* missing ancestors and
-            // attaches them to the tree as needed.
-            createMissingParentFolder(parentPath: folderPath, under: root)
-        }
-
-        // Retrieve the (now guaranteed) owner folder
-        let ownerFolderAbs = folderPath.isEmpty
-            ? root.fullPath
-            : (
-                (root.fullPath as NSString).appendingPathComponent(folderPath)
-                    as NSString
-            ).standardizingPath
-
-        guard fileHierarchyIndex.foldersByFullPath[ownerFolderAbs] != nil else {
-            // Defensive – creation failed for some reason; bail out.
-            return
-        }
-
-        // ────────────────────── 2) Ensure file VM exists ────────────
-        if fileHierarchyIndex.filesByFullPath[absPath] == nil,
-           FileManager.default.fileExists(atPath: absPath)
-        {
-            // Delegates to the same helper used by live FSEvent handling so all
-            // bookkeeping (indexing, auto-scan, selection batch, etc.) is performed
-            // exactly once in a single place.
-            await handleNewFile(
-                relativePath: trimmedRel,
-                onRootFolder: root
-            )
-        }
-    }
-
     // ─────────────────────────────────────────────────────────────────────────────
     // MARK: – FileSystemService lookup by user path
 
@@ -210,87 +153,6 @@ extension WorkspaceFilesViewModel {
         resolveFolder(rootPath: location.rootPath, correctedPath: location.correctedPath)
     }
 
-    private func makeServiceResult(
-        folder: FolderViewModel?,
-        file: FileViewModel?
-    ) -> PathLocation? {
-        let itemFullPath = folder?.fullPath ?? file?.fullPath ?? ""
-        let standardizedPath = (itemFullPath as NSString).standardizingPath
-
-        // Find the matching root by checking if the path is under any loaded store root.
-        let matchingRoot = workspaceFileContextRootsByRootKey.keys
-            .filter { standardizedPath.isDescendant(of: $0) || standardizedPath == $0 }
-            .max(by: { $0.count < $1.count })
-
-        guard let rootKey = matchingRoot, workspaceFileContextRootsByRootKey[rootKey] != nil else {
-            print("Error: WorkspaceFileContextStore root not found for \(itemFullPath)")
-            return nil
-        }
-
-        let rootIdentifier = rootFolders.first { $0.standardizedFullPath == rootKey }?.id
-
-        if let f = file {
-            return PathLocation(rootPath: rootKey, correctedPath: f.relativePath, rootIdentifier: rootIdentifier)
-        } else if let f = folder {
-            return PathLocation(rootPath: rootKey, correctedPath: f.relativePath, rootIdentifier: rootIdentifier)
-        }
-        return nil
-    }
-
-    @MainActor
-    private func findExactFileMatch(for relativePath: String) -> FileViewModel? {
-        let standardizedRel = (relativePath as NSString).standardizingPath
-        for absPath in absolutePathCandidates(forRelativePath: standardizedRel) {
-            if let vm = fileHierarchyIndex.filesByFullPath[absPath] {
-                return vm
-            }
-        }
-        return nil
-    }
-
-    private func findFilesByName(_ fileName: String, in folder: FolderViewModel) -> [FileViewModel] {
-        let normalizedFileName = (fileName as NSString).lastPathComponent
-        let standardizedFileName = (normalizedFileName as NSString).standardizingPath
-        let lowercaseFileName = standardizedFileName.lowercased()
-
-        var matches: [FileViewModel] = []
-        let directFiles: [FileViewModel] = folder.children.compactMap { child in
-            if case let .file(file) = child {
-                return file
-            }
-            return nil
-        }
-        var visitedFolderIDs = Set<UUID>()
-        var stack: [FolderViewModel] = [folder]
-        while let current = stack.popLast() {
-            guard visitedFolderIDs.insert(current.id).inserted else { continue }
-            for child in current.children {
-                switch child {
-                case let .file(file):
-                    let fileNameToCompare = (file.name as NSString).lastPathComponent
-                    let standardizedFileNameToCompare = (fileNameToCompare as NSString).standardizingPath
-                    if standardizedFileNameToCompare.lowercased() == lowercaseFileName {
-                        matches.append(file)
-                    }
-                case let .folder(subFolder):
-                    stack.append(subFolder)
-                }
-            }
-        }
-
-        if matches.isEmpty {
-            for file in directFiles {
-                let fileNameToCompare = (file.name as NSString).lastPathComponent
-                let standardizedFileNameToCompare = (fileNameToCompare as NSString).standardizingPath
-                if standardizedFileNameToCompare.isSimilar(to: standardizedFileName, threshold: 0.9) {
-                    matches.append(file)
-                }
-            }
-        }
-
-        return matches
-    }
-
     /// Toggles a single file while routing the change through the batching
     /// helpers, guaranteeing no duplicate IDs end up in `selectedFiles`.
     func setFileToggled(_ file: FileViewModel, isToggled: Bool) {
@@ -344,16 +206,6 @@ extension WorkspaceFilesViewModel {
         if !fromSearch, let parent = file.parentFolder {
             recomputeAncestorStates(startingAt: parent)
         }
-    }
-
-    func getSelectedFiles() -> [FileViewModel] {
-        rootFolders.flatMap { folder in
-            getAllFiles(in: folder).filter { selectedFileIDs.contains($0.id) }
-        }
-    }
-
-    private func getAllFiles(in folder: FolderViewModel) -> [FileViewModel] {
-        gatherAllFileViewModels(in: folder)
     }
 
     @MainActor
@@ -752,11 +604,6 @@ extension WorkspaceFilesViewModel {
             }
         }
         return collected
-    }
-
-    @MainActor
-    func getFilesRecursively(under folder: FolderViewModel) -> [FileViewModel] {
-        gatherAllFileViewModels(in: folder)
     }
 
     /// Public API to handle window focus changes

@@ -31,12 +31,6 @@ class ProviderConfigurationManager {
         return config
     }
 
-    func saveConfiguration(_ config: ProviderConfiguration, for providerType: AIProviderType) {
-        let key = storageKey(for: providerType)
-        guard let data = try? JSONEncoder().encode(config) else { return }
-        UserDefaults.standard.set(data, forKey: key)
-    }
-
     /// OpenRouter specific configuration
     func getOpenRouterConfiguration() -> OpenRouterConfiguration {
         let key = "openrouter_configuration"

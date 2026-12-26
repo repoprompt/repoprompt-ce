@@ -68,23 +68,6 @@ extension MCPServerViewModel {
         return stabilized
     }
 
-    @MainActor
-    func stabilizedSelectionReadSnapshot(
-        _ resolved: MCPResolvedTabContextSnapshot
-    ) throws -> MCPResolvedTabContextSnapshot {
-        guard let canonical = canonicalSelectionReadSnapshot(for: resolved.snapshot) else {
-            throw StabilizedSelectionReadSnapshotError.canonicalTabUnavailable(
-                workspaceID: resolved.snapshot.workspaceID,
-                tabID: resolved.snapshot.tabID
-            )
-        }
-
-        var stabilized = resolved
-        stabilized.snapshot.selection = canonical.selection
-        stabilized.snapshot.selectionRevision = canonical.selectionRevision
-        return stabilized
-    }
-
     /// Builds the UserPresetState for virtual contexts, capturing the user's actual preset settings.
     /// This allows the builder to know what the user sees (different codemap mode) while working with normalized auto view.
     @MainActor

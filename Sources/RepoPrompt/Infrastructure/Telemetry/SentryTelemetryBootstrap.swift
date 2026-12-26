@@ -319,14 +319,6 @@ enum SentryTelemetryBootstrap {
         // Manual metrics deferred pending a less fragile telemetry design.
     }
 
-    static func distributionMilliseconds(
-        _ metric: Metric,
-        value: Double,
-        attributes: @autoclosure () -> [Attribute] = []
-    ) {
-        // Manual metrics deferred pending a less fragile telemetry design.
-    }
-
     static func trace<T>(
         _ transaction: Transaction,
         attributes: @autoclosure () -> [Attribute] = [],
@@ -335,87 +327,12 @@ enum SentryTelemetryBootstrap {
         try work()
     }
 
-    static func traceAsync<T>(
-        _ transaction: Transaction,
-        attributes: @autoclosure () -> [Attribute] = [],
-        _ work: () async throws -> T
-    ) async rethrows -> T {
-        #if REPOPROMPT_SENTRY_ENABLED
-            guard await shouldTrace(transaction) else { return try await work() }
-            let sentryTransaction = SentrySDK.startTransaction(
-                name: transaction.name,
-                operation: transaction.operation,
-                bindToScope: false
-            )
-            applyAttributes(attributes(), to: sentryTransaction)
-            do {
-                let result = try await work()
-                sentryTransaction.finish(status: .ok)
-                return result
-            } catch {
-                sentryTransaction.setTag(value: "true", key: "is_error")
-                sentryTransaction.finish(status: .internalError)
-                throw error
-            }
-        #else
-            try await work()
-        #endif
-    }
-
-    static func traceAsync<T>(
-        _ transaction: Transaction,
-        attributes: @autoclosure () -> [Attribute] = [],
-        _ work: (TraceSpan) async throws -> T
-    ) async rethrows -> T {
-        #if REPOPROMPT_SENTRY_ENABLED
-            guard await shouldTrace(transaction) else { return try await work(TraceSpan(nil)) }
-            let sentryTransaction = SentrySDK.startTransaction(
-                name: transaction.name,
-                operation: transaction.operation,
-                bindToScope: false
-            )
-            applyAttributes(attributes(), to: sentryTransaction)
-            do {
-                let result = try await work(TraceSpan(sentryTransaction))
-                sentryTransaction.finish(status: .ok)
-                return result
-            } catch {
-                sentryTransaction.setTag(value: "true", key: "is_error")
-                sentryTransaction.finish(status: .internalError)
-                throw error
-            }
-        #else
-            try await work(TraceSpan())
-        #endif
-    }
-
     static func span<T>(
         _ operation: SpanOperation,
         attributes: @autoclosure () -> [Attribute] = [],
         _ work: () throws -> T
     ) rethrows -> T {
         try work()
-    }
-
-    static func spanAsync<T>(
-        _ operation: SpanOperation,
-        attributes: @autoclosure () -> [Attribute] = [],
-        _ work: (TraceSpan) async throws -> T
-    ) async rethrows -> T {
-        #if REPOPROMPT_SENTRY_ENABLED
-            try await work(TraceSpan(nil))
-        #else
-            try await work(TraceSpan())
-        #endif
-    }
-
-    static func childSpanAsync<T>(
-        parent: TraceSpan,
-        operation: SpanOperation,
-        attributes: @autoclosure () -> [Attribute] = [],
-        _ work: () async throws -> T
-    ) async rethrows -> T {
-        try await work()
     }
 
     private struct BreadcrumbPayload {
@@ -431,16 +348,6 @@ enum SentryTelemetryBootstrap {
     }
 
     #if REPOPROMPT_SENTRY_ENABLED
-        @MainActor
-        private static func shouldTrace(_ transaction: Transaction) -> Bool {
-            started && performanceTracingEnabled && transaction.isStartupTrace
-        }
-
-        private static func applyAttributes(_ attributes: [Attribute], to span: Span) {
-            for (key, value) in telemetryData(from: attributes) {
-                span.setTag(value: value, key: key)
-            }
-        }
 
         private static func isAllowedStartupBreadcrumb(category: Category, action: Action) -> Bool {
             switch (category, action) {
@@ -593,14 +500,6 @@ enum SentryTelemetryBootstrap {
         }
     #endif
 
-    static func scrubPayloadForTesting(_ value: [String: Any]) -> [String: Any] {
-        value.reduce(into: [:]) { result, entry in
-            if let value = scrubValue(entry.value, keyPath: [entry.key]) {
-                result[entry.key] = value
-            }
-        }
-    }
-
     private static func scrubValue(_ value: Any, keyPath: [String]) -> Any? {
         guard !shouldDropValue(at: keyPath) else { return nil }
         if let string = value as? String {
@@ -711,10 +610,6 @@ enum SentryTelemetryBootstrap {
         key.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "-", with: "_")
-    }
-
-    static func scrubStringForTesting(_ value: String) -> String {
-        scrubString(value)
     }
 
     private static func scrubString(_ value: String) -> String {

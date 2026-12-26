@@ -57,50 +57,10 @@ extension WorkspaceFilesViewModel {
         return fileHierarchyIndex.filesByFullPath[key]
     }
 
-    func resolveWorkspaceFileForTaggedPath(_ rawPath: String) -> FileViewModel? {
-        let normalizedPath = normalizeUserInputPath(rawPath)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedPath.isEmpty else { return nil }
-
-        let standardizedPath = (normalizedPath as NSString).standardizingPath
-        if standardizedPath.hasPrefix("/") {
-            return findFileByFullPath(standardizedPath)
-        }
-
-        if taggedPathLooksRootQualified(standardizedPath),
-           let exactUnique = findFileByUniqueRelativePath(standardizedPath)
-        {
-            return exactUnique
-        }
-
-        if let exactRelative = findFileByRelativePath(standardizedPath) {
-            return exactRelative
-        }
-
-        return findFileByUniqueRelativePath(standardizedPath)
-    }
-
     /// Unchanged: direct full-path lookup for folders
     func findFolderByFullPath(_ fullPath: String) -> FolderViewModel? {
         let key = StandardizedPath.absolute(fullPath)
         return fileHierarchyIndex.foldersByFullPath[key]
-    }
-
-    private func findFileByUniqueRelativePath(_ path: String) -> FileViewModel? {
-        let standardizedPath = StandardizedPath.relative(path)
-        let matches = fileHierarchyIndex.filesByFullPath.values.filter {
-            ($0.uniqueRelativePath as NSString).standardizingPath == standardizedPath
-        }
-        guard matches.count == 1 else { return nil }
-        return matches[0]
-    }
-
-    private func taggedPathLooksRootQualified(_ path: String) -> Bool {
-        guard let firstComponent = StandardizedPath.relative(path).split(separator: "/").first else {
-            return false
-        }
-        let rootAlias = String(firstComponent)
-        return visibleRootFolders.contains { $0.name == rootAlias }
     }
 
     @MainActor
@@ -299,14 +259,6 @@ extension WorkspaceFilesViewModel {
     }
 
     @MainActor
-    func resolveFolderForUserInput(
-        _ userPath: String,
-        rootScope: LookupRootScope = .visibleWorkspace
-    ) -> FolderViewModel? {
-        resolveFolderInput(userPath, rootScope: rootScope).folder
-    }
-
-    @MainActor
     func resolveFolderInput(
         _ path: String,
         rootScope: LookupRootScope = .visibleWorkspace
@@ -384,139 +336,10 @@ extension WorkspaceFilesViewModel {
 
         return (nil, nil, nil)
     }
-
-    @MainActor
-    func resolveFilesForFolderInput(
-        _ path: String,
-        rootScope: LookupRootScope = .visibleWorkspace
-    ) async -> FolderInputResolution {
-        let direct = resolveFolderInput(path, rootScope: rootScope)
-        if let folder = direct.folder {
-            return FolderInputResolution(
-                files: getFilesRecursively(under: folder),
-                handled: true,
-                displayPath: direct.displayPath,
-                issue: nil
-            )
-        }
-        if let issue = direct.issue {
-            return FolderInputResolution(files: [], handled: false, displayPath: nil, issue: issue)
-        }
-
-        let cleaned = normalizeUserInputPath(path).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else {
-            return FolderInputResolution(files: [], handled: false, displayPath: nil, issue: .emptyInput)
-        }
-
-        if let issue = exactPathResolutionIssue(for: cleaned, kind: .folder, rootScope: rootScope) {
-            return FolderInputResolution(files: [], handled: false, displayPath: nil, issue: issue)
-        }
-
-        if let loc = await pathLocation(
-            cleaned,
-            exactMatchOnly: false,
-            profile: .mcpSelection,
-            rootScopeOverride: rootScope
-        ),
-            let folder = resolveFolder(at: loc)
-        {
-            return FolderInputResolution(
-                files: getFilesRecursively(under: folder),
-                handled: true,
-                displayPath: mcpDisplayPath(for: folder),
-                issue: nil
-            )
-        }
-
-        return FolderInputResolution(files: [], handled: false, displayPath: nil, issue: .unresolved(input: path))
-    }
-
-    @MainActor
-    func applyCodemapOnlySelection(paths: [String]) async {
-        guard !paths.isEmpty else { return }
-
-        for raw in paths {
-            if let file = await resolveFileForUserInput(raw) {
-                setFileAsCodemap(file)
-                continue
-            }
-            let folderResolution = await resolveFilesForFolderInput(raw, rootScope: .visibleWorkspace)
-            if folderResolution.handled {
-                for file in folderResolution.files {
-                    let fileExtension = (file.name as NSString).pathExtension
-                    if SyntaxManager.supportsCodeMap(fileExtension: fileExtension) {
-                        setFileAsCodemap(file)
-                    }
-                }
-            }
-        }
-    }
 }
 
 @MainActor
 extension WorkspaceFilesViewModel {
-    /// Appends `fullPath` (converted to a root-relative path) to the owning
-    /// folder’s **.repo_ignore** file, creating it when necessary.
-    /// The operation is carried out by the workspace file context store;
-    /// the UI layer never touches the file-system directly.
-    @MainActor
-    func ignorePath(fullPath: String, isDirectory: Bool) async {
-        let standardizedFullPath = StandardizedPath.absolute(fullPath)
-
-        // (1) Find the *deepest* root that owns this path
-        guard let root = rootFolders
-            .filter({ StandardizedPath.isDescendant(standardizedFullPath, of: $0.standardizedFullPath) })
-            .sorted(by: { $0.standardizedFullPath.count > $1.standardizedFullPath.count })
-            .first
-        else { return }
-
-        let rel = StandardizedPath.relative(
-            String(standardizedFullPath.dropFirst(root.standardizedFullPath.count))
-        )
-
-        // If empty, user tried to ignore the root itself – bail out
-        guard !rel.isEmpty else { return }
-
-        let finalLine = isDirectory ? rel + "/" : rel
-        let svcRelPath = ".repo_ignore"
-
-        let rootKey = root.standardizedFullPath
-        guard let workspaceRoot = workspaceFileContextRootsByRootKey[rootKey] else { return }
-
-        do {
-            let ignoreExists = try await workspaceFileContextStore.fileExistsOnDisk(rootID: workspaceRoot.id, relativePath: svcRelPath)
-
-            if ignoreExists {
-                // Read current content (might be nil for binary / empty)
-                let existing = try await (workspaceFileContextStore.readContent(rootID: workspaceRoot.id, relativePath: svcRelPath)) ?? ""
-                // Check duplication
-                let alreadyPresent = existing
-                    .components(separatedBy: .newlines)
-                    .contains { $0.trimmingCharacters(in: .whitespaces) == finalLine }
-
-                if alreadyPresent { return } // nothing to do
-
-                let needsNL = existing.isEmpty ? "" :
-                    (existing.hasSuffix("\n") ? "" : "\n")
-
-                let newContent = existing + needsNL + finalLine + "\n"
-                try await workspaceFileContextStore.editFile(rootID: workspaceRoot.id, relativePath: svcRelPath, newContent: newContent)
-
-            } else {
-                let newContent = finalLine + "\n"
-                try await workspaceFileContextStore.createFile(rootID: workspaceRoot.id, relativePath: svcRelPath, content: newContent)
-            }
-
-            // Refresh ignore rules for this root immediately through the store-owned service.
-            try await workspaceFileContextStore.refreshIgnoreRules(rootID: workspaceRoot.id)
-            // Let the rest of the app know something changed
-            requestRefresh()
-
-        } catch {
-            print("Failed to update .repo_ignore – \(error)")
-        }
-    }
-
     @MainActor
     func registerSliceRebaseTask(
         fullPath: String,
@@ -641,40 +464,7 @@ extension WorkspaceFilesViewModel {
             let hasLifetimeMapping: Bool
         }
 
-        func hiddenSessionSliceRebaseDebugSnapshotForTesting(
-            fullPath: String,
-            rootID: UUID,
-            rootLifetimeID: UUID
-        ) -> HiddenSessionSliceRebaseDebugSnapshot {
-            let standardized = StandardizedPath.absolute(fullPath)
-            let key = HiddenSessionRootLifetimeKey(rootID: rootID, rootLifetimeID: rootLifetimeID)
-            return HiddenSessionSliceRebaseDebugSnapshot(
-                handledGeneration: hiddenSessionHandledGenerationByRootLifetime[key] ?? 0,
-                registrationGeneration: sliceRebaseRegistrationGenerationByFullPath[standardized, default: 0],
-                hasPendingTask: sliceRebaseTasksByFullPath[standardized] != nil,
-                hasSourceSnapshot: sliceRebaseSourceSnapshotByFullPath[standardized] != nil,
-                hasLifetimeMapping: hiddenSessionRootLifetimeByPhysicalPath[standardized] == key
-            )
-        }
-
-        func debugRegisterSliceRebaseTask(
-            fullPath: String,
-            operation: @escaping @MainActor () async -> Void
-        ) {
-            guard let standardizedFullPath = StoredSelectionPathNormalization.standardizedPath(fullPath) else { return }
-            registerSliceRebaseTask(fullPath: standardizedFullPath) { _ in
-                await operation()
-            }
-        }
     #endif
-
-    /// Waits for pending slice-rebase tasks that affect currently selected files.
-    /// Used by selection/reporting paths so line-range metadata reflects post-edit rebases.
-    @MainActor
-    func waitForPendingSliceRebasesAffectingSelection() async {
-        let selectedFullPaths = Set(selectedFiles.map(\.standardizedFullPath))
-        await waitForPendingSliceRebases(affectingFullPaths: selectedFullPaths)
-    }
 
     /// Waits for currently pending slice-rebase work, then captures the exact path set whose
     /// quiescence must be revalidated before authoritative selection verification completes.
@@ -1334,61 +1124,4 @@ extension WorkspaceFilesViewModel {
                 }
             }
     }
-
-    #if DEBUG
-        @MainActor
-        func _testHasAnySlicesForFile(_ file: FileViewModel) async -> Bool {
-            await hasAnySlicesForFile(file)
-        }
-
-        @MainActor
-        func _testShouldScheduleSliceRebase(_ file: FileViewModel) -> Bool {
-            let fullPath = file.standardizedFullPath
-            return shouldScheduleSliceRebase(for: file, fullPath: fullPath)
-        }
-
-        @MainActor
-        func _testMarkKnownNoSlices(_ file: FileViewModel) {
-            let fullPath = file.standardizedFullPath
-            noSlicesKnownRevisionByFullPath[fullPath] = partitionSliceSaveRevision
-        }
-
-        @MainActor
-        func _testBumpPartitionSliceSaveRevision() {
-            partitionSliceSaveRevision &+= 1
-        }
-
-        @MainActor
-        func _testLoadSlicesForScope(
-            rootPath: String,
-            scope: PartitionScope,
-            relativePath: String
-        ) async -> PartitionStore.StoredSlices? {
-            await selectionSliceCoordinator.loadSlices(
-                forRootPath: rootPath,
-                scope: scope
-            )[StandardizedPath.relative(relativePath)]
-        }
-
-        @MainActor
-        func _testPersistSlicesForScope(
-            rootPath: String,
-            scope: PartitionScope,
-            relativePath: String,
-            ranges: [LineRange]
-        ) async throws {
-            _ = try await selectionSliceCoordinator.applyPartitionUpdates(
-                forRootPath: rootPath,
-                scope: scope,
-                updates: [
-                    relativePath: PartitionStore.SliceUpdate(
-                        ranges: ranges,
-                        fileModificationTime: nil,
-                        anchors: nil
-                    )
-                ],
-                mode: .setPaths
-            )
-        }
-    #endif
 }

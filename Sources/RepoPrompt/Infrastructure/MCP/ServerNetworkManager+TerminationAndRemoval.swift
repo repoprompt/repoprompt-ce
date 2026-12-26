@@ -129,14 +129,6 @@ extension ServerNetworkManager {
         return true
     }
 
-    /// Returns remaining TTL for a killed session, or nil if not blocked.
-    private func remainingKilledSessionTTL(_ token: String) -> TimeInterval? {
-        guard let killedAt = killedSessionTimestamps[token] else { return nil }
-        let elapsed = Date().timeIntervalSince(killedAt)
-        let remaining = killedSessionTTL - elapsed
-        return remaining > 0 ? remaining : nil
-    }
-
     /// Returns remaining TTL for a user-killed client, or nil if not in cooldown.
     func remainingUserKillCooldown(_ clientID: String) -> TimeInterval? {
         guard let killedAt = userKilledClientIDs[clientID] else { return nil }

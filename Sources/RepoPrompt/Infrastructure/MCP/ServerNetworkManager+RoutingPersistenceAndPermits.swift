@@ -393,11 +393,6 @@ extension ServerNetworkManager {
         emitDashboardUpdate()
     }
 
-    /// Returns recent tool call history for dashboard display
-    func getRecentToolCallHistory() -> [ToolCallHistoryEntry] {
-        recentToolCallHistory
-    }
-
     struct ConnectionCallLimiterResolution {
         let limiters: MCPConnectionCallLimiters
         let connectionIdentity: ObjectIdentifier
@@ -600,112 +595,6 @@ extension ServerNetworkManager {
             return await limiters.diagnosticsSnapshot()
         }
 
-        func debugCloseConnectionLimiterTentativelyForTesting(
-            connectionID: UUID,
-            duringTentativeClose: @escaping @Sendable () async -> Void
-        ) async -> Bool {
-            guard let limiters = callLimiters[connectionID] else { return false }
-            let didClose = await limiters.closeIfIdle(afterClosingBegan: duringTentativeClose)
-            if didClose {
-                await limiters.markTentativeCloseCommitted()
-            }
-            return didClose
-        }
-
-        func debugConnectionLimiterAdmissionRetryWaiterCountForTesting(
-            connectionID: UUID
-        ) async -> Int? {
-            guard let limiters = callLimiters[connectionID] else { return nil }
-            return await limiters.admissionRetryWaiterCountForTesting()
-        }
-
-        func connectionLimiterSnapshotForTesting(
-            connectionID: UUID,
-            lane: MCPConnectionCallLane = .ordinary
-        ) async -> AsyncLimiter.DebugSnapshot? {
-            guard let limiter = await limiter(for: connectionID, lane: lane) else { return nil }
-            return await limiter.debugSnapshot()
-        }
-
-        func setConnectionLimiterStateObserverForTesting(
-            connectionID: UUID,
-            lane: MCPConnectionCallLane = .ordinary,
-            observer: ((AsyncLimiter.DebugSnapshot) -> Void)?
-        ) async -> Bool {
-            guard let limiter = await limiter(for: connectionID, lane: lane) else { return false }
-            await limiter.setDebugStateObserver(observer)
-            return true
-        }
-
-        func withConnectionCallPermitForTesting<T>(
-            connectionID: UUID,
-            lane: MCPConnectionCallLane,
-            toolName: String? = nil,
-            lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-            _ operation: @Sendable () async -> T
-        ) async throws -> T {
-            if let resolution = connectionCallLimiterResolution(for: connectionID) {
-                return try await withConnectionCallPermit(
-                    connectionID: connectionID,
-                    lane: lane,
-                    resolution: resolution,
-                    toolName: toolName,
-                    lifecycleCorrelation: lifecycleCorrelation,
-                    operation
-                )
-            }
-            guard let limiters = callLimiters[connectionID] else { throw CancellationError() }
-            await debugAfterConnectionCallLimiterResolutionForTesting?(connectionID)
-            return try await limiters.withPermit(
-                lane: lane,
-                toolName: toolName,
-                lifecycleCorrelation: lifecycleCorrelation,
-                ownerResource: "connection:\(connectionID.uuidString)",
-                ownerWindowID: presentationWindowByConnection[connectionID],
-                ownerRunID: runIDByConnectionID[connectionID]?.uuidString,
-                operation
-            )
-        }
-
-        func connectionIsEvictableForTesting(_ connectionID: UUID) async -> Bool {
-            await isEvictable(connectionID)
-        }
-
-        func closeConnectionCallLanesIfIdleForEvictionForTesting(_ connectionID: UUID) async -> Bool {
-            guard let limiters = callLimiters[connectionID],
-                  await closeConnectionCallLanesIfIdleForEviction(connectionID)
-            else { return false }
-            await limiters.markTentativeCloseCommitted()
-            return true
-        }
-
-        func beginTentativeConnectionCallLaneCloseForTesting(_ connectionID: UUID) async -> Bool {
-            await closeConnectionCallLanesIfIdleForEviction(connectionID)
-        }
-
-        func connectionCallAdmissionRetryWaiterCountForTesting(_ connectionID: UUID) async -> Int? {
-            guard let limiters = callLimiters[connectionID] else { return nil }
-            return await limiters.admissionRetryWaiterCountForTesting()
-        }
-
-        func closeAndRestoreConnectionCallLanesForTesting(_ connectionID: UUID) async -> Bool {
-            guard let connection = connections[connectionID],
-                  let clientID = clientIDByConnection[connectionID],
-                  let limiters = callLimiters[connectionID]
-            else { return false }
-            let connectionIdentity = ObjectIdentifier(connection as AnyObject)
-            guard await closeConnectionCallLanesIfIdleForEviction(
-                connectionID,
-                expectedConnectionIdentity: connectionIdentity,
-                expectedLimiters: limiters
-            ) else { return false }
-            return await restoreConnectionCallLanesAfterAbortedIdleEviction(
-                connectionID,
-                clientID: clientID,
-                connectionIdentity: connectionIdentity,
-                replacing: limiters
-            )
-        }
     #endif
 
     func oldestPressureEvictionCandidate() async -> EvictionCandidate? {

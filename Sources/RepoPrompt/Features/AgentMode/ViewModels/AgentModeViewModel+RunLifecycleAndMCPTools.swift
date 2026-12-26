@@ -173,9 +173,6 @@ extension AgentModeViewModel {
             await handleStreamResult(result, session: session, runID: runID, runAttemptID: runAttemptID)
         }
 
-        static func test_claudeReasoningStatusPreview(from rawBuffer: String) -> String? {
-            AgentSessionStreamRuntime.claudeReasoningStatusPreview(from: rawBuffer)
-        }
     #endif
 
     private func handleStreamResult(_ result: AIStreamResult, session: TabSession, runID: UUID, runAttemptID: UUID) async {
@@ -773,44 +770,6 @@ extension AgentModeViewModel {
     }
 
     // MARK: - Ask User Question (MCP Tool Support)
-
-    /// Legacy single-question adapter retained until the public MCP ask_user schema migrates.
-    func askUserQuestion(
-        tabID: UUID,
-        question: String,
-        options: [String]? = nil,
-        context: String? = nil,
-        multiSelect: Bool = false,
-        timeoutSeconds: TimeInterval = ContextBuilderDefaults.questionTimeoutSeconds
-    ) async throws -> UserQuestionResponse {
-        let questionID = "response"
-        let interaction = AgentAskUserInteraction(
-            title: "Question",
-            context: context,
-            timeoutSeconds: timeoutSeconds,
-            questions: [
-                AgentAskUserQuestion(
-                    id: questionID,
-                    question: question,
-                    options: (options ?? []).map { AgentAskUserOption(label: $0) },
-                    allowsMultiple: multiSelect,
-                    allowsCustom: true
-                )
-            ]
-        )
-        let response = try await askUser(tabID: tabID, interaction: interaction)
-        if response.timedOut {
-            return .timeout(elapsedSeconds: response.elapsedSeconds)
-        }
-        if response.skipped {
-            return .skipped(elapsedSeconds: response.elapsedSeconds)
-        }
-        let answer = response.answersByQuestionID[questionID]
-        if answer?.skipped == true {
-            return .skipped(elapsedSeconds: response.elapsedSeconds)
-        }
-        return .answered(answer?.answers.joined(separator: "\n") ?? "", elapsedSeconds: response.elapsedSeconds)
-    }
 
     func canPresentAskUserInteraction(tabID: UUID) -> Bool {
         guard let session = sessions[tabID], let sessionID = session.activeAgentSessionID,

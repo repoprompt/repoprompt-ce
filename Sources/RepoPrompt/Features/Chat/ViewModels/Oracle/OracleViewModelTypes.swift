@@ -194,24 +194,6 @@ class EphemeralMessageState {
         reasoningContentMap[id] = ReasoningTextFormatter.normalize(content!)
     }
 
-    /// Append to existing reasoning content with guards
-    func appendReasoningContent(_ delta: String?, for messageId: UUID?) {
-        guard let id = messageId else {
-            #if DEBUG
-                print("Warning: Attempted to append reasoning content with nil messageId")
-            #endif
-            return
-        }
-
-        // Don't append nil or empty strings
-        guard let delta, !delta.isEmpty else {
-            return
-        }
-
-        let updated = reasoningContentMap[id, default: ""] + delta
-        reasoningContentMap[id] = ReasoningTextFormatter.normalize(updated)
-    }
-
     /// Clear all ephemeral state (optional, for memory management)
     func clearAll() {
         reasoningContentMap.removeAll()
