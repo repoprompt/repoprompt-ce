@@ -162,10 +162,6 @@ enum ClaudeCompatiblePluginBridge {
         ClaudeCompatibleProviderRuntimeBridge.streamResult(from: providerResult)
     }
 
-    static func providerStreamResult(from streamResult: AIStreamResult) -> ClaudeCompatiblePluginStreamResult {
-        ClaudeCompatibleProviderRuntimeBridge.providerStreamResult(from: streamResult)
-    }
-
     private static func unavailableReason(for agentKind: AgentProviderKind) -> String {
         switch agentKind {
         case .claudeCode:

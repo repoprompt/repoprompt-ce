@@ -59,10 +59,6 @@ struct BranchSwitchBranchListPresentation: Equatable {
         sections.flatMap(\.branches)
     }
 
-    var branchCount: Int {
-        sections.reduce(0) { $0 + $1.branches.count }
-    }
-
     init(branches: [VCSBranch], sortOrder: VCSBranchSortOrder) {
         sections = Self.makeSections(branches: branches, sortOrder: sortOrder)
     }

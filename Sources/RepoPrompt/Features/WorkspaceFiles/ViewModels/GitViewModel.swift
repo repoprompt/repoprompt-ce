@@ -99,14 +99,6 @@ final class GitViewModel {
         }
     }
 
-    /// Thread-safe publisher for external observers of fileSelectionStates.
-    /// Always delivers values on the main run loop to prevent data races from background subscribers.
-    var fileSelectionStatesPublisher: AnyPublisher<[String: Bool], Never> {
-        fileSelectionStatesSubject
-            .receive(on: RunLoop.main)
-            .eraseToAnyPublisher()
-    }
-
     var isPopoverVisible = false {
         didSet {
             isPopoverVisibleSubject.send(isPopoverVisible)
@@ -605,20 +597,12 @@ final class GitViewModel {
             gitContextRefreshTask != nil
         }
 
-        var test_gitContextRefreshTask: Task<Void, Never>? {
-            gitContextRefreshTask
-        }
-
         var test_pendingWindowCloseTaskCount: Int {
             pendingWindowCloseTasks.count
         }
 
         var test_trackedSelectedChangedAbsolutePaths: Set<String> {
             selectedChangedAbsolutePaths
-        }
-
-        var test_resolvedStateGeneration: Int {
-            resolvedStateGeneration
         }
 
         func test_applyStatusSnapshot(_ snapshot: GitStatusActor.GitStatusSnapshot) async {
@@ -740,11 +724,6 @@ final class GitViewModel {
 
     var hasValidRepository: Bool {
         selectedRootFolder != nil && errorMessage?.contains("Not a git repository") != true
-    }
-
-    /// Whether git features are active (mode is not .none)
-    private var isGitActive: Bool {
-        gitDiffInclusionMode != .none
     }
 
     /// Returns only folders that are git repositories

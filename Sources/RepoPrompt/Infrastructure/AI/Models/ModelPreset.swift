@@ -30,10 +30,6 @@ struct ModelPreset: Codable, Identifiable, Equatable {
         AIModel.fromModelName(primaryModelString)
     }
 
-    var isModelResolvable: Bool {
-        optionalPrimaryModel != nil
-    }
-
     init(
         id: UUID = UUID(),
         name: String,
@@ -304,11 +300,6 @@ struct SupportedModes: Codable, Equatable {
         // Legacy Oracle edit support is decode-only; old presets with edit=true load safely but are not surfaced as active modes.
         edit = try container.decodeIfPresent(Bool.self, forKey: .edit) ?? false
         review = try container.decodeIfPresent(Bool.self, forKey: .review) ?? true
-    }
-
-    /// Returns true if at least one mode is enabled
-    var hasEnabledModes: Bool {
-        chat || plan || review
     }
 
     /// Returns a user-friendly string describing the enabled modes

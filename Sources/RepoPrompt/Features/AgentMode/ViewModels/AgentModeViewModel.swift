@@ -131,41 +131,12 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         activeTranscriptPresentation.visibleBlocks
     }
 
-    var workingTranscriptBlocks: [AgentTranscriptRenderBlock] {
-        activeTranscriptPresentation.workingBlocks
-    }
-
-    var activeArchivedHistoryState: AgentArchivedHistoryState {
-        activeTranscriptPresentation.archivedHistoryState
-    }
-
-    var activeCompressedHistoryRevealed: Bool {
-        activeTranscriptPresentation.isCompressedHistoryRevealed
-    }
-
-    var activeTranscriptRowAnchorIndex: [UUID: AgentTranscriptAnchor] {
-        activeTranscriptPresentation.rowAnchorIndex
-    }
-
-    var activeTranscriptAnchorBlockIndex: [AgentTranscriptAnchor: String] {
-        activeTranscriptPresentation.anchorBlockIndex
-    }
-
     var activeTranscriptPresentationRevision: Int {
         activeTranscriptPresentation.revision
     }
 
-    var activeTranscriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot {
-        activeTranscriptPresentation.performanceSnapshot
-    }
-
     var activeSessionBindingsAreHydrated: Bool {
         isActiveTranscriptPresentationHydrated(for: currentTabID)
-    }
-
-    /// Whether transcript rendering is currently hiding older compacted turns behind the archive reveal.
-    var isTranscriptWindowCappedWhileActive: Bool {
-        activeTranscriptPresentation.isWindowCappedWhileActive
     }
 
     /// Run state for the active tab
@@ -1219,9 +1190,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     }
 
     nonisolated static let sessionSidebarRestoreRetryLimit = 1
-    nonisolated static let transcriptVisibleItemLimit = 50
-    private nonisolated static let detachedTranscriptVisibleItemBuffer = 5
-    private nonisolated static let detachedTranscriptEvictionChunkSize = 5
     nonisolated static let staleComposerSubmitTargetMessage = AgentSessionComposerSubmitRuntime.staleTargetMessage
 
     #if DEBUG

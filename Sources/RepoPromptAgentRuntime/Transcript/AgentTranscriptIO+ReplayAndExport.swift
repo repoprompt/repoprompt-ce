@@ -1246,54 +1246,6 @@ extension AgentTranscriptIO {
         return lhs.sequenceIndex < rhs.sequenceIndex
     }
 
-    static func groupedHistoryLocalizedExportEntries(
-        for block: AgentTranscriptRenderBlock
-    ) -> [HandoffExportEntry] {
-        let childBlocks = block.groupedHistory?.sections
-            .flatMap(\.childBlocks) ?? []
-        logHandoffDebug("groupedHistoryLocalizedExportEntries childBlocks=\(childBlocks.count) childKinds=\(childBlocks.map(\.kind.rawValue).joined(separator: ","))")
-        var entries: [HandoffExportEntry] = []
-        for childBlock in childBlocks {
-            logHandoffDebug("localized child kind=\(childBlock.kind) rows=\(childBlock.rows.count) rowKinds=\(childBlock.rows.map(\.kind.rawValue).joined(separator: ","))")
-            switch childBlock.kind {
-            case .standaloneAssistant:
-                for row in childBlock.rows where row.kind == .assistant || row.kind == .assistantInline {
-                    entries.append(HandoffExportEntry(
-                        migratedItem: nil,
-                        sourceRowID: nil,
-                        xmlItems: [row],
-                        turnID: block.turnID,
-                        isToolBoundary: false
-                    ))
-                }
-            case .standaloneTool:
-                guard !childBlock.rows.allSatisfy({ AgentTranscriptToolVisibilityPolicy.shouldSuppressRow($0) }) else { break }
-                if let toolPreviewItem = groupedHistoryToolPreviewItem(for: childBlock) {
-                    entries.append(HandoffExportEntry(
-                        migratedItem: nil,
-                        sourceRowID: nil,
-                        xmlItems: [toolPreviewItem],
-                        turnID: block.turnID,
-                        isToolBoundary: true
-                    ))
-                }
-            case .standaloneNote:
-                for localizedNote in groupedHistoryLocalizedNoteItems(from: childBlock.rows) {
-                    entries.append(HandoffExportEntry(
-                        migratedItem: nil,
-                        sourceRowID: nil,
-                        xmlItems: [localizedNote],
-                        turnID: block.turnID,
-                        isToolBoundary: false
-                    ))
-                }
-            case .request, .activityCluster, .groupedHistory, .collapsedHistoryRange, .middleSummary, .conclusion:
-                break
-            }
-        }
-        return entries
-    }
-
     static func handoffMigratedStandaloneToolItem(
         for block: AgentTranscriptRenderBlock
     ) -> AgentChatItem? {
@@ -1339,27 +1291,6 @@ extension AgentTranscriptIO {
             sequenceIndex: sourceRow.sequenceIndex,
             isStreaming: false
         )
-    }
-
-    static func groupedHistoryLocalizedNoteItems(from rows: [AgentChatItem]) -> [AgentChatItem] {
-        rows.compactMap { row in
-            switch row.kind {
-            case .system, .error:
-                return row
-            case .thinking:
-                let trimmed = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return nil }
-                return AgentChatItem(
-                    timestamp: row.timestamp,
-                    kind: .system,
-                    text: "Progress • \(trimmed)",
-                    sequenceIndex: row.sequenceIndex,
-                    isStreaming: false
-                )
-            default:
-                return nil
-            }
-        }
     }
 
     static func localizedGroupedHistoryPreviewArgsJSON(

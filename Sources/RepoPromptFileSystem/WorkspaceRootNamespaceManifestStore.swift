@@ -259,12 +259,6 @@ package final class WorkspaceRootNamespaceManifestStore: @unchecked Sendable {
     package func cleanup() throws {
         try spillStore.cleanup()
     }
-
-    #if DEBUG
-        package func setCleanupWillEnumerateHandlerForTesting(_ handler: (@Sendable () -> Void)?) {
-            spillStore.setCleanupWillEnumerateHandlerForTesting(handler)
-        }
-    #endif
 }
 
 package final class WorkspaceRootNamespaceManifestLease: @unchecked Sendable {
@@ -324,10 +318,6 @@ package actor WorkspaceRootNamespaceManifestWriter {
     private let writer: SpillBackedSortedArtifactWriter<WorkspaceRootNamespaceSpillFormat>
     private var state: State = .open
     private var hasDirectRecords = false
-    #if DEBUG
-        private var transactionDidAcquireSourceHandlerForTesting: (@Sendable () async -> Void)?
-        private var transactionDidStageRecordHandlerForTesting: (@Sendable () async -> Void)?
-    #endif
 
     fileprivate init(
         writer: SpillBackedSortedArtifactWriter<WorkspaceRootNamespaceSpillFormat>

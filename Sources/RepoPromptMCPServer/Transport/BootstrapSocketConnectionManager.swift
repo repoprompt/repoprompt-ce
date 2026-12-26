@@ -178,12 +178,6 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         startupFailureTransportSnapshot
     }
 
-    #if DEBUG
-        package func debugFailNextExistingFDConnectBeforeReaderStart() async {
-            await transport.debugFailNextExistingFDConnectBeforeReaderStart()
-        }
-    #endif
-
     private func registerHandlers() async {
         await parentManager.registerHandlers(for: server, connectionID: connectionID)
     }

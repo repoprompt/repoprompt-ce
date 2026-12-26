@@ -245,31 +245,3 @@ extension MCPDomainToolAnnotations {
         )
     }
 }
-
-extension MCP.Tool.Annotations {
-    static let repoPromptLocalReadOnly = Self(
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false
-    )
-
-    static let repoPromptLocalEphemeralState = Self(
-        readOnlyHint: false,
-        destructiveHint: false,
-        openWorldHint: false
-    )
-
-    static let repoPromptLocalPersistentSettings = Self(
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: true,
-        openWorldHint: false
-    )
-
-    static let repoPromptLocalDestructive = Self(
-        readOnlyHint: false,
-        destructiveHint: true,
-        openWorldHint: false
-    )
-}

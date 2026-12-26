@@ -620,13 +620,6 @@ package final class FileSystemVisitedInventory {
             return AnyIterator { nil }
         }
     }
-
-    #if DEBUG
-
-        package var seededReplayStorageStatisticsForTesting: FileSystemSeededInventoryReplayStorageStatistics {
-            seededChanges.statistics
-        }
-    #endif
 }
 
 package func fileSystemValidatedSeedPath(_ bytes: Data) throws -> String {

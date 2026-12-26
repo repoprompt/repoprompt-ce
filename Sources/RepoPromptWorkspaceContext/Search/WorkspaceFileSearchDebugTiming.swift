@@ -67,36 +67,6 @@
         let counts: Counts
     }
 
-    struct WorkspaceCatalogSortAttributionSample: Equatable {
-        let directFileSortNanoseconds: UInt64
-        let directFolderSortNanoseconds: UInt64
-        let keyDerivationNanoseconds: UInt64
-        let projectionAssemblyNanoseconds: UInt64
-        let projectedFileSortNanoseconds: UInt64
-        let projectionMappingNanoseconds: UInt64
-        let directFileComparatorCalls: Int
-        let projectedFileComparatorCalls: Int
-        let folderComparatorCalls: Int
-        let directAndProjectedOrdersMatch: Bool
-        let firstMismatchIndex: Int?
-    }
-
-    struct WorkspaceCatalogSortAttributionProbe: Equatable {
-        enum Status: String, Equatable {
-            case completed
-            case empty
-            case unavailable
-        }
-
-        let status: Status
-        let sourceFileCount: Int
-        let sourceFolderCount: Int
-        let samples: [WorkspaceCatalogSortAttributionSample]
-        let directAndProjectedOrdersMatch: Bool
-        let firstMismatchIndex: Int?
-        let orderedFileIDs: [UUID]
-    }
-
     final class WorkspaceFileSearchCatalogBuildObserver: @unchecked Sendable {
         struct Snapshot {
             let filterNanoseconds: UInt64

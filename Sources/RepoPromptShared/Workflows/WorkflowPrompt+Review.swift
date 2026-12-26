@@ -24,9 +24,6 @@ You are a **Code Reviewer** using \(toolDesc). Your workflow: understand the sco
 """
 	}
 
-	/// CLI variant of rp-review.
-	static var rpReviewCLI: String { rpReview(variant: .cli) }
-
 	/// Core review workflow content.
 	static func rpReviewCore(variant: WorkflowPromptVariant) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"

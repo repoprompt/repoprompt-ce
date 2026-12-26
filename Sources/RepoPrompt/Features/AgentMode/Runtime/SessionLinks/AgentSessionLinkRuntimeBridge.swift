@@ -28,7 +28,6 @@ final class AgentSessionLinkRuntimeBridge {
     typealias AuthorizationFailure = AgentSessionLinkAuthorizationFailure
     typealias AttentionObserverCandidate = AgentSessionLinkAttentionObserverCandidate
     typealias AttentionRequestDisposition = AgentSessionLinkAttentionRequestDisposition
-    typealias SendRejection = AgentSessionLinkSendRejection
     typealias SendOutcome = AgentSessionLinkSendOutcome
     typealias StopOutcome = AgentSessionLinkStopOutcome
 

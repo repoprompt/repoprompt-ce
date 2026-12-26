@@ -58,12 +58,6 @@ enum OutputSink {
         }
         self = .stdout
     }
-
-    /// Returns true if currently redirecting to a file.
-    var isRedirecting: Bool {
-        if case .file = self { return true }
-        return false
-    }
 }
 
 /// Settings that control command runner behavior.

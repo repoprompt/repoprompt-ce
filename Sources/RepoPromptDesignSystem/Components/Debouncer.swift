@@ -119,23 +119,6 @@ package final class ProgrammaticScrollGate {
     }
 }
 
-package class Debouncer {
-    private let delay: TimeInterval
-    private var workItem: DispatchWorkItem?
-    private let workGate = WorkItemGate()
-
-    package init(delay: TimeInterval) {
-        self.delay = delay
-    }
-
-    package func debounce(action: @escaping () -> Void) {
-        workItem?.cancel()
-        workItem = workGate.schedule(after: delay) {
-            action()
-        }
-    }
-}
-
 import Combine
 
 func debounce<T>(_ duration: TimeInterval = 0.3) -> Publishers.Debounce<PassthroughSubject<T, Never>, DispatchQueue> {

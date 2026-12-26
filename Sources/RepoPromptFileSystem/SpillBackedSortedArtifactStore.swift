@@ -351,12 +351,6 @@ package final class SpillBackedSortedArtifactStore: @unchecked Sendable {
         }
     }
 
-    #if DEBUG
-        package func setCleanupWillEnumerateHandlerForTesting(_ handler: (@Sendable () -> Void)?) {
-            lock.withArtifactLock { cleanupWillEnumerateHandlerForTesting = handler }
-        }
-    #endif
-
     fileprivate func admit(
         _ policy: SpillBackedSortedArtifactResourcePolicy,
         format: some SpillBackedSortedArtifactFormat

@@ -131,17 +131,6 @@ extension DomainAgentRunSnapshot.Status {
             "Run Expired"
         }
     }
-
-    var prettifiedLabel: String {
-        rawValue
-            .replacingOccurrences(of: "_", with: " ")
-            .split(separator: " ")
-            .map { word in
-                guard let first = word.first else { return "" }
-                return String(first).uppercased() + word.dropFirst().lowercased()
-            }
-            .joined(separator: " ")
-    }
 }
 
 extension DomainAgentRunSnapshot.FailureReason {

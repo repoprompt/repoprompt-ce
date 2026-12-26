@@ -525,50 +525,6 @@ class FolderViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashabl
         updateCheckboxState()
     }
 
-    @MainActor
-    func removeEmptyFoldersRecursively(
-        isRoot: Bool,
-        allowSorting: Bool = true
-    ) -> [(fullPath: String, relativePath: String)] {
-        var removedFolders: [(fullPath: String, relativePath: String)] = []
-
-        // 1. Recurse into subfolders to remove their empties first.
-        for subFolder in subfolders {
-            let subRemoved = subFolder.removeEmptyFoldersRecursively(isRoot: false, allowSorting: allowSorting)
-            removedFolders.append(contentsOf: subRemoved)
-        }
-
-        // 2. Remove any subfolder that is now empty (and clear its parent pointer).
-        subfolders.removeAll { subFolder in
-            if subFolder.subfolders.isEmpty, subFolder.files.isEmpty {
-                removedFolders.append((subFolder.fullPath, subFolder.relativePath))
-                subFolder.parent = nil
-                return true
-            }
-            return false
-        }
-
-        // 3. Rebuild (and optionally re-sort) the children array.
-        let effective = effectiveSortMethod(requested: currentSortMethod)
-        if allowSorting {
-            if sortDirty || storageSortedBy != effective {
-                applySort(requested: currentSortMethod)
-            } else {
-                rebuildChildrenFromStorage()
-            }
-        } else {
-            if sortDirty || storageSortedBy != effective {
-                sortDirty = true
-            }
-            rebuildChildrenFromStorage()
-        }
-
-        // 4. Update the folder’s checkbox state.
-        rebuildCheckboxMetricsFromChildren()
-
-        return removedFolders
-    }
-
     // MARK: - Private: Rebuild & Sort
 
     @MainActor
@@ -776,37 +732,6 @@ class FolderViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashabl
             folder.updateCheckboxStateImmediately()
             current = folder.parent
         }
-    }
-
-    /// Recursively expand this folder and all its subfolders
-    @MainActor
-    func expandRecursively(levelCount: Int = 0) {
-        if levelCount >= 5 {
-            return
-        }
-
-        // Expand this folder first (top-down)
-        setExpanded(true)
-
-        // Then expand all subfolders
-        for subfolder in subfolders {
-            subfolder.expandRecursively(levelCount: levelCount + 1)
-        }
-    }
-
-    @MainActor
-    func collapseRecursively() {
-        for subfolder in subfolders {
-            subfolder.collapseRecursively()
-        }
-        setExpanded(false)
-    }
-
-    /// Returns `true` if *this* folder isExpanded,
-    /// and *every ancestor* up the chain isExpanded.
-    func shouldExpandInOutline() -> Bool {
-        guard isExpanded else { return false }
-        return parent?.shouldExpandInOutline() ?? true
     }
 
     @MainActor

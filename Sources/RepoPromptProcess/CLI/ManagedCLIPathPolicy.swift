@@ -98,14 +98,6 @@ package enum ManagedCLIPathPolicy {
         return Set(paths.map(standardized))
     }
 
-    package static var exactLegacyPathCommandNames: [String] {
-        ["rp-cli-ce-debug", "rp-ce-cli", "rp-ce-cli-debug"]
-    }
-
-    package static var exactLegacyWrapperCommandNames: [String] {
-        ["claude-rp-ce", "claude-rp-ce-debug"]
-    }
-
     private static func fileType(atPath path: String) -> mode_t? {
         var info = stat()
         guard lstat(path, &info) == 0 else { return nil }

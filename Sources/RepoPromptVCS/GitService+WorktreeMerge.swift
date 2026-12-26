@@ -233,27 +233,6 @@ package extension GitService {
         }
     }
 
-    func applyNoCommitWorktreeMerge(
-        sourceHead: String,
-        at targetRepoURL: URL
-    ) async throws -> GitWorktreeMergeState {
-        try await withMutationLifecycle(at: targetRepoURL, kind: .mergeApply) {
-            try await withWorktreeMergeAdvisoryLock(at: targetRepoURL) { [weak self] in
-                guard let self else {
-                    throw GitError(message: "git service was released before merge apply")
-                }
-                let (_, stderr, exitCode) = try await runGit(
-                    ["merge", "--no-ff", "--no-commit", "--no-edit", sourceHead],
-                    at: targetRepoURL
-                )
-                if exitCode == 0 || exitCode == 1 {
-                    return try await inspectMergeState(at: targetRepoURL)
-                }
-                throw GitError(message: "git merge --no-commit failed: \(stderr)")
-            }
-        }
-    }
-
     func applyAndCommitWorktreeMerge(
         sourceHead: String,
         message: String,
@@ -313,17 +292,6 @@ package extension GitService {
                     return (state: state, commit: commit)
                 }
                 throw GitError(message: "git merge --no-commit failed: \(stderr)")
-            }
-        }
-    }
-
-    func commitWorktreeMerge(message: String, at targetRepoURL: URL) async throws -> String {
-        try await withMutationLifecycle(at: targetRepoURL, kind: .mergeCommit) {
-            try await withWorktreeMergeAdvisoryLock(at: targetRepoURL) { [weak self] in
-                guard let self else {
-                    throw GitError(message: "git service was released before merge commit")
-                }
-                return try await commitCurrentMergeWithoutLock(message: message, at: targetRepoURL)
             }
         }
     }

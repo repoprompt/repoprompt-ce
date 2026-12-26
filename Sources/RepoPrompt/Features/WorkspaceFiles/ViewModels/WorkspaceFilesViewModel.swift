@@ -140,12 +140,6 @@ final class WorkspaceFilesViewModel {
     @ObservationIgnored @MainActor
     var rootHierarchyGenerations: [String: UInt64] = [:]
 
-    /// Snapshot of per-root generation values keyed by standardized root full path.
-    @MainActor
-    var hierarchyGenerationByRoot: [String: UInt64] {
-        rootHierarchyGenerations
-    }
-
     /// Monotonic signature that bumps whenever workspace file hierarchy changes.
     @MainActor
     func currentHierarchyGenerationSignature() -> UInt64 {
@@ -159,11 +153,6 @@ final class WorkspaceFilesViewModel {
 
     /// Tracks root shells currently attached in `rootFolders`; descendants remain store-owned.
     @ObservationIgnored var rootShellLoadedPaths = Set<String>()
-
-    /// A simple computed property to check if *any* folder is being loaded
-    var isAnyFolderLoading: Bool {
-        isLoading
-    }
 
     private(set) var rootFolders: [FolderViewModel] = [] {
         didSet {

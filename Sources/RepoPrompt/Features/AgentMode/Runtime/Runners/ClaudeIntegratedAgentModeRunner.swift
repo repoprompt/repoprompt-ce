@@ -584,23 +584,6 @@ final class ClaudeIntegratedAgentModeRunner {
     }
 
     #if DEBUG
-        func testConsumeAndFinalizeEvents(
-            _ events: AsyncStream<NativeAgentRuntimeEvent>,
-            session: AgentTabSession,
-            runID: UUID,
-            owner: AgentRunOwnership
-        ) async -> AgentRunTerminalCommitRevision? {
-            guard case .completed = await consumeEvents(events, session: session, runID: runID, runAttemptID: owner.attemptID) else { return nil }
-            return await finalize(
-                session: session,
-                runID: runID,
-                ownership: owner,
-                attachmentReservationID: nil,
-                terminalState: .completed,
-                errorText: nil,
-                notifyTurnComplete: true
-            )
-        }
 
         func testConsumeTurnStatus(_ events: [NativeAgentRuntimeEvent], session: AgentTabSession, runID: UUID, owner: AgentRunOwnership) async -> NativeAgentRuntimeTurnStatus {
             let stream = AsyncStream<NativeAgentRuntimeEvent> { continuation in

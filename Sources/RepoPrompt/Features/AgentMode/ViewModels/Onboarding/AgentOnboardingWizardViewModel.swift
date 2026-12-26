@@ -111,10 +111,6 @@ final class AgentOnboardingWizardViewModel {
         currentStepIndex > 0
     }
 
-    var isLastStep: Bool {
-        currentStepIndex == steps.count - 1
-    }
-
     // MARK: - Initialization
 
     init(

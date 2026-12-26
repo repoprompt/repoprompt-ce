@@ -124,17 +124,6 @@ package struct IgnoreCacheStore {
 
     // MARK: - Snapshot / merge helpers (String API kept for compatibility) ---
 
-    /// Return a *copy* of the final-decision cache, using the historical
-    /// "`path|isDir`" key format so existing callers remain unchanged.
-    package func snapshotIgnoreCache() -> [String: Bool] {
-        var out = [String: Bool]()
-        out.reserveCapacity(ignoreCheckCache.count)
-        for (k, v) in ignoreCheckCache.snapshot() {
-            out["\(k.path)|\(k.isDirectory)"] = v
-        }
-        return out
-    }
-
     /// Returns a snapshot of the ignore cache with PathKey preservation
     package func snapshotIgnoreCacheWithPathKeys() -> [PathKey: Bool] {
         ignoreCheckCache.snapshot()

@@ -1336,20 +1336,6 @@ package class DiffParser {
 
 // MARK: - Supporting Models and Enums
 
-struct FileContentRequest {
-    let filePath: String
-    let startLine: Int
-    let endLine: Int?
-
-    func printDetails() {
-        print("File Content Request:")
-        print("  File Path: \(filePath)")
-        print("  Start Line: \(startLine)")
-        print("  End Line: \(endLine ?? -1)")
-        print("")
-    }
-}
-
 package struct ParsedFile: Identifiable, Equatable {
     package let id = UUID()
     package let fileName: String
@@ -1362,22 +1348,6 @@ package struct ParsedFile: Identifiable, Equatable {
     package static func == (lhs: ParsedFile, rhs: ParsedFile) -> Bool {
         lhs.id == rhs.id
     }
-
-    func printDetails() {
-        print("Parsed File:")
-        print("  ID: \(id)")
-        print("  File Name: \(fileName)")
-        print("  Can Be Loaded: \(canBeLoaded)")
-        print("  Action: \(action.rawValue)")
-        print("  Line Ending: \(lineEnding)")
-        print("  Changes:")
-        for change in changes {
-            change.printDetails()
-        }
-        print("  File Content:")
-        print(fileContent)
-        print("")
-    }
 }
 
 package struct Change: Identifiable {
@@ -1389,39 +1359,6 @@ package struct Change: Identifiable {
     package var startSelector: [String]?
     package var endSelector: [String]?
     package var searchBlock: [String]?
-
-    func printDetails() {
-        print("    Change:")
-        print("      ID: \(id)")
-        print("      Type: \(type.rawValue)")
-        print("      Summary: \(summary)")
-        print("      Is Selected: \(isSelected)")
-        if let content {
-            print("      Content:")
-            for line in content {
-                print("        \(line)")
-            }
-        }
-        if let startSelector {
-            print("      Start Selector:")
-            for line in startSelector {
-                print("        \(line)")
-            }
-        }
-        if let endSelector {
-            print("      End Selector:")
-            for line in endSelector {
-                print("        \(line)")
-            }
-        }
-        if let searchBlock {
-            print("      Search Block:")
-            for line in searchBlock {
-                print("        \(line)")
-            }
-        }
-        print("")
-    }
 }
 
 package enum ChangeType: String {

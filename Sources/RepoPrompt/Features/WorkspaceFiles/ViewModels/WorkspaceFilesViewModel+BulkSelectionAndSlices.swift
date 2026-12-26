@@ -83,13 +83,6 @@ extension WorkspaceFilesViewModel {
 
     // ------------------------------------------------------------------
 
-    struct SelectionResult {
-        let addedFiles: [String] // Alias-prefixed relative paths of added files (e.g., "RootName/path/to/file")
-        let removedFiles: [String] // Alias-prefixed relative paths of removed files (e.g., "RootName/path/to/file")
-        let invalidPaths: [String] // User input paths that couldn't be resolved
-        let resolvedMap: [String: String] // Map from user input to resolved path
-    }
-
     struct SelectionSliceInput {
         let path: String
         let ranges: [LineRange]

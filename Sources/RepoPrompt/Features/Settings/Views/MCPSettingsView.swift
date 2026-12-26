@@ -160,27 +160,6 @@ struct MCPSettingsView: View {
 
     // MARK: - Pro Lock
 
-    private var proLockSection: some View {
-        VStack(alignment: .center, spacing: 12) {
-            Image(systemName: "lock.circle.fill")
-                .font(.system(size: 40 * fontPreset.scaleFactor))
-                .foregroundColor(.orange)
-
-            Text("Feature")
-                .font(fontPreset.headlineFont)
-
-            Text("MCP Server integration is available in RepoPrompt CE")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("OK") {}
-                .buttonStyle(CustomButtonStyle())
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
-    }
-
     // MARK: - Server Control
 
     private var serverControlSection: some View {

@@ -59,8 +59,6 @@ package actor DeferredReplayBufferActor {
         self.init(maxPendingDeltasPerRoot: 10000)
     }
 
-    private static let defaultImmediateReplayChunkSize = 100
-
     private let maxPendingDeltasPerRoot: Int
     private let preparationActor: any DeltaReplayPreparing
     private var pendingDeltasByRoot: [String: [FileSystemDelta]] = [:]
@@ -71,7 +69,6 @@ package actor DeferredReplayBufferActor {
     private var routingVersion: UInt64 = 0
     private var immediateReplayChunkSizeOverride: Int?
     private var immediatePreparedIngressReservation: ImmediatePreparedIngressReservation?
-    private var nextImmediatePreparedIngressReservationID: UInt64 = 0
 
     #if DEBUG
         private var immediateIngressCount: UInt64 = 0
@@ -115,78 +112,6 @@ package actor DeferredReplayBufferActor {
     package func unregisterActiveRootGeneration(forRootKey rootKey: String) {
         activeRootGenerations.removeValue(forKey: rootKey)
         clearBufferedState(forRootKey: rootKey)
-    }
-
-    package func ingestLiveDeltas(
-        _ deltas: [FileSystemDelta],
-        forRootKey rootKey: String,
-        rootGeneration: UInt64
-    ) async -> DeferredReplayIngressResult {
-        guard activeRootGenerations[rootKey] == rootGeneration else {
-            return .droppedStaleGeneration(rootKey: rootKey)
-        }
-        return await routeIngress(deltas, forRootKey: rootKey, rootGeneration: rootGeneration)
-    }
-
-    package func ingestLiveDeltas(
-        _ deltas: [FileSystemDelta],
-        forRootKey rootKey: String
-    ) async -> DeferredReplayIngressResult {
-        await routeIngress(deltas, forRootKey: rootKey, rootGeneration: nil)
-    }
-
-    private func routeIngress(
-        _ deltas: [FileSystemDelta],
-        forRootKey rootKey: String,
-        rootGeneration: UInt64?
-    ) async -> DeferredReplayIngressResult {
-        guard !deltas.isEmpty else { return .queued }
-        if overflowedRoots.contains(rootKey) {
-            #if DEBUG
-                overflowIngressCount &+= 1
-            #endif
-            return .droppedWhileOverflowed(rootKey: rootKey)
-        }
-        let hasBufferedWork = !pendingDeltasByRoot.isEmpty
-        let canPrepareImmediate = isWindowFocused
-            && !isReplayActive
-            && !hasBufferedWork
-            && immediatePreparedIngressReservation == nil
-        guard canPrepareImmediate else {
-            return enqueueDeferredDeltas(deltas, forRootKey: rootKey)
-        }
-        let reservation = reserveImmediatePreparedIngress(forRootKey: rootKey)
-
-        let preparedBatch = await preparationActor.prepare(
-            rootKey: rootKey,
-            deltas: deltas,
-            chunkSize: max(immediateReplayChunkSizeOverride ?? Self.defaultImmediateReplayChunkSize, 1)
-        )
-        if let rootGeneration,
-           activeRootGenerations[rootKey] != rootGeneration
-        {
-            releaseImmediatePreparedIngressReservation(reservation)
-            return .droppedStaleGeneration(rootKey: rootKey)
-        }
-        guard immediatePreparedIngressReservation == reservation else {
-            return .queued
-        }
-        guard !preparedBatch.chunks.isEmpty else {
-            releaseImmediatePreparedIngressReservation(reservation)
-            return .queued
-        }
-        #if DEBUG
-            immediateIngressCount &+= 1
-        #endif
-        return .preparedImmediate(
-            PreparedImmediateReplay(
-                reservation: reservation,
-                rootGeneration: rootGeneration ?? activeRootGenerations[rootKey] ?? 0,
-                sourceDeltas: deltas,
-                preparedBatch: preparedBatch,
-                routingVersion: routingVersion
-            )
-        )
     }
 
     package func finishPreparedImmediateIngress(_ immediateReplay: PreparedImmediateReplay) {
@@ -302,18 +227,6 @@ package actor DeferredReplayBufferActor {
         if immediatePreparedIngressReservation?.rootKey == rootKey {
             immediatePreparedIngressReservation = nil
         }
-    }
-
-    private func reserveImmediatePreparedIngress(
-        forRootKey rootKey: String
-    ) -> ImmediatePreparedIngressReservation {
-        nextImmediatePreparedIngressReservationID &+= 1
-        let reservation = ImmediatePreparedIngressReservation(
-            id: nextImmediatePreparedIngressReservationID,
-            rootKey: rootKey
-        )
-        immediatePreparedIngressReservation = reservation
-        return reservation
     }
 
     private func releaseImmediatePreparedIngressReservation(

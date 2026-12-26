@@ -387,11 +387,6 @@ final class RemotePairingManager {
         return notificationDevice.deviceID
     }
 
-    var pairedCredential: String? {
-        guard pairedDeviceID != nil else { return nil }
-        return notificationDevice?.credential
-    }
-
     func credentialFingerprint(deviceID: String) -> Data? {
         guard storageError == nil,
               let device = storedState.devices.first(where: { $0.deviceID == deviceID && now() < $0.expiresAt })
@@ -426,10 +421,6 @@ final class RemotePairingManager {
 
     private static func namesMatch(_ lhs: String, _ rhs: String) -> Bool {
         lhs.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(rhs) == .orderedSame
-    }
-
-    var registeredNotification: RemoteNotificationRegistration? {
-        notificationRegistration
     }
 
     func issueAdvertisement(server: RemoteIrohEndpointAddress) throws -> RemoteIrohPairingAdvertisement {

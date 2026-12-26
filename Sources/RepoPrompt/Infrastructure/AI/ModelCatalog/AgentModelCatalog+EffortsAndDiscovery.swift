@@ -572,14 +572,6 @@ extension AgentModelCatalog {
         let modelRaw: String
     }
 
-    /// Resolved task label with display metadata for MCP discovery.
-    struct DiscoveryTaskLabel {
-        let label: String
-        let description: String
-        let resolvedSelection: NormalizedAgentSelection
-        let resolvedDisplayName: String
-    }
-
     /// Look up a single task label by kind.
     static func taskLabel(for kind: TaskLabelKind) -> TaskLabel? {
         taskLabels.first { $0.kind == kind }

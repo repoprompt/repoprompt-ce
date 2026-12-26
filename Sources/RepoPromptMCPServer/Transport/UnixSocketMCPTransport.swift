@@ -91,20 +91,6 @@ import RepoPromptShared
         }
     }
 
-    package struct UnixSocketMCPTransportCleanupSnapshot {
-        package let hasActiveReader: Bool
-        package let pendingReaderCancellationCount: Int
-        package let earlyReaderCancellationCount: Int
-        package let readerIsRetained: Bool
-        package let terminalCallbackCount: Int
-        package let pendingTerminalCallbackCount: Int
-        package let cancellationCallbackCount: Int
-        package let finalizationCount: Int
-        package let descriptorCloseCount: Int
-        package let staleCancellationCount: Int
-        package let staleTerminalCount: Int
-        package let socketIsOwned: Bool
-    }
 #endif
 
 private final class MCPTransportIngressGate: @unchecked Sendable {
@@ -185,8 +171,6 @@ private final class MCPTransportIngressGate: @unchecked Sendable {
         )
     }
 }
-
-package typealias MCPTransportResponseDeliveryGate = MCPDomainResponseDeliveryTracker
 
 /// Rejects explicit `null` request IDs before they reach the MCP SDK, which
 /// decodes them as empty strings. A genuine empty-string ID remains valid.
@@ -1356,10 +1340,6 @@ public actor UnixSocketMCPTransport: Transport {
 
     #if DEBUG
         private struct DebugExistingFDConnectFailure: Swift.Error {}
-
-        package func debugFailNextExistingFDConnectBeforeReaderStart() {
-            failNextExistingFDConnectBeforeReaderStart = true
-        }
 
         package func debugHoldReaderTerminalCallback() {
             callbackGate.hold(.terminal)

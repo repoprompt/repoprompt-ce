@@ -74,18 +74,6 @@ package actor IgnoreRulesManager {
         }
     #endif
 
-    private let ioSemaphore = TaskSemaphore(4) // Max 4 concurrent file reads
-    /// Compile-result cache keyed by (dev, ino, mtime) to avoid duplicate work across symlinks.
-    private struct FileMetaKey: Hashable {
-        let dev: UInt64
-        let ino: UInt64
-        let mtime: UInt64
-    }
-
-    private var compiledCache = LRUCache<FileMetaKey, Task<CompiledIgnoreRules, Error>>(
-        capacity: 500
-    ) // metadata → task
-
     private let globalIgnoreProvider: @Sendable () -> String
     private let respectGitignore: @Sendable () async -> Bool
     private nonisolated let ignorePolicyResolver: @Sendable (URL) throws -> IgnoreRulePolicy

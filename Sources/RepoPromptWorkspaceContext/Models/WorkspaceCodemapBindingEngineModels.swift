@@ -423,27 +423,6 @@ enum WorkspaceCodemapPublishedArtifactLookupMissReason: String, Error, Equatable
     case artifactMissing
 }
 
-struct WorkspaceCodemapPublishedArtifactLookupRequest {
-    let ownerID: UUID
-    let identity: WorkspaceCodemapArtifactBindingIdentity
-    let requestGeneration: UInt64
-    let catalogGeneration: UInt64
-    let pathGeneration: UInt64
-    let ingressGeneration: UInt64
-    let language: LanguageType
-}
-
-struct WorkspaceCodemapPublishedArtifactLookupHit {
-    let handle: CodeMapArtifactHandle
-    let source: WorkspaceCodemapPublishedArtifactLookupSource
-}
-
-enum WorkspaceCodemapPublishedArtifactLookupResult {
-    case hit(WorkspaceCodemapPublishedArtifactLookupHit)
-    case miss(WorkspaceCodemapPublishedArtifactLookupMissReason)
-    case cancelled
-}
-
 enum WorkspaceCodemapBindingManifestState: Equatable {
     case unavailable
     case miss
