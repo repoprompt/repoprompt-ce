@@ -103,13 +103,8 @@ extension AgentModeViewModel {
     }
 
     func mcpWorktreeBindingState(sessionID: UUID, tabID: UUID?) -> AgentSessionWorktreeBindingState {
-        if let shared = sharedLiveOwnerWorktreeBindingState(
-            forAgentSessionID: sessionID,
-            tabID: tabID
-        ) {
-            return shared
-        }
-        return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+        sharedLiveOwnerWorktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+            ?? worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
     }
 
     func worktreeBindings(forAgentSessionID sessionID: UUID, tabID: UUID? = nil) -> [AgentSessionWorktreeBinding] {
