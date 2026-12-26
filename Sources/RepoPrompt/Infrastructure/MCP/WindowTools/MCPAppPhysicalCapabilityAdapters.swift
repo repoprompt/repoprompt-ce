@@ -181,7 +181,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContext: WorkspaceLookupContext,
         _ maximumSeedCount: Int
     ) async throws -> [WorkspaceFileRecord]
-    typealias BoundTabID = @MainActor @Sendable (_ connectionID: UUID?) -> UUID?
+    typealias RequireCurrentGitRead = @MainActor @Sendable (_ read: MCPWindowGitRead) throws -> Void
     typealias MapFileManagerErrorToMCP = @MainActor @Sendable (_ error: FileManagerError, _ action: String, _ path: String?) async -> MCPError
     typealias EnsureGitDataRootLoaded = @MainActor @Sendable (
         _ workspace: WorkspaceModel,
@@ -189,21 +189,15 @@ enum MCPAppPhysicalCapabilityAdapters {
     ) async throws -> WorkspaceRootRef
     typealias DebugLog = @Sendable (_ message: String) -> Void
     typealias CommitPrimaryGitDiffArtifactsToCurrentTab = @MainActor @Sendable (
-        _ toolName: String,
+        _ read: MCPWindowGitRead,
         _ candidates: [GitDiffPublishedArtifact],
-        _ sourceSelection: StoredSelection?,
-        _ capturedContext: MCPServerViewModel.DomainReadAppExecutionContext?
+        _ sourceSelection: StoredSelection?
     ) async throws -> MCPServerViewModel.PrimaryGitArtifactCommitResult
     typealias ReplaceAdvertisedGitArtifactsForCurrentTab = @MainActor @Sendable (
-        _ toolName: String,
+        _ read: MCPWindowGitRead,
         _ artifacts: [GitDiffPublishedArtifact],
-        _ expectedSelectionRevision: UInt64?,
-        _ capturedContext: MCPServerViewModel.DomainReadAppExecutionContext?
+        _ expectedSelectionRevision: UInt64?
     ) async throws -> MCPGitArtifactAdvertisementSnapshot
-    typealias InvalidateAdvertisedGitArtifactsForCurrentTab = @MainActor @Sendable (
-        _ toolName: String,
-        _ capturedContext: MCPServerViewModel.DomainReadAppExecutionContext?
-    ) async -> Void
     typealias FreezePromptGitReviewContext = @MainActor @Sendable (
         _ context: MCPTabContextSnapshot
     ) async -> FrozenPromptGitReviewContext
@@ -393,13 +387,12 @@ enum MCPAppPhysicalCapabilityAdapters {
         let selectedRecordsForCurrentTabContext: SelectedRecordsForCurrentTabContext
         let physicalSelectionForCurrentTabContext: PhysicalSelectionForCurrentTabContext
         let resolveSelectedFilesForCodeStructure: ResolveSelectedFilesForCodeStructure
-        let boundTabID: BoundTabID
+        let requireCurrentGitRead: RequireCurrentGitRead
         let mapFileManagerErrorToMCP: MapFileManagerErrorToMCP
         let ensureGitDataRootLoaded: EnsureGitDataRootLoaded
         let logDebug: DebugLog
         let commitPrimaryGitDiffArtifactsToCurrentTab: CommitPrimaryGitDiffArtifactsToCurrentTab
         let replaceAdvertisedGitArtifactsForCurrentTab: ReplaceAdvertisedGitArtifactsForCurrentTab
-        let invalidateAdvertisedGitArtifactsForCurrentTab: InvalidateAdvertisedGitArtifactsForCurrentTab
 
         @MainActor
         func requirePromptVM() throws -> PromptViewModel {

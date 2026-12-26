@@ -17,7 +17,7 @@ final class MCPGitToolAdmissionController: Sendable {
         let continuation: CheckedContinuation<Lease, Error>
     }
 
-    private struct State: @unchecked Sendable {
+    private struct State {
         var activeByRepository: [String: Int] = [:]
         var activeLeaseIDs: Set<UUID> = []
         var waiters: [Waiter] = []
@@ -60,9 +60,7 @@ final class MCPGitToolAdmissionController: Sendable {
                     if Task.isCancelled {
                         return .cancelled
                     }
-                    if Self.canAcquire(repositoryKeys, activeByRepository: current.activeByRepository, limit: perRepositoryLimit),
-                       current.waiters.isEmpty
-                    {
+                    if Self.canAcquire(repositoryKeys, activeByRepository: current.activeByRepository, limit: perRepositoryLimit) {
                         return .immediate(Self.activate(repositoryKeys, state: &current))
                     }
                     current.waiters.append(Waiter(
@@ -140,9 +138,9 @@ final class MCPGitToolAdmissionController: Sendable {
 
     private func tryAcquireImmediate(_ repositoryKeys: [String]) -> Lease? {
         state.withLock { current in
-            guard current.waiters.isEmpty,
-                  Self.canAcquire(repositoryKeys, activeByRepository: current.activeByRepository, limit: perRepositoryLimit)
-            else { return nil }
+            // Release reserves slots for all admissible waiters under this same lock.
+            // Any remaining waiter is blocked on another key, not on this acquisition.
+            guard Self.canAcquire(repositoryKeys, activeByRepository: current.activeByRepository, limit: perRepositoryLimit) else { return nil }
             return Self.activate(repositoryKeys, state: &current)
         }
     }
