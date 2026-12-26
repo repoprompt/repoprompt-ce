@@ -465,37 +465,37 @@ final class AgentSessionHostWorkspaceActivation {
             }
             try command.requireCurrent()
             guard !Task.isCancelled, isCurrent, hostBinding?.scope === command.writer.scope,
-                  snapshot.health != .removed,
-                  let original = executionTab(in: snapshot, command: command)
+                  snapshot.health != .removed, snapshot.document.workspaceID == command.identity.workspaceID
             else {
                 throw AgentHostWorkspaceResources.Failure.contextChanged
             }
-            guard original.hasDefaultName, original.name != name else {
-                return .unchanged
-            }
             if savedTarget != nil {
+                guard let original = executionTab(in: snapshot, command: command) else {
+                    throw AgentHostWorkspaceResources.Failure.contextChanged
+                }
+                guard original.hasDefaultName, original.name != name else { return .unchanged }
                 savedTitle = name
                 return .applied(snapshot: nil, name: name)
             }
             let tabID = command.writer.session.tabID
-            guard let context = snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID }),
-                  var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
-                  !workspace.composeTabsDecodeWasLossy,
-                  workspace.composeTabs.count(where: { $0.id == tabID }) == 1,
-                  !workspace.stashedTabs.contains(where: { $0.tab.id == tabID }),
-                  let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
+            let matches = snapshot.contexts.filter { $0.metadata.identity.contextID == tabID && $0.health != .removed }
+            guard matches.count == 1, let context = matches.first,
+                  context.metadata.activeAgentSessionID == command.identity.sessionID
             else {
                 throw AgentHostWorkspaceResources.Failure.contextChanged
             }
-            guard workspace.composeTabs[index].hasDefaultName, workspace.composeTabs[index].name != name else {
-                return .unchanged
-            }
-            workspace.composeTabs[index].name = name
-            workspace.composeTabs[index].lastModified = Date()
-            let document = try DomainWorkspaceDocument.decode(
-                documentBytes: JSONEncoder().encode(workspace),
-                fileURL: snapshot.document.fileURL
+            // Subsequent status updates don't need to touch the document or materialize
+            // a lazy tab payload. A first title still requires a revision-fenced write.
+            guard ComposeTabState.isDefaultName(context.metadata.name) else { return .unchanged }
+            let prepared = try await authority.documentPreparation.namingDefaultAgentTab(
+                name, in: snapshot.document, tabID: tabID, sessionID: command.identity.sessionID
             )
+            try Task.checkCancellation()
+            try command.requireCurrent()
+            guard isCurrent, hostBinding?.scope === command.writer.scope else {
+                throw AgentHostWorkspaceResources.Failure.contextChanged
+            }
+            guard let document = prepared else { return .unchanged }
             let outcome = await authority.store.replaceWorkingContext(
                 document: document,
                 workspaceRevision: snapshot.revisions.workingRevision,

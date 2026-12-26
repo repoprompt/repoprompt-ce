@@ -10,16 +10,6 @@ import SwiftUI
 extension WindowState {
     // MARK: - Command handling
 
-    /// Decodes percent-encodings and expands '~' in a file path
-    func decodeAndExpandTilde(_ rawPath: String) -> String {
-        // Decode percent-encoded strings, e.g. "%7E" -> "~", "%20" -> " "
-        guard let decoded = rawPath.removingPercentEncoding else {
-            return (rawPath as NSString).expandingTildeInPath
-        }
-        // Then expand '~'
-        return (decoded as NSString).expandingTildeInPath
-    }
-
     func enqueueCommand(
         _ command: AppCommand,
         completion: AppCommandCompletion? = nil
@@ -651,11 +641,14 @@ extension WindowState {
             return nil
         }
 
-        var rawFolderPath = components.path
+        // Decode once. A literal "%2F" in a folder name must not become a path separator.
+        guard var rawFolderPath = components.percentEncodedPath.removingPercentEncoding,
+              !rawFolderPath.utf8.contains(0)
+        else { return nil }
         if rawFolderPath.hasPrefix("/") {
             rawFolderPath.removeFirst()
         }
-        let folderPath = rawFolderPath.isEmpty ? nil : decodeAndExpandTilde(rawFolderPath)
+        let folderPath = rawFolderPath.isEmpty ? nil : (rawFolderPath as NSString).expandingTildeInPath
 
         let workspaceName = components.queryItems?
             .filter { $0.name == "workspace" }
@@ -666,7 +659,7 @@ extension WindowState {
             .filter { $0.name == "files" }
             .compactMap(\.value)
             .flatMap { $0.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) } }
-            .map { decodeAndExpandTilde($0) }
+            .map { (($0.removingPercentEncoding ?? $0) as NSString).expandingTildeInPath }
             ?? []
 
         let promptParts = components.queryItems?
@@ -690,13 +683,16 @@ extension WindowState {
             }
         }
 
+        // A bare folder URL is a request to reveal the folder. Payload links can
+        // intentionally target a different window and still opt in with focus=true.
+        let revealFolder = folderPath != nil && (components.queryItems ?? []).isEmpty
         return AppCommand(
             workspaceName: workspaceName,
             fileList: fileList,
             promptText: finalPrompt,
             folderPath: folderPath,
             newPrompt: nil,
-            focus: boolFromQuery("focus"),
+            focus: revealFolder ? true : boolFromQuery("focus"),
             ephemeral: boolFromQuery("ephemeral"),
             persist: boolFromQuery("persist")
         )
@@ -1306,8 +1302,7 @@ extension WindowState {
             promptManager.promptText = prompt
         }
         if command.focus == true {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-            focusWindowIfPossible()
+            AppDeepLinkRouter.revealWindow(self)
         }
         return .terminal(.completed(workspaceID: workspaceManager.activeWorkspaceID))
     }

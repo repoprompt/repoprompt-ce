@@ -893,6 +893,38 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
         )
     }
 
+    /// Change just the presentation fields of the bound tab. A model round trip would
+    /// discard unrecognized fields and can inadvertently change execution identity.
+    package func patchingAgentTabName(
+        _ name: String, contextID: UUID, sessionID: UUID, modified: Date
+    ) throws -> DomainWorkspaceDocument {
+        let bytes = try autoreleasepool {
+            guard var object = try JSONSerialization.jsonObject(with: documentBytes) as? [String: Any],
+                  var tabs = object["composeTabs"] as? [Any],
+                  let index = metadata.contexts.firstIndex(where: { $0.identity.contextID == contextID }),
+                  tabs.indices.contains(index), var tab = tabs[index] as? [String: Any],
+                  (tab["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID,
+                  (tab["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)) == sessionID
+            else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
+            // Metadata rejects duplicate active IDs, but intentionally normalizes away
+            // collisions with stashed IDs. A write must not pick a winner in that case.
+            for stash in (object["stashedTabs"] as? [Any]) ?? [] {
+                let archived = (stash as? [String: Any])?["tab"] as? [String: Any]
+                if (archived?["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+            }
+            tab["name"] = name
+            tab["lastModified"] = modified.timeIntervalSinceReferenceDate
+            tabs[index] = tab
+            object["composeTabs"] = tabs
+            try Task.checkCancellation()
+            return try JSONSerialization.data(withJSONObject: object)
+        }
+        try Task.checkCancellation()
+        return try Self.decode(documentBytes: bytes, fileURL: fileURL)
+    }
+
     /// Patches only top-level workspace metadata keys in the JSON payload, leaving compose tabs,
     /// stashed tabs, prompts, selections, and slices untouched.
     package func patchingMetadata(_ patch: DomainWorkspaceMetadataPatch) throws -> DomainWorkspaceDocument {
