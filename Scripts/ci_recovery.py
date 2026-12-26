@@ -252,8 +252,14 @@ def candidate_guard(api: GitHub, run: dict) -> str | None:
             return 'The original PR merge candidate is unavailable or ambiguous; update the PR instead of retrying unknown evidence.'
         merge = api.request(f'git/commits/{references[0]["sha"]}')
         parents = [parent.get('sha') for parent in merge.get('parents', [])]
-        if (merge.get('sha') != references[0]['sha']
-                or parents != [base.get('sha'), run['head_sha']]):
+        # pulls/<n>.base.sha can lag the merge that Actions actually tested.
+        # Check both live refs against the immutable workflow revision.
+        main_sha = api.request('git/ref/heads/main')['object']['sha']
+        merge_sha = api.request(f'git/ref/pull/{number}/merge')['object']['sha']
+        if (not re.fullmatch(r'[0-9a-f]{40}', str(main_sha))
+                or merge_sha != references[0]['sha']
+                or merge.get('sha') != references[0]['sha']
+                or parents != [main_sha, run['head_sha']]):
             return 'The PR base or merge candidate changed; update the PR instead of retrying obsolete merge evidence.'
     query = urlencode({'event': run['event'], 'branch': run['head_branch'], 'per_page': 1})
     latest = api.request(f'actions/workflows/{positive(run["workflow_id"])}/runs?{query}')['workflow_runs']
