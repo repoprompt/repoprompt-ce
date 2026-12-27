@@ -328,6 +328,58 @@ final class OraclePresetExecutionTests: XCTestCase {
         XCTAssertEqual(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.askOracle)?.inputSchema, canonical.inputSchema)
     }
 
+    #if DEBUG
+        private enum SchemaCatalogError: Error {
+            case routeChanged
+        }
+
+        func testSchemaCatalogRelistsOnceAndSurfacesASecondRefusal() async throws {
+            let first = Self.catalogRefusal(id: 17)
+            let ready = PersistentMCPTestRPCResponse(id: 18, rawJSON: #"{"jsonrpc":"2.0","id":18,"result":{"tools":[]}}"#)
+            for second in [ready, Self.catalogRefusal(id: 18)] {
+                var events: [String] = []
+                let response = try await first.relistingCatalogIfRequested(
+                    requireCurrentRoute: { events.append("check") },
+                    relist: {
+                        events.append("list")
+                        return second
+                    }
+                )
+                XCTAssertEqual(events, ["check", "list", "check"])
+                XCTAssertEqual(response.id, second.id)
+                XCTAssertEqual(response.rawJSON, second.rawJSON)
+            }
+        }
+
+        func testSchemaCatalogRejectsRouteChangesBeforeAndDuringRelist() async throws {
+            for changedAt in [1, 2] {
+                var checks = 0
+                var requests = 0
+                do {
+                    _ = try await Self.catalogRefusal(id: 17).relistingCatalogIfRequested(
+                        requireCurrentRoute: {
+                            checks += 1
+                            if checks == changedAt { throw SchemaCatalogError.routeChanged }
+                        },
+                        relist: {
+                            requests += 1
+                            return .init(id: 18, rawJSON: #"{"jsonrpc":"2.0","id":18,"result":{"tools":[]}}"#)
+                        }
+                    )
+                    XCTFail("Accepted a catalog after its route changed")
+                } catch SchemaCatalogError.routeChanged {
+                    XCTAssertEqual(checks, changedAt)
+                    XCTAssertEqual(requests, changedAt - 1)
+                }
+            }
+        }
+
+        private static func catalogRefusal(id: Int) -> PersistentMCPTestRPCResponse {
+            let detail = "Tool catalog not ready. Please retry."
+            return .init(id: id, rawJSON: #"{"jsonrpc":"2.0","id":\#(id),"error":{"code":-32603,"message":"Internal error: \#(detail)","data":{"detail":"\#(detail)"}}}"#)
+        }
+    #endif
+
     func testPublishedAppToolSchemasHaveNoRootCombinators() async throws {
         func assertFlatRoot(_ input: Value, name: String) throws {
             let schema = try XCTUnwrap(input.objectValue, name)
@@ -400,7 +452,17 @@ final class OraclePresetExecutionTests: XCTestCase {
                         for definition in catalog.definitions {
                             try assertFlatRoot(definition.inputSchema, name: "app catalog/\(definition.name)")
                         }
-                        let response = try await endpoint.client.request(method: "tools/list", params: [:])
+                        let route = await fixture.networkManager.authoritativeRunCatalogRouteToken(for: runID)
+                        let first = try await endpoint.client.request(method: "tools/list", params: [:])
+                        let response = try await first.relistingCatalogIfRequested(
+                            requireCurrentRoute: {
+                                guard let route, route.connectionID == endpoint.connectionID,
+                                      route.observerEndpoint.sessionID == sessionID,
+                                      await fixture.networkManager.authoritativeRunCatalogRouteToken(for: runID) == route
+                                else { throw SchemaCatalogError.routeChanged }
+                            },
+                            relist: { try await endpoint.client.request(method: "tools/list", params: [:]) }
+                        )
                         let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
                         let result = try JSONDecoder().decode(ListTools.Result.self, from: JSONSerialization.data(withJSONObject: XCTUnwrap(object["result"])))
                         XCTAssertFalse(result.tools.isEmpty)

@@ -522,7 +522,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             func requestsRetry(_ changes: [String: Any]) throws -> Bool {
                 let frame: [String: Any] = ["jsonrpc": "2.0", "id": 17, "error": error]
                 let data = try JSONSerialization.data(withJSONObject: frame.merging(changes) { _, new in new })
-                return try HeldDiscoveryProvider.requestsCatalogRetry(.init(id: 17, rawJSON: String(decoding: data, as: UTF8.self)))
+                return try PersistentMCPTestRPCResponse(id: 17, rawJSON: String(decoding: data, as: UTF8.self)).requestsCatalogRetry()
             }
             XCTAssertTrue(try requestsRetry([:]))
             XCTAssertFalse(try requestsRetry(["id": 18]))
@@ -1714,16 +1714,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             try await Set(definitions(retryRoute: retryRoute).compactMap { $0["name"] as? String })
         }
 
-        static func requestsCatalogRetry(_ response: PersistentMCPTestRPCResponse) throws -> Bool {
-            let data = Data(response.rawJSON.utf8)
-            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  object["result"] == nil, object["error"] != nil
-            else { return false }
-            let decoded = try JSONDecoder().decode(MCP.Response<ListTools>.self, from: data)
-            guard decoded.id == .number(response.id), case let .failure(.internalError(detail)) = decoded.result else { return false }
-            return detail == "Tool catalog not ready. Please retry."
-        }
-
         private func requireCurrentRoute(_ route: AgentSessionLinkRunCatalogRouteToken, on endpoint: PersistentMCPTestEndpoint) async throws {
             guard route.connectionID == endpoint.connectionID,
                   await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(for: route.runID) == route,
@@ -1734,12 +1724,11 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
         func definitions(wireCaptureName: String? = nil, retryRoute: AgentSessionLinkRunCatalogRouteToken? = nil) async throws -> [[String: Any]] {
             let connection = try XCTUnwrap(connection)
             var response = try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2)
-            // Activation can invalidate a full catalog without changing the advertised tools.
-            // Honor one explicit request to relist on the original route even without a list_changed.
-            if let retryRoute, try Self.requestsCatalogRetry(response) {
-                try await requireCurrentRoute(retryRoute, on: connection)
-                response = try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2)
-                try await requireCurrentRoute(retryRoute, on: connection)
+            if let retryRoute {
+                response = try await response.relistingCatalogIfRequested(
+                    requireCurrentRoute: { try await self.requireCurrentRoute(retryRoute, on: connection) },
+                    relist: { try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2) }
+                )
             }
             if let name = wireCaptureName, let directory = DiscoveryArtifactConfiguration.directory {
                 let root = URL(fileURLWithPath: directory, isDirectory: true)
