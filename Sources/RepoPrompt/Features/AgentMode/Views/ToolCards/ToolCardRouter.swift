@@ -844,24 +844,11 @@ struct ToolCallCard: View {
         return agentOraclePopoverAction(userInfo: userInfo)
     }
 
-    private var hasInspectableArgs: Bool {
-        if let args = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines), !args.isEmpty {
-            return true
+    private var inspectionSource: String {
+        if let arguments = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines), !arguments.isEmpty {
+            return arguments
         }
-        return !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var formattedArgsText: String {
-        let raw = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let source = (raw?.isEmpty == false ? raw! : item.text).trimmingCharacters(in: .whitespacesAndNewlines)
-        if let data = source.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data),
-           let prettyData = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
-           let pretty = String(data: prettyData, encoding: .utf8)
-        {
-            return pretty
-        }
-        return source
+        return item.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
@@ -890,10 +877,10 @@ struct ToolCallCard: View {
                 timestamp: item.timestamp,
                 showsTimestamp: !showsCancelButton,
                 headerTrailingView: headerTrailingView,
-                isExpandable: hasInspectableArgs,
+                isExpandable: !inspectionSource.isEmpty,
                 isExpanded: $isExpanded
             ) {
-                ToolScrollableMarkdownTextView(text: formattedArgsText, maxHeight: 220)
+                ToolScrollableMarkdownTextView(text: formattedToolArguments(inspectionSource), maxHeight: 220)
             }
         }
     }

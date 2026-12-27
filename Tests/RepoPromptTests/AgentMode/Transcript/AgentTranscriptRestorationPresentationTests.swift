@@ -4624,7 +4624,8 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
             }
         }
         if !terminal { items.append(.assistant(body, sequenceIndex: items.count)) }
-        for _ in 0 ..< 8 {
+        // Keep the linked message just outside the 24 detailed tool executions.
+        for _ in 0 ..< 24 {
             addTool("agent_session_link")
         }
         if terminal {
@@ -4670,7 +4671,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         let actionable = try XCTUnwrap(warm.first { $0.kind == .groupedHistory && !$0.rows.isEmpty })
         XCTAssertTrue(actionable.supportsActivityExpansion)
         XCTAssertEqual(actionable.defaultPresentation, .collapsed)
-        XCTAssertFalse(actionable.showsInlineAssistantRows(locked: false))
+        XCTAssertFalse(actionable.showsInlineAssistantRows(liveTurnID: nil, isExpanded: false))
         let expanded = warm.flatMap { block in
             block.groupedHistory?.sections.flatMap(\.childBlocks).flatMap(\.rows) ?? block.rows
         }
@@ -4678,7 +4679,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         let cold = localProjection(restored, cold: true).workingBlocks
         let degraded = try XCTUnwrap(cold.first { $0.id == actionable.id })
         XCTAssertFalse(degraded.supportsActivityExpansion)
-        XCTAssertTrue(degraded.showsInlineAssistantRows(locked: false))
+        XCTAssertTrue(degraded.showsInlineAssistantRows(liveTurnID: nil, isExpanded: false))
         XCTAssertEqual(degraded.primaryAnchor, actionable.primaryAnchor)
         let groups = cold.compactMap(\.groupedHistory)
         XCTAssertFalse(groups.isEmpty)
@@ -4687,7 +4688,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         try assertLinkedRows(cold.flatMap(\.rows), expected: expected)
     }
 
-    func testReadableActivityLiveLockedMessageNeedsNoDisclosure() throws {
+    func testLiveAssistantRowsStayVisibleWithoutDuplicationWhileToolsCanExpand() throws {
         let items = linkedMessages()
         let input = AgentTranscriptIO.buildTranscript(from: items, terminalState: .running)
         let turn = try XCTUnwrap(input.turns.last)
@@ -4696,9 +4697,10 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         let blocks = projection.workingBlocks
         XCTAssertTrue(blocks.contains { $0.turnID == turn.id && $0.kind == .groupedHistory })
         let group = try XCTUnwrap(blocks.first { $0.kind == .groupedHistory && !$0.rows.isEmpty })
-        XCTAssertTrue(group.showsInlineAssistantRows(locked: true))
-        XCTAssertFalse(group.showsInlineAssistantRows(locked: false))
-        // The active latest turn's summary is locked; no section disclosure can be required.
+        XCTAssertTrue(group.supportsActivityExpansion)
+        XCTAssertTrue(group.showsInlineAssistantRows(liveTurnID: turn.id, isExpanded: false))
+        XCTAssertFalse(group.showsInlineAssistantRows(liveTurnID: turn.id, isExpanded: true))
+        XCTAssertFalse(group.showsInlineAssistantRows(liveTurnID: nil, isExpanded: false))
         try assertLinkedRows(blocks.flatMap(\.rows), expected: items.filter { $0.kind == .assistant })
     }
 
@@ -4753,7 +4755,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(history.summary.hiddenToolCardCount, 17)
         XCTAssertEqual(history.summary.toolSummary?.shortNarration, "**Review both results**…")
         XCTAssertTrue(history.sections.isEmpty)
-        XCTAssertFalse(blocks.contains { $0.supportsActivityExpansion || $0.showsInlineAssistantRows(locked: false) })
+        XCTAssertFalse(blocks.contains { $0.supportsActivityExpansion || $0.showsInlineAssistantRows(liveTurnID: nil, isExpanded: false) })
         XCTAssertFalse(blocks.contains { $0.kind == .conclusion || $0.kind == .standaloneAssistant })
     }
 
@@ -4768,7 +4770,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         let historical = AgentTranscriptProjectionBuilder.build(from: compacted)
         XCTAssertTrue(historical.workingBlocks.filter { $0.kind == .groupedHistory }.allSatisfy(\.rows.isEmpty))
         let local = localProjection(compacted, cold: true)
-        let fallback = local.workingBlocks.filter { $0.showsInlineAssistantRows(locked: false) }.flatMap(\.rows)
+        let fallback = local.workingBlocks.filter { $0.showsInlineAssistantRows(liveTurnID: nil, isExpanded: false) }.flatMap(\.rows)
         XCTAssertEqual(fallback.map(\.id), [linked.id])
         let row = try XCTUnwrap(fallback.first)
         XCTAssertEqual(row.text, linked.text)

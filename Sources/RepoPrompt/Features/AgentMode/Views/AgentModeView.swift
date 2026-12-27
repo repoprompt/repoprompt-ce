@@ -332,7 +332,7 @@ struct AgentModeChatDetailView: View {
         #endif
         let responseIDs = navigableResponseBlockIDs
         let hasMultipleResponses = responseIDs.count >= 2
-        let currentIndex = resolvedNavigationResponseIndex(for: responseIDs)
+        let currentIndex = resolvedNavigationResponseIndex
         let canHopPrevious = hasMultipleResponses && (currentIndex > 0 || hasLoadableOlderHistory)
         let canHopNext = hasMultipleResponses && (currentIndex < responseIDs.count - 1 || !isNearBottom)
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID

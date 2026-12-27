@@ -204,7 +204,7 @@ extension AgentModeViewModel {
         return true
     }
 
-    func dispatchPendingBackgroundRepromptAutoSends(excluding activeTabID: UUID?) {
+    func dispatchPendingBackgroundRepromptAutoSends(excluding activeTabID: UUID) {
         for operation in Array(repromptOperations.values) where operation.sourceTabID != activeTabID {
             guard repromptUIStore.autoSendRequests[operation.sourceTabID] != nil else { continue }
             sendBackgroundRepromptIfReady(operation)
@@ -220,6 +220,9 @@ extension AgentModeViewModel {
               let session = sessions[tabID], !Self.repromptBlockingInteractions(session).contains(true),
               let request = repromptUIStore.autoSendRequests[tabID],
               let target = makeComposerSubmitTarget(tabID: tabID, session: session),
+              // An unlinked ordinary tab needs visible tab creation. Keep that request
+              // available for its editor instead of stealing focus from the new tab.
+              target.route == .existingAgentSession || foregroundDraftCarrier(for: target, session: session) != nil,
               !ui.composer.hasPendingSubmission(tabID: tabID),
               operation.consumeAutoSend(request) else { return }
         let attempt = AgentComposerSubmitAttempt(

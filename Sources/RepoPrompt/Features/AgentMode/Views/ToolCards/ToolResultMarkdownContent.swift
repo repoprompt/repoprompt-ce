@@ -29,14 +29,7 @@ struct ToolMarkdownExpandedContent: View {
         else {
             return nil
         }
-        if let data = rawArgs.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data),
-           let prettyData = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
-           let pretty = String(data: prettyData, encoding: .utf8)
-        {
-            return pretty
-        }
-        return rawArgs
+        return formattedToolArguments(rawArgs)
     }
 
     var body: some View {

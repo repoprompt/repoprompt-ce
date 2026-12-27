@@ -65,24 +65,27 @@ final class AgentTranscriptScrollOverlayButtonStore {
 struct PendingHistoryPrependAnchor {
     let tabID: UUID?
     let anchorBlockID: String
-    let previousContentHeight: CGFloat
-    let previousVisibleMinY: CGFloat
-    let previousBlockCount: Int
-    let requestedAt: Date
-    var appliedCorrectionCount: Int = 0
+    let previousMetrics: AgentTranscriptScrollMetrics
+    let previousSuffixCount: Int
+    let previousTail: AgentTranscriptRenderBlock
+    let revealsArchivedHistory: Bool
 }
 
 struct HistoryPrependAnchorState {
     var isArmedForTopAutoLoad = true
     var pendingAnchor: PendingHistoryPrependAnchor?
-    var navigationResponseIndex: Int?
+    var navigationResponseID: String?
     var navigationTabID: UUID?
+
+    mutating func userMoved() {
+        pendingAnchor = nil
+        navigationResponseID = nil
+        navigationTabID = nil
+    }
 
     mutating func reset() {
         isArmedForTopAutoLoad = true
-        pendingAnchor = nil
-        navigationResponseIndex = nil
-        navigationTabID = nil
+        userMoved()
     }
 }
 

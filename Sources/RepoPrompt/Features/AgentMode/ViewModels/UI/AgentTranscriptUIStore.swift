@@ -82,16 +82,17 @@ struct AgentTranscriptDisclosureScope {
     let workspaceID: UUID?
     let tabID: UUID?
     let itemID: UUID
+    var isTool = false
 
     @MainActor
     func binding(for control: String, fallback: Binding<Bool>, recordsChoice: Bool = true) -> Binding<Bool> {
-        let key = AgentTranscriptUIStore.DisclosureKey(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control)
+        let key = AgentTranscriptUIStore.DisclosureKey(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)
         return Binding(
             get: {
                 if let choice = store.disclosureChoice(for: key) {
                     return choice
                 }
-                if let bulkTarget = store.activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID) {
+                if isTool, let bulkTarget = store.activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID) {
                     return bulkTarget
                 }
                 return fallback.wrappedValue
@@ -109,7 +110,7 @@ struct AgentTranscriptDisclosureScope {
 
     @MainActor
     func hasChoice(for control: String) -> Bool {
-        store.disclosureChoice(for: .init(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control)) != nil
+        store.disclosureChoice(for: .init(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)) != nil
     }
 }
 
@@ -200,6 +201,7 @@ final class AgentTranscriptUIStore {
         let tabID: UUID?
         let itemID: UUID
         let control: String
+        var isTool = false
     }
 
     struct BlockDisclosureKey: Hashable {
@@ -250,8 +252,8 @@ final class AgentTranscriptUIStore {
 
     func setAllToolDisclosures(expanded: Bool, workspaceID: UUID?, tabID: UUID?) {
         guard let tabID else { return }
-        disclosureChoices[tabID] = nil
-        blockDisclosureChoices[tabID] = nil
+        disclosureChoices[tabID] = disclosureChoices[tabID]?.filter { !$0.key.isTool || $0.key.workspaceID != workspaceID }
+        blockDisclosureChoices[tabID] = blockDisclosureChoices[tabID]?.filter { $0.key.workspaceID != workspaceID }
         bulkToolFoldTargetByScope[.init(workspaceID: workspaceID, tabID: tabID)] = expanded
         bulkToolDisclosureRevision &+= 1
     }

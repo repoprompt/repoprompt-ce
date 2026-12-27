@@ -67,6 +67,7 @@ extension AgentModeChatDetailView {
                 .frame(height: 1)
                 .id("bottomSentinel")
                 .onAppear {
+                    scrollEngine.historyPrepend.navigationResponseID = nil
                     legacyIsNearBottom = true
                     recordCurrentRehydrateLayoutSample()
                     finishRehydrateRestoreIfSettled()
@@ -83,11 +84,12 @@ extension AgentModeChatDetailView {
 
     var shouldShowScrollToTopButton: Bool {
         guard transcriptSnapshot.panePresentation == .transcript, !visibleTranscriptBlocks.isEmpty else { return false }
+        if #unavailable(macOS 15.0) { return true }
         return hasLoadableOlderHistory || scrollMetrics.visibleMinY > 120
     }
 
     var hasCollapsedHistoryRangeBlock: Bool {
-        !isTranscriptWindowExpanded && visibleTranscriptBlocks.contains(where: { $0.kind == .collapsedHistoryRange })
+        !isTranscriptWindowExpanded && transcriptNavigation.hasCollapsedRange
     }
 
     var hasLoadableOlderHistory: Bool {
@@ -376,17 +378,22 @@ extension AgentModeChatDetailView {
         #endif
     }
 
+    var transcriptNavigation: AgentTranscriptRenderEntries.Navigation {
+        guard transcriptSnapshot.panePresentation == .transcript else { return .init() }
+        return transcriptSnapshot.renderEntries?.navigation ?? .init()
+    }
+
     var navigableResponseBlockIDs: [String] {
-        AgentTranscriptHistoryNavigationPolicy.navigableResponseBlockIDs(panePresentation: transcriptSnapshot.panePresentation, blocks: visibleTranscriptBlocks)
+        transcriptNavigation.responseIDs
     }
 
     var hasExpandableToolContent: Bool {
-        AgentTranscriptHistoryNavigationPolicy.hasExpandableToolContent(panePresentation: transcriptSnapshot.panePresentation, blocks: visibleTranscriptBlocks)
+        transcriptNavigation.hasExpandableTools
     }
 
-    func resolvedNavigationResponseIndex(for responseIDs: [String]) -> Int {
+    var resolvedNavigationResponseIndex: Int {
         AgentTranscriptHistoryNavigationPolicy.resolvedNavigationResponseIndex(
-            responseCount: responseIDs.count, state: scrollEngine.historyPrepend, currentTabID: currentTabID,
+            navigation: transcriptNavigation, state: scrollEngine.historyPrepend, currentTabID: currentTabID,
             isNearBottom: isNearBottom, isPinnedToLiveBottom: isPinnedToLiveBottom, visibleMinY: scrollMetrics.visibleMinY
         )
     }
@@ -399,7 +406,7 @@ extension AgentModeChatDetailView {
         if hasCollapsedHistoryRangeBlock { expandTranscriptWindowIfNeeded(preservingTopAnchor: true) }
         if shouldShowStreamingHistoryIndicator { revealCompressedHistoryIfNeeded(userInitiated: true, preservingTopAnchor: true) }
         scrollEngine.historyPrepend.navigationTabID = currentTabID
-        scrollEngine.historyPrepend.navigationResponseIndex = 0
+        scrollEngine.historyPrepend.navigationResponseID = navigableResponseBlockIDs.first
         if #available(macOS 15.0, *) {
             scrollEngine.contentOffsetCommandSubject.send(0)
         } else {
@@ -411,7 +418,7 @@ extension AgentModeChatDetailView {
     func handleHopToPreviousResponseTap(proxy: ScrollViewProxy) {
         let responseIDs = navigableResponseBlockIDs
         guard !responseIDs.isEmpty else { return }
-        let currentIndex = resolvedNavigationResponseIndex(for: responseIDs)
+        let currentIndex = resolvedNavigationResponseIndex
         if currentIndex == 0, hasLoadableOlderHistory {
             loadOlderHistoryPreservingAnchor()
             return
@@ -422,7 +429,7 @@ extension AgentModeChatDetailView {
     func handleHopToNextResponseTap(proxy: ScrollViewProxy) {
         let responseIDs = navigableResponseBlockIDs
         guard !responseIDs.isEmpty else { return }
-        let currentIndex = resolvedNavigationResponseIndex(for: responseIDs)
+        let currentIndex = resolvedNavigationResponseIndex
         if currentIndex >= responseIDs.count - 1 {
             handleBottomButtonTap(proxy: proxy)
             return
@@ -437,7 +444,7 @@ extension AgentModeChatDetailView {
         scrollEngine.historyPrepend.pendingAnchor = nil
         detachFromLiveBottom(markUserDetached: true)
         scrollEngine.historyPrepend.navigationTabID = currentTabID
-        scrollEngine.historyPrepend.navigationResponseIndex = index
+        scrollEngine.historyPrepend.navigationResponseID = responseIDs[index]
         withAnimation(.easeInOut(duration: 0.22)) { proxy.scrollTo(responseIDs[index], anchor: .top) }
         syncScrollOverlayButtons()
     }
@@ -456,7 +463,7 @@ extension AgentModeChatDetailView {
     func handleBottomButtonTap(proxy: ScrollViewProxy) {
         scrollEngine.historyPrepend.pendingAnchor = nil
         scrollEngine.historyPrepend.navigationTabID = currentTabID
-        scrollEngine.historyPrepend.navigationResponseIndex = max(0, navigableResponseBlockIDs.count - 1)
+        scrollEngine.historyPrepend.navigationResponseID = nil
         invalidatePinnedMaintenance(.explicitBottomAction)
         cancelPendingBottomScrollOutcome(reason: "explicitBottomTapReplaced")
         pinToLiveBottom()
@@ -497,7 +504,8 @@ extension AgentModeChatDetailView {
         if let pending = AgentTranscriptHistoryNavigationPolicy.makePendingPrependAnchor(
             tabID: currentTabID,
             blocks: visibleTranscriptBlocks,
-            metrics: scrollMetrics
+            metrics: scrollMetrics,
+            revealsArchivedHistory: !hasCollapsedHistoryRangeBlock
         ) {
             scrollEngine.historyPrepend.pendingAnchor = pending
             invalidatePinnedMaintenance(.detached)
@@ -518,8 +526,6 @@ extension AgentModeChatDetailView {
             && !programmaticScrollGate.isInFlight
             && !isInteractionBlockerVisible
         let scrollingUp = activeUserScrollSession?.latestIntent == .towardHistory
-            || lastCompletedUserScrollSession?.latestIntent == .towardHistory
-            || userDetachedAutoFollow
         if AgentTranscriptHistoryNavigationPolicy.evaluateTopAutoLoad(
             state: &scrollEngine.historyPrepend,
             metrics: metrics,
@@ -532,18 +538,20 @@ extension AgentModeChatDetailView {
     }
 
     func settlePendingHistoryPrependIfNeeded(metrics: AgentTranscriptScrollMetrics, proxy: ScrollViewProxy) {
+        guard scrollEngine.historyPrepend.pendingAnchor != nil else { return }
+        let supportsOffsets = if #available(macOS 15.0, *) { true } else { false }
         guard let correction = AgentTranscriptHistoryNavigationPolicy.settlePendingPrepend(
             state: &scrollEngine.historyPrepend,
-            currentTabID: currentTabID,
-            metrics: metrics,
-            blockCount: visibleTranscriptBlocks.count
+            currentTabID: currentTabID, metrics: metrics,
+            presentation: transcriptPresentation, supportsOffsets: supportsOffsets
         ) else { return }
-        if #available(macOS 15.0, *) {
-            scrollEngine.contentOffsetCommandSubject.send(correction.targetY)
-        } else {
+        switch correction {
+        case let .offset(y):
+            scrollEngine.contentOffsetCommandSubject.send(y)
+        case let .anchor(blockID):
             var txn = Transaction(animation: nil)
             txn.disablesAnimations = true
-            withTransaction(txn) { proxy.scrollTo(correction.anchorBlockID, anchor: .top) }
+            withTransaction(txn) { proxy.scrollTo(blockID, anchor: .top) }
         }
     }
 
@@ -775,9 +783,7 @@ extension AgentModeChatDetailView {
         if programmaticScrollGate.isInFlight {
             cancelPendingScrollWork()
         }
-        if scrollEngine.historyPrepend.pendingAnchor != nil {
-            scrollEngine.historyPrepend.pendingAnchor = nil
-        }
+        scrollEngine.historyPrepend.userMoved()
         if smoothPinnedSendState != nil {
             interruptSmoothPinnedSend(reason: "userScrollInteraction")
         }

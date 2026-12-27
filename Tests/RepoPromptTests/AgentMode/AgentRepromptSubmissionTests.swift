@@ -1630,6 +1630,14 @@ final class AgentRepromptSubmissionTests: XCTestCase {
     }
 
     func testAutomaticModeSendsInBackgroundWithoutReturningToItsSession() async throws {
+        try await verifyBackgroundAutomaticSend(switchAfterPublication: false)
+    }
+
+    func testSwitchingTabsAfterAutomaticSendPublishesDispatchesTheParkedRewriteOnce() async throws {
+        try await verifyBackgroundAutomaticSend(switchAfterPublication: true)
+    }
+
+    private func verifyBackgroundAutomaticSend(switchAfterPublication: Bool) async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
         fixture.enableReprompt()
@@ -1651,8 +1659,21 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertTrue(try fixture.begin(text: "Original"))
         let other = UUID()
         _ = vm.session(for: other)
+        if switchAfterPublication {
+            await gate.release()
+            try await AsyncTestWait.waitUntil("visible editor has an unconsumed rewrite") {
+                vm.repromptUIStore.autoSendRequests[tabID]?.text == "Finished brief"
+            }
+            XCTAssertTrue(fixture.session.pendingClaudeSteeringInstructions.isEmpty)
+        }
         vm.test_setCurrentTabIDOverride(other)
-        await gate.release()
+        if switchAfterPublication {
+            vm.onTabChanged(other)
+            XCTAssertNil(vm.repromptUIStore.autoSendRequests[tabID])
+            XCTAssertTrue(vm.ui.composer.hasPendingSubmission(tabID: tabID))
+        } else {
+            await gate.release()
+        }
         try await AsyncTestWait.waitUntil("background queued turn", timeout: 5) { !fixture.session.pendingClaudeSteeringInstructions.isEmpty }
         XCTAssertEqual(vm.currentTabID, other, "Sending must not steal focus")
         XCTAssertEqual(fixture.session.pendingClaudeSteeringInstructions.count, 1)
@@ -1682,6 +1703,15 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertNil(store.autoSendReadyID(tabID: UUID(), visibleDraft: request.text, canSubmit: true))
         XCTAssertNil(store.autoSendReadyID(tabID: nil, visibleDraft: request.text, canSubmit: true))
         XCTAssertEqual(store.autoSendReadyID(tabID: tabID, visibleDraft: request.text, canSubmit: true), request.operationID, "Becoming dispatchable fires it")
+
+        let other = UUID()
+        _ = vm.session(for: other)
+        vm.test_setCurrentTabIDOverride(other)
+        vm.onTabChanged(other)
+        XCTAssertEqual(vm.currentTabID, other)
+        XCTAssertEqual(store.autoSendRequests[tabID], request, "An unlinked tab still needs visible session creation")
+        XCTAssertFalse(vm.ui.composer.hasPendingSubmission(tabID: tabID))
+        vm.test_setCurrentTabIDOverride(tabID)
 
         // The request survives the wait, and consuming it leads to a real claim of the rewrite.
         XCTAssertTrue(vm.consumeRepromptAutoSend(request, tabID: tabID, visibleDraft: request.text, hasMarkedText: false))

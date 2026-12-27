@@ -2108,6 +2108,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.repromptRefresh))
     }
 
+    func testInactiveNewChatKeepsItsFirstSendAndWriterWhenPresentationLeavesDuringSave() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.inactiveDraft))
+    }
+
     func testPinningDuringFirstSaveKeepsTheFirstMessageAndWriter() async throws {
         try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.pin))
     }
@@ -2229,7 +2233,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     private enum FirstSaveAction: Equatable {
-        case send, repromptRefresh, pin, switchTabs, stop
+        case send, repromptRefresh, inactiveDraft, pin, switchTabs, stop
     }
 
     private static let newChatReply = "Reply in the new chat."
@@ -3521,7 +3525,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let agent = window.agentModeViewModel
         let navigation = AgentModeNavigationController()
         navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
-        let openedNewChat = action == .repromptRefresh
+        let openedNewChat = action == .repromptRefresh || action == .inactiveDraft
         if openedNewChat { await agent.openNewAgentComposer() }
         let editorTabID = try XCTUnwrap(agent.currentTabID)
         if openedNewChat { XCTAssertNotEqual(editorTabID, sourceTabID) }
@@ -3536,8 +3540,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let target = try XCTUnwrap(presentedTarget)
         XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
         let prompt = "Run this first message once"
-        if openedNewChat {
+        if action == .repromptRefresh {
             try await prepareNewChatReprompt(agent: agent, workspace: workspace, target: target, approved: prompt)
+        } else if action == .inactiveDraft {
+            agent.storeDraftText(for: editorTabID, prompt)
+            await window.promptManager.switchComposeTab(sourceTabID)
+            XCTAssertEqual(agent.currentTabID, sourceTabID)
+            XCTAssertTrue(source.isUnsentForegroundComposer)
         }
         var selectionHistory: [UUID?] = []
         let selections = window.promptManager.activeComposeTabIDChanges.sink { selectionHistory.append($0) }
@@ -3555,13 +3564,22 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             host.scope.persistence.saver = originalSaver
         }
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: prompt)
-        guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
-            return XCTFail("The visible composer did not claim its input")
+        let send: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>
+        if action == .inactiveDraft {
+            guard case let .accepted(task) = agent.enqueuePresentedComposerInput(
+                attempt, text: prompt, active: false, presentationStore: agent.ui.composer
+            ) else { return XCTFail("The background editor lost its draft") }
+            send = task
+        } else {
+            guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
+                return XCTFail("The visible composer did not claim its input")
+            }
+            if openedNewChat {
+                XCTAssertEqual(agent.repromptAudits[claim.attempt.id]?.outcome, .approved)
+            }
+            send = Task { await agent.executePresentedComposerSubmitAttempt(text: prompt, claim: claim) }
         }
-        if openedNewChat {
-            XCTAssertEqual(agent.repromptAudits[claim.attempt.id]?.outcome, .approved)
-        }
-        let send = Task { await agent.executePresentedComposerSubmitAttempt(text: prompt, claim: claim) }
+        let cancellation = try XCTUnwrap(source.composerStartCancellation)
         try await AsyncTestWait.waitUntil("hold the destination's first save") { saving }
         let destinationTabID = openedNewChat ? editorTabID : try XCTUnwrap(agent.currentTabID)
         XCTAssertNotEqual(destinationTabID, sourceTabID)
@@ -3573,6 +3591,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         switch action {
         case .send:
             break
+        case .inactiveDraft:
+            XCTAssertTrue(destination === source)
+            XCTAssertEqual(cancellation.sourceWriterIdentity, writer.identity)
+            agent.withdrawUnpublishedComposerSubmissionsForPresentationLoss()
+            XCTAssertFalse(cancellation.isWithdrawn)
+            XCTAssertEqual(agent.currentTabID, sourceTabID)
         case .repromptRefresh:
             XCTAssertEqual(destinationTabID, editorTabID)
             let authority = try XCTUnwrap(host.workspaceActivation?.authority)
@@ -3594,7 +3618,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         case .stop:
             let target = try XCTUnwrap(agent.makeRunCancelTarget(tabID: destinationTabID, session: destination))
             let stop = Task { await agent.cancelAgentRun(target: target) }
-            try await AsyncTestWait.waitUntil("an explicit Stop withdraws the pending writer") { claim.cancellation.isWithdrawn }
+            try await AsyncTestWait.waitUntil("an explicit Stop withdraws the pending writer") { cancellation.isWithdrawn }
             await saveGate.open()
             let result = await send.value
             let didStop = await stop.value
@@ -3620,7 +3644,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await host.scope.persistence.flushSaveRequired(writer: writer).get()
         let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
         XCTAssertEqual(saved?.transcript?.turns.compactMap { $0.request?.text }, [prompt])
-        if openedNewChat {
+        if action == .inactiveDraft {
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.activeComposeTabID, sourceTabID)
+            XCTAssertEqual(agent.currentTabID, sourceTabID)
+            XCTAssertTrue(selectionHistory.allSatisfy { $0 == sourceTabID })
+        } else if openedNewChat {
             XCTAssertTrue(saved?.toLiveItems().contains { $0.kind == .assistant && $0.text == Self.newChatReply } == true)
             XCTAssertEqual(window.workspaceManager.activeWorkspace?.activeComposeTabID, destinationTabID)
             XCTAssertEqual(agent.currentTabID, destinationTabID)

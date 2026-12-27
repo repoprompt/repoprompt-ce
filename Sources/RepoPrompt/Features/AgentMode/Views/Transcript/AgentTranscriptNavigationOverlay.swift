@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
@@ -7,72 +8,41 @@ import SwiftUI
 /// Pure navigation and anchor-preserving history-prepend helpers shared by
 /// `AgentModeChatDetailView` without inflating the main view extension files.
 enum AgentTranscriptHistoryNavigationPolicy {
-    static func navigableResponseBlockIDs(
-        panePresentation: AgentTranscriptPanePresentation,
-        blocks: [AgentTranscriptRenderBlock]
-    ) -> [String] {
-        guard panePresentation == .transcript else { return [] }
-        return blocks.compactMap { block in
-            switch block.kind {
-            case .conclusion, .standaloneAssistant, .groupedHistory:
-                block.rows.isEmpty ? nil : block.id
-            default:
-                nil
-            }
-        }
-    }
-
-    static func hasExpandableToolContent(
-        panePresentation: AgentTranscriptPanePresentation,
-        blocks: [AgentTranscriptRenderBlock]
-    ) -> Bool {
-        guard panePresentation == .transcript else { return false }
-        return blocks.contains { block in
-            switch block.kind {
-            case .activityCluster, .groupedHistory, .standaloneTool:
-                true
-            default:
-                block.rows.contains(where: { $0.kind == .toolCall || $0.kind == .toolResult })
-            }
-        }
-    }
-
     static func resolvedNavigationResponseIndex(
-        responseCount: Int,
+        navigation: AgentTranscriptRenderEntries.Navigation,
         state: HistoryPrependAnchorState,
         currentTabID: UUID?,
         isNearBottom: Bool,
         isPinnedToLiveBottom: Bool,
         visibleMinY: CGFloat
     ) -> Int {
-        guard responseCount > 0 else { return 0 }
+        guard !navigation.responseIDs.isEmpty else { return 0 }
         if state.navigationTabID == currentTabID,
-           let stored = state.navigationResponseIndex
+           let selected = state.navigationResponseID,
+           let index = navigation.indexByResponseID[selected]
         {
-            return min(max(0, stored), responseCount - 1)
+            return index
         }
-        if isNearBottom || isPinnedToLiveBottom {
-            return responseCount - 1
-        }
-        return visibleMinY <= 120 ? 0 : responseCount - 1
+        let last = navigation.responseIDs.count - 1
+        return isNearBottom || isPinnedToLiveBottom || visibleMinY > 120 ? last : 0
     }
 
     static func makePendingPrependAnchor(
         tabID: UUID?,
         blocks: [AgentTranscriptRenderBlock],
         metrics: AgentTranscriptScrollMetrics,
-        now: Date = Date()
+        revealsArchivedHistory: Bool
     ) -> PendingHistoryPrependAnchor? {
-        guard let anchorBlock = blocks.first(where: { $0.kind != .collapsedHistoryRange }) else {
+        guard let index = blocks.firstIndex(where: { $0.kind != .collapsedHistoryRange }), let last = blocks.last else {
             return nil
         }
         return PendingHistoryPrependAnchor(
             tabID: tabID,
-            anchorBlockID: anchorBlock.id,
-            previousContentHeight: metrics.contentHeight,
-            previousVisibleMinY: metrics.visibleMinY,
-            previousBlockCount: blocks.count,
-            requestedAt: now
+            anchorBlockID: blocks[index].id,
+            previousMetrics: metrics,
+            previousSuffixCount: blocks.count - index,
+            previousTail: last,
+            revealsArchivedHistory: revealsArchivedHistory
         )
     }
 
@@ -104,46 +74,48 @@ enum AgentTranscriptHistoryNavigationPolicy {
         return true
     }
 
-    struct PrependCorrection {
-        let targetY: CGFloat
-        let anchorBlockID: String
+    enum PrependCorrection: Equatable {
+        case offset(CGFloat)
+        case anchor(String)
     }
 
     static func settlePendingPrepend(
         state: inout HistoryPrependAnchorState,
         currentTabID: UUID?,
         metrics: AgentTranscriptScrollMetrics,
-        blockCount: Int,
-        now: Date = Date()
+        presentation: AgentTranscriptPresentationSnapshot,
+        supportsOffsets: Bool
     ) -> PrependCorrection? {
-        guard var pending = state.pendingAnchor else { return nil }
-        guard pending.tabID == currentTabID else {
+        guard let pending = state.pendingAnchor else { return nil }
+        guard pending.tabID == currentTabID, presentation.tabID == currentTabID else {
             state.pendingAnchor = nil
             return nil
         }
-        let elapsed = now.timeIntervalSince(pending.requestedAt)
-        guard elapsed <= 0.45, pending.appliedCorrectionCount < 2 else {
+        // A streaming reply can grow before the requested history is available.
+        // Only the matching window or archive transition authorizes a correction.
+        let loaded = pending.revealsArchivedHistory ? presentation.isCompressedHistoryRevealed : presentation.isTranscriptWindowExpanded
+        guard loaded else { return nil }
+        let blocks = presentation.visibleBlocks
+        guard let anchor = blocks.firstIndex(where: { $0.id == pending.anchorBlockID }),
+              blocks[..<anchor].contains(where: { $0.kind != .collapsedHistoryRange })
+        else {
             state.pendingAnchor = nil
             return nil
         }
-        let heightDelta = metrics.contentHeight - pending.previousContentHeight
-        guard heightDelta > 4 else { return nil }
-        pending.appliedCorrectionCount += 1
-        let updatedVisibleMinY = pending.previousVisibleMinY + heightDelta
-        pending = PendingHistoryPrependAnchor(
-            tabID: pending.tabID,
-            anchorBlockID: pending.anchorBlockID,
-            previousContentHeight: metrics.contentHeight,
-            previousVisibleMinY: updatedVisibleMinY,
-            previousBlockCount: blockCount,
-            requestedAt: pending.requestedAt,
-            appliedCorrectionCount: pending.appliedCorrectionCount
-        )
-        state.pendingAnchor = pending.appliedCorrectionCount >= 2 ? nil : pending
-        return PrependCorrection(
-            targetY: max(0, updatedVisibleMinY),
-            anchorBlockID: pending.anchorBlockID
-        )
+        // macOS 14 has no scroll geometry callback. Also use the stable row if a
+        // simultaneous tail update or resize makes total height an unsafe estimate.
+        let previous = pending.previousMetrics
+        guard supportsOffsets, previous.viewportHeight > 0, previous.viewportHeight == metrics.viewportHeight,
+              blocks.count - anchor == pending.previousSuffixCount, blocks.last == pending.previousTail
+        else {
+            state.pendingAnchor = nil
+            return .anchor(pending.anchorBlockID)
+        }
+        let delta = metrics.contentHeight - previous.contentHeight
+        guard delta != 0 else { return nil }
+        state.pendingAnchor = nil
+        guard delta > 0 else { return .anchor(pending.anchorBlockID) }
+        return .offset(max(0, previous.visibleMinY + delta))
     }
 
     static func syncBlockExpansion(
@@ -339,12 +311,45 @@ struct AgentTranscriptCollapsedHistoryRangeButton: View {
     }
 }
 
+/// On macOS 14 there are no SwiftUI scroll phases. Observe only the enclosing
+/// transcript so that scrolling a nested tool card cannot reset response navigation.
+struct LegacyTranscriptScrollObserver: NSViewRepresentable {
+    let userMoved: () -> Void
+
+    final class Probe: NSView {
+        var userMoved: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let name = NSScrollView.willStartLiveScrollNotification
+            NotificationCenter.default.removeObserver(self, name: name, object: nil)
+            guard window != nil, let scrollView = enclosingScrollView else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(scrollBegan(_:)), name: name, object: scrollView)
+        }
+
+        @objc private func scrollBegan(_: Notification) {
+            userMoved?()
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe {
+        Probe(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: Probe, context: Context) {
+        nsView.userMoved = userMoved
+    }
+
+    static func dismantleNSView(_ nsView: Probe, coordinator: ()) {
+        nsView.userMoved = nil
+    }
+}
+
 /// Owns macOS 15 `ScrollPosition` for anchor-preserving top-history prepend without
 /// introducing any reactive state on `AgentModeChatDetailView` or `AgentTranscriptScrollEngine`.
 @available(macOS 15.0, *)
 struct ModernTranscriptScrollContainer<Content: View>: View {
     let holdBottom: Bool
-    let mountID: AgentModeChatDetailView.TranscriptScrollMountID
     let didChatChange: Bool
     let offsetCommands: PassthroughSubject<CGFloat, Never>
     let metricsFromGeometry: (ScrollGeometry) -> AgentTranscriptScrollMetrics
@@ -361,7 +366,6 @@ struct ModernTranscriptScrollContainer<Content: View>: View {
         .scrollPosition($scrollPosition)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(holdBottom ? .bottom : nil, for: .sizeChanges)
-        .id(mountID)
         .coordinateSpace(name: TranscriptBottomRevealFrameKey.coordinateSpace)
         .accessibilityIdentifier("agentTranscript.scrollView")
         .transaction { txn in

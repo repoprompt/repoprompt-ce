@@ -1998,6 +1998,24 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         XCTAssertEqual(requests.count, 1)
     }
 
+    func testAutomaticWorkflowUsesTheOriginalClaimWhenThePresenterShowsAnotherHost() async throws {
+        let original = try await makeFixture()
+        let replacement = try await makeFixture()
+        let presenter = replacement.viewModel
+        let session = original.session
+        XCTAssertFalse(presenter.autoWorkflowIsEligible(session: session, text: Self.text))
+        let choice = await presenter.chooseAutoWorkflow(text: Self.text, claim: original.claim, session: session)
+        XCTAssertEqual(choice?.workflow, AgentWorkflow.review.definition)
+        XCTAssertNil(presenter.effectiveWorkflow(session: session, autoWorkflow: choice))
+        XCTAssertEqual(
+            presenter.effectiveWorkflow(session: session, autoWorkflow: choice, scope: original.claim.scope),
+            AgentWorkflow.review.definition
+        )
+        XCTAssertNil(replacement.session.selectedWorkflow)
+        XCTAssertEqual(replacement.session.draftText, Self.text)
+        XCTAssertTrue(replacement.session.items.isEmpty)
+    }
+
     func testNoneAndFailureSendNormally() async throws {
         for outcome in [WorkflowTestBackend.Choice.none, .failure] {
             let fixture = try await makeFixture(choice: outcome)

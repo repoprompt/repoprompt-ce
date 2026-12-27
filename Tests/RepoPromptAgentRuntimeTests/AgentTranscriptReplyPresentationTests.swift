@@ -4,6 +4,8 @@ import Foundation
 import XCTest
 
 final class AgentTranscriptReplyPresentationTests: XCTestCase {
+    private let toolBudget = AgentTranscriptProjectionBuilder.globalDetailedToolTailLimit
+
     private func fixture(interrupted: Bool) -> (AgentTranscript, [UUID]) {
         var items: [AgentChatItem] = [.user("question", sequenceIndex: 0)]
         var sequence = 1
@@ -14,7 +16,8 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             replyIDs.append(item.id)
             sequence += 1
         }
-        for _ in 0 ..< 10 {
+        // Keep two executions outside the detailed tail for split-history checks.
+        for _ in 0 ..< (toolBudget + 2) {
             let id = UUID()
             items.append(.toolCall(name: "Bash", invocationID: id, argsJSON: "{}", sequenceIndex: sequence))
             sequence += 1
@@ -200,14 +203,14 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
                 from: transcript, turnCaches: [:], replyPresentation: true
             ).projection
             let count = AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(
-                for: turn, detailedToolTailLimit: 8, replyPresentation: true
+                for: turn, detailedToolTailLimit: toolBudget, replyPresentation: true
             )
             let renderedCount = projection.workingBlocks.reduce(0) { total, block in
                 total + ((block.kind == .groupedHistory || block.kind == .activityCluster) ? 1 : block.rows.count)
             }
             XCTAssertEqual(count, renderedCount)
             XCTAssertEqual(
-                AgentTranscriptProjectionBuilder.groupedHistoryWouldCollapse(in: turn, detailedToolTailLimit: 8, replyPresentation: true),
+                AgentTranscriptProjectionBuilder.groupedHistoryWouldCollapse(in: turn, detailedToolTailLimit: toolBudget, replyPresentation: true),
                 projection.workingBlocks.contains { $0.kind == .groupedHistory }
             )
         }
@@ -374,7 +377,7 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         let turn = transcript.turns[0]
         let projection = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], replyPresentation: true).projection
         let actual = projection.workingBlocks.reduce(0) { $0 + (($1.kind == .groupedHistory || $1.kind == .activityCluster) ? 1 : $1.rows.count) }
-        XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: turn, detailedToolTailLimit: 8, replyPresentation: true), actual)
+        XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: turn, detailedToolTailLimit: toolBudget, replyPresentation: true), actual)
     }
 
     func testInterleavedSpansKeepBothRepliesInChronologicalOrder() throws {
@@ -465,15 +468,15 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         XCTAssertFalse(blocks[0].activityIDs.contains(tools[2].id))
         XCTAssertTrue(blocks[2].activityIDs.contains(tools[2].id))
         let actual = projection.workingBlocks.reduce(0) { $0 + (($1.kind == .groupedHistory || $1.kind == .activityCluster) ? 1 : $1.rows.count) }
-        XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: 8, replyPresentation: true), actual)
+        XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: toolBudget, replyPresentation: true), actual)
     }
 
-    func testInterleavedExecutionAndCompanionPreserveEightToolSlots() throws {
+    func testInterleavedExecutionAndCompanionPreserveDetailedToolSlots() throws {
         for companion in [false, true] {
             var items: [AgentChatItem] = [.user("request", sequenceIndex: 0)]
             let reply = AgentChatItem.assistant("reply", sequenceIndex: 100)
             var sequence = 1
-            let count = companion ? 9 : 8
+            let count = toolBudget + (companion ? 1 : 0)
             for index in 0 ..< count {
                 let id = UUID()
                 let name = companion && index < 2 ? "mcp__computer-use__click" : "Bash"
@@ -500,12 +503,12 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             transcript.turns[0].conclusionActivityID = nil
             let projection = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], replyPresentation: true).projection
             XCTAssertFalse(projection.workingBlocks.contains { $0.kind == .groupedHistory }, "companion=\(companion)")
-            XCTAssertFalse(AgentTranscriptProjectionBuilder.groupedHistoryWouldCollapse(in: transcript.turns[0], detailedToolTailLimit: 8, replyPresentation: true))
+            XCTAssertFalse(AgentTranscriptProjectionBuilder.groupedHistoryWouldCollapse(in: transcript.turns[0], detailedToolTailLimit: toolBudget, replyPresentation: true))
             for activity in tools.prefix(companion ? 4 : 2) {
                 XCTAssertTrue(projection.workingBlocks.contains { ($0.kind == .standaloneTool || $0.kind == .activityCluster) && $0.activityIDs.contains(activity.id) })
             }
             let renderedCount = projection.workingBlocks.reduce(0) { $0 + (($1.kind == .groupedHistory || $1.kind == .activityCluster) ? 1 : $1.rows.count) }
-            XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: 8, replyPresentation: true), renderedCount)
+            XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: toolBudget, replyPresentation: true), renderedCount)
         }
     }
 
@@ -523,14 +526,17 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         transcript.turns[0].conclusionActivityID = ids[0]
         let projection = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], replyPresentation: true).projection
         let renderedCount = projection.workingBlocks.reduce(0) { $0 + (($1.kind == .groupedHistory || $1.kind == .activityCluster) ? 1 : $1.rows.count) }
-        XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: 8, replyPresentation: true), renderedCount)
-        XCTAssertEqual(renderedCount, 20)
+        XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: toolBudget, replyPresentation: true), renderedCount)
+        // One request, two history groups, one conclusion and each detailed call/result pair.
+        XCTAssertEqual(renderedCount, 4 + 2 * toolBudget)
         let split = projection.workingBlocks.filter { $0.kind == .groupedHistory || $0.kind == .conclusion }
         XCTAssertEqual(split.map(\.kind), [.groupedHistory, .conclusion, .groupedHistory])
         let orderedTools = activities.filter { $0.itemKind == .toolCall || $0.itemKind == .toolResult }.sorted { $0.sequenceIndex < $1.sequenceIndex }
-        XCTAssertTrue(split[0].activityIDs.contains(orderedTools[0].id))
-        XCTAssertFalse(split[0].activityIDs.contains(orderedTools[2].id))
-        XCTAssertTrue(split[2].activityIDs.contains(orderedTools[2].id))
+        let leading = try XCTUnwrap(split.first)
+        let trailing = try XCTUnwrap(split.last)
+        XCTAssertTrue(leading.activityIDs.contains(orderedTools[0].id))
+        XCTAssertFalse(leading.activityIDs.contains(orderedTools[2].id))
+        XCTAssertTrue(trailing.activityIDs.contains(orderedTools[2].id))
     }
 
     func testFrozenPrefixHistoricalModeRebuildsSuffixMetadata() throws {
@@ -664,7 +670,7 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         XCTAssertTrue(groups[0].activityIDs.contains(tools[0].id))
         XCTAssertTrue(groups[1].activityIDs.contains(tools[2].id))
         let count = projection.workingBlocks.reduce(0) { $0 + (($1.kind == .groupedHistory || $1.kind == .activityCluster) ? 1 : $1.rows.count) }
-        XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: 8, replyPresentation: true), count)
+        XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: toolBudget, replyPresentation: true), count)
     }
 
     func testMovingConclusionInDetailedTailPreservesHistorySummary() throws {
@@ -673,7 +679,7 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         for i in transcript.turns[0].responseSpans[0].activities.indices {
             transcript.turns[0].responseSpans[0].activities[i].sequenceIndex *= 2
         }
-        let item = AgentChatItem.assistant("conclusion", sequenceIndex: 100)
+        let item = AgentChatItem.assistant("conclusion", sequenceIndex: 200)
         let conclusion = AgentTranscriptIO.importLegacyItems([.user("q", sequenceIndex: 0), item]).turns[0].responseSpans[0].activities[0]
         transcript.turns[0].responseSpans[0].activities.append(conclusion)
         transcript.turns[0].conclusionActivityID = item.id
@@ -736,7 +742,7 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         transcript.turns[0].responseSpans = [first, second]
         transcript.turns[0].conclusionActivityID = conclusion.id
         let target = Set([conclusion.id, call.id, assistant.id, result.id])
-        for count in [8, 9, 10] {
+        for count in [toolBudget, toolBudget + 1, toolBudget + 2] {
             transcript.turns[0].responseSpans[0].activities = [conclusionActivity, assistant] + Array(tools.prefix(count * 2))
             let blocks = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], replyPresentation: true).projection.workingBlocks
             XCTAssertEqual(blocks.flatMap(\.activityIDs).filter { target.contains($0) }, [conclusion.id, call.id, assistant.id, result.id], "tools=\(count)")

@@ -38,11 +38,13 @@ extension AgentModeViewModel {
         return true
     }
 
-    func autoWorkflowCatalog(for session: TabSession? = nil) -> [AgentWorkflowDefinition] {
+    func autoWorkflowCatalog(for session: TabSession? = nil, scope: AgentSessionRuntimeStore.Scope? = nil) -> [AgentWorkflowDefinition] {
         #if DEBUG
             if let catalog = test_autoWorkflowCatalog { return catalog }
         #endif
-        return workflowStore.automaticSelectionCatalog { effectiveWorkflowAvailability(for: $0, session: session) == .available }
+        return workflowStore.automaticSelectionCatalog {
+            effectiveWorkflowAvailability(for: $0, session: session, scope: scope) == .available
+        }
     }
 
     /// Manual choices (including edits made while a judgment was pending) always win.
@@ -53,7 +55,7 @@ extension AgentModeViewModel {
               selection.workflowMutationGeneration == session.userWorkflowSelectionMutationGeneration,
               selection.configuration == modelRouterSettingsStore.autoWorkflowConfiguration(),
               selection.configuration.enabled,
-              selection.catalog == autoWorkflowCatalog(for: session),
+              selection.catalog == autoWorkflowCatalog(for: session, scope: scope),
               autoWorkflowSessionIsInitial(session, scope: scope)
         else { return nil }
         return selection.workflow
@@ -66,7 +68,8 @@ extension AgentModeViewModel {
     ) async -> AutoWorkflowTurnSelection? {
         let configuration = modelRouterSettingsStore.autoWorkflowConfiguration()
         let generation = session.userWorkflowSelectionMutationGeneration
-        guard !Task.isCancelled, configuration.enabled, session.selectedWorkflow == nil, autoWorkflowSessionIsInitial(session) else { return nil }
+        guard !Task.isCancelled, configuration.enabled, session.selectedWorkflow == nil,
+              autoWorkflowSessionIsInitial(session, scope: claim.scope) else { return nil }
         await workflowStore.waitForRefresh()
         guard !Task.isCancelled, configuration == modelRouterSettingsStore.autoWorkflowConfiguration(),
               generation == session.userWorkflowSelectionMutationGeneration, claim.ownsInput(to: session),
@@ -77,7 +80,7 @@ extension AgentModeViewModel {
               let backendID = configuration.selectedBackendID,
               runtime.isBackendReady(backendID)
         else { return nil }
-        let catalog = autoWorkflowCatalog(for: session)
+        let catalog = autoWorkflowCatalog(for: session, scope: claim.scope)
         guard !catalog.isEmpty else { return nil }
         claim.cancellation.retainProducer()
         defer { claim.cancellation.releaseProducer() }
@@ -123,7 +126,13 @@ extension AgentModeViewModel {
 }
 
 extension AgentModeViewModel {
-    func effectiveWorkflowAvailability(for workflow: AgentWorkflowDefinition, session: TabSession? = nil) -> AgentWorkflowAvailability {
-        .current(workflow, routeToolSupport: runtimeHost.effectiveWorkflowRouteToolSupport, sessionPolicy: (session ?? activeSession)?.workflowSessionPolicy ?? .init())
+    func effectiveWorkflowAvailability(
+        for workflow: AgentWorkflowDefinition, session: TabSession? = nil, scope: AgentSessionRuntimeStore.Scope? = nil
+    ) -> AgentWorkflowAvailability {
+        let owner = scope ?? runtimeSessionStore
+        return .current(
+            workflow, routeToolSupport: owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .none,
+            sessionPolicy: (session ?? (owner === runtimeSessionStore ? activeSession : nil))?.workflowSessionPolicy ?? .init()
+        )
     }
 }
