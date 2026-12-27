@@ -152,6 +152,50 @@ package struct AgentToolCorrelationIndexes: Equatable {
             rebuild(for: items, isRunActive: isRunActive)
             return
         }
+        guard index >= activeTurnStartIndex else { return }
+        let previousIsCorrelation = Self.isCorrelationItem(previousItem)
+        let updatedIsCorrelation = Self.isCorrelationItem(updatedItem)
+        guard previousIsCorrelation || updatedIsCorrelation else { return }
+        if previousIsCorrelation, updatedIsCorrelation {
+            let sameKind = previousItem.kind == updatedItem.kind
+            let sameInvocation = previousItem.toolInvocationID == updatedItem.toolInvocationID
+            let sameToolName = previousItem.toolName == updatedItem.toolName
+            let sameArgsJSON = previousItem.toolArgsJSON == updatedItem.toolArgsJSON
+            if sameKind, sameInvocation, sameToolName, sameArgsJSON {
+                return
+            }
+            if sameToolName, sameArgsJSON {
+                if !sameInvocation {
+                    if let previousInvocationID = previousItem.toolInvocationID {
+                        Self.remove(index, from: &itemIndicesByInvocationID, key: previousInvocationID)
+                    } else {
+                        Self.remove(
+                            index,
+                            from: &nilInvocationItemIndicesByName,
+                            key: Self.normalizedToolName(previousItem.toolName)
+                        )
+                    }
+                    if let updatedInvocationID = updatedItem.toolInvocationID {
+                        itemIndicesByInvocationID[updatedInvocationID, default: []].insert(index)
+                    } else {
+                        nilInvocationItemIndicesByName[Self.normalizedToolName(updatedItem.toolName), default: []].insert(index)
+                    }
+                }
+                if !sameKind {
+                    let signature = Self.canonicalInvocationSignature(
+                        toolName: updatedItem.toolName,
+                        argsJSON: updatedItem.toolArgsJSON
+                    )
+                    if previousItem.kind == .toolCall {
+                        Self.remove(index, from: &pendingCallIndicesBySignature, key: signature)
+                    }
+                    if updatedItem.kind == .toolCall {
+                        pendingCallIndicesBySignature[signature, default: []].insert(index)
+                    }
+                }
+                return
+            }
+        }
         remove(previousItem, at: index)
         add(updatedItem, at: index)
     }

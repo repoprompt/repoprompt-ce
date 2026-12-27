@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -188,6 +189,60 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         await delayedRefresh.value
         XCTAssertEqual(session.transcript.turns.last?.conclusionActivityID, completion.id)
         XCTAssertNil(session.derivedTranscriptRefreshTask)
+    }
+
+    func testScheduledLiveDerivedTranscriptRefreshComputesOffMainActorAndConvergesMidFlightMutations() async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let session = scope.makeSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
+
+        let recordedIsMainThread = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        let firstBuildEntered = AsyncStream<Void>.makeStream()
+        let releaseFirstBuild = AsyncStream<Void>.makeStream()
+        let gateHitCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeHook { isMainThread in
+            recordedIsMainThread.withLock { $0.append(isMainThread) }
+        }
+        AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate {
+            let hit = gateHitCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            guard hit == 1 else { return }
+            firstBuildEntered.continuation.yield(())
+            var iterator = releaseFirstBuild.stream.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        defer {
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeHook(nil)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(nil)
+            firstBuildEntered.continuation.finish()
+            releaseFirstBuild.continuation.finish()
+        }
+
+        session.appendItem(.user("Explain architecture", sequenceIndex: 0))
+        let refreshTask = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+
+        var enteredIterator = firstBuildEntered.stream.makeAsyncIterator()
+        _ = await enteredIterator.next()
+
+        // Mutate the session while the first off-main transcript build is suspended in flight.
+        let finalReply = AgentChatItem.assistant("Mid-flight converged answer", sequenceIndex: 1)
+        session.appendItem(finalReply)
+        releaseFirstBuild.continuation.yield(())
+
+        await refreshTask.value
+        let threads = recordedIsMainThread.withLock { $0 }
+        XCTAssertEqual(threads, [false, false], "Live transcript refresh must run off MainActor and re-run off MainActor after mid-flight mutation")
+        XCTAssertNil(session.derivedTranscriptRefreshTask)
+        XCTAssertEqual(session.transcript.turns.last?.conclusionActivityID, finalReply.id)
+        let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)
+        XCTAssertEqual(
+            session.derivedTranscriptSyncState,
+            AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: protection)
+        )
     }
 
     func testSaveQueueCoalescesAndDrainsIndependentlyOfPresentation() async {

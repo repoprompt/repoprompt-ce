@@ -407,7 +407,8 @@ final class AgentSessionStreamRuntime {
             guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
             let invocationID = result.toolInvocationID
             if let invocationID,
-               let index = session.items.lastIndex(where: { $0.toolInvocationID == invocationID })
+               let index = session.indexedToolItemIndices(invocationID: invocationID).last
+               ?? session.items.lastIndex(where: { $0.toolInvocationID == invocationID })
             {
                 var updated = session.items[index]
                 updated.kind = .toolResult
@@ -609,6 +610,7 @@ final class AgentSessionStreamRuntime {
     }
 
     func finalizeStreamingItems(in session: AgentTabSession) {
+        guard session.items.contains(where: \.isStreaming) else { return }
         session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].isStreaming {
                 items[index].isStreaming = false
@@ -758,6 +760,7 @@ final class AgentSessionStreamRuntime {
     }
 
     func endActiveAssistantSegment(_ session: AgentTabSession) {
+        guard session.items.contains(where: { $0.kind == .assistant && $0.isStreaming }) else { return }
         session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
                 items[index].isStreaming = false
@@ -794,6 +797,7 @@ final class AgentSessionStreamRuntime {
     func endActiveReasoningSegment(_ session: AgentTabSession) {
         let activeIDs = Set(session.reasoningItemIDsByGroupID.values)
         let allIDs = session.activeReasoningItemID.map { activeIDs.union([$0]) } ?? activeIDs
+        guard !allIDs.isEmpty else { return }
         session.mutateItemsBatch(touchActivity: false) { items in
             for itemID in allIDs {
                 if let index = items.firstIndex(where: { $0.id == itemID }),

@@ -343,13 +343,33 @@ package final class AgentSessionObservationRuntime {
             if delaysForBackground {
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
-            guard !Task.isCancelled else { return }
-            guard owner.sessions[session.tabID] === session, !owner.hasReleasedWriterClaims else { return }
-            guard session.derivedTranscriptRefreshGeneration == scheduledGeneration else { return }
-            let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
-            session.pendingDerivedTranscriptRefreshReason = nil
-            session.derivedTranscriptRefreshTask = nil
-            refreshDerivedTranscriptState(for: session, reason: scheduledReason)
+            while !Task.isCancelled {
+                guard owner.sessions[session.tabID] === session, !owner.hasReleasedWriterClaims else { return }
+                guard session.derivedTranscriptRefreshGeneration == scheduledGeneration else { return }
+                let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
+                let applied = await AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptStateOffMain(
+                    for: session,
+                    reason: scheduledReason,
+                    isCurrent: { [owner, session] in
+                        !Task.isCancelled
+                            && owner.sessions[session.tabID] === session
+                            && !owner.hasReleasedWriterClaims
+                            && session.derivedTranscriptRefreshGeneration == scheduledGeneration
+                    }
+                )
+                if applied {
+                    owner.presentation.derivedTranscriptChanged(session)
+                    return
+                }
+                guard !Task.isCancelled,
+                      owner.sessions[session.tabID] === session,
+                      !owner.hasReleasedWriterClaims,
+                      session.derivedTranscriptRefreshGeneration == scheduledGeneration,
+                      session.pendingDerivedTranscriptRefreshReason != nil
+                else {
+                    return
+                }
+            }
         }
     }
 }
