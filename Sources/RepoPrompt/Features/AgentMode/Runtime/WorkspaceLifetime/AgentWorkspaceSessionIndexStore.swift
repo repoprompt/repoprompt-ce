@@ -26,23 +26,59 @@ enum AgentSidebarDateSectionBucket: String, CaseIterable, Hashable, Codable, Ide
         }
     }
 
+    var sortOrder: Int {
+        switch self {
+        case .pinned:
+            0
+        case .today:
+            1
+        case .yesterday:
+            2
+        case .previous:
+            3
+        }
+    }
+
+    /// Precomputed day boundaries for bucketing many dates against a single `(now, calendar)`
+    /// without repeated `Calendar` ICU calls per row.
+    struct DayBoundaries: Equatable {
+        let now: Date
+        let todayStart: Date
+        let yesterdayStart: Date?
+
+        init(now: Date = Date(), calendar: Calendar = .current) {
+            self.now = now
+            let today = calendar.startOfDay(for: now)
+            todayStart = today
+            yesterdayStart = calendar
+                .date(byAdding: .day, value: -1, to: today)
+                .map { calendar.startOfDay(for: $0) }
+        }
+
+        func bucket(for date: Date) -> AgentSidebarDateSectionBucket {
+            let clampedDate = min(date, now)
+            if clampedDate >= todayStart {
+                return .today
+            }
+            if let yesterdayStart, clampedDate >= yesterdayStart {
+                return .yesterday
+            }
+            return .previous
+        }
+
+        /// Calendar-day identity for projection caches: `now` changes on every clock read,
+        /// whereas day boundaries only change across midnight or a timezone/calendar change.
+        static func == (lhs: DayBoundaries, rhs: DayBoundaries) -> Bool {
+            lhs.todayStart == rhs.todayStart && lhs.yesterdayStart == rhs.yesterdayStart
+        }
+    }
+
     static func bucket(
         for date: Date,
         relativeTo now: Date = Date(),
         calendar: Calendar = .current
     ) -> AgentSidebarDateSectionBucket {
-        let clampedDate = min(date, now)
-        let todayStart = calendar.startOfDay(for: now)
-        let dateStart = calendar.startOfDay(for: clampedDate)
-        if dateStart == todayStart {
-            return .today
-        }
-        if let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart),
-           calendar.isDate(dateStart, inSameDayAs: yesterdayStart)
-        {
-            return .yesterday
-        }
-        return .previous
+        DayBoundaries(now: now, calendar: calendar).bucket(for: date)
     }
 
     /// Model identity for one contiguous run of this bucket.

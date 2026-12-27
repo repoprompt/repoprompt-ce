@@ -89,6 +89,9 @@ struct AgentStashedSessionRow: View {
     }
 
     var body: some View {
+        #if DEBUG
+            let _ = AgentSidebarRowRenderProbe.onStashedRowBody?(stashed.id)
+        #endif
         HStack(spacing: metrics.rowSpacing) {
             if showsSelectionPresentation {
                 agentSidebarSelectionButton(isSelected: isSelected, isInteractionEnabled: isInteractionEnabled, title: stashed.tab.name, action: toggleSelection)

@@ -56,7 +56,7 @@ struct AgentSidebarRenderedArchivedRow: Identifiable {
 struct AgentSidebarArchivedDateSection: Identifiable {
     let id: UUID
     let bucket: AgentSidebarDateSectionBucket
-    let rows: [AgentSidebarArchivedDateRow]
+    var rows: [AgentSidebarArchivedDateRow]
 }
 
 /// Pure, presentation-only sorter for already-threaded sidebar rows.
@@ -319,6 +319,17 @@ enum AgentSidebarRowSorter {
 }
 
 enum AgentSidebarDateSectionBuilder {
+    struct SectionRenderPlan {
+        let renderedRows: [AgentSidebarRenderedActiveRow]
+        let summaries: [AgentSidebarSectionID: AgentSidebarSectionSummary]
+        let sectionOrder: [AgentSidebarSectionID]
+        let rootTabIDsBySection: [AgentSidebarSectionID: [UUID]]
+        /// True when any collapsed section currently displays the active indicator for `currentTabID`.
+        let collapsedSectionContainsActive: Bool
+        /// Tab IDs inside collapsed sections (whose selection would flip a collapsed header's active dot).
+        let collapsedSectionTabIDs: Set<UUID>
+    }
+
     static func activeSections(
         for rows: [AgentModeViewModel.SidebarSession],
         now: Date = Date(),
@@ -329,10 +340,33 @@ enum AgentSidebarDateSectionBuilder {
             let startMS = perfRecorder.timestampMSIfEnabled()
         #endif
         let groups = activeGroups(for: rows, now: now, calendar: calendar)
+        return activeSections(
+            forGroups: groups,
+            rowCount: rows.count,
+            startMS: {
+                #if DEBUG
+                    return startMS
+                #else
+                    return nil
+                #endif
+            }(),
+            perfRecorder: perfRecorder
+        )
+    }
+
+    static func activeSections(
+        forGroups groups: [AgentSidebarActiveDateGroup],
+        rowCount: Int,
+        startMS: Double? = nil,
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    ) -> [AgentSidebarActiveDateSection] {
+        #if DEBUG
+            let effectiveStartMS = startMS ?? perfRecorder.timestampMSIfEnabled()
+        #endif
         var sections: [AgentSidebarActiveDateSection] = []
         var ordinals: [AgentSidebarDateSectionBucket: Int] = [:]
         for group in groups {
-            if sections.last?.bucket == group.bucket {
+            if !sections.isEmpty, sections[sections.count - 1].bucket == group.bucket {
                 sections[sections.count - 1].groups.append(group)
             } else {
                 let ordinal = ordinals[group.bucket, default: 0]
@@ -347,10 +381,10 @@ enum AgentSidebarDateSectionBuilder {
         #if DEBUG
             perfRecorder.durationEvent(
                 "sidebar.dateSections.active",
-                startMS: startMS,
+                startMS: effectiveStartMS,
                 fields: [
                     "groupCount": String(groups.count),
-                    "rowCount": String(rows.count),
+                    "rowCount": String(rowCount),
                     "sectionCount": String(sections.count)
                 ]
             )
@@ -363,24 +397,31 @@ enum AgentSidebarDateSectionBuilder {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> [AgentSidebarActiveDateGroup] {
+        let dayBoundaries = AgentSidebarDateSectionBucket.DayBoundaries(now: now, calendar: calendar)
         var groups: [AgentSidebarActiveDateGroup] = []
+        groups.reserveCapacity(rows.count)
         var currentRows: [AgentModeViewModel.SidebarSession] = []
 
         func bucket(for firstRow: AgentModeViewModel.SidebarSession) -> AgentSidebarDateSectionBucket {
             if firstRow.isPinned { return .pinned }
-            let capturedBucket = currentRows
-                .compactMap(\.restorationDateBucket)
-                .min { lhs, rhs in
-                    let order = AgentSidebarDateSectionBucket.allCases
-                    return (order.firstIndex(of: lhs) ?? .max) < (order.firstIndex(of: rhs) ?? .max)
+            var capturedBucket: AgentSidebarDateSectionBucket?
+            var freshestDate = firstRow.threadActivityDate ?? firstRow.lastUserMessageAt ?? firstRow.activityDate
+            for row in currentRows {
+                if let candidate = row.restorationDateBucket {
+                    if let existing = capturedBucket {
+                        if candidate.sortOrder < existing.sortOrder {
+                            capturedBucket = candidate
+                        }
+                    } else {
+                        capturedBucket = candidate
+                    }
                 }
-            return capturedBucket ?? AgentSidebarDateSectionBucket.bucket(
-                for: currentRows
-                    .map { $0.threadActivityDate ?? $0.lastUserMessageAt ?? $0.activityDate }
-                    .max() ?? firstRow.activityDate,
-                relativeTo: now,
-                calendar: calendar
-            )
+                let rowDate = row.threadActivityDate ?? row.lastUserMessageAt ?? row.activityDate
+                if rowDate > freshestDate {
+                    freshestDate = rowDate
+                }
+            }
+            return capturedBucket ?? dayBoundaries.bucket(for: freshestDate)
         }
 
         func flushCurrentRows() {
@@ -413,23 +454,16 @@ enum AgentSidebarDateSectionBuilder {
         #if DEBUG
             let startMS = perfRecorder.timestampMSIfEnabled()
         #endif
+        let dayBoundaries = AgentSidebarDateSectionBucket.DayBoundaries(now: now, calendar: calendar)
         var sections: [AgentSidebarArchivedDateSection] = []
         var ordinals: [AgentSidebarDateSectionBucket: Int] = [:]
         for stashed in tabs {
             let info = dateInfo(stashed)
             let bucketDate = info.lastEngagementAt ?? info.activityDate ?? stashed.stashedAt
-            let bucket = AgentSidebarDateSectionBucket.bucket(
-                for: bucketDate,
-                relativeTo: now,
-                calendar: calendar
-            )
+            let bucket = dayBoundaries.bucket(for: bucketDate)
             let row = AgentSidebarArchivedDateRow(stashed: stashed, dateInfo: info)
-            if let lastSection = sections.last, lastSection.bucket == bucket {
-                sections[sections.count - 1] = AgentSidebarArchivedDateSection(
-                    id: lastSection.id,
-                    bucket: lastSection.bucket,
-                    rows: lastSection.rows + [row]
-                )
+            if !sections.isEmpty, sections[sections.count - 1].bucket == bucket {
+                sections[sections.count - 1].rows.append(row)
             } else {
                 let ordinal = ordinals[bucket, default: 0]
                 ordinals[bucket] = ordinal + 1
@@ -458,6 +492,9 @@ enum AgentSidebarDateSectionBuilder {
         for sections: [AgentSidebarActiveDateSection]
     ) -> [AgentSidebarRenderedActiveRow] {
         var rendered: [AgentSidebarRenderedActiveRow] = []
+        rendered.reserveCapacity(sections.reduce(0) { total, section in
+            total + section.groups.reduce(0) { $0 + $1.rows.count }
+        })
         appendActiveRows(for: sections, to: &rendered)
         return rendered
     }
@@ -487,6 +524,7 @@ enum AgentSidebarDateSectionBuilder {
         for sections: [AgentSidebarArchivedDateSection]
     ) -> [AgentSidebarRenderedArchivedRow] {
         var rendered: [AgentSidebarRenderedArchivedRow] = []
+        rendered.reserveCapacity(sections.reduce(0) { $0 + $1.rows.count })
         var hasShownHeader = false
         for section in sections {
             for (index, row) in section.rows.enumerated() {
@@ -505,66 +543,9 @@ enum AgentSidebarDateSectionBuilder {
         return rendered
     }
 
-    /// Computes accurate section totals and row-to-section membership across a full unpaged row list,
-    /// plus the row IDs hidden inside collapsed sections (excluding each collapsed section's single
-    /// header-carrier row).
-    static func sectionPartition(
-        for rows: [AgentModeViewModel.SidebarSession],
-        sortConfig: AgentSidebarSortConfiguration = .default,
-        collapsedSections: Set<AgentSidebarSectionID> = [],
-        searchText: String = "",
-        currentTabID: UUID? = nil,
-        attentionTabIDs: Set<UUID> = [],
-        isRestoringBaseline: Bool = false,
-        now: Date = Date(),
-        calendar: Calendar = .current
-    ) -> (
-        summaries: [AgentSidebarSectionID: AgentSidebarSectionSummary],
-        hiddenRowIDs: Set<UUID>,
-        carrierRowIDs: Set<UUID>,
-        sectionOrder: [AgentSidebarSectionID]
-    ) {
-        let effectiveCollapsed = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? collapsedSections
-            : []
-        let sections = buildStructuredSections(
-            for: rows,
-            sortConfig: sortConfig,
-            isRestoringBaseline: isRestoringBaseline,
-            now: now,
-            calendar: calendar
-        )
-        var summaries: [AgentSidebarSectionID: AgentSidebarSectionSummary] = [:]
-        var hiddenRowIDs = Set<UUID>()
-        var carrierRowIDs = Set<UUID>()
-        var sectionOrder: [AgentSidebarSectionID] = []
-
-        for section in sections {
-            sectionOrder.append(section.id)
-            var summary = summaries[section.id] ?? AgentSidebarSectionSummary()
-            summary.rowCount += section.rows.count
-            for row in section.rows {
-                if currentTabID == row.tabID {
-                    summary.containsActive = true
-                }
-                summary.attentionCount += (attentionTabIDs.contains(row.tabID) ? 1 : 0)
-                    + row.hiddenThreadDescendantAttentionCount
-            }
-            summaries[section.id] = summary
-
-            if effectiveCollapsed.contains(section.id), let first = section.rows.first {
-                carrierRowIDs.insert(first.id)
-                for row in section.rows.dropFirst() {
-                    hiddenRowIDs.insert(row.id)
-                }
-            }
-        }
-        return (summaries, hiddenRowIDs, carrierRowIDs, sectionOrder)
-    }
-
-    /// Unified collapsible section builder for all active sidebar sections:
-    /// Pinned, custom groups, date buckets (`Today` / `Yesterday` / `Previous`), and flat `Sessions`.
-    static func renderedActiveRowsWithSections(
+    /// Single-pass section projection returning rendered rows, summaries, section order,
+    /// reorderable root-tab lookup, and collapsed-section sensitivity for `currentTabID` caching.
+    static func renderedSectionPlan(
         for rows: [AgentModeViewModel.SidebarSession],
         sortConfig: AgentSidebarSortConfiguration = .default,
         collapsedSections: Set<AgentSidebarSectionID> = [],
@@ -576,7 +557,7 @@ enum AgentSidebarDateSectionBuilder {
         now: Date = Date(),
         calendar: Calendar = .current,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    ) -> [AgentSidebarRenderedActiveRow] {
+    ) -> SectionRenderPlan {
         #if DEBUG
             let startMS = perfRecorder.timestampMSIfEnabled()
         #endif
@@ -592,19 +573,53 @@ enum AgentSidebarDateSectionBuilder {
         )
         var rendered: [AgentSidebarRenderedActiveRow] = []
         rendered.reserveCapacity(rows.count)
+        var summaries: [AgentSidebarSectionID: AgentSidebarSectionSummary] = [:]
+        summaries.reserveCapacity(sections.count)
+        var sectionOrder: [AgentSidebarSectionID] = []
+        sectionOrder.reserveCapacity(sections.count)
+        var rootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
+        var collapsedSectionContainsActive = false
+        var collapsedSectionTabIDs = Set<UUID>()
 
         for section in sections {
+            sectionOrder.append(section.id)
             let isCollapsed = effectiveCollapsed.contains(section.id)
-            let summary: AgentSidebarSectionSummary = if let provided = sectionSummaries?[section.id] {
-                provided
+            let summary: AgentSidebarSectionSummary
+            if let provided = sectionSummaries?[section.id] {
+                summary = provided
             } else {
-                AgentSidebarSectionSummary(
-                    rowCount: section.rows.count,
-                    containsActive: currentTabID.map { active in section.rows.contains { $0.tabID == active } } ?? false,
-                    attentionCount: section.rows.reduce(0) { count, row in
-                        count + (attentionTabIDs.contains(row.tabID) ? 1 : 0) + row.hiddenThreadDescendantAttentionCount
+                var containsActive = false
+                var attentionCount = 0
+                for row in section.rows {
+                    if currentTabID == row.tabID {
+                        containsActive = true
                     }
+                    attentionCount += (attentionTabIDs.contains(row.tabID) ? 1 : 0)
+                        + row.hiddenThreadDescendantAttentionCount
+                }
+                summary = AgentSidebarSectionSummary(
+                    rowCount: section.rows.count,
+                    containsActive: containsActive,
+                    attentionCount: attentionCount
                 )
+            }
+            summaries[section.id] = summary
+
+            if section.id == .pinned || section.id.groupName != nil {
+                var roots: [UUID] = []
+                for row in section.rows where row.depth == 0 {
+                    roots.append(row.tabID)
+                }
+                rootTabIDsBySection[section.id, default: []].append(contentsOf: roots)
+            }
+
+            if isCollapsed {
+                if summary.containsActive {
+                    collapsedSectionContainsActive = true
+                }
+                for row in section.rows {
+                    collapsedSectionTabIDs.insert(row.tabID)
+                }
             }
 
             let suppressesPin = section.id == .pinned
@@ -637,7 +652,44 @@ enum AgentSidebarDateSectionBuilder {
                 ]
             )
         #endif
-        return rendered
+        return SectionRenderPlan(
+            renderedRows: rendered,
+            summaries: summaries,
+            sectionOrder: sectionOrder,
+            rootTabIDsBySection: rootTabIDsBySection,
+            collapsedSectionContainsActive: collapsedSectionContainsActive,
+            collapsedSectionTabIDs: collapsedSectionTabIDs
+        )
+    }
+
+    /// Unified collapsible section builder for all active sidebar sections:
+    /// Pinned, custom groups, date buckets (`Today` / `Yesterday` / `Previous`), and flat `Sessions`.
+    static func renderedActiveRowsWithSections(
+        for rows: [AgentModeViewModel.SidebarSession],
+        sortConfig: AgentSidebarSortConfiguration = .default,
+        collapsedSections: Set<AgentSidebarSectionID> = [],
+        sectionSummaries: [AgentSidebarSectionID: AgentSidebarSectionSummary]? = nil,
+        searchText: String = "",
+        currentTabID: UUID? = nil,
+        attentionTabIDs: Set<UUID> = [],
+        isRestoringBaseline: Bool = false,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    ) -> [AgentSidebarRenderedActiveRow] {
+        renderedSectionPlan(
+            for: rows,
+            sortConfig: sortConfig,
+            collapsedSections: collapsedSections,
+            sectionSummaries: sectionSummaries,
+            searchText: searchText,
+            currentTabID: currentTabID,
+            attentionTabIDs: attentionTabIDs,
+            isRestoringBaseline: isRestoringBaseline,
+            now: now,
+            calendar: calendar,
+            perfRecorder: perfRecorder
+        ).renderedRows
     }
 
     /// Compatibility wrapper for callers/tests passing raw custom group names.
@@ -678,7 +730,8 @@ enum AgentSidebarDateSectionBuilder {
         var rowsByGroup: [String: [AgentModeViewModel.SidebarSession]] = [:]
         var groupOrderEntries: [(group: String, order: Int?)] = []
         var ungroupedPinned: [AgentModeViewModel.SidebarSession] = []
-        var ungroupedOrdinary: [AgentModeViewModel.SidebarSession] = []
+        var ungroupedOrdinaryGroups: [AgentSidebarActiveDateGroup] = []
+        var ungroupedOrdinaryRowCount = 0
 
         for thread in activeGroups(for: rows, now: now, calendar: calendar) {
             if let name = thread.rows.first?.searchFieldSource.sidebarGroup {
@@ -687,7 +740,8 @@ enum AgentSidebarDateSectionBuilder {
             } else if thread.bucket == .pinned {
                 ungroupedPinned.append(contentsOf: thread.rows)
             } else {
-                ungroupedOrdinary.append(contentsOf: thread.rows)
+                ungroupedOrdinaryGroups.append(thread)
+                ungroupedOrdinaryRowCount += thread.rows.count
             }
         }
 
@@ -719,11 +773,18 @@ enum AgentSidebarDateSectionBuilder {
             ))
         }
 
-        if !ungroupedOrdinary.isEmpty {
+        if !ungroupedOrdinaryGroups.isEmpty {
             if isRestoringBaseline || sortConfig.mode.usesDateBuckets {
-                let dateSections = activeSections(for: ungroupedOrdinary, now: now, calendar: calendar)
+                let dateSections = activeSections(
+                    forGroups: ungroupedOrdinaryGroups,
+                    rowCount: ungroupedOrdinaryRowCount
+                )
                 for section in dateSections {
-                    let sectionRows = section.groups.flatMap(\.rows)
+                    var sectionRows: [AgentModeViewModel.SidebarSession] = []
+                    sectionRows.reserveCapacity(section.groups.reduce(0) { $0 + $1.rows.count })
+                    for group in section.groups {
+                        sectionRows.append(contentsOf: group.rows)
+                    }
                     guard !sectionRows.isEmpty else { continue }
                     result.append(StructuredSection(
                         id: section.bucket == .pinned ? .pinned : .dateBucket(section.bucket),
@@ -732,10 +793,15 @@ enum AgentSidebarDateSectionBuilder {
                     ))
                 }
             } else {
+                var flatOrdinary: [AgentModeViewModel.SidebarSession] = []
+                flatOrdinary.reserveCapacity(ungroupedOrdinaryRowCount)
+                for group in ungroupedOrdinaryGroups {
+                    flatOrdinary.append(contentsOf: group.rows)
+                }
                 result.append(StructuredSection(
                     id: .allSessions,
                     title: "Sessions",
-                    rows: ungroupedOrdinary
+                    rows: flatOrdinary
                 ))
             }
         }
@@ -746,45 +812,10 @@ enum AgentSidebarDateSectionBuilder {
 
 /// Pure sidebar projection helpers factored out of `AgentModeViewModel` to keep the VM type family lean.
 enum AgentSidebarProjectionSupport {
-    struct ExpandedPagingPlan {
-        let sortedSessions: [AgentModeViewModel.SidebarSession]
-        let expandableSessions: [AgentModeViewModel.SidebarSession]
-        let summaries: [AgentSidebarSectionID: AgentSidebarSectionSummary]
-        let carrierRowIDs: Set<UUID>
-        let sectionOrder: [AgentSidebarSectionID]
-    }
-
-    static func prepareExpandedPlan(
-        from filtered: [AgentModeViewModel.SidebarSession],
-        sortConfig: AgentSidebarSortConfiguration,
-        collapsedSections: Set<AgentSidebarSectionID>,
-        searchText: String,
-        currentTabID: UUID?,
-        attentionRunStateByTabID: [UUID: AgentSessionRunState],
-        now: Date,
-        isRestoringBaseline: Bool
-    ) -> ExpandedPagingPlan {
-        let sorted = filtered
-        let partition = AgentSidebarDateSectionBuilder.sectionPartition(
-            for: sorted,
-            sortConfig: sortConfig,
-            collapsedSections: collapsedSections,
-            searchText: searchText,
-            currentTabID: currentTabID,
-            attentionTabIDs: Set(attentionRunStateByTabID.keys),
-            isRestoringBaseline: isRestoringBaseline,
-            now: now
-        )
-        let expandable = partition.hiddenRowIDs.isEmpty
-            ? sorted
-            : sorted.filter { !partition.hiddenRowIDs.contains($0.id) }
-        return ExpandedPagingPlan(
-            sortedSessions: sorted,
-            expandableSessions: expandable,
-            summaries: partition.summaries,
-            carrierRowIDs: partition.carrierRowIDs,
-            sectionOrder: partition.sectionOrder
-        )
+    struct ThreadCollapseResult {
+        let sessions: [AgentModeViewModel.SidebarSession]
+        let currentTabIDForcedOpenCollapsedBranch: Bool
+        let collapsedHiddenTabIDs: Set<UUID>
     }
 
     static func sortArchivedTabs(
@@ -899,7 +930,7 @@ enum AgentSidebarProjectionSupport {
         return rows[rootIndices[nextRootOrdinal]].tabID
     }
 
-    static func applyThreadCollapse(
+    static func applyThreadCollapseWithMetadata(
         _ rows: [AgentModeViewModel.SidebarSession],
         sidebarTab: AgentSidebarTab,
         collapsedThreadKeys: Set<AgentSidebarThreadKey>,
@@ -908,7 +939,7 @@ enum AgentSidebarProjectionSupport {
         searchText: String,
         diagnosticSource: String,
         perfRecorder: any AgentModePerfRecording
-    ) -> [AgentModeViewModel.SidebarSession] {
+    ) -> ThreadCollapseResult {
         #if DEBUG
             let startMS = perfRecorder.timestampMSIfEnabled()
         #endif
@@ -930,7 +961,11 @@ enum AgentSidebarProjectionSupport {
                     ]
                 )
             #endif
-            return []
+            return ThreadCollapseResult(
+                sessions: [],
+                currentTabIDForcedOpenCollapsedBranch: false,
+                collapsedHiddenTabIDs: []
+            )
         }
 
         func threadKey(for row: AgentModeViewModel.SidebarSession) -> AgentSidebarThreadKey {
@@ -980,6 +1015,8 @@ enum AgentSidebarProjectionSupport {
         var hiddenByCollapsedAncestor = Array(repeating: false, count: rows.count)
         var displayedRows: [AgentModeViewModel.SidebarSession] = []
         var hiddenDescendantTotal = 0
+        var currentTabIDForcedOpenCollapsedBranch = false
+        var collapsedHiddenTabIDs = Set<UUID>()
         displayedRows.reserveCapacity(rows.count)
 
         for index in rows.indices {
@@ -987,10 +1024,13 @@ enum AgentSidebarProjectionSupport {
             let key = threadKey(for: rows[index])
             let rowIsActive = currentTabID.map { rows[index].tabID == $0 } ?? false
             let descendantContainsActiveTab = subtreeContainsActiveTab[index] && !rowIsActive
-            let shouldCollapse = hasChildren[index]
+            let wouldCollapse = hasChildren[index]
                 && !isSearching
                 && collapsedThreadKeys.contains(key)
-                && !descendantContainsActiveTab
+            if wouldCollapse, descendantContainsActiveTab {
+                currentTabIDForcedOpenCollapsedBranch = true
+            }
+            let shouldCollapse = wouldCollapse && !descendantContainsActiveTab
             let hiddenDescendantCount = shouldCollapse ? max(0, subtreeSizes[index] - 1) : 0
             hiddenDescendantTotal += hiddenDescendantCount
             let selfAttention = attentionByTabID[rows[index].tabID] != nil ? 1 : 0
@@ -1013,6 +1053,7 @@ enum AgentSidebarProjectionSupport {
             let endIndex = min(rows.count, firstDescendantIndex + hiddenDescendantCount)
             for descendantIndex in firstDescendantIndex ..< endIndex {
                 hiddenByCollapsedAncestor[descendantIndex] = true
+                collapsedHiddenTabIDs.insert(rows[descendantIndex].tabID)
             }
         }
         #if DEBUG
@@ -1030,6 +1071,32 @@ enum AgentSidebarProjectionSupport {
                 ]
             )
         #endif
-        return displayedRows
+        return ThreadCollapseResult(
+            sessions: displayedRows,
+            currentTabIDForcedOpenCollapsedBranch: currentTabIDForcedOpenCollapsedBranch,
+            collapsedHiddenTabIDs: collapsedHiddenTabIDs
+        )
+    }
+
+    static func applyThreadCollapse(
+        _ rows: [AgentModeViewModel.SidebarSession],
+        sidebarTab: AgentSidebarTab,
+        collapsedThreadKeys: Set<AgentSidebarThreadKey>,
+        attentionByTabID: [UUID: AgentSessionRunState],
+        currentTabID: UUID?,
+        searchText: String,
+        diagnosticSource: String,
+        perfRecorder: any AgentModePerfRecording
+    ) -> [AgentModeViewModel.SidebarSession] {
+        applyThreadCollapseWithMetadata(
+            rows,
+            sidebarTab: sidebarTab,
+            collapsedThreadKeys: collapsedThreadKeys,
+            attentionByTabID: attentionByTabID,
+            currentTabID: currentTabID,
+            searchText: searchText,
+            diagnosticSource: diagnosticSource,
+            perfRecorder: perfRecorder
+        ).sessions
     }
 }

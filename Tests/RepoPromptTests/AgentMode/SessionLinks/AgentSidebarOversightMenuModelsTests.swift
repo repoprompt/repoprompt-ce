@@ -2740,7 +2740,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             currentTabID: tabs[0].id, sidebarSnapshot: vm.ui.sessionSidebar.snapshot,
             archivedSessionsExpanded: false, showComposeTabsWithoutAgentSessions: true
         )
-        XCTAssertEqual(projection.pagedSessions.map(\.tabID), [tabs[0].id], "Real search must isolate the intended row, not a sibling")
+        XCTAssertEqual(projection.filteredSessions.map(\.tabID), [tabs[0].id], "Real search must isolate the intended row, not a sibling")
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         addTeardownBlock {

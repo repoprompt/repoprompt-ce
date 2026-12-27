@@ -30,6 +30,10 @@ struct AgentSidebarOverseerPresentation {
     let renderedRows: [AgentSidebarRenderedActiveRow]
     /// Visible sessions in first-occurrence order: selection, shortcuts and navigation.
     let orderedUniqueSessions: [AgentModeViewModel.SidebarSession]
+    /// Whether `currentTabID` forced a collapsed overseer group open or flipped a collapsed section's active dot.
+    let currentTabIDAffectsCollapsedPresentation: Bool
+    /// Tab IDs hidden in collapsed overseer groups or inside collapsed overseer sections.
+    let collapsedSensitiveTabIDs: Set<UUID>
 }
 
 @MainActor
@@ -117,6 +121,8 @@ enum AgentSidebarOverseerSectionBuilder {
 
         let effectiveCollapsedSections = matchesSearch == nil ? collapsedSections : []
         var rendered: [AgentSidebarRenderedActiveRow] = []
+        var currentTabIDAffectsCollapsedPresentation = false
+        var collapsedSensitiveTabIDs = Set<UUID>()
 
         var overseerEntries: [(session: AgentModeViewModel.SidebarSession, id: AgentSidebarActiveOccurrenceID)] = []
         for root in orderedRoots {
@@ -138,8 +144,11 @@ enum AgentSidebarOverseerSectionBuilder {
             }
             let key = AgentSidebarThreadKey.overseerGroup(root.tabID)
             let containsCurrent = currentTabID.map { current in children.contains { $0.tabID == current } } ?? false
-            let isCollapsed = !children.isEmpty && matchesSearch == nil
-                && collapsedKeys.contains(key) && !containsCurrent
+            let wouldCollapse = !children.isEmpty && matchesSearch == nil && collapsedKeys.contains(key)
+            if wouldCollapse, containsCurrent {
+                currentTabIDAffectsCollapsedPresentation = true
+            }
+            let isCollapsed = wouldCollapse && !containsCurrent
             overseerEntries.append((
                 root.withThreadPresentation(
                     depth: 0,
@@ -152,7 +161,12 @@ enum AgentSidebarOverseerSectionBuilder {
                 ),
                 .overseerRoot(root.tabID)
             ))
-            guard !isCollapsed else { continue }
+            guard !isCollapsed else {
+                for child in children {
+                    collapsedSensitiveTabIDs.insert(child.tabID)
+                }
+                continue
+            }
             for child in children {
                 overseerEntries.append((
                     child.withThreadPresentation(
@@ -172,6 +186,12 @@ enum AgentSidebarOverseerSectionBuilder {
         if !overseerEntries.isEmpty {
             let isSectionCollapsed = effectiveCollapsedSections.contains(.overseers)
             let containsActive = currentTabID.map { active in overseerEntries.contains { $0.session.tabID == active } } ?? false
+            if isSectionCollapsed {
+                if containsActive { currentTabIDAffectsCollapsedPresentation = true }
+                for entry in overseerEntries {
+                    collapsedSensitiveTabIDs.insert(entry.session.tabID)
+                }
+            }
             let attentionCount = overseerEntries.reduce(0) { count, entry in
                 count + (attentionTabIDs.contains(entry.session.tabID) ? 1 : 0)
                     + entry.session.hiddenThreadDescendantAttentionCount
@@ -209,6 +229,12 @@ enum AgentSidebarOverseerSectionBuilder {
         if !elsewhere.isEmpty {
             let isSectionCollapsed = effectiveCollapsedSections.contains(.overseenElsewhere)
             let containsActive = currentTabID.map { active in elsewhere.contains { $0.tabID == active } } ?? false
+            if isSectionCollapsed {
+                if containsActive { currentTabIDAffectsCollapsedPresentation = true }
+                for row in elsewhere {
+                    collapsedSensitiveTabIDs.insert(row.tabID)
+                }
+            }
             let attentionCount = elsewhere.count(where: { attentionTabIDs.contains($0.tabID) })
             for (index, row) in elsewhere.enumerated() {
                 if isSectionCollapsed, index > 0 { break }
@@ -240,6 +266,11 @@ enum AgentSidebarOverseerSectionBuilder {
 
         var seen = Set<UUID>()
         let unique = rendered.filter { !$0.hidesRow }.map(\.session).filter { seen.insert($0.tabID).inserted }
-        return AgentSidebarOverseerPresentation(renderedRows: rendered, orderedUniqueSessions: unique)
+        return AgentSidebarOverseerPresentation(
+            renderedRows: rendered,
+            orderedUniqueSessions: unique,
+            currentTabIDAffectsCollapsedPresentation: currentTabIDAffectsCollapsedPresentation,
+            collapsedSensitiveTabIDs: collapsedSensitiveTabIDs
+        )
     }
 }

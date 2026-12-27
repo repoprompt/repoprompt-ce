@@ -68,8 +68,6 @@ struct AgentSessionSidebarSnapshot: Equatable {
     var searchText: String
     var sidebarTab: AgentSidebarTab = .all
     var sortConfig: AgentSidebarSortConfiguration = .default
-    var visibleSessionCount: Int
-    var archivedVisibleSessionCount: Int
     var collapsedThreadKeys: Set<AgentSidebarThreadKey> = []
     /// Collapsed sidebar sections (Pinned, custom groups, date buckets, overseer sections).
     /// Presentation-only, like thread collapse; the list projection reads it so selection order
@@ -108,9 +106,7 @@ final class AgentSessionSidebarUIStore {
         @ObservationIgnored private let snapshotUpdatesForTesting = PassthroughSubject<AgentSessionSidebarSnapshot, Never>()
     #endif
     private(set) var snapshot = AgentSessionSidebarSnapshot(
-        searchText: "",
-        visibleSessionCount: AgentModeViewModel.sessionSidebarPageSize,
-        archivedVisibleSessionCount: AgentModeViewModel.sessionSidebarArchivedPageSize
+        searchText: ""
     ) {
         didSet {
             #if DEBUG
@@ -133,11 +129,9 @@ final class AgentSessionSidebarUIStore {
         }
     #endif
 
-    func update(searchText: String, visibleSessionCount: Int, archivedVisibleSessionCount: Int) {
+    func update(searchText: String) {
         var next = snapshot
         next.searchText = searchText
-        next.visibleSessionCount = visibleSessionCount
-        next.archivedVisibleSessionCount = archivedVisibleSessionCount
         _ = publish(
             next,
             eventName: "sessionSidebar",
@@ -619,7 +613,6 @@ final class AgentSessionSidebarUIStore {
                 published: true,
                 details: [
                     "revision": String(snapshot.revision),
-                    "visibleSessionCount": String(snapshot.visibleSessionCount),
                     "collapsedThreadCount": String(snapshot.collapsedThreadKeys.count),
                     "attentionCount": String(snapshot.attentionRunStateByTabID.count)
                 ]
