@@ -98,15 +98,8 @@ extension CodexAgentModeCoordinator {
         sealAssistantBoundary(session)
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
         let canonicalToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
-        var cachedArgsJSON: String?
-        var didEncodeArgsJSON = false
-        func resolvedArgsJSON() -> String? {
-            if !didEncodeArgsJSON {
-                cachedArgsJSON = Self.encodeArgsToJSON(args)
-                didEncodeArgsJSON = true
-            }
-            return cachedArgsJSON
-        }
+        // Without an invocation ID even a name-only match can have different arguments.
+        let fallbackArgsJSON = invocationID == nil ? Self.encodeArgsToJSON(args) : nil
         var correlationPath = "none"
         var inspectedItemCount = 0
         let matchingIndex: Int? = {
@@ -129,7 +122,7 @@ extension CodexAgentModeCoordinator {
             }
             let fallbackSignature = AgentTabSession.canonicalToolInvocationSignature(
                 toolName: canonicalToolName,
-                argsJSON: resolvedArgsJSON()
+                argsJSON: fallbackArgsJSON
             )
             let signatureCandidates = session.indexedToolItemIndices(signature: fallbackSignature)
             inspectedItemCount += signatureCandidates.count
@@ -182,13 +175,15 @@ extension CodexAgentModeCoordinator {
                 return
             }
         }
-        let finalArgsJSON: String? = if let index = matchingIndex,
-                                        let existingArgs = session.items[index].toolArgsJSON,
-                                        Self.normalizedExternalToolName(toolName) != "write_stdin"
+        let finalArgsJSON: String? = if invocationID == nil {
+            fallbackArgsJSON
+        } else if let index = matchingIndex,
+                  let existingArgs = session.items[index].toolArgsJSON,
+                  Self.normalizedExternalToolName(toolName) != "write_stdin"
         {
             existingArgs
         } else {
-            resolvedArgsJSON()
+            Self.encodeArgsToJSON(args)
         }
         applyCodexToolResult(
             matchedIndex: matchingIndex, updateInvocationID: false, toolName: toolName,

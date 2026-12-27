@@ -21,6 +21,25 @@ import XCTest
             )
         }
 
+        func testNameOnlyToolResultUsesCompletionArguments() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let tool = "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file"
+            coordinator.testSimulateRepoPromptToolCall(
+                invocationID: nil, toolName: tool, args: ["path": .string("first.swift")], session: session
+            )
+            coordinator.testSimulateRepoPromptToolResult(
+                invocationID: nil, toolName: tool, args: ["path": .string("second.swift")],
+                resultJSON: "done", isError: false, session: session
+            )
+
+            XCTAssertEqual(session.items.count, 1)
+            let item = try XCTUnwrap(session.items.first)
+            XCTAssertEqual(item.toolResultJSON, "done")
+            let arguments = try XCTUnwrap(item.toolArgsJSON)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(arguments.utf8)), ["path": "second.swift"])
+        }
+
         func testSplitWordFlushAndSameSizeRowReplacements() {
             let coordinator = makeCoordinator()
             let session = AgentTabSession(tabID: UUID())
