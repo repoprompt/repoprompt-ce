@@ -144,6 +144,14 @@ package final class AgentSessionObservationRuntime {
         }
         session.onBindingTransitionSettled = { [self] session in
             scheduleOversightPresentation(for: session)
+            // Hydration clears pending mutations. Resume an interrupted local draft or a
+            // failed transition only when those source rows are still owned here.
+            if session.pendingDerivedTranscriptRefreshReason == .liveMutation,
+               session.derivedTranscriptRefreshTask == nil,
+               canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false)
+            {
+                scheduleDerivedTranscriptRefresh(for: session, reason: .liveMutation)
+            }
         }
         session.onRunStateChanged = { [self] session in
             guard let scope else { return }
@@ -184,9 +192,18 @@ package final class AgentSessionObservationRuntime {
     /// publication revision. Use the originating writer, not new-command admission: retirement
     /// must still finish an accepted turn. Optional presentation cleanup cannot replace that writer.
     package func prepareTerminalPublication(for session: AgentTabSession) {
-        guard let scope, let sessionID = session.activeAgentSessionID,
-              case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
-              writer.scope === scope, writer.session === session else { return }
+        guard let scope, let sessionID = session.activeAgentSessionID else { return }
+        let resolution = scope.resolveWriter(sessionID: sessionID)
+        guard case let .unique(writer) = resolution, writer.scope === scope, writer.session === session else {
+            // A queued worker must not publish the terminal state after a competing
+            // writer invalidates our claim. Leave the source mutation pending.
+            if case .conflicting = resolution, let membership = session.derivedTranscriptRefreshMembership,
+               scope.holds(membership, for: session)
+            {
+                session.derivedTranscriptRefreshTask?.cancel()
+            }
+            return
+        }
         if session.runState == .failed || session.runState == .cancelled
             || (session.selectedAgent.acpProviderID != nil && session.acpController == nil)
         {
@@ -277,6 +294,16 @@ package final class AgentSessionObservationRuntime {
             session.transcriptPerformanceSnapshot.refreshRequestCount += 1
         #endif
 
+        if session.bindingTransitionInProgress {
+            EditFlowPerf.end(
+                EditFlowPerf.Stage.Transcript.scheduleRefresh,
+                scheduleSignpost,
+                EditFlowPerf.Dimensions(status: reason.rawValue, outcome: "binding-transition")
+            )
+            session.pendingDerivedTranscriptRefreshReason = reason
+            return
+        }
+
         if session.terminalCommitInProgress, case .metadataRange? = mutation {
             EditFlowPerf.end(
                 EditFlowPerf.Stage.Transcript.scheduleRefresh,
@@ -311,7 +338,10 @@ package final class AgentSessionObservationRuntime {
             && session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild == true
             && owner.persistence.presentation?.isActivelyPresenting(session) == false
         let promotesQueuedRefresh = session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay && !delaysForBackground
-        if session.derivedTranscriptRefreshTask != nil, !promotesQueuedRefresh {
+        if !promotesQueuedRefresh, session.derivedTranscriptRefreshTask?.isCancelled == false,
+           let scheduledOwner = session.derivedTranscriptRefreshMembership,
+           owner.holds(scheduledOwner, for: session)
+        {
             EditFlowPerf.end(
                 EditFlowPerf.Stage.Transcript.scheduleRefresh,
                 scheduleSignpost,
@@ -333,8 +363,21 @@ package final class AgentSessionObservationRuntime {
         session.derivedTranscriptRefreshGeneration &+= 1
         let scheduledGeneration = session.derivedTranscriptRefreshGeneration
         session.derivedTranscriptRefreshTask?.cancel()
+        guard let membership = owner.membership(of: session) else {
+            session.derivedTranscriptRefreshTask = nil
+            return
+        }
+        let transition = session.bindingTransitionGeneration
+        session.derivedTranscriptRefreshMembership = membership.identity
         session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = delaysForBackground
         session.derivedTranscriptRefreshTask = Task { [self, owner, session] in
+            let isCurrent = {
+                !Task.isCancelled && membership.isCurrent
+                    && !session.bindingTransitionInProgress
+                    && session.bindingTransitionGeneration == transition
+                    && session.derivedTranscriptRefreshGeneration == scheduledGeneration
+            }
+
             defer {
                 if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
                     session.derivedTranscriptRefreshTask = nil
@@ -343,13 +386,23 @@ package final class AgentSessionObservationRuntime {
             if delaysForBackground {
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
-            guard !Task.isCancelled else { return }
-            guard owner.sessions[session.tabID] === session, !owner.hasReleasedWriterClaims else { return }
-            guard session.derivedTranscriptRefreshGeneration == scheduledGeneration else { return }
-            let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
-            session.pendingDerivedTranscriptRefreshReason = nil
+            // Coalesce one overlap off-main. If the stream outpaces both builds,
+            // commit one fresh snapshot atomically rather than starve the visible turn.
+            for _ in 0 ..< 2 {
+                guard isCurrent(), let scheduledReason = session.pendingDerivedTranscriptRefreshReason else { return }
+                let applied = await AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptStateOffMain(
+                    for: session,
+                    reason: scheduledReason,
+                    isCurrent: isCurrent
+                )
+                if applied {
+                    owner.presentation.derivedTranscriptChanged(session)
+                    return
+                }
+            }
+            guard isCurrent(), let reason = session.pendingDerivedTranscriptRefreshReason else { return }
             session.derivedTranscriptRefreshTask = nil
-            refreshDerivedTranscriptState(for: session, reason: scheduledReason)
+            refreshDerivedTranscriptState(for: session, reason: reason)
         }
     }
 }

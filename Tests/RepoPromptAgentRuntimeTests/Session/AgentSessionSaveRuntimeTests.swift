@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -189,6 +190,128 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertEqual(session.transcript.turns.last?.conclusionActivityID, completion.id)
         XCTAssertNil(session.derivedTranscriptRefreshTask)
     }
+
+    #if DEBUG
+        func testScheduledLiveDerivedTranscriptRefreshComputesOffMainActorAndConvergesMidFlightMutations() async throws {
+            try await verifyLiveRefresh(overlaps: 1)
+        }
+
+        func testContinuousInputPublishesLatestTranscriptWithoutWaitingForQuiet() async throws {
+            try await verifyLiveRefresh(overlaps: 2)
+        }
+
+        private func verifyLiveRefresh(overlaps: Int) async throws {
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+            let scope = store.makeScope()
+            let session = scope.makeSession(tabID: UUID())
+            scope.replaceSessions([session.tabID: session])
+
+            let recordedIsMainThread = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+            let finalReply = AgentChatItem.assistant("Mid-flight converged answer", sequenceIndex: overlaps)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { isMainThread in
+                let hit = recordedIsMainThread.withLock { threads in
+                    threads.append(isMainThread)
+                    return threads.count
+                }
+                guard hit <= overlaps else { return }
+                // Inject a newer row after capture, before the worker can publish.
+                await MainActor.run {
+                    session.appendItem(hit == overlaps ? finalReply : .assistant("Partial", sequenceIndex: hit))
+                }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            session.appendItem(.user("Explain architecture", sequenceIndex: 0))
+            let refreshTask = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+            await refreshTask.value
+
+            XCTAssertEqual(recordedIsMainThread.withLock { $0 }, [false, false])
+            XCTAssertNil(session.derivedTranscriptRefreshTask)
+            XCTAssertNil(session.pendingDerivedTranscriptRefreshReason)
+            XCTAssertEqual(session.transcript.turns.last?.conclusionActivityID, finalReply.id)
+            let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)
+            XCTAssertEqual(
+                session.derivedTranscriptSyncState,
+                AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: protection)
+            )
+        }
+
+        func testReinstalledSessionDoesNotCoalesceIntoRetiredRefresh() async throws {
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+            let scope = store.makeScope()
+            let session = scope.makeSession(tabID: UUID())
+            scope.replaceSessions([session.tabID: session])
+            let reply = AgentChatItem.assistant("New membership", sequenceIndex: 1)
+            let builds = OSAllocatedUnfairLock<Int>(initialState: 0)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                let first = builds.withLock { count in
+                    count += 1
+                    return count == 1
+                }
+                guard first else { return }
+                await MainActor.run {
+                    scope.replaceSessions([:])
+                    scope.replaceSessions([session.tabID: session])
+                    session.appendItem(reply)
+                }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            session.appendItem(.user("Start", sequenceIndex: 0))
+            let old = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+            await old.value
+            await session.derivedTranscriptRefreshTask?.value
+            XCTAssertTrue(old.isCancelled)
+            XCTAssertEqual(builds.withLock { $0 }, 2)
+            XCTAssertEqual(session.transcript.turns.last?.conclusionActivityID, reply.id)
+            XCTAssertNil(session.derivedTranscriptRefreshMembership)
+            XCTAssertNil(session.pendingDerivedTranscriptRefreshReason)
+        }
+
+        func testInFlightRefreshCannotCompactOrPublishDuringBindingTransition() async throws {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let session = f.session
+            f.scope.observation.install(on: session)
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            let previous = session.transcript
+            let builds = OSAllocatedUnfairLock<Int>(initialState: 0)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                let first = builds.withLock { count in
+                    count += 1
+                    return count == 1
+                }
+                if first {
+                    await MainActor.run { _ = session.beginPersistentBindingTransition() }
+                }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            let result = AgentChatItem.toolResult(
+                name: "read_file", invocationID: UUID(), resultJSON: #"{"content":"old binding"}"#,
+                isError: false, sequenceIndex: session.nextSequenceIndex
+            )
+            session.appendItem(result)
+            let revision = session.sourceItemsRevision
+            let refresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+            await refresh.value
+
+            XCTAssertTrue(session.bindingTransitionInProgress)
+            XCTAssertEqual(builds.withLock { $0 }, 1)
+            XCTAssertEqual(session.sourceItemsRevision, revision)
+            XCTAssertEqual(session.items.last?.toolResultJSON, result.toolResultJSON)
+            XCTAssertEqual(session.transcript, previous)
+            XCTAssertNil(session.derivedTranscriptRefreshTask)
+
+            // A route that did not replace the payload must still display the interrupted work.
+            session.finishPersistentBindingTransition(generation: session.bindingTransitionGeneration)
+            let resumed = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+            await resumed.value
+            XCTAssertEqual(builds.withLock { $0 }, 2)
+            XCTAssertNotEqual(session.transcript, previous)
+            XCTAssertNil(session.pendingDerivedTranscriptRefreshReason)
+        }
+    #endif
 
     func testSaveQueueCoalescesAndDrainsIndependentlyOfPresentation() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })

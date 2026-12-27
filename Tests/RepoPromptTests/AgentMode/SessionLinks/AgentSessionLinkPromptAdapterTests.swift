@@ -4135,6 +4135,13 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         let after = try XCTUnwrap(target.viewModel.agentSessionLinkLocalInputSnapshot(for: targetEndpoint, includeRecords: true))
         let record = try XCTUnwrap(after.records.first { $0.itemID == row.id })
         XCTAssertEqual(record.ordinal, 1)
+        // The source and the retained-input index settle synchronously. The canonical
+        // transcript follows on its scheduled worker, which may still be compacting history.
+        await target.session.derivedTranscriptRefreshTask?.value
+        let projected = try XCTUnwrap(target.viewModel.agentSessionLinkLocalInputSnapshot(for: targetEndpoint, includeRecords: true))
+        XCTAssertEqual(projected.epoch, after.epoch)
+        XCTAssertEqual(projected.producedThrough, after.producedThrough)
+        XCTAssertEqual(projected.records.first { $0.itemID == row.id }?.contentVersion, record.contentVersion)
         let workingAfter = Set(target.session.items.map(\.id))
         let pruned = workingBefore.subtracting(workingAfter)
         XCTAssertFalse(pruned.isEmpty, "validated composer refresh must actually prune old mutable rows")

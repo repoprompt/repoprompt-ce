@@ -540,6 +540,63 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertEqual(f.session.runState, .running)
     }
 
+    func testStreamResultDoesNotOverwritePriorAttemptOrParallelInvocation() async throws {
+        let f = Fixture()
+        let runID = try XCTUnwrap(f.session.runID)
+        let reused = UUID()
+        let sibling = UUID()
+        let old = AgentChatItem.toolResult(
+            name: "fixture_tool", invocationID: reused, resultJSON: "earlier", sequenceIndex: f.session.nextSequenceIndex
+        )
+        f.session.appendItem(old)
+        let owner = f.session.beginRunAttempt(source: "tool successor")
+        let pending = AgentChatItem.toolCall(
+            name: "fixture_tool", invocationID: sibling, argsJSON: "{}", sequenceIndex: f.session.nextSequenceIndex
+        )
+        f.session.appendItem(pending)
+
+        func complete(_ id: UUID, _ output: String) async {
+            await f.scope.stream.handleStreamResult(
+                .init(type: "tool_result", text: nil, toolName: "fixture_tool", toolInvocationID: id, toolResultJSON: output, toolArgsJSON: "{}"),
+                session: f.session, runID: runID, runAttemptID: owner.attemptID
+            )
+        }
+
+        await complete(reused, "new result")
+        XCTAssertEqual(f.session.items.map(\.kind), [.toolResult, .toolCall, .toolResult])
+        XCTAssertEqual(f.session.items.map(\.toolInvocationID), [reused, sibling, reused])
+        XCTAssertEqual(f.session.items.first?.toolResultJSON, "earlier")
+        XCTAssertEqual(f.session.items.last?.toolArgsJSON, "{}")
+
+        await complete(UUID(), "result without a start")
+        XCTAssertEqual(f.session.items.first(where: { $0.id == pending.id })?.kind, .toolCall)
+        await complete(sibling, "sibling result")
+        XCTAssertEqual(f.session.items.map(\.toolResultJSON), ["earlier", "sibling result", "new result", "result without a start"])
+    }
+
+    func testStreamResultCanSupplyMissingIDOrOmitTheCallIDInTheCurrentAttempt() async throws {
+        let f = Fixture()
+        let owner = try XCTUnwrap(f.session.activeRunOwnership)
+        let runID = try XCTUnwrap(f.session.runID)
+        let hooks = f.scope.stream.makeRunHooks()
+        let first = UUID()
+        let second = UUID()
+        let pairs: [(UUID?, UUID?)] = [(nil, first), (second, nil)]
+        for (start, end) in pairs {
+            await hooks.handleHeadlessStreamResult(
+                .init(type: "tool_call", text: nil, toolName: "fixture_tool", toolInvocationID: start, toolArgsJSON: "{}"),
+                f.session, runID, owner.attemptID
+            )
+            await hooks.handleHeadlessStreamResult(
+                .init(type: "tool_result", text: nil, toolName: "fixture_tool", toolInvocationID: end, toolResultJSON: "finished"),
+                f.session, runID, owner.attemptID
+            )
+        }
+        XCTAssertEqual(f.session.items.map(\.toolInvocationID), [first, second])
+        XCTAssertEqual(f.session.items.map(\.toolResultJSON), ["finished", "finished"])
+        XCTAssertEqual(f.session.items.map(\.toolArgsJSON), ["{}", "{}"])
+    }
+
     func testFinalOnlyResponseSkipsSystemRowsWithinItsAttemptButNeverReplacesAPreviousReply() async throws {
         let f = Fixture()
         let runID = try XCTUnwrap(f.session.runID)

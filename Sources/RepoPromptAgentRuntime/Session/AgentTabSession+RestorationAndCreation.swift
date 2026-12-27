@@ -50,6 +50,7 @@ package extension AgentTabSession {
 
     @discardableResult
     func beginPersistentBindingTransition() -> UInt64 {
+        suspendDerivedTranscriptRefresh()
         oversight.clearWakeSuppression()
         invalidateLocalInputStructure()
         oversight.overseerActivation = nil
@@ -70,7 +71,14 @@ package extension AgentTabSession {
 
     func installPersistentSessionBinding(_ binding: AgentPersistentSessionBindingIdentity?) {
         precondition(binding == nil || binding?.tabID == tabID)
+        let installingDirectly = !bindingTransitionInProgress
+        // Even a same-value install rotates the scope's membership incarnation.
+        suspendDerivedTranscriptRefresh()
         if persistentSessionBindingIdentity != binding {
+            if persistentSessionBindingIdentity != nil {
+                pendingSourceItemsMutationSummary = nil
+                pendingDerivedTranscriptRefreshReason = nil
+            }
             withdrawDirectSends()
             invalidateLocalInputStructure()
             oversight.overseerActivation = nil
@@ -97,6 +105,16 @@ package extension AgentTabSession {
         persistentSessionBindingDidChange?(discardedRecovery)
         bindingTransitionInProgress = false
         restorationReadiness = currentRestorationBindingToken.map { .pending($0) } ?? .unbound
+        if installingDirectly, pendingDerivedTranscriptRefreshReason != nil, derivedTranscriptRefreshTask == nil {
+            onBindingTransitionSettled?(self)
+        }
+    }
+
+    private func suspendDerivedTranscriptRefresh() {
+        guard let task = derivedTranscriptRefreshTask else { return }
+        derivedTranscriptRefreshGeneration &+= 1
+        task.cancel()
+        derivedTranscriptRefreshTask = nil
     }
 
     var currentRestorationBindingToken: AgentSessionRestorationBindingToken? {

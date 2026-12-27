@@ -284,6 +284,16 @@ final class AgentSessionStreamRuntime {
               let owner = session.activeRunOwnership,
               session.isCurrentRunAttemptForCurrentBinding(owner) else { return }
         var shouldUpdateBindings = false
+        @MainActor func outputStartKey() -> Int {
+            let attemptStart = session.activeRunAttemptStartSequenceIndex.flatMap {
+                $0.attemptID == owner.attemptID ? $0.startSequenceIndex : nil
+            } ?? session.nextSequenceIndex
+            let providerStart = session.claudeProviderOutputBoundary.flatMap {
+                $0.attemptID == owner.attemptID ? $0.startSequenceIndex : nil
+            }
+            return max(attemptStart, providerStart ?? attemptStart)
+        }
+
         @MainActor func consumedProviderToolEvent(_ toolName: String) -> Bool {
             flushPendingAssistantDelta(session)
             endActiveAssistantSegment(session)
@@ -315,21 +325,17 @@ final class AgentSessionStreamRuntime {
             // very last item if system events (e.g. rate-limit telemetry) were
             // interleaved, which can prematurely finalize the streaming segment.
             // Walk past system items but stop at tool calls, user messages, etc.
-            let attemptStartKey = session.activeRunAttemptStartSequenceIndex.flatMap {
-                $0.attemptID == owner.attemptID ? $0.startSequenceIndex : nil
-            } ?? session.nextSequenceIndex
-            let providerStartKey = session.claudeProviderOutputBoundary.flatMap { $0.attemptID == owner.attemptID ? $0.startSequenceIndex : nil }
-            let outputStartKey = max(attemptStartKey, providerStartKey ?? attemptStartKey)
+            let outputStart = outputStartKey()
             let tailAssistantIndex: Int? = {
                 if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session),
-                   session.items[streamingAssistantIndex].sequenceIndex >= outputStartKey
+                   session.items[streamingAssistantIndex].sequenceIndex >= outputStart
                 {
                     return streamingAssistantIndex
                 }
                 for i in session.items.indices.reversed() {
                     switch session.items[i].kind {
                     case .assistant:
-                        return session.items[i].sequenceIndex >= outputStartKey ? i : nil
+                        return session.items[i].sequenceIndex >= outputStart ? i : nil
                     case .system:
                         continue
                     default:
@@ -406,11 +412,12 @@ final class AgentSessionStreamRuntime {
             usage.addToolOutputTokens(outputJSON, for: session)
             guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
             let invocationID = result.toolInvocationID
-            if let invocationID,
-               let index = session.items.lastIndex(where: { $0.toolInvocationID == invocationID })
-            {
+            if let index = toolResultIndex(
+                in: session, name: toolName, invocationID: invocationID, outputStart: outputStartKey()
+            ) {
                 var updated = session.items[index]
                 updated.kind = .toolResult
+                updated.toolInvocationID = invocationID ?? updated.toolInvocationID
                 updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
                 if let payload = AgentToolResultPayloadRetention.resolvedPayload(
                     existing: updated.toolResultJSON,
@@ -422,19 +429,11 @@ final class AgentSessionStreamRuntime {
                     updated.text = payload
                 }
                 session.replaceItem(at: index, with: updated)
-            } else if let index = session.items.lastIndex(where: { $0.kind == .toolCall && $0.toolName == toolName }) {
-                var updated = session.items[index]
-                updated.kind = .toolResult
-                updated.toolInvocationID = invocationID ?? updated.toolInvocationID
-                updated.toolResultJSON = outputJSON
-                updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
-                updated.toolIsError = result.toolIsError
-                updated.text = outputJSON
-                session.replaceItem(at: index, with: updated)
             } else {
                 let toolResultItem = AgentChatItem.toolResult(
                     name: toolName,
                     invocationID: invocationID,
+                    argsJSON: argsJSON,
                     resultJSON: outputJSON,
                     isError: result.toolIsError,
                     sequenceIndex: session.nextSequenceIndex
@@ -608,7 +607,31 @@ final class AgentSessionStreamRuntime {
         }
     }
 
+    private func toolResultIndex(
+        in session: AgentTabSession, name: String, invocationID: UUID?, outputStart: Int
+    ) -> Int? {
+        guard let invocationID else {
+            // Some providers omit the result ID even when the call had one.
+            return session.activeTurnToolItemIndices { item in
+                item.sequenceIndex >= outputStart && item.kind == .toolCall && item.toolName == name
+            }.lastIndex
+        }
+        if let exact = session.indexedToolItemIndices(invocationID: invocationID).last(where: {
+            session.items[$0].sequenceIndex >= outputStart
+        }) {
+            return exact
+        }
+        // An ID arriving for the first time can complete a call that had no ID,
+        // never a sibling with its own ID or a row from the prior attempt.
+        let normalizedName = AgentTabSession.normalizedToolCorrelationName(name)
+        return session.indexedNilInvocationToolItemIndices(normalizedToolName: normalizedName).last { index in
+            let item = session.items[index]
+            return item.sequenceIndex >= outputStart && item.kind == .toolCall && item.toolName == name
+        }
+    }
+
     func finalizeStreamingItems(in session: AgentTabSession) {
+        guard session.items.contains(where: \.isStreaming) else { return }
         session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].isStreaming {
                 items[index].isStreaming = false
@@ -758,6 +781,7 @@ final class AgentSessionStreamRuntime {
     }
 
     func endActiveAssistantSegment(_ session: AgentTabSession) {
+        guard session.items.contains(where: { $0.kind == .assistant && $0.isStreaming }) else { return }
         session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
                 items[index].isStreaming = false
@@ -794,6 +818,7 @@ final class AgentSessionStreamRuntime {
     func endActiveReasoningSegment(_ session: AgentTabSession) {
         let activeIDs = Set(session.reasoningItemIDsByGroupID.values)
         let allIDs = session.activeReasoningItemID.map { activeIDs.union([$0]) } ?? activeIDs
+        guard !allIDs.isEmpty else { return }
         session.mutateItemsBatch(touchActivity: false) { items in
             for itemID in allIDs {
                 if let index = items.firstIndex(where: { $0.id == itemID }),

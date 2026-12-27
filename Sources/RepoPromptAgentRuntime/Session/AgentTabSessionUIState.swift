@@ -31,9 +31,13 @@ package struct AgentTabSessionUIState {
     package var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
     package var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
     package var pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+    package var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity?
     package var derivedTranscriptRefreshTask: Task<Void, Never>? {
         didSet {
-            if derivedTranscriptRefreshTask == nil { pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false }
+            if derivedTranscriptRefreshTask == nil {
+                pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+                derivedTranscriptRefreshMembership = nil
+            }
         }
     }
 
@@ -190,6 +194,11 @@ package extension AgentTabSession {
     var pendingDerivedTranscriptRefreshUsesLiveOutputDelay: Bool {
         get { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay }
         set { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = newValue }
+    }
+
+    var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity? {
+        get { uiState.derivedTranscriptRefreshMembership }
+        set { uiState.derivedTranscriptRefreshMembership = newValue }
     }
 
     var derivedTranscriptRefreshTask: Task<Void, Never>? {
