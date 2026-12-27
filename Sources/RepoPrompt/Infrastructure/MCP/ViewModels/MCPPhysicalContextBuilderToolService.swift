@@ -612,6 +612,7 @@ enum MCPPhysicalContextBuilderToolService {
                 {
                     let resultForExport = makeResult(oracleExportPath: nil)
                     let markdown = await Self.formatExportMarkdown(resultForExport)
+                    try Task.checkCancellation()
                     let exportMode = responseType?.rawValue ?? planReply?.mode ?? reviewReply?.mode ?? "response"
                     let chatID = planReply?.shortId ?? reviewReply?.shortId
                     guard let capturedOracleExportDestination else {
@@ -622,6 +623,7 @@ enum MCPPhysicalContextBuilderToolService {
                         chatID,
                         capturedOracleExportDestination
                     )
+                    try Task.checkCancellation()
                     let resolvedPath = try await dependencies.execution.writeGeneratedOracleExportFile(
                         exportPath,
                         markdown,

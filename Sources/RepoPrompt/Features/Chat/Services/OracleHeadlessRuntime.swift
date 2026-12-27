@@ -17,13 +17,11 @@ private actor OracleHeadlessCleanupHandleBox {
 private actor OracleProgressCoalescer {
     private let interval: Duration
     private let onProgress: @MainActor @Sendable (_ text: String, _ reasoning: String?) -> Void
-    private var isClosed = false
-    private var didEmit = false
-    private var lastEmitAt: ContinuousClock.Instant = .now
-    private var pendingText: String?
-    private var pendingReasoning: String?
-    private var scheduledFlushTask: Task<Void, Never>?
-    private var inFlightEmitTask: Task<Void, Never>?
+    private var text = ""
+    private var reasoning = ""
+    private var nextEmission: ContinuousClock.Instant?
+    private var timer: Task<Void, Never>?
+    private var delivery: Task<Void, Never>?
 
     init(
         interval: Duration,
@@ -33,86 +31,65 @@ private actor OracleProgressCoalescer {
         self.onProgress = onProgress
     }
 
-    func submit(text: String, reasoning: String, isTerminal: Bool) async {
-        guard !isClosed else { return }
-        let now = ContinuousClock.now
-        let shouldEmitImmediately = !didEmit
-            || isTerminal
-            || (now - lastEmitAt) >= interval
-        if shouldEmitImmediately {
-            scheduledFlushTask?.cancel()
-            scheduledFlushTask = nil
-            pendingText = nil
-            pendingReasoning = nil
-            await emit(text: text, rawReasoning: reasoning, at: now)
-        } else {
-            pendingText = text
-            pendingReasoning = reasoning
-            if scheduledFlushTask == nil {
-                let elapsed = now - lastEmitAt
-                let remaining = elapsed < interval ? (interval - elapsed) : .zero
-                scheduledFlushTask = Task { [weak self] in
-                    if remaining > .zero {
-                        try? await Task.sleep(for: remaining)
-                    }
-                    guard !Task.isCancelled else { return }
-                    await self?.flushPendingFromTimer()
-                }
+    func submit(_ chunk: ChatStreamOutput) async {
+        // Retain deltas between frames. Holding a copy of the growing output on every
+        // token would force the stream reader to copy its entire string on every append.
+        text += chunk.text
+        if let delta = chunk.reasoning { reasoning += delta }
+        guard chunk.terminalOutcome == nil, let nextEmission, ContinuousClock.now < nextEmission else {
+            timer?.cancel()
+            timer = nil
+            await emit()
+            return
+        }
+        guard timer == nil else { return }
+        timer = Task { [weak self] in
+            do {
+                try await Task.sleep(until: nextEmission, clock: .continuous)
+            } catch {
+                return
             }
+            await self?.flushFromTimer()
         }
     }
 
-    func finish(flushPending: Bool) async {
-        scheduledFlushTask?.cancel()
-        scheduledFlushTask = nil
-        while let pending = inFlightEmitTask {
-            await pending.value
-        }
-        if flushPending, !isClosed, !Task.isCancelled, let text = pendingText {
-            let reasoning = pendingReasoning ?? ""
-            pendingText = nil
-            pendingReasoning = nil
-            await emit(text: text, rawReasoning: reasoning, at: .now)
+    /// Only the stream reader calls submit and finish. Join the last accepted frame before
+    /// returning or throwing so a group lane can retain its complete partial response.
+    func finish() async {
+        if let timer {
+            timer.cancel()
+            self.timer = nil
+            await emit()
         } else {
-            pendingText = nil
-            pendingReasoning = nil
+            await delivery?.value
         }
-        isClosed = true
     }
 
-    private func flushPendingFromTimer() async {
-        scheduledFlushTask = nil
-        guard !isClosed, !Task.isCancelled, let text = pendingText else { return }
-        let reasoning = pendingReasoning ?? ""
-        pendingText = nil
-        pendingReasoning = nil
-        await emit(text: text, rawReasoning: reasoning, at: .now)
+    private func flushFromTimer() async {
+        // Check on the actor, before touching a possible replacement timer.
+        guard !Task.isCancelled else { return }
+        timer = nil
+        await emit()
     }
 
-    private func emit(text: String, rawReasoning: String, at timestamp: ContinuousClock.Instant) async {
-        while let previous = inFlightEmitTask {
-            await previous.value
+    private func emit() async {
+        nextEmission = ContinuousClock.now.advanced(by: interval)
+        let normalized = reasoning.isEmpty ? nil : ReasoningTextFormatter.normalize(reasoning)
+        // Install the successor before suspending. A timer, a terminal chunk and finish
+        // can overlap while the main actor is busy, but callbacks must remain ordered.
+        let previous = delivery
+        let task = Task { @MainActor [text, onProgress] in
+            await previous?.value
+            onProgress(text, normalized)
         }
-        guard !isClosed else { return }
-        didEmit = true
-        lastEmitAt = timestamp
-        let normalizedReasoning: String? = rawReasoning.isEmpty
-            ? nil
-            : ReasoningTextFormatter.normalize(rawReasoning)
-        let callback = onProgress
-        let task = Task { @MainActor in
-            callback(text, normalizedReasoning)
-        }
-        inFlightEmitTask = task
+        delivery = task
         await task.value
-        if inFlightEmitTask == task {
-            inFlightEmitTask = nil
-        }
+        if delivery == task { delivery = nil }
     }
 }
 
 /// Owns provider stream execution and cleanup for captured Oracle requests off the main actor.
-final class OracleHeadlessRuntime: @unchecked Sendable {
+final class OracleHeadlessRuntime: Sendable {
     struct Output {
         let text: String
         let tokenInfo: ChatTokenInfo
@@ -138,7 +115,7 @@ final class OracleHeadlessRuntime: @unchecked Sendable {
     private let cleanupConversation: CleanupConversation
     private let timeout: Duration
     private let progressThrottleInterval: Duration
-    private let streamIDsLock = OSAllocatedUnfairLock<[UUID: ChatStreamID]>(initialState: [:])
+    private let streamIDsByTab = OSAllocatedUnfairLock<[UUID: Set<ChatStreamID>]>(initialState: [:])
 
     convenience init(aiQueriesService: AIQueriesService) {
         self.init(
@@ -195,12 +172,8 @@ final class OracleHeadlessRuntime: @unchecked Sendable {
 
         let (streamID, stream) = try await sendPrompt(message, model)
         let cleanupHandleBox = OracleHeadlessCleanupHandleBox()
-        streamIDsLock.withLock { $0[tabID] = streamID }
-        defer {
-            streamIDsLock.withLock { ids in
-                if ids[tabID] == streamID { ids.removeValue(forKey: tabID) }
-            }
-        }
+        _ = streamIDsByTab.withLock { $0[tabID, default: []].insert(streamID) }
+        defer { unregister(streamID, for: tabID) }
 
         let timeout = timeout
         let progressThrottleInterval = progressThrottleInterval
@@ -208,8 +181,8 @@ final class OracleHeadlessRuntime: @unchecked Sendable {
         // follow-up) must terminate the provider stream explicitly. Relying on the iterator
         // being dropped leaves the upstream request running until the provider finishes (#26).
         do {
-            let (finalText, _, finalTokenInfo, providerCleanupHandle, terminalOutcome, streamEndDiagnostics) = try await withThrowingTaskGroup(
-                of: (String, String, ChatTokenInfo, ProviderConversationCleanupHandle?, ChatStreamTerminalOutcome?, ProviderStreamEndDiagnostics?).self
+            let (finalText, finalTokenInfo, providerCleanupHandle, terminalOutcome, streamEndDiagnostics) = try await withThrowingTaskGroup(
+                of: (String, ChatTokenInfo, ProviderConversationCleanupHandle?, ChatStreamTerminalOutcome?, ProviderStreamEndDiagnostics?).self
             ) { group in
                 group.addTask {
                     try await Task.sleep(for: timeout)
@@ -218,7 +191,6 @@ final class OracleHeadlessRuntime: @unchecked Sendable {
 
                 group.addTask { [stream, onProgress, cleanupHandleBox, progressThrottleInterval] in
                     var accumulatedText = ""
-                    var accumulatedReasoning = ""
                     var tokens = ChatTokenInfo()
                     var cleanupHandle: ProviderConversationCleanupHandle?
                     var terminalOutcome: ChatStreamTerminalOutcome?
@@ -245,39 +217,29 @@ final class OracleHeadlessRuntime: @unchecked Sendable {
                             {
                                 continue
                             }
-                            accumulatedText += chunk.text
-                            if progressCoalescer != nil, let reasoning = chunk.reasoning, !reasoning.isEmpty {
-                                accumulatedReasoning += reasoning
-                            }
-                            if chunk.tokens.hasUsage {
-                                tokens = chunk.tokens
-                            }
                             if let handle = chunk.cleanupHandle {
                                 cleanupHandle = handle
                                 await cleanupHandleBox.update(handle)
                             }
-                            if let onDelta, !chunk.text.isEmpty { await onDelta(chunk.text) }
-                            let isTerminal = chunk.terminalOutcome != nil
-                            if let progressCoalescer {
-                                await progressCoalescer.submit(
-                                    text: accumulatedText,
-                                    reasoning: accumulatedReasoning,
-                                    isTerminal: isTerminal
-                                )
+                            try Task.checkCancellation()
+                            accumulatedText += chunk.text
+                            if chunk.tokens.hasUsage {
+                                tokens = chunk.tokens
                             }
+                            if let onDelta, !chunk.text.isEmpty { await onDelta(chunk.text) }
+                            await progressCoalescer?.submit(chunk)
                             if let outcome = chunk.terminalOutcome {
                                 terminalOutcome = outcome
                                 break
                             }
                         }
-                        await progressCoalescer?.finish(flushPending: !Task.isCancelled)
+                        await progressCoalescer?.finish()
                     } catch {
-                        await progressCoalescer?.finish(flushPending: false)
+                        await progressCoalescer?.finish()
                         throw error
                     }
                     return (
                         accumulatedText,
-                        accumulatedReasoning,
                         tokens,
                         cleanupHandle,
                         terminalOutcome,
@@ -322,36 +284,50 @@ final class OracleHeadlessRuntime: @unchecked Sendable {
         } catch {
             // Cancellation terminates the iterator. Join upstream cancellation and provider
             // cleanup here so a host drain cannot release the settings owner underneath them.
-            if streamIDsLock.withLock({ $0[tabID] == streamID }) {
-                await cancelStream(for: tabID)
-            }
+            if unregister(streamID, for: tabID) { await cancelStream(streamID) }
             await waitForProducer(streamID)
             await cleanup(cleanupHandleBox.current(), model: model)
             throw error
         }
     }
 
+    /// A replacement may start on the same compose tab before its predecessor unwinds.
+    /// Claim only this execution's cancellation.
+    @discardableResult
+    private func unregister(_ streamID: ChatStreamID, for tabID: UUID) -> Bool {
+        streamIDsByTab.withLock { ids in
+            guard ids[tabID]?.remove(streamID) != nil else { return false }
+            if ids[tabID]?.isEmpty == true { ids.removeValue(forKey: tabID) }
+            return true
+        }
+    }
+
     func hasActiveStream(for tabID: UUID) -> Bool {
-        streamIDsLock.withLock { $0[tabID] != nil }
+        streamIDsByTab.withLock { $0[tabID] != nil }
     }
 
     @concurrent
     func cancelStream(for tabID: UUID) async {
-        guard let streamID = streamIDsLock.withLock({ $0.removeValue(forKey: tabID) }) else { return }
-        await cancelStream(streamID)
-        await waitForProducer(streamID)
+        let streamIDs = streamIDsByTab.withLock { $0.removeValue(forKey: tabID) ?? [] }
+        await cancelAndJoin(Array(streamIDs))
     }
 
     @concurrent
     func cancelAllStreams() async {
-        let streamIDs = streamIDsLock.withLock { ids -> [ChatStreamID] in
-            let values = Array(ids.values)
+        let streamIDs = streamIDsByTab.withLock { ids -> [ChatStreamID] in
+            let values = Array(ids.values.joined())
             ids.removeAll(keepingCapacity: false)
             return values
         }
-        for streamID in streamIDs {
-            await cancelStream(streamID)
-            await waitForProducer(streamID)
+        await cancelAndJoin(streamIDs)
+    }
+
+    private func cancelAndJoin(_ streamIDs: [ChatStreamID]) async {
+        for id in streamIDs {
+            await cancelStream(id)
+        }
+        for id in streamIDs {
+            await waitForProducer(id)
         }
     }
 
