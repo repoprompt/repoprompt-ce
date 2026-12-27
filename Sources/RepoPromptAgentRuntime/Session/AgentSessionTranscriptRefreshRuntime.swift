@@ -88,19 +88,12 @@ package enum AgentSessionTranscriptRefreshRuntime {
     }
 
     #if DEBUG
-        private nonisolated static let offMainRefreshComputeHook = OSAllocatedUnfairLock<(@Sendable (Bool) -> Void)?>(
-            initialState: nil
-        )
-        private nonisolated static let offMainRefreshComputeGate = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(
-            initialState: nil
+        private nonisolated static let offMainRefreshGates = OSAllocatedUnfairLock<[UUID: @Sendable (Bool) async -> Void]>(
+            initialState: [:]
         )
 
-        package nonisolated static func test_setOffMainRefreshComputeHook(_ hook: (@Sendable (Bool) -> Void)?) {
-            offMainRefreshComputeHook.withLock { $0 = hook }
-        }
-
-        package nonisolated static func test_setOffMainRefreshComputeGate(_ gate: (@Sendable () async -> Void)?) {
-            offMainRefreshComputeGate.withLock { $0 = gate }
+        package static func test_setOffMainRefreshComputeGate(for tabID: UUID, _ gate: (@Sendable (Bool) async -> Void)?) {
+            offMainRefreshGates.withLock { $0[tabID] = gate }
         }
     #endif
 
@@ -453,7 +446,10 @@ package enum AgentSessionTranscriptRefreshRuntime {
             && session.hasPendingQuestionUI == input.hasPendingQuestionUI
             && (session.pendingAskUser != nil) == input.hasPendingAskUser
             && session.remoteTranscriptMutationRevision == input.remoteTranscriptMutationRevision
-            && session.transcriptViewportState == input.viewportState
+            && (
+                session.transcriptViewportState == input.viewportState
+                    || transcriptProjectionProtection(for: session) == input.projectionProtection
+            )
             && session.isCompressedHistoryRevealed == input.isCompressedHistoryRevealed
             && session.localInputIndex.epoch == input.localInputIndexEpoch
             && session.localInputIndex.revision == input.localInputIndexRevision
@@ -469,11 +465,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
     @concurrent
     private nonisolated static func computeDerivedTranscriptRefreshOffMain(_ input: RefreshInput) async -> RefreshOutput {
         #if DEBUG
-            if let hook = offMainRefreshComputeHook.withLock({ $0 }) {
-                hook(currentThreadIsMain())
-            }
-            if let gate = offMainRefreshComputeGate.withLock({ $0 }) {
-                await gate()
+            if let gate = offMainRefreshGates.withLock({ $0[input.tabID] }) {
+                await gate(currentThreadIsMain())
             }
         #endif
         return computeDerivedTranscriptRefresh(input)
