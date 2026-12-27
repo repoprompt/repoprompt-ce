@@ -97,8 +97,16 @@ extension CodexAgentModeCoordinator {
         updateCodexStallWatchdogState(for: session)
         sealAssistantBoundary(session)
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
-        let argsJSON = Self.encodeArgsToJSON(args)
         let canonicalToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
+        var cachedArgsJSON: String?
+        var didEncodeArgsJSON = false
+        func resolvedArgsJSON() -> String? {
+            if !didEncodeArgsJSON {
+                cachedArgsJSON = Self.encodeArgsToJSON(args)
+                didEncodeArgsJSON = true
+            }
+            return cachedArgsJSON
+        }
         var correlationPath = "none"
         var inspectedItemCount = 0
         let matchingIndex: Int? = {
@@ -121,7 +129,7 @@ extension CodexAgentModeCoordinator {
             }
             let fallbackSignature = AgentTabSession.canonicalToolInvocationSignature(
                 toolName: canonicalToolName,
-                argsJSON: argsJSON
+                argsJSON: resolvedArgsJSON()
             )
             let signatureCandidates = session.indexedToolItemIndices(signature: fallbackSignature)
             inspectedItemCount += signatureCandidates.count
@@ -174,9 +182,17 @@ extension CodexAgentModeCoordinator {
                 return
             }
         }
+        let finalArgsJSON: String? = if let index = matchingIndex,
+                                        let existingArgs = session.items[index].toolArgsJSON,
+                                        Self.normalizedExternalToolName(toolName) != "write_stdin"
+        {
+            existingArgs
+        } else {
+            resolvedArgsJSON()
+        }
         applyCodexToolResult(
             matchedIndex: matchingIndex, updateInvocationID: false, toolName: toolName,
-            invocationID: invocationID, argsJSON: argsJSON, resultJSON: resultJSON, isError: isError, session: session
+            invocationID: invocationID, argsJSON: finalArgsJSON, resultJSON: resultJSON, isError: isError, session: session
         )
         presentationRuntime.requestUIRefresh(for: session)
     }
@@ -220,12 +236,16 @@ extension CodexAgentModeCoordinator {
         return CodexNativeSessionController.applyPatchResultIndicatesRunning(raw: incomingResultJSON)
     }
 
+    private static let toolArgsEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }()
+
     private static func encodeArgsToJSON(_ args: [String: Value]?) -> String? {
         guard let args, !args.isEmpty else { return nil }
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(args)
+            let data = try toolArgsEncoder.encode(args)
             return String(data: data, encoding: .utf8)
         } catch {
             return nil

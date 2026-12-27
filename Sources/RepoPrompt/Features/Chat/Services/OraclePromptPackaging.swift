@@ -5,8 +5,8 @@ import RepoPromptSettingsCore
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
 
-@MainActor
 enum OraclePromptPackaging {
+    @MainActor
     static func configuration(preset: ChatPreset, mode: OracleMode, workspace: WorkspaceModel, chatSelection: [UUID]?) throws -> OraclePromptConfiguration {
         let global = GlobalSettingsStore.shared
         let settings = global.chatSettings(for: workspace.id)
@@ -98,6 +98,7 @@ enum OraclePromptPackaging {
         )
     }
 
+    @concurrent
     static func resolveCompleteGitDiff(
         rootPath: String,
         compareIntent: ReviewGitCompareIntent,
@@ -132,19 +133,41 @@ enum OraclePromptPackaging {
         }
     }
 
+    private struct PackagingSettingsSnapshot {
+        let display: FilePathDisplay
+        let onlyIncludeRootsWithSelectedFiles: Bool
+        let showCodeMapMarkers: Bool
+        let temperature: Double?
+        let order: [PromptSection]
+        let duplicateUserInstructions: Bool
+    }
+
+    @MainActor
+    private static func capturePackagingSettings() -> PackagingSettingsSnapshot {
+        let settings = GlobalSettingsStore.shared
+        return PackagingSettingsSnapshot(
+            display: FilePathDisplay(rawValue: settings.filePathDisplayOptionRaw()) ?? .full,
+            onlyIncludeRootsWithSelectedFiles: UserDefaults.standard.object(forKey: "onlyIncludeRootsWithSelectedFiles") as? Bool ?? true,
+            showCodeMapMarkers: !settings.globalCodeMapsDisabled(),
+            temperature: settings.shouldSetModelTemperature() ? settings.modelTemperature() : nil,
+            order: PromptViewModel.resolvedPromptSectionOrder(raw: settings.promptSectionsOrderRaw()),
+            duplicateUserInstructions: settings.duplicateUserInstructionsAtTop()
+        )
+    }
+
+    @concurrent
     static func package(_ configuration: OraclePromptConfiguration, source: OracleSendPackagingContext, store: WorkspaceFileContextStore, conversation: [ConversationEntry], contextBuilderMode: HeadlessMode? = nil, finalReviewAuthorization: ContextBuilderFinalReviewAuthorization? = nil) async throws -> AIMessage {
         if let prebuilt = source.prebuiltAIMessage { return prebuilt }
         guard let lookup = source.lookupContext else { throw ChatToolError.invalidParams("Oracle packaging requires a captured file context") }
-        let settings = GlobalSettingsStore.shared
-        let display = FilePathDisplay(rawValue: settings.filePathDisplayOptionRaw()) ?? .full
+        let capturedSettings = await capturePackagingSettings()
         var config = configuration.promptContext
         if let contextBuilderMode { config.gitInclusion = contextBuilderMode == .review ? .selected : .none }
         let git = AutomaticReviewGitDiffCoordinator(dependencies: .live(store: store))
         let roots = await store.rootRefs(scope: lookup.rootScope)
         let request = PromptContextPreAssemblyRequest(
             cfg: config, selection: source.selection, store: store, lookupContext: lookup,
-            filePathDisplay: display, onlyIncludeRootsWithSelectedFiles: UserDefaults.standard.object(forKey: "onlyIncludeRootsWithSelectedFiles") as? Bool ?? true,
-            showCodeMapMarkers: !settings.globalCodeMapsDisabled(), selectedGitDiffFolderPolicy: .expandFolders,
+            filePathDisplay: capturedSettings.display, onlyIncludeRootsWithSelectedFiles: capturedSettings.onlyIncludeRootsWithSelectedFiles,
+            showCodeMapMarkers: capturedSettings.showCodeMapMarkers, selectedGitDiffFolderPolicy: .expandFolders,
             reviewGitContext: source.reviewGitContext, sourceTabID: source.sourceTabID, finalReviewAuthorization: finalReviewAuthorization,
             selectedGitDiffProvider: { await git.resolve($0) }, completeGitDiffProvider: {
                 guard let root = source.reviewGitContext.completeDiffRootPath,
@@ -159,14 +182,14 @@ enum OraclePromptPackaging {
             try PromptSelectedFileContentRequirement.validate(assembly, config: config)
             return message(
                 from: assembly,
-                filePathDisplay: display,
+                filePathDisplay: capturedSettings.display,
                 systemPrompt: configuration.systemPrompt,
                 metaInstructions: configuration.metaInstructions,
                 conversation: conversation,
-                temperature: settings.shouldSetModelTemperature() ? settings.modelTemperature() : nil,
-                order: PromptViewModel.resolvedPromptSectionOrder(raw: settings.promptSectionsOrderRaw()),
+                temperature: capturedSettings.temperature,
+                order: capturedSettings.order,
                 disabled: [],
-                duplicateUserInstructions: settings.duplicateUserInstructionsAtTop()
+                duplicateUserInstructions: capturedSettings.duplicateUserInstructions
             )
         }
     }

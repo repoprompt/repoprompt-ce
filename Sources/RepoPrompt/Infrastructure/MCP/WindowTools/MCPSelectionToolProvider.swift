@@ -32,9 +32,15 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
     func buildTools() -> [Tool] {
         [
             runtime.canonicalTool(name: MCPWindowToolName.manageSelection, freshnessPolicy: .providerManaged, effectBoundary: .claimedByImplementation) { [self] invocation, args in
-                try await Value(executeManageSelection(args: args, invocationContext: invocation.context))
+                let reply = try await executeManageSelection(args: args, invocationContext: invocation.context)
+                return try await Self.encodeReplyValue(reply)
             }
         ]
+    }
+
+    @concurrent
+    private nonisolated static func encodeReplyValue(_ reply: ToolResultDTOs.SelectionReply) async throws -> Value {
+        try Value(reply)
     }
 
     private func executeManageSelection(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.SelectionReply {

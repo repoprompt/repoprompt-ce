@@ -5,10 +5,10 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 /// Bounded seed lookup and graph reply construction for both catalog routes.
-@MainActor
 enum MCPCodeStructureRead {
     static let maximumSeedCount = 8192
 
+    @concurrent
     static func resolveSelectedFiles(
         selection: StoredSelection,
         store: WorkspaceFileContextStore,
@@ -32,6 +32,7 @@ enum MCPCodeStructureRead {
         return resolution.files
     }
 
+    @concurrent
     static func resolveFiles(
         paths: [String],
         store: WorkspaceFileContextStore,
@@ -82,6 +83,7 @@ enum MCPCodeStructureRead {
         return resolved
     }
 
+    @concurrent
     static func buildReply(
         fromRecords files: [WorkspaceFileRecord],
         request: WorkspaceCodemapStructureRequest,

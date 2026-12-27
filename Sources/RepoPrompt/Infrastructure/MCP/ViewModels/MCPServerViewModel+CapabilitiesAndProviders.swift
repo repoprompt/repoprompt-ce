@@ -1108,19 +1108,28 @@ extension MCPServerViewModel {
                 return try await performFileAction(route: routeResources, action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID)
             },
             buildCodeStructureDTO: { [weak self] files, request, includePathNotFoundIssue, requestedPaths, lookupContext in
-                guard let self else { throw MCPError.internalError("Window deallocated while building code structure") }
-                return try await buildCodeStructureDTO(
+                let (store, codeMapsDisabled) = try await MainActor.run { () -> (WorkspaceFileContextStore, Bool) in
+                    guard let strongSelf = self else { throw MCPError.internalError("Window deallocated while building code structure") }
+                    return (strongSelf.promptVM.workspaceFileContextStore, strongSelf.promptVM.codeMapsGloballyDisabled)
+                }
+                return try await MCPCodeStructureRead.buildReply(
                     fromRecords: files,
                     request: request,
                     includePathNotFoundIssue: includePathNotFoundIssue,
                     requestedPaths: requestedPaths,
-                    lookupContext: lookupContext
+                    lookupContext: lookupContext,
+                    store: store,
+                    codeMapsDisabled: codeMapsDisabled
                 )
             },
             resolveFilesForCodeStructure: { [weak self] paths, lookupRootScope, maximumSeedCount in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving code structure files") }
-                return try await resolveFilesForCodeStructure(
+                let store = try await MainActor.run { () -> WorkspaceFileContextStore in
+                    guard let strongSelf = self else { throw MCPError.internalError("Window deallocated while resolving code structure files") }
+                    return strongSelf.promptVM.workspaceFileContextStore
+                }
+                return try await MCPCodeStructureRead.resolveFiles(
                     paths: paths,
+                    store: store,
                     lookupRootScope: lookupRootScope,
                     maximumSeedCount: maximumSeedCount
                 )

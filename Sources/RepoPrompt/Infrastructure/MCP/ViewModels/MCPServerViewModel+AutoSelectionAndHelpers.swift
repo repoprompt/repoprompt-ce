@@ -455,34 +455,6 @@ extension MCPServerViewModel {
         )
     }
 
-    func resolveFilesForCodeStructure(
-        paths: [String],
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        maximumSeedCount: Int
-    ) async throws -> [WorkspaceFileRecord] {
-        try await MCPCodeStructureRead.resolveFiles(
-            paths: paths,
-            store: promptVM.workspaceFileContextStore,
-            lookupRootScope: lookupRootScope,
-            maximumSeedCount: maximumSeedCount
-        )
-    }
-
-    func buildCodeStructureDTO(
-        fromRecords files: [WorkspaceFileRecord],
-        request: WorkspaceCodemapStructureRequest,
-        includePathNotFoundIssue: Bool,
-        requestedPaths: [String] = [],
-        lookupContext: WorkspaceLookupContext = .visibleWorkspace
-    ) async throws -> ToolResultDTOs.CodeStructureReplyDTO {
-        try Task.checkCancellation()
-        return try await MCPCodeStructureRead.buildReply(
-            fromRecords: files, request: request, includePathNotFoundIssue: includePathNotFoundIssue,
-            requestedPaths: requestedPaths, lookupContext: lookupContext,
-            store: promptVM.workspaceFileContextStore, codeMapsDisabled: promptVM.codeMapsGloballyDisabled
-        )
-    }
-
     func readSelectedAuthorizedGitArtifact(
         route routeResources: MCPHostRouteResources,
         requestedPath: String,
