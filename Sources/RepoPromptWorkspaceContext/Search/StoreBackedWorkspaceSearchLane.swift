@@ -151,7 +151,7 @@ package actor StoreBackedWorkspaceSearchLane {
         var timeoutTask: Task<Void, Never>?
     }
 
-    private let fileSearchActor = FileSearchActor()
+    private let fileSearchActor: FileSearchActor
     private var configuration: Configuration
     private let clock: AdmissionClock
     private var activeLeaseIDs: Set<UUID> = []
@@ -169,8 +169,10 @@ package actor StoreBackedWorkspaceSearchLane {
 
     package init(
         configuration: Configuration = .production,
-        clock: AdmissionClock = .continuous()
+        clock: AdmissionClock = .continuous(),
+        candidateFilter: WorkspaceSearchCandidateFilter? = nil
     ) {
+        fileSearchActor = FileSearchActor(candidateFilter: candidateFilter)
         self.configuration = configuration
         self.clock = clock
     }

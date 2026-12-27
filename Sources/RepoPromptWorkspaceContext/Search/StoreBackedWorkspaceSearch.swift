@@ -16,6 +16,7 @@ package enum StoreBackedWorkspaceSearchError: LocalizedError, Equatable {
     case workspaceReadinessUnavailable
     case workspaceReadinessTimedOut
     case workspaceReadinessSuperseded
+    case searchEngineUnavailable(reason: String)
 
     package var retryAfterMilliseconds: Int {
         1000
@@ -33,6 +34,8 @@ package enum StoreBackedWorkspaceSearchError: LocalizedError, Equatable {
             "Retry after workspace catalog and index hydration completes."
         case .workspaceReadinessSuperseded:
             "Retry the search against the newly active workspace."
+        case .searchEngineUnavailable:
+            "Retry once. If it fails again, choose another rpce-blood executable or the built-in search in Settings > MCP."
         }
     }
 
@@ -50,6 +53,8 @@ package enum StoreBackedWorkspaceSearchError: LocalizedError, Equatable {
             return "Workspace search readiness timed out before file_search could begin."
         case .workspaceReadinessSuperseded:
             return "Workspace search was superseded by a workspace activation or hydration generation change."
+        case let .searchEngineUnavailable(reason):
+            return reason
         }
     }
 }

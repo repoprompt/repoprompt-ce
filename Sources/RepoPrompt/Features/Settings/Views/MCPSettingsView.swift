@@ -66,6 +66,9 @@ struct MCPSettingsView: View {
     @State private var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
     @State private var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
 
+    @State private var isVerifyingSearchEngine = false
+    @State private var searchEngineError: String?
+
     // Inline feedback
     @State private var feedbackMessage: String?
     @State private var feedbackIsError = false
@@ -109,6 +112,8 @@ struct MCPSettingsView: View {
                 modelPresetsSection
                 Divider()
                 contextBuilderSection
+                Divider()
+                searchEngineSection
                 Divider()
                 quickSetupSection
                 Divider()
@@ -617,6 +622,74 @@ struct MCPSettingsView: View {
                 .font(fontPreset.captionFont)
                 .foregroundColor(.secondary)
         }
+    }
+
+    // MARK: - Search Engine
+
+    private var searchEngineSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Content Search Engine")
+                .font(fontPreset.subHeadlineBoldFont)
+
+            HStack {
+                Text(globalSettings.mcpBloodSearchEnginePath().map { "Blood: \($0)" } ?? "Built-in")
+                    .font(fontPreset.captionFont)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                Spacer()
+                if isVerifyingSearchEngine {
+                    ProgressView().controlSize(.small)
+                }
+                if globalSettings.mcpBloodSearchEnginePath() != nil {
+                    Button("Use Built-in") { applySearchEngine(path: nil) }
+                        .buttonStyle(CustomButtonStyle())
+                }
+                Button("Choose rpce-blood…") { chooseSearchEngine() }
+                    .buttonStyle(CustomButtonStyle())
+            }
+            .disabled(isVerifyingSearchEngine)
+
+            if let searchEngineError {
+                Text(searchEngineError)
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("Blood keeps an in-memory index that skips files that cannot match, so repeated searches of large workspaces read far fewer files. Results are the same as the built-in search. If the engine fails, searches report the error instead of switching back.")
+                .font(fontPreset.captionFont)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func chooseSearchEngine() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose the rpce-blood executable"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.resolvesAliases = false
+        guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+        isVerifyingSearchEngine = true
+        searchEngineError = nil
+        Task {
+            defer { isVerifyingSearchEngine = false }
+            do {
+                let version = try await BloodSearchEngine.verify(path: path)
+                applySearchEngine(path: path)
+                showFeedback("Using rpce-blood \(version) for content search")
+            } catch {
+                searchEngineError = error.localizedDescription
+            }
+        }
+    }
+
+    private func applySearchEngine(path: String?) {
+        searchEngineError = nil
+        globalSettings.setMCPBloodSearchEnginePath(path)
+        AppDomainRuntimeComposition.shared.bloodSearchEngine.configure(executablePath: path)
     }
 
     // MARK: - CLI Section

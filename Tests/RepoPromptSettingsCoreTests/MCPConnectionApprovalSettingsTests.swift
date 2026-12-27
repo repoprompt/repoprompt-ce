@@ -23,6 +23,23 @@ final class MCPConnectionApprovalSettingsTests: XCTestCase {
         }
     }
 
+    func testBloodSearchEnginePathDefaultsToBuiltInAndPersistsBothChoices() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "MCPConnectionApprovalSettingsTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let url = root.appendingPathComponent("globalSettings.json")
+        let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: url))
+        XCTAssertNil(store.mcpBloodSearchEnginePath())
+        for path in ["/opt/rpce-blood", nil] {
+            store.setMCPBloodSearchEnginePath(path)
+            let reloaded = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: url))
+            XCTAssertEqual(reloaded.mcpBloodSearchEnginePath(), path)
+        }
+    }
+
     func testSettingsFilesWithoutStrictKeyDecodeWithAlwaysAllowDefault() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

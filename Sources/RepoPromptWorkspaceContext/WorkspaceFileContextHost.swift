@@ -24,6 +24,7 @@ package struct WorkspaceFileContextHost {
     package let workspaceStateAuthority: GitWorkspaceStateAuthority
     package let worktreeSeedGitService: any WorkspaceGitClient
     package let fileSystemFactory: WorkspaceFileSystemServiceFactory
+    package let searchCandidateFilter: WorkspaceSearchCandidateFilter?
 
     package init(
         rootReusableSnapshotCoordinator: WorkspaceRootReusableSnapshotCoordinator,
@@ -31,7 +32,8 @@ package struct WorkspaceFileContextHost {
         rootSeedPlanner: WorkspaceRootSeedPlanner,
         workspaceStateAuthority: GitWorkspaceStateAuthority,
         worktreeSeedGitService: any WorkspaceGitClient,
-        fileSystemFactory: WorkspaceFileSystemServiceFactory
+        fileSystemFactory: WorkspaceFileSystemServiceFactory,
+        searchCandidateFilter: WorkspaceSearchCandidateFilter? = nil
     ) {
         self.rootReusableSnapshotCoordinator = rootReusableSnapshotCoordinator
         self.rootMaterializationHintEvaluator = rootMaterializationHintEvaluator
@@ -39,6 +41,7 @@ package struct WorkspaceFileContextHost {
         self.workspaceStateAuthority = workspaceStateAuthority
         self.worktreeSeedGitService = worktreeSeedGitService
         self.fileSystemFactory = fileSystemFactory
+        self.searchCandidateFilter = searchCandidateFilter
     }
 }
 

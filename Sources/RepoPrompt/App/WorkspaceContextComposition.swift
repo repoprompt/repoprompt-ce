@@ -64,7 +64,8 @@ extension WorkspaceFileContextHost {
                     enableHierarchicalIgnores: hierarchical,
                     ignoreRulesManager: ignoreRulesManager
                 )
-            }
+            },
+            searchCandidateFilter: AppDomainRuntimeComposition.shared.bloodSearchEngine.candidateFilter
         )
     }
 }
