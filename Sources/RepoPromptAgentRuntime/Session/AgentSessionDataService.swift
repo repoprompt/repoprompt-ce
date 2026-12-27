@@ -195,11 +195,8 @@ package actor AgentSessionDataService {
             preparation: preparation,
             trustedCanonicalItemCount: trustedCanonicalItemCount
         )
-        let freshEncoder = JSONEncoder()
-        let data = try freshEncoder.encode(sessionToSave)
         try await persistSessionAndMetadata(
             sessionToSave,
-            encodedData: data,
             fileURL: fileURL,
             folder: agentSessionsFolder,
             isLoadRepair: false,
@@ -332,10 +329,8 @@ package actor AgentSessionDataService {
             }
             try location?.validateAgent(session.id)
             if let persistedSession = persistedSessionToRewrite {
-                let encoded = try encoder.encode(persistedSession)
                 try await persistSessionAndMetadata(
                     persistedSession,
-                    encodedData: encoded,
                     fileURL: fileURL,
                     folder: fileURL.deletingLastPathComponent(),
                     isLoadRepair: true,
@@ -395,13 +390,12 @@ package actor AgentSessionDataService {
                    let persistedSession = normalized.persistedSessionToRewrite
                 {
                     do {
-                        let encoded = try encoder.encode(persistedSession)
                         try await persistSessionAndMetadata(
                             persistedSession,
-                            encodedData: encoded,
                             fileURL: fileURL,
                             folder: fileURL.deletingLastPathComponent(),
-                            isLoadRepair: true
+                            isLoadRepair: true,
+                            repairSource: data
                         )
                     } catch {
                         // Best-effort migration only; continue serving recovered values in-memory.

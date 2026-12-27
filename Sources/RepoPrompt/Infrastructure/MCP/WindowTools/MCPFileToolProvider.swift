@@ -296,7 +296,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         let store: WorkspaceFileContextStore
         let lookupContext: WorkspaceLookupContext
         let resolveExplicit: MCPAppPhysicalCapabilityAdapters.ResolveFilesForCodeStructure
-        let resolveSelected: @MainActor (WorkspaceLookupContext, Int) async throws -> [WorkspaceFileRecord]
+        let resolveSelected: @Sendable (WorkspaceLookupContext, Int) async throws -> [WorkspaceFileRecord]
         let buildReply: MCPAppPhysicalCapabilityAdapters.BuildCodeStructureDTO
     }
 

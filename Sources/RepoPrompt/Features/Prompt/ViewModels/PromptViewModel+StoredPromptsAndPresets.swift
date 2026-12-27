@@ -205,7 +205,7 @@ extension PromptViewModel {
 
     // MARK: - Prompt Section Order Methods
 
-    static func resolvedPromptSectionOrder(raw: String) -> [PromptSection] {
+    nonisolated static func resolvedPromptSectionOrder(raw: String) -> [PromptSection] {
         if let d = raw.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([PromptSection].self, from: d),
            Set(decoded) == Set(PromptSection.allCases)
@@ -1133,7 +1133,7 @@ extension PromptViewModel {
         Self.chatPrompt(hasRoots: !fileManager.visibleRootFolders.isEmpty)
     }
 
-    static func chatPrompt(hasRoots: Bool) -> String {
+    nonisolated static func chatPrompt(hasRoots: Bool) -> String {
         if !hasRoots {
             return """
             Answer clearly and directly. Format every response in markdown.

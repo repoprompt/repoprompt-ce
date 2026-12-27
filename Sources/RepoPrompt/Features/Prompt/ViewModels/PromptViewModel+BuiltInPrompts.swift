@@ -408,7 +408,7 @@ extension PromptViewModel {
         Self.defaultArchitectPrompt
     }
 
-    static let defaultArchitectPrompt = StoredPrompt(
+    nonisolated static let defaultArchitectPrompt = StoredPrompt(
         id: UUID(uuidString: "8E81AAC2-79CE-4897-A59E-EFD81EEBB7E9")!,
         title: "[Architect]",
         content: """
@@ -516,7 +516,7 @@ extension PromptViewModel {
         Self.defaultEngineerPrompt
     }
 
-    static let defaultEngineerPrompt = StoredPrompt(
+    nonisolated static let defaultEngineerPrompt = StoredPrompt(
         id: UUID(uuidString: "4798D902-CC16-4B5B-8859-27CCF93151BC")!,
         title: "[Engineer]",
         content: """
@@ -550,7 +550,7 @@ extension PromptViewModel {
         Self.defaultMcpPairProgramPrompt
     }
 
-    static let defaultMcpPairProgramPrompt = StoredPrompt(
+    nonisolated static let defaultMcpPairProgramPrompt = StoredPrompt(
         id: UUID(uuidString: "A7E8F2C1-3D5B-4E9A-BC6D-8F2A7C9E1D3B")!,
         title: "[MCP: Pair Program]",
         content: """
@@ -702,7 +702,7 @@ extension PromptViewModel {
         Self.defaultReviewPrompt
     }
 
-    static let defaultReviewPrompt = StoredPrompt(
+    nonisolated static let defaultReviewPrompt = StoredPrompt(
         id: UUID(uuidString: "D7F1B2E4-3C5A-6B8D-CF8E-1F5D0E2A4C6B")!,
         title: "[Review]",
         content: """
@@ -752,7 +752,7 @@ extension PromptViewModel {
         Self.defaultMcpAgentPrompt
     }
 
-    static let defaultMcpAgentPrompt = StoredPrompt(
+    nonisolated static let defaultMcpAgentPrompt = StoredPrompt(
         id: UUID(uuidString: "B5F9D8E2-4C6A-5F0B-AD7E-9F3B8D0E2C4A")!,
         title: "[MCP: Agent]",
         content: """
