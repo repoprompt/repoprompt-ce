@@ -1108,7 +1108,7 @@ extension MCPServerViewModel {
                 return try await performFileAction(route: routeResources, action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID)
             },
             buildCodeStructureDTO: { [weak self] files, request, includePathNotFoundIssue, requestedPaths, lookupContext in
-                let (store, codeMapsDisabled) = try await MainActor.run { () -> (WorkspaceFileContextStore, Bool) in
+                let (store, codeMapsDisabled) = try await MainActor.run { [weak self] () -> (WorkspaceFileContextStore, Bool) in
                     guard let strongSelf = self else { throw MCPError.internalError("Window deallocated while building code structure") }
                     return (strongSelf.promptVM.workspaceFileContextStore, strongSelf.promptVM.codeMapsGloballyDisabled)
                 }
@@ -1123,7 +1123,7 @@ extension MCPServerViewModel {
                 )
             },
             resolveFilesForCodeStructure: { [weak self] paths, lookupRootScope, maximumSeedCount in
-                let store = try await MainActor.run { () -> WorkspaceFileContextStore in
+                let store = try await MainActor.run { [weak self] () -> WorkspaceFileContextStore in
                     guard let strongSelf = self else { throw MCPError.internalError("Window deallocated while resolving code structure files") }
                     return strongSelf.promptVM.workspaceFileContextStore
                 }

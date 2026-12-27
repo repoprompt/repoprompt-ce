@@ -27,7 +27,7 @@ package actor AgentSessionDiskWriter {
 
     private struct Write {
         let sequence: UInt64
-        let data: Data
+        let encode: @Sendable () throws -> Data
         let protectsSubscriptionBinding: Bool
         let location: WorkspaceSessionLocation?
         let queuedFiles: [AgentFileAttachment]?
@@ -94,12 +94,24 @@ package actor AgentSessionDiskWriter {
         private var beforeWriteHook: (@Sendable (URL) async -> Void)?
     #endif
 
-    /// Only the last actually committed submission receives publication authority; coalesced callers get nil.
     package func enqueueAndWait(
         data: Data, url: URL, protectsSubscriptionBinding: Bool = false,
         location: WorkspaceSessionLocation? = nil, isLoadRepair: Bool = false,
         queuedFiles: [AgentFileAttachment]? = nil,
         validate: @escaping @Sendable () throws -> Void = {}
+    ) async throws -> Receipt? {
+        try await enqueueAndWait(
+            encode: { data }, url: url, protectsSubscriptionBinding: protectsSubscriptionBinding,
+            location: location, isLoadRepair: isLoadRepair, queuedFiles: queuedFiles, validate: validate
+        )
+    }
+
+    /// Admit snapshots before encoding so a slow encoder cannot overtake a newer save.
+    /// Only the last actually committed submission receives publication authority; coalesced callers get nil.
+    func enqueueAndWait(
+        encode: @escaping @Sendable () throws -> Data, url: URL, protectsSubscriptionBinding: Bool,
+        location: WorkspaceSessionLocation?, isLoadRepair: Bool, queuedFiles: [AgentFileAttachment]?,
+        validate: @escaping @Sendable () throws -> Void
     ) async throws -> Receipt? {
         let url = url.standardizedFileURL
         // A repair observes older bytes. Never let it replace a queued save, even if
@@ -107,7 +119,7 @@ package actor AgentSessionDiskWriter {
         if isLoadRepair, pendingByURL[url] != nil { throw AgentSessionDataService.StrictSaveError.superseded }
         sequence += 1
         let write = Write(
-            sequence: sequence, data: data, protectsSubscriptionBinding: protectsSubscriptionBinding,
+            sequence: sequence, encode: encode, protectsSubscriptionBinding: protectsSubscriptionBinding,
             location: location, queuedFiles: queuedFiles, validate: validate
         )
         return try await withCheckedThrowingContinuation { continuation in
@@ -239,6 +251,7 @@ package actor AgentSessionDiskWriter {
             let cachedStamp = cached?.workspaceID == write.location?.workspaceID ? cached?.stamp : nil
             let writeResult: Result<Receipt, Error> = await Task.detached(priority: .utility) {
                 do {
+                    let data = try write.encode()
                     try AppProfileLocations.current.validateMetadataFile(url)
                     if write.protectsSubscriptionBinding,
                        let stamp = try FileStamp.read(url), stamp != cachedStamp
@@ -258,7 +271,7 @@ package actor AgentSessionDiskWriter {
                     }
                     let commit = {
                         try write.validate()
-                        try write.data.write(to: url, options: .atomic)
+                        try data.write(to: url, options: .atomic)
                     }
                     if let queue = write.queuedFiles {
                         try AgentSessionAttachmentStore.commitQueuedFiles(queue, sessionURL: url, commit: commit)
@@ -266,7 +279,7 @@ package actor AgentSessionDiskWriter {
                         try commit()
                     }
                     let stamp = write.protectsSubscriptionBinding ? (try? FileStamp.read(url)) : nil
-                    return .success(Self.receipt(sequence: write.sequence, data: write.data, url: url, stamp: stamp))
+                    return .success(Self.receipt(sequence: write.sequence, data: data, url: url, stamp: stamp))
                 } catch {
                     return .failure(error)
                 }

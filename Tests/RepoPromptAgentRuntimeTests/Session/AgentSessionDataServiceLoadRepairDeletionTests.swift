@@ -326,6 +326,76 @@ final class AgentSessionDataServiceLoadRepairDeletionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Backup").appendingPathComponent(filename)), original)
     }
 
+    func testSessionSaveReservesWriterBeforeEncodingAndKeepsEarlierReceiptOnFailure() async throws {
+        let service = AgentSessionDataService()
+        let workspace = makeTemporaryWorkspace()
+        let root = try XCTUnwrap(workspace.customStoragePath)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = AgentSession(workspaceID: workspace.id, name: "Committed")
+        let file = try await service.saveAgentSession(session, for: workspace)
+        let gate = Issue863TestAsyncGate()
+        let watchdog = makeGateWatchdog(for: gate)
+        defer { watchdog.cancel() }
+        await service.test_setBeforeSessionWriteHook { _ in await gate.wait() }
+        let first = Task {
+            var snapshot = session
+            snapshot.name = "First"
+            return try await service.saveAgentSession(snapshot, for: workspace, durability: .requireOwnCommit)
+        }
+        guard await gate.waitUntilEntered() else {
+            _ = await first.result
+            return XCTFail("First save did not reach the writer")
+        }
+
+        // A non-finite date makes encoding fail. Even that failure must be ordered
+        // behind the first write, never bypassing the per-file writer.
+        let second = Task {
+            var snapshot = session
+            snapshot.name = "Unencodable"
+            snapshot.lastRunStartedAt = Date(timeIntervalSinceReferenceDate: .infinity)
+            return try await service.saveAgentSession(snapshot, for: workspace, durability: .requireOwnCommit)
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await service.test_pendingSessionWriteCount(for: file) < 2, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        let queuedCount = await service.test_pendingSessionWriteCount(for: file)
+        await gate.open()
+        let committed = try await first.value
+        XCTAssertEqual(queuedCount, 2)
+        XCTAssertEqual(committed, file)
+        do {
+            _ = try await second.value
+            XCTFail("Invalid date must fail encoding")
+        } catch EncodingError.invalidValue {}
+        XCTAssertEqual(try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file)).name, "First")
+        let metadata = try await service.fastMetadataRecordsIfAvailable(for: workspace)
+        XCTAssertEqual(metadata?.records.map(\.name), ["First"])
+    }
+
+    func testStubRepairCannotOverwriteANewerCommittedSave() async throws {
+        let service = AgentSessionDataService()
+        let workspace = makeTemporaryWorkspace()
+        let root = try XCTUnwrap(workspace.customStoragePath)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let file = try await seedLegacySession(service: service, workspace: workspace, sessionID: id)
+        try await removeMetadataIndex(for: service, nextTo: file)
+        let newer = AgentSession(id: id, workspaceID: workspace.id, name: "New transcript")
+        await service.test_setBeforeLoadRepairWriteHook { [weak service] _ in
+            do {
+                _ = try await service?.saveAgentSession(newer, for: workspace, durability: .requireOwnCommit)
+            } catch {
+                XCTFail("Newer save failed: \(error)")
+            }
+        }
+        _ = try await service.loadAgentSessionStub(from: file, recoverMissingMetadata: true, persistRecoveredMetadata: true)
+        await service.test_setBeforeLoadRepairWriteHook(nil)
+        XCTAssertEqual(try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file)).name, newer.name)
+        let metadata = try await service.fastMetadataRecordsIfAvailable(for: workspace)
+        XCTAssertEqual(metadata?.records.map(\.name), [newer.name])
+    }
+
     func testStaleLoadRepairCannotDisplaceQueuedSave() async throws {
         let workspace = makeTemporaryWorkspace()
         let root = try XCTUnwrap(workspace.customStoragePath)

@@ -34,8 +34,6 @@ private extension MCPToolCallTiming {
 }
 
 extension ServerNetworkManager {
-    /// A refused request may never produce a tool card. Enqueue its veto on the current
-    /// attempt's mailbox before any suspension can replace that run's observers.
     private struct PreDispatchRoutingSnapshot {
         let isEnabled: Bool
         let cachedModelCatalogRouteToken: AgentSessionLinkRunCatalogRouteToken?
@@ -48,7 +46,7 @@ extension ServerNetworkManager {
         isMemoryOnlyModelCall: Bool,
         bypassWindowRouting: Bool
     ) async -> PreDispatchRoutingSnapshot {
-        let token = isMemoryOnlyModelCall ? await cachedModelCatalogRouteToken(connectionID: connectionID) : nil
+        let token = isEnabledState && isMemoryOnlyModelCall ? await cachedModelCatalogRouteToken(connectionID: connectionID) : nil
         return PreDispatchRoutingSnapshot(
             isEnabled: isEnabledState,
             cachedModelCatalogRouteToken: token,
@@ -57,6 +55,8 @@ extension ServerNetworkManager {
         )
     }
 
+    /// A refused request may never produce a tool card. Enqueue its veto on the current
+    /// attempt's mailbox before any suspension can replace that run's observers.
     private func observeToolRequest(connectionID: UUID) {
         guard let runID = runIDByConnectionID[connectionID], let observers = toolEventObservers[runID] else { return }
         for observer in observers.values {

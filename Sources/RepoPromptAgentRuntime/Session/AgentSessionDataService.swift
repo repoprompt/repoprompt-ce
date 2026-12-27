@@ -163,11 +163,6 @@ package actor AgentSessionDataService {
         case accountBindingNotWritable
     }
 
-    @concurrent
-    private static func encodeSession(_ session: AgentSession) async throws -> Data {
-        try JSONEncoder().encode(session)
-    }
-
     /// Strict success proves this submission received a writer receipt, not that its data
     /// remains current. The caller must still revalidate admission before use.
     /// Save an AgentSession for a given workspace, returning the file URL on success.
@@ -200,10 +195,8 @@ package actor AgentSessionDataService {
             preparation: preparation,
             trustedCanonicalItemCount: trustedCanonicalItemCount
         )
-        let data = try await Self.encodeSession(sessionToSave)
         try await persistSessionAndMetadata(
             sessionToSave,
-            encodedData: data,
             fileURL: fileURL,
             folder: agentSessionsFolder,
             isLoadRepair: false,
@@ -336,10 +329,8 @@ package actor AgentSessionDataService {
             }
             try location?.validateAgent(session.id)
             if let persistedSession = persistedSessionToRewrite {
-                let encoded = try await Self.encodeSession(persistedSession)
                 try await persistSessionAndMetadata(
                     persistedSession,
-                    encodedData: encoded,
                     fileURL: fileURL,
                     folder: fileURL.deletingLastPathComponent(),
                     isLoadRepair: true,
@@ -399,13 +390,12 @@ package actor AgentSessionDataService {
                    let persistedSession = normalized.persistedSessionToRewrite
                 {
                     do {
-                        let encoded = try await Self.encodeSession(persistedSession)
                         try await persistSessionAndMetadata(
                             persistedSession,
-                            encodedData: encoded,
                             fileURL: fileURL,
                             folder: fileURL.deletingLastPathComponent(),
-                            isLoadRepair: true
+                            isLoadRepair: true,
+                            repairSource: data
                         )
                     } catch {
                         // Best-effort migration only; continue serving recovered values in-memory.
