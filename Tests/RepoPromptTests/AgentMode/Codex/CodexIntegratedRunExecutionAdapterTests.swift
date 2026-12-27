@@ -40,6 +40,145 @@ import XCTest
             XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(arguments.utf8)), ["path": "second.swift"])
         }
 
+        func testIdenticalBashCommandsRetainSeparateTerminalRowsAndLateOutput() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let first = UUID(), second = UUID()
+            let args = #"{"command":"make"}"#
+            for id in [first, second] {
+                let failed = id == first
+                let state = try XCTUnwrap(coordinator.ensureLiveBashExecutionState(
+                    toolName: "bash", invocationID: id, argsJSON: args, processID: nil, session: session, observedAt: Date()
+                ))
+                XCTAssertEqual(state.invocationID, id)
+                XCTAssertTrue(coordinator.finalizeLiveBashExecution(
+                    toolName: "bash", invocationID: id, argsJSON: args,
+                    resultJSON: failed
+                        ? #"{"status":"failed","exitCode":1,"aggregatedOutput":"failed"}"#
+                        : #"{"status":"completed","exitCode":0,"aggregatedOutput":"success"}"#,
+                    statusWord: failed ? "failed" : "completed", isError: failed, session: session, observedAt: Date()
+                ))
+            }
+            let success = try XCTUnwrap(session.items.last?.toolResultJSON)
+            let ids = session.items.map(\.id)
+            XCTAssertTrue(coordinator.finalizeLiveBashExecution(
+                toolName: "bash", invocationID: second, argsJSON: args, resultJSON: success,
+                statusWord: "completed", isError: false, session: session, observedAt: Date()
+            ))
+            XCTAssertEqual(session.items.map(\.id), ids)
+            let replay = try XCTUnwrap(session.items.last?.toolResultJSON)
+            for id in [first, second] {
+                _ = coordinator.applyLiveBashRunningUpdate(
+                    .init(invocationID: id, processID: nil, appendedOutput: "-late"), session: session, observedAt: Date()
+                )
+            }
+            XCTAssertEqual(session.items.compactMap(\.toolInvocationID), [first, second])
+            XCTAssertTrue(try XCTUnwrap(session.items.first?.toolResultJSON).contains("failed-late"))
+            XCTAssertTrue(replay.contains("success"))
+            XCTAssertEqual(session.items.last?.toolResultJSON, replay)
+            XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
+        }
+
+        func testPendingCommandsSharingProcessIDKeepTheirOwnOutput() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let first = UUID(), second = UUID()
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: first, processID: "7", appendedOutput: "first"), session: session
+            )
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: second, processID: "7", appendedOutput: "second"), session: session
+            )
+            coordinator.flushCommandExecutionRunningUpdates(session: session)
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: nil, processID: "session:7", appendedOutput: "-suffix"), session: session
+            )
+            coordinator.flushCommandExecutionRunningUpdates(session: session)
+            XCTAssertEqual(session.items.compactMap(\.toolInvocationID), [first, second])
+            let executions = session.bashLiveExecutionByKey.values
+            XCTAssertEqual(executions.first { $0.invocationID == first }?.output, "first")
+            XCTAssertEqual(executions.first { $0.invocationID == second }?.output, "second-suffix")
+        }
+
+        func testQueuedPIDAliasPromotesInArrivalOrder() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let invocation = UUID()
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: nil, processID: "7", appendedOutput: "A"), session: session
+            )
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: invocation, processID: "session:7", appendedOutput: "+"), session: session
+            )
+            XCTAssertEqual(session.pendingCommandRunningByKey.count, 1)
+            coordinator.flushCommandExecutionRunningUpdates(session: session)
+            let execution = try XCTUnwrap(session.bashLiveExecutionByKey.values.first)
+            XCTAssertEqual(execution.invocationID, invocation)
+            XCTAssertEqual(execution.output, "A+")
+            XCTAssertEqual(session.items.count, 1)
+        }
+
+        func testNewBashStartDoesNotPromoteCompletedAnonymousRow() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let args = #"{"command":"make"}"#
+            XCTAssertTrue(coordinator.finalizeLiveBashExecution(
+                toolName: "bash", invocationID: nil, argsJSON: args,
+                resultJSON: #"{"status":"completed","exitCode":0,"aggregatedOutput":"previous"}"#,
+                statusWord: "completed", isError: false, session: session, observedAt: Date()
+            ))
+            let original = try XCTUnwrap(session.items.first)
+            let newID = UUID()
+            let anchor = try XCTUnwrap(coordinator.ensureLiveBashExecutionState(
+                toolName: "bash", invocationID: newID, argsJSON: args, processID: nil, session: session, observedAt: Date()
+            ))
+            XCTAssertNotEqual(anchor.transcriptItemID, original.id)
+            XCTAssertEqual(session.items.count, 2)
+            XCTAssertNil(session.items.first?.toolInvocationID)
+            XCTAssertEqual(session.items.first?.toolResultJSON, original.toolResultJSON)
+            XCTAssertEqual(session.items.last?.toolInvocationID, newID)
+        }
+
+        func testTeardownPreservesPendingOutputForEachAnonymousProcess() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            for pid in ["7", "8"] {
+                coordinator.enqueueCommandExecutionRunningUpdate(
+                    .init(invocationID: nil, processID: pid, appendedOutput: "result-\(pid)"), session: session
+                )
+            }
+            coordinator.finalizeLingeringRunningCommandExecutionResults(in: session, turnStatus: .completed)
+            XCTAssertEqual(session.items.count, 2)
+            XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
+            XCTAssertTrue(session.pendingCommandRunningByKey.isEmpty)
+            let results = try session.items.map { try XCTUnwrap($0.toolResultJSON) }
+            for pid in ["7", "8"] {
+                let result = try XCTUnwrap(results.first { BashToolResultParser.parseLivenessMetadata(raw: $0).processID == pid })
+                XCTAssertTrue(result.contains("result-\(pid)"))
+                XCTAssertFalse(BashToolResultParser.parseLivenessMetadata(raw: result).isRunning)
+            }
+        }
+
+        func testProcessOnlyUpdatesPromoteJustTheirMatchingInvocation() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let invocation = UUID()
+            let updates: [(UUID?, String, String)] = [(nil, "7", "A"), (nil, "8", "B"), (invocation, "session:7", "+")]
+            for (id, pid, output) in updates {
+                _ = coordinator.applyLiveBashRunningUpdate(
+                    .init(invocationID: id, processID: pid, appendedOutput: output), session: session, observedAt: Date()
+                )
+            }
+            let executions = session.bashLiveExecutionByKey.values
+            XCTAssertEqual(executions.count, 2)
+            let promoted = try XCTUnwrap(executions.first { $0.invocationID == invocation })
+            XCTAssertEqual(promoted.output, "A+")
+            XCTAssertEqual(promoted.transcriptItemID, session.items.first?.id)
+            XCTAssertEqual(session.items.first?.toolInvocationID, invocation)
+            XCTAssertEqual(session.items.count, 2)
+            XCTAssertEqual(executions.first { $0.processID == "8" }?.output, "B")
+        }
+
         func testSplitWordFlushAndSameSizeRowReplacements() {
             let coordinator = makeCoordinator()
             let session = AgentTabSession(tabID: UUID())

@@ -332,12 +332,24 @@ extension ContextBuilderAgentViewModel {
         if apiSettingsViewModel.isContextBuilderProviderValidationComplete {
             try await apiSettingsViewModel.awaitInitialCLIAvailability()
         }
-        return try await ContextBuilderExecutionService.resolveAuthority(
+        let authority = try await ContextBuilderExecutionService.resolveAuthority(
             identity: identity, nestedTabContext: nestedTabContext, workspaceContext: workspaceContext,
             workspace: workspace, settingsManager: settingsManager, validationComplete: apiSettingsViewModel.isContextBuilderProviderValidationComplete, availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
             reconciliationGuidance: reconciliationGuidance, targetIsActive: manager.activeWorkspaceID == identity.workspaceID,
             responseType: responseType, oraclePreset: oraclePreset, resolver: OracleExecutionResolver(promptViewModel: promptManager)
         )
+        try Task.checkCancellation()
+        // Bound runs have their own projection checks. A context-free probe also suspends,
+        // so its original root must still belong to the same live workspace and tab.
+        if workspaceContext == nil {
+            guard workspaceManager === manager, !hasPreparedForWindowClose,
+                  let current = manager.workspaces.first(where: { $0.id == identity.workspaceID }),
+                  current.repoPaths == workspace.repoPaths,
+                  current.isSystemWorkspace == workspace.isSystemWorkspace,
+                  manager.composeTab(for: identity) != nil
+            else { throw ContextBuilderWorkspaceContextError.unavailableWorkspaceProjection }
+        }
+        return authority
     }
 
     // MARK: - Persistence
@@ -1046,7 +1058,7 @@ extension ContextBuilderAgentViewModel {
         try await context.validateStartupAvailability(workspaceManager: workspaceManager, phase: phase)
     }
 
-    /// Provider stream iteration intentionally remains MainActor-first because AIStreamResult is not Sendable.
+    /// This interactive path applies events to live UI state. The host run accumulates its stream off-actor.
     func performContextBuilderAgentRun(
         record: ContextBuilderRunRecord
     ) async -> ContextBuilderRunTerminalOutcome {

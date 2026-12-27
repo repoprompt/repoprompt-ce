@@ -341,6 +341,24 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
             workspaceContext: nil, responseType: "question", oraclePreset: nil
         )
         XCTAssertNil(try XCTUnwrap(builtin.configuration.generatedResponseAuthority.execution).reconciliationGuidance)
+
+        // A policy can be frozen, but a valid directory on disk ceases to be authority
+        // when this same tab's workspace switches roots during admission.
+        composition.contextBuilderAgentViewModel.installRunTestHooks(.init(
+            beforeProcessingProviderEvent: nil, providerEventDisposition: nil, teardownCompleted: nil,
+            validateContextBuilderProviders: {
+                composition.workspaceManager.workspaces[index].repoPaths = []
+            }
+        ))
+        do {
+            _ = try await composition.contextBuilderAgentViewModel.resolveMCPRunAuthority(
+                identity: .init(workspaceID: workspace.id, tabID: tab.id), nestedTabContext: nested,
+                workspaceContext: nil, responseType: "question", oraclePreset: nil
+            )
+            XCTFail("A removed provider root must not authorize a run")
+        } catch let error as ContextBuilderWorkspaceContextError {
+            XCTAssertEqual(error, .unavailableWorkspaceProjection)
+        }
     }
 
     private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleSendTabContext {

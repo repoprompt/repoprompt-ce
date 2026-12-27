@@ -104,7 +104,8 @@ package enum AIProviderCompletionOutcome: Equatable {
 }
 
 /// Native transport proof for a completed Claude `/compact` input, never ordinary usage.
-package struct ClaudeCompactEvidence {
+// swiftformat:disable:next redundantSendable
+package struct ClaudeCompactEvidence: Sendable {
     package let conversationID: String
     package let turnID: UUID
     package let postTokens: Int
@@ -116,8 +117,9 @@ package struct ClaudeCompactEvidence {
     }
 }
 
-/// Updated `AIStreamResult` to include optional `reasoning`, token counts, and tool metadata.
-package struct AIStreamResult {
+/// Provider events cross from the producer to the host's off-actor stream consumer.
+// swiftformat:disable:next redundantSendable
+package struct AIStreamResult: Sendable {
     /// Standard type strings for stream results
     package static let lifecycleType = "lifecycle"
     /// Transport-level activity with no semantic assistant payload.

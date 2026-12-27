@@ -136,11 +136,11 @@ extension CodexAgentModeCoordinator {
         if let invocationID {
             return "invocation:\(invocationID.uuidString)"
         }
+        if let processID = canonicalProcessIDSet(processID).min(by: { $0.count < $1.count }) {
+            return "process:\(processID)"
+        }
         if let fallbackSignature = fallbackSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !fallbackSignature.isEmpty {
             return "signature:\(fallbackSignature)"
-        }
-        if let processID = processID?.trimmingCharacters(in: .whitespacesAndNewlines), !processID.isEmpty {
-            return "process:\(processID)"
         }
         return nil
     }
@@ -169,6 +169,13 @@ extension CodexAgentModeCoordinator {
         return !lhsSet.isDisjoint(with: rhsSet)
     }
 
+    /// Process identifiers and repeated commands are reusable. Neither can override an
+    /// explicit invocation ID, but older events may omit an ID on one side.
+    private static func compatibleBashInvocation(_ requested: UUID?, _ candidate: UUID?) -> Bool {
+        guard let requested, let candidate else { return true }
+        return requested == candidate
+    }
+
     func existingBashExecutionLookup(
         invocationID: UUID?,
         processID: String?,
@@ -181,16 +188,32 @@ extension CodexAgentModeCoordinator {
         {
             return (key, state)
         }
+        if let processID {
+            let matches = session.bashLiveExecutionByKey.filter {
+                Self.compatibleBashInvocation(invocationID, $0.value.invocationID)
+                    && Self.processIDsMatch($0.value.processID, processID)
+            }
+            if matches.count == 1, let match = matches.first {
+                return (match.key, match.value)
+            }
+            if matches.count > 1 {
+                // Reused PID with no invocation ID. Follow the newest transcript anchor,
+                // just as the terminal output lookup does, independent of dictionary order.
+                for item in session.items.reversed() {
+                    if let key = session.bashLiveExecutionKeyByTranscriptItemID[item.id], let state = matches[key] {
+                        return (key, state)
+                    }
+                }
+                return nil
+            }
+        }
         if let fallbackSignature,
            let key = Self.bashExecutionKey(invocationID: nil, fallbackSignature: fallbackSignature),
-           let state = session.bashLiveExecutionByKey[key]
+           let state = session.bashLiveExecutionByKey[key],
+           Self.compatibleBashInvocation(invocationID, state.invocationID),
+           processID == nil || state.processID == nil || Self.processIDsMatch(state.processID, processID)
         {
             return (key, state)
-        }
-        if let processID,
-           let match = session.bashLiveExecutionByKey.first(where: { Self.processIDsMatch($0.value.processID, processID) })
-        {
-            return (match.key, match.value)
         }
         return nil
     }
@@ -202,23 +225,34 @@ extension CodexAgentModeCoordinator {
         processID: String?,
         session: AgentTabSession
     ) -> Int? {
-        if let invocationID,
-           let index = session.items.lastIndex(where: {
-               $0.toolInvocationID == invocationID && Self.normalizedExternalToolName($0.toolName) == "bash"
-           })
-        {
-            return index
+        if let invocationID {
+            let indexedCandidates = session.indexedToolItemIndices(invocationID: invocationID)
+            if let indexedMatch = indexedCandidates.last(where: {
+                Self.normalizedExternalToolName(session.items[$0].toolName) == "bash"
+            }) {
+                return indexedMatch
+            }
+            if let index = session.items.lastIndex(where: {
+                $0.toolInvocationID == invocationID && Self.normalizedExternalToolName($0.toolName) == "bash"
+            }) {
+                return index
+            }
         }
         let normalizedProcessID = processID?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let normalizedProcessID, !normalizedProcessID.isEmpty {
             return session.items.lastIndex(where: { item in
-                guard Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
-                return Self.processIDsMatch(BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON).processID, normalizedProcessID)
+                guard Self.compatibleBashInvocation(invocationID, item.toolInvocationID),
+                      Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
+                let livePID = session.bashLiveExecutionKeyByTranscriptItemID[item.id]
+                    .flatMap { session.bashLiveExecutionByKey[$0]?.processID }
+                let pid = livePID ?? BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON).processID
+                return Self.processIDsMatch(pid, normalizedProcessID)
             })
         }
         let fallbackSignature = Self.canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
         if let argsMatchedIndex = session.items.lastIndex(where: { item in
-            guard Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
+            guard Self.compatibleBashInvocation(invocationID, item.toolInvocationID),
+                  Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
             return Self.canonicalNativeToolFallbackSignature(toolName: item.toolName ?? toolName, argsJSON: item.toolArgsJSON) == fallbackSignature
         }) {
             return argsMatchedIndex
@@ -375,6 +409,12 @@ extension CodexAgentModeCoordinator {
         observedAt: Date,
         createAnchorIfNeeded: Bool = true
     ) -> AgentBashLiveExecutionState? {
+        if let invocationID,
+           let key = Self.bashExecutionKey(invocationID: invocationID, fallbackSignature: nil),
+           let state = session.bashLiveExecutionByKey[key]
+        {
+            return state
+        }
         let fallbackSignature = Self.canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
         let desiredKey = Self.bashExecutionKey(
             invocationID: invocationID,
@@ -387,12 +427,12 @@ extension CodexAgentModeCoordinator {
             fallbackSignature: fallbackSignature,
             session: session
         ) {
-            if existing.key != desiredKey, let desiredKey {
+            if existing.key != desiredKey, let desiredKey, let invocationID {
                 let migrated = AgentBashLiveExecutionState(
                     executionKey: desiredKey,
                     transcriptItemID: existing.state.transcriptItemID,
                     toolName: existing.state.toolName,
-                    invocationID: invocationID ?? existing.state.invocationID,
+                    invocationID: invocationID,
                     fallbackSignature: fallbackSignature,
                     processID: processID ?? existing.state.processID,
                     command: existing.state.command,
@@ -404,13 +444,22 @@ extension CodexAgentModeCoordinator {
                 )
                 session.removeBashLiveExecution(forKey: existing.key)
                 session.setBashLiveExecution(migrated)
+                if let index = session.items.lastIndex(where: { $0.id == migrated.transcriptItemID }),
+                   session.items[index].toolInvocationID == nil
+                {
+                    session.mutateItem(at: index) { $0.toolInvocationID = invocationID }
+                }
                 return migrated
             }
             return existing.state
         }
         guard createAnchorIfNeeded else { return nil }
         var itemIndex: Int
-        if let existingIndex = bashTranscriptItemIndex(toolName: toolName, invocationID: invocationID, argsJSON: argsJSON, processID: processID, session: session) {
+        if let existingIndex = bashTranscriptItemIndex(
+            toolName: toolName, invocationID: invocationID, argsJSON: argsJSON, processID: processID, session: session
+        ), (invocationID != nil && session.items[existingIndex].toolInvocationID == invocationID) || !Self.isTerminalBashTranscriptItem(
+            session.items[existingIndex], metadata: BashToolResultParser.parseLivenessMetadata(raw: session.items[existingIndex].toolResultJSON)
+        ) {
             itemIndex = existingIndex
             var item = session.items[itemIndex]
             var didChange = false
@@ -450,8 +499,13 @@ extension CodexAgentModeCoordinator {
         }
         let item = session.items[itemIndex]
         let livenessMetadata = metadata ?? BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON)
-        guard let executionKey = desiredKey ?? Self.bashExecutionKey(invocationID: item.toolInvocationID, fallbackSignature: fallbackSignature, processID: livenessMetadata.processID) else {
-            return nil
+        guard let executionKey = Self.bashExecutionKey(
+            invocationID: invocationID ?? item.toolInvocationID,
+            fallbackSignature: fallbackSignature,
+            processID: processID ?? livenessMetadata.processID
+        ) else { return nil }
+        if let existing = session.bashLiveExecutionByKey[executionKey], existing.transcriptItemID == item.id {
+            return existing
         }
         let state = AgentBashLiveExecutionState(
             executionKey: executionKey,
@@ -537,42 +591,55 @@ extension CodexAgentModeCoordinator {
             session: session
         )
         let canMaterializeRunningOutput = canMaterializeRunningBashOutput(for: session)
+        let indexedTail = runningUpdate.invocationID.flatMap { session.indexedToolItemIndices(invocationID: $0).last }
+        let existingItemMatch: (index: Int, item: AgentChatItem, metadata: BashToolResultParser.Metadata)? = {
+            guard let anchor = existingLookup?.state.transcriptItemID else { return nil }
+            let index: Int
+            if let indexedTail, session.items[indexedTail].id == anchor {
+                index = indexedTail
+            } else if let previous = session.items.lastIndex(where: { $0.id == anchor }) {
+                index = previous
+            } else {
+                return nil
+            }
+            let item = session.items[index]
+            let metadata = BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON)
+            return (index, item, metadata)
+        }()
         let shouldMaterializeToTranscript: Bool = {
             guard canMaterializeRunningOutput else { return false }
-            guard let existingLookup else { return true }
-            guard let item = session.items.first(where: { $0.id == existingLookup.state.transcriptItemID }) else {
+            guard let existingItemMatch else { return true }
+            if existingItemMatch.item.kind != .toolResult || existingItemMatch.item.toolIsError == true {
                 return true
             }
-            if item.kind != .toolResult || item.toolIsError == true {
-                return true
-            }
-            return !BashToolResultParser.parse(raw: item.toolResultJSON, argsJSON: item.toolArgsJSON).isRunning
+            return !existingItemMatch.metadata.isRunning
         }()
-        if let terminalApplyResult = applyLateRunningOutputToTerminalBashResultIfNeeded(
-            invocationID: runningUpdate.invocationID,
-            argsJSON: nil,
-            processID: runningUpdate.processID,
-            appendedOutput: runningUpdate.appendedOutput,
-            session: session
-        ) {
+        let skipsTerminalLateOutputCheck: Bool = {
+            guard let existingItemMatch,
+                  !Self.isTerminalBashTranscriptItem(existingItemMatch.item, metadata: existingItemMatch.metadata),
+                  let invocationID = runningUpdate.invocationID,
+                  existingItemMatch.item.toolInvocationID == invocationID,
+                  indexedTail == existingItemMatch.index
+            else {
+                return false
+            }
+            return true
+        }()
+        if !skipsTerminalLateOutputCheck,
+           let terminalApplyResult = applyLateRunningOutputToTerminalBashResultIfNeeded(
+               invocationID: runningUpdate.invocationID,
+               argsJSON: nil,
+               processID: runningUpdate.processID,
+               appendedOutput: runningUpdate.appendedOutput,
+               session: session
+           )
+        {
             return terminalApplyResult
         }
-        if existingLookup == nil,
-           let processID = runningUpdate.processID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !processID.isEmpty,
-           let transcriptItem = session.items.last(where: { item in
-               guard Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
-               return Self.processIDsMatch(BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON).processID, processID)
-           })
-        {
-            let parsed = BashToolResultParser.parseLivenessMetadata(raw: transcriptItem.toolResultJSON)
-            if !parsed.isRunning,
-               transcriptItem.toolIsError == false || parsed.exitCode == 0 || parsed.statusWord == "completed"
-            {
-                return .noChange
-            }
-        }
-        guard var state = existingLookup?.state ?? ensureLiveBashExecutionState(
+        // The terminal check above already resolved the invocation, including PID fallback.
+        // An ID arriving after a PID-only start must promote that anchor before reuse.
+        let needsPromotion = runningUpdate.invocationID != nil && existingLookup?.state.invocationID == nil
+        guard var state = (needsPromotion ? nil : existingLookup?.state) ?? ensureLiveBashExecutionState(
             toolName: "bash",
             invocationID: runningUpdate.invocationID,
             argsJSON: nil,
@@ -615,7 +682,7 @@ extension CodexAgentModeCoordinator {
         _ state: AgentBashLiveExecutionState,
         session: AgentTabSession
     ) -> Bool {
-        guard let index = session.items.firstIndex(where: { $0.id == state.transcriptItemID }) else {
+        guard let index = session.items.lastIndex(where: { $0.id == state.transcriptItemID }) else {
             return false
         }
         var item = session.items[index]
@@ -666,6 +733,18 @@ extension CodexAgentModeCoordinator {
         ) else {
             return false
         }
+        return commitBashCompletion(
+            liveState, invocationID: invocationID, argsJSON: argsJSON, resultJSON: resultJSON,
+            statusWord: statusWord, isError: isError, session: session
+        )
+    }
+
+    @discardableResult
+    func commitBashCompletion(
+        _ liveState: AgentBashLiveExecutionState,
+        invocationID: UUID?, argsJSON: String?, resultJSON: String?,
+        statusWord: String, isError: Bool?, session: AgentTabSession
+    ) -> Bool {
         guard let index = session.items.firstIndex(where: { $0.id == liveState.transcriptItemID }) else {
             session.removeBashLiveExecution(forKey: liveState.executionKey)
             return false
@@ -713,17 +792,12 @@ extension CodexAgentModeCoordinator {
     }
 
     private func commandRunningUpdateKey(_ update: CodexNativeSessionController.CommandExecutionRunningUpdate) -> String {
-        if let processID = update.processID, !processID.isEmpty {
-            return "process:\(processID)"
-        }
-        if let invocationID = update.invocationID {
-            return "invocation:\(invocationID.uuidString)"
-        }
-        return "unknown"
+        Self.bashExecutionKey(invocationID: nil, fallbackSignature: nil, processID: update.processID)
+            ?? Self.bashExecutionKey(invocationID: update.invocationID, fallbackSignature: nil) ?? "unknown"
     }
 
     @discardableResult
-    private func flushPendingCommandRunningUpdatesBeforeFinalization(
+    func flushPendingCommandRunningUpdatesBeforeFinalization(
         session: AgentTabSession,
         observedAt: Date
     ) -> LiveBashRunningApplyResult {
@@ -938,6 +1012,13 @@ extension CodexAgentModeCoordinator {
         session: AgentTabSession
     ) {
         let key = commandRunningUpdateKey(runningUpdate)
+        if let previous = session.pendingCommandRunningByKey[key],
+           !Self.compatibleBashInvocation(runningUpdate.invocationID, previous.invocationID)
+        {
+            // The same process identifier has been reused. Preserve arrival order without
+            // combining unrelated output or splitting ordinary ID-less continuations.
+            flushCommandExecutionRunningUpdates(session: session)
+        }
         let didMerge = session.pendingCommandRunningByKey[key] != nil
         if let existing = session.pendingCommandRunningByKey[key] {
             session.pendingCommandRunningByKey[key] = mergeCommandRunningUpdates(existing, with: runningUpdate)

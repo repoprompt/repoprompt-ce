@@ -103,7 +103,7 @@ import RepoPromptMCPServer
             "UnixSocketMCPTransport separately distinguishes clean EOF from truncated-frame failure and BootstrapSocketConnectionManager observes transport.closed() for cleanup."
         ]
 
-        static let mainActorConstraint = "AIStreamResult has no Sendable conformance; provider stream iteration remains MainActor-first."
+        static let mainActorConstraint = "Interactive Context Builder applies events on MainActor. Host discovery accumulates Sendable events off the actor."
 
         static var debugSnapshot: [String: Any] {
             [
