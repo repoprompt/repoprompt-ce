@@ -834,7 +834,7 @@ extension CodexAgentModeCoordinator {
             args: [String: Value]?,
             session: AgentTabSession
         ) {
-            handleCodexToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
+            handleCodexToolCall(invocationID: invocationID, toolName: toolName, argsJSON: AgentToolTrackingController.encodeArgsToJSON(args), session: session)
         }
 
         @MainActor
@@ -849,7 +849,7 @@ extension CodexAgentModeCoordinator {
             handleCodexToolResult(
                 invocationID: invocationID,
                 toolName: toolName,
-                args: args,
+                argsJSON: AgentToolTrackingController.encodeArgsToJSON(args),
                 resultJSON: resultJSON,
                 isError: isError,
                 session: session

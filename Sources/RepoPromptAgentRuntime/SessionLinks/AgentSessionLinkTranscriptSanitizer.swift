@@ -755,10 +755,8 @@ package enum AgentSessionLinkTranscriptSanitizer {
     /// forward page must never do this — there a refused row is promised content and has to stay
     /// unconsumed.
     ///
-    /// The **caller** materializes and sorts the whole canonical projection before this runs, so an
-    /// authorized read is still `O(transcript)` end-to-end — that part now happens off the
-    /// `@MainActor`. See `AgentSessionLinkExecutionRuntime.canonicalTranscript(from:sourceItemsRevision:)` for why
-    /// memoizing it needs a transcript-side revision this layer does not have.
+    /// Callers may reuse a canonical projection while the transcript is unchanged. Cursor
+    /// resolution and redaction still run for each reader, including on cache hits.
     ///
     /// - Parameter anchor: `nil` means "fresh page". A supplied `.beforeStart` anchor is a *resumed*
     ///   cursor that has consumed nothing yet, so it pages forward from the first row.

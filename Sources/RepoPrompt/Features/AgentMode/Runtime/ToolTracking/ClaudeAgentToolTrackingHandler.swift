@@ -124,22 +124,22 @@ final class ClaudeAgentToolTrackingHandler {
             runID: runID,
             attemptID: capturedOwner?.attemptID,
             clientNameHint: clientNameHint,
-            onCalled: { [weak self, weak session] invocationID, toolName, args in
+            onCalled: { [weak self, weak session] invocationID, toolName, argsJSON in
                 guard let self, let session else { return }
                 handleTrackerToolCall(
                     invocationID: invocationID,
                     toolName: toolName,
-                    args: args,
+                    argsJSON: argsJSON,
                     session: session,
                     observationOwner: capturedOwner
                 )
             },
-            onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
+            onCompleted: { [weak self, weak session] invocationID, toolName, argsJSON, resultJSON, isError in
                 guard let self, let session else { return }
                 handleTrackerToolResult(
                     invocationID: invocationID,
                     toolName: toolName,
-                    args: args,
+                    argsJSON: argsJSON,
                     resultJSON: resultJSON,
                     isError: isError,
                     session: session,
@@ -559,14 +559,10 @@ final class ClaudeAgentToolTrackingHandler {
     }
 
     private func prepareTrackerObservation(
-        invocationID: UUID,
         toolName: String,
-        args: [String: Value]?,
-        result: String?,
-        isError: Bool,
         session: AgentTabSession,
         observationOwner: AgentRunOwnership?
-    ) -> (storedToolName: String, argsJSON: String?, signature: String)? {
+    ) -> String? {
         if let observationOwner,
            !session.isCurrentRunAttemptForCurrentBinding(observationOwner, expectedRunID: trackedRunID) { return nil }
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return nil }
@@ -575,23 +571,20 @@ final class ClaudeAgentToolTrackingHandler {
         hooks.flushPendingAssistantDelta(session)
         hooks.endActiveAssistantSegment(session)
         hooks.endActiveReasoningSegment(session)
-        let storedToolName = Self.canonicalTranscriptToolName(toolName)
-        let argsJSON = AgentToolTrackingController.encodeArgsToJSON(args)
-        let signature = Self.repoPromptInvocationSignature(toolName: toolName, argsJSON: argsJSON)
-        return (storedToolName, argsJSON, signature)
+        return Self.canonicalTranscriptToolName(toolName)
     }
 
     func handleTrackerToolCall(
         invocationID: UUID,
         toolName: String,
-        args: [String: Value]?,
+        argsJSON: String?,
         session: AgentTabSession,
         observationOwner: AgentRunOwnership? = nil
     ) {
-        guard let (storedToolName, argsJSON, signature) = prepareTrackerObservation(
-            invocationID: invocationID, toolName: toolName, args: args,
-            result: nil, isError: false, session: session, observationOwner: observationOwner
+        guard let storedToolName = prepareTrackerObservation(
+            toolName: toolName, session: session, observationOwner: observationOwner
         ) else { return }
+        let signature = Self.repoPromptInvocationSignature(toolName: toolName, argsJSON: argsJSON)
         if let providerInvocationID = consumePendingProviderInvocationID(
             forSignature: signature,
             session: session
@@ -760,15 +753,14 @@ final class ClaudeAgentToolTrackingHandler {
     func handleTrackerToolResult(
         invocationID: UUID,
         toolName: String,
-        args: [String: Value]?,
+        argsJSON: String?,
         resultJSON: String,
         isError: Bool,
         session: AgentTabSession,
         observationOwner: AgentRunOwnership? = nil
     ) {
-        guard let (storedToolName, argsJSON, signature) = prepareTrackerObservation(
-            invocationID: invocationID, toolName: toolName, args: args,
-            result: resultJSON, isError: isError, session: session, observationOwner: observationOwner
+        guard let storedToolName = prepareTrackerObservation(
+            toolName: toolName, session: session, observationOwner: observationOwner
         ) else { return }
         let resolvedInvocationID = providerInvocationByTrackerInvocationID[invocationID]?.providerID ?? invocationID
         providerInvocationByTrackerInvocationID.removeValue(forKey: invocationID)
@@ -790,6 +782,7 @@ final class ClaudeAgentToolTrackingHandler {
                 correlationPath = "invocation_id_active_turn_scan"
                 return byInvocation
             }
+            let signature = Self.repoPromptInvocationSignature(toolName: toolName, argsJSON: argsJSON)
             if let providerInvocationID = consumePendingProviderInvocationID(
                 forSignature: signature,
                 session: session
@@ -901,6 +894,7 @@ final class ClaudeAgentToolTrackingHandler {
             let toolResultItem = AgentChatItem.toolResult(
                 name: storedToolName,
                 invocationID: resolvedInvocationID,
+                argsJSON: argsJSON,
                 resultJSON: resultJSON,
                 isError: isError,
                 sequenceIndex: session.nextSequenceIndex

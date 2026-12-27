@@ -160,10 +160,14 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         didSet {
             localInputCanonicalCommitPending = true
             remoteTranscriptMutationRevision &+= 1
+            cachedCanonicalLinkTranscript = nil
         }
     }
 
     package private(set) var remoteTranscriptMutationRevision: UInt64 = 0
+    /// Revision-keyed canonical transcript cache for overseen `agent_run` / `agent_manage`
+    /// reads. Invalidated on every transcript write, even if the source items have not changed.
+    @ObservationIgnored package var cachedCanonicalLinkTranscript: (transcriptRevision: UInt64, canonical: AgentSessionLinkCanonicalTranscript)?
     /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state.
     package var uiState = AgentTabSessionUIState()
     @ObservationIgnored private var draftIntake: (binding: AgentPersistentSessionBindingIdentity?, generation: UInt64, count: Int)?

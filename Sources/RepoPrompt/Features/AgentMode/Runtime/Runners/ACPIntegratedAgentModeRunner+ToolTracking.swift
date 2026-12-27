@@ -116,13 +116,13 @@ extension ACPIntegratedAgentModeRunner {
             runID: runID,
             attemptID: owner.attemptID,
             clientNameHint: clientNameHint,
-            onCalled: { [weak self, weak session] invocationID, toolName, args in
+            onCalled: { [weak self, weak session] invocationID, toolName, argsJSON in
                 guard let self, let session, isTrackerCurrent() else { return }
-                handleTrackerToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
+                handleTrackerToolCall(invocationID: invocationID, toolName: toolName, argsJSON: argsJSON, session: session)
             },
-            onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
+            onCompleted: { [weak self, weak session] invocationID, toolName, argsJSON, resultJSON, isError in
                 guard let self, let session, isTrackerCurrent() else { return }
-                handleTrackerToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
+                handleTrackerToolResult(invocationID: invocationID, toolName: toolName, argsJSON: argsJSON, resultJSON: resultJSON, isError: isError, session: session)
             }
         )
         if !isTrackerCurrent() {
@@ -174,22 +174,21 @@ extension ACPIntegratedAgentModeRunner {
     // MARK: - Tracker Callbacks
 
     private func prepareTrackerToolEvent(
-        invocationID: UUID, toolName: String, args: [String: Value]?, session: AgentTabSession
-    ) -> (String?, String, UUID) {
+        invocationID: UUID, toolName: String, session: AgentTabSession
+    ) -> (String, UUID) {
         toolTrackingHooks.flushPendingAssistantDelta(session)
         toolTrackingHooks.endActiveAssistantSegment(session)
         toolTrackingHooks.endActiveReasoningSegment(session)
-        let argsJSON = AgentToolTrackingController.encodeArgsToJSON(args)
         let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
         toolTrackingState.correlation.recordTrackerInvocation(invocationID, tabID: session.tabID)
         let resolvedInvocationID = providerInvocation(forTrackerInvocationID: invocationID, tabID: session.tabID) ?? invocationID
-        return (argsJSON, storedToolName, resolvedInvocationID)
+        return (storedToolName, resolvedInvocationID)
     }
 
     private func handleTrackerToolCall(
         invocationID: UUID,
         toolName: String,
-        args: [String: Value]?,
+        argsJSON: String?,
         session: AgentTabSession
     ) {
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
@@ -199,8 +198,8 @@ extension ACPIntegratedAgentModeRunner {
                 print("[ACPAgentRunToolTracking] ACP tracker call session=\(session.activeAgentSessionID?.uuidString ?? "nil") invocation=\(invocationID.uuidString) tool=\(toolName) itemCountBefore=\(session.items.count)")
             }
         #endif
-        let (argsJSON, storedToolName, resolvedInvocationID) = prepareTrackerToolEvent(
-            invocationID: invocationID, toolName: toolName, args: args, session: session
+        let (storedToolName, resolvedInvocationID) = prepareTrackerToolEvent(
+            invocationID: invocationID, toolName: toolName, session: session
         )
         if let index = correlatedToolItemIndex(
             in: session,
@@ -249,7 +248,7 @@ extension ACPIntegratedAgentModeRunner {
     private func handleTrackerToolResult(
         invocationID: UUID,
         toolName: String,
-        args: [String: Value]?,
+        argsJSON: String?,
         resultJSON: String,
         isError: Bool,
         session: AgentTabSession
@@ -261,8 +260,8 @@ extension ACPIntegratedAgentModeRunner {
                 print("[ACPAgentRunToolTracking] ACP tracker result session=\(session.activeAgentSessionID?.uuidString ?? "nil") invocation=\(invocationID.uuidString) tool=\(toolName) isError=\(isError) resultChars=\(resultJSON.count) itemCountBefore=\(session.items.count)")
             }
         #endif
-        let (argsJSON, storedToolName, resolvedInvocationID) = prepareTrackerToolEvent(
-            invocationID: invocationID, toolName: toolName, args: args, session: session
+        let (storedToolName, resolvedInvocationID) = prepareTrackerToolEvent(
+            invocationID: invocationID, toolName: toolName, session: session
         )
         if let index = correlatedToolItemIndex(
             in: session,
@@ -554,7 +553,7 @@ extension ACPIntegratedAgentModeRunner {
             args: [String: Value]?,
             session: AgentTabSession
         ) {
-            handleTrackerToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
+            handleTrackerToolCall(invocationID: invocationID, toolName: toolName, argsJSON: AgentToolTrackingController.encodeArgsToJSON(args), session: session)
         }
 
         func testHandleTrackerToolResult(
@@ -568,7 +567,7 @@ extension ACPIntegratedAgentModeRunner {
             handleTrackerToolResult(
                 invocationID: invocationID,
                 toolName: toolName,
-                args: args,
+                argsJSON: AgentToolTrackingController.encodeArgsToJSON(args),
                 resultJSON: resultJSON,
                 isError: isError,
                 session: session
