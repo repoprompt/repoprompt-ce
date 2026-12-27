@@ -205,7 +205,7 @@ enum NativeToolCardPresentationBuilder {
         }
         return Presentation(
             summary: summary,
-            isExpandable: toolResultHasPayload(raw: item.toolResultJSON, object: rawObject)
+            isExpandable: toolResultHasInspectableContent(item)
         )
     }
 

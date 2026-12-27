@@ -939,6 +939,14 @@ extension AgentModeChatDetailView {
 
     func persistedTranscriptBlockExpansion(for block: AgentTranscriptRenderBlock) -> Bool {
         guard block.supportsActivityExpansion else { return false }
+        let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
+        if let stored = transcriptUI.blockDisclosureChoice(
+            workspaceID: ownerWorkspaceID,
+            tabID: currentTabID,
+            blockID: block.id
+        ) {
+            return stored
+        }
         return transcriptBlockExpansion[block.id] ?? (block.defaultPresentation == .expanded)
     }
 
@@ -947,8 +955,10 @@ extension AgentModeChatDetailView {
     }
 
     func isDynamicSummaryLockTarget(_ block: AgentTranscriptRenderBlock) -> Bool {
-        block.turnID == dynamicSummaryLockTargetTurnID
-            && isDynamicToolSummaryBlock(block)
+        // Never force-lock or auto-fold active tool summary blocks while streaming;
+        // users should be able to inspect or keep them open freely.
+        _ = block
+        return false
     }
 
     func isTranscriptBlockExpanded(

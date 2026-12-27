@@ -779,7 +779,11 @@ extension AgentModeViewModel {
         }
 
         let restorationSelectedWorkflow = session.selectedWorkflow
-        let activeWorkflow = effectiveWorkflow(session: session, autoWorkflow: autoWorkflow)
+        let activeWorkflow = effectiveWorkflow(
+            session: session,
+            autoWorkflow: autoWorkflow,
+            scope: originatingHost?.scope
+        )
         let restorationSelectedWorkflowMutationGeneration = session.userWorkflowSelectionMutationGeneration
         let nativePreparedTurn: NativeSlashPreparedUserTurn?
         if let nativeSlashCommand {

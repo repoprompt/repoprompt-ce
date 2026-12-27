@@ -626,6 +626,8 @@ extension AgentModeViewModel {
                 || session.isComposerSubmissionInFlight
                 || session.isComposerStartPending
                 || session.qualifiedRestorationReadiness.isCreating
+                || repromptOperations[tabID] != nil
+                || ui.composer.hasPendingSubmission(tabID: tabID)
         }
     }
 

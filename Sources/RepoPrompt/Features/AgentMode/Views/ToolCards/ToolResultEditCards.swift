@@ -11,16 +11,10 @@ private struct EditCardJSONCacheKey: Equatable {
 private extension View {
     @MainActor
     func updatingEditCardPresentation(key: some Equatable, isMostRecentEdit: Bool, isExpanded: Binding<Bool>, refresh: @escaping () -> Void) -> some View {
-        onAppear(perform: refresh)
+        let _ = (isMostRecentEdit, isExpanded)
+        return onAppear(perform: refresh)
             .onChange(of: key) { _, _ in
                 refresh()
-            }
-            .onChange(of: isMostRecentEdit) { _, isMostRecent in
-                if !isMostRecent, isExpanded.wrappedValue {
-                    performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                        isExpanded.wrappedValue = false
-                    }
-                }
             }
     }
 }
@@ -89,7 +83,7 @@ struct ApplyEditsResultCard: View {
             displayDiff: displayDiff,
             summary: buildSummary(dto: dto, diff: displayDiff, path: args?.path),
             status: status,
-            isExpandable: (displayDiff?.isEmpty == false) || (toolResultHasPayload(item) && !toolResultIsSummaryOnly(item)),
+            isExpandable: (displayDiff?.isEmpty == false) || toolResultHasInspectableContent(item),
             renderMode: resolvedApplyEditsRenderMode(dto: dto, displayDiff: displayDiff)
         )
     }
@@ -211,13 +205,6 @@ struct ApplyEditsResultCard: View {
         .onChange(of: presentationCacheKey) { _, _ in
             cachedPresentation = buildPresentation()
         }
-        .onChange(of: isMostRecentEdit) { _, isMostRecent in
-            if !isMostRecent, isExpanded {
-                performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                    _isExpanded.automaticBinding.wrappedValue = false
-                }
-            }
-        }
     }
 }
 
@@ -247,7 +234,7 @@ struct CursorNativeEditResultPresentation: Equatable {
             summary: buildSummary(dto: dto, diffs: diffs),
             diffs: diffs,
             status: status,
-            isExpandable: !diffs.isEmpty || (toolResultHasPayload(item) && !toolResultIsSummaryOnly(item)),
+            isExpandable: !diffs.isEmpty || toolResultHasInspectableContent(item),
             renderMode: diffs.isEmpty ? .markdownFallback : .diffPreview
         )
     }
@@ -468,7 +455,7 @@ struct ApplyPatchResultCard: View {
             dto: dto,
             summary: buildSummary(dto: dto, args: args, changeCount: changeCount),
             status: resolvedStatus(from: dto),
-            isExpandable: toolResultHasPayload(item) && !toolResultIsSummaryOnly(item),
+            isExpandable: toolResultHasInspectableContent(item),
             renderMode: resolvedApplyPatchRenderMode(dto: dto)
         )
     }

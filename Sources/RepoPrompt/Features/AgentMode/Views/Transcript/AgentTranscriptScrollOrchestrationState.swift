@@ -1,3 +1,4 @@
+import Combine
 import Observation
 import RepoPromptDesignSystem
 import SwiftUI
@@ -9,22 +10,79 @@ struct AgentTranscriptScrollViewState {
     var presentation = TranscriptPresentationViewState()
 }
 
-/// Tiny reactive store observed exclusively by the floating scroll-to-bottom overlay button
-/// so toggling near-bottom / follow attachment during scrolling never invalidates the
+/// Tiny reactive store observed exclusively by the floating transcript navigation overlay
+/// so toggling scroll / navigation affordances during scrolling never invalidates the
 /// transcript `ScrollView` or `LazyVStack`.
 @MainActor
 @Observable
 final class AgentTranscriptScrollOverlayButtonStore {
     private(set) var showScrollToBottom = false
+    private(set) var showScrollToTop = false
+    private(set) var showResponseHopControls = false
+    private(set) var canHopToPreviousResponse = false
+    private(set) var canHopToNextResponse = false
+    private(set) var hasExpandableToolContent = false
+    private(set) var areToolsBulkFolded = false
     private(set) var showStressForceDetach = false
 
-    func update(showScrollToBottom: Bool, showStressForceDetach: Bool) {
+    func update(
+        showScrollToBottom: Bool,
+        showScrollToTop: Bool = false,
+        showResponseHopControls: Bool = false,
+        canHopToPreviousResponse: Bool = false,
+        canHopToNextResponse: Bool = false,
+        hasExpandableToolContent: Bool = false,
+        areToolsBulkFolded: Bool = false,
+        showStressForceDetach: Bool
+    ) {
         if self.showScrollToBottom != showScrollToBottom {
             self.showScrollToBottom = showScrollToBottom
+        }
+        if self.showScrollToTop != showScrollToTop {
+            self.showScrollToTop = showScrollToTop
+        }
+        if self.showResponseHopControls != showResponseHopControls {
+            self.showResponseHopControls = showResponseHopControls
+        }
+        if self.canHopToPreviousResponse != canHopToPreviousResponse {
+            self.canHopToPreviousResponse = canHopToPreviousResponse
+        }
+        if self.canHopToNextResponse != canHopToNextResponse {
+            self.canHopToNextResponse = canHopToNextResponse
+        }
+        if self.hasExpandableToolContent != hasExpandableToolContent {
+            self.hasExpandableToolContent = hasExpandableToolContent
+        }
+        if self.areToolsBulkFolded != areToolsBulkFolded {
+            self.areToolsBulkFolded = areToolsBulkFolded
         }
         if self.showStressForceDetach != showStressForceDetach {
             self.showStressForceDetach = showStressForceDetach
         }
+    }
+}
+
+struct PendingHistoryPrependAnchor {
+    let tabID: UUID?
+    let anchorBlockID: String
+    let previousContentHeight: CGFloat
+    let previousVisibleMinY: CGFloat
+    let previousBlockCount: Int
+    let requestedAt: Date
+    var appliedCorrectionCount: Int = 0
+}
+
+struct HistoryPrependAnchorState {
+    var isArmedForTopAutoLoad = true
+    var pendingAnchor: PendingHistoryPrependAnchor?
+    var navigationResponseIndex: Int?
+    var navigationTabID: UUID?
+
+    mutating func reset() {
+        isArmedForTopAutoLoad = true
+        pendingAnchor = nil
+        navigationResponseIndex = nil
+        navigationTabID = nil
     }
 }
 
@@ -73,6 +131,8 @@ final class AgentTranscriptScrollEngine: ObservableObject {
     var detachedRebase = DetachedRebaseCaptureState()
     var userScroll = UserScrollInteractionState()
     var bottomScrollOutcome = BottomScrollOutcomeState()
+    var historyPrepend = HistoryPrependAnchorState()
+    let contentOffsetCommandSubject = PassthroughSubject<CGFloat, Never>()
     var programmaticScrollGate = ProgrammaticScrollGate()
     #if DEBUG
         var stressTelemetryState = AgentChatStressTelemetryState()

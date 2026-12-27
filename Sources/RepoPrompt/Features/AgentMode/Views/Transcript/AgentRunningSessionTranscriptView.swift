@@ -137,52 +137,29 @@ private struct AgentSessionTranscriptRows: View {
     let transcript: AgentRunningSessionTranscript
     let windowID: Int
     let projection: AgentWindowSessionProjection?
+    @State private var revealedArchivedRowCount = 40
+
+    private static let archivedPageSize = 60
 
     var body: some View {
         if let snapshot = transcript.snapshot {
-            let hasRows = !snapshot.archivedRows.isEmpty || !snapshot.workingRows.isEmpty
+            let totalArchived = snapshot.archivedRows.count
+            let visibleArchivedCount = min(totalArchived, revealedArchivedRowCount)
+            let hiddenArchivedCount = max(0, totalArchived - visibleArchivedCount)
+            let visibleArchived = visibleArchivedCount > 0 ? Array(snapshot.archivedRows.suffix(visibleArchivedCount)) : []
+            let combinedRows = visibleArchived.isEmpty ? snapshot.workingRows : visibleArchived + snapshot.workingRows
             let hasInteractiveTail = projection != nil && (snapshot.pendingInteraction != nil || snapshot.runState == .running)
-            if !hasRows, !hasInteractiveTail {
+            if combinedRows.isEmpty, !hasInteractiveTail {
                 ContentUnavailableView("No messages yet", systemImage: "text.bubble")
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            if !snapshot.archivedRows.isEmpty {
-                                TranscriptRowStack(rows: snapshot.archivedRows, spacing: 12) { row in
-                                    AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
-                                }
-                            }
-                            if !snapshot.workingRows.isEmpty {
-                                TranscriptRowStack(rows: snapshot.workingRows, spacing: 12) { row in
-                                    AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
-                                }
-                            }
-                            if let projection {
-                                if snapshot.runState == .running {
-                                    HStack(spacing: 8) {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                        Text(snapshot.runningStatusText ?? "Running…")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .padding(.top, 4)
-                                }
-                                // Delegation approvals belong to the loaded requester window only.
-                                if let pending = snapshot.pendingInteraction {
-                                    AgentSharedSessionPendingInteractionView(
-                                        pending: pending,
-                                        target: snapshot.turn.cancellation,
-                                        projection: projection
-                                    )
-                                    .id(projection.id)
-                                }
-                            }
-                        }
-                        .padding()
-                    }
-                    .defaultScrollAnchor(.bottom)
+                    scrollContainer(
+                        snapshot: snapshot,
+                        combinedRows: combinedRows,
+                        hiddenArchivedCount: hiddenArchivedCount,
+                        totalArchived: totalArchived
+                    )
+                    .id(transcript.id)
                     .accessibilityIdentifier("agentRunningSessionTranscript")
                     .onReceive(projection?.revealRequests ?? Empty<UUID, Never>().eraseToAnyPublisher()) { tabID in
                         guard let projection, projection.tabID == tabID, snapshot.pendingInteraction != nil else { return }
@@ -194,6 +171,76 @@ private struct AgentSessionTranscriptRows: View {
             ProgressView("Loading session…")
         } else {
             ContentUnavailableView("Session unavailable", systemImage: "text.bubble")
+        }
+    }
+
+    @ViewBuilder
+    private func scrollContainer(
+        snapshot: AgentRunningSessionTranscript.Snapshot,
+        combinedRows: [AgentChatItem],
+        hiddenArchivedCount: Int,
+        totalArchived: Int
+    ) -> some View {
+        let scrollView = ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if hiddenArchivedCount > 0 {
+                    Button {
+                        revealedArchivedRowCount = min(totalArchived, revealedArchivedRowCount + Self.archivedPageSize)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.up.circle")
+                                .font(.system(size: 11))
+                            Text("Load older messages (\(hiddenArchivedCount) more)")
+                                .font(.system(size: 11, weight: .medium))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.96))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                if !combinedRows.isEmpty {
+                    TranscriptRowStack(rows: combinedRows, spacing: 12) { row in
+                        AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
+                    }
+                }
+                if let projection {
+                    if snapshot.runState == .running {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(snapshot.runningStatusText ?? "Running…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 4)
+                    }
+                    // Delegation approvals belong to the loaded requester window only.
+                    if let pending = snapshot.pendingInteraction {
+                        AgentSharedSessionPendingInteractionView(
+                            pending: pending,
+                            target: snapshot.turn.cancellation,
+                            projection: projection
+                        )
+                        .id(projection.id)
+                    }
+                }
+            }
+            .padding()
+        }
+        if #available(macOS 15.0, *) {
+            scrollView.defaultScrollAnchor(.bottom, for: .initialOffset)
+        } else {
+            scrollView.defaultScrollAnchor(.bottom)
         }
     }
 }

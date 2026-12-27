@@ -67,8 +67,10 @@ struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
             }
         }
         .onAppear {
-            performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                isExpanded = phase == .running || phase == .generatingPlan
+            if phase == .running || phase == .generatingPlan {
+                performAgentToolCardExpansionStateUpdateWithoutAnimation {
+                    isExpanded = true
+                }
             }
         }
         .onChange(of: phase) { _, newPhase in
@@ -78,9 +80,7 @@ struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
                     isExpanded = true
                 }
             case .completed:
-                performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                    isExpanded = false
-                }
+                break
             }
         }
     }
@@ -185,8 +185,10 @@ struct ContextBuilderResultCard: View, ContextBuilderLiveCard {
             }
         }
         .onAppear {
-            performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                isExpanded = phase == .running || phase == .generatingPlan
+            if phase == .running || phase == .generatingPlan {
+                performAgentToolCardExpansionStateUpdateWithoutAnimation {
+                    isExpanded = true
+                }
             }
         }
         .onChange(of: phase) { _, newPhase in
@@ -196,11 +198,7 @@ struct ContextBuilderResultCard: View, ContextBuilderLiveCard {
                     isExpanded = true
                 }
             case .completed:
-                if isActiveCard {
-                    performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                        isExpanded = false
-                    }
-                }
+                break
             }
         }
     }

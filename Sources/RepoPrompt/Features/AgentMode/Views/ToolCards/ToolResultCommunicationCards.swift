@@ -24,6 +24,7 @@ func agentOraclePopoverAction(userInfo: [AnyHashable: Any]?) -> (() -> Void)? {
 struct ChatSendResultCard: View {
     let item: AgentChatItem
     let oracleOpenContext: AgentOracleOpenContext?
+    @AgentTranscriptDisclosure("ChatSendResultCard") private var isExpanded = false
 
     private var isOracleTool: Bool {
         let toolName = (normalizedToolCardName(item.toolName) ?? "").lowercased()
@@ -79,16 +80,28 @@ struct ChatSendResultCard: View {
     var body: some View {
         let userInfo = oracleToolResultPopoverUserInfo(item: item, openContext: oracleOpenContext)
         let action = agentOraclePopoverAction(userInfo: userInfo)
-        StaticToolCardContainer(
-            iconName: toolIcon(for: item.toolName),
-            iconColor: ToolCardAccentResolver.color(for: item.toolName),
-            title: isOracleTool ? "Oracle" : "Chat",
-            subtitle: summary,
-            status: status,
-            timestamp: item.timestamp,
-            headerInteraction: action.map { .tap($0) } ?? .none
-        ) {
-            EmptyView()
+        if let action {
+            StaticToolCardContainer(
+                iconName: toolIcon(for: item.toolName),
+                iconColor: ToolCardAccentResolver.color(for: item.toolName),
+                title: isOracleTool ? "Oracle" : "Chat",
+                subtitle: summary,
+                status: status,
+                timestamp: item.timestamp,
+                headerInteraction: .tap(action)
+            ) {
+                EmptyView()
+            }
+        } else {
+            ToolCardContainer(
+                iconName: toolIcon(for: item.toolName),
+                iconColor: ToolCardAccentResolver.color(for: item.toolName),
+                title: isOracleTool ? "Oracle" : "Chat",
+                subtitle: summary.isEmpty ? storageStatusSubtitle(for: item) : summary,
+                status: status,
+                item: item,
+                isExpanded: $isExpanded
+            )
         }
     }
 }

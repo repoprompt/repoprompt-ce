@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentModeViewModel {
@@ -11,13 +12,14 @@ extension AgentModeViewModel {
         let catalog: [AgentWorkflowDefinition]
     }
 
-    func autoWorkflowIsEligible(session: TabSession, text: String) -> Bool {
+    func autoWorkflowIsEligible(session: TabSession, text: String, scope: AgentSessionRuntimeStore.Scope? = nil) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && !trimmed.hasPrefix("/") && autoWorkflowSessionIsInitial(session)
+        return !trimmed.isEmpty && !trimmed.hasPrefix("/") && autoWorkflowSessionIsInitial(session, scope: scope)
     }
 
-    private func autoWorkflowSessionIsInitial(_ session: TabSession) -> Bool {
-        guard sessions[session.tabID] === session,
+    private func autoWorkflowSessionIsInitial(_ session: TabSession, scope: AgentSessionRuntimeStore.Scope? = nil) -> Bool {
+        let ownerSessions = (scope ?? runtimeSessionStore).sessions
+        guard ownerSessions[session.tabID] === session,
               session.localConversationOrigin != nil,
               session.hasLoadedPersistedState,
               session.providerSessionID == nil,
@@ -44,7 +46,7 @@ extension AgentModeViewModel {
     }
 
     /// Manual choices (including edits made while a judgment was pending) always win.
-    func effectiveWorkflow(session: TabSession, autoWorkflow: AutoWorkflowTurnSelection?) -> AgentWorkflowDefinition? {
+    func effectiveWorkflow(session: TabSession, autoWorkflow: AutoWorkflowTurnSelection?, scope: AgentSessionRuntimeStore.Scope? = nil) -> AgentWorkflowDefinition? {
         if let manual = session.selectedWorkflow { return manual }
         guard let selection = autoWorkflow,
               selection.sessionIdentity == ObjectIdentifier(session),
@@ -52,7 +54,7 @@ extension AgentModeViewModel {
               selection.configuration == modelRouterSettingsStore.autoWorkflowConfiguration(),
               selection.configuration.enabled,
               selection.catalog == autoWorkflowCatalog(for: session),
-              autoWorkflowSessionIsInitial(session)
+              autoWorkflowSessionIsInitial(session, scope: scope)
         else { return nil }
         return selection.workflow
     }
@@ -69,7 +71,7 @@ extension AgentModeViewModel {
         guard !Task.isCancelled, configuration == modelRouterSettingsStore.autoWorkflowConfiguration(),
               generation == session.userWorkflowSelectionMutationGeneration, claim.ownsInput(to: session),
               session.selectedWorkflow == nil,
-              autoWorkflowIsEligible(session: session, text: text),
+              autoWorkflowIsEligible(session: session, text: text, scope: claim.scope),
               let excerpt = AutoEffortTaskSummary.make(from: AgentTaskRoutingTaskExcerpt.make(from: text)),
               let runtime = modelRouterRuntime,
               let backendID = configuration.selectedBackendID,
@@ -109,14 +111,14 @@ extension AgentModeViewModel {
         }
         guard !Task.isCancelled,
               claim.ownsInput(to: session),
-              autoWorkflowIsEligible(session: session, text: text),
+              autoWorkflowIsEligible(session: session, text: text, scope: claim.scope),
               case let .workflow(workflow)? = prepared.selection(for: outcome)
         else { return nil }
         let selection = AutoWorkflowTurnSelection(
             workflow: workflow, sessionIdentity: ObjectIdentifier(session),
             workflowMutationGeneration: generation, configuration: configuration, catalog: catalog
         )
-        return effectiveWorkflow(session: session, autoWorkflow: selection) == workflow ? selection : nil
+        return effectiveWorkflow(session: session, autoWorkflow: selection, scope: claim.scope) == workflow ? selection : nil
     }
 }
 

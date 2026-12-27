@@ -13,7 +13,8 @@ extension AgentModeViewModel {
                     if presentationStore !== ui.composer { presentationStore.pendingSubmissions[claim.attempt.id] = nil }
                 }
                 return await executePresentedComposerSubmitAttempt(
-                    text: text, claim: claim, createAndActivateSessionTab: active ? nil : { nil }
+                    text: text, claim: claim,
+                    createAndActivateSessionTab: (active || claim.foregroundDraftCarrier != nil) ? nil : { nil }
                 )
             })
         case let .rejected(rejection):
@@ -75,7 +76,9 @@ extension AgentModeViewModel {
               let claim = composerSubmitRuntime.cleanupClaim(attempt: attempt, session: session) else { return nil }
         // Once a canonical writer is bound, navigation releases presentation only.
         if !explicitCancellation, claim.canonicalHost != nil,
-           claim.attempt.target.route == .existingAgentSession || claim.sourceSession.isUnsentForegroundComposer
+           claim.attempt.target.route == .existingAgentSession
+           || claim.sourceSession.isUnsentForegroundComposer
+           || claim.foregroundDraftCarrier != nil
         {
             return nil
         }

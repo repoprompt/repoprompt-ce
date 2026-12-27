@@ -363,7 +363,7 @@ extension AgentModeViewModel {
         }
         let effortPolicy = autoEffortTurnPolicy(for: claim.canonicalHost)
         let judgingText = Self.automationJudgingText(original: repromptDispatchOriginals[claim.attempt.id] ?? claim.attempt.rawDraftSnapshot, reprompted: repromptedText)
-        let judgedWorkflow = effectiveWorkflow(session: session, autoWorkflow: autoWorkflow)
+        let judgedWorkflow = effectiveWorkflow(session: session, autoWorkflow: autoWorkflow, scope: claim.scope)
         let choice: (selection: AutoEffortTurnSelection?, audit: AgentAutomationTurnAudit.Feature)
         if let speculation = reusableRepromptEffort(claim: claim, approved: repromptedText, session: session, autoWorkflow: autoWorkflow),
            let task = speculation.effortTask
@@ -383,7 +383,7 @@ extension AgentModeViewModel {
         }
         var selection = choice.selection
         var effortAudit = choice.audit
-        if judgedWorkflow != effectiveWorkflow(session: session, autoWorkflow: autoWorkflow) {
+        if judgedWorkflow != effectiveWorkflow(session: session, autoWorkflow: autoWorkflow, scope: claim.scope) {
             selection = nil
             if effortAudit.judgmentRequested {
                 effortAudit.decision = .fallback

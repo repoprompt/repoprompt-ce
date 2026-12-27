@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -1669,5 +1670,241 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         await presentedTask.value
         XCTAssertEqual(presentedDelayCalls, 1)
         XCTAssertEqual(session.items.last?.text, "background chunk foreground chunk")
+    }
+
+    func testTranscriptUIStoreReusesRenderEntriesWhenOnlyAuxiliaryStateChanges() {
+        let store = AgentTranscriptUIStore()
+        let tabID = UUID()
+        let assistantItem = AgentChatItem.assistant("Streaming response content", sequenceIndex: 1)
+        let block = AgentTranscriptRenderBlock(
+            id: "block:\(assistantItem.id.uuidString)",
+            kind: .standaloneAssistant,
+            turnID: UUID(),
+            retentionTier: .full,
+            rows: [assistantItem],
+            isArchived: false,
+            primaryAnchor: nil,
+            anchorActivityID: assistantItem.id,
+            activityIDs: [assistantItem.id]
+        )
+        let presentation = AgentTranscriptPresentationSnapshot(
+            tabID: tabID,
+            revision: 1,
+            visibleBlocks: [block],
+            workingBlocks: [block],
+            visibleRows: [assistantItem],
+            workingRows: [assistantItem],
+            metadata: .init(recentAssistantItemIDs: [assistantItem.id])
+        )
+        var snapshot = AgentTranscriptUISnapshot.empty
+        snapshot.currentTabID = tabID
+        snapshot.presentation = presentation
+        snapshot.presentationRevision = 1
+        snapshot.panePresentation = .transcript
+
+        store.update(snapshot)
+        let initialEntries = store.snapshot.renderEntries
+        XCTAssertNotNil(initialEntries)
+        XCTAssertTrue(initialEntries?.matches(blocks: [block], recentAssistantItemIDs: [assistantItem.id]) == true)
+
+        var auxiliaryUpdate = snapshot
+        auxiliaryUpdate.runtimeFooterByItemID = [
+            assistantItem.id: AgentMessageRuntimeFooter(
+                itemID: assistantItem.id,
+                anchorDate: Date(),
+                completedDate: Date(),
+                statusText: "Done"
+            )
+        ]
+        auxiliaryUpdate.renderEntries = nil
+        store.update(auxiliaryUpdate)
+        XCTAssertEqual(store.snapshot.renderEntries?.entries.map(\.id), initialEntries?.entries.map(\.id))
+        XCTAssertFalse(initialEntries?.matches(blocks: [block], recentAssistantItemIDs: []) == true)
+    }
+
+    func testBulkToolDisclosureOverridesAndAllowsIndividualToggle() {
+        let store = AgentTranscriptUIStore()
+        let workspaceID = UUID()
+        let tabA = UUID()
+        let tabB = UUID()
+        let itemID = UUID()
+        let keyA = AgentTranscriptUIStore.DisclosureKey(
+            workspaceID: workspaceID, tabID: tabA, itemID: itemID, control: "BashResultCard"
+        )
+        let keyB = AgentTranscriptUIStore.DisclosureKey(
+            workspaceID: workspaceID, tabID: tabB, itemID: itemID, control: "BashResultCard"
+        )
+
+        store.setDisclosureChoice(true, for: keyA)
+        store.setDisclosureChoice(true, for: keyB)
+        store.setBlockDisclosureChoice(true, workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1")
+
+        let initialRevision = store.bulkToolDisclosureRevision
+        store.setAllToolDisclosures(expanded: false, workspaceID: workspaceID, tabID: tabA)
+
+        XCTAssertEqual(store.bulkToolDisclosureRevision, initialRevision + 1)
+        XCTAssertEqual(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID), false)
+        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"), false)
+        XCTAssertNil(store.disclosureChoice(for: keyA))
+        XCTAssertEqual(store.disclosureChoice(for: keyB), true)
+        XCTAssertNil(store.activeBulkToolFoldTarget(for: tabB, workspaceID: workspaceID))
+
+        store.setBlockDisclosureChoice(true, workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1")
+        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"), true)
+
+        store.setAllToolDisclosures(expanded: true, workspaceID: workspaceID, tabID: tabA)
+        XCTAssertEqual(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID), true)
+        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"), true)
+
+        store.clearDisclosureChoices(for: tabA)
+        XCTAssertNil(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID))
+        XCTAssertNil(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"))
+    }
+
+    func testSummaryOnlyToolResultWithArgsOrSummaryRemainsInspectable() {
+        let summaryOnlyWithArgs = AgentChatItem(
+            id: UUID(),
+            timestamp: Date(),
+            kind: .toolResult,
+            text: "",
+            toolName: "read_file",
+            toolArgsJSON: #"{"path":"Sources/App.swift"}"#,
+            toolResultJSON: #"{"summary_only":true,"summary_text":"App.swift • Lines 1-40"}"#,
+            sequenceIndex: 1
+        )
+        XCTAssertFalse(toolResultHasPayload(summaryOnlyWithArgs))
+        XCTAssertTrue(toolResultHasInspectableContent(summaryOnlyWithArgs))
+
+        let summaryOnlyWithoutArgs = AgentChatItem(
+            id: UUID(),
+            timestamp: Date(),
+            kind: .toolResult,
+            text: "",
+            toolName: "read_file",
+            toolArgsJSON: nil,
+            toolResultJSON: #"{"summary_only":true,"summary_text":"Compacted"}"#,
+            sequenceIndex: 2
+        )
+        XCTAssertTrue(toolResultHasInspectableContent(summaryOnlyWithoutArgs))
+
+        let emptyToolResult = AgentChatItem(
+            id: UUID(),
+            timestamp: Date(),
+            kind: .toolResult,
+            text: "",
+            toolName: "read_file",
+            toolArgsJSON: nil,
+            toolResultJSON: #"{"summary_only":true}"#,
+            sequenceIndex: 3
+        )
+        XCTAssertFalse(toolResultHasInspectableContent(emptyToolResult))
+    }
+
+    func testDefaultTailWindowRetainsMediumSessionsWithoutPrematureCollapse() {
+        func makeCompletedTurns(count: Int) -> AgentTranscript {
+            var items: [AgentChatItem] = []
+            items.reserveCapacity(count * 2)
+            var sequence = 1
+            for index in 0 ..< count {
+                items.append(AgentChatItem.user("Prompt \(index)", sequenceIndex: sequence))
+                sequence += 1
+                items.append(AgentChatItem.assistant("Answer \(index)", sequenceIndex: sequence))
+                sequence += 1
+            }
+            return AgentTranscriptIO.buildTranscript(
+                from: items,
+                terminalState: .completed,
+                nextSequenceIndex: sequence,
+                compact: false
+            )
+        }
+
+        let sixtyTurns = makeCompletedTurns(count: 60)
+        let sixtyProjection = AgentTranscriptProjectionBuilder.build(from: sixtyTurns)
+        let sixtyWindow = AgentTranscriptProjectionBuilder.tailWindowedProjection(
+            from: sixtyProjection,
+            transcript: sixtyTurns,
+            isExpanded: false
+        )
+        XCTAssertFalse(
+            sixtyWindow.workingBlocks.contains(where: { $0.kind == .collapsedHistoryRange }),
+            "60 completed turns should load without collapsing into a hidden-history banner"
+        )
+
+        let oneFortyTurns = makeCompletedTurns(count: 140)
+        let oneFortyProjection = AgentTranscriptProjectionBuilder.build(from: oneFortyTurns)
+        let oneFortyWindow = AgentTranscriptProjectionBuilder.tailWindowedProjection(
+            from: oneFortyProjection,
+            transcript: oneFortyTurns,
+            isExpanded: false
+        )
+        let collapsedBlock = oneFortyWindow.workingBlocks.first(where: { $0.kind == .collapsedHistoryRange })
+        XCTAssertEqual(collapsedBlock?.collapsedHistoryRange?.hiddenTurnCount, 20)
+    }
+
+    func testOverlayButtonStoreTracksAllNavigationControlsWithoutRedundantPublishes() {
+        let store = AgentTranscriptScrollOverlayButtonStore()
+        var firstChangeCount = 0
+        withObservationTracking {
+            _ = (
+                store.showScrollToBottom,
+                store.showScrollToTop,
+                store.showResponseHopControls,
+                store.canHopToPreviousResponse,
+                store.canHopToNextResponse,
+                store.hasExpandableToolContent,
+                store.areToolsBulkFolded,
+                store.showStressForceDetach
+            )
+        } onChange: {
+            firstChangeCount += 1
+        }
+
+        store.update(
+            showScrollToBottom: true,
+            showScrollToTop: true,
+            showResponseHopControls: true,
+            canHopToPreviousResponse: true,
+            canHopToNextResponse: false,
+            hasExpandableToolContent: true,
+            areToolsBulkFolded: false,
+            showStressForceDetach: false
+        )
+        XCTAssertEqual(firstChangeCount, 1)
+        XCTAssertTrue(store.showScrollToTop)
+        XCTAssertTrue(store.showScrollToBottom)
+        XCTAssertTrue(store.showResponseHopControls)
+        XCTAssertTrue(store.canHopToPreviousResponse)
+        XCTAssertFalse(store.canHopToNextResponse)
+        XCTAssertTrue(store.hasExpandableToolContent)
+        XCTAssertFalse(store.areToolsBulkFolded)
+
+        var redundantChangeCount = 0
+        withObservationTracking {
+            _ = (
+                store.showScrollToBottom,
+                store.showScrollToTop,
+                store.showResponseHopControls,
+                store.canHopToPreviousResponse,
+                store.canHopToNextResponse,
+                store.hasExpandableToolContent,
+                store.areToolsBulkFolded,
+                store.showStressForceDetach
+            )
+        } onChange: {
+            redundantChangeCount += 1
+        }
+
+        store.update(
+            showScrollToBottom: true,
+            showScrollToTop: true,
+            showResponseHopControls: true,
+            canHopToPreviousResponse: true,
+            canHopToNextResponse: false,
+            hasExpandableToolContent: true,
+            areToolsBulkFolded: false,
+            showStressForceDetach: false
+        )
+        XCTAssertEqual(redundantChangeCount, 0)
     }
 }

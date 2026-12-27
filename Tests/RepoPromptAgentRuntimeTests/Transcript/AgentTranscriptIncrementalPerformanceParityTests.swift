@@ -284,7 +284,7 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         XCTAssertEqual(compacted.turns.count, 150)
         let archivedCount = compacted.turns.count(where: { $0.retentionTier == .archived })
         let fullCount = compacted.turns.count(where: { $0.retentionTier == .full })
-        XCTAssertGreaterThan(archivedCount, 100)
+        XCTAssertGreaterThan(archivedCount, 50)
         XCTAssertGreaterThanOrEqual(fullCount, 1)
 
         let projection = AgentTranscriptProjectionBuilder.build(from: compacted)

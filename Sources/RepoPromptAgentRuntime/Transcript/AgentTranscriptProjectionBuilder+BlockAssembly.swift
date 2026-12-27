@@ -6,7 +6,7 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 extension AgentTranscriptProjectionBuilder {
-    static let globalDetailedToolTailLimit = 8
+    static let globalDetailedToolTailLimit = 24
 
     enum ActivityRenderClass {
         case conclusion

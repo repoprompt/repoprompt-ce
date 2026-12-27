@@ -4,6 +4,21 @@ func toolResultHasPayload(_ item: AgentChatItem) -> Bool {
     toolResultHasPayload(raw: item.toolResultJSON, object: ToolJSON.rawObject(from: item.toolResultJSON))
 }
 
+/// Whether a tool card has either a full result payload OR inspectable arguments/summary metadata
+/// so the user can always click to inspect what was run even after storage compaction.
+func toolResultHasInspectableContent(_ item: AgentChatItem) -> Bool {
+    if toolResultHasPayload(item) {
+        return true
+    }
+    if let args = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines), !args.isEmpty {
+        return true
+    }
+    if storageStatusSubtitle(for: item) != nil {
+        return true
+    }
+    return false
+}
+
 /// A stored render summary can accompany a full result. Only the retention flag
 /// makes it nonexpandable. Plain-text results need no JSON wrapper to expand.
 func toolResultHasPayload(raw: String?, object: [String: Any]?) -> Bool {

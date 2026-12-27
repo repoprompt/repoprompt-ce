@@ -29,6 +29,7 @@ extension AgentModeViewModel {
             return
         }
         ui.sharedSession.detach()
+        dispatchPendingBackgroundRepromptAutoSends(excluding: tabID)
         let activationGeneration = advanceSessionActivationGeneration()
         noteSidebarRestoreSelection(tabID)
         let shouldDeferForWorkspaceSwitch = !allowDuringWorkspaceSwitch && workspaceManager?.isSwitchingWorkspace == true

@@ -204,6 +204,13 @@ extension AgentModeViewModel {
         return true
     }
 
+    func dispatchPendingBackgroundRepromptAutoSends(excluding activeTabID: UUID?) {
+        for operation in Array(repromptOperations.values) where operation.sourceTabID != activeTabID {
+            guard repromptUIStore.autoSendRequests[operation.sourceTabID] != nil else { continue }
+            sendBackgroundRepromptIfReady(operation)
+        }
+    }
+
     /// The visible editor retains its native-edit/IME fence. An offscreen operation has no
     /// editor to drive auto-send, so it hands the same exact draft to the ordinary submit owner.
     func sendBackgroundRepromptIfReady(_ operation: AgentRepromptOperation) {
@@ -222,8 +229,8 @@ extension AgentModeViewModel {
             operation.invalidate(reason: "The prepared turn could not be admitted. Review the draft before sending.")
             return
         }
-        Task { @MainActor [self] in
-            _ = await executePresentedComposerSubmitAttempt(text: request.text, claim: claim)
+        _ = claim.scope.retainMessageEffect(for: claim.sourceSession) { [self] in
+            await executePresentedComposerSubmitAttempt(text: request.text, claim: claim)
         }
     }
 

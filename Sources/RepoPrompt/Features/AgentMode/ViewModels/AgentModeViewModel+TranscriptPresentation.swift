@@ -35,12 +35,16 @@ extension AgentModeViewModel {
             }
             return toolName == "apply_edits" || toolName == "apply_patch"
         })?.id
-        var recentAssistantItemIDs = Set(
-            visibleRows
-                .filter { $0.kind == .assistant || $0.kind == .assistantInline }
-                .suffix(2)
-                .map(\.id)
-        )
+        var recentAssistantItemIDs = Set<UUID>()
+        recentAssistantItemIDs.reserveCapacity(3)
+        for item in visibleRows.reversed() {
+            if item.kind == .assistant || item.kind == .assistantInline {
+                recentAssistantItemIDs.insert(item.id)
+                if recentAssistantItemIDs.count == 2 {
+                    break
+                }
+            }
+        }
         if runState.isActive,
            let previousTurn = transcript.turns.dropLast().last
         {

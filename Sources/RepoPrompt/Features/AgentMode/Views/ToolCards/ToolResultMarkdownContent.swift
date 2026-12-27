@@ -13,11 +13,30 @@ struct ToolMarkdownExpandedContent: View {
     }
 
     private var output: ToolResultMarkdownRenderer.Output? {
-        ToolResultMarkdownRenderer.render(
+        if toolResultIsSummaryOnly(item) {
+            return nil
+        }
+        return ToolResultMarkdownRenderer.render(
             toolName: item.toolName,
             argsJSON: item.toolArgsJSON,
             resultPayload: item.toolResultJSON ?? item.text
         )
+    }
+
+    private var formattedArgsText: String? {
+        guard let rawArgs = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawArgs.isEmpty
+        else {
+            return nil
+        }
+        if let data = rawArgs.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data),
+           let prettyData = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+           let pretty = String(data: prettyData, encoding: .utf8)
+        {
+            return pretty
+        }
+        return rawArgs
     }
 
     var body: some View {
@@ -29,6 +48,24 @@ struct ToolMarkdownExpandedContent: View {
             } else {
                 ToolScrollableMarkdownTextView(text: output.text, maxHeight: maxHeight)
             }
+        } else if toolResultIsSummaryOnly(item) {
+            VStack(alignment: .leading, spacing: 6) {
+                if let formattedArgsText {
+                    ToolScrollableMarkdownTextView(text: formattedArgsText, maxHeight: min(maxHeight, 160))
+                }
+                if let summary = storageStatusSubtitle(for: item) {
+                    Text(summary)
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                }
+                Text("Full tool output was compacted for storage.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10.5))
+                    .foregroundColor(.secondary.opacity(0.8))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let formattedArgsText {
+            ToolScrollableMarkdownTextView(text: formattedArgsText, maxHeight: min(maxHeight, 200))
         } else {
             Text("No result")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 11, design: .monospaced))

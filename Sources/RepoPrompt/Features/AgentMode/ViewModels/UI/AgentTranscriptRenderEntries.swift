@@ -111,6 +111,26 @@ struct AgentTranscriptRenderEntries {
         } ?? false
     }
 
+    func matches(
+        blocks: [AgentTranscriptRenderBlock],
+        recentAssistantItemIDs: Set<UUID>
+    ) -> Bool {
+        guard recentAssistantItemIDs == sourceRecentAssistantItemIDs,
+              blocks.count == sourceBlocks.count
+        else {
+            return false
+        }
+        if Self.sameArrayStorage(blocks, sourceBlocks) {
+            return true
+        }
+        for idx in blocks.indices {
+            if !Self.blockSharesUnchangedStorage(blocks[idx], sourceBlocks[idx]) {
+                return false
+            }
+        }
+        return true
+    }
+
     private static func sameArrayStorage<T>(_ lhs: [T], _ rhs: [T]) -> Bool {
         guard lhs.count == rhs.count else { return false }
         if lhs.isEmpty { return true }
