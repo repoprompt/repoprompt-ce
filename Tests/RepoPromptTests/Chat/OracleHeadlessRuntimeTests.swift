@@ -208,7 +208,7 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
         var progressSnapshots: [String] = []
         let runtime = OracleHeadlessRuntime(
             sendPrompt: { _, _ in
-                await sendRanOnMainThread.record(Thread.isMainThread ? "main" : "background")
+                await sendRanOnMainThread.record(Self.callingThread())
                 let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
                     for index in 1 ... 10 {
                         continuation.yield(
@@ -371,6 +371,10 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
         let output = try await newer.value
         XCTAssertEqual(output.text, "new answer")
         XCTAssertFalse(runtime.hasActiveStream(for: tabID))
+    }
+
+    private static func callingThread() -> String {
+        Thread.isMainThread ? "main" : "background"
     }
 
     private static func waitUntil(
