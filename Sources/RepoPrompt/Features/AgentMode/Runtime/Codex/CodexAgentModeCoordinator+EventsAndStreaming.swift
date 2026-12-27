@@ -39,15 +39,15 @@ extension CodexAgentModeCoordinator {
             runID: runID,
             attemptID: capturedOwner?.attemptID,
             clientNameHint: AgentProviderKind.codexExec.mcpClientNameHint,
-            onCalled: { [weak self, weak session] invocationID, toolName, args in
+            onCalled: { [weak self, weak session] invocationID, toolName, argsJSON in
                 guard let self, let session else { return }
                 if let capturedOwner, !session.isCurrentRunAttemptForCurrentBinding(capturedOwner, expectedRunID: runID) { return }
-                handleCodexToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
+                handleCodexToolCall(invocationID: invocationID, toolName: toolName, argsJSON: argsJSON, session: session)
             },
-            onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
+            onCompleted: { [weak self, weak session] invocationID, toolName, argsJSON, resultJSON, isError in
                 guard let self, let session else { return }
                 if let capturedOwner, !session.isCurrentRunAttemptForCurrentBinding(capturedOwner, expectedRunID: runID) { return }
-                handleCodexToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
+                handleCodexToolResult(invocationID: invocationID, toolName: toolName, argsJSON: argsJSON, resultJSON: resultJSON, isError: isError, session: session)
             }
         )
     }
@@ -55,7 +55,7 @@ extension CodexAgentModeCoordinator {
     func handleCodexToolCall(
         invocationID: UUID?,
         toolName: String,
-        args: [String: Value]?,
+        argsJSON: String?,
         session: AgentTabSession
     ) {
         guard isRepoPromptTrackerToolName(toolName) else { return }
@@ -68,7 +68,6 @@ extension CodexAgentModeCoordinator {
         updateCodexStallWatchdogState(for: session)
         sealAssistantBoundary(session)
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
-        let argsJSON = Self.encodeArgsToJSON(args)
         let toolItem = AgentChatItem.toolCall(
             name: toolName,
             invocationID: invocationID,
@@ -82,7 +81,7 @@ extension CodexAgentModeCoordinator {
     func handleCodexToolResult(
         invocationID: UUID?,
         toolName: String,
-        args: [String: Value]?,
+        argsJSON: String?,
         resultJSON: String,
         isError: Bool,
         session: AgentTabSession
@@ -99,7 +98,7 @@ extension CodexAgentModeCoordinator {
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
         let canonicalToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
         // Without an invocation ID even a name-only match can have different arguments.
-        let fallbackArgsJSON = invocationID == nil ? Self.encodeArgsToJSON(args) : nil
+        let fallbackArgsJSON = invocationID == nil ? argsJSON : nil
         var correlationPath = "none"
         var inspectedItemCount = 0
         let matchingIndex: Int? = {
@@ -183,7 +182,7 @@ extension CodexAgentModeCoordinator {
         {
             existingArgs
         } else {
-            Self.encodeArgsToJSON(args)
+            argsJSON
         }
         applyCodexToolResult(
             matchedIndex: matchingIndex, updateInvocationID: false, toolName: toolName,
@@ -229,22 +228,6 @@ extension CodexAgentModeCoordinator {
             return false
         }
         return CodexNativeSessionController.applyPatchResultIndicatesRunning(raw: incomingResultJSON)
-    }
-
-    private static let toolArgsEncoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return encoder
-    }()
-
-    private static func encodeArgsToJSON(_ args: [String: Value]?) -> String? {
-        guard let args, !args.isEmpty else { return nil }
-        do {
-            let data = try toolArgsEncoder.encode(args)
-            return String(data: data, encoding: .utf8)
-        } catch {
-            return nil
-        }
     }
 
     private func enqueueAssistantDelta(

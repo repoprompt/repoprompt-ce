@@ -63,9 +63,8 @@ extension AgentSessionLinkExecutionRuntime {
     ///
     /// Live reads (`agentSessionLinkTranscriptPage`) memoize this projection per session keyed by
     /// `AgentTabSession.remoteTranscriptMutationRevision` (which increments and clears the cache on
-    /// every `session.transcript` write), turning repeated polls and multi-page reads on an
-    /// unchanged transcript from `O(transcript)` into `O(page)`. Cache misses still materialize off
-    /// `@MainActor` so even a first read against a long transcript never stalls the UI.
+    /// every `session.transcript` write). Repeated reads skip projection and sorting but still
+    /// resolve the cursor and sanitize each page for its reader. Misses materialize off the actor.
     nonisolated static func canonicalTranscript(
         from transcript: AgentTranscript,
         sourceItemsRevision: UInt64?
@@ -144,7 +143,7 @@ extension AgentSessionLinkExecutionRuntime {
             // Stands in for a lifecycle change landing inside the materialization above: the page
             // exists, and the gate below has not decided yet. See
             // `test_afterSessionLinkTranscriptPageMaterialized`.
-            await test_afterSessionLinkTranscriptPageMaterialized?()
+            await test_afterSessionLinkTranscriptPageMaterialized?(cachedCanonical != nil)
         #endif
         guard sourceIsAvailable(), !Task.isCancelled else { return .failure(.endpointInvalidated) }
         switch transcriptWriter(for: candidate) {

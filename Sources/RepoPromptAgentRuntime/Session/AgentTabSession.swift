@@ -166,7 +166,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package private(set) var remoteTranscriptMutationRevision: UInt64 = 0
     /// Revision-keyed canonical transcript cache for overseen `agent_run` / `agent_manage`
-    /// reads. Cleared immediately whenever `transcript` changes so repeated polls stay O(page).
+    /// reads. Invalidated on every transcript write, even if the source items have not changed.
     @ObservationIgnored package var cachedCanonicalLinkTranscript: (transcriptRevision: UInt64, canonical: AgentSessionLinkCanonicalTranscript)?
     /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state.
     package var uiState = AgentTabSessionUIState()

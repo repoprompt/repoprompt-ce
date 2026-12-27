@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 /// The canonical user-visible conversation for one live endpoint, plus the metadata the sanitizer
 /// and read cursors need.
@@ -27,25 +26,12 @@ package struct AgentSessionLinkCanonicalTranscript: Equatable {
         self.sourceItemsRevision = sourceItemsRevision
     }
 
-    #if DEBUG
-        private nonisolated static let canonicalBuildObserver = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(
-            initialState: nil
-        )
-
-        package nonisolated static func test_setCanonicalBuildObserver(_ observer: (@Sendable () -> Void)?) {
-            canonicalBuildObserver.withLock { $0 = observer }
-        }
-    #endif
-
     /// Pure canonical projection: runtime tool-result policy, then the canonical archived + working
     /// projection builder.
     package nonisolated static func make(
         from transcript: AgentTranscript,
         sourceItemsRevision: UInt64?
     ) -> AgentSessionLinkCanonicalTranscript {
-        #if DEBUG
-            canonicalBuildObserver.withLock { $0 }?()
-        #endif
         // `runtimeTranscript` applies the shared tool-result policy and returns the projection it
         // stabilized against, so the rows below match the policy-sanitized transcript exactly. The
         // oversight-only sanitizer then applies its stricter final layer on top of every row.

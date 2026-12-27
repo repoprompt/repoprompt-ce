@@ -1,5 +1,4 @@
 import Foundation
-import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -126,6 +125,7 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
 
     func testTheGrantedIncarnationStillReads() async throws {
         let fixture = try makeFixture()
+        await fixture.session.derivedTranscriptRefreshTask?.value
         let result = await page(fixture)
         guard case let .success(value) = result else {
             return XCTFail("expected a page, got \(result)")
@@ -198,7 +198,7 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
     func testReadRefusesWhenTheEndpointIsReboundWhileTheOffActorPageIsInFlight() async throws {
         let fixture = try makeFixture()
         fixture.viewModel.linkExecutionRuntime.test_afterSessionLinkTranscriptPageMaterialized = {
-            @MainActor [session = fixture.session] in
+            @MainActor [session = fixture.session] _ in
             let generation = session.beginPersistentBindingTransition()
             session.finishPersistentBindingTransition(generation: generation)
         }
@@ -224,7 +224,7 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
         let runtime = fixture.viewModel.linkExecutionRuntime
         let original = try runtime.transcriptWriter(for: fixture.candidate).get()
         defer { runtime.test_afterSessionLinkTranscriptPageMaterialized = nil }
-        runtime.test_afterSessionLinkTranscriptPageMaterialized = {
+        runtime.test_afterSessionLinkTranscriptPageMaterialized = { _ in
             original.scope.replaceSessions([:])
             original.scope.replaceSessions([fixture.tabID: fixture.session])
         }
@@ -259,44 +259,61 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
 
     func testReadCachesCanonicalTranscriptPerRevisionAndInvalidatesOnTranscriptUpdate() async throws {
         let fixture = try makeFixture()
-        let buildCount = OSAllocatedUnfairLock<Int>(initialState: 0)
-        AgentSessionLinkCanonicalTranscript.test_setCanonicalBuildObserver {
-            buildCount.withLock { $0 += 1 }
-        }
-        defer { AgentSessionLinkCanonicalTranscript.test_setCanonicalBuildObserver(nil) }
-
-        // Ensure derived transcript is populated before measuring repeated reads.
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
+        await fixture.session.derivedTranscriptRefreshTask?.value
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        var hits: [Bool] = []
+        runtime.test_afterSessionLinkTranscriptPageMaterialized = { hits.append($0) }
+        defer { runtime.test_afterSessionLinkTranscriptPageMaterialized = nil }
         XCTAssertNil(fixture.session.cachedCanonicalLinkTranscript)
 
         guard case let .success(firstPage) = await page(fixture) else {
             return XCTFail("Expected first page to succeed")
         }
         XCTAssertEqual(firstPage.items.map(\.text), ["first request", "first response"])
-        XCTAssertEqual(buildCount.withLock { $0 }, 1)
         XCTAssertEqual(
             fixture.session.cachedCanonicalLinkTranscript?.transcriptRevision,
             fixture.session.remoteTranscriptMutationRevision
         )
 
-        // Repeated reads on an unchanged transcript reuse the cached canonical projection (O(page)).
+        // A different reader can reuse the projection.
         guard case let .success(secondPage) = await page(fixture) else {
             return XCTFail("Expected second page to succeed")
         }
         XCTAssertEqual(secondPage.items.map(\.text), ["first request", "first response"])
-        XCTAssertEqual(buildCount.withLock { $0 }, 1)
 
-        // Updating session.transcript immediately clears the cache and advances the revision.
+        XCTAssertEqual(hits, [false, true])
+
+        // A real append and refresh must invalidate the cached projection.
         fixture.session.appendItem(
             AgentChatItem.assistant("second response", sequenceIndex: fixture.session.nextSequenceIndex)
         )
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
+        await fixture.session.derivedTranscriptRefreshTask?.value
         XCTAssertNil(fixture.session.cachedCanonicalLinkTranscript)
 
         guard case let .success(thirdPage) = await page(fixture) else {
             return XCTFail("Expected third page to succeed after transcript update")
         }
         XCTAssertEqual(thirdPage.items.map(\.text), ["first request", "first response", "second response"])
-        XCTAssertEqual(buildCount.withLock { $0 }, 2)
+        XCTAssertEqual(hits, [false, true, false])
+    }
+
+    func testReadDoesNotCacheAProjectionSupersededDuringMaterialization() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        await session.derivedTranscriptRefreshTask?.value
+        let revision = session.sourceItemsRevision
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        runtime.test_afterSessionLinkTranscriptPageMaterialized = { _ in
+            // The asynchronous projector may replace the transcript without another source edit.
+            session.transcript = .empty
+        }
+        let snapshot = try await page(fixture).get()
+        runtime.test_afterSessionLinkTranscriptPageMaterialized = nil
+        XCTAssertEqual(snapshot.items.map(\.text), ["first request", "first response"])
+        XCTAssertEqual(session.sourceItemsRevision, revision)
+        XCTAssertNil(session.cachedCanonicalLinkTranscript)
+        let current = try await page(fixture).get()
+        XCTAssertTrue(current.items.isEmpty)
+        XCTAssertEqual(session.cachedCanonicalLinkTranscript?.transcriptRevision, session.remoteTranscriptMutationRevision)
     }
 }

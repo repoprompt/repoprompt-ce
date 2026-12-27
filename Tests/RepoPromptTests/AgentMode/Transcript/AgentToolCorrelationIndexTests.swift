@@ -1,5 +1,6 @@
 #if DEBUG
     import Foundation
+    import MCP
     import XCTest
     @_spi(TestSupport) @testable import RepoPromptApp
 
@@ -104,6 +105,57 @@
             session.testAssertSourceItemDerivedStateIsConsistent()
         }
 
+        func testTrackerDeliversEachInvocationsArgumentsInMailboxOrder() async throws {
+            let controller = AgentToolTrackingController()
+            let manager = ServerNetworkManager.shared
+            let run = UUID()
+            let first = UUID()
+            let second = UUID()
+            let missing = UUID()
+            var events: [(UUID, String?)] = []
+            await controller.startTracking(runID: run, clientNameHint: nil, onCalled: { id, _, json in
+                events.append((id, json))
+            }, onCompleted: { id, _, json, _, _ in
+                events.append((id, json))
+            })
+            let args: [String: Value] = ["path": .string("first")]
+            await manager.fireToolCalledObservers(runID: run, invocationID: first, toolName: "read_file", args: args)
+            await manager.fireToolCalledObservers(runID: run, invocationID: second, toolName: "read_file", args: ["path": .string("second")])
+            await manager.fireToolCompletedObservers(
+                runID: run, invocationID: second, toolName: "read_file", args: ["path": .string("changed")], resultJSON: "{}", isError: false
+            )
+            await manager.fireToolCompletedObservers(
+                runID: run, invocationID: first, toolName: "read_file", args: args, resultJSON: "{}", isError: false
+            )
+            await manager.fireToolCalledObservers(runID: run, invocationID: missing, toolName: "read_file", args: args)
+            await manager.fireToolCompletedObservers(
+                runID: run, invocationID: missing, toolName: "read_file", args: nil, resultJSON: "{}", isError: true
+            )
+            await controller.waitForPendingEventDeliveries()
+            await controller.stopTracking()
+
+            XCTAssertEqual(events.map(\.0), [first, second, second, first, missing, missing])
+            let paths = try events.map { event -> String? in
+                guard let json = event.1 else { return nil }
+                return try JSONDecoder().decode([String: String].self, from: Data(json.utf8))["path"]
+            }
+            XCTAssertEqual(paths, ["first", "second", "changed", "first", "first", nil])
+        }
+
+        func testClaudeCompletionWithoutCallRetainsArguments() throws {
+            let handler = ClaudeAgentToolTrackingHandler()
+            let session = AgentModeViewModel.TabSession(tabID: UUID())
+            let id = UUID()
+            let json = #"{"path":"Sources/Active.swift"}"#
+            handler.handleTrackerToolResult(
+                invocationID: id, toolName: "read_file", argsJSON: json, resultJSON: "{}", isError: false, session: session
+            )
+            let item = try XCTUnwrap(session.items.first)
+            XCTAssertEqual(item.kind, .toolResult)
+            XCTAssertEqual(item.toolInvocationID, id)
+            XCTAssertEqual(item.toolArgsJSON, json)
+        }
+
         func testRunningSteeringUserItemPreservesInFlightToolCorrelation() {
             let handler = ClaudeAgentToolTrackingHandler()
             let session = AgentModeViewModel.TabSession(tabID: UUID())
@@ -126,7 +178,7 @@
             handler.handleTrackerToolResult(
                 invocationID: invocationID,
                 toolName: "read_file",
-                args: nil,
+                argsJSON: nil,
                 resultJSON: #"{"content":"ok"}"#,
                 isError: false,
                 session: session

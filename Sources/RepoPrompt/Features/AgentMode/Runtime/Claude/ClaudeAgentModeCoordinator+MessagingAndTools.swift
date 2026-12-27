@@ -1366,7 +1366,7 @@ extension ClaudeAgentModeCoordinator {
         toolHandler(for: session).handleTrackerToolCall(
             invocationID: invocationID,
             toolName: toolName,
-            args: args,
+            argsJSON: AgentToolTrackingController.encodeArgsToJSON(args),
             session: session
         )
     }
@@ -1383,7 +1383,7 @@ extension ClaudeAgentModeCoordinator {
         toolHandler(for: session).handleTrackerToolResult(
             invocationID: invocationID,
             toolName: toolName,
-            args: args,
+            argsJSON: AgentToolTrackingController.encodeArgsToJSON(args),
             resultJSON: resultJSON,
             isError: isError,
             session: session
