@@ -1050,6 +1050,7 @@ struct AgentModeSessionsListView: View, Equatable {
                     let allowsDragReorder = allowsDirectMutations && !isSearching && sidebarSnapshot.sidebarTab != .overseers
                     AgentSidebarKeyedRowList(
                         items: renderedActiveRows,
+                        spacing: listRowSpacing,
                         showsHeader: \.showsHeader,
                         headerTitle: \.headerTitle,
                         isFirstHeader: \.isFirstHeader,
@@ -1285,6 +1286,7 @@ struct AgentModeSessionsListView: View, Equatable {
         if archivedSessionsExpanded {
             AgentSidebarKeyedRowList(
                 items: projection.renderedArchivedRows,
+                spacing: listRowSpacing,
                 showsHeader: \.showsHeader,
                 headerTitle: \.headerTitle,
                 isFirstHeader: \.isFirstHeader
@@ -1655,6 +1657,7 @@ enum AgentSidebarDayClock {
 /// `ForEach` around these rows changes identity during a press and cancels the tap.
 struct AgentSidebarKeyedRowList<Item: Identifiable, Row: View>: View {
     let items: [Item]
+    var spacing: CGFloat = 2
     let showsHeader: (Item) -> Bool
     let headerTitle: (Item) -> String
     let isFirstHeader: (Item) -> Bool
@@ -1665,18 +1668,31 @@ struct AgentSidebarKeyedRowList<Item: Identifiable, Row: View>: View {
 
     var body: some View {
         ForEach(items) { item in
-            if let header = customHeader?(item) {
-                header
-            } else if showsHeader(item) {
-                AgentSidebarDateSectionHeader(
-                    title: headerTitle(item),
-                    isFirst: isFirstHeader(item)
-                )
-            }
-            if showsRow(item) {
-                row(item)
+            AgentSidebarRowContainer(spacing: spacing) {
+                if let header = customHeader?(item) {
+                    header
+                } else if showsHeader(item) {
+                    AgentSidebarDateSectionHeader(
+                        title: headerTitle(item),
+                        isFirst: isFirstHeader(item)
+                    )
+                }
+                if showsRow(item) {
+                    row(item)
+                }
             }
         }
+    }
+}
+
+/// Give the lazy stack one child per occurrence. Defer the header and row builders
+/// until the child is materialized, including the row's live oversight lookups.
+private struct AgentSidebarRowContainer<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: spacing, content: content)
     }
 }
 

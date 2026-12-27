@@ -1172,6 +1172,26 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         XCTAssertEqual(Set(sections.map(\.id)).count, sections.count)
     }
 
+    func testSplitDateRunsShareTheCompleteCollapsedSectionSummary() throws {
+        let yesterday = try XCTUnwrap(Self.calendar.date(byAdding: .day, value: -1, to: Self.now))
+        let rows = [
+            Self.session(index: 0, activity: yesterday, isPinned: false),
+            Self.session(index: 1, activity: Self.now, isPinned: false),
+            Self.session(index: 2, activity: yesterday, isPinned: false)
+        ]
+        let key = AgentSidebarSectionID.dateBucket(.yesterday)
+        let plan = AgentSidebarDateSectionBuilder.renderedSectionPlan(
+            for: rows, collapsedSections: [key], currentTabID: rows[0].tabID,
+            attentionTabIDs: [rows[0].tabID], isRestoringBaseline: true,
+            now: Self.now, calendar: Self.calendar
+        )
+        let headers = plan.renderedRows.filter { $0.sectionID == key }
+        XCTAssertEqual(headers.map(\.session.tabID), [rows[0].tabID, rows[2].tabID])
+        XCTAssertEqual(plan.summaries[key], AgentSidebarSectionSummary(rowCount: 2, containsActive: true, attentionCount: 1))
+        XCTAssertEqual(headers.map(\.sectionRowCount), [2, 2])
+        XCTAssertTrue(headers.allSatisfy { $0.hidesRow && $0.sectionContainsActive && $0.sectionAttentionCount == 1 })
+    }
+
     func testArchivedSectionIdentitySurvivesReorderingWithinADay() throws {
         let now = Self.now
         let first = try StashedTab(
@@ -1721,6 +1741,11 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         changedModelFields = []
         let observerID = try XCTUnwrap(fixture.tabs[Self.rowCount - 2].activeAgentSessionID)
         let targetID = try XCTUnwrap(fixture.tabs[Self.rowCount - 1].activeAgentSessionID)
+        let actions = AgentSidebarActiveRowActions()
+        actions.bind(agentModeVM: fixture.vm, promptManager: fixture.state.promptManager)
+        let target = try XCTUnwrap(fixture.vm.agentChatsSidebarSessions(for: fixture.tabs).first { $0.sessionID == targetID })
+        let occurrence = AgentSidebarActiveOccurrenceID.canonical(target.id)
+        let prefetched = actions.resolveAndRecordOversightFacts(for: target, occurrenceID: occurrence)
 
         let outcome = await AgentSessionLinkRuntimeBridge.shared.addMonitorLink(
             observerSessionID: observerID, rawTargetSessionID: targetID.uuidString
@@ -1733,6 +1758,12 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             Set(renderedTitles), [],
             "Oversight link changes affecting only offscreen virtualized rows must not re-render viewport rows"
         )
+        XCTAssertFalse(actions.renderedOversightFactsChanged(), "Prefetching an offscreen row must not subscribe it to invalidation")
+        XCTAssertTrue(actions.recordRowAppeared(occurrenceID: occurrence, session: target, renderedFacts: prefetched))
+        let refreshed = actions.resolveAndRecordOversightFacts(for: target, occurrenceID: occurrence)
+        XCTAssertTrue(refreshed.role.hasMark)
+        XCTAssertFalse(actions.renderedOversightFactsChanged())
+        actions.recordRowDisappeared(occurrenceID: occurrence)
     }
 
     /// The verbatim Copy Session ID fallback revalidates the row's identity at click time, and the
@@ -1846,13 +1877,20 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         try await settle(fixture)
 
         var firstModels: [UUID: AgentSidebarActiveRowModel] = [:]
+        var lookupIDs: Set<UUID> = []
+        AgentSidebarRowRenderProbe.onOversightLookup = { lookupIDs.insert($0) }
         AgentSidebarRowRenderProbe.onActiveRowBody = { model in
             if firstModels[model.session.tabID] == nil { firstModels[model.session.tabID] = model }
         }
-        defer { AgentSidebarRowRenderProbe.onActiveRowBody = nil }
+        defer {
+            AgentSidebarRowRenderProbe.onActiveRowBody = nil
+            AgentSidebarRowRenderProbe.onOversightLookup = nil
+        }
         let freshHost = NSHostingView(rootView: sidebar(for: fixture.state, tabID: fixture.tabs[0].id))
         freshHost.frame = fixture.host.frame
         freshHost.layoutSubtreeIfNeeded()
+        XCTAssertTrue(lookupIDs.contains(fixture.tabs[1].id))
+        XCTAssertLessThan(lookupIDs.count, Self.rowCount, "Model construction must defer offscreen oversight work too")
 
         let target = try XCTUnwrap(firstModels[fixture.tabs[1].id], "The target row must render on first mount")
         XCTAssertTrue(target.oversight.role.hasMark, "The overseen row must show its role mark on first render")
@@ -1866,6 +1904,24 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             firstModels.values.allSatisfy { $0.oversight.copySessionIDTarget != nil },
             "Every bound top-level row must offer Copy Session ID on first render"
         )
+    }
+
+    func testArchivedSearchMaterializesOnlyPartOfTheMatchingRows() async throws {
+        let fixture = try await makeFixture(archivedCount: Self.rowCount)
+        fixture.vm.ui.sessionSidebar.setSidebarTab(.all)
+        fixture.vm.sessionSidebarSearchText = "ArchivedWorkload"
+        let snapshot = try XCTUnwrap(fixture.state.promptManager.sidebarWorkspaceSnapshot)
+        let matches = fixture.vm.filteredArchivedSessionTabs(snapshot.stashedTabs, searchText: fixture.vm.sessionSidebarSearchText)
+        XCTAssertEqual(matches.count, Self.rowCount)
+        var rendered: Set<UUID> = []
+        AgentSidebarRowRenderProbe.onStashedRowBody = { rendered.insert($0) }
+        defer { AgentSidebarRowRenderProbe.onStashedRowBody = nil }
+        let host = NSHostingView(rootView: sidebar(for: fixture.state, tabID: fixture.tabs[0].id))
+        host.frame = fixture.host.frame
+        host.layoutSubtreeIfNeeded()
+        XCTAssertFalse(rendered.isEmpty)
+        XCTAssertLessThan(rendered.count, matches.count)
+        XCTAssertTrue(rendered.isSubset(of: Set(matches.map(\.id))))
     }
 
     func testUnrelatedPromptPublishReRendersNoRows() async throws {
@@ -2017,7 +2073,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         await second.release()
     }
 
-    private func makeFixture() async throws -> Fixture {
+    private func makeFixture(archivedCount: Int = 0) async throws -> Fixture {
         _ = NSApplication.shared
         let oldAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -2065,10 +2121,16 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
                 activeAgentSessionID: UUID()
             )
         }
-        let workspace = WorkspaceModel(
+        var workspace = WorkspaceModel(
             name: "Pinned sidebar workload", repoPaths: [], ephemeralFlag: true,
             composeTabs: tabs, activeComposeTabID: tabs[0].id
         )
+        workspace.stashedTabs = (0 ..< archivedCount).map { index in
+            StashedTab(
+                id: UUID(), tab: ComposeTabState(name: "ArchivedWorkload \(index)", activeAgentSessionID: UUID()),
+                stashedAt: baseDate.addingTimeInterval(TimeInterval(-index))
+            )
+        }
         state.workspaceManager.workspaces = [workspace]
         let switched = await state.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "sidebarRowInvalidationTest")
         XCTAssertEqual(switched, .switched)

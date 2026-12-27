@@ -8,8 +8,8 @@ import RepoPromptInstrumentation
 //
 // SEARCH-HELPER: sidebar sections, sidebar groups, sidebar sort, date buckets.
 
-/// Summary facts for one sidebar section, computed over the full unpaged section so collapsed or
-/// partially-paged headers always display accurate counts and urgent indicators.
+/// A logical section can have several visible runs during restoration. Its headers
+/// share a summary so collapsing the section retains every active and attention indicator.
 struct AgentSidebarSectionSummary: Equatable {
     var rowCount: Int = 0
     var containsActive: Bool = false
@@ -583,27 +583,20 @@ enum AgentSidebarDateSectionBuilder {
 
         for section in sections {
             sectionOrder.append(section.id)
-            let isCollapsed = effectiveCollapsed.contains(section.id)
-            let summary: AgentSidebarSectionSummary
             if let provided = sectionSummaries?[section.id] {
-                summary = provided
+                summaries[section.id] = provided
             } else {
-                var containsActive = false
-                var attentionCount = 0
+                var summary = summaries[section.id] ?? AgentSidebarSectionSummary()
+                summary.rowCount += section.rows.count
                 for row in section.rows {
                     if currentTabID == row.tabID {
-                        containsActive = true
+                        summary.containsActive = true
                     }
-                    attentionCount += (attentionTabIDs.contains(row.tabID) ? 1 : 0)
+                    summary.attentionCount += (attentionTabIDs.contains(row.tabID) ? 1 : 0)
                         + row.hiddenThreadDescendantAttentionCount
                 }
-                summary = AgentSidebarSectionSummary(
-                    rowCount: section.rows.count,
-                    containsActive: containsActive,
-                    attentionCount: attentionCount
-                )
+                summaries[section.id] = summary
             }
-            summaries[section.id] = summary
 
             if section.id == .pinned || section.id.groupName != nil {
                 var roots: [UUID] = []
@@ -612,7 +605,11 @@ enum AgentSidebarDateSectionBuilder {
                 }
                 rootTabIDsBySection[section.id, default: []].append(contentsOf: roots)
             }
+        }
 
+        for section in sections {
+            let isCollapsed = effectiveCollapsed.contains(section.id)
+            let summary = summaries[section.id, default: AgentSidebarSectionSummary()]
             if isCollapsed {
                 if summary.containsActive {
                     collapsedSectionContainsActive = true

@@ -62,6 +62,8 @@ struct AgentSidebarActiveRowModel: Equatable {
         static var onSessionRowBody: ((String) -> Void)?
         /// Reports the model each active row body renders.
         static var onActiveRowBody: ((AgentSidebarActiveRowModel) -> Void)?
+        /// Includes model work performed before SwiftUI evaluates an equatable row's body.
+        static var onOversightLookup: ((UUID) -> Void)?
         /// Reports the stashed tab ID each archived row body renders.
         static var onStashedRowBody: ((UUID) -> Void)?
         /// Reports the active rows (with their headers) each list body renders.
@@ -93,10 +95,6 @@ final class AgentSidebarActiveRowActions {
     private var trackedMaterializedRows: [
         AgentSidebarActiveOccurrenceID: (session: AgentModeViewModel.SidebarSession, facts: AgentSidebarRowOversightFacts)
     ] = [:]
-    /// Occurrences currently inside the viewport (`onAppear` without matching `onDisappear`).
-    /// Used to evict prefetched rows that never appeared if the lazy list prefetches without mounting.
-    private var appearedOccurrenceIDs: Set<AgentSidebarActiveOccurrenceID> = []
-    private static let maxTrackedMaterializedRowsBeforePrune = 128
 
     func bind(agentModeVM: AgentModeViewModel, promptManager: PromptViewModel) {
         self.agentModeVM = agentModeVM
@@ -115,7 +113,6 @@ final class AgentSidebarActiveRowActions {
         if trackedWorkspaceID != workspaceID {
             trackedWorkspaceID = workspaceID
             trackedMaterializedRows.removeAll(keepingCapacity: true)
-            appearedOccurrenceIDs.removeAll(keepingCapacity: true)
         }
     }
 
@@ -125,13 +122,10 @@ final class AgentSidebarActiveRowActions {
         occurrenceID: AgentSidebarActiveOccurrenceID
     ) -> AgentSidebarRowOversightFacts {
         let facts = oversightFacts(for: session)
-        trackedMaterializedRows[occurrenceID] = (session: session, facts: facts)
-        if trackedMaterializedRows.count > Self.maxTrackedMaterializedRowsBeforePrune,
-           !appearedOccurrenceIDs.isEmpty
-        {
-            trackedMaterializedRows = trackedMaterializedRows.filter { key, _ in
-                key == occurrenceID || appearedOccurrenceIDs.contains(key)
-            }
+        // Lazy stacks can prefetch views without ever sending a matching disappearance.
+        // Only onAppear registers an occurrence. Keep its facts current while mounted.
+        if trackedMaterializedRows[occurrenceID] != nil {
+            trackedMaterializedRows[occurrenceID] = (session: session, facts: facts)
         }
         return facts
     }
@@ -144,19 +138,20 @@ final class AgentSidebarActiveRowActions {
         session: AgentModeViewModel.SidebarSession,
         renderedFacts: AgentSidebarRowOversightFacts
     ) -> Bool {
-        appearedOccurrenceIDs.insert(occurrenceID)
         let currentFacts = oversightFacts(for: session)
         trackedMaterializedRows[occurrenceID] = (session: session, facts: renderedFacts)
         return currentFacts != renderedFacts
     }
 
     func recordRowDisappeared(occurrenceID: AgentSidebarActiveOccurrenceID) {
-        appearedOccurrenceIDs.remove(occurrenceID)
         trackedMaterializedRows.removeValue(forKey: occurrenceID)
     }
 
     /// Bounded current oversight facts for one row. Reads only in-memory projections.
     func oversightFacts(for session: AgentModeViewModel.SidebarSession) -> AgentSidebarRowOversightFacts {
+        #if DEBUG
+            AgentSidebarRowRenderProbe.onOversightLookup?(session.tabID)
+        #endif
         guard let agentModeVM, let sessionID = session.sessionID else { return .none }
         let creator = agentModeVM.agentSidebarLaneCreator(tabID: session.tabID, expectedSessionID: sessionID)
         let role = agentModeVM.agentSidebarOversightRole(tabID: session.tabID, expectedSessionID: sessionID)
