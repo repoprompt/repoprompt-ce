@@ -79,9 +79,8 @@ struct AgentComposerView: View, Equatable {
         _isFocused = isFocused
     }
 
-    /// A session taking focus goes to its pending question if it has one, otherwise the composer,
-    /// including when an approval is pending. Only a user-started switch may end typing in
-    /// another field.
+    /// A session taking focus routes politely to the composer when no pending question owns
+    /// the interaction, and never steals keyboard focus into a pending question card.
     func routeActivationFocus(tabID: UUID?, overridesLiveText: Bool) {
         lastActivationRoutedTabID = tabID
         pendingInteractionHandoffTask?.cancel()
@@ -92,25 +91,15 @@ struct AgentComposerView: View, Equatable {
             return
         }
         repromptViewModel.ui.runInteraction.clearPendingCardFocus()
-        let requested = requestPendingQuestionFocus(in: repromptViewModel, tabID: tabID, excepting: overridable)
-        composerFocusActivationRequest = requested ? nil : .init(overridableTextEntry: overridable)
-    }
-
-    /// Bind focus to the live question. SwiftUI may not have observed a replacement yet,
-    /// and a user can start typing between the request and the card's layout pass.
-    private func requestPendingQuestionFocus(
-        in model: AgentModeViewModel, tabID: UUID, excepting overridable: ObjectIdentifier? = nil
-    ) -> Bool {
-        guard let key = model.pendingQuestionFocusKey(tabID: tabID) else { return false }
-        model.ui.runInteraction.requestPendingCardFocus(tabID: tabID) { [weak model, editor = nativeComposerEditor] in
-            model?.pendingQuestionFocusKey(tabID: tabID) == key
-                && !editor.isTextEntryActive(includingEditor: true, excepting: overridable)
+        guard repromptViewModel.pendingQuestionFocusKey(tabID: tabID) == nil else {
+            composerFocusActivationRequest = nil
+            return
         }
-        return true
+        composerFocusActivationRequest = .init(overridableTextEntry: overridable)
     }
 
-    /// Answering a card hands focus on: to the next pending card, or back to the composer. Both
-    /// are polite, so resolving a card never pulls focus from something else the user moved to.
+    /// Answering a card politely returns focus to the composer when all cards are resolved,
+    /// without ever stealing focus into a newly appearing or next question card.
     func handlePendingInteractionChange(_ focusState: AgentRunInteractionUIStore.PendingInteractionFocusState) {
         let previous = lastPendingInteractions
         let keys = focusState.keys
@@ -121,7 +110,7 @@ struct AgentComposerView: View, Equatable {
         repromptViewModel.ui.runInteraction.clearPendingCardFocus()
         pendingInteractionHandoffTask?.cancel()
         let handoff = AgentPendingInteractionFocusHandoff.evaluate(previousKeys: previous.keys, keys: keys)
-        guard handoff != .none else { return }
+        guard handoff == .returnToComposer else { return }
         let generation = repromptViewModel.ui.runInteraction.pendingCardFocusGeneration
         let editor = nativeComposerEditor
         pendingInteractionHandoffTask = Task { @MainActor [weak repromptViewModel] in
@@ -132,14 +121,7 @@ struct AgentComposerView: View, Equatable {
                   repromptViewModel.currentTabID == tabID,
                   repromptViewModel.ui.runInteraction.pendingCardFocusGeneration == generation,
                   repromptViewModel.makeRunInteractionUISnapshot().pendingInteractionFocusKeys.first == keys.first else { return }
-            switch handoff {
-            case .none:
-                break
-            case .returnToComposer:
-                composerFocusRestoreRequest = UUID()
-            case .focusNextCard:
-                _ = requestPendingQuestionFocus(in: repromptViewModel, tabID: tabID)
-            }
+            composerFocusRestoreRequest = UUID()
         }
     }
 

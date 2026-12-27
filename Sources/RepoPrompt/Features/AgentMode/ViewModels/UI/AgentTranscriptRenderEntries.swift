@@ -47,6 +47,33 @@ struct AgentTranscriptRenderEntries {
         let mostRecentEditItemID: UUID?
     }
 
+    /// Build once with the projection. Scroll geometry updates only read these values.
+    struct Navigation {
+        var responseIDs: [String] = []
+        var indexByResponseID: [String: Int] = [:]
+        var hasExpandableTools = false
+        var hasCollapsedRange = false
+
+        mutating func append(_ block: AgentTranscriptRenderBlock) {
+            switch block.kind {
+            case .conclusion, .standaloneAssistant, .groupedHistory:
+                if !block.rows.isEmpty {
+                    indexByResponseID[block.id] = responseIDs.count
+                    responseIDs.append(block.id)
+                }
+            case .collapsedHistoryRange:
+                hasCollapsedRange = true
+            default:
+                break
+            }
+            if !hasExpandableTools {
+                hasExpandableTools = block.supportsActivityExpansion
+                    || block.rows.contains { $0.kind == .toolCall || $0.kind == .toolResult }
+            }
+        }
+    }
+
+    let navigation: Navigation
     let entries: [Entry]
     let defaultRenderMetadata: DefaultRenderMetadata
     private let sourceBlocks: [AgentTranscriptRenderBlock]
@@ -74,7 +101,9 @@ struct AgentTranscriptRenderEntries {
            blocks.count >= 1,
            recentAssistantItemIDs == previous.sourceRecentAssistantItemIDs,
            !previous.lastBlockHasToolRows,
-           let lastBlock = blocks.last,
+           let lastBlock = blocks.last, let priorTail = previous.sourceBlocks.last,
+           lastBlock.id == priorTail.id, lastBlock.kind == priorTail.kind,
+           lastBlock.rows.isEmpty == priorTail.rows.isEmpty,
            lastBlock.kind != .activityCluster,
            lastBlock.kind != .groupedHistory,
            lastBlock.kind != .collapsedHistoryRange,
@@ -84,6 +113,7 @@ struct AgentTranscriptRenderEntries {
             var entries = Array(previous.entries.prefix(previous.lastBlockEntryStartIndex))
             Self.appendEntries(for: lastBlock, recentAssistantItemIDs: recentAssistantItemIDs, to: &entries)
             self.entries = entries
+            navigation = previous.navigation
             defaultRenderMetadata = previous.defaultRenderMetadata
             sourceBlocks = blocks
             sourceRecentAssistantItemIDs = recentAssistantItemIDs
@@ -94,13 +124,16 @@ struct AgentTranscriptRenderEntries {
 
         var entries: [Entry] = []
         var lastStart = 0
+        var navigation = Navigation()
         for (blockIndex, block) in blocks.enumerated() {
+            navigation.append(block)
             if blockIndex == blocks.count - 1 {
                 lastStart = entries.count
             }
             Self.appendEntries(for: block, recentAssistantItemIDs: recentAssistantItemIDs, to: &entries)
         }
         self.entries = entries
+        self.navigation = navigation
         defaultRenderMetadata = Self.computeDefaultRenderMetadata(blocks: blocks)
         sourceBlocks = blocks
         sourceRecentAssistantItemIDs = recentAssistantItemIDs
@@ -109,6 +142,26 @@ struct AgentTranscriptRenderEntries {
             block.kind == .activityCluster || block.kind == .groupedHistory
                 || block.rows.contains(where: { $0.kind == .toolCall || $0.kind == .toolResult })
         } ?? false
+    }
+
+    func matches(
+        blocks: [AgentTranscriptRenderBlock],
+        recentAssistantItemIDs: Set<UUID>
+    ) -> Bool {
+        guard recentAssistantItemIDs == sourceRecentAssistantItemIDs,
+              blocks.count == sourceBlocks.count
+        else {
+            return false
+        }
+        if Self.sameArrayStorage(blocks, sourceBlocks) {
+            return true
+        }
+        for idx in blocks.indices {
+            if !Self.blockSharesUnchangedStorage(blocks[idx], sourceBlocks[idx]) {
+                return false
+            }
+        }
+        return true
     }
 
     private static func sameArrayStorage<T>(_ lhs: [T], _ rhs: [T]) -> Bool {

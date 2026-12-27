@@ -149,7 +149,7 @@ extension AgentModeViewModel {
                 resyncAfterRejectedSubmitTarget(target)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
-            if repromptDispatchTexts[claim.attempt.id] != nil, let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
+            if repromptDispatchTexts[claim.attempt.id] != nil, let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin, scope: claim.scope) {
                 return blocked
             }
             let repromptedText = repromptDispatchTexts[claim.attempt.id]
@@ -190,7 +190,7 @@ extension AgentModeViewModel {
                     ui.statusPills.update(makeStatusPillsSnapshot())
                 }
             }
-            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
+            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin, scope: claim.scope) {
                 return blocked
             }
             do {
@@ -223,7 +223,7 @@ extension AgentModeViewModel {
             else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
-            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
+            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin, scope: claim.scope) {
                 return blocked
             }
             preparedSession.pendingInitialStartLocation = .local
@@ -244,7 +244,7 @@ extension AgentModeViewModel {
             return result
         case .createAgentSessionFromSourceTab:
             let sourceSession = claimedSourceSession
-            if repromptDispatchTexts[claim.attempt.id] != nil, let blocked = preflightInitialUserTurn(text: text, session: sourceSession) {
+            if repromptDispatchTexts[claim.attempt.id] != nil, let blocked = preflightInitialUserTurn(text: text, session: sourceSession, scope: claim.scope) {
                 return blocked
             }
             let repromptedText = repromptDispatchTexts[claim.attempt.id]
@@ -350,7 +350,7 @@ extension AgentModeViewModel {
             if !pendingState.isEmpty {
                 installPendingUserTurnState(pendingState, on: destinationSession)
             }
-            if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
+            if let blocked = preflightInitialUserTurn(text: text, session: destinationSession, scope: claim.scope) {
                 clearPendingUserTurnState(on: destinationSession)
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
                 return blocked
@@ -385,7 +385,7 @@ extension AgentModeViewModel {
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
-            if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
+            if let blocked = preflightInitialUserTurn(text: text, session: destinationSession, scope: claim.scope) {
                 clearPendingUserTurnState(on: destinationSession)
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
                 return blocked
@@ -571,7 +571,8 @@ extension AgentModeViewModel {
     }
 
     func preflightInitialUserTurn(
-        text: String, session: TabSession, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session
+        text: String, session: TabSession, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
+        scope: AgentSessionRuntimeStore.Scope? = nil
     ) -> UserTurnSubmissionResult? {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = draftOrigin.usesSessionAttachments ? session.pendingFileAttachments : []
@@ -582,12 +583,13 @@ extension AgentModeViewModel {
         if let message = session.operationAdmissionFailureMessage {
             return .blocked(message: message)
         }
-        guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: agentAvailabilityContext) else {
+        let availability = scope?.executableHost?.workspaceActivation?.modelAvailability ?? agentAvailabilityContext
+        guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: availability) else {
             return .blocked(message: unavailableAgentMessage(for: session.selectedAgent))
         }
         let workflow = session.selectedWorkflow
         if let workflow, resolvedNativeSlashCommand(in: trimmedText, session: session) == nil,
-           case let .unavailable(reason) = effectiveWorkflowAvailability(for: workflow, session: session)
+           case let .unavailable(reason) = effectiveWorkflowAvailability(for: workflow, session: session, scope: scope)
         {
             return .blocked(message: reason.message)
         }
@@ -779,7 +781,11 @@ extension AgentModeViewModel {
         }
 
         let restorationSelectedWorkflow = session.selectedWorkflow
-        let activeWorkflow = effectiveWorkflow(session: session, autoWorkflow: autoWorkflow)
+        let activeWorkflow = effectiveWorkflow(
+            session: session,
+            autoWorkflow: autoWorkflow,
+            scope: originatingHost?.scope
+        )
         let restorationSelectedWorkflowMutationGeneration = session.userWorkflowSelectionMutationGeneration
         let nativePreparedTurn: NativeSlashPreparedUserTurn?
         if let nativeSlashCommand {

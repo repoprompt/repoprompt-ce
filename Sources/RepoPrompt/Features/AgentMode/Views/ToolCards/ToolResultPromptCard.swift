@@ -144,7 +144,7 @@ struct PromptResultCard: View {
             subtitle: inlineToolCardSummary(summary, detailText),
             status: status,
             timestamp: item.timestamp,
-            isExpandable: toolResultHasPayload(item),
+            isExpandable: toolResultHasInspectableContent(item),
             managesOwnExpansion: isExportResult,
             isExpanded: $isExpanded
         ) {

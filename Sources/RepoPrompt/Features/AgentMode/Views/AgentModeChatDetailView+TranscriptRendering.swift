@@ -38,9 +38,11 @@ extension AgentModeChatDetailView {
                         handleStressForceDetach(proxy: proxy)
                     #endif
                 },
-                onScrollToBottom: {
-                    handleBottomButtonTap(proxy: proxy)
-                }
+                onScrollToTop: { handleTopButtonTap(proxy: proxy) },
+                onPreviousResponse: { handleHopToPreviousResponseTap(proxy: proxy) },
+                onNextResponse: { handleHopToNextResponseTap(proxy: proxy) },
+                onToggleFoldAllTools: { handleToggleFoldAllToolsTap() },
+                onScrollToBottom: { handleBottomButtonTap(proxy: proxy) }
             )
         }
     }
@@ -51,6 +53,7 @@ extension AgentModeChatDetailView {
                 scrollEngine.viewportSize = size
             }
             .onChange(of: bottomRevealScope) { _, scope in
+                scrollEngine.historyPrepend.reset()
                 if let pendingBottomReveal, pendingBottomReveal.request.scope != scope {
                     cancelBottomRevealIfNeeded()
                 }
@@ -200,7 +203,7 @@ extension AgentModeChatDetailView {
                 }
                 clearPinnedIdleTransitionManualDetach()
                 guard !wasActive, isActive else { return }
-                let expandedDynamicBlockCount = expandedDynamicToolSummaryBlockCount(assumeUnlocked: true)
+                let expandedDynamicBlockCount = expandedDynamicToolSummaryBlockCount()
                 guard expandedDynamicBlockCount > 0 else { return }
                 #if DEBUG
                     if isStressHarnessEnabled {
@@ -284,6 +287,7 @@ extension AgentModeChatDetailView {
                     agentModeVM.setTranscriptWindowExpanded(tabID: newTabID, isExpanded: false)
                 }
                 pendingCompressionRestoreStrategy = nil
+                scrollEngine.historyPrepend.reset()
                 if !transcriptBlockExpansion.isEmpty {
                     transcriptBlockExpansion.removeAll()
                 }
@@ -382,6 +386,7 @@ extension AgentModeChatDetailView {
             && oldSnapshot.visibleRows.last?.text.utf8.count != newSnapshot.visibleRows.last?.text.utf8.count
         let visiblePresentationChanged = tailLengthChanged
             || newSnapshot.hasVisiblePresentationDelta(comparedTo: oldSnapshot)
+        settlePendingHistoryPrependIfNeeded(metrics: scrollMetrics, proxy: proxy)
         guard visiblePresentationChanged else {
             return
         }
@@ -459,6 +464,7 @@ extension AgentModeChatDetailView {
         }
 
         _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
+        syncScrollOverlayButtons()
     }
 
     @ViewBuilder
@@ -474,6 +480,8 @@ extension AgentModeChatDetailView {
         let tabID: UUID?
         let revision: Int
         let hasTranscript: Bool
+        var sessionIdentity: ObjectIdentifier?
+        var bindingGeneration: UInt64?
     }
 
     struct BottomRevealScope: Equatable {
@@ -517,7 +525,9 @@ extension AgentModeChatDetailView {
             mount: .init(
                 tabID: currentTabID,
                 revision: transcriptScrollResetRevision,
-                hasTranscript: transcriptSnapshot.panePresentation == .transcript
+                hasTranscript: transcriptSnapshot.panePresentation == .transcript,
+                sessionIdentity: transcriptUI.snapshot.paneTarget.scope?.sessionIdentity,
+                bindingGeneration: transcriptUI.snapshot.paneTarget.scope?.bindingTransitionGeneration
             ),
             target: transcriptUI.snapshot.paneTarget
         )
@@ -605,33 +615,27 @@ extension AgentModeChatDetailView {
                 layoutPassToken: rehydrateLayoutPassToken, isUserScrolling: isUserInteractingWithScroll
             )
         // Keep the ScrollView identity stable across pinned/detached transitions.
-        return ScrollView {
+        return ModernTranscriptScrollContainer(
+            holdBottom: holdBottom,
+            didChatChange: didChatChange,
+            offsetCommands: scrollEngine.contentOffsetCommandSubject,
+            metricsFromGeometry: { geometry in
+                scrollMetrics(from: geometry)
+            },
+            onMetricsChanged: { newMetrics in
+                handleScrollDriverEvent(.metricsChanged(newMetrics), proxy: proxy)
+            },
+            onPhaseChanged: { oldPhase, newPhase, newMetrics in
+                debugLog("scrollPhase", details: "old=\(oldPhase) new=\(newPhase)")
+                handleScrollDriverEvent(
+                    .phaseChanged(userScrollPhase(from: newPhase), metrics: newMetrics),
+                    proxy: proxy
+                )
+            }
+        ) {
             messageListContent(viewportHeight: viewportHeight, proxy: proxy)
         }
-        .defaultScrollAnchor(.bottom, for: .initialOffset)
-        .defaultScrollAnchor(holdBottom ? .bottom : nil, for: .sizeChanges)
-        .id(TranscriptScrollMountID(
-            tabID: currentTabID,
-            revision: transcriptScrollResetRevision,
-            hasTranscript: transcriptSnapshot.panePresentation == .transcript
-        ))
-        .coordinateSpace(name: TranscriptBottomRevealFrameKey.coordinateSpace)
-        .accessibilityIdentifier("agentTranscript.scrollView")
-        .transaction { txn in
-            if didChatChange { txn.disablesAnimations = true }
-        }
-        .onScrollGeometryChange(for: AgentTranscriptScrollMetrics.self, of: { geometry in
-            scrollMetrics(from: geometry)
-        }, action: { _, newMetrics in
-            handleScrollDriverEvent(.metricsChanged(newMetrics), proxy: proxy)
-        })
-        .onScrollPhaseChange { oldPhase, newPhase, context in
-            debugLog("scrollPhase", details: "old=\(oldPhase) new=\(newPhase)")
-            handleScrollDriverEvent(
-                .phaseChanged(userScrollPhase(from: newPhase), metrics: scrollMetrics(from: context.geometry)),
-                proxy: proxy
-            )
-        }
+        .id(bottomRevealScope.mount)
     }
 
     /// Single entry point for scroll reports coming back from the transcript scroll
@@ -647,9 +651,12 @@ extension AgentModeChatDetailView {
 
     func handleScrollMetricsChanged(_ newMetrics: AgentTranscriptScrollMetrics, proxy: ScrollViewProxy) {
         let oldMetrics = applyScrollMetrics(newMetrics)
+        settlePendingHistoryPrependIfNeeded(metrics: newMetrics, proxy: proxy)
+        syncScrollOverlayButtons()
         recordRehydrateLayoutSampleIfNeeded(metrics: newMetrics)
         recordPendingBottomScrollOutcomeLayoutMutationIfNeeded(oldMetrics: oldMetrics, newMetrics: newMetrics)
         recordUserScrollProgressIfNeeded(oldMetrics: oldMetrics, newMetrics: newMetrics)
+        maybeAutoLoadOlderHistoryAtTop(metrics: newMetrics)
         recordScrollGeometryTransition(proxy: proxy, oldMetrics: oldMetrics, newMetrics: newMetrics)
         if isRehydrateRestoreActive {
             finishRehydrateRestoreIfSettled()
@@ -708,8 +715,15 @@ extension AgentModeChatDetailView {
     func scrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
         ScrollView {
             messageListContent(viewportHeight: viewportHeight, proxy: proxy)
+                .background {
+                    LegacyTranscriptScrollObserver {
+                        scrollEngine.historyPrepend.userMoved()
+                        syncScrollOverlayButtons()
+                    }
+                    .allowsHitTesting(false)
+                }
         }
-        .id(transcriptScrollResetRevision)
+        .id(bottomRevealScope.mount)
         .coordinateSpace(name: TranscriptBottomRevealFrameKey.coordinateSpace)
         .accessibilityIdentifier("agentTranscript.scrollView")
         .transaction { txn in
@@ -772,6 +786,8 @@ extension AgentModeChatDetailView {
         topSentinel
         if shouldShowStreamingHistoryIndicator {
             streamingHistoryIndicator
+        } else if shouldShowBeginningOfRetainedHistoryIndicator {
+            beginningOfRetainedHistoryIndicator
         }
         switch transcriptSnapshot.panePresentation {
         case .transcript:
@@ -1106,6 +1122,7 @@ extension AgentModeChatDetailView {
             #endif
         }
         .id(currentTabID)
+        .environment(\.agentTranscriptBulkToolDisclosureRevision, transcriptUI.bulkToolDisclosureRevision)
         .messageTimestampEnvironment()
     }
 
@@ -1130,7 +1147,7 @@ extension AgentModeChatDetailView {
             }
             .accessibilityIdentifier("agentTranscript.collapsedHistoryRange")
         case .groupedHistory:
-            let showInline = block.showsInlineAssistantRows(locked: isDynamicSummaryLockTarget(block))
+            let showInline = showsInlineAssistantRows(for: block)
             expandableTranscriptBlock(block) { isExpanded in
                 groupedHistorySummaryLabel(for: block, showingMessages: showInline || isExpanded)
             } expandedContent: {
@@ -1255,16 +1272,22 @@ extension AgentModeChatDetailView {
     ) -> some View {
         let supportsExpansion = block.supportsActivityExpansion
         let persistedExpansion = persistedTranscriptBlockExpansion(for: block)
-        let summaryLockTarget = isDynamicSummaryLockTarget(block)
-        let isExpanded = supportsExpansion && !summaryLockTarget && persistedExpansion
+        let isExpanded = supportsExpansion && persistedExpansion
         return transcriptBlockRow {
             VStack(alignment: .leading, spacing: 8) {
-                if !supportsExpansion || summaryLockTarget {
+                if !supportsExpansion {
                     summary(isExpanded)
                 } else {
                     Button {
-                        transcriptBlockExpansion[block.id] = !persistedExpansion
+                        let nextExpanded = !persistedExpansion
+                        transcriptBlockExpansion[block.id] = nextExpanded
                         transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
+                        transcriptUI.setBlockDisclosureChoice(
+                            nextExpanded,
+                            workspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
+                            tabID: currentTabID,
+                            blockID: block.id
+                        )
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -1553,26 +1576,8 @@ extension AgentModeChatDetailView {
         }
     }
 
-    /// Tool type chips — renders pre-computed groups from the model, no grouping logic here.
     func clusterToolChips(groups: [ClusterToolGroup]) -> some View {
-        HStack(spacing: 0) {
-            ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
-                if index > 0 {
-                    Text("·")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.quaternary)
-                        .padding(.horizontal, 4)
-                }
-                HStack(spacing: 3) {
-                    Image(systemName: group.icon)
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                    Text(group.label)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
+        AgentTranscriptClusterToolChipsView(groups: groups, fontPreset: fontPreset)
     }
 
     func clusterSummaryTitle(for block: AgentTranscriptRenderBlock) -> String {
@@ -1599,27 +1604,7 @@ extension AgentModeChatDetailView {
     }
 
     func collapsedSummaryCard(@ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Spacer(minLength: 0)
-            content()
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(
-            maxWidth: .infinity,
-            minHeight: AgentTranscriptCollapsedCardMetrics.collapsedHeight,
-            maxHeight: AgentTranscriptCollapsedCardMetrics.collapsedHeight,
-            alignment: .leading
-        )
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(BubbleColors.toolResultBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.secondary.opacity(0.15), lineWidth: 0.5)
-        )
+        AgentTranscriptCollapsedSummaryCard(content: content())
     }
 
     func summaryTitle(for summary: AgentTranscriptClusterSummary?, fallbackCount: Int) -> String {
@@ -1627,80 +1612,11 @@ extension AgentModeChatDetailView {
     }
 
     func syncTranscriptBlockExpansion(for blocks: [AgentTranscriptRenderBlock]) {
-        // `persistedTranscriptBlockExpansion(for:)` already falls back to `block.defaultPresentation == .expanded`,
-        // so we only need to track and reconcile blocks with explicit user overrides.
-        guard !transcriptBlockExpansion.isEmpty || !transcriptBlockDefaultExpansion.isEmpty else { return }
-        let validIDs = Set(blocks.map(\.id))
-        var nextExpansion = transcriptBlockExpansion.filter { validIDs.contains($0.key) }
-        var nextDefaults = transcriptBlockDefaultExpansion.filter { validIDs.contains($0.key) }
-        for block in blocks {
-            guard nextExpansion[block.id] != nil || nextDefaults[block.id] != nil else { continue }
-            guard block.supportsActivityExpansion else {
-                nextExpansion.removeValue(forKey: block.id)
-                nextDefaults.removeValue(forKey: block.id)
-                continue
-            }
-            let defaultExpanded = block.defaultPresentation == .expanded
-            if let existingExpansion = nextExpansion[block.id],
-               let previousDefault = nextDefaults[block.id]
-            {
-                if previousDefault != defaultExpanded,
-                   existingExpansion == previousDefault
-                {
-                    nextExpansion[block.id] = defaultExpanded
-                }
-            }
-            nextDefaults[block.id] = defaultExpanded
-        }
-        if nextExpansion != transcriptBlockExpansion {
-            transcriptBlockExpansion = nextExpansion
-        }
-        if nextDefaults != transcriptBlockDefaultExpansion {
-            transcriptBlockDefaultExpansion = nextDefaults
-        }
-    }
-}
-
-/// Observes only `AgentTranscriptScrollOverlayButtonStore` so toggling the floating
-/// scroll-to-bottom affordance during scrolling never re-evaluates the transcript `ScrollView`
-/// or `LazyVStack`.
-@MainActor
-private struct AgentTranscriptScrollOverlayButtons: View {
-    let store: AgentTranscriptScrollOverlayButtonStore
-    let composerBottomInset: CGFloat
-    let onForceDetach: () -> Void
-    let onScrollToBottom: () -> Void
-
-    var body: some View {
-        VStack(spacing: 10) {
-            #if DEBUG
-                if store.showStressForceDetach {
-                    Button(action: onForceDetach) {
-                        Image(systemName: "arrow.up.left.circle.fill")
-                            .resizable()
-                            .frame(width: 30, height: 30)
-                            .foregroundColor(.accentColor)
-                    }
-                    .buttonStyle(SmallRoundButtonStyle())
-                    .hoverTooltip("Force detach for stress validation")
-                    .accessibilityIdentifier("agentStress.forceDetach")
-                }
-            #endif
-
-            if store.showScrollToBottom {
-                Button(action: onScrollToBottom) {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .resizable()
-                        .frame(width: 24, height: 24)
-                        .foregroundColor(.accentColor)
-                }
-                .buttonStyle(SmallRoundButtonStyle(size: 24, iconSize: 12))
-                .hoverTooltip("Scroll to bottom")
-                .accessibilityIdentifier("agentTranscript.scrollToBottom")
-            }
-        }
-        .padding(.trailing, 28)
-        .padding(.bottom, 32 + composerBottomInset)
+        AgentTranscriptHistoryNavigationPolicy.syncBlockExpansion(
+            blocks: blocks,
+            expansion: &transcriptBlockExpansion,
+            defaults: &transcriptBlockDefaultExpansion
+        )
     }
 }
 

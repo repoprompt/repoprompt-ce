@@ -5,22 +5,6 @@ import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import SwiftUI
 
-private extension View {
-    func transcriptHistoryActionSurface(verticalPadding: CGFloat) -> some View {
-        frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, verticalPadding)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.96))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
-            )
-    }
-}
-
 extension AgentModeChatDetailView {
     var topSentinel: some View {
         Color.clear
@@ -68,18 +52,12 @@ extension AgentModeChatDetailView {
     }
 
     var runningIndicator: some View {
-        HStack(spacing: 6) {
-            AgentRowActivityArc()
-            Text(runInteractionSnapshot.runningStatusText ?? "Thinking…")
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            if let runStartedAt = runInteractionSnapshot.activeAgentRunStartedAt {
-                AgentRunningElapsedText(startedAt: runStartedAt, isLive: agentWindowIsFocused)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        AgentTranscriptRunningIndicatorView(
+            statusText: runInteractionSnapshot.runningStatusText ?? "Thinking…",
+            runStartedAt: runInteractionSnapshot.activeAgentRunStartedAt,
+            isWindowFocused: agentWindowIsFocused,
+            fontPreset: fontPreset
+        )
     }
 
     @ViewBuilder
@@ -89,6 +67,7 @@ extension AgentModeChatDetailView {
                 .frame(height: 1)
                 .id("bottomSentinel")
                 .onAppear {
+                    scrollEngine.historyPrepend.navigationResponseID = nil
                     legacyIsNearBottom = true
                     recordCurrentRehydrateLayoutSample()
                     finishRehydrateRestoreIfSettled()
@@ -103,54 +82,44 @@ extension AgentModeChatDetailView {
         !isPinnedToLiveBottom || !isNearBottom
     }
 
+    var shouldShowScrollToTopButton: Bool {
+        guard transcriptSnapshot.panePresentation == .transcript, !visibleTranscriptBlocks.isEmpty else { return false }
+        if #unavailable(macOS 15.0) { return true }
+        return hasLoadableOlderHistory || scrollMetrics.visibleMinY > 120
+    }
+
+    var hasCollapsedHistoryRangeBlock: Bool {
+        !isTranscriptWindowExpanded && transcriptNavigation.hasCollapsedRange
+    }
+
+    var hasLoadableOlderHistory: Bool {
+        hasCollapsedHistoryRangeBlock || shouldShowStreamingHistoryIndicator
+    }
+
+    var shouldShowBeginningOfRetainedHistoryIndicator: Bool {
+        transcriptSnapshot.panePresentation == .transcript
+            && !hasLoadableOlderHistory
+            && (usesCompressedHistory || isTranscriptWindowExpanded)
+            && visibleTranscriptBlocks.count > 12
+    }
+
     var streamingHistoryIndicator: some View {
-        Button {
-            revealCompressedHistoryIfNeeded(userInitiated: true)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Text("Earlier history is hidden. Click to reveal it.")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .transcriptHistoryActionSurface(verticalPadding: 8)
+        AgentTranscriptHistoryTopBanner(fontPreset: fontPreset) {
+            loadOlderHistoryPreservingAnchor()
         }
-        .buttonStyle(.plain)
+    }
+
+    var beginningOfRetainedHistoryIndicator: some View {
+        AgentTranscriptRetainedHistoryStartDivider(fontPreset: fontPreset)
     }
 
     func collapsedHistoryRangeRow(for block: AgentTranscriptRenderBlock) -> some View {
-        let range = block.collapsedHistoryRange
-        let hiddenTurnCount = range?.hiddenTurnCount ?? 0
-        let turnLabel = hiddenTurnCount == 1 ? "earlier turn" : "earlier turns"
-        return Button {
-            expandTranscriptWindowIfNeeded()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "rectangle.stack.badge.plus")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Earlier transcript turns are hidden")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text("Show \(hiddenTurnCount) \(turnLabel).")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                Text("Expand")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-            }
-            .transcriptHistoryActionSurface(verticalPadding: 9)
+        AgentTranscriptCollapsedHistoryRangeButton(
+            hiddenTurnCount: block.collapsedHistoryRange?.hiddenTurnCount ?? 0,
+            fontPreset: fontPreset
+        ) {
+            loadOlderHistoryPreservingAnchor()
         }
-        .buttonStyle(.plain)
     }
 
     func shouldAbortPinnedMaintenanceScrollExecution(_ intent: AgentTranscriptScrollIntent) -> Bool {
@@ -409,12 +378,98 @@ extension AgentModeChatDetailView {
         #endif
     }
 
+    var transcriptNavigation: AgentTranscriptRenderEntries.Navigation {
+        guard transcriptSnapshot.panePresentation == .transcript else { return .init() }
+        return transcriptSnapshot.renderEntries?.navigation ?? .init()
+    }
+
+    var navigableResponseBlockIDs: [String] {
+        transcriptNavigation.responseIDs
+    }
+
+    var hasExpandableToolContent: Bool {
+        transcriptNavigation.hasExpandableTools
+    }
+
+    var resolvedNavigationResponseIndex: Int {
+        AgentTranscriptHistoryNavigationPolicy.resolvedNavigationResponseIndex(
+            navigation: transcriptNavigation, state: scrollEngine.historyPrepend, currentTabID: currentTabID,
+            isNearBottom: isNearBottom, isPinnedToLiveBottom: isPinnedToLiveBottom, visibleMinY: scrollMetrics.visibleMinY
+        )
+    }
+
+    func handleTopButtonTap(proxy: ScrollViewProxy) {
+        invalidatePinnedMaintenance(.detached)
+        cancelPendingScrollWork()
+        scrollEngine.historyPrepend.pendingAnchor = nil
+        detachFromLiveBottom(markUserDetached: true)
+        if hasCollapsedHistoryRangeBlock { expandTranscriptWindowIfNeeded(preservingTopAnchor: true) }
+        if shouldShowStreamingHistoryIndicator { revealCompressedHistoryIfNeeded(userInitiated: true, preservingTopAnchor: true) }
+        scrollEngine.historyPrepend.navigationTabID = currentTabID
+        scrollEngine.historyPrepend.navigationResponseID = navigableResponseBlockIDs.first
+        if #available(macOS 15.0, *) {
+            scrollEngine.contentOffsetCommandSubject.send(0)
+        } else {
+            withAnimation(.easeInOut(duration: 0.22)) { proxy.scrollTo("topSentinel", anchor: .top) }
+        }
+        syncScrollOverlayButtons()
+    }
+
+    func handleHopToPreviousResponseTap(proxy: ScrollViewProxy) {
+        let responseIDs = navigableResponseBlockIDs
+        guard !responseIDs.isEmpty else { return }
+        let currentIndex = resolvedNavigationResponseIndex
+        if currentIndex == 0, hasLoadableOlderHistory {
+            loadOlderHistoryPreservingAnchor()
+            return
+        }
+        hopToResponse(at: max(0, currentIndex - 1), in: responseIDs, proxy: proxy)
+    }
+
+    func handleHopToNextResponseTap(proxy: ScrollViewProxy) {
+        let responseIDs = navigableResponseBlockIDs
+        guard !responseIDs.isEmpty else { return }
+        let currentIndex = resolvedNavigationResponseIndex
+        if currentIndex >= responseIDs.count - 1 {
+            handleBottomButtonTap(proxy: proxy)
+            return
+        }
+        hopToResponse(at: min(responseIDs.count - 1, currentIndex + 1), in: responseIDs, proxy: proxy)
+    }
+
+    private func hopToResponse(at index: Int, in responseIDs: [String], proxy: ScrollViewProxy) {
+        guard responseIDs.indices.contains(index) else { return }
+        invalidatePinnedMaintenance(.detached)
+        cancelPendingScrollWork()
+        scrollEngine.historyPrepend.pendingAnchor = nil
+        detachFromLiveBottom(markUserDetached: true)
+        scrollEngine.historyPrepend.navigationTabID = currentTabID
+        scrollEngine.historyPrepend.navigationResponseID = responseIDs[index]
+        withAnimation(.easeInOut(duration: 0.22)) { proxy.scrollTo(responseIDs[index], anchor: .top) }
+        syncScrollOverlayButtons()
+    }
+
+    func handleToggleFoldAllToolsTap() {
+        let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
+        let nextExpanded = transcriptUI.activeBulkToolFoldTarget(for: currentTabID, workspaceID: ownerWorkspaceID) == false
+        transcriptUI.setAllToolDisclosures(expanded: nextExpanded, workspaceID: ownerWorkspaceID, tabID: currentTabID)
+        for block in visibleTranscriptBlocks where block.supportsActivityExpansion {
+            transcriptBlockExpansion[block.id] = nextExpanded
+            transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
+        }
+        syncScrollOverlayButtons()
+    }
+
     func handleBottomButtonTap(proxy: ScrollViewProxy) {
+        scrollEngine.historyPrepend.pendingAnchor = nil
+        scrollEngine.historyPrepend.navigationTabID = currentTabID
+        scrollEngine.historyPrepend.navigationResponseID = nil
         invalidatePinnedMaintenance(.explicitBottomAction)
         cancelPendingBottomScrollOutcome(reason: "explicitBottomTapReplaced")
         pinToLiveBottom()
         beginRepinGrace(reason: .bottomButtonTap)
         requestScroll(proxy, intent: .bottom(animated: true, reason: .bottomButtonTap), immediate: true)
+        syncScrollOverlayButtons()
     }
 
     func handleScrollViewResetButtonTap(proxy: ScrollViewProxy) {
@@ -444,24 +499,74 @@ extension AgentModeChatDetailView {
         #endif
     }
 
-    func revealCompressedHistoryIfNeeded(userInitiated: Bool = false) {
-        guard userInitiated else { return }
-        guard canRevealCompressedHistory else { return }
-        guard !usesCompressedHistory else { return }
-        prepareCompressionTransition(targetShowCompressedHistory: true)
-        showCompressedHistory = true
-        if let currentTabID {
-            agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: true)
+    func loadOlderHistoryPreservingAnchor() {
+        guard hasLoadableOlderHistory else { return }
+        if let pending = AgentTranscriptHistoryNavigationPolicy.makePendingPrependAnchor(
+            tabID: currentTabID,
+            blocks: visibleTranscriptBlocks,
+            metrics: scrollMetrics,
+            revealsArchivedHistory: !hasCollapsedHistoryRangeBlock
+        ) {
+            scrollEngine.historyPrepend.pendingAnchor = pending
+            invalidatePinnedMaintenance(.detached)
+            cancelPendingScrollWork()
+            detachFromLiveBottom(markUserDetached: true)
+        }
+        scrollEngine.historyPrepend.isArmedForTopAutoLoad = false
+        if hasCollapsedHistoryRangeBlock {
+            expandTranscriptWindowIfNeeded(preservingTopAnchor: true)
+        } else if shouldShowStreamingHistoryIndicator {
+            revealCompressedHistoryIfNeeded(userInitiated: true, preservingTopAnchor: true)
         }
     }
 
-    func expandTranscriptWindowIfNeeded() {
-        guard !isTranscriptWindowExpanded else { return }
-        prepareCompressionTransition(targetShowCompressedHistory: showCompressedHistory)
-        isTranscriptWindowExpanded = true
-        if let currentTabID {
-            agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: true)
+    func maybeAutoLoadOlderHistoryAtTop(metrics: AgentTranscriptScrollMetrics) {
+        let canAutoLoad = transcriptSnapshot.panePresentation == .transcript
+            && !isRehydrateRestoreActive
+            && !programmaticScrollGate.isInFlight
+            && !isInteractionBlockerVisible
+        let scrollingUp = activeUserScrollSession?.latestIntent == .towardHistory
+        if AgentTranscriptHistoryNavigationPolicy.evaluateTopAutoLoad(
+            state: &scrollEngine.historyPrepend,
+            metrics: metrics,
+            isTranscriptVisible: canAutoLoad,
+            hasLoadableOlderHistory: hasLoadableOlderHistory,
+            isScrollingTowardHistory: scrollingUp
+        ) {
+            loadOlderHistoryPreservingAnchor()
         }
+    }
+
+    func settlePendingHistoryPrependIfNeeded(metrics: AgentTranscriptScrollMetrics, proxy: ScrollViewProxy) {
+        guard scrollEngine.historyPrepend.pendingAnchor != nil else { return }
+        let supportsOffsets = if #available(macOS 15.0, *) { true } else { false }
+        guard let correction = AgentTranscriptHistoryNavigationPolicy.settlePendingPrepend(
+            state: &scrollEngine.historyPrepend,
+            currentTabID: currentTabID, metrics: metrics,
+            presentation: transcriptPresentation, supportsOffsets: supportsOffsets
+        ) else { return }
+        switch correction {
+        case let .offset(y):
+            scrollEngine.contentOffsetCommandSubject.send(y)
+        case let .anchor(blockID):
+            var txn = Transaction(animation: nil)
+            txn.disablesAnimations = true
+            withTransaction(txn) { proxy.scrollTo(blockID, anchor: .top) }
+        }
+    }
+
+    func revealCompressedHistoryIfNeeded(userInitiated: Bool = false, preservingTopAnchor: Bool = false) {
+        guard userInitiated, canRevealCompressedHistory, !usesCompressedHistory else { return }
+        if preservingTopAnchor { pendingCompressionRestoreStrategy = nil } else { prepareCompressionTransition(targetShowCompressedHistory: true) }
+        showCompressedHistory = true
+        if let currentTabID { agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: true) }
+    }
+
+    func expandTranscriptWindowIfNeeded(preservingTopAnchor: Bool = false) {
+        guard !isTranscriptWindowExpanded else { return }
+        if preservingTopAnchor { pendingCompressionRestoreStrategy = nil } else { prepareCompressionTransition(targetShowCompressedHistory: showCompressedHistory) }
+        isTranscriptWindowExpanded = true
+        if let currentTabID { agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: true) }
     }
 
     func handleDetachedPresentationRevisionChange(
@@ -678,6 +783,7 @@ extension AgentModeChatDetailView {
         if programmaticScrollGate.isInFlight {
             cancelPendingScrollWork()
         }
+        scrollEngine.historyPrepend.userMoved()
         if smoothPinnedSendState != nil {
             interruptSmoothPinnedSend(reason: "userScrollInteraction")
         }
@@ -1698,33 +1804,5 @@ extension AgentModeChatDetailView {
         #if DEBUG
             assertScrollStateInvariants()
         #endif
-    }
-}
-
-private struct AgentRunningElapsedText: View {
-    @Environment(\.agentModePerfRecorder) private var perfRecorder
-    let startedAt: Date
-    let isLive: Bool
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
-
-    var body: some View {
-        if isLive {
-            TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                #if DEBUG
-                    let _ = perfRecorder.increment("timeline.runningIndicator.tick")
-                #endif
-                elapsedText(now: timeline.date)
-            }
-        } else {
-            elapsedText(now: Date())
-        }
-    }
-
-    private func elapsedText(now: Date) -> some View {
-        let elapsedSeconds = max(0, Int(now.timeIntervalSince(startedAt)))
-        return Text("· \(AgentRuntimeDurationFormatter.string(totalSeconds: elapsedSeconds))")
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-            .foregroundColor(.secondary.opacity(0.75))
-            .monospacedDigit()
     }
 }

@@ -41,7 +41,8 @@ final class ToolCardProjectionFenceTests: XCTestCase {
         XCTAssertEqual(stored.summary.title, "Files")
         XCTAssertEqual(stored.summary.inlineSummaryText, "Source • 3 entries")
         XCTAssertEqual(stored.summary.status, .warning)
-        XCTAssertFalse(stored.isExpandable)
+        XCTAssertTrue(stored.isExpandable)
+        XCTAssertFalse(toolResultHasPayload(raw: retained, object: ToolJSON.rawObject(from: retained)))
         XCTAssertNil(project(retained, name: "other_files"), "A different tool cannot lend this row its stored presentation")
         XCTAssertNil(project(#"{"summary_only":true,"summary_text":"legacy"}"#))
 
@@ -64,12 +65,12 @@ final class ToolCardProjectionFenceTests: XCTestCase {
                 toolArgsJSON: #"{"query":"sources"}"#, toolResultJSON: result, toolIsError: true, sequenceIndex: 0
             )
             let value = try XCTUnwrap(NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: item.toolName))
-            XCTAssertEqual(value.isExpandable, toolResultHasPayload(item))
+            XCTAssertEqual(toolResultHasPayload(item), result?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             XCTAssertEqual(value.summary.status, .failure)
             return value
         }
-        XCTAssertFalse(try project(nil).isExpandable)
-        XCTAssertFalse(try project(" \n").isExpandable)
+        XCTAssertTrue(try project(nil).isExpandable)
+        XCTAssertTrue(try project(" \n").isExpandable)
         XCTAssertTrue(try project("plain text").isExpandable)
     }
 
@@ -91,7 +92,12 @@ final class ToolCardProjectionFenceTests: XCTestCase {
 
         let ordinary = try XCTUnwrap(header())
         XCTAssertEqual(ordinary.timestamp, date)
-        XCTAssertEqual(ordinary, header(expanded: true))
+        var expanded = try XCTUnwrap(header(expanded: true))
+        XCTAssertEqual(ordinary.disclosureState, .collapsed)
+        XCTAssertEqual(expanded.disclosureState, .expanded)
+        XCTAssertNotEqual(ordinary, expanded)
+        expanded.disclosureState = .collapsed
+        XCTAssertEqual(ordinary, expanded)
         XCTAssertNotEqual(ordinary, header(subtitle: "Tests"))
         XCTAssertNotEqual(ordinary, header(timestamp: date.addingTimeInterval(60)))
         XCTAssertNil(try XCTUnwrap(header(showsTimestamp: false)).timestamp)

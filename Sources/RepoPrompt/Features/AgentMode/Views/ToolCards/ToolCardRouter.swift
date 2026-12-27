@@ -801,6 +801,7 @@ struct ToolCallCard: View {
     let showRunScopedToolCancel: Bool
     let cancelActiveToolsAction: (() -> Void)?
     let subtitleAccessory: AnyView?
+    @AgentTranscriptDisclosure("ToolCallCard") private var isExpanded = false
 
     init(
         item: AgentChatItem,
@@ -838,27 +839,49 @@ struct ToolCallCard: View {
         return AnyView(ToolCardCancelButton(action: cancelActiveToolsAction))
     }
 
-    private var headerInteraction: StaticToolCardContainer<EmptyView>.HeaderInteraction {
-        if let subtitleAccessory { return .subtitleAccessory(subtitleAccessory) }
+    private var oracleAction: (() -> Void)? {
         let userInfo = oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext)
-        if let action = agentOraclePopoverAction(userInfo: userInfo) { return .tap(action) }
-        return .none
+        return agentOraclePopoverAction(userInfo: userInfo)
+    }
+
+    private var inspectionSource: String {
+        if let arguments = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines), !arguments.isEmpty {
+            return arguments
+        }
+        return item.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
-        StaticToolCardContainer(
-            iconName: toolIcon(for: item.toolName),
-            iconColor: ToolCardAccentResolver.color(for: item.toolName),
-            title: title,
-            subtitle: subtitle,
-            status: status,
-            timestamp: item.timestamp,
-            showsTimestamp: !showsCancelButton,
-            headerTrailingView: headerTrailingView,
-            headerInteraction: headerInteraction
-        ) {
-            // Tool calls in progress don't show args by default
-            EmptyView()
+        if let oracleAction, subtitleAccessory == nil {
+            StaticToolCardContainer(
+                iconName: toolIcon(for: item.toolName),
+                iconColor: ToolCardAccentResolver.color(for: item.toolName),
+                title: title,
+                subtitle: subtitle,
+                status: status,
+                timestamp: item.timestamp,
+                showsTimestamp: !showsCancelButton,
+                headerTrailingView: headerTrailingView,
+                headerInteraction: .tap(oracleAction)
+            ) {
+                EmptyView()
+            }
+        } else {
+            ToolCardContainer(
+                iconName: toolIcon(for: item.toolName),
+                iconColor: ToolCardAccentResolver.color(for: item.toolName),
+                title: title,
+                subtitle: subtitle,
+                subtitleAccessory: subtitleAccessory,
+                status: status,
+                timestamp: item.timestamp,
+                showsTimestamp: !showsCancelButton,
+                headerTrailingView: headerTrailingView,
+                isExpandable: !inspectionSource.isEmpty,
+                isExpanded: $isExpanded
+            ) {
+                ToolScrollableMarkdownTextView(text: formattedToolArguments(inspectionSource), maxHeight: 220)
+            }
         }
     }
 }

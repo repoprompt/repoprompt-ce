@@ -4,8 +4,22 @@ func toolResultHasPayload(_ item: AgentChatItem) -> Bool {
     toolResultHasPayload(raw: item.toolResultJSON, object: ToolJSON.rawObject(from: item.toolResultJSON))
 }
 
-/// A stored render summary can accompany a full result. Only the retention flag
-/// makes it nonexpandable. Plain-text results need no JSON wrapper to expand.
+func toolResultHasInspectableContent(_ item: AgentChatItem) -> Bool {
+    item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        || toolResultHasPayload(item)
+        || storageStatusSubtitle(for: item) != nil
+}
+
+/// Share the display projection across call and result cards. Large invocations are
+/// still inspectable without keeping another large string in the shared cache.
+func formattedToolArguments(_ raw: String) -> String {
+    guard raw.utf8.count <= 16 * 1024 else { return ToolJSON.prettyPrinted(raw) }
+    return ToolCardProjectionCache.shared.projection(String.self, variant: "toolArguments", primary: raw) {
+        ToolJSON.prettyPrinted(raw)
+    } ?? raw
+}
+
+/// An inspectable summary alone cannot authorize actions that need the full payload.
 func toolResultHasPayload(raw: String?, object: [String: Any]?) -> Bool {
     if let object { return ToolRawJSON.bool(object, key: "summary_only") != true }
     return raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false

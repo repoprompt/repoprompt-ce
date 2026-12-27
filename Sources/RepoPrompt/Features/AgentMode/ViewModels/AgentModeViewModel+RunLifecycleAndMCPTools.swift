@@ -347,6 +347,13 @@ extension AgentModeViewModel {
         }
     }
 
+    func foregroundDraftCarrier(for target: AgentComposerSubmitTarget, session: TabSession?) -> ComposeTabState? {
+        guard session?.isUnsentForegroundComposer == true, target.route == .createAgentSessionFromSourceTab,
+              let workspaceID = runtimeHost.workspaceActivation?.key.owner.workspaceID,
+              workspaceManager?.activeWorkspaceID == workspaceID else { return nil }
+        return workspaceManager?.composeTab(with: target.tabID)
+    }
+
     func claimComposerSubmitAttempt(_ attempt: AgentComposerSubmitAttempt) -> AgentComposerSubmitClaimResult {
         claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: true)
     }
@@ -379,19 +386,10 @@ extension AgentModeViewModel {
             return .rejected(rejection)
         }
         let source = sessions[target.tabID]
-        let foregroundDraftCarrier: ComposeTabState? = if source?.isUnsentForegroundComposer == true,
-                                                          target.route == .createAgentSessionFromSourceTab,
-                                                          let workspaceID = runtimeHost.workspaceActivation?.key.owner.workspaceID,
-                                                          workspaceManager?.activeWorkspaceID == workspaceID
-        {
-            workspaceManager?.composeTab(with: target.tabID)
-        } else {
-            nil
-        }
         let result = composerSubmitRuntime.claim(
             attempt,
             presentationRejection: submitTargetRejectionReason(target, session: source),
-            foregroundDraftCarrier: foregroundDraftCarrier,
+            foregroundDraftCarrier: foregroundDraftCarrier(for: target, session: source),
             publishesPresentation: false,
             awaitsExecutor: awaitsExecutor,
             allowsPendingStartWithdrawal: allowsPendingStartWithdrawal

@@ -1,6 +1,8 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Observation
+import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -1669,5 +1671,388 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         await presentedTask.value
         XCTAssertEqual(presentedDelayCalls, 1)
         XCTAssertEqual(session.items.last?.text, "background chunk foreground chunk")
+    }
+
+    private func replyBlock(_ id: String, text: String = "reply") -> AgentTranscriptRenderBlock {
+        .init(
+            id: id, kind: .standaloneAssistant, turnID: UUID(), retentionTier: .full,
+            rows: [.assistant(text, sequenceIndex: 1)], isArchived: false
+        )
+    }
+
+    func testLegacyScrollObserverResetsResponseOnlyForItsOwningViewport() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let scroll = NSScrollView()
+        let probe = LegacyTranscriptScrollObserver.Probe(frame: .zero)
+        var state = HistoryPrependAnchorState()
+        state.navigationResponseID = "reply"
+        probe.userMoved = { state.userMoved() }
+        scroll.documentView = probe
+        window.contentView = scroll
+        let name = NSScrollView.willStartLiveScrollNotification
+        NotificationCenter.default.post(name: name, object: NSScrollView())
+        XCTAssertEqual(state.navigationResponseID, "reply")
+        NotificationCenter.default.post(name: name, object: scroll)
+        XCTAssertNil(state.navigationResponseID)
+        scroll.documentView = nil
+        state.navigationResponseID = "another reply"
+        NotificationCenter.default.post(name: name, object: scroll)
+        XCTAssertEqual(state.navigationResponseID, "another reply")
+    }
+
+    func testResponseNavigationFollowsBlockIdentityAcrossPrependAndResetsOnScroll() {
+        let tab = UUID()
+        let first = replyBlock("first"), last = replyBlock("last")
+        var state = HistoryPrependAnchorState()
+        state.navigationTabID = tab
+        state.navigationResponseID = first.id
+        func index(_ entries: AgentTranscriptRenderEntries, for tabID: UUID) -> Int {
+            AgentTranscriptHistoryNavigationPolicy.resolvedNavigationResponseIndex(
+                navigation: entries.navigation, state: state, currentTabID: tabID,
+                isNearBottom: true, isPinnedToLiveBottom: false, visibleMinY: 900
+            )
+        }
+        let initial = AgentTranscriptRenderEntries(blocks: [first, last])
+        XCTAssertEqual(index(initial, for: tab), 0)
+        let older = replyBlock("older")
+        let extended = AgentTranscriptRenderEntries(blocks: [older, first, last], reusing: initial)
+        XCTAssertEqual(index(extended, for: tab), 1)
+        XCTAssertEqual(index(extended, for: UUID()), 2)
+        state.userMoved()
+        XCTAssertEqual(index(extended, for: tab), 2)
+        let replacement = AgentTranscriptRenderEntries(blocks: [older, first, replyBlock("new")], reusing: extended)
+        XCTAssertEqual(replacement.navigation.responseIDs, ["older", "first", "new"])
+        XCTAssertFalse(replacement.navigation.hasExpandableTools)
+    }
+
+    func testPrependIgnoresTailGrowthAndConsumesOnlyOneMatchingCorrection() throws {
+        let tab = UUID()
+        let anchor = replyBlock("anchor"), older = replyBlock("older")
+        let metrics = AgentTranscriptScrollMetrics(visibleMinY: 20, contentHeight: 800, viewportHeight: 300)
+        let changed = AgentTranscriptScrollMetrics(visibleMinY: 20, contentHeight: 1040, viewportHeight: 300)
+        var state = HistoryPrependAnchorState()
+        let pending = try XCTUnwrap(AgentTranscriptHistoryNavigationPolicy.makePendingPrependAnchor(
+            tabID: tab, blocks: [anchor], metrics: metrics, revealsArchivedHistory: true
+        ))
+        typealias Correction = AgentTranscriptHistoryNavigationPolicy.PrependCorrection
+        func settle(
+            _ blocks: [AgentTranscriptRenderBlock], loaded: Bool = true, supportsOffsets: Bool = true
+        ) -> Correction? {
+            AgentTranscriptHistoryNavigationPolicy.settlePendingPrepend(
+                state: &state, currentTabID: tab, metrics: changed,
+                presentation: .init(tabID: tab, visibleBlocks: blocks, isCompressedHistoryRevealed: loaded),
+                supportsOffsets: supportsOffsets
+            )
+        }
+
+        state.pendingAnchor = pending
+        XCTAssertNil(settle([anchor, replyBlock("tail")], loaded: false))
+        XCTAssertEqual(settle([older, anchor]), .offset(260))
+        XCTAssertNil(settle([older, anchor]))
+
+        state.pendingAnchor = pending
+        XCTAssertEqual(settle([older, anchor], supportsOffsets: false), .anchor("anchor"))
+        state.pendingAnchor = pending
+        XCTAssertEqual(settle([older, anchor, replyBlock("tail")]), .anchor("anchor"))
+        state.pendingAnchor = pending
+        XCTAssertNil(settle([anchor, replyBlock("tail")]))
+        XCTAssertNil(state.pendingAnchor)
+        state.pendingAnchor = pending
+        state.userMoved()
+        XCTAssertNil(settle([older, anchor]))
+    }
+
+    func testTranscriptUIStoreReusesRenderEntriesWhenOnlyAuxiliaryStateChanges() throws {
+        let store = AgentTranscriptUIStore()
+        let tabID = UUID()
+        let assistantItem = AgentChatItem.assistant("Streaming response content", sequenceIndex: 1)
+        let block = AgentTranscriptRenderBlock(
+            id: "block:\(assistantItem.id.uuidString)",
+            kind: .standaloneAssistant,
+            turnID: UUID(),
+            retentionTier: .full,
+            rows: [assistantItem],
+            isArchived: false,
+            primaryAnchor: nil,
+            anchorActivityID: assistantItem.id,
+            activityIDs: [assistantItem.id]
+        )
+        let presentation = AgentTranscriptPresentationSnapshot(
+            tabID: tabID,
+            revision: 1,
+            visibleBlocks: [block],
+            workingBlocks: [block],
+            visibleRows: [assistantItem],
+            workingRows: [assistantItem],
+            metadata: .init(recentAssistantItemIDs: [assistantItem.id])
+        )
+        var snapshot = AgentTranscriptUISnapshot.empty
+        snapshot.currentTabID = tabID
+        snapshot.presentation = presentation
+        snapshot.presentationRevision = 1
+        snapshot.panePresentation = .transcript
+
+        store.update(snapshot)
+        let initialEntries = try XCTUnwrap(store.snapshot.renderEntries)
+        XCTAssertTrue(initialEntries.matches(blocks: [block], recentAssistantItemIDs: [assistantItem.id]))
+
+        var auxiliaryUpdate = snapshot
+        auxiliaryUpdate.runtimeFooterByItemID = [
+            assistantItem.id: AgentMessageRuntimeFooter(
+                itemID: assistantItem.id,
+                anchorDate: Date(),
+                completedDate: Date(),
+                statusText: "Done"
+            )
+        ]
+        auxiliaryUpdate.renderEntries = nil
+        store.update(auxiliaryUpdate)
+        let reused = try XCTUnwrap(store.snapshot.renderEntries)
+        XCTAssertFalse(initialEntries.entries.isEmpty)
+        initialEntries.entries.withUnsafeBufferPointer { before in
+            reused.entries.withUnsafeBufferPointer { after in
+                XCTAssertEqual(before.baseAddress, after.baseAddress)
+            }
+        }
+        XCTAssertFalse(initialEntries.matches(blocks: [block], recentAssistantItemIDs: []))
+        var updated = assistantItem
+        updated.text = "changed"
+        let updatedBlock = AgentTranscriptRenderBlock(
+            id: block.id, kind: block.kind, turnID: block.turnID, retentionTier: .full, rows: [updated],
+            isArchived: false, anchorActivityID: updated.id, activityIDs: block.activityIDs
+        )
+        auxiliaryUpdate.presentationRevision += 1
+        auxiliaryUpdate.presentation = .init(
+            tabID: tabID, revision: 2, visibleBlocks: [updatedBlock], workingBlocks: [updatedBlock],
+            visibleRows: [updated], workingRows: [updated], metadata: presentation.metadata
+        )
+        store.update(auxiliaryUpdate)
+        XCTAssertEqual(store.snapshot.renderEntries?.entries.first?.block.rows.first?.text, "changed")
+    }
+
+    func testBulkToolDisclosureOverridesAndAllowsIndividualToggle() {
+        let store = AgentTranscriptUIStore()
+        let workspaceID = UUID()
+        let tabA = UUID()
+        let tabB = UUID()
+        let itemID = UUID()
+        let keyA = AgentTranscriptUIStore.DisclosureKey(
+            workspaceID: workspaceID, tabID: tabA, itemID: itemID, control: "BashResultCard", isTool: true
+        )
+        let keyB = AgentTranscriptUIStore.DisclosureKey(
+            workspaceID: workspaceID, tabID: tabB, itemID: itemID, control: "BashResultCard", isTool: true
+        )
+
+        store.setDisclosureChoice(true, for: keyA)
+        store.setDisclosureChoice(true, for: keyB)
+        store.setBlockDisclosureChoice(true, workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1")
+
+        let initialRevision = store.bulkToolDisclosureRevision
+        store.setAllToolDisclosures(expanded: false, workspaceID: workspaceID, tabID: tabA)
+
+        XCTAssertEqual(store.bulkToolDisclosureRevision, initialRevision + 1)
+        XCTAssertEqual(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID), false)
+        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"), false)
+        XCTAssertNil(store.disclosureChoice(for: keyA))
+        XCTAssertEqual(store.disclosureChoice(for: keyB), true)
+        XCTAssertNil(store.activeBulkToolFoldTarget(for: tabB, workspaceID: workspaceID))
+
+        store.setBlockDisclosureChoice(true, workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1")
+        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"), true)
+
+        store.setAllToolDisclosures(expanded: true, workspaceID: workspaceID, tabID: tabA)
+        XCTAssertEqual(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID), true)
+        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"), true)
+
+        store.clearDisclosureChoices(for: tabA)
+        XCTAssertNil(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID))
+        XCTAssertNil(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"))
+    }
+
+    func testBulkFoldingOnlyChangesToolCardsWithinTheOriginatingWorkspace() {
+        let store = AgentTranscriptUIStore()
+        let workspace = UUID(), other = UUID(), tab = UUID()
+        func choice(_ workspaceID: UUID, _ control: String, isTool: Bool) -> Binding<Bool> {
+            AgentTranscriptDisclosureScope(
+                store: store, workspaceID: workspaceID, tabID: tab, itemID: UUID(), isTool: isTool
+            ).binding(for: control, fallback: .constant(false))
+        }
+        let tool = choice(workspace, "BashResultCard", isTool: true)
+        let assistant = choice(workspace, "CollapsibleAssistantTranscriptContent", isTool: false)
+        let decision = choice(workspace, "AgentDelegationDecisionDisclosure", isTool: false)
+        let untouched = choice(workspace, "Assistant", isTool: false)
+        let sibling = choice(other, "BashResultCard", isTool: true)
+        for binding in [tool, assistant, sibling] {
+            binding.wrappedValue = true
+        }
+        decision.wrappedValue = false
+        store.setBlockDisclosureChoice(true, workspaceID: other, tabID: tab, blockID: "block")
+
+        store.setAllToolDisclosures(expanded: false, workspaceID: workspace, tabID: tab)
+        XCTAssertFalse(tool.wrappedValue)
+        XCTAssertTrue(assistant.wrappedValue)
+        XCTAssertTrue(sibling.wrappedValue)
+        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: other, tabID: tab, blockID: "block"), true)
+        tool.wrappedValue = true
+        XCTAssertTrue(tool.wrappedValue)
+
+        store.setAllToolDisclosures(expanded: true, workspaceID: workspace, tabID: tab)
+        XCTAssertTrue(tool.wrappedValue)
+        XCTAssertFalse(decision.wrappedValue)
+        XCTAssertFalse(untouched.wrappedValue)
+        tool.wrappedValue = false
+        XCTAssertFalse(tool.wrappedValue)
+    }
+
+    func testSummaryOnlyToolResultWithArgsOrSummaryRemainsInspectable() {
+        let summaryOnlyWithArgs = AgentChatItem(
+            id: UUID(),
+            timestamp: Date(),
+            kind: .toolResult,
+            text: "",
+            toolName: "read_file",
+            toolArgsJSON: #"{"path":"Sources/App.swift"}"#,
+            toolResultJSON: #"{"summary_only":true,"summary_text":"App.swift • Lines 1-40"}"#,
+            sequenceIndex: 1
+        )
+        XCTAssertFalse(toolResultHasPayload(summaryOnlyWithArgs))
+        XCTAssertTrue(toolResultHasInspectableContent(summaryOnlyWithArgs))
+
+        let summaryOnlyWithoutArgs = AgentChatItem(
+            id: UUID(),
+            timestamp: Date(),
+            kind: .toolResult,
+            text: "",
+            toolName: "read_file",
+            toolArgsJSON: nil,
+            toolResultJSON: #"{"summary_only":true,"summary_text":"Compacted"}"#,
+            sequenceIndex: 2
+        )
+        XCTAssertTrue(toolResultHasInspectableContent(summaryOnlyWithoutArgs))
+
+        let emptyToolResult = AgentChatItem(
+            id: UUID(),
+            timestamp: Date(),
+            kind: .toolResult,
+            text: "",
+            toolName: "read_file",
+            toolArgsJSON: nil,
+            toolResultJSON: #"{"summary_only":true}"#,
+            sequenceIndex: 3
+        )
+        XCTAssertFalse(toolResultHasInspectableContent(emptyToolResult))
+    }
+
+    func testDefaultTailWindowRetainsMediumSessionsWithoutPrematureCollapse() {
+        func makeCompletedTurns(count: Int) -> AgentTranscript {
+            var items: [AgentChatItem] = []
+            items.reserveCapacity(count * 2)
+            var sequence = 1
+            for index in 0 ..< count {
+                items.append(AgentChatItem.user("Prompt \(index)", sequenceIndex: sequence))
+                sequence += 1
+                items.append(AgentChatItem.assistant("Answer \(index)", sequenceIndex: sequence))
+                sequence += 1
+            }
+            return AgentTranscriptIO.buildTranscript(
+                from: items,
+                terminalState: .completed,
+                nextSequenceIndex: sequence,
+                compact: false
+            )
+        }
+
+        let sixtyTurns = makeCompletedTurns(count: 60)
+        let sixtyProjection = AgentTranscriptProjectionBuilder.build(from: sixtyTurns)
+        let sixtyWindow = AgentTranscriptProjectionBuilder.tailWindowedProjection(
+            from: sixtyProjection,
+            transcript: sixtyTurns,
+            isExpanded: false
+        )
+        XCTAssertFalse(
+            sixtyWindow.workingBlocks.contains(where: { $0.kind == .collapsedHistoryRange }),
+            "60 completed turns should load without collapsing into a hidden-history banner"
+        )
+
+        let oneFortyTurns = makeCompletedTurns(count: 140)
+        let oneFortyProjection = AgentTranscriptProjectionBuilder.build(from: oneFortyTurns)
+        let oneFortyWindow = AgentTranscriptProjectionBuilder.tailWindowedProjection(
+            from: oneFortyProjection,
+            transcript: oneFortyTurns,
+            isExpanded: false
+        )
+        let collapsedBlock = oneFortyWindow.workingBlocks.first(where: { $0.kind == .collapsedHistoryRange })
+        XCTAssertEqual(collapsedBlock?.collapsedHistoryRange?.hiddenTurnCount, 20)
+    }
+
+    func testOverlayButtonStoreTracksAllNavigationControlsWithoutRedundantPublishes() {
+        let store = AgentTranscriptScrollOverlayButtonStore()
+        let firstChangeCount = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = (
+                store.showScrollToBottom,
+                store.showScrollToTop,
+                store.showResponseHopControls,
+                store.canHopToPreviousResponse,
+                store.canHopToNextResponse,
+                store.hasExpandableToolContent,
+                store.areToolsBulkFolded,
+                store.showStressForceDetach
+            )
+        } onChange: {
+            firstChangeCount.withLock { $0 += 1 }
+        }
+
+        store.update(
+            showScrollToBottom: true,
+            showScrollToTop: true,
+            showResponseHopControls: true,
+            canHopToPreviousResponse: true,
+            canHopToNextResponse: false,
+            hasExpandableToolContent: true,
+            areToolsBulkFolded: false,
+            showStressForceDetach: false
+        )
+        XCTAssertEqual(firstChangeCount.withLock { $0 }, 1)
+        XCTAssertTrue(store.showScrollToTop)
+        XCTAssertTrue(store.showScrollToBottom)
+        XCTAssertTrue(store.showResponseHopControls)
+        XCTAssertTrue(store.canHopToPreviousResponse)
+        XCTAssertFalse(store.canHopToNextResponse)
+        XCTAssertTrue(store.hasExpandableToolContent)
+        XCTAssertFalse(store.areToolsBulkFolded)
+
+        let redundantChangeCount = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = (
+                store.showScrollToBottom,
+                store.showScrollToTop,
+                store.showResponseHopControls,
+                store.canHopToPreviousResponse,
+                store.canHopToNextResponse,
+                store.hasExpandableToolContent,
+                store.areToolsBulkFolded,
+                store.showStressForceDetach
+            )
+        } onChange: {
+            redundantChangeCount.withLock { $0 += 1 }
+        }
+
+        store.update(
+            showScrollToBottom: true,
+            showScrollToTop: true,
+            showResponseHopControls: true,
+            canHopToPreviousResponse: true,
+            canHopToNextResponse: false,
+            hasExpandableToolContent: true,
+            areToolsBulkFolded: false,
+            showStressForceDetach: false
+        )
+        XCTAssertEqual(redundantChangeCount.withLock { $0 }, 0)
     }
 }

@@ -85,7 +85,7 @@ extension ToolCardContainer where Content == ToolMarkdownExpandedContent {
             status: status,
             timestamp: item.timestamp,
             headerTrailingView: headerTrailingView,
-            isExpandable: isExpandable ?? toolResultHasPayload(item),
+            isExpandable: isExpandable ?? toolResultHasInspectableContent(item),
             isExpanded: isExpanded
         ) {
             ToolMarkdownExpandedContent(item: item)
@@ -251,7 +251,8 @@ struct ToolCardContainer<Content: View>: View {
               status != .running, !managesOwnExpansion else { return nil }
         return ToolCardSingleLineHeader(
             iconName: iconName, iconColor: iconColor, title: title, subtitle: subtitle,
-            status: status, timestamp: showsTimestamp ? timestamp : nil
+            status: status, timestamp: showsTimestamp ? timestamp : nil,
+            disclosureState: isExpandable ? (isExpanded ? .expanded : .collapsed) : .none
         )
     }
 
@@ -267,6 +268,12 @@ struct ToolCardContainer<Content: View>: View {
     private var detailedHeader: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
+                if isExpandable {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(.secondary.opacity(0.7))
+                        .frame(width: 10)
+                }
                 if let subtitleAccessory {
                     HStack(spacing: 4) {
                         headerLeadingContent
@@ -365,18 +372,31 @@ private struct ToolCardExpandedBody<Content: View>: View {
 /// payload. A lazy stack can compare it independently of the expandable body.
 /// Timestamp preferences and day changes still propagate through the environment.
 struct ToolCardSingleLineHeader: View, Equatable {
+    enum DisclosureState: Equatable {
+        case none
+        case collapsed
+        case expanded
+    }
+
     let iconName: String
     let iconColor: Color
     let title: String
     let subtitle: String?
     let status: ToolCardStatus
     let timestamp: Date?
+    var disclosureState: DisclosureState = .none
 
     var body: some View {
         #if DEBUG
             let _ = ToolCardHeaderProbe.sink?(timestamp)
         #endif
         HStack(spacing: 6) {
+            if disclosureState != .none {
+                Image(systemName: disclosureState == .expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(.secondary.opacity(0.7))
+                    .frame(width: 10)
+            }
             toolCardHeaderLabels(iconName: iconName, iconColor: iconColor, title: title, subtitle: subtitle) {
                 StatusDot(status: status, size: 6)
             }

@@ -756,7 +756,7 @@ package enum AgentTranscriptProjectionBuilder {
         from projection: AgentTranscriptProjection,
         transcript: AgentTranscript,
         isExpanded: Bool,
-        tailTurnLimit: Int = 40
+        tailTurnLimit: Int = 120
     ) -> AgentTranscriptProjection {
         guard !isExpanded, tailTurnLimit > 0 else { return projection }
         var nonArchivedCount = 0

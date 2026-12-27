@@ -68,6 +68,8 @@ extension AgentModeViewModel {
             return
         }
 
+        // Preserve the visible editor's composition fence until a different tab is active.
+        dispatchPendingBackgroundRepromptAutoSends(excluding: tabID)
         if presentSharedSessionIfNeeded(tabID: tabID) {
             workspaceSwitchInFlight = false
             pendingTabIDForLoad = nil

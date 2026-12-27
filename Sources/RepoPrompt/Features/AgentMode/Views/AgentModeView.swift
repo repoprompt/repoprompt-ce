@@ -330,8 +330,24 @@ struct AgentModeChatDetailView: View {
         #else
             let showForceDetach = false
         #endif
+        let responseIDs = navigableResponseBlockIDs
+        let hasMultipleResponses = responseIDs.count >= 2
+        let currentIndex = resolvedNavigationResponseIndex
+        let canHopPrevious = hasMultipleResponses && (currentIndex > 0 || hasLoadableOlderHistory)
+        let canHopNext = hasMultipleResponses && (currentIndex < responseIDs.count - 1 || !isNearBottom)
+        let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
+        let areToolsFolded = transcriptUI.activeBulkToolFoldTarget(
+            for: currentTabID,
+            workspaceID: ownerWorkspaceID
+        ) == false
         scrollEngine.scrollOverlayButtonStore.update(
             showScrollToBottom: shouldShowScrollToBottomButton,
+            showScrollToTop: shouldShowScrollToTopButton,
+            showResponseHopControls: hasMultipleResponses,
+            canHopToPreviousResponse: canHopPrevious,
+            canHopToNextResponse: canHopNext,
+            hasExpandableToolContent: hasExpandableToolContent,
+            areToolsBulkFolded: areToolsFolded,
             showStressForceDetach: showForceDetach
         )
     }

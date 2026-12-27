@@ -362,13 +362,12 @@ package enum AgentTranscriptCompactionMode: Equatable {
 }
 
 package enum AgentTranscriptCompactor {
-    package static let targetWorkingUnitCount = 55
-    package static let softMaxWorkingUnitCount = 65
-    package static let hardMaxWorkingUnitCount = 70
+    package static let targetWorkingUnitCount = 160
+    package static let softMaxWorkingUnitCount = 190
+    package static let hardMaxWorkingUnitCount = 210
     /// Storage-retention invariant: preserve full detail for the transcript suffix anchored
-    /// at the earliest of the last visible tool executions. This is intentionally separate
-    /// from projection's visual detailed-tool budget even though both are currently 8.
-    package static let protectedDetailedToolExecutionTailCount = 8
+    /// at the earliest of the last visible tool executions.
+    package static let protectedDetailedToolExecutionTailCount = 24
 
     private struct ProtectedToolTailRegion {
         let protectedTurnIDs: Set<UUID>
