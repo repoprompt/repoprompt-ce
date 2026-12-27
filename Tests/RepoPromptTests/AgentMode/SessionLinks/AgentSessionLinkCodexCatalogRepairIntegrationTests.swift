@@ -516,6 +516,22 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
         }
 
+        func testHeldDiscoveryOnlyRelistsForAnExplicitMatchingCatalogRetry() throws {
+            let detail = "Tool catalog not ready. Please retry."
+            let error: [String: Any] = ["code": -32603, "message": "Internal error: " + detail, "data": ["detail": detail]]
+            func requestsRetry(_ changes: [String: Any]) throws -> Bool {
+                let frame: [String: Any] = ["jsonrpc": "2.0", "id": 17, "error": error]
+                let data = try JSONSerialization.data(withJSONObject: frame.merging(changes) { _, new in new })
+                return try HeldDiscoveryProvider.requestsCatalogRetry(.init(id: 17, rawJSON: String(decoding: data, as: UTF8.self)))
+            }
+            XCTAssertTrue(try requestsRetry([:]))
+            XCTAssertFalse(try requestsRetry(["id": 18]))
+            XCTAssertFalse(try requestsRetry(["result": ["tools": []]]))
+            XCTAssertFalse(try requestsRetry(["error": ["code": -32603, "message": detail]]))
+            XCTAssertFalse(try requestsRetry(["error": error.merging(["code": -32602]) { _, new in new }]))
+            XCTAssertFalse(try requestsRetry(["error": error.merging(["data": ["detail": "Another failure"]]) { _, new in new }]))
+        }
+
         func testBecomeOverseerRefreshesExactAgentRouteWithoutGrantDuringHeldTurn() async throws {
             try await MCPSharedServerTestLease.shared.withLease { _ in
                 try await self.exerciseLiveDiscovery(activate: true)
@@ -1133,10 +1149,18 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 let turnID = try await provider.sendUserMessage("Hold this synthetic turn until the test releases it.")
                 let heldTurn = await provider.heldTurnSnapshot
                 XCTAssertEqual(heldTurn.activeTurnID, turnID)
-                let before = try await provider.listTools()
+                let routeBefore = await manager.authoritativeRunCatalogRouteToken(runID: runID, windowID: runRouteID, tabID: observerTab)
+                let route = try XCTUnwrap(routeBefore)
+                XCTAssertEqual(route.connectionID, connection.connectionID)
+                XCTAssertEqual(route.observerEndpoint, endpoint)
+                let retryRoute = contractJourney ? route : nil
+                let before = try await provider.listTools(retryRoute: retryRoute)
                 XCTAssertEqual(before.contains(MCPWindowToolName.agentSessionLink), inbound || contractJourney)
                 XCTAssertTrue(before.contains(MCPWindowToolName.becomeOverseer), "Inbound discovery requests no additional authority")
-                let beforeDefinitions = try await provider.definitions(wireCaptureName: inbound ? "inbound-before" : (activate ? "activation-before" : "grant-before"))
+                let beforeDefinitions = try await provider.definitions(
+                    wireCaptureName: inbound ? "inbound-before" : (activate ? "activation-before" : "grant-before"),
+                    retryRoute: retryRoute
+                )
                 try DiscoveryArtifactCapture.write(beforeDefinitions, name: inbound ? "inbound-before" : (activate ? "activation-before" : "grant-before"))
                 if inbound {
                     let reduced = try XCTUnwrap(beforeDefinitions.first { $0["name"] as? String == MCPWindowToolName.agentSessionLink })
@@ -1146,10 +1170,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 XCTAssertEqual(policy.purpose, .agentModeRun)
                 XCTAssertEqual(policy.windowID, runRouteID)
                 XCTAssertEqual(policy.restrictedTools, AgentModeMCPToolPolicy.restrictedTools)
-                let routeBefore = await manager.authoritativeRunCatalogRouteToken(runID: runID, windowID: runRouteID, tabID: observerTab)
-                let route = try XCTUnwrap(routeBefore)
-                XCTAssertEqual(route.connectionID, connection.connectionID)
-                XCTAssertEqual(route.observerEndpoint, endpoint)
                 XCTAssertEqual(routeBindings.connectionIDByRunID[runID], connection.connectionID)
 
                 if contractJourney {
@@ -1161,7 +1181,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     XCTAssertNotNil(observer.oversight.overseerActivation)
                     let noLinks = await authority.links(forObserver: observerID)
                     XCTAssertTrue(noLinks.items.isEmpty, "Bootstrap grants no target authority")
-                    let refreshed = try await provider.listTools()
+                    let refreshed = try await provider.listTools(retryRoute: route)
                     XCTAssertTrue(refreshed.contains(MCPWindowToolName.agentSessionLink))
                     try await exerciseTwoLaneContractInRoutedWorkspace(
                         connection: connection, window: window, observerID: observerID, workspaceID: workspace.id,
@@ -1567,6 +1587,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
 
     private enum DiscoveryFailure: Error {
         case overseeRefused
+        case catalogRouteChanged
     }
 
     private final class DiscoveryNotificationFrames: @unchecked Sendable {
@@ -1689,13 +1710,37 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             eventPair.continuation.yield(.turnCompleted(turnID: id, status: .completed))
         }
 
-        func listTools() async throws -> Set<String> {
-            try await Set(definitions().compactMap { $0["name"] as? String })
+        func listTools(retryRoute: AgentSessionLinkRunCatalogRouteToken? = nil) async throws -> Set<String> {
+            try await Set(definitions(retryRoute: retryRoute).compactMap { $0["name"] as? String })
         }
 
-        func definitions(wireCaptureName: String? = nil) async throws -> [[String: Any]] {
+        static func requestsCatalogRetry(_ response: PersistentMCPTestRPCResponse) throws -> Bool {
+            let data = Data(response.rawJSON.utf8)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["result"] == nil, object["error"] != nil
+            else { return false }
+            let decoded = try JSONDecoder().decode(MCP.Response<ListTools>.self, from: data)
+            guard decoded.id == .number(response.id), case let .failure(.internalError(detail)) = decoded.result else { return false }
+            return detail == "Tool catalog not ready. Please retry."
+        }
+
+        private func requireCurrentRoute(_ route: AgentSessionLinkRunCatalogRouteToken, on endpoint: PersistentMCPTestEndpoint) async throws {
+            guard route.connectionID == endpoint.connectionID,
+                  await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(for: route.runID) == route,
+                  connection === endpoint else { throw DiscoveryFailure.catalogRouteChanged }
+            try Task.checkCancellation()
+        }
+
+        func definitions(wireCaptureName: String? = nil, retryRoute: AgentSessionLinkRunCatalogRouteToken? = nil) async throws -> [[String: Any]] {
             let connection = try XCTUnwrap(connection)
-            let response = try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2)
+            var response = try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2)
+            // Activation can invalidate a full catalog without changing the advertised tools.
+            // Honor one explicit request to relist on the original route even without a list_changed.
+            if let retryRoute, try Self.requestsCatalogRetry(response) {
+                try await requireCurrentRoute(retryRoute, on: connection)
+                response = try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2)
+                try await requireCurrentRoute(retryRoute, on: connection)
+            }
             if let name = wireCaptureName, let directory = DiscoveryArtifactConfiguration.directory {
                 let root = URL(fileURLWithPath: directory, isDirectory: true)
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
