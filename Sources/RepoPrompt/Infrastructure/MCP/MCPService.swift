@@ -331,13 +331,6 @@ actor MCPService: Sendable {
     }
 
     #if DEBUG
-        func teardownRequestCountForTesting() -> Int {
-            teardownRequestCount
-        }
-
-        func joinedWindowIDsForTesting() -> Set<Int> {
-            joinedWindowIDs
-        }
 
         func stateSubscriberCountForTesting() -> Int {
             stateSubscribers.count
@@ -364,10 +357,6 @@ actor MCPService: Sendable {
 
     func currentRequestClientName() async -> String? {
         MCPInvocationContextBridge.current?.metadata.clientName
-    }
-
-    func currentRequestClientID() async -> String? {
-        await currentRequestClientName()
     }
 
     func currentRequestWindowID() async -> Int? {
@@ -519,11 +508,6 @@ actor MCPService: Sendable {
             alwaysAllowedClients: raw.alwaysAllowedClients,
             autoApproveAllClients: raw.autoApproveAllClients
         )
-    }
-
-    /// Forcefully disconnect a specific connection (legacy - use terminateConnection)
-    func bootConnection(id: UUID) async {
-        await controller.bootConnection(id: id)
     }
 
     /// Terminates a connection with explicit kill semantics.

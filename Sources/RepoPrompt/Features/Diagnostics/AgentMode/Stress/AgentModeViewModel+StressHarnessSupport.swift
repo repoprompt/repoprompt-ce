@@ -15,11 +15,6 @@ import RepoPromptAgentRuntime
             case system
         }
 
-        func testBindSessionToActiveSessionProxies(tabID: UUID) async {
-            let session = await ensureSessionReady(tabID: tabID)
-            applySessionToBindings(session)
-        }
-
         func testPrepareStressSession(tabID: UUID) async {
             let session = await ensureSessionReady(tabID: tabID)
             session.selectedAgent = .codexExec

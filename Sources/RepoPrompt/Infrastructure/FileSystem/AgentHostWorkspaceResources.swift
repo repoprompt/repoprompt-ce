@@ -395,14 +395,12 @@ extension DomainWorkspaceSnapshot {
     /// execution-relevant edit—even one later reverted to matching bytes—advances `executionRevision`
     /// permanently and fails closed here.
     func isInSameExecutionLineage(as baseline: DomainWorkspaceSnapshot) -> Bool {
-        if self == baseline { return true }
         guard health != .removed, baseline.health != .removed, health == baseline.health,
               document.workspaceID == baseline.document.workspaceID,
               document.fileURL == baseline.document.fileURL,
               document.metadata.repoPaths == baseline.document.metadata.repoPaths,
               revisions.workingRevision >= baseline.revisions.workingRevision,
               executionRevision == baseline.executionRevision,
-              document.executionContentDigest == baseline.document.executionContentDigest,
               contexts.count == baseline.contexts.count
         else { return false }
         for (lhs, rhs) in zip(contexts, baseline.contexts) {
@@ -411,6 +409,6 @@ extension DomainWorkspaceSnapshot {
                   lhs.health == rhs.health
             else { return false }
         }
-        return true
+        return document.hasSameExecutionContent(as: baseline.document)
     }
 }

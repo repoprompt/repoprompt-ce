@@ -830,17 +830,10 @@ extension AgentModeViewModel {
     }
 
     private func providerSwitchClaim(_ preview: ProviderSwitchPreview, discard: Bool = false, allowsPendingStartWithdrawal: Bool = true) -> AgentComposerSubmitClaim? {
-        guard providerSwitchPreviewIsCurrent(preview, content: !discard), let session = providerSwitchSession(for: preview), providerSwitchHasExactOwner(session),
-              let target = makeComposerSubmitTarget(tabID: preview.tabID, session: session) else { return nil }
-        let attempt = AgentComposerSubmitAttempt(
-            id: UUID(),
-            target: target,
-            inputRevision: 0,
-            noticeRevision: 0,
-            rawDraftSnapshot: session.draftText
+        guard providerSwitchPreviewIsCurrent(preview, content: !discard), let session = providerSwitchSession(for: preview), providerSwitchHasExactOwner(session) else { return nil }
+        return AgentReconnectAction.claimProviderLifecycleMutation(
+            in: self, session: session, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal
         )
-        guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal) else { return nil }
-        return claim
     }
 
     /// Explicit Generate is one ordinary source run. It never consumes the composer's workflow or

@@ -523,13 +523,6 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
         await task?.value
     }
 
-    func extractUserMessage(from aiMessage: AIMessage) -> String {
-        if let lastUserIndex = aiMessage.conversationMessages.lastIndex(where: { $0.role == .user }) {
-            return aiMessage.conversationMessages[lastUserIndex].content
-        }
-        return ""
-    }
-
     private func retryActionForProcessFailure(
         attemptedModel: String?,
         stdoutMessage: String?,

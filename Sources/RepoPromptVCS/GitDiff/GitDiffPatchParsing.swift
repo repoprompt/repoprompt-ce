@@ -260,22 +260,6 @@ package enum GitDiffPatchParsing {
 
     // MARK: - Statistics
 
-    /// Counts insertions and deletions from a patch text.
-    package static func countChanges(in patchText: String) -> (insertions: Int, deletions: Int) {
-        var insertions = 0
-        var deletions = 0
-
-        for line in patchText.components(separatedBy: "\n") {
-            if line.hasPrefix("+"), !line.hasPrefix("+++") {
-                insertions += 1
-            } else if line.hasPrefix("-"), !line.hasPrefix("---") {
-                deletions += 1
-            }
-        }
-
-        return (insertions, deletions)
-    }
-
     // MARK: - Changed Lines Extraction
 
     /// A single changed line from a diff.

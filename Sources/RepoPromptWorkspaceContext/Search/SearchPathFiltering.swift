@@ -28,12 +28,6 @@ struct FileSearchPathSnapshot {
     let clientDisplayPath: String
 }
 
-struct FileSearchPathFilterResult: Equatable {
-    let matchedFullPaths: [String]
-    let visitedSnapshotCount: Int
-    let cancelled: Bool
-}
-
 /// Index-returning variant of `FileSearchPathFilterResult`. `matchedSnapshotIndices`
 /// holds indices into the input `snapshots` array, in snapshot iteration order, with
 /// each snapshot appearing at most once. Lets callers map matches directly back to
@@ -55,11 +49,6 @@ private func globMatch(_ pattern: String, _ text: String, _ caseInsensitive: Boo
             repo_wildmatch(pC, tC, flags) == 0
         }
     }
-}
-
-@inline(__always)
-private func hasExactOrAncestorMatch(_ prefix: String, in path: String) -> Bool {
-    path == prefix || path.hasPrefix(prefix.hasSuffix("/") ? prefix : prefix + "/")
 }
 
 private enum CompiledSearchPathClause {
@@ -91,30 +80,6 @@ private func compileSearchPathClauses(_ clauses: [SearchPathClause]) -> [Compile
             )
         }
     }
-}
-
-func filterPaths(
-    snapshots: [FileSearchPathSnapshot],
-    spec: SearchPathFilterSpec
-) -> [String] {
-    filterPathsResult(snapshots: snapshots, spec: spec).matchedFullPaths
-}
-
-func filterPathsResult(
-    snapshots: [FileSearchPathSnapshot],
-    spec: SearchPathFilterSpec
-) -> FileSearchPathFilterResult {
-    let indexResult = filterPathIndicesResult(snapshots: snapshots, spec: spec)
-    var results: [String] = []
-    results.reserveCapacity(indexResult.matchedSnapshotIndices.count)
-    for index in indexResult.matchedSnapshotIndices {
-        results.append(snapshots[index].standardizedFullPath)
-    }
-    return FileSearchPathFilterResult(
-        matchedFullPaths: results,
-        visitedSnapshotCount: indexResult.visitedSnapshotCount,
-        cancelled: indexResult.cancelled
-    )
 }
 
 /// Core scoped-path filter loop. Returns matched snapshot indices (in input order,
@@ -230,86 +195,3 @@ func filterPathIndicesResult(
 // MARK: - Folder fragment resolution (filter.paths)
 
 private let folderSuffixSlashTrim = CharacterSet(charactersIn: "/")
-
-@inline(__always)
-func normalizedFolderSuffixFragment(_ fragment: String, caseInsensitive: Bool = true) -> String? {
-    let standardized = (fragment as NSString).standardizingPath as String
-    let trimmed = standardized.trimmingCharacters(in: folderSuffixSlashTrim)
-    guard !trimmed.isEmpty else { return nil }
-    return caseInsensitive ? trimmed.lowercased() : trimmed
-}
-
-package struct SearchFolderSuffixIndexEntry<T> {
-    let folder: T
-    let normalizedRelativePath: String
-}
-
-package typealias SearchFolderSuffixIndex<T> = [String: [SearchFolderSuffixIndexEntry<T>]]
-
-package func buildFolderSuffixIndex<T>(
-    in foldersByFullPath: [String: T],
-    relativePath: (T) -> String,
-    caseInsensitive: Bool = true
-) -> SearchFolderSuffixIndex<T> {
-    var index: SearchFolderSuffixIndex<T> = [:]
-    index.reserveCapacity(max(16, foldersByFullPath.count / 2))
-
-    for (_, folder) in foldersByFullPath {
-        guard let normalizedRel = normalizedFolderSuffixFragment(relativePath(folder), caseInsensitive: caseInsensitive),
-              let lastComponent = normalizedRel.split(separator: "/").last.map(String.init),
-              !lastComponent.isEmpty
-        else {
-            continue
-        }
-        index[lastComponent, default: []].append(SearchFolderSuffixIndexEntry(
-            folder: folder,
-            normalizedRelativePath: normalizedRel
-        ))
-    }
-
-    return index
-}
-
-package func resolveFoldersBySuffixFragment<T>(
-    _ fragment: String,
-    using suffixIndex: SearchFolderSuffixIndex<T>,
-    caseInsensitive: Bool = true
-) -> [T] {
-    guard let candidate = normalizedFolderSuffixFragment(fragment, caseInsensitive: caseInsensitive),
-          let lastComponent = candidate.split(separator: "/").last.map(String.init)
-    else {
-        return []
-    }
-    guard let candidates = suffixIndex[lastComponent], !candidates.isEmpty else { return [] }
-
-    let boundarySuffix = "/" + candidate
-    var out: [T] = []
-    out.reserveCapacity(min(4, candidates.count))
-
-    for entry in candidates {
-        let rel = entry.normalizedRelativePath
-        if rel == candidate || rel.hasSuffix(boundarySuffix) {
-            out.append(entry.folder)
-        }
-    }
-
-    return out
-}
-
-package func resolveFoldersBySuffixFragment<T>(
-    _ fragment: String,
-    in foldersByFullPath: [String: T],
-    relativePath: (T) -> String,
-    caseInsensitive: Bool = true
-) -> [T] {
-    let index = buildFolderSuffixIndex(
-        in: foldersByFullPath,
-        relativePath: relativePath,
-        caseInsensitive: caseInsensitive
-    )
-    return resolveFoldersBySuffixFragment(
-        fragment,
-        using: index,
-        caseInsensitive: caseInsensitive
-    )
-}

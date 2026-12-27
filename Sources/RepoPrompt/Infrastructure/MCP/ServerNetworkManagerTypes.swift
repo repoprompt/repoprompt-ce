@@ -3,7 +3,6 @@ import RepoPromptSettingsCore
 
 // MARK: - Connection Management Components
 
-import Combine
 import CryptoKit
 import Darwin
 import Dispatch
@@ -285,19 +284,10 @@ final class BootstrapTransferredSocketLedger: @unchecked Sendable {
         defer { lock.unlock() }
         return activeLifecycleGeneration == nil && entriesByConnectionID.isEmpty
     }
-
-    #if DEBUG
-        var debugEntryCount: Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return entriesByConnectionID.count
-        }
-    #endif
 }
 
 typealias MCPConnectionCallLane = MCPDomainConnectionCallLane
 typealias MCPConnectionCallLimiters = MCPDomainConnectionCallLimiters
-typealias MCPConnectionCallLimiterWatchdogDiagnostics = MCPDomainConnectionCallLimiterWatchdogDiagnostics
 #if DEBUG
     typealias MCPConnectionCallLimiterDebugSnapshot = MCPDomainConnectionCallLimiterDebugSnapshot
 #endif

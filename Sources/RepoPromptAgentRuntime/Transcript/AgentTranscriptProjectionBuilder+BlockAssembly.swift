@@ -7,9 +7,6 @@ import RepoPromptInstrumentation
 
 extension AgentTranscriptProjectionBuilder {
     static let globalDetailedToolTailLimit = 8
-    static let fullTurnDetailedActivityThreshold = 5
-    static let boostedDetailedToolActivityThreshold = 10
-    static let detailedToolTailBoostToolNames: Set<String> = ["apply_edits", "apply_patch", "bash"]
 
     enum ActivityRenderClass {
         case conclusion

@@ -14,6 +14,12 @@ extension WorkspaceManagerViewModel {
         // A clear must replay as nil. An untouched colour belongs to the projection.
         var editsColor = false
         var color: String?
+        var group: String?
+        var editsGroup = false
+        var editsGroupOrder = false
+        var groupOrder: Int?
+        var editsItemOrder = false
+        var itemOrder: Int?
 
         func accepts(_ tab: ComposeTabState) -> Bool {
             if let sessionID { return sessionID == tab.activeAgentSessionID }
@@ -23,12 +29,21 @@ extension WorkspaceManagerViewModel {
         func matches(_ tab: ComposeTabState) -> Bool {
             (name == nil || name == tab.name)
                 && (!editsColor || color == tab.color)
+                && (!editsGroup || group == tab.sidebarGroup)
+                && (group != tab.sidebarGroup || !editsGroupOrder || groupOrder == tab.sidebarGroupOrder)
+                && (group != tab.sidebarGroup || !editsItemOrder || itemOrder == tab.sidebarGroupItemOrder)
                 && (pinned == nil || (pinned == tab.isPinned && order == tab.pinnedOrder))
         }
 
         func apply(to tab: inout ComposeTabState) {
             if let name { tab.name = name }
             if editsColor { tab.color = color }
+            if editsGroup { tab.sidebarGroup = group }
+            // A rank-only edit must never follow a tab into a different group.
+            if tab.sidebarGroup == group {
+                if editsGroupOrder { tab.sidebarGroupOrder = groupOrder }
+                if editsItemOrder { tab.sidebarGroupItemOrder = itemOrder }
+            }
             if let pinned {
                 tab.isPinned = pinned
                 tab.pinnedOrder = order
@@ -41,13 +56,24 @@ extension WorkspaceManagerViewModel {
         guard previous.isForegroundAgentDraft || pendingDraftPresentations[key] != nil else { return }
         let pinChanged = previous.isPinned != tab.isPinned || previous.pinnedOrder != tab.pinnedOrder
         let colorChanged = previous.color != tab.color
-        guard pinChanged || colorChanged || previous.name != tab.name else { return }
+        let groupChanged = previous.sidebarGroup != tab.sidebarGroup
+        let groupOrderChanged = groupChanged || previous.sidebarGroupOrder != tab.sidebarGroupOrder
+        let itemOrderChanged = groupChanged || previous.sidebarGroupItemOrder != tab.sidebarGroupItemOrder
+        guard pinChanged || colorChanged || groupOrderChanged || itemOrderChanged || previous.name != tab.name else { return }
         var edit = pendingDraftPresentations[key] ?? DraftPresentationEdit()
         edit.revision = UUID()
         if previous.name != tab.name { edit.name = tab.name }
         if colorChanged {
             edit.editsColor = true
             edit.color = tab.color
+        }
+        if groupOrderChanged || itemOrderChanged {
+            edit.group = tab.sidebarGroup
+            edit.editsGroup = edit.editsGroup || groupChanged
+            edit.editsGroupOrder = edit.editsGroupOrder || groupOrderChanged
+            edit.editsItemOrder = edit.editsItemOrder || itemOrderChanged
+            edit.groupOrder = tab.sidebarGroupOrder
+            edit.itemOrder = tab.sidebarGroupItemOrder
         }
         if pinChanged {
             edit.pinned = tab.isPinned

@@ -327,6 +327,50 @@ import XCTest
         }
 
         @MainActor
+        func testPhysicalFileTreeRejectsCatalogSupersededAfterProjection() async throws {
+            let root = try makeTemporaryRoot()
+            let fixture = try await makeFixture(rootPaths: [root.path])
+            let server = fixture.window.mcpServer
+            try server.bindTabForConnection(
+                route: server.routeResources,
+                connectionID: fixture.connectionID,
+                clientName: "BindContextFileAuthorityTests",
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id,
+                windowID: fixture.window.windowID
+            )
+            let provider = server.fileToolProvider
+            var projected: ToolResultDTOs.FileTreeDTO?
+            provider.beforeReplyValidationForTesting = { value in
+                projected = value.decode(ToolResultDTOs.FileTreeDTO.self)
+                fixture.window.workspaceManager.republishReadyRootCatalogWithNextGenerationForTesting()
+            }
+            defer { provider.beforeReplyValidationForTesting = nil }
+
+            let tool = MCPWindowToolName.getFileTree
+            let request = ToolInvocationContext.trustedLocal(toolName: tool, metadata: metadata(for: fixture))
+            let value = try await MCPInvocationContextBridge.withInvocation(request) {
+                try await provider.executeDomainRead(
+                    toolName: tool,
+                    context: .init(handle: nil, connectionID: fixture.connectionID),
+                    appContext: nil,
+                    args: ["type": .string("roots")],
+                    sideEffects: .init { _, _, _, _, _ in XCTFail("Listing roots must not change the selection") }
+                )
+            }
+
+            let original = try XCTUnwrap(projected)
+            XCTAssertEqual(original.rootsCount, 1)
+            XCTAssertTrue(original.tree.contains(root.lastPathComponent))
+            XCTAssertNil(original.errorCode)
+            let reply = try XCTUnwrap(value.decode(ToolResultDTOs.FileTreeDTO.self))
+            XCTAssertEqual(reply.errorCode, "workspace_authority_superseded")
+            XCTAssertEqual(reply.retryable, true)
+            XCTAssertEqual(reply.rootsCount, 0)
+            XCTAssertFalse(reply.tree.contains(root.lastPathComponent))
+        }
+
+        @MainActor
         func testCanonicalRootMutationAfterCaptureRejectsAuthority() async throws {
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let authority = try await fixture.window.mcpServer.resolveFileToolAuthority(

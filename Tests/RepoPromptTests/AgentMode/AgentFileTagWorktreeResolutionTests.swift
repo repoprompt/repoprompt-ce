@@ -727,6 +727,27 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         )
     }
 
+    func testRemovingRestoredFileChipRecognizesUnescapedColon() async {
+        for mentions in ["@dir/foo:notes.swift", "@dir/foo:notes.swift @dir/foo\\:notes.swift"] {
+            let text = AgentFileMentionText.removingTaggedMention(
+                displayName: "foo:notes.swift", relativePath: "dir/foo:notes.swift",
+                from: "Read \(mentions) before continuing", isEligibleModel: { _ in false }
+            )
+            XCTAssertEqual(text, "Read before continuing")
+            let inferred = await AgentSessionProviderInputRuntime.extractTaggedPaths(from: text)
+            XCTAssertTrue(inferred.isEmpty)
+        }
+    }
+
+    func testRemovingEscapedFileChipPreservesSameNamedModel() {
+        let path = "claudeCode:opus"
+        let text = AgentFileMentionText.removingTaggedMention(
+            displayName: path, relativePath: path,
+            from: "Compare @claudeCode\\:opus @claudeCode:opus", isEligibleModel: { $0 == path }
+        )
+        XCTAssertEqual(text, "Compare @claudeCode:opus")
+    }
+
     func testAgentFileMentionRemovalRemovesPathfulInlineMention() {
         let path = "aAtila/skills/engineering/tidy-first/SKILL.md"
         let text = "Review @\(path) before continuing"
@@ -734,7 +755,11 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         let reduced = AgentFileMentionText.removingTaggedMention(
             displayName: path,
             relativePath: path,
-            from: text
+            from: text,
+            isEligibleModel: { _ in
+                XCTFail("Plain file paths need no model catalog")
+                return false
+            }
         )
 
         XCTAssertEqual(reduced, "Review before continuing")

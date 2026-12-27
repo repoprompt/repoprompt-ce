@@ -408,18 +408,6 @@ package struct WorkspaceSearchCatalogSnapshot: Equatable {
     }
 }
 
-struct WorkspaceDirectFolderChildrenSnapshot: Equatable {
-    package let generation: UInt64
-    package let root: WorkspaceRootRecord
-    package let folder: WorkspaceFolderRecord
-    let childFolders: [WorkspaceFolderRecord]
-    let childFiles: [WorkspaceFileRecord]
-
-    var isEmpty: Bool {
-        childFolders.isEmpty && childFiles.isEmpty
-    }
-}
-
 package struct WorkspaceSearchQueryResult: Equatable {
     let query: String
     let indexedGeneration: UInt64?
@@ -658,12 +646,6 @@ package enum WorkspaceExactExistingFileResolution: Equatable {
     case issue(PathResolutionIssue)
     case claimedMissing
     case noCandidate
-}
-
-struct ResolvedWorkspaceSelection: Equatable {
-    package let files: [WorkspaceFileRecord]
-    package let folders: [WorkspaceFolderRecord]
-    package let missingPaths: [String]
 }
 
 package struct ResolvedPromptFileEntry: Identifiable, Equatable {

@@ -826,13 +826,6 @@ extension CodexAgentModeCoordinator {
         }
 
         @_spi(TestSupport)
-        public func test_setWorkspaceResolutionFailurePublicationGate(
-            _ gate: (@Sendable () async -> Void)?
-        ) {
-            testWorkspaceResolutionFailurePublicationGate = gate
-        }
-
-        @_spi(TestSupport)
         public func test_gateFirstTurnForProjectHooks(
             session: AgentTabSession,
             controller: any CodexSessionControlling
@@ -848,25 +841,12 @@ extension CodexAgentModeCoordinator {
             }
         }
 
-        @_spi(TestSupport)
-        public func test_retireCodexControllerInstance(session: AgentTabSession) {
-            clearCodexControllerInstanceState(for: session)
-        }
-
         func testStartCodexToolTracking(for session: AgentTabSession, runID: UUID) async {
             await startCodexToolTracking(for: session, runID: runID)
         }
 
-        func testCodexToolTrackingWaiterCount(for session: AgentTabSession) -> Int {
-            toolTrackingByTabID[session.tabID]?.pendingEventDeliveryWaiterCountForTesting ?? 0
-        }
-
         func testFlushCodexToolTracking(for session: AgentTabSession) async {
             await toolTrackingByTabID[session.tabID]?.waitForPendingEventDeliveries()
-        }
-
-        func testEnqueueCodexToolTrackingBarrier(for session: AgentTabSession, _ operation: @escaping @Sendable () async -> Void) {
-            toolTrackingByTabID[session.tabID]?.enqueueEventDeliveryBarrierForTesting(operation)
         }
 
         func testStopCodexToolTracking(for session: AgentTabSession) async {
@@ -885,20 +865,6 @@ extension CodexAgentModeCoordinator {
                 sourceController: sourceController,
                 dispatchedOnEventTask: dispatchedOnEventTask
             )
-        }
-
-        @_spi(TestSupport)
-        public func test_codexActiveReattachReconciliationIsComplete(
-            session: AgentTabSession
-        ) -> Bool {
-            activeCodexReattachReconciliationIsComplete(for: session)
-        }
-
-        @_spi(TestSupport)
-        public func test_codexReattachReconciliationIsPending(
-            session: AgentTabSession
-        ) -> Bool {
-            codexReattachReconciliationsByTabID[session.tabID] != nil
         }
 
         @_spi(TestSupport)
@@ -927,37 +893,6 @@ extension CodexAgentModeCoordinator {
                 sourceController: session.codexController, expectedRunAttemptID: attemptID
             ) { return true }
             return false
-        }
-
-        @_spi(TestSupport)
-        public static func test_mergeCommandRunningUpdates(
-            existing: CodexNativeSessionController.CommandExecutionRunningUpdate,
-            incoming: CodexNativeSessionController.CommandExecutionRunningUpdate
-        ) -> CodexNativeSessionController.CommandExecutionRunningUpdate {
-            let invocationID = incoming.invocationID ?? existing.invocationID
-            let processID = incoming.processID ?? existing.processID
-            let appendedOutput = mergeCommandRunningOutput(
-                existing: existing.appendedOutput,
-                incoming: incoming.appendedOutput
-            )
-            return .init(
-                invocationID: invocationID,
-                processID: processID,
-                appendedOutput: appendedOutput,
-                sealsAssistantBoundary: existing.sealsAssistantBoundary || incoming.sealsAssistantBoundary
-            )
-        }
-
-        @_spi(TestSupport)
-        public static var test_maxMergedCommandRunningOutputCharacters: Int {
-            maxMergedCommandRunningOutputCharacters
-        }
-
-        @_spi(TestSupport)
-        public static func test_collapseCodexModelOptions(
-            _ options: [AgentModelOption]
-        ) -> [AgentModelOption] {
-            collapseCodexModelOptions(options)
         }
 
         @_spi(TestSupport)
@@ -996,20 +931,6 @@ extension CodexAgentModeCoordinator {
             pendingCodexStartsByTabID[session.tabID]?.sessionID == ObjectIdentifier(session)
         }
 
-        @_spi(TestSupport)
-        public func test_hasCodexToolTracking(for tabID: UUID) -> Bool {
-            toolTrackingByTabID[tabID] != nil
-        }
-
-        @_spi(TestSupport)
-        public func test_hasPendingCodexControllerRetirement(for tabID: UUID) -> Bool {
-            codexControllerRetirementTaskByTabID[tabID] != nil
-        }
-
-        @_spi(TestSupport)
-        public func test_installCodexToolTrackingPlaceholder(for tabID: UUID) {
-            toolTrackingByTabID[tabID] = AgentToolTrackingController()
-        }
     #endif
 
     func enqueueCommandExecutionRunningUpdate(

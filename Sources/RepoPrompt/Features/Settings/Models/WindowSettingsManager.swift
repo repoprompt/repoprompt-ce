@@ -125,15 +125,6 @@ extension GlobalSettingsStore: WorkspaceOverlaySettingsManaging, ContextBuilderS
         updateChatSettings(settings, commit: commit ?? true)
     }
 
-    func setGlobalContextBuilderAgentSelection(agentRaw: String, modelRaw: String, markUserDefined: Bool) {
-        setGlobalContextBuilderAgentSelection(
-            agentRaw: agentRaw,
-            modelRaw: modelRaw,
-            markUserDefined: markUserDefined,
-            reason: nil
-        )
-    }
-
     func setPreferredComposeModelRaw(_ raw: String?, commit: Bool, reason: String?, honorSync: Bool) {
         setPreferredComposeModelRaw(
             raw,
@@ -242,22 +233,6 @@ final class WindowSettingsManager: WorkspaceOverlaySettingsManaging, ContextBuil
         commit: Bool = true
     ) {
         store.setContextBuilderBehaviorSettings(settings, commit: commit)
-    }
-
-    func globalContextBuilderAgentSelection() -> (agentRaw: String?, modelRaw: String?) {
-        store.globalContextBuilderAgentSelection()
-    }
-
-    func persistedGlobalContextBuilderAgentSelection() -> (agentRaw: String?, modelRaw: String?) {
-        store.persistedGlobalContextBuilderAgentSelection()
-    }
-
-    func setGlobalContextBuilderAgentSelection(agentRaw: String, modelRaw: String, markUserDefined: Bool = true) {
-        store.setGlobalContextBuilderAgentSelection(
-            agentRaw: agentRaw,
-            modelRaw: modelRaw,
-            markUserDefined: markUserDefined
-        )
     }
 
     func globalRecommendationProviderFilter() -> Set<RecommendationProviderKind> {

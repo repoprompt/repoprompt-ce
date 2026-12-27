@@ -30,10 +30,6 @@ struct ModelPreset: Codable, Identifiable, Equatable {
         AIModel.fromModelName(primaryModelString)
     }
 
-    var isModelResolvable: Bool {
-        optionalPrimaryModel != nil
-    }
-
     init(
         id: UUID = UUID(),
         name: String,
@@ -306,11 +302,6 @@ struct SupportedModes: Codable, Equatable {
         review = try container.decodeIfPresent(Bool.self, forKey: .review) ?? true
     }
 
-    /// Returns true if at least one mode is enabled
-    var hasEnabledModes: Bool {
-        chat || plan || review
-    }
-
     /// Returns a user-friendly string describing the enabled modes
     var displayString: String {
         var modes: [String] = []
@@ -373,16 +364,6 @@ struct ChatPresetMappings: Codable, Equatable {
         default: nil
         }
     }
-
-    /// Set the chat preset ID for a specific mode
-    mutating func setPresetID(_ id: UUID?, for mode: String) {
-        switch mode.lowercased() {
-        case "chat": chatPresetID = id
-        case "plan": planPresetID = id
-        case "review": reviewPresetID = id
-        default: break
-        }
-    }
 }
 
 // MARK: - ModelPresetsManager
@@ -440,13 +421,6 @@ class ModelPresetsManager {
         }
     }
 
-    /// Removes presets at the specified offsets
-    func removePresets(at offsets: IndexSet) {
-        mutateAndPersist {
-            presets.remove(atOffsets: offsets)
-        }
-    }
-
     /// Moves presets for reordering
     func movePresets(from source: IndexSet, to destination: Int) {
         mutateAndPersist {
@@ -478,11 +452,6 @@ class ModelPresetsManager {
         }
     }
 
-    /// Returns available presets for a specific mode
-    func availablePresets(for mode: String) -> [ModelPreset] {
-        presets.filteredForMode(mode)
-    }
-
     /// Returns a preset by name (case-insensitive)
     func preset(named name: String) -> ModelPreset? {
         presets.first { $0.name.lowercased() == name.lowercased() }
@@ -498,10 +467,5 @@ class ModelPresetsManager {
     func allPresets() -> [ModelPreset] {
         // Returns a copy of the array, safe to use across actors
         presets
-    }
-
-    /// Returns a thread-safe copy of presets available for a specific mode
-    func getAvailablePresets(for mode: String) -> [ModelPreset] {
-        availablePresets(for: mode)
     }
 }

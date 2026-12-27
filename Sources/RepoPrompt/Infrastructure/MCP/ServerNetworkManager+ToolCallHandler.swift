@@ -34,6 +34,27 @@ private extension MCPToolCallTiming {
 }
 
 extension ServerNetworkManager {
+    private struct PreDispatchRoutingSnapshot {
+        let isEnabled: Bool
+        let cachedModelCatalogRouteToken: AgentSessionLinkRunCatalogRouteToken?
+        let existingMapping: Int?
+        let preassigned: Bool
+    }
+
+    private func preDispatchRoutingSnapshot(
+        connectionID: UUID,
+        isMemoryOnlyModelCall: Bool,
+        bypassWindowRouting: Bool
+    ) async -> PreDispatchRoutingSnapshot {
+        let token = isEnabledState && isMemoryOnlyModelCall ? await cachedModelCatalogRouteToken(connectionID: connectionID) : nil
+        return PreDispatchRoutingSnapshot(
+            isEnabled: isEnabledState,
+            cachedModelCatalogRouteToken: token,
+            existingMapping: bypassWindowRouting ? nil : presentationWindowByConnection[connectionID],
+            preassigned: preassignedConnections.contains(connectionID)
+        )
+    }
+
     /// A refused request may never produce a tool card. Enqueue its veto on the current
     /// attempt's mailbox before any suspension can replace that run's observers.
     private func observeToolRequest(connectionID: UUID) {
@@ -887,14 +908,18 @@ extension ServerNetworkManager {
                             }
                             defer { endPermitPreDispatchEnvelopeIfNeeded() }
 
-                            // Global enable flag
-                            let isEnabled = await EditFlowPerf.measure(
+                            let bypassWindowRouting = isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
+                            let routingSnapshot = await EditFlowPerf.measure(
                                 EditFlowPerf.Stage.MCPToolCall.enabledStateSnapshot,
                                 EditFlowPerf.Dimensions(toolName: toolName)
                             ) {
-                                await self.isEnabledState
+                                await self.preDispatchRoutingSnapshot(
+                                    connectionID: connectionID,
+                                    isMemoryOnlyModelCall: isMemoryOnlyModelCall,
+                                    bypassWindowRouting: bypassWindowRouting
+                                )
                             }
-                            guard isEnabled else {
+                            guard routingSnapshot.isEnabled else {
                                 log.notice("Tool call rejected: RepoPrompt MCP is disabled")
                                 return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "RepoPrompt MCP is currently disabled.")
                             }
@@ -917,15 +942,14 @@ extension ServerNetworkManager {
                                 defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.windowRunResolution, windowRunResolutionState) }
 
                                 if isMemoryOnlyModelCall,
-                                   await self.cachedModelCatalogRouteToken(connectionID: connectionID) != modelRouteToken
+                                   routingSnapshot.cachedModelCatalogRouteToken != modelRouteToken
                                 {
                                     return Self.toolErrorResult(rawJSON: capturedRawJSON, message: memoryRouteUnavailableMessage)
                                 }
-                                let bypassWindowRouting = isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
-                                let existingMapping = bypassWindowRouting ? nil : await self.presentationWindowByConnection[connectionID]
+                                let existingMapping = routingSnapshot.existingMapping
                                 chosenID = isMemoryOnlyModelCall ? modelRouteToken?.observerEndpoint.windowID
                                     : (bypassWindowRouting ? nil : capturedPreResolvedWindowID)
-                                let preassigned = await self.preassignedConnections.contains(connectionID)
+                                let preassigned = routingSnapshot.preassigned
                                 var persistedRoutingAffinityBlocked = false
                                 if let cid = existingMapping {
                                     mcpRoutingLog("Tool=\(toolName) conn=\(connectionID) has existingWindow=\(cid) preassigned=\(preassigned)")

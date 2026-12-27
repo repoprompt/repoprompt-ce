@@ -317,11 +317,6 @@ actor MCPBootstrapLease {
         }
     }
 
-    /// Explicit run-owned route session for the active policy generation.
-    func currentRouteSession() -> MCPRunRouteSession? {
-        routeSession
-    }
-
     /// Records that the run's route committed on a verified connection (including when the
     /// child socket later detached cleanly via `peer_eof` before stream teardown).
     func recordCommittedRoute(connectionID: UUID) {

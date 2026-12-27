@@ -529,17 +529,6 @@ extension ContextBuilderAgentViewModel {
 
     // MARK: - Tab-scoped MCP integration
 
-    func snapshotAndWorkspace(for tabID: UUID) -> (ComposeTabState, UUID?)? {
-        guard let manager = workspaceManager else { return nil }
-        let base = manager.composeTab(with: tabID)
-        let name = base?.name ?? "Tab"
-        let snapshot = manager.collectComposeTabSnapshot(name: name, base: base)
-        let workspaceID = manager.workspaces.first(where: { workspace in
-            workspace.composeTabs.contains(where: { $0.id == tabID })
-        })?.id
-        return (snapshot, workspaceID)
-    }
-
     /// Retains the exact committed tab snapshot on the owning run record and, in DEBUG, notifies
     /// the test capture hook at the precise commit seam. Both the synthetic-routing and real
     /// final-context commits route through here so the observable commit provenance is identical

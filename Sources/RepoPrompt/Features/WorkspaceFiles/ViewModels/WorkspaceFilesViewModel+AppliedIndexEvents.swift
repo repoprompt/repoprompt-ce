@@ -1117,11 +1117,4 @@ extension WorkspaceFilesViewModel {
         // Update the loading state.
         setIsLoading(false)
     }
-
-    func waitForAllLoadsToFinish() async {
-        print("waitForAllLoadsToFinish() is now a no-op in the absence of tracked tasks.")
-        await MainActor.run {
-            setIsLoading(false)
-        }
-    }
 }

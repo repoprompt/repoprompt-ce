@@ -205,22 +205,8 @@ package extension CodexNativeSessionController {
             try? await eventHandlingMutex.withLockIgnoringCancellation { await body() }
         }
 
-        func test_markHookTrustTransportRetiring(generation: UInt64) {
-            markHookTrustTransportRetiring(generation: generation)
-        }
-
-        func test_shouldSuppressHookTrustStreamEnd(transportGeneration: UInt64?) -> Bool {
-            shouldSuppressHookTrustStreamEnd(transportGeneration: transportGeneration)
-        }
-
         func test_ensureInboundStreamsStarted() async throws {
             try await ensureInboundStreamsStartedForRecovery()
-        }
-
-        func test_inboundStreamTransportGenerations() -> (notifications: UInt64?, serverRequests: UInt64?) {
-            inboundStreamTaskLock.withLock {
-                (notificationTask?.transportGeneration, serverRequestTask?.transportGeneration)
-            }
         }
 
         func test_installThreadState(
@@ -272,63 +258,12 @@ package extension CodexNativeSessionController {
             }
         }
 
-        var test_authoritativeLifecycleTurnID: String? {
-            authoritativeLifecycleTurnID
-        }
-
         var test_routingCurrentTurnID: String? {
             routingCurrentTurnID
         }
 
-        static func test_shouldDropNotificationForRouting(
-            method: String,
-            params: [String: Any],
-            activeThreadID: String,
-            currentTurnID: String?,
-            activeTurnIDs: Set<String> = []
-        ) -> Bool {
-            shouldDropNotificationForRouting(
-                method: method,
-                params: params,
-                activeThreadID: activeThreadID,
-                currentTurnID: currentTurnID,
-                activeTurnIDs: activeTurnIDs
-            )
-        }
-
-        static func test_isItemLifecycleNotificationMethod(_ method: String) -> Bool {
-            isItemLifecycleNotificationMethod(method)
-        }
-
-        static func test_shouldPromoteCurrentTurn(
-            method: String,
-            notifiedTurnID: String,
-            currentTurnID: String?
-        ) -> Bool {
-            shouldPromoteCurrentTurn(
-                method: method,
-                notifiedTurnID: notifiedTurnID,
-                currentTurnID: currentTurnID
-            )
-        }
-
-        static func test_parseTokenUsage(from params: [String: Any]) -> AgentContextUsage? {
-            parseTokenUsagePayload(from: params)
-        }
-
-        static func test_normalizedExternalToolName(_ raw: String?) -> String? {
-            CodexRolloutSignals.normalizedExternalToolName(raw)
-        }
-
         static func test_parseErrorNotification(from params: [String: Any]) -> ErrorNotification? {
             parseErrorNotification(from: params)
-        }
-
-        static func test_parseLivenessActivity(
-            method: String,
-            params: [String: Any]
-        ) -> LivenessActivity? {
-            parseLivenessActivity(method: method, params: params)
         }
 
         func test_configureSnapshotRuntime(version: CodexProviderRuntime.Version) {
@@ -362,98 +297,6 @@ package extension CodexNativeSessionController {
             parseThreadSnapshot(from: result, fallbackEffort: fallbackEffort)
         }
 
-        static func test_persistedOutstandingBlockingNativeToolCallNames(
-            fromRolloutPath path: String
-        ) -> [String] {
-            CodexRolloutSignals.persistedOutstandingBlockingNativeToolCallNames(fromRolloutPath: path)
-        }
-
-        static func test_toolItemCandidatesCount(from params: [String: Any]) -> Int {
-            CodexRolloutSignals.toolItemCandidates(fromParams: params).count
-        }
-
-        static func test_withCommandExecutionCompletedStatus(raw: String?) -> String {
-            withCommandExecutionCompletedStatus(raw: raw)
-        }
-
-        static func test_commandExecutionEndIsError(exitCode: Int?, status: String?) -> Bool? {
-            commandExecutionEndIsError(exitCode: exitCode, status: status)
-        }
-
-        static var test_maxRunningAggregatedOutputCharacters: Int {
-            CodexRolloutSignals.maxRunningAggregatedOutputCharacters
-        }
-
-        func test_parseExecCommandEndEventResultJSON(params: [String: Any]) -> String? {
-            parseExecCommandEndEvent(params: params)?.resultJSON
-        }
-
-        struct TestToolLifecycleEvent: Equatable {
-            package let kind: String
-            package let name: String
-            package let invocationID: UUID?
-            package let argsJSON: String?
-            package let resultJSON: String?
-            package let isError: Bool?
-
-            package init(
-                kind: String,
-                name: String,
-                invocationID: UUID?,
-                argsJSON: String?,
-                resultJSON: String?,
-                isError: Bool?
-            ) {
-                self.kind = kind
-                self.name = name
-                self.invocationID = invocationID
-                self.argsJSON = argsJSON
-                self.resultJSON = resultJSON
-                self.isError = isError
-            }
-        }
-
-        func test_parseToolLifecycleEvent(method: String, params: [String: Any]) -> TestToolLifecycleEvent? {
-            guard let event = parseToolLifecycleEvent(method: method, params: params) else { return nil }
-            switch event {
-            case let .call(name, invocationID, argsJSON, _):
-                return TestToolLifecycleEvent(
-                    kind: "call",
-                    name: name,
-                    invocationID: invocationID,
-                    argsJSON: argsJSON,
-                    resultJSON: nil,
-                    isError: nil
-                )
-            case let .result(name, invocationID, argsJSON, resultJSON, isError, _):
-                return TestToolLifecycleEvent(
-                    kind: "result",
-                    name: name,
-                    invocationID: invocationID,
-                    argsJSON: argsJSON,
-                    resultJSON: resultJSON,
-                    isError: isError
-                )
-            }
-        }
-
-        func test_parseFileChangeOutputDeltaEvent(params: [String: Any]) -> TestToolLifecycleEvent? {
-            guard let event = parseFileChangeOutputDeltaEvent(params: params) else { return nil }
-            switch event {
-            case .call:
-                return nil
-            case let .result(name, invocationID, argsJSON, resultJSON, isError, _):
-                return TestToolLifecycleEvent(
-                    kind: "result",
-                    name: name,
-                    invocationID: invocationID,
-                    argsJSON: argsJSON,
-                    resultJSON: resultJSON,
-                    isError: isError
-                )
-            }
-        }
-
         func test_beginBindingSession() async throws {
             try prepareForStartOrResume()
             ensureEventsStreamReady()
@@ -468,12 +311,6 @@ package extension CodexNativeSessionController {
             }
         }
 
-        func test_bufferServerRequestDuringBinding(_ request: CodexAppServerClient.ServerRequest) async {
-            try? await eventHandlingMutex.withLock {
-                await handleOrBufferServerRequest(request)
-            }
-        }
-
         func test_finishBinding(result: [String: Any], fallbackEffort: String?) async -> SessionRef {
             guard let sessionRef = try? await eventHandlingMutex.withLock({
                 try ensureBindingCanComplete()
@@ -485,12 +322,6 @@ package extension CodexNativeSessionController {
             }
             try? markStartOrResumeSucceeded()
             return sessionRef
-        }
-
-        func test_bindingBufferState() async throws -> (isBinding: Bool, bufferedCount: Int) {
-            try await eventHandlingMutex.withLock {
-                (isBindingSession, bufferedInbound.count)
-            }
         }
 
         func test_simulateTransportStreamEnded(source: String) async {

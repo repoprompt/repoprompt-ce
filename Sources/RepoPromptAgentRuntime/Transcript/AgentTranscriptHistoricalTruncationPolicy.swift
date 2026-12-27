@@ -71,28 +71,6 @@ package enum AgentTranscriptHistoricalTruncationPolicy {
 
     // MARK: - Simulated Byte Count (for compactor)
 
-    /// Estimate the retained-detail bytes for a transcript *as if* historical truncation
-    /// had already been applied. This lets the compactor make tier decisions against a
-    /// reduced representation without mutating the live transcript.
-    package static func simulatedRetainedFullDetailBytes(
-        for transcript: AgentTranscript,
-        exemptTurnCount: Int? = nil
-    ) -> Int {
-        let exemptCount = exemptTurnCount ?? recentTurnExemptionCount
-        let turnCount = transcript.turns.count
-        let eligibleEnd = max(0, turnCount - exemptCount)
-
-        return transcript.turns.enumerated().reduce(into: 0) { partial, pair in
-            let (index, turn) = pair
-            guard turn.retentionTier == .full else { return }
-            if index < eligibleEnd {
-                partial += simulatedRetainedDetailBytes(for: turn)
-            } else {
-                partial += retainedDetailBytes(for: turn)
-            }
-        }
-    }
-
     // MARK: - Turn-Level Mutation
 
     /// Truncates eligible text fields on a single turn in-place.
@@ -184,24 +162,5 @@ package enum AgentTranscriptHistoricalTruncationPolicy {
         return (execution.argsJSON ?? "").utf8.count
             + (resultJSON == activity.text ? 0 : resultJSON.utf8.count)
             + (execution.summaryText ?? "").utf8.count
-    }
-
-    /// Simulated retained detail bytes for a turn, as if truncation had been applied to
-    /// eligible text fields. Non-text fields (argsJSON, resultJSON) are counted at actual size
-    /// since they are not truncated here.
-    private static func simulatedRetainedDetailBytes(for turn: AgentTranscriptTurn) -> Int {
-        let cap = maxFieldTokens * 4 // byte budget corresponding to the token cap
-        return turn.allActivities.reduce(into: 0) { partial, activity in
-            switch activity.itemKind {
-            case .assistant, .assistantInline, .toolResult:
-                partial += min(activity.text.utf8.count, cap)
-            default:
-                partial += activity.text.utf8.count
-            }
-            if let reasoning = activity.reasoning {
-                partial += min(reasoning.utf8.count, cap)
-            }
-            partial += retainedToolDetailBytes(for: activity)
-        }
     }
 }

@@ -912,12 +912,6 @@ extension FileSystemService {
         maxQueuedWaiterCount: 512
     )
 
-    /// Maximum CodeMap bulk permits when no foreground activity is registered.
-    /// Foreground activity temporarily suppresses all CodeMap permit grants.
-    package nonisolated static var codeMapArtifactBuildBulkPermitLimit: Int {
-        ContentReadConcurrencyCapacity.maximumConcurrentBulkReads
-    }
-
     package nonisolated static func withContentReadForegroundActivity<T>(
         kind: ContentReadForegroundActivityKind,
         _ body: @Sendable () async throws -> T
@@ -977,13 +971,6 @@ extension FileSystemService {
     }
 
     #if DEBUG
-        package nonisolated static var contentReadWorkerLimitForTesting: Int {
-            ContentReadConcurrencyCapacity.maximumConcurrentReads
-        }
-
-        package nonisolated static var contentReadBulkPermitLimitForTesting: Int {
-            ContentReadConcurrencyCapacity.maximumConcurrentBulkReads
-        }
 
         package nonisolated static func contentReadWorkerLimiterSnapshotForTesting() async -> ContentReadAsyncLimiter.Snapshot {
             await contentReadWorkerLimiter.snapshotForTesting()
@@ -2492,102 +2479,6 @@ extension FileSystemService {
         }
     #endif
 
-    /// Attempt to decode with all post‑UTF‑8 fall‑backs, including region‑specific ones.
-    package func tryDecodeWithFallbackEncodings(_ data: Data) -> String? {
-        for enc in Self.orderedFallbackEncodings + Self.regionSpecificEncodings {
-            if let s = String(data: data, encoding: enc) {
-                return s
-            }
-        }
-        return nil
-    }
-
-    /// Detect the most probable encoding from an initial data slice.
-    ///
-    /// Fast-path order:
-    ///   1. Byte-order-mark (BOM)
-    ///   2. Cuchardet on the same bytes
-    ///   3. Strict UTF-8
-    ///   4. Western single-byte fall-backs
-    ///   5. Heuristic UTF-16 without BOM
-    ///   6. Region-specific legacies
-    package func detectEncodingForInitialChunk(initialData: Data) throws -> String.Encoding {
-        guard !initialData.isEmpty else { return .utf8 }
-
-        // 1) Honor BOM immediately
-        if let bomEncoding = Self.detectBOMEncoding(in: initialData) {
-            return bomEncoding
-        }
-
-        // 2) Cuchardet (fast – O(n) on the *same* bytes)
-        if let label = initialData.detectedCharacterEncoding {
-            return .init(ianaCharsetName: label)
-        }
-
-        // 3) UTF-8 strict
-        if String(data: initialData, encoding: .utf8) != nil {
-            return .utf8
-        }
-
-        // 4) Western single-byte encodings
-        for enc in Self.orderedFallbackEncodings where String(data: initialData, encoding: enc) != nil {
-            return enc
-        }
-
-        // 5) Heuristic UTF-16 without BOM
-        if Self.looksLikeUTF16(initialData) {
-            for enc in [String.Encoding.utf16LittleEndian, .utf16BigEndian]
-                where String(data: initialData, encoding: enc) != nil
-            {
-                return enc
-            }
-        }
-
-        // 6) Region-specific encodings
-        for enc in Self.regionSpecificEncodings where String(data: initialData, encoding: enc) != nil {
-            return enc
-        }
-
-        // Fallback to UTF-8 with replacement
-        return .utf8
-    }
-
-    /// Example approach if you want a standalone data-based detection
-    package func detectFileEncodingFromData(_ data: Data) async throws -> String.Encoding {
-        // 1) BOM check
-        if let bom = Self.detectBOMEncoding(in: data) {
-            return bom
-        }
-
-        // 2) UTF‑8 strict
-        if String(data: data, encoding: .utf8) != nil {
-            return .utf8
-        }
-
-        // 3–4) CP‑1252 / Mac Roman
-        for enc in Self.orderedFallbackEncodings where String(data: data, encoding: enc) != nil {
-            return enc
-        }
-
-        // 5) UTF‑16 heuristic without BOM
-        if Self.looksLikeUTF16(data) {
-            // fully qualify to String.Encoding
-            for enc in [String.Encoding.utf16LittleEndian, String.Encoding.utf16BigEndian]
-                where String(data: data, encoding: enc) != nil
-            {
-                return enc
-            }
-        }
-
-        // 6) Region‑specific encodings
-        for enc in Self.regionSpecificEncodings where String(data: data, encoding: enc) != nil {
-            return enc
-        }
-
-        // Last‑resort default
-        return .utf8
-    }
-
     // MARK: - Binary detection helpers
 
     /// ─────────────────────────────────────────────────────────────────────────────
@@ -2625,33 +2516,6 @@ extension FileSystemService {
     }
 
     // MARK: - Encoding detection helpers & priority tables
-
-    /// Encodings to try **after** UTF‑8 fails, in the exact order mandated
-    /// by the research note: Windows‑1252 → Mac Roman → UTF‑16 (LE/BE)
-    package static let orderedFallbackEncodings: [String.Encoding] = [
-        .windowsCP1252,
-        .macOSRoman
-    ]
-
-    /// Optional, low‑priority locale‑specific single‑byte encodings
-    package static let regionSpecificEncodings: [String.Encoding] = [
-        .shiftJIS, .japaneseEUC, .iso2022JP, // Japanese
-        // Mainland‑China GB18030
-        String.Encoding(
-            rawValue:
-            CFStringConvertEncodingToNSStringEncoding(
-                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-            )
-        ),
-        // Traditional‑Chinese Big5
-        String.Encoding(
-            rawValue:
-            CFStringConvertEncodingToNSStringEncoding(
-                CFStringEncoding(CFStringEncodings.big5.rawValue)
-            )
-        ),
-        .windowsCP1251, .isoLatin2 // Cyrillic / Central‑Europe
-    ]
 
     // MARK: - Extension / filename whitelists
 
@@ -2738,13 +2602,6 @@ extension FileSystemService {
             throw FileSystemError.failedToReadFile
         }
         return detected
-    }
-
-    /// Quick heuristic: UTF‑16 text usually contains many NUL bytes.
-    package static func looksLikeUTF16(_ data: Data) -> Bool {
-        let sample = data.prefix(256)
-        let zeroCount = sample.count(where: { $0 == 0 })
-        return zeroCount > sample.count / 4 // > 25 % zeros ⇒ likely UTF‑16
     }
 
     // A minimal directory entry representation

@@ -3,7 +3,6 @@ import RepoPromptAIContracts
 import RepoPromptCodexProvider
 
 enum CodexAgentToolPreferences {
-    typealias AppServerRequestValueStyle = CodexAppServerRequestValueStyle
     typealias ApprovalPolicy = CodexApprovalPolicy
     typealias SandboxMode = CodexSandboxMode
     typealias ApprovalReviewer = CodexApprovalReviewer

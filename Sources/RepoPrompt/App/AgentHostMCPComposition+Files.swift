@@ -94,38 +94,57 @@ extension AgentSessionRuntimeHost {
         }
         let requireCurrent = origin.requireCurrent
         let controller = origin.mutationController(outer)
-        let selection = origin.lookup.physicalizeSelection(origin.tab.selection)
+        let previousSelection = origin.tab.selection
+        let lookup = origin.lookup
+        let selection = lookup.physicalizeSelection(previousSelection)
         let context = MCPApplyEditsToolProvider.ExecutionContext(
             metadata: invocation.metadata, workspaceID: origin.command.identity.workspaceID, tabID: origin.tab.id,
-            store: origin.lease.resources.files, lookup: origin.lookup, approvalStore: interactions.approvalStore,
+            store: origin.lease.resources.files, lookup: lookup, approvalStore: interactions.approvalStore,
             approvalScope: ApplyEditsApprovalScope(windowID: routeID, tabID: origin.tab.id),
-            capturedSelectedPaths: Set(selection.selectedPaths), requireCurrent: requireCurrent,
+            creationSelection: .init(selection.selectedPaths), requireCurrent: requireCurrent,
             selectCreated: { file in
                 guard let file else { return "The file was written, but it is not yet indexed for selection." }
                 let path = file.standardizedFullPath
                 var slices = selection.slices
                 slices.removeValue(forKey: path)
-                let updated = origin.lookup.logicalizeSelection(.init(
+                let updated = lookup.logicalizeSelection(.init(
                     selectedPaths: selection.selectedPaths.contains(path) ? selection.selectedPaths : selection.selectedPaths + [path],
                     manualCodemapPaths: selection.manualCodemapPaths, slices: slices, codemapAutoEnabled: selection.codemapAutoEnabled
                 ))
-                do {
-                    let current = try await origin.currentWorkspace()
-                    _ = try await activation.commitHostSelection(
-                        updated, replacing: origin.tab.selection, in: current, command: origin.command,
-                        connectionID: origin.connection.connectionID, validatesOrigin: {
-                            do { try await requireCurrent()
-                                return true
-                            } catch { return false }
-                        }
-                    )
-                    return nil
-                } catch { return "The file was written, but the originating selection changed before it could be updated." }
+                return await Self.commitCreatedFileSelection(
+                    updated,
+                    replacing: previousSelection,
+                    activation: activation,
+                    origin: origin,
+                    requireCurrent: requireCurrent
+                )
             }
         )
         return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
             try await MCPApplyEditsToolProvider.executeHost(args: args, context: context)
         }
+    }
+
+    private static func commitCreatedFileSelection(
+        _ updated: StoredSelection,
+        replacing previousSelection: StoredSelection,
+        activation: AgentSessionHostWorkspaceActivation,
+        origin: HostFileInvocation,
+        requireCurrent: @escaping @MainActor @Sendable () async throws -> Void
+    ) async -> String? {
+        do {
+            let current = try await origin.currentWorkspace()
+            _ = try await activation.commitHostSelection(
+                updated, replacing: previousSelection, in: current, command: origin.command,
+                connectionID: origin.connection.connectionID, validatesOrigin: {
+                    do {
+                        try await requireCurrent()
+                        return true
+                    } catch { return false }
+                }
+            )
+            return nil
+        } catch { return "The file was written, but the originating selection changed before it could be updated." }
     }
 }
 

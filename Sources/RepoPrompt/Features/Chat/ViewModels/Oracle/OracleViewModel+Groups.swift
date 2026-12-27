@@ -186,7 +186,9 @@ extension OracleViewModel {
             workspaceID: workspaceID,
             requireGroup: freezeGroupLanes
         )
-        try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
+        if let settings = promptVM.apiSettingsViewModel {
+            try await settings.awaitInitialCLIAvailability()
+        }
         guard oracleBackgroundHistoryAdmissionIsOpen(workspaceID: workspaceID, groupID: selection.group?.group.id) else { throw OracleGroupClaimError.conflict }
         if let group = selection.group, OracleBackgroundInvocationRegistry.shared.hasLiveGroup(group.group.id) { throw OracleGroupClaimError.conflict }
         let beginsNewConversation: Bool = switch route {
@@ -981,24 +983,6 @@ extension OracleViewModel {
             .internalError("Oracle group is not prepared")
         case let .settlementFailed(execution, settlement):
             .internalError("Oracle group settlement failed after \(execution): \(settlement)")
-        }
-    }
-
-    private static func oracleRoster(
-        primaryRaw: String?,
-        additionalRaws: [String]
-    ) throws -> OracleRoster {
-        guard let primaryRaw,
-              !primaryRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            throw ChatToolError.invalidParams(
-                "Choose an Oracle model before using an additional Oracle roster."
-            )
-        }
-        do {
-            return try OracleRoster(primaryModelID: primaryRaw, additionalModelIDs: additionalRaws)
-        } catch {
-            throw ChatToolError.invalidParams(error.localizedDescription)
         }
     }
 

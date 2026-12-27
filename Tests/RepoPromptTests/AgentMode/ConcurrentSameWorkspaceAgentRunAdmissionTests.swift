@@ -1366,6 +1366,15 @@ import XCTest
                 tabID: shared.tab
             )
             XCTAssertEqual(replicaResolvedBindings, .hydrated([]))
+            let owner = try XCTUnwrap(shared.writer.agentModeViewModel.sessions[shared.tab])
+            owner.hasLoadedPersistedState = false
+            let lostOwner = await replica.agentModeViewModel.resolveWorktreeBindingStateEnsuringOwnership(
+                sessionID: shared.session, tabID: shared.tab
+            )
+            XCTAssertEqual(lostOwner, .unavailable)
+            XCTAssertEqual(replica.agentModeViewModel.worktreeBindingStates(forAgentSessionIDs: [shared.session])[shared.session], .unavailable)
+            owner.hasLoadedPersistedState = true
+            XCTAssertEqual(replica.agentModeViewModel.mcpWorktreeBindingState(sessionID: shared.session, tabID: shared.tab), .hydrated([]))
             let wrongTab = await replica.agentModeViewModel.resolveWorktreeBindingStateEnsuringOwnership(
                 sessionID: shared.session, tabID: UUID()
             )

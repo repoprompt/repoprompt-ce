@@ -125,6 +125,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     private var hasCompletedInitialFlagSettings = false
     private var isInitialized = false
     private var isShuttingDown = false
+    private var idleRetirement = AgentIdleRetirement()
     private var nextControlRequestID = 1
     private var pendingControlRequests: [String: CheckedContinuation<[String: Any], Error>] = [:]
     private var pendingControlRequestTimeoutTasks: [String: Task<Void, Never>] = [:]
@@ -273,6 +274,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         turnInFlight
     }
 
+    package func claimIdleRetirement() async -> (claim: AgentIdleRetirement.Claim, sessionID: String?)? {
+        guard isInitialized, !turnInFlight, !isShuttingDown, pendingControlRequests.isEmpty,
+              pendingPermissionRequests.isEmpty, let claim = idleRetirement.claim() else { return nil }
+        return (claim, sessionID)
+    }
+
     package var supportsCooperativeSteering: Bool {
         hasActiveSession && isInitialized && !isShuttingDown && !correlationFailed && correlation.supportsCooperativeSteering
     }
@@ -370,6 +377,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         systemPromptOverride: String?,
         expectedAgentPIDRegistrar: ExpectedAgentPIDRegistrar?
     ) async throws -> SessionRef {
+        guard idleRetirement.admitWork() else { throw ControllerError.processNotRunning }
         if let shutdownTask {
             await shutdownTask.value
             try Task.checkCancellation()
@@ -610,7 +618,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         isolatedCompactConversation: String? = nil
     ) throws -> UUID {
         // Only these guards prove no write occurred. A transport error from sendLine can be ambiguous.
-        guard hasActiveSession, !correlationFailed, !isShuttingDown,
+        guard hasActiveSession, !correlationFailed, !isShuttingDown, idleRetirement.admitWork(),
               permissionIntent.withLock({ $0.revision }) == appliedPermissionRevision
         else {
             throw ControllerError.configurationNotCurrent
@@ -842,6 +850,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             await shutdownTask.value
             return
         }
+        _ = idleRetirement.admitWork()
         isShuttingDown = true
         sessionAllowedToolNames.removeAll()
         configurationLifetime = UUID()
@@ -1246,23 +1255,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                 continuation.resume(throwing: error)
             }
         }
-    }
-
-    private func sendControlRequestWithoutResponse(request: [String: Any]) throws {
-        guard process != nil else {
-            throw ControllerError.processNotRunning
-        }
-        let requestID = makeControlRequestID()
-        let payload = try ClaudeSDKProtocolCodec.encodeControlRequest(requestID: requestID, request: request)
-        writeRawEventLogRecord(
-            kind: "control.request.sent",
-            payload: [
-                "requestID": requestID,
-                "request": request,
-                "expectsResponse": false
-            ] as [String: Any]
-        )
-        try sendLine(payload)
     }
 
     private func sendLine(_ lineData: Data, shutdownOnFailure: Bool = true, nonblockingWrite: Bool = false) throws {
@@ -1856,7 +1848,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     }
 
     private func handleStreamPayload(_ payload: [String: Any]) {
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, idleRetirement.admitWork() else { return }
         let isResultPayload = payload["type"] as? String == "result"
         // A subordinate result must never consume a main-thread input or install a hold.
         if isResultPayload, Self.isSubagentActivity(payload) { return }
@@ -2487,14 +2479,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             configurationTestControlRequest = controlRequest
         }
 
-        package func test_determineTurnStatus(payload: [String: Any], stopReasonHint: String? = nil) -> TurnStatus {
-            determineTurnStatus(from: payload, stopReasonHint: stopReasonHint)
-        }
-
-        package func test_setTurnWasInterrupted(_ value: Bool) {
-            turnWasInterrupted = value
-        }
-
         package func test_effectiveLaunchEnvironment(
             base: [String: String],
             resolverOverrides: [String: String] = [:],
@@ -2515,11 +2499,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             return liveFlagSettingsRequiresProcessRestart(for: nextLaunchEnvironment)
         }
 
-        /// Build the initialize control request payload for testing.
-        package func test_buildInitializeRequest(systemPromptOverride: String? = nil) -> [String: Any] {
-            Self.buildInitializeRequest(systemPromptOverride: systemPromptOverride)
-        }
-
         /// Build the initial flag-settings control request payload for testing.
         package func test_buildApplyFlagSettingsRequest(
             model: String? = nil,
@@ -2535,22 +2514,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel).request
         }
 
-        /// Build the initial permission-mode control request payload for testing.
-        package func test_buildSetPermissionModeRequest(permissionMode: String? = nil) -> [String: Any]? {
-            Self.buildSetPermissionModeRequest(permissionMode: permissionMode ?? config.permissionMode)
-        }
-
         /// Build CLI arguments for testing (verifies prompt flags are absent).
         package func test_buildArguments(
             existingSessionID: String?,
             model: String?
         ) -> [String] {
             buildArguments(existingSessionID: existingSessionID, model: model)
-        }
-
-        @discardableResult
-        package func test_beginTurnTracking() -> UUID {
-            beginTurnTracking()
         }
 
         package func test_handleControlRequest(
@@ -2613,7 +2582,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     }
 
     private func handleControlRequest(_ request: ClaudeSDKProtocolCodec.ControlRequest) {
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, idleRetirement.admitWork() else { return }
         // Tool/interaction intent remains activity even when existing policy auto-approves it,
         // cannot build a UI approval, or rejects an unknown subtype. Authority is unchanged.
         emitSemanticUncertainty("Provider control request")
@@ -3257,13 +3226,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         let value = nextControlRequestID
         nextControlRequestID += 1
         return "rp-claude-\(value)"
-    }
-
-    @discardableResult
-    private func beginTurnTracking() -> UUID {
-        let id = UUID()
-        correlation.register(id)
-        return id
     }
 
     // MARK: - Legacy positional settlement

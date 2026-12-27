@@ -247,6 +247,10 @@ final class MCPGitArtifactAdvertisementRegistry {
         )
     }
 
+    func generation(for identity: WorkspaceSelectionIdentity) -> UInt64? {
+        grantsByIdentity[identity]?.generation
+    }
+
     func isCurrent(_ snapshot: MCPGitArtifactAdvertisementSnapshot) -> Bool {
         guard let grant = grantsByIdentity[snapshot.identity] else { return false }
         return grant.generation == snapshot.generation
@@ -268,10 +272,6 @@ final class MCPGitArtifactAdvertisementRegistry {
 
     func removeTab(tabID: UUID) {
         grantsByIdentity = grantsByIdentity.filter { $0.key.tabID != tabID }
-    }
-
-    func removeWorkspace(_ workspaceID: UUID) {
-        grantsByIdentity = grantsByIdentity.filter { $0.key.workspaceID != workspaceID }
     }
 
     func retainWorkspaces(_ workspaceIDs: Set<UUID>) {

@@ -25,12 +25,6 @@ package enum CodexProcessConfiguration {
             computerUseEnabled: false,
             capabilities: .disabled
         )
-        package static let enabledForGoals = FeaturePolicy(
-            goalsEnabled: true,
-            memoriesEnabled: false,
-            computerUseEnabled: false,
-            capabilities: .disabled
-        )
         package static func resolved(
             goalsEnabled: Bool,
             memoriesEnabled: Bool,

@@ -4,8 +4,6 @@ import Foundation
 /// Creation contents come from final Git/index/status authority and exact
 /// include-copy inventory; post-cut mutations replay from `endEventID`.
 package struct GitWorktreeCreationWitnessCoverage: Equatable {
-    package static let maximumLifetime: Duration = .seconds(60)
-
     package let startedAtUptimeNanoseconds: UInt64
     package let endedAtUptimeNanoseconds: UInt64
     package let startEventID: UInt64

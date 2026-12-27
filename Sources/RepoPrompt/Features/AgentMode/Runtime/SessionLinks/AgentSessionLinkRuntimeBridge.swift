@@ -28,7 +28,6 @@ final class AgentSessionLinkRuntimeBridge {
     typealias AuthorizationFailure = AgentSessionLinkAuthorizationFailure
     typealias AttentionObserverCandidate = AgentSessionLinkAttentionObserverCandidate
     typealias AttentionRequestDisposition = AgentSessionLinkAttentionRequestDisposition
-    typealias SendRejection = AgentSessionLinkSendRejection
     typealias SendOutcome = AgentSessionLinkSendOutcome
     typealias StopOutcome = AgentSessionLinkStopOutcome
 
@@ -568,10 +567,6 @@ final class AgentSessionLinkRuntimeBridge {
         func test_pairedRunStatus(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> AgentSessionLinkPassiveStatusNotices.Status? {
             guard let envelope = await authority.observationSnapshot(forTargetEndpoint: endpoint) else { return nil }
             return .init(envelope.snapshot.status)
-        }
-
-        func test_pairedSupplementalNeedsUser(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool? {
-            await authority.observationSnapshot(forTargetEndpoint: endpoint)?.supplementalNeedsUser
         }
 
         /// Deterministic completion supersession; no production suspension is added.

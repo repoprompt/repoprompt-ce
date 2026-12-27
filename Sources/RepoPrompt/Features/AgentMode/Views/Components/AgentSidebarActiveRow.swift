@@ -44,6 +44,11 @@ struct AgentSidebarActiveRowModel: Equatable {
     let showsSelectionPresentation: Bool
     let isInteractionEnabled: Bool
     let commandProgressKind: AgentSidebarBulkActionKind?
+    var showsPinIndicator: Bool = true
+    var containingSection: AgentSidebarSectionID?
+    var availableSidebarGroups: [String] = []
+    var canMoveUpInSection: Bool = false
+    var canMoveDownInSection: Bool = false
 
     var identity: AgentSidebarSelectionIdentity {
         .active(tabID: session.tabID)
@@ -57,6 +62,10 @@ struct AgentSidebarActiveRowModel: Equatable {
         static var onSessionRowBody: ((String) -> Void)?
         /// Reports the model each active row body renders.
         static var onActiveRowBody: ((AgentSidebarActiveRowModel) -> Void)?
+        /// Includes model work performed before SwiftUI evaluates an equatable row's body.
+        static var onOversightLookup: ((UUID) -> Void)?
+        /// Reports the stashed tab ID each archived row body renders.
+        static var onStashedRowBody: ((UUID) -> Void)?
         /// Reports the active rows (with their headers) each list body renders.
         static var onActiveRowsRendered: (([AgentSidebarRenderedActiveRow]) -> Void)?
         /// Reports unequal row models so tests can name the field that invalidated a row.
@@ -78,31 +87,78 @@ final class AgentSidebarActiveRowActions {
     private weak var promptManager: PromptViewModel?
     /// Latest rendered selection order; shift-range and Cmd-A read it at gesture time.
     private(set) var renderedSelectionOrder: [AgentSidebarSelectionIdentity] = []
-    private var renderedSessions: [AgentModeViewModel.SidebarSession] = []
-    private var renderedOversightFacts: [UUID: AgentSidebarRowOversightFacts] = [:]
+    /// Latest root tab IDs grouped by section; context-menu & drag reorder read from here.
+    private(set) var renderedRootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
+    private var trackedWorkspaceID: UUID?
+    /// Tracks only rows currently materialized by the lazy list so oversight-fact lookups and
+    /// session-link notification filtering stay O(visible) instead of O(all sessions).
+    private var trackedMaterializedRows: [
+        AgentSidebarActiveOccurrenceID: (session: AgentModeViewModel.SidebarSession, facts: AgentSidebarRowOversightFacts)
+    ] = [:]
 
     func bind(agentModeVM: AgentModeViewModel, promptManager: PromptViewModel) {
         self.agentModeVM = agentModeVM
         self.promptManager = promptManager
     }
 
-    /// Records what the list just rendered so notification filtering and row actions see the
-    /// same rows the user sees.
+    /// Records list-wide metadata for the current render. Drops tracked materialized rows on
+    /// workspace change so notification filtering cannot hold onto stale workspaces.
     func recordRender(
-        sessions: [AgentModeViewModel.SidebarSession],
+        workspaceID: UUID?,
         renderedSelectionOrder: [AgentSidebarSelectionIdentity],
-        oversightFacts: [UUID: AgentSidebarRowOversightFacts]
+        rootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
     ) {
-        renderedSessions = sessions
         self.renderedSelectionOrder = renderedSelectionOrder
-        renderedOversightFacts = oversightFacts
+        renderedRootTabIDsBySection = rootTabIDsBySection
+        if trackedWorkspaceID != workspaceID {
+            trackedWorkspaceID = workspaceID
+            trackedMaterializedRows.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Resolves oversight facts for a materialized row and records them for notification filtering.
+    func resolveAndRecordOversightFacts(
+        for session: AgentModeViewModel.SidebarSession,
+        occurrenceID: AgentSidebarActiveOccurrenceID
+    ) -> AgentSidebarRowOversightFacts {
+        let facts = oversightFacts(for: session)
+        // Lazy stacks can prefetch views without ever sending a matching disappearance.
+        // Only onAppear registers an occurrence. Keep its facts current while mounted.
+        if trackedMaterializedRows[occurrenceID] != nil {
+            trackedMaterializedRows[occurrenceID] = (session: session, facts: facts)
+        }
+        return facts
+    }
+
+    /// Re-registers a row when it appears (for example if `LazyVStack` reused an offscreen cached
+    /// view without re-evaluating its `ForEach` closure). Returns `true` if live oversight facts
+    /// drifted while the row was offscreen.
+    func recordRowAppeared(
+        occurrenceID: AgentSidebarActiveOccurrenceID,
+        session: AgentModeViewModel.SidebarSession,
+        renderedFacts: AgentSidebarRowOversightFacts
+    ) -> Bool {
+        let currentFacts = oversightFacts(for: session)
+        trackedMaterializedRows[occurrenceID] = (session: session, facts: renderedFacts)
+        return currentFacts != renderedFacts
+    }
+
+    func recordRowDisappeared(occurrenceID: AgentSidebarActiveOccurrenceID) {
+        trackedMaterializedRows.removeValue(forKey: occurrenceID)
     }
 
     /// Bounded current oversight facts for one row. Reads only in-memory projections.
     func oversightFacts(for session: AgentModeViewModel.SidebarSession) -> AgentSidebarRowOversightFacts {
+        #if DEBUG
+            AgentSidebarRowRenderProbe.onOversightLookup?(session.tabID)
+        #endif
         guard let agentModeVM, let sessionID = session.sessionID else { return .none }
         let creator = agentModeVM.agentSidebarLaneCreator(tabID: session.tabID, expectedSessionID: sessionID)
         let role = agentModeVM.agentSidebarOversightRole(tabID: session.tabID, expectedSessionID: sessionID)
+        let targetEndpoint = agentModeVM.agentSidebarOversightTargetEndpoint(
+            tabID: session.tabID,
+            expectedSessionID: sessionID
+        )
         return AgentSidebarRowOversightFacts(
             role: role,
             // The row renders the summary only inside its role mark. The summary also carries
@@ -113,10 +169,7 @@ final class AgentSidebarActiveRowActions {
                     agentModeVM.agentSidebarOversightSummary(tabID: session.tabID, expectedSessionID: sessionID)
                 )
                 : nil,
-            targetEndpoint: agentModeVM.agentSidebarOversightTargetEndpoint(
-                tabID: session.tabID,
-                expectedSessionID: sessionID
-            ),
+            targetEndpoint: targetEndpoint,
             creatorSessionID: creator?.sessionID,
             creatorDisplayName: creator?.label,
             copySessionIDTarget: agentModeVM.agentSessionCopyIDTarget(
@@ -124,17 +177,22 @@ final class AgentSidebarActiveRowActions {
                 sessionID: sessionID,
                 tabName: session.title
             ),
-            preparationKey: Self.preparationKey(agentModeVM: agentModeVM, tabID: session.tabID, sessionID: sessionID)
+            preparationKey: Self.preparationKey(
+                agentModeVM: agentModeVM,
+                tabID: session.tabID,
+                sessionID: sessionID,
+                targetEndpoint: targetEndpoint
+            )
         )
     }
 
     private static func preparationKey(
         agentModeVM: AgentModeViewModel,
         tabID: UUID,
-        sessionID: UUID
+        sessionID: UUID,
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity?
     ) -> AgentSidebarOversightPreparationKey? {
-        guard agentModeVM.agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: sessionID) == nil
-        else { return nil }
+        guard targetEndpoint == nil else { return nil }
         let live = agentModeVM.sessions[tabID]
         return AgentSidebarOversightPreparationKey(
             sessionID: sessionID,
@@ -167,13 +225,80 @@ final class AgentSidebarActiveRowActions {
         return summary
     }
 
-    /// Whether a session-link notification changed anything a rendered row shows. Global
+    /// Whether a session-link notification changed anything a materialized row shows. Global
     /// candidate notifications fire for every window on any binding or eligibility change;
-    /// only a real change to these rows may re-render the list.
+    /// only a real change to materialized rows may re-render the list.
     func renderedOversightFactsChanged() -> Bool {
-        renderedSessions.contains { session in
-            oversightFacts(for: session) != (renderedOversightFacts[session.tabID] ?? .none)
+        trackedMaterializedRows.values.contains { entry in
+            oversightFacts(for: entry.session) != entry.facts
         }
+    }
+
+    func handleArchivedSelectionGesture(
+        _ gesture: AgentSidebarSelectionGesture,
+        model: AgentSidebarArchivedRowModel
+    ) -> AgentSidebarSelectionGestureDisposition {
+        guard let agentModeVM else { return .ignored }
+        return agentModeVM.handleSidebarSelectionGesture(
+            gesture,
+            identity: model.identity,
+            renderedOrder: renderedSelectionOrder,
+            workspaceID: model.workspaceID
+        )
+    }
+
+    func openArchivedCreator(_ model: AgentSidebarArchivedRowModel) {
+        guard let agentModeVM,
+              let stashedSessionID = model.sessionID,
+              let creatorSessionID = model.creatorSessionID,
+              agentModeVM.agentSessionLinkLaneCreatorSessionID(
+                  tabID: model.tabID,
+                  expectedSessionID: stashedSessionID
+              ) == creatorSessionID
+        else { return }
+        Task { await AgentSidebarCreatorNavigation.openIfAvailable(creatorSessionID) }
+    }
+
+    func restoreArchived(_ model: AgentSidebarArchivedRowModel) {
+        guard let agentModeVM, let promptManager else { return }
+        Task {
+            guard let workspaceID = model.workspaceID,
+                  agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
+            else { return }
+            if let workspace = agentModeVM.workspaceManager?.activeWorkspace,
+               workspace.id == workspaceID,
+               agentModeVM.presentRunningSessionTranscript(
+                   tabID: model.tabID,
+                   expectedSessionID: model.sessionID,
+                   in: workspace
+               )
+            { return }
+            await promptManager.unstashTab(model.stashedID)
+        }
+    }
+
+    func deleteArchived(_ model: AgentSidebarArchivedRowModel) {
+        guard let agentModeVM,
+              let workspaceID = model.workspaceID,
+              agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
+        else { return }
+        let target = PromptViewModel.ArchivedTabMutationTarget(
+            stashedTabID: model.stashedID,
+            tabID: model.tabID
+        )
+        performBulkAction(
+            .delete,
+            origin: .command,
+            commandProgressPlacement: .row,
+            targets: .init(
+                workspaceID: workspaceID,
+                activeDeleteTabIDs: [],
+                archivedDeleteTargets: [target],
+                stashTabIDs: [],
+                pinTabIDs: [],
+                unpinTabIDs: []
+            )
+        )
     }
 
     func handleSelectionGesture(
@@ -239,6 +364,44 @@ final class AgentSidebarActiveRowActions {
         else { return }
         agentModeVM.prepareSidebarOversightSession(
             tabID: model.session.tabID, sessionID: sessionID, workspaceID: workspaceID
+        )
+    }
+
+    func setSidebarGroup(_ groupName: String?, for model: AgentSidebarActiveRowModel) {
+        guard let agentModeVM, let promptManager, let workspaceID = model.workspaceID,
+              agentModeVM.canPerformDirectSidebarCommand(
+                  workspaceID: workspaceID, tabID: model.session.tabID,
+                  expectedSessionID: model.session.sessionID, prompt: promptManager
+              ) else { return }
+        AgentSidebarTabOrganizationService.moveSessionToGroup(
+            tabID: model.session.tabID,
+            groupName: groupName,
+            insertIndex: nil,
+            orderedGroupTabIDs: groupName.flatMap { renderedRootTabIDsBySection[.group($0)] },
+            unpinIfUngrouped: false,
+            workspaceID: workspaceID,
+            agentModeVM: agentModeVM,
+            promptManager: promptManager
+        )
+    }
+
+    func reorderInSection(_ direction: AgentSidebarReorderDirection, for model: AgentSidebarActiveRowModel) {
+        guard let agentModeVM, let promptManager, let workspaceID = model.workspaceID,
+              let section = model.containingSection,
+              let sectionTabIDs = renderedRootTabIDsBySection[section],
+              agentModeVM.canPerformDirectSidebarCommand(
+                  workspaceID: workspaceID, tabID: model.session.tabID,
+                  expectedSessionID: model.session.sessionID, prompt: promptManager, sourceSection: section
+              )
+        else { return }
+        AgentSidebarTabOrganizationService.reorderSession(
+            tabID: model.session.tabID,
+            direction: direction,
+            in: section,
+            displayedSectionTabIDs: sectionTabIDs,
+            workspaceID: workspaceID,
+            agentModeVM: agentModeVM,
+            promptManager: promptManager
         )
     }
 }
@@ -320,6 +483,7 @@ struct AgentSidebarActiveRow: View, Equatable {
                 Task { await AgentSidebarCreatorNavigation.openIfAvailable(creatorSessionID) }
             },
             isPinned: session.isPinned,
+            showsPinIndicator: model.showsPinIndicator,
             color: session.color,
             onSetColor: { color in
                 guard let workspaceID = model.workspaceID else { return }
@@ -327,6 +491,16 @@ struct AgentSidebarActiveRow: View, Equatable {
                     color, workspaceID: workspaceID, tabID: session.tabID, expectedSessionID: session.sessionID
                 )
             },
+            currentSidebarGroup: session.searchFieldSource.sidebarGroup,
+            availableSidebarGroups: model.availableSidebarGroups,
+            canMoveUpInSection: model.canMoveUpInSection,
+            canMoveDownInSection: model.canMoveDownInSection,
+            onSetSidebarGroup: session.depth == 0
+                ? { groupName in actions.setSidebarGroup(groupName, for: model) }
+                : nil,
+            onReorderInSection: session.depth == 0 && (model.canMoveUpInSection || model.canMoveDownInSection)
+                ? { direction in actions.reorderInSection(direction, for: model) }
+                : nil,
             isMCPControlled: session.isMCPControlled,
             runState: model.runState,
             attentionRunState: model.attentionRunState,
@@ -376,6 +550,13 @@ struct AgentSidebarActiveRow: View, Equatable {
                 }
                 : nil,
             onCopySessionID: copySessionIDAction,
+            resolveReconnect: {
+                guard let workspaceID = model.workspaceID, let sessionID = session.sessionID,
+                      let vm = actions.agentModeVM else { return nil }
+                return AgentReconnectAction.resolve(in: vm, tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID) { [weak vm] in
+                    vm?.canPerformDirectSidebarCommand(workspaceID: workspaceID) == true
+                }
+            },
             sidebarOversightSummary: model.oversight.summary,
             sidebarOversightTargetEndpoint: model.oversight.targetEndpoint,
             resolveSidebarOversightMenu: resolveMenu,
@@ -425,7 +606,62 @@ struct AgentSidebarActiveRow: View, Equatable {
         // Re-keyed on the preparation preconditions, not just the ID: hydration settling later must
         // retry preparation even when the session ID never changes.
         .task(id: AgentSidebarPreparationTaskID(sessionID: session.sessionID, key: model.oversight.preparationKey)) {
+            guard model.oversight.preparationKey != nil else { return }
             actions.prepareOversight(model)
         }
+    }
+}
+
+/// Value-type render identity for one archived sidebar row. Carries only the rendered metadata
+/// (not full `ComposeTabState` prompt/selection payloads) so equality stays O(1) and SwiftUI skips
+/// diffing unchanged archived rows just like active rows.
+struct AgentSidebarArchivedRowModel: Equatable {
+    let stashedID: UUID
+    let tabID: UUID
+    let title: String
+    let isPinned: Bool
+    let workspaceID: UUID?
+    let sessionID: UUID?
+    let creatorSessionID: UUID?
+    let creatorDisplayName: String?
+    let isSelected: Bool
+    let showsSelectionPresentation: Bool
+    let isInteractionEnabled: Bool
+    let commandProgressKind: AgentSidebarBulkActionKind?
+    let metrics: AgentStashedSessionRowMetrics
+
+    var identity: AgentSidebarSelectionIdentity {
+        .archived(stashedTabID: stashedID, tabID: tabID)
+    }
+}
+
+struct AgentSidebarArchivedRow: View, Equatable {
+    let stashed: StashedTab
+    let model: AgentSidebarArchivedRowModel
+    let actions: AgentSidebarActiveRowActions
+
+    static func == (lhs: AgentSidebarArchivedRow, rhs: AgentSidebarArchivedRow) -> Bool {
+        lhs.model == rhs.model && lhs.actions === rhs.actions
+    }
+
+    var body: some View {
+        let model = model
+        let actions = actions
+        AgentStashedSessionRow(
+            stashed: stashed,
+            createdByLabel: model.creatorDisplayName,
+            onOpenCreator: { actions.openArchivedCreator(model) },
+            isSelected: model.isSelected,
+            showsSelectionPresentation: model.showsSelectionPresentation,
+            isInteractionEnabled: model.isInteractionEnabled,
+            commandProgressKind: model.commandProgressKind,
+            onSelectionGesture: { gesture in
+                actions.handleArchivedSelectionGesture(gesture, model: model)
+            },
+            onRestore: { actions.restoreArchived(model) },
+            onDelete: { actions.deleteArchived(model) },
+            sessionIDCopyAction: .systemClipboard(sessionID: model.sessionID),
+            metrics: model.metrics
+        )
     }
 }

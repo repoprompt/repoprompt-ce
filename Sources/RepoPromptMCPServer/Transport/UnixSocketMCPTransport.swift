@@ -91,20 +91,6 @@ import RepoPromptShared
         }
     }
 
-    package struct UnixSocketMCPTransportCleanupSnapshot {
-        package let hasActiveReader: Bool
-        package let pendingReaderCancellationCount: Int
-        package let earlyReaderCancellationCount: Int
-        package let readerIsRetained: Bool
-        package let terminalCallbackCount: Int
-        package let pendingTerminalCallbackCount: Int
-        package let cancellationCallbackCount: Int
-        package let finalizationCount: Int
-        package let descriptorCloseCount: Int
-        package let staleCancellationCount: Int
-        package let staleTerminalCount: Int
-        package let socketIsOwned: Bool
-    }
 #endif
 
 private final class MCPTransportIngressGate: @unchecked Sendable {
@@ -185,8 +171,6 @@ private final class MCPTransportIngressGate: @unchecked Sendable {
         )
     }
 }
-
-package typealias MCPTransportResponseDeliveryGate = MCPDomainResponseDeliveryTracker
 
 /// Rejects explicit `null` request IDs before they reach the MCP SDK, which
 /// decodes them as empty strings. A genuine empty-string ID remains valid.
@@ -1357,21 +1341,6 @@ public actor UnixSocketMCPTransport: Transport {
     #if DEBUG
         private struct DebugExistingFDConnectFailure: Swift.Error {}
 
-        package func debugSocketHasCloseOnExec() -> Bool? {
-            guard socketFD >= 0 else { return nil }
-            let flags = fcntl(socketFD, F_GETFD)
-            guard flags >= 0 else { return nil }
-            return flags & FD_CLOEXEC != 0
-        }
-
-        package func debugFailNextExistingFDConnectBeforeReaderStart() {
-            failNextExistingFDConnectBeforeReaderStart = true
-        }
-
-        package func debugDeferNextReceiveOverflowTeardown() {
-            deferNextReceiveOverflowTeardown = true
-        }
-
         package func debugHoldReaderTerminalCallback() {
             callbackGate.hold(.terminal)
         }
@@ -1418,27 +1387,6 @@ public actor UnixSocketMCPTransport: Transport {
             debugWriteHooks.setExecutionWatchdogDidSeal(handler)
         }
 
-        package func debugTriggerReadErrorForCleanupTest(_ code: POSIXErrorCode = .EIO) {
-            guard let identity = activeReaderOwnership?.identity else { return }
-            handleReaderTerminal(.error(POSIXError(code)), from: identity)
-        }
-
-        package func debugCleanupSnapshot() -> UnixSocketMCPTransportCleanupSnapshot {
-            UnixSocketMCPTransportCleanupSnapshot(
-                hasActiveReader: activeReaderOwnership != nil,
-                pendingReaderCancellationCount: pendingReaderCancellations.count,
-                earlyReaderCancellationCount: earlyReaderCancellations.count,
-                readerIsRetained: debugLastReader != nil,
-                terminalCallbackCount: debugTerminalCallbackCount,
-                pendingTerminalCallbackCount: callbackGate.pendingCount(.terminal),
-                cancellationCallbackCount: debugCancellationCallbackCount,
-                finalizationCount: debugReaderFinalizationCount,
-                descriptorCloseCount: debugDescriptorCloseCount,
-                staleCancellationCount: debugStaleCancellationCount,
-                staleTerminalCount: debugStaleTerminalCount,
-                socketIsOwned: socketFD >= 0
-            )
-        }
     #endif
 
     private nonisolated func scheduleReaderTerminalCallback(_ callback: @escaping @Sendable () -> Void) {

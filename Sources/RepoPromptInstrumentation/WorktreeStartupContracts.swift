@@ -1,11 +1,11 @@
 import Foundation
 
-package enum WorktreeStartupServingControl: Equatable, Sendable {
+package enum WorktreeStartupServingControl: Equatable {
     case automatic
     case forceFullCrawl
 }
 
-package struct WorktreeStartupFeatureFlags: Equatable, Sendable {
+package struct WorktreeStartupFeatureFlags: Equatable {
     package static let observeDefaultsKey = "observeDiffSeededWorktreeStartup"
     package static let serveDefaultsKey = "serveDiffSeededWorktreeStartup"
 
@@ -23,7 +23,7 @@ package struct WorktreeStartupFeatureFlags: Equatable, Sendable {
     }
 }
 
-package struct WorktreeStartupContext: Equatable, Sendable {
+package struct WorktreeStartupContext: Equatable {
     package let agentSessionID: UUID
     package let correlationID: UUID
     package let flags: WorktreeStartupFeatureFlags
@@ -42,13 +42,13 @@ package struct WorktreeStartupContext: Equatable, Sendable {
     }
 }
 
-package enum WorkspaceRootStartupRoute: String, Equatable, Sendable {
+package enum WorkspaceRootStartupRoute: String, Equatable {
     case fullCrawl
     case diffSeedObservation
     case diffSeedServing
 }
 
-package enum WorkspaceRootSeedFallbackReason: String, Equatable, Sendable {
+package enum WorkspaceRootSeedFallbackReason: String, Equatable {
     case noReceipt
     case expiredReceipt
     case unsupportedDestination
@@ -92,7 +92,7 @@ package enum WorkspaceRootSeedFallbackReason: String, Equatable, Sendable {
     case cancellation
 }
 
-package enum WorktreeStartupPhase: String, Equatable, Sendable {
+package enum WorktreeStartupPhase: String, Equatable {
     case agentRunStarted
     case worktreePreparationStarted
     case bindingTransitionStarted
@@ -123,7 +123,7 @@ package enum WorktreeStartupPhase: String, Equatable, Sendable {
 }
 
 /// Bounded phase record. The app owns storage, timestamps, and log output.
-package struct WorktreeStartupPhaseEvent: Equatable, Sendable {
+package struct WorktreeStartupPhaseEvent: Equatable {
     package let phase: WorktreeStartupPhase
     package let context: WorktreeStartupContext
     package let route: WorkspaceRootStartupRoute?
@@ -146,13 +146,7 @@ package protocol WorktreeStartupPhaseEventSink: Sendable {
     func record(_ event: WorktreeStartupPhaseEvent)
 }
 
-package struct NoopWorktreeStartupPhaseEventSink: WorktreeStartupPhaseEventSink {
-    package init() {}
-
-    package func record(_: WorktreeStartupPhaseEvent) {}
-}
-
-package enum GitProcessCommandFamily: String, Equatable, Sendable {
+package enum GitProcessCommandFamily: String, Equatable {
     case treeResolution
     case treeInventory
     case treeDelta

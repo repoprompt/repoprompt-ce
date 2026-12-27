@@ -93,6 +93,8 @@ final class MCPGitArtifactAdvertisementRegistryTests: XCTestCase {
             artifacts: [map]
         )
         XCTAssertFalse(registry.isCurrent(first))
+        XCTAssertEqual(registry.generation(for: identity), second.generation)
+        registry.invalidate(identity: identity, generation: first.generation)
         XCTAssertTrue(registry.isCurrent(second))
         XCTAssertEqual(
             try registry.lookup(

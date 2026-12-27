@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
@@ -26,15 +25,6 @@ extension AgentTranscriptRenderBlock {
 }
 
 extension AgentModeChatDetailView {
-    var isHigherPriorityScrollMaintenanceActive: Bool {
-        smoothPinnedSendState != nil
-            || pendingPinnedBottomSource != nil
-            || deferredPinnedCorrectionAfterSmoothSend != nil
-            || isRehydrateRestoreActive
-            || pendingCompressionRestoreStrategy != nil
-            || programmaticScrollGate.isInFlight
-    }
-
     var debugCurrentTabLabel: String {
         debugShortID(currentTabID)
     }
@@ -339,12 +329,6 @@ extension AgentModeChatDetailView {
     }
 
     func repinDetachedAfterUserScrollSession(proxy: ScrollViewProxy) {
-        pinToLiveBottom()
-        beginRepinGrace(reason: .nearBottomReengaged)
-        requestScroll(proxy, intent: .bottom(animated: false, reason: .nearBottomReengaged), immediate: true)
-    }
-
-    func forceRepinDetachedAtActualBottom(proxy: ScrollViewProxy) {
         pinToLiveBottom()
         beginRepinGrace(reason: .nearBottomReengaged)
         requestScroll(proxy, intent: .bottom(animated: false, reason: .nearBottomReengaged), immediate: true)
@@ -891,11 +875,6 @@ extension AgentModeChatDetailView {
         rehydrateRestorePhase.isActive && rehydrateRestorePhase.tabID == currentTabID
     }
 
-    var isScrollResponsivenessSuppressed: Bool {
-        guard let suppressedUntil = scrollEngine.rehydrate.scrollResponsivenessSuppressedUntil else { return false }
-        return Date() < suppressedUntil
-    }
-
     var transcriptSnapshot: AgentTranscriptUISnapshot {
         let snapshot = transcriptUI.snapshot
         guard snapshot.currentTabID == currentTabID else { return .empty }
@@ -1194,14 +1173,6 @@ extension AgentModeChatDetailView {
             baselineVisibleMinY: baselineVisibleMinY,
             currentVisibleMinY: currentVisibleMinY ?? scrollMetrics.visibleMinY
         )
-    }
-
-    var workingTranscriptBlockIDs: Set<String> {
-        Set(transcriptPresentation.workingBlocks.map(\.id))
-    }
-
-    var firstWorkingBlockAnchor: AgentTranscriptAnchor? {
-        transcriptPresentation.workingBlocks.first?.primaryAnchor
     }
 
     var latestTranscriptUserItem: AgentChatItem? {

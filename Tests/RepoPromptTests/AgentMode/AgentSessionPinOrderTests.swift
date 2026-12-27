@@ -3,7 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
@@ -11,7 +11,58 @@ import XCTest
 
 @MainActor
 final class AgentSessionPinOrderTests: XCTestCase {
-    func testExplicitPinRanksPrecedeAlphabeticalPins() {
+    func testFilteredReorderReusesVisibleSlotsWithoutOverwritingHiddenPinsOrGroupItems() {
+        let a = ComposeTabState(name: "A", isPinned: true, pinnedOrder: 0)
+        let hidden = ComposeTabState(name: "Hidden", isPinned: true, pinnedOrder: 1)
+        let c = ComposeTabState(name: "C", isPinned: true, pinnedOrder: 2)
+        let outsider = ComposeTabState(name: "Other", sidebarGroup: "Work")
+        let tabs = [c, hidden, a, outsider]
+        let ranks = AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, a.id])
+        XCTAssertEqual(ranks, [c.id: 0, a.id: 2])
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, outsider.id]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, c.id]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: [a], moving: c.id, into: nil, desired: [c.id, a.id]))
+
+        let members = [a, hidden, c].map { tab in
+            var item = tab
+            item.sidebarGroup = "Review"
+            item.sidebarGroupItemOrder = tab.pinnedOrder
+            return item
+        }
+        let joined = AgentSidebarTabOrganizationService.manualRanks(
+            tabs: members + [outsider], moving: outsider.id, into: "Review", desired: [c.id, outsider.id, a.id]
+        )
+        XCTAssertEqual(joined, [c.id: 0, outsider.id: 2, a.id: 3])
+    }
+
+    func testMovingNameSortedHeadersUsesDisplayedNeighborsAndRetainsFilteredGroups() {
+        let tabs = ["C", "Hidden", "B", "A"].enumerated().map { rank, name in
+            ComposeTabState(name: name, sidebarGroup: name, sidebarGroupOrder: rank)
+        }
+        // Name shows A, B, C. Moving C up must land between A and B in Custom Order.
+        let order = AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["A", "C", "B"])
+        XCTAssertEqual(order, ["A", "Hidden", "C", "B"])
+        XCTAssertNil(AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["C", "Gone"]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["B", "B"]))
+    }
+
+    func testSidebarDropRejectsPlainTextOtherWindowsAndCancelledDrags() {
+        let coordinator = AgentSidebarDragCoordinator()
+        let workspaceID = UUID()
+        let cancelled = coordinator.beginGroupDrag(name: "Work", workspaceID: workspaceID)
+        XCTAssertFalse(coordinator.owns([NSItemProvider(object: "Work" as NSString)]))
+        let next = coordinator.beginSessionDrag(tabID: UUID(), sessionID: UUID(), workspaceID: workspaceID, sourceSection: .pinned)
+        XCTAssertFalse(coordinator.owns([cancelled]))
+        XCTAssertFalse(coordinator.owns([next, cancelled]))
+        XCTAssertTrue(coordinator.owns([next]))
+        let other = AgentSidebarDragCoordinator()
+        _ = other.beginGroupDrag(name: "Work", workspaceID: workspaceID)
+        XCTAssertFalse(other.owns([next]))
+        coordinator.clear()
+        XCTAssertFalse(coordinator.owns([next]))
+    }
+
+    func testExplicitPinRanksPrecedeRecencyOrderedUnrankedPins() {
         let now = Date(timeIntervalSince1970: 1000)
         let legacyNew = tab("Build 10", modified: now, pinned: true)
         let legacyOld = tab("build 2", modified: now.addingTimeInterval(-100), pinned: true)
@@ -31,23 +82,40 @@ final class AgentSessionPinOrderTests: XCTestCase {
         ).build()
 
         XCTAssertEqual(rows.map(\.title), [
-            "Zulu", "Alpha", "build 2", "Build 10", "Unpinned"
+            "Zulu", "Alpha", "Build 10", "build 2", "Unpinned"
         ])
     }
 
-    func testPinOrderRoundTripsAndLegacyTabDecodesWithoutOrder() throws {
-        let original = tab("Pinned", modified: Date(timeIntervalSince1970: 100), pinned: true, order: 3)
+    func testPinOrderAndGroupItemOrderRoundTripAndLegacyTabDecodesWithoutOrder() throws {
+        let original = ComposeTabState(
+            name: "Pinned",
+            lastModified: Date(timeIntervalSince1970: 100),
+            isPinned: true,
+            pinnedOrder: 3,
+            sidebarGroup: "Work",
+            sidebarGroupOrder: 1,
+            sidebarGroupItemOrder: 2,
+            activeAgentSessionID: UUID()
+        )
         let encoded = try JSONEncoder().encode(original)
-        XCTAssertEqual(try JSONDecoder().decode(ComposeTabState.self, from: encoded).pinnedOrder, 3)
+        let decoded = try JSONDecoder().decode(ComposeTabState.self, from: encoded)
+        XCTAssertEqual(decoded.pinnedOrder, 3)
+        XCTAssertEqual(decoded.sidebarGroupItemOrder, 2)
 
         var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         legacy.removeValue(forKey: "pinnedOrder")
+        legacy.removeValue(forKey: "sidebarGroupItemOrder")
         let legacyData = try JSONSerialization.data(withJSONObject: legacy)
-        XCTAssertNil(try JSONDecoder().decode(ComposeTabState.self, from: legacyData).pinnedOrder)
+        let legacyDecoded = try JSONDecoder().decode(ComposeTabState.self, from: legacyData)
+        XCTAssertNil(legacyDecoded.pinnedOrder)
+        XCTAssertNil(legacyDecoded.sidebarGroupItemOrder)
 
         legacy["pinnedOrder"] = "future-format"
+        legacy["sidebarGroupItemOrder"] = "future-format"
         let malformedData = try JSONSerialization.data(withJSONObject: legacy)
-        XCTAssertNil(try JSONDecoder().decode(ComposeTabState.self, from: malformedData).pinnedOrder)
+        let malformedDecoded = try JSONDecoder().decode(ComposeTabState.self, from: malformedData)
+        XCTAssertNil(malformedDecoded.pinnedOrder)
+        XCTAssertNil(malformedDecoded.sidebarGroupItemOrder)
     }
 
     private func tab(
@@ -207,7 +275,7 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         )
     }
 
-    func testManualAndAlphabeticalPinsIgnoreActivityAndRestoreOrdinals() {
+    func testManualPinsPreserveOrderAndUnrankedPinsFollowRecency() {
         let tabs = [
             tab(5, modified: -4320, pinned: true, order: 1),
             tab(6, modified: -7200, pinned: true, order: 0),
@@ -221,9 +289,9 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
             assertProjection(
                 state == nil ? "settled pins" : "restoring pins",
                 build(tabs, entries: entries, baseline: state),
-                rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;7/107/-/0/-60/-60/-;8/108/-/0/0/0/-;9/109/-/0/0/-/-",
-                groups: "6:pinned:6;5:pinned:5;7:pinned:7;8:pinned:8;9:today:9",
-                sections: "6:pinned:6,5,7,8;9:today:9"
+                rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;8/108/-/0/0/0/-;7/107/-/0/-60/-60/-;9/109/-/0/0/-/-",
+                groups: "6:pinned:6;5:pinned:5;8:pinned:8;7:pinned:7;9:today:9",
+                sections: "6:pinned:6,5,8,7;9:today:9"
             )
         }
         var newPin = tab(10, modified: -7200, pinned: true)
@@ -231,15 +299,15 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         let expanded = tabs + [newPin]
         XCTAssertEqual(
             build(expanded, baseline: baseline).map { label($0.id) },
-            ["6", "5", "7", "8", "10", "9"], "Both blank tabs display New Chat before Notes"
+            ["6", "5", "7", "8", "10", "9"], "Unranked pins sort by recency (7 at -60, 8 at -1440, 10 at -7200)"
         )
         XCTAssertEqual(
             build(expanded, entries: entries, baseline: baseline).map { label($0.id) },
-            ["6", "5", "10", "7", "8", "9"], "Notes precedes the restored titles T7 and T8"
+            ["6", "5", "8", "7", "10", "9"], "Fresher index interaction moves 8 ahead of 7, while older 10 follows"
         )
     }
 
-    func testPinnedRootsShareOneAlphabeticalSectionAboveDatedThreads() {
+    func testPinnedRootsShareOneRecencySectionAboveDatedThreads() {
         var tabs = [
             tab(1, modified: 0, pinned: true), tab(2, modified: -4320, pinned: true),
             tab(3, modified: -60, pinned: true), tab(4, modified: -1440, pinned: true),
@@ -255,14 +323,17 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
             entry(9, interaction: -2880, parent: 108)
         ]
         let rows = build(tabs, entries: children)
-        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
-            for: rows, collapsedGroups: [], now: day, calendar: calendar
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: rows, sortConfig: .default, collapsedSections: [], now: day, calendar: calendar
         )
         XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Today", "Previous"])
+        // Unranked pinned roots sort by newest thread activity: Willow (0), Harbor (child -10), Violet (-60), river (-1440)
         XCTAssertEqual(rendered.map(\.session.title), [
-            "Harbor", "Child", "river", "Violet", "Willow", "Apple", "Today row", "Old row", "Berry"
+            "Willow", "Apple", "Harbor", "Child", "Violet", "river", "Today row", "Old row", "Berry"
         ])
-        XCTAssertEqual(rendered.map(\.session.depth), [0, 1, 0, 0, 0, 1, 0, 0, 1])
+        XCTAssertEqual(rendered.map(\.session.depth), [0, 1, 0, 1, 0, 0, 0, 0, 1])
+        XCTAssertTrue(rendered.prefix(6).allSatisfy(\.suppressesInlinePinIndicator))
+        XCTAssertTrue(rendered.dropFirst(6).allSatisfy { !$0.suppressesInlinePinIndicator })
     }
 
     func testParentChildArrivalPermutationsStayFlatUntilReleaseThenThread() {
@@ -620,11 +691,20 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             workspace.composeTabs[index].pinnedOrder = 0
             workspace.composeTabs[index].sidebarGroup = "Active"
             workspace.composeTabs[index].sidebarGroupOrder = 0
+            workspace.composeTabs[index].sidebarGroupItemOrder = 3
             workspace.dateModified = Date().addingTimeInterval(5)
         }
 
         let pinned = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
         XCTAssertEqual(pinned?.executionRevision, canonical.executionRevision)
+        for rank: Int? in [0, nil] {
+            try await mutateCanonicalWorkspace(in: harness) { workspace in
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == harness.tabID })
+                workspace.composeTabs[index].sidebarGroupItemOrder = rank
+            }
+            let reordered = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+            XCTAssertEqual(reordered?.executionRevision, canonical.executionRevision)
+        }
         let routed = await harness.authority.store.workspaceSnapshot(harness.workspaceID)
         XCTAssertGreaterThanOrEqual(routed?.executionRevision ?? 0, registration.executionRevision)
 
@@ -1082,3 +1162,104 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         )
     }
 }
+
+#if DEBUG
+    final class AgentHostExecutionLineageTests: XCTestCase {
+        override func setUp() {
+            super.setUp()
+            DomainContextCacheDiagnosticsForTesting.reset()
+        }
+
+        override func tearDown() {
+            DomainContextCacheDiagnosticsForTesting.reset()
+            super.tearDown()
+        }
+
+        func testExecutionLineageAvoidsContextPayloadExtractionAndFailsClosed() throws {
+            let workspaceID = UUID()
+            let tabIDs = [UUID(), UUID(), UUID()]
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("lineage-\(workspaceID).json")
+
+            func makeDocument(color: String?, prompt0: String) throws -> DomainWorkspaceDocument {
+                let tabs: [[String: Any]] = tabIDs.enumerated().map { index, id in
+                    [
+                        "id": id.uuidString,
+                        "name": "Tab \(index)",
+                        "promptText": index == 0 ? prompt0 : "unchanged-\(index)"
+                    ]
+                }
+                var payload: [String: Any] = [
+                    "id": workspaceID.uuidString,
+                    "name": "Lineage Workspace",
+                    "repoPaths": ["/Users/dev/repo"],
+                    "composeTabs": tabs
+                ]
+                if let color { payload["color"] = color }
+                let bytes = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+                return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
+            }
+
+            func makeSnapshot(
+                document: DomainWorkspaceDocument,
+                workingRevision: UInt64,
+                executionRevision: UInt64,
+                workspaceHealth: DomainAuthorityHealth = .writable,
+                removedContextIndex: Int? = nil
+            ) -> DomainWorkspaceSnapshot {
+                let revisions = DomainRevisionState(workingRevision: workingRevision, savedRevision: 1, dirtyRevision: nil)
+                let contexts = document.metadata.contexts.enumerated().map { index, metadata in
+                    DomainContextSnapshot(
+                        metadata: metadata,
+                        revisions: revisions,
+                        health: removedContextIndex == index ? .removed : workspaceHealth
+                    )
+                }
+                return DomainWorkspaceSnapshot(
+                    document: document,
+                    revisions: revisions,
+                    executionRevision: executionRevision,
+                    health: workspaceHealth,
+                    contexts: contexts
+                )
+            }
+
+            let baseDoc1 = try makeDocument(color: "blue", prompt0: "prompt-v1")
+            let baseDoc2 = try makeDocument(color: "blue", prompt0: "prompt-v1")
+            let presentationDoc = try makeDocument(color: "green", prompt0: "prompt-v1")
+            let editedDoc = try makeDocument(color: "blue", prompt0: "prompt-v2")
+
+            let baseline = makeSnapshot(document: baseDoc1, workingRevision: 2, executionRevision: 2)
+            let identicalCopy = makeSnapshot(document: baseDoc2, workingRevision: 2, executionRevision: 2)
+            let presentationOnly = makeSnapshot(document: presentationDoc, workingRevision: 3, executionRevision: 2)
+            let revertedAfterEdit = makeSnapshot(document: baseDoc2, workingRevision: 4, executionRevision: 3)
+            let regressedRevision = makeSnapshot(document: baseDoc2, workingRevision: 1, executionRevision: 2)
+            let changedContentSameExecRev = makeSnapshot(document: editedDoc, workingRevision: 3, executionRevision: 2)
+            let removedWorkspace = makeSnapshot(
+                document: baseDoc1, workingRevision: 2, executionRevision: 2, workspaceHealth: .removed
+            )
+            let removedContext = makeSnapshot(
+                document: baseDoc1, workingRevision: 2, executionRevision: 2, removedContextIndex: 1
+            )
+
+            // 1. Identical independently decoded snapshots stay in lineage without extracting context payloads.
+            XCTAssertTrue(identicalCopy.isInSameExecutionLineage(as: baseline))
+            // 2. Presentation-only edits (color change) stay in lineage without extracting context payloads.
+            XCTAssertTrue(presentationOnly.isInSameExecutionLineage(as: baseline))
+            let stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadExtractions, 0)
+            XCTAssertEqual(stats.digestTableExtractions, 0)
+
+            // 3. Removed workspace or removed context MUST fail closed even when compared to itself.
+            XCTAssertFalse(removedWorkspace.isInSameExecutionLineage(as: removedWorkspace))
+            XCTAssertFalse(removedContext.isInSameExecutionLineage(as: removedContext))
+
+            // 4. Edit-then-revert (same bytes, advanced executionRevision) MUST fail closed.
+            XCTAssertFalse(revertedAfterEdit.isInSameExecutionLineage(as: baseline))
+
+            // 5. Regressed workingRevision or changed execution content MUST fail closed.
+            XCTAssertFalse(regressedRevision.isInSameExecutionLineage(as: baseline))
+            XCTAssertFalse(changedContentSameExecRev.isInSameExecutionLineage(as: baseline))
+        }
+    }
+#endif

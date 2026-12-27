@@ -9,7 +9,7 @@ enum AgentSessionOrganizeFieldChange: Equatable {
     case pinned(before: Bool, beforeRank: Int?, after: Bool)
     /// Pin rank only (reorders and rank materialization).
     case pinRank(before: Int?, after: Int?)
-    case group(before: String?, beforeOrder: Int?, after: String?, afterOrder: Int?)
+    case group(before: String?, beforeOrder: Int?, beforeItemOrder: Int?, after: String?, afterOrder: Int?)
     /// Group order value only, qualified by the group whose order changed.
     case groupOrder(group: String, before: Int?, after: Int?)
 }
@@ -521,7 +521,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             AgentSessionOrganizeFieldRestore(
                 sessionID: $0.sessionID,
                 change: .group(
-                    before: $0.sidebarGroup, beforeOrder: $0.sidebarGroupOrder,
+                    before: $0.sidebarGroup, beforeOrder: $0.sidebarGroupOrder, beforeItemOrder: $0.sidebarGroupItemOrder,
                     after: group, afterOrder: writtenOrder[$0.sessionID] ?? nil
                 )
             )
@@ -817,7 +817,8 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             case let .name(_, after): state.name == after
             case let .pinned(_, _, after): state.isPinned == after
             case let .pinRank(_, after): state.isPinned && state.pinnedOrder == after
-            case let .group(_, _, after, afterOrder): state.sidebarGroup == after && state.sidebarGroupOrder == afterOrder
+            case let .group(_, _, _, after, afterOrder):
+                state.sidebarGroup == after && state.sidebarGroupOrder == afterOrder && state.sidebarGroupItemOrder == nil
             case let .groupOrder(group, _, after): state.sidebarGroup == group && state.sidebarGroupOrder == after
             }
             if matches { pending.append(restore) } else { outcomes[id] = (.skipped, "changed_since") }
@@ -827,7 +828,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         var pins: [Bool: [UUID]] = [:]
         var pinRanks: [UUID: Int?] = [:]
         var ranksAfterPin: [UUID: Int?] = [:]
-        var groups: [UUID: (name: String?, order: Int?)] = [:]
+        var groups: [UUID: (name: String?, order: Int?, itemOrder: Int?)] = [:]
         var groupOrders: [UUID: Int?] = [:]
         // No await or production mutation occurs between these checks and the writes below.
         for restore in pending {
@@ -841,7 +842,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
                 pins[before, default: []].append(id)
                 if before, let beforeRank { ranksAfterPin[id] = beforeRank }
             case let .pinRank(before, _): pinRanks.updateValue(before, forKey: id)
-            case let .group(before, beforeOrder, _, _): groups[id] = (before, beforeOrder)
+            case let .group(before, beforeOrder, beforeItemOrder, _, _): groups[id] = (before, beforeOrder, beforeItemOrder)
             case let .groupOrder(_, before, _): groupOrders.updateValue(before, forKey: id)
             }
         }

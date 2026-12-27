@@ -376,13 +376,6 @@ extension AgentModeViewModel {
         )
     }
 
-    func statusWorktreeMerge(sessionID: UUID, operationID: String?) throws -> AgentSessionWorktreeMergeOperation {
-        guard let command = try runtimeCommand(sessionID: sessionID) else {
-            throw MCPError.invalidParams("The requested agent session is not currently available.")
-        }
-        return try command.writer.scope.worktrees.statusMerge(command: command, operationID: operationID)
-    }
-
     func continueWorktreeMerge(sessionID: UUID, operationID: String, confirmed: Bool = true, commitMessage: String? = nil) async throws -> GitWorktreeMergeApplyResult {
         guard confirmed else { throw MCPError.invalidParams("continue requires confirmation.") }
         let admission = try await mergeAdmission(sessionID: sessionID)

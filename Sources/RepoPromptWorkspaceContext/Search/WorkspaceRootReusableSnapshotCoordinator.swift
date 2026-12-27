@@ -9,7 +9,6 @@ package actor WorkspaceRootReusableSnapshotCoordinator {
     }
 
     typealias CurrentnessValidator = @Sendable () async -> CurrentnessValidation
-    typealias CatalogEvidenceProvider = @Sendable (WorkspaceRootByteExactPathSet) async -> WorkspaceRootCatalogProjectionEvidence?
 
     enum CatalogBatchEvidenceResult {
         case evidence(WorkspaceRootCatalogProjectionEvidence)
@@ -92,9 +91,6 @@ package actor WorkspaceRootReusableSnapshotCoordinator {
 
     private let gitService: any WorkspaceGitClient
     private let authority: GitWorkspaceStateAuthority
-    #if DEBUG
-        private var preparedAdmissionHandlerForTesting: (@Sendable () async -> Void)?
-    #endif
 
     package init(
         gitService: any WorkspaceGitClient,
@@ -102,53 +98,6 @@ package actor WorkspaceRootReusableSnapshotCoordinator {
     ) {
         self.gitService = gitService
         self.authority = authority
-    }
-
-    func observeAuthoritativeFullLoad(
-        rootURL: URL,
-        authoritativeRelativeFilePaths: some Sequence<String>,
-        catalogPolicyIdentity: WorkspaceRootCatalogPolicyIdentity = .canonicalDefaults,
-        catalogEvidenceProvider: CatalogEvidenceProvider? = nil,
-        currentnessValidator: @escaping CurrentnessValidator = { .current }
-    ) async -> ObservationResult {
-        guard let authoritativeExactPaths = WorkspaceRootByteExactPathSet(authoritativeRelativeFilePaths) else {
-            return .catalogMismatch
-        }
-        let batchProvider: CatalogBatchEvidenceProvider = { paths in
-            guard let batch = WorkspaceRootByteExactPathSet(paths, rejectExactDuplicates: true) else {
-                return .catalogMismatch
-            }
-            let missing = batch.subtracting(authoritativeExactPaths)
-            var dispositions: [WorkspaceRootByteExactPathKey: WorkspaceRootCommittedRegularProjectionDisposition] = [:]
-            dispositions.reserveCapacity(batch.count)
-            for path in batch.sortedKeys where authoritativeExactPaths.contains(path) {
-                dispositions[path] = .searchableRegularFile
-            }
-            var revision: UInt64 = 0
-            if !missing.isEmpty {
-                guard let catalogEvidenceProvider,
-                      let evidence = await catalogEvidenceProvider(missing),
-                      evidence.policyIdentity == catalogPolicyIdentity,
-                      Set(evidence.dispositionsByRelativePath.keys) == missing.keys
-                else { return .catalogMismatch }
-                revision = evidence.ignoreRulesRevision
-                for (path, disposition) in evidence.dispositionsByRelativePath {
-                    guard disposition == .policyIgnoredRegularFile else { return .catalogMismatch }
-                    dispositions[path] = disposition
-                }
-            }
-            return .evidence(WorkspaceRootCatalogProjectionEvidence(
-                policyIdentity: catalogPolicyIdentity,
-                dispositionsByRelativePath: dispositions,
-                ignoreRulesRevision: revision
-            ))
-        }
-        return await observeStreamedAuthoritativeFullLoad(
-            rootURL: rootURL,
-            catalogPolicyIdentity: catalogPolicyIdentity,
-            catalogBatchEvidenceProvider: batchProvider,
-            currentnessValidator: currentnessValidator
-        )
     }
 
     func observeStreamedAuthoritativeFullLoad(
@@ -444,11 +393,6 @@ package actor WorkspaceRootReusableSnapshotCoordinator {
             guard let prepared = preparedAdmission else {
                 return .failed(.init(stage: .admissionPreparation, cause: .admissionRejected))
             }
-            #if DEBUG
-                if let preparedAdmissionHandlerForTesting {
-                    await preparedAdmissionHandlerForTesting()
-                }
-            #endif
             if let failure = await Self.currentnessFailure(
                 stage: .preparedAdmissionCurrentness,
                 validator: currentnessValidator
@@ -571,14 +515,6 @@ package actor WorkspaceRootReusableSnapshotCoordinator {
             return .failed(.init(stage: activeStage, cause: cause))
         }
     }
-
-    #if DEBUG
-        func setPreparedAdmissionHandlerForTesting(
-            _ handler: (@Sendable () async -> Void)?
-        ) {
-            preparedAdmissionHandlerForTesting = handler
-        }
-    #endif
 
     private nonisolated static func buildInventoryManifest(
         spool: GitLoadedRootTreeInventorySpool,

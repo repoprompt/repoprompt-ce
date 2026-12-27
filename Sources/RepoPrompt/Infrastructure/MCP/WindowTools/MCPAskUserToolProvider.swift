@@ -42,10 +42,8 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
                         return false
                     }
                     return await MainActor.run {
-                        targetWindow.contextBuilderAgentViewModel.canPresentAskUserInteraction(
-                            tabID: tabContext.tabID,
-                            runID: runID
-                        )
+                        let contextBuilder = targetWindow.contextBuilderAgentViewModel
+                        return contextBuilder.canPresentAskUserInteraction(tabID: tabContext.tabID, runID: runID)
                     }
                 case .agentModeRun:
                     guard let target = try? await resolveAgentModeTabID(

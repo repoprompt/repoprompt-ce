@@ -103,28 +103,4 @@ package extension CompressedTranscriptItem {
 
         return result
     }
-
-    /// Cheap structural comparison used for UI update checks.
-    /// - Note: `.single` items compare by stable ID only because history singles are immutable.
-    static func hasRenderableDifference(_ lhs: [CompressedTranscriptItem], _ rhs: [CompressedTranscriptItem]) -> Bool {
-        guard lhs.count == rhs.count else { return true }
-        for (left, right) in zip(lhs, rhs) {
-            switch (left, right) {
-            case let (.single(leftItem), .single(rightItem)):
-                if leftItem.id != rightItem.id {
-                    return true
-                }
-            case let (.toolGroup(leftGroup), .toolGroup(rightGroup)):
-                if leftGroup.id != rightGroup.id ||
-                    leftGroup.toolCallCount != rightGroup.toolCallCount ||
-                    leftGroup.toolNames != rightGroup.toolNames
-                {
-                    return true
-                }
-            default:
-                return true
-            }
-        }
-        return false
-    }
 }

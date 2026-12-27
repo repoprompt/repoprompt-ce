@@ -58,12 +58,13 @@ final class AppOversightConfirmation {
     @ObservationIgnored private var pendingPreview: (operations: [Operation], showPanel: Bool)?
 
     convenience init(manager: WindowStatesManager) {
+        let workspaceName: (Candidate) -> String? = { candidate in
+            guard let window = manager.modelRoutingWindow(withID: candidate.windowID) else { return nil }
+            return window.workspaceManager.workspace(withID: candidate.workspaceID)?.name
+        }
         self.init(
             resolve: { manager.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: $0, includeLocation: $1) },
-            workspaceName: { candidate in
-                manager.modelRoutingWindow(withID: candidate.windowID)?
-                    .workspaceManager.workspace(withID: candidate.workspaceID)?.name
-            },
+            workspaceName: workspaceName,
             authority: AgentSessionLinkRuntimeBridge.sharedLinkAuthority,
             bridge: AgentSessionLinkRuntimeBridge.shared
         )

@@ -54,18 +54,6 @@ package extension AgentTabSession {
         contextUsageState.activeClaudeAutoCompactWindowTokens(selectedAgent: selectedAgent)
     }
 
-    func noteContextVouchTransition(from oldValue: ContextUsageVouch?, to newValue: ContextUsageVouch?) {
-        if contextUsageState.noteVouchTransition(from: oldValue, to: newValue) {
-            noteMonitorObservationInputsChanged()
-        }
-    }
-
-    func noteContextExportChangedWithoutSnapshotWrite() {
-        if contextUsageState.noteExportChangedWithoutSnapshotWrite() {
-            noteMonitorObservationInputsChanged()
-        }
-    }
-
     /// The last occupancy describes the last input, never an unmeasured successor. A new
     /// controller or conversation must also re-vouch for the effective window.
     func invalidateClaudeWakeUsage(includingWindow: Bool = false) {

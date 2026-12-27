@@ -460,6 +460,43 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(json["codexContextWindowSelection"] as? String, "2000000")
     }
 
+    func testManualReconnectKeepsThreadBeforeFirstAssistantReplyAndRespectsStartupClaim() async throws {
+        let fixture = makeFixture(
+            restored: true, [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]],
+            freshSession: true, shouldManageCodexTooling: false
+        )
+        let session = fixture.session
+        await fixture.coordinator.ensureCodexNativeSession(session: session)
+        let old = try XCTUnwrap(fixture.factory.controllers.first)
+        XCTAssertTrue(old.hasActiveThread)
+        session.appendItem(.user("Interrupted first question", sequenceIndex: session.nextSequenceIndex))
+        XCTAssertFalse(session.hasResumeEligibleCodexHistory)
+        let action = try XCTUnwrap(AgentReconnectAction.resolve(
+            in: fixture.viewModel, tabID: session.tabID, sessionID: XCTUnwrap(session.activeAgentSessionID),
+            workspaceID: XCTUnwrap(fixture.workspaceManager.activeWorkspaceID), presentationCurrent: { true }
+        ))
+        XCTAssertTrue(action.isEnabled)
+        fixture.coordinator.codexStartupClaimsByTabID[session.tabID] = (ObjectIdentifier(session), UUID())
+        let duringStartup = await action.reconnect()
+        fixture.coordinator.codexStartupClaimsByTabID.removeValue(forKey: session.tabID)
+        XCTAssertFalse(duringStartup)
+        XCTAssertTrue(session.codexController === old)
+        let accepted = await action.reconnect()
+        XCTAssertTrue(accepted)
+        XCTAssertNil(session.codexController)
+        XCTAssertEqual(session.codexWindowResumeThreadID, Self.oldThreadID)
+        let outcome = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: session.beginRunAttempt(source: "manual-reconnect"), text: "Continue", attachments: []
+        )
+        XCTAssertTrue(outcome.didSend)
+        XCTAssertEqual(old.shutdownCount, 1)
+        let next = try XCTUnwrap(fixture.factory.controllers.last)
+        XCTAssertEqual(next.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertEqual(next.startedTexts, ["Continue"])
+        XCTAssertNil(session.codexWindowResumeThreadID)
+        await fixture.coordinator.shutdownCodexSession(session)
+    }
+
     func testContextWindowIdleChangeRetiresControllerAndResumesSameThread() async throws {
         let fixture = makeFixture(
             restored: true, [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]],

@@ -22,6 +22,7 @@ extension ACPAgentSessionController {
         replacementToken: SteeringReplacementToken? = nil,
         acknowledgeBeforeTerminal: (@Sendable () async -> Void)? = nil
     ) async throws {
+        guard idleRetirement.admitWork() else { throw ControllerError.transportClosed }
         let promptTurnID = UUID()
         if !steeringActivePrompt {
             activePromptRequestKey = nil
@@ -922,12 +923,6 @@ extension ACPAgentSessionController {
         }
         cancelPendingPermissionRequestsLocally()
     }
-
-    #if DEBUG
-        package func debugPromptSettlementWaiterCount() -> Int {
-            promptSettlementWaitersByTurnID.values.reduce(0) { $0 + $1.count }
-        }
-    #endif
 
     package func abandonSteeringReplacement(token: SteeringReplacementToken) {
         guard let held = heldSteeringReplacement, held.token == token else { return }

@@ -696,14 +696,14 @@ final class AgentSessionSidebarUIStoreTests: XCTestCase {
         )
     }
 
-    /// `update(searchText:...)` and `refresh()` are the two remaining publish paths.
-    /// Search/pagination stays presentation-only; `refresh()` is the single
+    /// `update(searchText:)` and `refresh()` are the two remaining publish paths.
+    /// Search stays presentation-only; `refresh()` is the single
     /// row-content invalidation path, used only after its caller's content
     /// fingerprint has already proven sidebar-visible content changed.
     func testSearchAndPaginationStayPresentationOnlyWhileRefreshInvalidatesRowContent() {
         let store = AgentSessionSidebarUIStore()
 
-        store.update(searchText: "query", visibleSessionCount: 25, archivedVisibleSessionCount: 10)
+        store.update(searchText: "query")
         XCTAssertEqual(store.snapshot.searchText, "query")
         XCTAssertEqual(store.snapshot.rowContentRevision, 0)
 
@@ -914,7 +914,7 @@ final class AgentSidebarTabFilterTests: XCTestCase {
                 workspaceID: workspace.id, composeTabs: [], stashedTabs: [stashed], currentTabID: nil,
                 sidebarSnapshot: viewModel.ui.sessionSidebar.snapshot, archivedSessionsExpanded: true,
                 showComposeTabsWithoutAgentSessions: true
-            ).pagedArchivedSessionTabsForRows.map(\.id)
+            ).archivedSessionTabsForRows.map(\.id)
         }
         for search in ["", "Archived"] {
             viewModel.setSessionSidebarSearchText(search)
@@ -1086,6 +1086,18 @@ final class AgentSidebarOverseerSectionBuilderTests: XCTestCase {
         let rows = [row(1), row(2, minutes: 1), row(3, minutes: 2), row(5, minutes: 3)]
         let result = layout(rows, links([(1, 2), (9, 3), (9, 2)]))
         XCTAssertEqual(result.rows, ["[Overseers]1:0", "2:1", "[Overseen elsewhere]3:0"])
+    }
+
+    func testReversedNameSortKeepsOverseerOccurrencesAndCollapsedAttention() {
+        let rows = [row(1), row(2), row(3), row(4)]
+        let presentation = AgentSidebarOverseerSectionBuilder.build(
+            rows: rows, relations: links([(1, 3), (1, 4), (2, 3)]), matchesSearch: nil,
+            collapsedKeys: [.overseerGroup(id(2))], currentTabID: nil,
+            attentionTabIDs: [id(2), id(3)], sortConfig: .init(mode: .name, isReversed: true)
+        )
+        XCTAssertEqual(presentation.renderedRows.map(\.session.tabID), [id(2), id(1), id(4), id(3)])
+        XCTAssertEqual(presentation.renderedRows.first?.session.hiddenThreadDescendantAttentionCount, 1)
+        XCTAssertEqual(presentation.renderedRows.first?.sectionAttentionCount, 3)
     }
 
     func testPinnedOverseersLeadAndChildrenAreNewestFirst() {

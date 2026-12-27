@@ -511,10 +511,6 @@ package enum MCPWorkingDirsWorkspaceMatchKind: Equatable {
     case exact
     case superset
 
-    package var isSupersetFallback: Bool {
-        self == .superset
-    }
-
     package var matchedByDescription: String {
         switch self {
         case .exact:

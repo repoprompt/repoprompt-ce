@@ -95,13 +95,6 @@ public enum MCPTimeoutPolicy {
         fileToolAuthorityReadinessWaitTimeoutSeconds
     )
 
-    /// Context Builder freezes roots once for an entire discovery run, so paying a longer
-    /// wait once is cheaper than failing a run that would have resolved.
-    public static let contextBuilderAuthorityReadinessWaitTimeoutSeconds = 10
-    public static let contextBuilderAuthorityReadinessWaitTimeout: Duration = .seconds(
-        contextBuilderAuthorityReadinessWaitTimeoutSeconds
-    )
-
     public static let workspaceSwitchToolExecutionDeadlineSeconds = 120
     public static let workspaceSwitchToolExecutionDeadline: Duration = .seconds(
         workspaceSwitchToolExecutionDeadlineSeconds
@@ -119,9 +112,6 @@ public enum MCPTimeoutPolicy {
     )
 
     public static let promptExportResponseDeliveryAllowanceSeconds = 30
-    public static let promptExportResponseDeliveryAllowance: Duration = .seconds(
-        promptExportResponseDeliveryAllowanceSeconds
-    )
     public static let promptExportReservedEnvelopeArgumentKey = "_repoprompt_execution_envelope"
     public static let promptExportReservedProviderAndCleanupSeconds =
         promptExportExecutionDeadlineSeconds

@@ -312,10 +312,6 @@ enum ClaudeCodeAIModelCatalog {
         return lhsKey.rawValue.localizedCaseInsensitiveCompare(rhsKey.rawValue) == .orderedAscending
     }
 
-    static func modelPrecedes(_ lhs: AIModel, _ rhs: AIModel) -> Bool {
-        precedes(lhsKey: sortKey(for: lhs), lhs: lhs, rhsKey: sortKey(for: rhs), rhs: rhs)
-    }
-
     private static func definition(forBaseModelRaw raw: String?) -> ModelDefinition? {
         guard let raw else { return nil }
         let normalized = normalizedSpecifier(raw)

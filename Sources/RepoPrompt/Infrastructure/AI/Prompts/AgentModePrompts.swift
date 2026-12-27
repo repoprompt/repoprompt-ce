@@ -366,25 +366,6 @@ enum AgentModePrompts {
         at the head of that message.
         """
 
-        /// Convenience accessor: selects the appropriate export guidance
-        /// fragment for a caller audience. Returns an empty string when
-        /// the caller cannot delegate at all (explore agents, discover
-        /// agents, delegate-edit agents).
-        static func exportDelegationGuidance(
-            for audience: ExportDelegationAudience
-        ) -> String {
-            switch audience {
-            case .agentRunOnly:
-                agentRunExportGuidance
-            case .agentExploreOnly:
-                agentExploreExportGuidance
-            case .both:
-                agentBothExportGuidance
-            case .none:
-                ""
-            }
-        }
-
         /// Provider-independent policy: shell access and historical memory must not turn an
         /// agent-chosen scratch location into user authorization for a Git checkout there.
         static func worktreePlacementPolicy(readOnly: Bool = false) -> String {

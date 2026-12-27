@@ -178,11 +178,6 @@ package final class ClaudeControllerLifecycleState {
             || retiredResumeTransferTasksByTabID[tabID]?.isEmpty == false
     }
 
-    package func hasPendingOrRetiredResumeTransferTracking(for tabID: UUID) -> Bool {
-        hasPendingResumeTransfer(for: tabID)
-            || pendingResumeTransferGenerationByTabID[tabID] != nil
-    }
-
     package func invalidatePendingResumeTransfer(for tabID: UUID) {
         if let task = pendingResumeTransferTasksByTabID[tabID] {
             retiredResumeTransferTasksByTabID[tabID, default: []].append(task)

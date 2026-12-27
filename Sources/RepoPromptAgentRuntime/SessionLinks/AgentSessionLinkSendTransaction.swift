@@ -785,11 +785,4 @@ package enum AgentSessionLinkMessageDigest {
             .map { String(format: "%02x", $0) }
             .joined()
     }
-
-    /// A stop request shares the send/steer ledger but cannot collide with either.
-    package static func stopDigest() -> String {
-        SHA256.hash(data: Data("agent_session_link.stop/v1".utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-    }
 }

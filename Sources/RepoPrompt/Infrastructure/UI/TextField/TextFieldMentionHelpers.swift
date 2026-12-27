@@ -14,11 +14,15 @@ final class FileTagMentionHelper {
     private var suggestions: [MentionSuggestion] = []
     private var highlightedIndex = 0
     private var triggerRange: NSRange?
+    private var displayedTrigger: TriggerState?
+    private weak var displayedTextView: NSTextView?
     var hasActiveOverlay: Bool {
         triggerRange != nil
     }
 
     private var service: AgentFileTagSuggestionService?
+    private let modelService = AgentModelTagSuggestionService()
+    private var modelTagPolicy: AgentModelTagPolicy = .default
     private weak var fileTagStore: WorkspaceFileContextStore?
     private var fileTagSearchService: WorkspaceSearchService?
     private weak var fileTagSelectionCoordinator: WorkspaceSelectionCoordinator?
@@ -46,21 +50,34 @@ final class FileTagMentionHelper {
         selectionCoordinator: WorkspaceSelectionCoordinator?,
         lookupContextIdentity: AnyHashable?,
         lookupContextProvider: (() async -> WorkspaceLookupContext)?,
-        configuration: FileMentionPickerConfiguration
+        configuration: FileMentionPickerConfiguration,
+        modelCandidatesProvider: (() -> [AgentModelTagCandidate])? = nil,
+        modelTagPolicy: AgentModelTagPolicy = .default
     ) {
         guard enabled else {
             let hadState = (service != nil || fileTagStore != nil || triggerRange != nil || refreshTask != nil || suggestionTask != nil)
             service = nil
+            modelService.updateCandidatesProvider(nil)
+            modelService.invalidateCache()
             fileTagStore = nil
             fileTagSearchService = nil
             fileTagSelectionCoordinator = nil
             fileTagLookupContextIdentity = nil
             fileTagLookupContextProvider = nil
             self.configuration = .compact
+            self.modelTagPolicy = .default
             if hadState {
                 dismiss()
             }
             return
+        }
+
+        // Adopt refreshed model-provider closure silently without resetting live typing debounce
+        // or invalidating the active session's cached model snapshot on every SwiftUI updateNSView.
+        modelService.updateCandidatesProvider(modelCandidatesProvider)
+        if self.modelTagPolicy != modelTagPolicy {
+            self.modelTagPolicy = modelTagPolicy
+            modelService.updatePolicy(modelTagPolicy)
         }
 
         var shouldRefreshNow = false
@@ -143,9 +160,14 @@ final class FileTagMentionHelper {
         if commandSelector == #selector(NSResponder.insertTab(_:)) ||
             commandSelector == #selector(NSResponder.insertNewline(_:))
         {
-            guard !suggestions.isEmpty else {
+            guard suggestions.indices.contains(highlightedIndex) else {
                 dismiss()
                 return false
+            }
+            guard isCurrent(in: textView), modelService.canCommit(suggestions[highlightedIndex]) else {
+                // Return meant "accept this row". Never let it submit a partial draft.
+                dismiss()
+                return true
             }
             commitHighlighted(in: textView, onCommit: onCommit)
             return true
@@ -153,8 +175,19 @@ final class FileTagMentionHelper {
         return false
     }
 
+    private func isCurrent(in textView: NSTextView) -> Bool {
+        guard displayedTextView === textView, !textView.hasMarkedText(),
+              let displayedTrigger, let live = detectTrigger(in: textView)
+        else { return false }
+        return displayedTrigger.range == live.range && displayedTrigger.query == live.query
+    }
+
     private func selectSuggestion(at index: Int) {
         guard suggestions.indices.contains(index) else { return }
+        guard let displayedTextView, isCurrent(in: displayedTextView) else {
+            dismiss()
+            return
+        }
         refreshTask?.cancel()
         refreshTask = nil
         suggestionTask?.cancel()
@@ -164,11 +197,20 @@ final class FileTagMentionHelper {
     }
 
     #if DEBUG
+        var suggestionsForTesting: [MentionSuggestion] {
+            suggestions
+        }
+
         func setSelectionStateForTesting(
             suggestions: [MentionSuggestion],
             highlightedIndex: Int,
-            triggerRange: NSRange
+            triggerRange: NSRange,
+            textView: NSTextView,
+            catalog: (() -> [AgentModelTagCandidate])? = nil
         ) {
+            displayedTextView = textView
+            displayedTrigger = detectTrigger(in: textView)
+            modelService.updateCandidatesProvider(catalog)
             self.suggestions = suggestions
             self.highlightedIndex = highlightedIndex
             self.triggerRange = triggerRange
@@ -188,16 +230,18 @@ final class FileTagMentionHelper {
         commitFinalizationTask = nil
         isFinalizingCommittedMention = false
         suggestionRequestID &+= 1
+        modelService.invalidateCache()
         overlay.hide()
         suggestions.removeAll()
         highlightedIndex = 0
         triggerRange = nil
+        displayedTrigger = nil
+        displayedTextView = nil
     }
 
     private struct TriggerState {
         let range: NSRange
         let query: String
-        let overlayWasVisible: Bool
     }
 
     private func refreshSuggestions(for textView: NSTextView, enabled: Bool) {
@@ -218,7 +262,6 @@ final class FileTagMentionHelper {
             return
         }
 
-        let overlayWasVisible = trigger.overlayWasVisible
         let requestedQuery = trigger.query
         let expectedRange = trigger.range
         highlightedIndex = 0
@@ -227,9 +270,21 @@ final class FileTagMentionHelper {
         suggestionTask?.cancel()
         suggestionRequestID &+= 1
         let requestID = suggestionRequestID
+        let maxResults = configuration.maxResults
+        let policy = modelTagPolicy
         suggestionTask = Task { @MainActor [weak self, weak textView] in
             guard let self else { return }
-            let freshSuggestions = await service.suggestions(for: requestedQuery)
+            let modelMatches = await modelService.scoredSuggestions(for: requestedQuery, limit: maxResults)
+            guard !Task.isCancelled, suggestionRequestID == requestID else { return }
+            // Files may legally contain colons, including provider prefixes.
+            let fileMatches = await service.scoredSuggestions(for: requestedQuery)
+            let freshSuggestions = AgentMentionMerger.merge(
+                models: modelMatches,
+                files: fileMatches,
+                query: requestedQuery,
+                maxResults: maxResults,
+                policy: policy
+            )
             guard !Task.isCancelled,
                   suggestionRequestID == requestID
             else { return }
@@ -252,13 +307,14 @@ final class FileTagMentionHelper {
                 return
             }
             let caretRect = textView.firstRect(forCharacterRange: textView.selectedRange(), actualRange: nil)
-            if overlayWasVisible {
+            if displayedTrigger != nil, displayedTextView === textView {
                 overlay.update(items: suggestions, highlighted: highlightedIndex)
                 overlay.repositionRoot(to: caretRect)
             } else {
                 overlay.show(at: caretRect, owner: ownerWindow, items: suggestions)
-                overlay.update(items: suggestions, highlighted: highlightedIndex)
             }
+            displayedTrigger = latestTrigger
+            displayedTextView = textView
         }
     }
 
@@ -296,8 +352,7 @@ final class FileTagMentionHelper {
                 }
                 return TriggerState(
                     range: NSRange(location: cursorIndex, length: cursor - cursorIndex),
-                    query: query,
-                    overlayWasVisible: triggerRange != nil
+                    query: query
                 )
             }
             cursorIndex -= 1
@@ -315,7 +370,7 @@ final class FileTagMentionHelper {
             dismiss()
             return
         }
-        guard let triggerRange else {
+        guard let triggerRange = displayedTrigger?.range else {
             dismiss()
             return
         }
@@ -345,13 +400,19 @@ final class FileTagMentionHelper {
     }
 
     static func committedReplacementText(for suggestion: MentionSuggestion) -> String {
+        if suggestion.kind == .model {
+            let trimmedCommit = suggestion.commitDisplayText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let modelID = (trimmedCommit?.isEmpty == false ? trimmedCommit : nil)
+                ?? suggestion.relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "@\(modelID) "
+        }
         if let commitDisplayText = suggestion.commitDisplayText?
             .trimmingCharacters(in: .whitespacesAndNewlines),
             !commitDisplayText.isEmpty
         {
-            return "@\(escapePathForAtCommand(commitDisplayText)) "
+            return "@\(AgentSessionProviderInputRuntime.escapePathForAtCommand(commitDisplayText)) "
         }
-        return "@\(escapePathForAtCommand(suggestion.relativePath)) "
+        return "@\(AgentSessionProviderInputRuntime.escapePathForAtCommand(suggestion.relativePath)) "
     }
 
     static func committedInsertionPoint(triggerRange: NSRange, replacement: String) -> Int {
@@ -367,10 +428,13 @@ final class FileTagMentionHelper {
         commitFinalizationTask = nil
         isFinalizingCommittedMention = true
         suggestionRequestID &+= 1
+        modelService.invalidateCache()
         overlay.hide()
         suggestions.removeAll()
         highlightedIndex = 0
         triggerRange = nil
+        displayedTrigger = nil
+        displayedTextView = nil
     }
 
     private func deferCaretPlacementAfterCommit(in textView: NSTextView, insertionPoint: Int) {
@@ -404,20 +468,6 @@ final class FileTagMentionHelper {
         }
         textView.setSelectedRange(range)
         textView.scrollRangeToVisible(range)
-    }
-
-    private static func escapePathForAtCommand(_ path: String) -> String {
-        var escaped = ""
-        for character in path {
-            switch character {
-            case "\\", " ", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
-                escaped.append("\\")
-                escaped.append(character)
-            default:
-                escaped.append(character)
-            }
-        }
-        return escaped
     }
 }
 

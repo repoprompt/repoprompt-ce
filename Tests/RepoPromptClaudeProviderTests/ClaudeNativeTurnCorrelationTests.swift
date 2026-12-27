@@ -346,6 +346,37 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         await controller.shutdown()
     }
 
+    func testNewProviderActivityInvalidatesIdleRetirementBeforeListenerDelivery() async throws {
+        let controller = await controller()
+        try await feed(initFrame, to: controller)
+        let sampled = await controller.claimIdleRetirement()
+        let idle = try XCTUnwrap(sampled)
+        XCTAssertEqual(idle.sessionID, "application-proof-session")
+        try await feed(permissionFrame(id: "new-turn", tool: "Bash"), to: controller)
+        XCTAssertFalse(idle.claim.commit())
+        let busy = await controller.claimIdleRetirement()
+        XCTAssertNil(busy)
+        _ = try await nextApproval(controller)
+        await controller.shutdown()
+    }
+
+    func testCommittedIdleRetirementRejectsProviderWorkAndUserWritesBeforeShutdown() async throws {
+        let controller = await controller()
+        try await feed(initFrame, to: controller)
+        let sampled = await controller.claimIdleRetirement()
+        let idle = try XCTUnwrap(sampled)
+        XCTAssertTrue(idle.claim.commit())
+        XCTAssertFalse(idle.claim.commit())
+        try await feed(permissionFrame(id: "late-turn", tool: "Bash"), to: controller)
+        let busy = await controller.hasTurnInFlight
+        XCTAssertFalse(busy)
+        do {
+            _ = try await controller.sendUserMessage("late send")
+            XCTFail("A retired controller cannot accept input")
+        } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
+        await controller.shutdown()
+    }
+
     func testFullAccessAnswersToolPermissionOnlyAfterHostAdmission() async throws {
         let controller = ClaudeNativeProcessSessionController(
             host: OwnerHost(), runID: UUID(), tabID: UUID(), windowID: 1,

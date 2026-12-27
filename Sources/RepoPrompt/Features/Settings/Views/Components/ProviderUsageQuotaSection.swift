@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Observation
 import RepoPromptAIContracts
 import RepoPromptDesignSystem

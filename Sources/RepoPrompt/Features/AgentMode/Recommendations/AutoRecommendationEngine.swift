@@ -6,15 +6,6 @@ import RepoPromptSettingsCore
 
 // MARK: - Provider Flags Helper
 
-/// Helper struct to expose provider status from APISettingsViewModel.
-struct ProviderFlags {
-    let hasOpenAIKey: Bool
-    let openAIValid: Bool
-    let claudeCodeConnected: Bool
-    let codexConnected: Bool
-    let cursorConnected: Bool
-}
-
 // MARK: - Auto Recommendation Engine
 
 /// Core logic service that detects provider availability and computes recommendations.
@@ -62,18 +53,6 @@ final class AutoRecommendationEngine {
         }
 
         return vm.recommendationProviderStatusSnapshot
-    }
-
-    /// Get provider flags from APISettingsViewModel.
-    func getProviderFlags() -> ProviderFlags? {
-        guard let vm = apiSettingsViewModel else { return nil }
-        return ProviderFlags(
-            hasOpenAIKey: !vm.openAIApiKey.isEmpty,
-            openAIValid: vm.isOpenAIKeyValid,
-            claudeCodeConnected: vm.isClaudeCodeConnected,
-            codexConnected: vm.isCodexConnected,
-            cursorConnected: vm.isCursorConnected
-        )
     }
 
     // MARK: - Compute Recommendations
@@ -238,87 +217,6 @@ final class AutoRecommendationEngine {
     }
 
     // MARK: - Free Tier Chat Model Recommendation
-
-    /// Compute chat model recommendation for CE users.
-    /// Priority: Claude Code > Codex CLI > OpenAI API
-    private func computeFreeTierChatModelRecommendation(status: ProviderStatusSnapshot) -> ChatModelRecommendation? {
-        var claudeCodeOption: ChatBackendOption?
-        var codexOption: ChatBackendOption?
-        var openAIOption: ChatBackendOption?
-
-        // Priority 1: Claude Code CLI
-        if status.claudeCodeCLI == .ready {
-            claudeCodeOption = ChatBackendOption(
-                kind: .claudeCode,
-                displayName: "Claude Code CLI (Recommended)",
-                modelString: AIModel.claudeCodeSonnet.rawValue,
-                description: "Claude Sonnet via Claude Code CLI",
-                tradeoffs: [
-                    "• Excellent chat and editing capabilities",
-                    "• Good balance of speed and quality",
-                    "• Uses your Claude Code subscription"
-                ]
-            )
-        }
-
-        // Priority 2: Codex CLI
-        if status.codexCLI == .ready {
-            let modelRaw = Self.preferredCodexFamilyModelRaw("sol", effort: .medium, fallback: .gpt61SolMedium)
-            codexOption = ChatBackendOption(
-                kind: .codex,
-                displayName: "Codex CLI",
-                modelString: AIModel.codexCustom(name: modelRaw).rawValue,
-                description: "\(AgentModelCatalog.displayName(for: modelRaw, agentKind: .codexExec)) via Codex CLI",
-                tradeoffs: [
-                    "• Superior reasoning capabilities",
-                    "• Excellent for complex tasks",
-                    "• Uses your Codex subscription"
-                ]
-            )
-        }
-
-        // Priority 4: OpenAI API
-        if status.openAI == .ready {
-            openAIOption = ChatBackendOption(
-                kind: .openAI,
-                displayName: "OpenAI API",
-                modelString: AIModel.gpt61Sol.rawValue,
-                description: "GPT-6.1 Sol via OpenAI API",
-                tradeoffs: [
-                    "• Superior reasoning capabilities",
-                    "• Pay-per-use pricing",
-                    "• Direct API access"
-                ]
-            )
-        }
-
-        // Determine default backend based on priority
-        let defaultBackend: ChatBackendKind
-        var priorityPath: [String] = []
-
-        if claudeCodeOption != nil {
-            defaultBackend = .claudeCode
-            priorityPath.append("Claude Code CLI")
-        } else if codexOption != nil {
-            defaultBackend = .codex
-            priorityPath.append("Codex CLI")
-        } else if openAIOption != nil {
-            defaultBackend = .openAI
-            priorityPath.append("OpenAI API")
-        } else {
-            // No suitable providers available
-            return nil
-        }
-
-        return ChatModelRecommendation(
-            defaultBackend: defaultBackend,
-            codexOption: codexOption,
-            openAIOption: openAIOption,
-            claudeCodeOption: claudeCodeOption,
-            priorityPath: priorityPath,
-            upgradeHint: nil
-        )
-    }
 
     private static func preferredCodexFamilyModelRaw(
         _ family: String,

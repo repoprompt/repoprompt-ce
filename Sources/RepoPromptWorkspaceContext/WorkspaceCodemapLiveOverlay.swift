@@ -1051,52 +1051,6 @@ package actor WorkspaceCodemapLiveOverlay {
     }
 
     @discardableResult
-    func cancelDemands(owner: WorkspaceCodemapLiveDemandOwner) -> Int {
-        ensureAccessOrdinalCapacity(requiredCount: usage().entryCount)
-        let reservationCountBefore = admissionReservations.count
-        admissionReservations.removeAll { $0.owner == owner }
-        let preflightCountBefore = demandPreflights.count
-        demandPreflights = demandPreflights.filter { $0.value.ticket.owner != owner }
-        var cancellationCount = subtractingFloor(
-            reservationCountBefore,
-            admissionReservations.count
-        )
-        cancellationCount = addingSaturating(
-            cancellationCount,
-            subtractingFloor(preflightCountBefore, demandPreflights.count)
-        )
-        let orderedRootEpochs = roots.keys.sorted(by: rootEpochPrecedes)
-        for rootEpoch in orderedRootEpochs {
-            guard var root = roots[rootEpoch] else { continue }
-            let orderedFileIDs = root.liveByFileID.keys.sorted { $0.uuidString < $1.uuidString }
-            var changed = false
-            for fileID in orderedFileIDs {
-                guard case var .pending(pending)? = root.liveByFileID[fileID],
-                      pending.owners.remove(owner) != nil
-                else { continue }
-                cancellationCount = addingSaturating(cancellationCount, 1)
-                changed = true
-                if pending.owners.isEmpty {
-                    let path = pending.binding.identity.standardizedRelativePath
-                    removeLiveEntry(fileID: fileID, from: &root)
-                    root.shadows[ShadowKey(
-                        pipelineIdentity: pending.ticket.token.pipelineIdentity,
-                        relativePath: path
-                    )] = Shadow(reason: .modified, accessOrdinal: takeAccessOrdinal())
-                    advanceAllManifestInvalidationGenerations(&root, rootEpoch: rootEpoch)
-                } else {
-                    root.liveByFileID[fileID] = .pending(pending)
-                }
-            }
-            if changed {
-                advanceContributionGeneration(&root, rootEpoch: rootEpoch)
-                roots[rootEpoch] = root
-            }
-        }
-        return cancellationCount
-    }
-
-    @discardableResult
     func revokeReadyArtifact(
         rootEpoch: WorkspaceCodemapRootEpoch,
         fileID: UUID,
@@ -1236,66 +1190,6 @@ package actor WorkspaceCodemapLiveOverlay {
         advanceContributionGeneration(&root, rootEpoch: rootEpoch)
         roots[rootEpoch] = root
         return .accepted(readySnapshot(rootEpoch: rootEpoch, ready: ready))
-    }
-
-    @discardableResult
-    func setUnavailable(
-        ticket: WorkspaceCodemapLiveDemandTicket,
-        reason: WorkspaceCodemapLiveOverlayUnavailableReason
-    ) -> WorkspaceCodemapLiveUnavailableDisposition {
-        ensureAccessOrdinalCapacity(requiredCount: 1)
-        let identity = ticket.token.identity
-        let rootEpoch = WorkspaceCodemapRootEpoch(
-            rootID: identity.rootID,
-            rootLifetimeID: identity.rootLifetimeID
-        )
-        guard var root = roots[rootEpoch] else {
-            return .rejected(.rootNotRegistered)
-        }
-        guard root.authorityIsCurrent else {
-            return .rejected(.rootAuthorityInvalid)
-        }
-        guard ticket.token.catalogGeneration == root.registration.catalogGeneration else {
-            return .rejected(.catalogGenerationMismatch)
-        }
-        guard ticket.token.sourceExpectation.sourceAuthority.rootAuthority ==
-            root.registration.capability.rootAuthority
-        else {
-            return .rejected(.rootAuthorityMismatch)
-        }
-        switch reason {
-        case .unsupportedFileType, .transient, .securityExcluded:
-            break
-        case .terminalArtifact, .invalidated:
-            return .rejected(.invalidReason)
-        }
-        if case let .unavailable(currentTicket, currentReason, _)? = root.liveByFileID[identity.fileID],
-           currentTicket == ticket,
-           currentReason == reason
-        {
-            return .exactDuplicate
-        }
-        guard case let .pending(pending)? = root.liveByFileID[identity.fileID] else {
-            return .rejected(.pendingRequestMissing)
-        }
-        guard pending.ticket.requestID == ticket.requestID,
-              pending.ticket.token == ticket.token
-        else {
-            return .rejected(.staleTicket)
-        }
-        guard pending.ticket.contributionGeneration == ticket.contributionGeneration else {
-            return .rejected(.contributionGenerationMismatch)
-        }
-
-        root.liveByFileID[identity.fileID] = .unavailable(
-            ticket: ticket,
-            reason: reason,
-            accessOrdinal: takeAccessOrdinal()
-        )
-        root.liveFileIDByRelativePath[identity.standardizedRelativePath] = identity.fileID
-        advanceContributionGeneration(&root, rootEpoch: rootEpoch)
-        roots[rootEpoch] = root
-        return .accepted
     }
 
     @discardableResult

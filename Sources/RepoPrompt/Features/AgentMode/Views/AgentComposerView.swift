@@ -15,7 +15,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import RepoPromptInstrumentation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -866,6 +865,9 @@ struct AgentComposerView: View, Equatable {
             fileTagLookupContextIdentity: AnyHashable(props.fileTagLookupContextIdentity),
             fileTagLookupContextProvider: { [tabID = props.currentTabID] in await actions.agentWorkspaceLookupContext(tabID) },
             fileMentionPickerConfiguration: globalSettings.fileMentionPickerConfiguration(),
+            modelTagCandidatesProvider: { [actions, selectedAgent = props.selectedAgent] in
+                actions.modelMentionCandidates(selectedAgent)
+            },
             onFileTagCommitted: handleFileTagCommitted(_:),
             slashSkillSuggestionsProvider: { await actions.slashSkillSuggestions($0) }
         )

@@ -131,41 +131,12 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         activeTranscriptPresentation.visibleBlocks
     }
 
-    var workingTranscriptBlocks: [AgentTranscriptRenderBlock] {
-        activeTranscriptPresentation.workingBlocks
-    }
-
-    var activeArchivedHistoryState: AgentArchivedHistoryState {
-        activeTranscriptPresentation.archivedHistoryState
-    }
-
-    var activeCompressedHistoryRevealed: Bool {
-        activeTranscriptPresentation.isCompressedHistoryRevealed
-    }
-
-    var activeTranscriptRowAnchorIndex: [UUID: AgentTranscriptAnchor] {
-        activeTranscriptPresentation.rowAnchorIndex
-    }
-
-    var activeTranscriptAnchorBlockIndex: [AgentTranscriptAnchor: String] {
-        activeTranscriptPresentation.anchorBlockIndex
-    }
-
     var activeTranscriptPresentationRevision: Int {
         activeTranscriptPresentation.revision
     }
 
-    var activeTranscriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot {
-        activeTranscriptPresentation.performanceSnapshot
-    }
-
     var activeSessionBindingsAreHydrated: Bool {
         isActiveTranscriptPresentationHydrated(for: currentTabID)
-    }
-
-    /// Whether transcript rendering is currently hiding older compacted turns behind the archive reveal.
-    var isTranscriptWindowCappedWhileActive: Bool {
-        activeTranscriptPresentation.isWindowCappedWhileActive
     }
 
     /// Run state for the active tab
@@ -652,29 +623,9 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         sessionIndexStore.sidebarRestoreBaseline
     }
 
-    static let sessionSidebarPageSize = 15
-    static let sessionSidebarArchivedPageSize = 20
     var sessionSidebarSearchText: String = "" {
         didSet {
             guard sessionSidebarSearchText != oldValue else { return }
-            guard sessionSidebarVisibleSessionCount != Self.sessionSidebarPageSize else {
-                syncSidebarUIState()
-                return
-            }
-            sessionSidebarVisibleSessionCount = Self.sessionSidebarPageSize
-        }
-    }
-
-    var sessionSidebarVisibleSessionCount: Int = AgentModeViewModel.sessionSidebarPageSize {
-        didSet {
-            guard sessionSidebarVisibleSessionCount != oldValue else { return }
-            syncSidebarUIState()
-        }
-    }
-
-    var sessionSidebarArchivedVisibleSessionCount: Int = AgentModeViewModel.sessionSidebarArchivedPageSize {
-        didSet {
-            guard sessionSidebarArchivedVisibleSessionCount != oldValue else { return }
             syncSidebarUIState()
         }
     }
@@ -901,11 +852,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored weak var workspaceManager: WorkspaceManagerViewModel?
     @ObservationIgnored weak var mcpServer: MCPServerViewModel?
 
-    /// Narrow read-only drain probe for the self-compaction terminal worker.
-    func agentSelfCompactHasActiveMCPTools(runID: UUID) -> Bool {
-        mcpServer?.hasActiveToolExecutions(runID: runID) ?? false
-    }
-
     let dataService = AgentSessionDataService.shared
     @ObservationIgnored var sidebarPrioritizedIndexBuilder: SidebarPrioritizedIndexBuilder = { request in
         try await AgentSessionDataService.shared.buildPrioritizedSidebarIndex(request)
@@ -1121,7 +1067,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var retiringMCPSessionTargetDiscardSessionIDByRecoveryID: [UUID: UUID] = [:]
     @ObservationIgnored var provisionalRuntimeTargetIdentityByRecoveryID: [UUID: ProvisionalRuntimeTargetIdentity] = [:]
 
-    let sidebarAutoArchivePolicy = AgentModeSidebarAutoArchivePolicy()
     /// Last-published sidebar content fingerprint. Used by
     /// `syncSidebarUIState(refresh:reason:)` to skip duplicate forced refresh
     /// revisions when sidebar-visible content has not changed. Nil before the
@@ -1131,7 +1076,8 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var lastPublishedSidebarOwnerPending = false
     @ObservationIgnored var sidebarSessionRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
     @ObservationIgnored var agentChatsSidebarRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
-    @ObservationIgnored var sidebarListProjectionCache: (key: SidebarListProjectionCacheKey, projection: SidebarListProjection)?
+    @ObservationIgnored var archivedSidebarProjectionCache: (key: ArchivedSidebarProjectionCacheKey, projection: ArchivedSidebarProjection)?
+    @ObservationIgnored var sidebarListProjectionCache: SidebarListProjectionCacheEntry?
     /// Memoized normalized search fields, keyed by sidebar row id. Populated only
     /// while a sidebar search query is active and replaced by the current row set
     /// on each call, so it stays bounded by the visible sidebar.
@@ -1173,6 +1119,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         @ObservationIgnored var test_persistentBindingClaimRowsVisited = 0
         @ObservationIgnored var test_sidebarSessionRowsBuildCount = 0
         @ObservationIgnored var test_sidebarListProjectionBuildCount = 0
+        @ObservationIgnored var test_archivedSidebarProjectionBuildCount = 0
         /// Counts rows whose normalized search fields were actually materialized.
         /// Stays at zero while the sidebar search box is empty.
         @ObservationIgnored var test_sidebarSearchFieldsMaterializationCount = 0
@@ -1225,9 +1172,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     }
 
     nonisolated static let sessionSidebarRestoreRetryLimit = 1
-    nonisolated static let transcriptVisibleItemLimit = 50
-    private nonisolated static let detachedTranscriptVisibleItemBuffer = 5
-    private nonisolated static let detachedTranscriptEvictionChunkSize = 5
     nonisolated static let staleComposerSubmitTargetMessage = AgentSessionComposerSubmitRuntime.staleTargetMessage
 
     #if DEBUG

@@ -241,8 +241,8 @@ struct AgentManageMCPToolService {
 
     static func cleanupTabHasActiveWork(_ carrier: OwnedSubagentCarrier?, windows: [WindowState]) -> Bool {
         guard let carrier, let window = windows.first(where: { $0.windowID == carrier.windowID }) else { return false }
-        return window.contextBuilderAgentViewModel.hasActiveWork(forTabID: carrier.tabID)
-            || window.oracleViewModel.hasActiveWork(forTabID: carrier.tabID)
+        if window.contextBuilderAgentViewModel.hasActiveWork(forTabID: carrier.tabID) { return true }
+        return window.oracleViewModel.hasActiveWork(forTabID: carrier.tabID)
     }
 
     static func cleanupLocallyActive(

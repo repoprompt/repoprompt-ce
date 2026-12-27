@@ -132,6 +132,7 @@ struct AgentChatOptionsMenuActions {
     /// Toolbar actions outlive a workspace activation. Capture the checked colour and
     /// its activation-bound setter together when building each menu.
     var windowColorMenu: ((UUID) -> WindowColorMenu?)?
+    var reconnect: (@MainActor (AgentChatOptionsMenuTarget) -> AgentReconnectAction?)?
 
     struct WindowColorMenu {
         let current: WorkspaceColor?
@@ -167,7 +168,7 @@ private final class AgentChatOptionsMenuItem: NSMenuItem {
     private let handler: () -> Void
 
     @MainActor
-    init(title: String, symbolName: String, shortcutName: KeyboardShortcuts.Name, handler: @escaping () -> Void) {
+    init(title: String, symbolName: String, shortcutName: KeyboardShortcuts.Name? = nil, handler: @escaping () -> Void) {
         self.handler = handler
         super.init(title: title, action: #selector(performHandler(_:)), keyEquivalent: "")
         target = self
@@ -177,7 +178,7 @@ private final class AgentChatOptionsMenuItem: NSMenuItem {
         // never part of `NSApp.mainMenu`, the only menu the recorder scans for conflicts, so it
         // reserves no keys. While the menu tracks, KeyboardShortcuts' event-tracking monitor
         // consumes registered shortcuts first, so a press still dispatches exactly once.
-        setShortcut(KeyboardShortcuts.getShortcut(for: shortcutName))
+        if let shortcutName { setShortcut(KeyboardShortcuts.getShortcut(for: shortcutName)) }
     }
 
     @available(*, unavailable)
@@ -236,6 +237,14 @@ enum AgentChatOptionsMenuPresenter {
                 shortcutName: .copyAgentSessionID,
                 handler: { actions.copySessionID(copySessionIDTarget) }
             ))
+        }
+        if target.agentSessionID != nil, let reconnect = actions.reconnect?(target) {
+            let item = AgentChatOptionsMenuItem(title: AgentReconnectAction.title, symbolName: "arrow.clockwise") {
+                reconnect.perform()
+            }
+            item.isEnabled = reconnect.isEnabled
+            item.toolTip = AgentReconnectAction.help
+            menu.addItem(item)
         }
         menu.addItem(.separator())
         menu.addItem(AgentChatOptionsMenuItem(

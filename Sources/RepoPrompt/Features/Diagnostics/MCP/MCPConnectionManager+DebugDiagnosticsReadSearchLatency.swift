@@ -1296,22 +1296,6 @@ import RepoPromptShared
             }
         }
 
-        func expireForTesting(_ probeID: UUID) async {
-            await expire(probeID)
-        }
-
-        func containsForTesting(_ probeID: UUID) -> Bool {
-            entries[probeID] != nil
-        }
-
-        func entryCountForTesting() -> Int {
-            entries.count
-        }
-
-        func reservationCountForTesting() -> Int {
-            reservations.count
-        }
-
         func resetForTesting() async {
             let retainedEntries = Array(entries.values)
             entries.removeAll()

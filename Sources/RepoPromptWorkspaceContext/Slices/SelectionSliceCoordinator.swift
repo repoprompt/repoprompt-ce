@@ -130,37 +130,6 @@ package actor SelectionSliceCoordinator {
         )
     }
 
-    @discardableResult
-    func applySliceUpdates(
-        groupedByRootPath updatesByRootPath: [String: [SliceUpdate]],
-        scope: PartitionScope,
-        mode: SliceMutationMode
-    ) async throws -> [String: [String: PartitionStore.StoredSlices]] {
-        var result: [String: [String: PartitionStore.StoredSlices]] = [:]
-        for (rootPath, updates) in updatesByRootPath {
-            let standardizedRoot = (rootPath as NSString).standardizingPath
-            let partitionUpdates = Self.partitionUpdates(from: updates)
-            let post = try await store.apply(
-                forRoot: standardizedRoot,
-                scope: scope,
-                updates: partitionUpdates,
-                mode: mode
-            )
-            result[standardizedRoot] = post
-        }
-        return result
-    }
-
-    @discardableResult
-    func applySliceUpdates(
-        groupedByRootPath updatesByRootPath: [String: [String: SliceUpdate]],
-        scope: PartitionScope,
-        mode: SliceMutationMode
-    ) async throws -> [String: [String: PartitionStore.StoredSlices]] {
-        let flattened = updatesByRootPath.mapValues { Array($0.values) }
-        return try await applySliceUpdates(groupedByRootPath: flattened, scope: scope, mode: mode)
-    }
-
     // MARK: - Moves and clears
 
     @discardableResult
@@ -234,34 +203,6 @@ package actor SelectionSliceCoordinator {
         try await clearSlices(forRootPaths: roots.map(\.standardizedFullPath), scope: scope)
     }
 
-    @discardableResult
-    func removeSlices(
-        forPaths pathsByRootPath: [String: [String]],
-        scope: PartitionScope
-    ) async throws -> [String: [String: PartitionStore.StoredSlices]] {
-        var updatesByRoot: [String: [SliceUpdate]] = [:]
-        for (rootPath, relativePaths) in pathsByRootPath {
-            updatesByRoot[rootPath] = relativePaths.map {
-                SliceUpdate(relativePath: $0, ranges: [], fileModificationTime: nil, anchors: [])
-            }
-        }
-        return try await applySliceUpdates(groupedByRootPath: updatesByRoot, scope: scope, mode: .remove)
-    }
-
-    @discardableResult
-    func removeSlices(
-        forRootPaths rootPaths: [String],
-        scope: PartitionScope
-    ) async throws -> [String: [String: PartitionStore.StoredSlices]] {
-        var pathsByRoot: [String: [String]] = [:]
-        for rootPath in rootPaths {
-            let standardizedRoot = (rootPath as NSString).standardizingPath
-            let loaded = await loadSlices(forRootPath: standardizedRoot, scope: scope)
-            pathsByRoot[standardizedRoot] = Array(loaded.keys)
-        }
-        return try await removeSlices(forPaths: pathsByRoot, scope: scope)
-    }
-
     // MARK: - Projection
 
     package nonisolated static func buildFileIDProjection(
@@ -282,24 +223,6 @@ package actor SelectionSliceCoordinator {
             projection[file.id] = stored.ranges
         }
         return projection
-    }
-
-    private nonisolated static func partitionUpdates(
-        from updates: [SliceUpdate]
-    ) -> [String: PartitionStore.SliceUpdate] {
-        var result: [String: PartitionStore.SliceUpdate] = [:]
-        for update in updates {
-            var existing = result[update.relativePath] ?? PartitionStore.SliceUpdate(
-                ranges: [],
-                fileModificationTime: update.fileModificationTime,
-                anchors: update.anchors
-            )
-            existing.ranges.append(contentsOf: update.ranges)
-            existing.fileModificationTime = update.fileModificationTime ?? existing.fileModificationTime
-            existing.anchors = update.anchors ?? existing.anchors
-            result[update.relativePath] = existing
-        }
-        return result
     }
 
     private nonisolated static func fileRootPath(

@@ -19,6 +19,9 @@ extension AppDomainRuntimeComposition {
         let key = ObjectIdentifier(runtime)
         if let existing = independentRouteOwners[key]?[descriptor.windowID]?.owner,
            let generation = existing.descriptor?.generation, generation > descriptor.generation { return }
+        if let previous = independentRouteOwners[key]?[descriptor.windowID]?.owner, previous !== owner {
+            previous.runRouteBindings.withdrawStartupCatalog()
+        }
         independentRouteOwners[key, default: [:]][descriptor.windowID] = .init(owner: owner)
     }
 
@@ -26,6 +29,7 @@ extension AppDomainRuntimeComposition {
     func forgetRouteResources(_ owner: MCPHostRouteResources, in runtime: MCPDomainRuntime) {
         let key = ObjectIdentifier(runtime)
         guard independentRouteOwners[key]?[owner.identity.routeID]?.owner === owner else { return }
+        owner.runRouteBindings.withdrawStartupCatalog()
         independentRouteOwners[key]?.removeValue(forKey: owner.identity.routeID)
         if independentRouteOwners[key]?.isEmpty == true { independentRouteOwners.removeValue(forKey: key) }
     }

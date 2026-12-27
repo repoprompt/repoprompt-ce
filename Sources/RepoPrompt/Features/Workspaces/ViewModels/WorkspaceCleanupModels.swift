@@ -103,10 +103,6 @@ struct WorkspaceLeakCleanupRecord: Identifiable, Equatable {
     var id: UUID {
         workspace.id
     }
-
-    var isDeletable: Bool {
-        deletionBlockReason == nil
-    }
 }
 
 struct WorkspaceLeakCleanupPreview: Equatable {
@@ -114,10 +110,6 @@ struct WorkspaceLeakCleanupPreview: Equatable {
     let records: [WorkspaceLeakCleanupRecord]
 
     static let empty = WorkspaceLeakCleanupPreview(catalogRevision: 0, records: [])
-
-    var deletableRecords: [WorkspaceLeakCleanupRecord] {
-        records.filter(\.isDeletable)
-    }
 }
 
 struct WorkspaceBulkDeleteResult: Equatable {

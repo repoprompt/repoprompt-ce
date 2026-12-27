@@ -918,6 +918,119 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             XCTAssertTrue(activeAfterShutdown.isEmpty)
         }
 
+        func testDecodedModelCacheEnforcesEntryAndDecodedByteBoundsAndEvictsOnMutationAndStop() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+
+            let runtime = fixture.makeRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+
+            var models: [WorkspaceModel] = []
+            for index in 0 ..< 4 {
+                let model = WorkspaceModel(
+                    name: "Bounded Workspace \(index)",
+                    repoPaths: ["/Users/dev/bounded-\(index)"],
+                    isSavedWorkspace: true
+                )
+                let created = try await fixture.create(model, in: runtime)
+                XCTAssertEqual(created.disposition, .applied)
+                models.append(model)
+            }
+
+            let catalogStore = WorkspaceCatalogStore(store: runtime.workspaceStore)
+            defer { catalogStore.stop() }
+            await catalogStore.awaitLoaded()
+
+            let snapshot = await runtime.workspaceStore.snapshot()
+            let snapshotsByID = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map { ($0.document.workspaceID, $0) })
+            let preparation = WorkspaceFileDecodeCache.shared.documentPreparation
+
+            // 1. Entry bound evicts least-recently-used decoded models.
+            catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 2, maxDecodedBytes: 32 * 1024 * 1024)
+            let orderedRecords = try models.map { try XCTUnwrap(snapshotsByID[$0.id]) }
+            let prepared = try await preparation.decode(orderedRecords)
+            XCTAssertFalse(prepared.wasOnMainThread)
+            XCTAssertTrue(prepared.failedIDs.isEmpty)
+            XCTAssertEqual(prepared.decodedByteCosts.count, orderedRecords.count)
+            catalogStore.storeDecodedModels(prepared, for: orderedRecords)
+            var stats = catalogStore.decodedCacheStatsForTesting()
+            XCTAssertEqual(stats.entries, 2)
+            XCTAssertEqual(stats.orderCount, 2)
+            XCTAssertNil(catalogStore.cachedDecodedModel(
+                workspaceID: orderedRecords[0].document.workspaceID,
+                contentDigest: orderedRecords[0].document.contentDigest,
+                fileURL: orderedRecords[0].document.fileURL
+            ))
+            XCTAssertNotNil(catalogStore.cachedDecodedModel(
+                workspaceID: orderedRecords[3].document.workspaceID,
+                contentDigest: orderedRecords[3].document.contentDigest,
+                fileURL: orderedRecords[3].document.fileURL
+            ))
+
+            // 2. Decoded byte bound caps retained models independently of entry count.
+            let singleCost = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(
+                for: models[3],
+                inputByteCount: orderedRecords[3].document.documentBytes.count
+            )
+            catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 64, maxDecodedBytes: singleCost + singleCost / 2)
+            XCTAssertEqual(prepared.decodedByteCosts[models[3].id], singleCost)
+            catalogStore.storeDecodedModels(prepared, for: [orderedRecords[2], orderedRecords[3]])
+            stats = catalogStore.decodedCacheStatsForTesting()
+            XCTAssertEqual(stats.entries, 1)
+            XCTAssertLessThanOrEqual(stats.decodedBytes, singleCost + singleCost / 2)
+
+            // 3. Authoritative mutation that changes content immediately evicts the superseded model.
+            let mutatedID = orderedRecords[3].document.workspaceID
+            let renamed = await catalogStore.rename(workspaceID: mutatedID, newName: "Bounded Workspace 3 Renamed")
+            XCTAssertEqual(renamed.disposition, .applied)
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 0)
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().decodedBytes, 0)
+
+            // 4. A content-preserving save (revisions advance, digest and fileURL unchanged)
+            // must keep the cached decoded model instead of forcing a needless re-decode.
+            var dirtyModel = models[3]
+            dirtyModel.name = "Bounded Workspace 3 Working"
+            let dirtyBytes = try JSONEncoder().encode(dirtyModel)
+            let dirtyURL = try XCTUnwrap(catalogStore.entry(id: mutatedID)?.fileURL)
+            let dirtyDoc = try DomainWorkspaceDocument.decode(documentBytes: dirtyBytes, fileURL: dirtyURL)
+            let workingOutcome = await runtime.workspaceStore.execute(.init(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .replaceWorkingDocument(dirtyDoc)
+            ))
+            XCTAssertEqual(workingOutcome.disposition, .applied)
+            let workingSnapshot = try XCTUnwrap(workingOutcome.workspace)
+            try await waitUntil { catalogStore.entry(id: mutatedID)?.revisions == workingSnapshot.revisions }
+
+            catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 64, maxDecodedBytes: 32 * 1024 * 1024)
+            let working = try await preparation.decode([workingSnapshot])
+            catalogStore.storeDecodedModels(working, for: [workingSnapshot])
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 1)
+
+            let saveOutcome = await runtime.workspaceStore.execute(.init(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .saveWorkspaceDocument(workspaceID: mutatedID)
+            ))
+            XCTAssertEqual(saveOutcome.disposition, .applied)
+            let savedSnapshot = try XCTUnwrap(saveOutcome.workspace)
+            XCTAssertEqual(savedSnapshot.document.contentDigest, workingSnapshot.document.contentDigest)
+            XCTAssertNotEqual(savedSnapshot.revisions, workingSnapshot.revisions)
+            try await waitUntil { catalogStore.entry(id: mutatedID)?.revisions == savedSnapshot.revisions }
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 1)
+            XCTAssertNotNil(catalogStore.cachedDecodedModel(
+                workspaceID: mutatedID,
+                contentDigest: savedSnapshot.document.contentDigest,
+                fileURL: savedSnapshot.document.fileURL
+            ))
+
+            // 5. Stopping the catalog store clears any retained decoded models.
+            catalogStore.stop()
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 0)
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().decodedBytes, 0)
+        }
+
         func testSharedStoreCodeMapSettingsRespectProcessWideRevisionAcrossWindows() async throws {
             let tempDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("SharedCodeMapRevisionTests-\(UUID().uuidString)", isDirectory: true)

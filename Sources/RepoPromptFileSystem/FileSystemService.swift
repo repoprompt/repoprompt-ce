@@ -86,14 +86,6 @@ package final class FileSystemServiceFSEventRecoveryGate: @unchecked Sendable {
         lock.unlock()
     }
 
-    package func takeHandler() -> (@Sendable () -> Void)? {
-        lock.lock()
-        let handler = handler
-        self.handler = nil
-        lock.unlock()
-        return handler
-    }
-
     package func acquirePublicationPermit() -> FileSystemServiceFSEventRecoveryPublicationPermit? {
         lock.lock()
         guard !required else {
@@ -176,11 +168,6 @@ package final class FileSystemServiceFSEventRecoverySignal: @unchecked Sendable 
 
     package func clear() {
         gate.clearHandler()
-    }
-
-    package func signalOnce() {
-        let handler = gate.takeHandler()
-        handler?()
     }
 }
 
@@ -771,12 +758,6 @@ package actor FileSystemService {
             mutationIOWillExecuteHandler = handler
         }
 
-        package func setMutationWaiterWillRegisterHandlerForTesting(
-            _ handler: (@Sendable (FileSystemUncancellableMutation) async -> Void)?
-        ) {
-            mutationWaiterWillRegisterHandler = handler
-        }
-
         package func setCreateFileDataPreparationForTesting(
             _ preparation: (@Sendable (String) async throws -> Data)?
         ) {
@@ -803,38 +784,12 @@ package actor FileSystemService {
             moveItemToTrashIOForTesting = operation
         }
 
-        package func setWorkspaceRootNamespaceEnumerationWillFinishHandlerForTesting(
-            _ handler: (@Sendable () async -> Void)?
-        ) {
-            workspaceRootNamespaceEnumerationWillFinishHandler = handler
-        }
-
-        package func setPendingIgnoreRulesRebuildCountForTesting(_ count: Int) {
-            pendingIgnoreRulesRebuildCount = count
-        }
-
         package func pendingMutationWaiterCountForTesting() -> Int {
             mutationWaiters.count
         }
 
-        package func pendingInFlightMutationCountForTesting() -> Int {
-            inFlightMutations.count
-        }
-
-        package func pendingMutationDrainWaiterCountForTesting() -> Int {
-            mutationDrainWaiters.count
-        }
-
         package func mutationMonitorCompletionCountForTesting() -> Int {
             completedMutationMonitorCountForTesting
-        }
-
-        package func pendingMutationCompletionCountForTesting() -> Int {
-            mutationCompletionMailbox.count
-        }
-
-        package func pendingDeferredEditPublicationCountForTesting() -> Int {
-            deferredEditPublicationsByMutationID.count
         }
 
         /// Test-only initializer that allows injecting initial state

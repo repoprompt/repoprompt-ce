@@ -610,17 +610,6 @@ extension FileSystemService {
         return deltas
     }
 
-    /// Recursively enumerates everything in a newly discovered folder, creating .fileAdded / .folderAdded deltas.
-    package func scanSubtreeForNewFolder(_ folderRelPath: String) async throws -> [FileSystemDelta] {
-        let absFolder = fullPath(forRelativePath: folderRelPath)
-        let subtreeItems = try await gatherPathsUsingEnumerator(
-            rootURL: URL(fileURLWithPath: absFolder),
-            skipSymlinks: skipSymlinks,
-            baseRelativePath: folderRelPath
-        )
-        return applyGatheredSubtreeItems(subtreeItems, under: folderRelPath)
-    }
-
     private func applyGatheredSubtreeItems(
         _ subtreeItems: [String: Bool],
         under folderRelPath: String,
@@ -808,56 +797,6 @@ extension FileSystemService {
 
             continuation.onTermination = { _ in
                 loadingTask.cancel()
-            }
-        }
-    }
-
-    /// Load the entire tree (recursively) as an AsyncThrowingStream of items, respecting skipSymlinks & ignore rules.
-    package func loadContents(of folder: URL) -> AsyncThrowingStream<(any FileSystemItem, [String]), Error> {
-        AsyncThrowingStream { continuation in
-            let streamingTask = Task {
-                do {
-                    let rootFullPath = folder.standardizedFileURL.path
-                    let stream = loadContentsInChunks(of: folder, chunkSize: 200)
-                    for try await event in stream {
-                        switch event {
-                        case let .preparedItems(chunk):
-                            for folderDTO in chunk.folders {
-                                let components = folderDTO.relativePath.split(separator: "/").map(String.init)
-                                let folderItem = Folder(
-                                    name: components.last ?? folderDTO.relativePath,
-                                    path: Self.joinRootAndRelative(root: rootFullPath, relative: folderDTO.relativePath),
-                                    modificationDate: .distantPast
-                                )
-                                continuation.yield((folderItem, components))
-                            }
-                            for fileDTO in chunk.files {
-                                let components = fileDTO.relativePath.split(separator: "/").map(String.init)
-                                let fileItem = File(
-                                    name: components.last ?? fileDTO.relativePath,
-                                    path: Self.joinRootAndRelative(root: rootFullPath, relative: fileDTO.relativePath),
-                                    modificationDate: .distantPast
-                                )
-                                continuation.yield((fileItem, components))
-                            }
-                        case let .items(legacy):
-                            for item in legacy {
-                                continuation.yield(item)
-                            }
-                        case .totalFileCount:
-                            continue
-                        }
-                    }
-                    continuation.finish()
-                } catch is CancellationError {
-                    continuation.finish(throwing: CancellationError())
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-
-            continuation.onTermination = { _ in
-                streamingTask.cancel()
             }
         }
     }
@@ -1511,12 +1450,5 @@ extension FileSystemService {
             return base
         }
         return base + "/" + child
-    }
-
-    package func getCoreCount() -> Int {
-        var count: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        sysctlbyname("hw.ncpu", &count, &size, nil, 0)
-        return Int(count)
     }
 }

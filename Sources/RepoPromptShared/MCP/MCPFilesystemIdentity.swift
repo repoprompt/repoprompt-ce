@@ -98,15 +98,6 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         }
     }
 
-    public var networkConfigFileName: String {
-        switch buildFlavor {
-        case .debug:
-            "mcp-config_debug.json"
-        case .release:
-            "mcp-config.json"
-        }
-    }
-
     public var routingStateFileName: String {
         switch buildFlavor {
         case .debug:
@@ -184,11 +175,6 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
     public func killSignalsDirectoryURL(fileManager: FileManager = .default) -> URL {
         applicationSupportRootURL(fileManager: fileManager)
             .appendingPathComponent(killSignalsDirectoryName, isDirectory: true)
-    }
-
-    public func networkConfigURL(fileManager: FileManager = .default) -> URL {
-        configDirectoryURL(fileManager: fileManager)
-            .appendingPathComponent(networkConfigFileName, isDirectory: false)
     }
 
     public func routingStateURL(fileManager: FileManager = .default) -> URL {

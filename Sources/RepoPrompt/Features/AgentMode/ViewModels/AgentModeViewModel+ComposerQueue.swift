@@ -126,8 +126,11 @@ extension AgentModeViewModel {
             return .refused(message: message)
         }
 
+        let mentions = AgentModelMentions(draft: trimmedText, files: taggedFiles) {
+            modelMentionCandidates(selectedAgent: session.selectedAgent)
+        }
         let composedBaseText = composeOrdinaryUserTurnText(
-            trimmedText,
+            trimmedText, mentions: mentions,
             computerUseArmed: false,
             includesInterview: false,
             workflow: activeWorkflow,
@@ -136,7 +139,8 @@ extension AgentModeViewModel {
         let workflowGeneration = session.userWorkflowSelectionMutationGeneration
 
         if draftRuntime.enqueueComposerTurn(
-            tabID: tabID, session: session, providerText: composedBaseText, rawDraft: rawDraft, trimmedText: trimmedText,
+            tabID: tabID, session: session, providerText: composedBaseText,
+            rawDraft: rawDraft, trimmedText: trimmedText,
             files: files, taggedFiles: taggedFiles, workflow: activeWorkflow, workflowGeneration: workflowGeneration
         ), currentTabID == tabID {
             selectedWorkflow = nil

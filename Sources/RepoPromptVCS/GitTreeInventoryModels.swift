@@ -161,47 +161,6 @@ package enum GitTreeEntryKind: String, Equatable, Hashable {
     case commit
 }
 
-package struct GitTreeInventoryEntry: Equatable {
-    package let mode: String
-    package let kind: GitTreeEntryKind
-    package let objectID: GitObjectID
-    package let repositoryRelativePath: String
-
-    package init(
-        mode: String,
-        kind: GitTreeEntryKind,
-        objectID: GitObjectID,
-        repositoryRelativePath: String
-    ) {
-        self.mode = mode
-        self.kind = kind
-        self.objectID = objectID
-        self.repositoryRelativePath = repositoryRelativePath
-    }
-}
-
-package struct GitTreeInventorySnapshot: Equatable {
-    package let treeOID: GitObjectID
-    package let rootPrefix: GitRepositoryRelativeRootPrefix
-    package let prefixEntry: GitTreeInventoryEntry?
-    package let entries: [GitTreeInventoryEntry]
-    package let outputByteCount: Int
-
-    package init(
-        treeOID: GitObjectID,
-        rootPrefix: GitRepositoryRelativeRootPrefix,
-        prefixEntry: GitTreeInventoryEntry? = nil,
-        entries: [GitTreeInventoryEntry],
-        outputByteCount: Int
-    ) {
-        self.treeOID = treeOID
-        self.rootPrefix = rootPrefix
-        self.prefixEntry = prefixEntry
-        self.entries = entries
-        self.outputByteCount = outputByteCount
-    }
-}
-
 package enum GitTreeDeltaStatus: Equatable {
     case added
     case deleted
@@ -285,72 +244,6 @@ package struct GitIndexManifest: Equatable {
 }
 
 package enum GitTreeInventoryParser {
-    package static func parseTreeInventory(
-        _ data: Data,
-        treeOID: GitObjectID,
-        rootPrefix: GitRepositoryRelativeRootPrefix,
-        limits: GitWorktreeInitializationLimits
-    ) throws -> GitTreeInventorySnapshot {
-        try validateOutputSize(data, limits: limits)
-        try validateNULTermination(data)
-        var cursor = GitNULRecordCursor(data)
-        var entries: [GitTreeInventoryEntry] = []
-        var prefixEntry: GitTreeInventoryEntry?
-        var paths: [String: GitTreeInventoryEntry] = [:]
-        var count = 0
-        while let record = cursor.next() {
-            count += 1
-            try validateRecordCount(count, limits: limits)
-            guard let tab = record.firstIndex(of: UInt8(ascii: "\t")) else {
-                throw GitWorktreeInitializationError.malformedOutput("ls-tree record has no path separator")
-            }
-            let header = try strictString(record[..<tab], context: "ls-tree header")
-            let path = try validatedPath(
-                record[record.index(after: tab)...],
-                rootPrefix: rootPrefix,
-                limits: limits
-            )
-            let fields = header.split(separator: " ", omittingEmptySubsequences: true)
-            guard fields.count == 3,
-                  validMode(String(fields[0])),
-                  let kind = GitTreeEntryKind(rawValue: String(fields[1]))
-            else {
-                throw GitWorktreeInitializationError.malformedOutput("invalid ls-tree metadata")
-            }
-            let entry = try GitTreeInventoryEntry(
-                mode: String(fields[0]),
-                kind: kind,
-                objectID: GitObjectID(
-                    objectFormat: treeOID.objectFormat,
-                    lowercaseHex: String(fields[2])
-                ),
-                repositoryRelativePath: path
-            )
-            if path == rootPrefix.value, kind == .tree, !rootPrefix.value.isEmpty {
-                if let prefixEntry, prefixEntry != entry {
-                    throw GitWorktreeInitializationError.malformedOutput("incompatible duplicate prefix tree")
-                }
-                prefixEntry = entry
-                continue
-            }
-            if let existing = paths[path] {
-                guard existing == entry else {
-                    throw GitWorktreeInitializationError.malformedOutput("incompatible duplicate tree path")
-                }
-                continue
-            }
-            paths[path] = entry
-            entries.append(entry)
-        }
-        return GitTreeInventorySnapshot(
-            treeOID: treeOID,
-            rootPrefix: rootPrefix,
-            prefixEntry: prefixEntry,
-            entries: entries,
-            outputByteCount: data.count
-        )
-    }
-
     package static func parseTreeDelta(
         _ data: Data,
         objectFormat: GitObjectFormat,
@@ -465,41 +358,6 @@ package enum GitTreeInventoryParser {
             outputByteCount: data.count,
             sparseCheckoutEnabled: sparseCheckoutEnabled
         )
-    }
-
-    package static func validateStatusSnapshot(
-        _ data: Data,
-        rootPrefix: GitRepositoryRelativeRootPrefix,
-        limits: GitWorktreeInitializationLimits
-    ) throws -> GitStatusPorcelainV2Snapshot {
-        try validateOutputSize(data, limits: limits)
-        try validateNULTermination(data)
-        guard let output = String(data: data, encoding: .utf8) else {
-            throw GitWorktreeInitializationError.malformedOutput("status output is not UTF-8")
-        }
-        let snapshot: GitStatusPorcelainV2Snapshot
-        do {
-            snapshot = try GitStatusPorcelainV2Parser.parse(output)
-        } catch {
-            throw GitWorktreeInitializationError.malformedOutput("invalid porcelain-v2 status")
-        }
-        try validateRecordCount(snapshot.pathRecords.count, limits: limits)
-        for record in snapshot.pathRecords {
-            let validatedRecordPath: String = if record.kind == .untracked || record.kind == .ignored,
-                                                 record.path.hasSuffix("/"),
-                                                 !record.path.dropLast().isEmpty,
-                                                 !record.path.dropLast().hasSuffix("/")
-            {
-                String(record.path.dropLast())
-            } else {
-                record.path
-            }
-            try validatePathString(validatedRecordPath, rootPrefix: rootPrefix, limits: limits)
-            if case let .renamedOrCopied(originalPath, _) = record.kind {
-                try validatePathString(originalPath, rootPrefix: rootPrefix, limits: limits)
-            }
-        }
-        return snapshot
     }
 
     private static func validatedPath(

@@ -493,10 +493,6 @@ extension ACPAgentSessionController {
             debugShouldSuspendNextConfigurationMutationPostcheck = true
         }
 
-        package func debugIsConfigurationMutationPostcheckSuspended() -> Bool {
-            debugConfigurationMutationPostcheckIsSuspended
-        }
-
         package func debugResumeConfigurationMutationPostcheck() {
             debugShouldSuspendNextConfigurationMutationPostcheck = false
             debugConfigurationMutationPostcheckIsSuspended = false

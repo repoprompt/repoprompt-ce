@@ -673,23 +673,6 @@ package extension AgentSession {
         return items.count
     }
 
-    var effectiveDefaultPresentedItemCount: Int {
-        if let transcriptProjectionCounts {
-            return transcriptProjectionCounts.defaultPresentedRowCount
-        }
-        if let transcript {
-            return AgentTranscriptProjectionBuilder.projectionCounts(for: transcript).defaultPresentedRowCount
-        }
-        if let itemCount {
-            return itemCount
-        }
-        return items.count
-    }
-
-    func visibleItemCount(showCompressedHistory: Bool) -> Int {
-        showCompressedHistory ? effectiveCanonicalItemCount : effectiveDefaultPresentedItemCount
-    }
-
     var resolvedProviderCleanupHandle: ProviderConversationCleanupHandle? {
         guard !subscriptionAccountBinding.blocksProviderOperations else { return nil }
         return ProviderConversationCleanupHandle.resolved(
@@ -699,10 +682,6 @@ package extension AgentSession {
             codexConversationID: codexConversationID,
             codexRolloutPath: codexRolloutPath
         )
-    }
-
-    var hasItems: Bool {
-        effectiveItemCount > 0
     }
 
     /// Returns true if this session is a lightweight stub (items unloaded)

@@ -88,10 +88,6 @@ struct AgentWorkspaceRootsSectionView: View {
         fontPreset.scaledClamped(8, max: 12)
     }
 
-    private var headerVerticalSpacing: CGFloat {
-        fontPreset.scaledClamped(6, max: 8)
-    }
-
     private var headerButtonSpacing: CGFloat {
         fontPreset.scaledClamped(8, max: 11)
     }

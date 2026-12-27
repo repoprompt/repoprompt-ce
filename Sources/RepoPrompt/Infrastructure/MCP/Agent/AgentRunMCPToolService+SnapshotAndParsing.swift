@@ -595,14 +595,6 @@ extension AgentRunMCPToolService {
         return Self.agentRunExpiredSnapshot(sessionID: sessionID)
     }
 
-    func resolveSessionID(reference: String?, workspace: WorkspaceModel, agentModeVM: AgentModeViewModel) async throws -> UUID? {
-        guard let reference else { return nil }
-        guard let sessionID = try await agentModeVM.mcpResolveSessionID(reference: reference, workspace: workspace) else {
-            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
-        }
-        return sessionID
-    }
-
     func resolveMessage(_ value: Value?, name: String) throws -> String {
         let message = normalizedString(value) ?? ""
         guard !message.isEmpty else {

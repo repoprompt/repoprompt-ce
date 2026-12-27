@@ -111,11 +111,6 @@ package extension ToolOutputFormatter {
         return block
     }
 
-    private static func renderMatchSnippet(for group: ToolResultDTOs.SearchResultDTO.ContentMatchGroup, adjacency: Int = 2) -> String {
-        let inner = matchSnippetLines(for: group, adjacency: adjacency)
-        return (["```text"] + inner + ["```"]).joined(separator: "\n")
-    }
-
     private static func renderSnippetLine(number: Int, text: String, marker: String, occurrences: Int = 1) -> String {
         let locale = Locale(identifier: "en_US_POSIX")
         let paddedNumber = String(format: "%5d", locale: locale, number)
@@ -1006,33 +1001,9 @@ package extension ToolOutputFormatter {
 
     // MARK: - Helpers (root grouping)
 
-    private static func groupPathsByRoot(_ paths: [String]) -> [(root: String, paths: [String])] {
-        var buckets: [String: [String]] = [:]
-        for p in paths {
-            let parts = p.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-            let root = parts.first.map(String.init) ?? "(unknown)"
-            let rest = parts.count > 1 ? String(parts[1]) : ""
-            buckets[root, default: []].append(rest.isEmpty ? p : rest)
-        }
-        return buckets.keys.sorted().map { ($0, buckets[$0] ?? []) }
-    }
-
     static func rootName(for path: String) -> String {
         let parts = path.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         return parts.first.map(String.init) ?? "(unknown)"
-    }
-
-    private static func groupFilesByRoot(_ entries: [(String, Int)]) -> [(root: String, items: [(String, Int)])] {
-        var buckets: [String: [(String, Int)]] = [:]
-        for (p, t) in entries {
-            let root = rootName(for: p)
-            buckets[root, default: []].append((p, t))
-        }
-        // Sort inner items by path
-        for (k, v) in buckets {
-            buckets[k] = v.sorted { $0.0 < $1.0 }
-        }
-        return buckets.keys.sorted().map { ($0, buckets[$0] ?? []) }
     }
 
     private static func groupInfosByRoot(_ infos: [ToolResultDTOs.SelectedFileInfo]) -> [(root: String, items: [ToolResultDTOs.SelectedFileInfo])] {
@@ -1092,19 +1063,6 @@ package extension ToolOutputFormatter {
         }
     }
 
-    private static func selectionTag(for info: ToolResultDTOs.SelectedFileInfo) -> String {
-        switch info.renderMode {
-        case "full":
-            "[FULL]"
-        case "slice":
-            "[SLICE]"
-        case "codemap":
-            info.isAuto ? "[CODEMAP auto]" : "[CODEMAP]"
-        default:
-            "[\(info.renderMode.uppercased())]"
-        }
-    }
-
     /// Returns a concise origin suffix for codemap files, empty for non-codemaps
     private static func codemapOriginSuffix(for info: ToolResultDTOs.SelectedFileInfo) -> String {
         guard info.renderMode == "codemap" else { return "" }
@@ -1141,12 +1099,6 @@ package extension ToolOutputFormatter {
         case detailed
         /// Path + line ranges only, minimal codemap labels (for workspace_context, embedded summaries)
         case compact
-    }
-
-    private static func selectionRangeSuffix(for info: ToolResultDTOs.SelectedFileInfo, rangeLookup: [String: [ToolResultDTOs.LineRangeDTO]]) -> String {
-        let ranges = info.ranges ?? rangeLookup[info.path]
-        guard let ranges, !ranges.isEmpty else { return "" }
-        return " (ranges: \(formatRanges(ranges)))"
     }
 
     /// Formats a simple list of FileSliceDTO entries (for fallback scenarios when only slices exist)

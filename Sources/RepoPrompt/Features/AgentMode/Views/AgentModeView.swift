@@ -669,9 +669,7 @@ struct AgentModeChatDetailView: View {
     static let stagedSmoothSendStabilizationDelay: TimeInterval = 0.12
     static let pinnedBottomProtectionDuration: TimeInterval = 0.35
     static let pinnedBottomProtectionNearBottomThreshold: CGFloat = 24
-    static let bottomBoundDetachedRearmInteractionMaxAge: TimeInterval = 0.8
     static let bottomBoundDetachedRearmMeaningfulProgressThreshold: CGFloat = 12
-    static let bottomBoundDetachedRearmInvalidationThreshold: CGFloat = 8
     static let actualBottomRepinDistanceThreshold: CGFloat = 1
     static let stagedSmoothSendMinimumAnimationDistance: CGFloat = 64
     static let pinnedTranscriptChangeUpwardIntentLeadWindow: TimeInterval = 0.35
@@ -679,8 +677,6 @@ struct AgentModeChatDetailView: View {
     static let pinnedIdleTransitionManualDetachDistanceThreshold: CGFloat = 6
     static let manualDetachOverrideDuration: TimeInterval = 0.75
     static let userScrollIntentFreshnessDuration: TimeInterval = 0.4
-    static let manualScrollEffectDistanceThreshold: CGFloat = 24
-    static let manualScrollVisibleMinYEffectThreshold: CGFloat = 12
     static let manualScrollProgressDistanceThreshold: CGFloat = 8
     static let manualScrollProgressVisibleMinYThreshold: CGFloat = 6
     static let scrollToBottomSuccessDistanceThreshold: CGFloat = scrollButtonVisibilityThreshold

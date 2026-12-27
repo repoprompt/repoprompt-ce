@@ -200,50 +200,10 @@ import SwiftUI
                 unbindSessionToken(sessionToken, forConnectionID: connectionID)
             }
 
-            func debugConnectionIDForSessionTokenForTesting(_ sessionToken: String) -> UUID? {
-                connectionIDBySessionToken[sessionToken]
-            }
-
-            func debugSetAfterDirectAdmissionPendingPublishedForTesting(
-                _ handler: (@Sendable (UUID) async -> Void)?
-            ) {
-                debugAfterDirectAdmissionPendingPublishedForTesting = handler
-            }
-
-            func debugSetAfterBootstrapPolicyReadinessForTesting(
-                _ handler: (@Sendable (String) async -> Void)?
-            ) {
-                debugAfterBootstrapPolicyReadinessForTesting = handler
-            }
-
-            func debugSetAfterConnectionCallLimiterResolutionForTesting(
-                _ handler: (@Sendable (UUID) async -> Void)?
-            ) {
-                debugAfterConnectionCallLimiterResolutionForTesting = handler
-            }
-
             func debugSetAfterConnectionCallPermitAcquiredForTesting(
                 _ handler: (@Sendable (UUID) async -> Void)?
             ) {
                 debugAfterConnectionCallPermitAcquiredForTesting = handler
-            }
-
-            func debugSetAfterConnectionCallLimiterRejectionForTesting(
-                _ handler: (@Sendable (UUID) async -> Void)?
-            ) {
-                debugAfterConnectionCallLimiterRejectionForTesting = handler
-            }
-
-            func debugSetBeforeAdmissionEvictionCloseForTesting(
-                _ handler: (@Sendable (UUID) async -> Void)?
-            ) {
-                debugBeforeAdmissionEvictionCloseForTesting = handler
-            }
-
-            func debugSetDuringAdmissionEvictionCloseForTesting(
-                _ handler: (@Sendable (UUID) async -> Void)?
-            ) {
-                debugDuringAdmissionEvictionCloseForTesting = handler
             }
 
             func debugSetAfterAdmissionEvictionRemovalCommittedForTesting(
@@ -252,195 +212,8 @@ import SwiftUI
                 debugAfterAdmissionEvictionRemovalCommittedForTesting = handler
             }
 
-            func debugSetBootstrapPredecessorStopGraceSleepForTesting(
-                _ sleep: (@Sendable (Duration) async throws -> Void)?
-            ) {
-                debugBootstrapPredecessorStopGraceSleepForTesting = sleep
-            }
-
             func debugEvictLeastValuableForTesting(clientID: String) async -> Bool {
                 await evictLeastValuable(for: clientID) == .evicted
-            }
-
-            func debugEvictLeastValuableGlobalForAdmissionForTesting(
-                preserveOnePerClient: Bool
-            ) async -> Bool {
-                await evictLeastValuableGlobalForAdmission(
-                    preserveOnePerClient: preserveOnePerClient
-                ) == .evicted
-            }
-
-            func debugConfigureGlobalAdmissionForTesting(
-                maxGlobalConnections: Int?,
-                preserveOnePerClient: Bool?
-            ) {
-                debugMaxGlobalConnectionsForTesting = maxGlobalConnections
-                debugPreserveOnePerClientForTesting = preserveOnePerClient
-            }
-
-            func debugConfigurePerClientAdmissionForTesting(maxConnectionsPerClient: Int?) {
-                debugMaxConnectionsPerClientForTesting = maxConnectionsPerClient
-            }
-
-            func debugConfigurePressureEvictionForTesting(idleSeconds: Int?) {
-                debugPressureEvictIdleSecondsForTesting = idleSeconds
-            }
-
-            func debugPressureEvictIdleConnectionsForTesting() async {
-                await pressureEvictIdleConnectionsIfNeeded()
-            }
-
-            func debugBootstrapAdmissionHasCapacityForTesting() async -> Bool {
-                await ensureGlobalCapacityForBootstrapAdmission(
-                    sourceListener: nil,
-                    lifecycleGeneration: nil,
-                    prospectiveReplacementCredit: nil
-                ) == .available
-            }
-
-            func debugBootstrapAdmissionHasCapacityForTesting(sessionToken: String) async -> Bool {
-                await debugAfterBootstrapPolicyReadinessForTesting?(sessionToken)
-                if !isRunningState {
-                    lifecycleGeneration &+= 1
-                    isRunningState = true
-                }
-                let connectionID = UUID()
-                guard claimBootstrapAdmission(
-                    sessionToken: sessionToken,
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration
-                ) else { return false }
-                let replacementCredit = bootstrapAdmissionClaimsBySessionToken[sessionToken]?.replacementCredit
-                let result = await ensureGlobalCapacityForBootstrapAdmission(
-                    sourceListener: nil,
-                    lifecycleGeneration: nil,
-                    prospectiveReplacementCredit: replacementCredit
-                ) == .available
-                releaseBootstrapAdmissionClaim(
-                    sessionToken: sessionToken,
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration
-                )
-                return result
-            }
-
-            func debugEffectiveRegisteredConnectionCountForTesting() -> Int {
-                effectiveRegisteredConnectionCount
-            }
-
-            func debugEffectiveGlobalAdmissionLoadForTesting() -> Int {
-                effectiveGlobalAdmissionLoad()
-            }
-
-            func debugGlobalAdmissionLoadComponentsForTesting() -> (
-                registeredConnections: Int,
-                reservations: Int,
-                replacementCredits: Int,
-                effectiveLoad: Int
-            ) {
-                let snapshot = globalAdmissionLoadSnapshot()
-                return (
-                    registeredConnections: snapshot.registeredConnectionCount,
-                    reservations: snapshot.reservationCount,
-                    replacementCredits: snapshot.replacementCreditCount,
-                    effectiveLoad: snapshot.effectiveLoad
-                )
-            }
-
-            func debugClaimBootstrapAdmissionForTesting(
-                connectionID: UUID,
-                sessionToken: String
-            ) -> Bool {
-                if !isRunningState {
-                    lifecycleGeneration &+= 1
-                    isRunningState = true
-                }
-                return claimBootstrapAdmission(
-                    sessionToken: sessionToken,
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration
-                )
-            }
-
-            func debugProtectedBootstrapPredecessorConnectionIDsForTesting() -> Set<UUID> {
-                creditedBootstrapPredecessorConnectionIDs()
-            }
-
-            func debugReserveBootstrapSlotForTesting(
-                connectionID: UUID,
-                sessionToken: String
-            ) -> Bool {
-                if !isRunningState {
-                    lifecycleGeneration &+= 1
-                    isRunningState = true
-                }
-                guard claimBootstrapAdmission(
-                    sessionToken: sessionToken,
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration
-                ) else { return false }
-                guard reserveBootstrapSlot(
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration,
-                    sessionToken: sessionToken
-                ) else {
-                    releaseBootstrapAdmissionClaim(
-                        sessionToken: sessionToken,
-                        connectionID: connectionID,
-                        lifecycleGeneration: lifecycleGeneration
-                    )
-                    return false
-                }
-                return true
-            }
-
-            func debugReleaseBootstrapAdmissionClaimForTesting(
-                connectionID: UUID,
-                sessionToken: String
-            ) {
-                releaseBootstrapAdmissionClaim(
-                    sessionToken: sessionToken,
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration
-                )
-            }
-
-            func debugRollbackBootstrapReservationForTesting(connectionID: UUID) async {
-                await rollbackBootstrapReservation(
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration,
-                    reason: "DEBUG test rollback"
-                )
-            }
-
-            func debugCommitBootstrapReservationAccountingForTesting(connectionID: UUID) async -> Bool {
-                guard let reservation = bootstrapReservations[connectionID],
-                      Date().timeIntervalSince(reservation.createdAt) < bootstrapReservationTTL
-                else {
-                    await abandonPendingBootstrapCommit(
-                        connectionID: connectionID,
-                        lifecycleGeneration: lifecycleGeneration,
-                        reason: "DEBUG expired commit"
-                    )
-                    return false
-                }
-                return takeBootstrapReservation(
-                    connectionID: connectionID,
-                    lifecycleGeneration: lifecycleGeneration
-                ) != nil
-            }
-
-            func debugAgeBootstrapReservationPastExpiryForTesting(connectionID: UUID) {
-                guard var reservation = bootstrapReservations[connectionID] else { return }
-                reservation.createdAt = Date(
-                    timeIntervalSinceNow: -(bootstrapReservationTTL + 1)
-                )
-                bootstrapReservations[connectionID] = reservation
-            }
-
-            func debugExpireBootstrapReservationForTesting(connectionID: UUID) {
-                debugAgeBootstrapReservationPastExpiryForTesting(connectionID: connectionID)
-                cleanupExpiredBootstrapReservations()
             }
 
             func debugRegisterConnectionForSocketFixture(
@@ -466,24 +239,6 @@ import SwiftUI
                 if callLimiters[connectionID] == nil {
                     callLimiters[connectionID] = MCPConnectionCallLimiters()
                 }
-            }
-
-            func debugConnectionIDForSessionToken(_ sessionToken: String) -> UUID? {
-                existingConnectionID(forSessionToken: sessionToken)
-            }
-
-            func debugBootstrapProcessIdentityForTesting(
-                connectionID: UUID
-            ) -> BootstrapClientProcessIdentity? {
-                guard let claimedPID = bootstrapClaimedPIDByConnectionID[connectionID] else { return nil }
-                return BootstrapClientProcessIdentity(
-                    claimedPID: claimedPID,
-                    observedKernelPID: bootstrapObservedPeerPIDByConnectionID[connectionID]
-                )
-            }
-
-            func debugSetTerminalRecordDirectoryURLForTesting(_ directoryURL: URL?) {
-                debugTerminalRecordDirectoryURLForTesting = directoryURL
             }
 
             func debugSetToolExecutionWatchdogEnvironment(_ environment: MCPToolExecutionWatchdogEnvironment) {
@@ -552,21 +307,10 @@ import SwiftUI
                 debugBeforeToolResultFormattingForTesting = handler
             }
 
-            /// Existing outer-handler ownership outlives wrapper cleanup and observer suspension.
-            nonisolated func debugHasPendingToolCardObservations(windowID: Int, runID: UUID) -> Bool {
-                toolCardOwnershipLedger.snapshots().contains { $0.key.windowID == windowID && $0.key.runID == runID && !$0.invocationIDs.isEmpty }
-            }
-
             func debugSetBeforeToolCompletionObserversForTesting(
                 _ handler: (@Sendable (UUID, String) async -> Void)?
             ) {
                 debugBeforeToolCompletionObserversForTesting = handler
-            }
-
-            func debugSetBeforePromptExportPublicationClaimForTesting(
-                _ handler: (@Sendable (UUID, String) async -> Void)?
-            ) {
-                debugBeforePromptExportPublicationClaimForTesting = handler
             }
 
             func debugIsExecutionWatchdogTerminal(connectionID: UUID) -> Bool {
@@ -577,15 +321,6 @@ import SwiftUI
                 await callLimiters[connectionID]?.executionWatchdogDiagnostics().admittedCallCount ?? 0
             }
 
-            func debugCodeStructureSettlementSnapshot(
-                windowID: Int
-            ) -> MCPCodeStructureSettlementRegistry.Snapshot {
-                codeStructureSettlementRegistry.snapshot(windowID: windowID)
-            }
-
-            func debugAwaitCodeStructureSettlementDrain(windowID: Int) async {
-                await codeStructureSettlementRegistry.awaitDrained(windowID: windowID)
-            }
         #endif
 
         struct DebugActiveToolScopeSnapshot: Equatable {
@@ -742,14 +477,6 @@ import SwiftUI
             )
         }
 
-        /// Compatibility helper for tests whose linked endpoints are all outbound observers.
-        func debugSetActiveSessionLinkEndpointsForTesting(
-            _ endpoints: Set<DomainAgentSessionLinkEndpointIdentity>?
-        ) {
-            debugAnyActiveSessionLinkEndpointsForTesting = endpoints
-            debugOutboundSessionLinkEndpointsForTesting = endpoints
-        }
-
         /// Models catalog reachability independently from outbound observer authority.
         func debugSetSessionLinkCatalogEndpointsForTesting(
             anyActive: Set<DomainAgentSessionLinkEndpointIdentity>?,
@@ -761,11 +488,6 @@ import SwiftUI
 
         func debugRunCatalogProjection(for runID: UUID) -> AgentSessionLinkRunCatalogProjection? {
             runCatalogObservationByRunID[runID]?.projection
-        }
-
-        func debugCurrentRunCatalogOfferInputs(for runID: UUID) async -> MCPRunCatalogOfferInputs? {
-            guard let route = await authoritativeRunCatalogRouteToken(for: runID) else { return nil }
-            return await runCatalogOfferInputs(route: route)
         }
 
         func debugSetBeforeCatalogResponseCommitForTesting(_ hook: (@Sendable () async -> Void)?) {
@@ -798,24 +520,6 @@ import SwiftUI
                 supersedesWaiters: false,
                 origin: .syntheticDebug
             )
-        }
-
-        func debugCompleteRunCatalogObservation(
-            connectionID: UUID,
-            initialRouteToken: AgentSessionLinkRunCatalogRouteToken?,
-            returnedSessionLinkPresence: Bool
-        ) async {
-            await completeRunCatalogObservation(
-                connectionID: connectionID,
-                initialRouteToken: initialRouteToken,
-                returnedSessionLinkPresence: returnedSessionLinkPresence
-            )
-        }
-
-        func debugSetBeforeToolEventObserverDeliveryForTesting(
-            _ handler: (@Sendable () async -> Void)?
-        ) {
-            debugBeforeToolEventObserverDeliveryForTesting = handler
         }
 
         @discardableResult
@@ -854,17 +558,6 @@ import SwiftUI
 
         func debugClearActiveToolOwner(windowID: Int) {
             removeActiveToolScopesForWindow(windowID)
-        }
-
-        func debugPublishTransportTerminalForTesting(connectionID: UUID) {
-            persistAcceptedSocketTerminalRecord(
-                connectionID: connectionID,
-                context: MCPConnectionCloseContext(reason: "test_transport_terminal", initiator: .peer)
-            )
-        }
-
-        func debugIsTransportTerminalForTesting(connectionID: UUID) -> Bool {
-            transportTerminalConnections.contains(connectionID)
         }
     }
 #endif

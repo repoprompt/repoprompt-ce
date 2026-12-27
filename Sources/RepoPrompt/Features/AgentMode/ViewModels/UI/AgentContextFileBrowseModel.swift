@@ -637,10 +637,6 @@ final class AgentContextFileBrowseModel {
         moveFocus(offset: -1)
     }
 
-    func focusSearch() {
-        focusTarget = .search
-    }
-
     func setFocusTarget(_ target: AgentContextFileBrowseFocusTarget) {
         guard session != nil else { return }
         focusTarget = target
@@ -652,12 +648,6 @@ final class AgentContextFileBrowseModel {
         } else {
             end()
         }
-    }
-
-    func dismissNotice() {
-        noticeDismissalTask?.cancel()
-        noticeDismissalTask = nil
-        notice = nil
     }
 
     private func rebuildSelectionProjection() {

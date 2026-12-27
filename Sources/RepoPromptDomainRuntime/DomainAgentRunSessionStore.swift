@@ -1,6 +1,6 @@
 import Foundation
 
-package struct DomainAgentSessionRegistration: Codable, Equatable, Hashable, Sendable {
+package struct DomainAgentSessionRegistration: Codable, Equatable, Hashable {
     package let runtimeID: UUID
     package let runtimeGeneration: UInt64
     package let sessionID: UUID
@@ -19,7 +19,7 @@ package struct DomainAgentSessionRegistration: Codable, Equatable, Hashable, Sen
     }
 }
 
-package struct DomainAgentSessionWaitCursor: Equatable, Hashable, Sendable {
+package struct DomainAgentSessionWaitCursor: Equatable, Hashable {
     package let registration: DomainAgentSessionRegistration
     package let epoch: DomainAgentRunTurnEpoch?
 
@@ -32,14 +32,14 @@ package struct DomainAgentSessionWaitCursor: Equatable, Hashable, Sendable {
     }
 }
 
-package enum DomainAgentSessionDurableState: String, Codable, Sendable {
+package enum DomainAgentSessionDurableState: String, Codable {
     case dormant
     case active
     case interrupted
     case terminal
 }
 
-package struct DomainAgentSessionDurableMetadata: Codable, Equatable, Sendable {
+package struct DomainAgentSessionDurableMetadata: Codable, Equatable {
     package let sessionID: UUID
     package let owningRuntimeID: UUID
     package let owningRuntimeGeneration: UInt64
@@ -55,24 +55,24 @@ package struct DomainAgentSessionDurableMetadata: Codable, Equatable, Sendable {
     }
 }
 
-package struct DomainAgentSessionShutdownResult: Equatable, Sendable {
+package struct DomainAgentSessionShutdownResult: Equatable {
     package let cooperativeSessionIDs: [UUID]
     package let interruptedSessionIDs: [UUID]
 }
 
-package enum DomainAgentSessionResumeClaimResult: Equatable, Sendable {
+package enum DomainAgentSessionResumeClaimResult: Equatable {
     case accepted(DomainAgentSessionRegistration)
     case unavailable
     case alreadyActive
     case shuttingDown
 }
 
-package enum DomainAgentSessionPersistenceHealth: Equatable, Sendable {
+package enum DomainAgentSessionPersistenceHealth: Equatable {
     case ready
     case degradedReadOnly(reason: String)
 }
 
-package struct DomainAgentSessionStoreSnapshot: Equatable, Sendable {
+package struct DomainAgentSessionStoreSnapshot: Equatable {
     package let persistenceHealth: DomainAgentSessionPersistenceHealth
     package let retainedMetadataCount: Int
     package let omittedRetentionCount: UInt64
@@ -96,7 +96,7 @@ private enum DomainAgentSessionMetadataDecodeError: Error {
     }
 }
 
-private struct DomainAgentSessionMetadataDocument: Codable, Sendable {
+private struct DomainAgentSessionMetadataDocument: Codable {
     static let schemaVersion = 1
 
     let version: Int
@@ -156,13 +156,13 @@ package actor DomainAgentRunSessionStore {
     package typealias Registration = DomainAgentSessionRegistration
     package typealias WaitCursor = DomainAgentSessionWaitCursor
 
-    package enum EpochBeginResult: Equatable, Sendable {
+    package enum EpochBeginResult: Equatable {
         case accepted(DomainAgentRunTurnEpoch)
         case stale(currentEpoch: DomainAgentRunTurnEpoch?)
         case rejected(reason: String)
     }
 
-    package enum WaitDisposition: Equatable, Sendable {
+    package enum WaitDisposition: Equatable {
         case snapshotReady(DomainAgentRunSnapshot)
         case noteworthySnapshot(NoteworthyWake)
         case epochAdvanced(DomainAgentRunTurnEpoch, DomainAgentRunEpochTransitionKind)
@@ -172,12 +172,12 @@ package actor DomainAgentRunSessionStore {
         case cancelled
     }
 
-    package enum WakeReason: String, Equatable, Sendable {
+    package enum WakeReason: String, Equatable {
         case instructionDelivered = "instruction_delivered"
         case steeringRequested = "steering_requested"
     }
 
-    package struct NoteworthyWake: Equatable, Sendable {
+    package struct NoteworthyWake: Equatable {
         package let snapshot: DomainAgentRunSnapshot
         package let reason: WakeReason
         package let steeringMessage: String?
@@ -844,20 +844,6 @@ package actor DomainAgentRunSessionStore {
         scheduleMetadataPersistence()
     }
 
-    @discardableResult
-    package func installCancellationHandler(
-        registration: Registration,
-        handler: @escaping @Sendable () async -> Void
-    ) -> Bool {
-        guard !isShuttingDown,
-              currentRecord(for: registration, operation: "install_cancellation") != nil
-        else {
-            return false
-        }
-        cancellationHandlers[registration.sessionID] = handler
-        return true
-    }
-
     package func removeCancellationHandler(registration: Registration) {
         guard currentRecord(for: registration, operation: "remove_cancellation") != nil else { return }
         cancellationHandlers.removeValue(forKey: registration.sessionID)
@@ -1310,11 +1296,10 @@ package actor DomainAgentRunSessionStore {
             }
             do {
                 let latest = try await persistence.loadAgentSessionMetadataData()
-                let latestDocument: DomainAgentSessionMetadataDocument
-                if let data = latest.data {
-                    latestDocument = try decodeDocument(data)
+                let latestDocument: DomainAgentSessionMetadataDocument = if let data = latest.data {
+                    try decodeDocument(data)
                 } else {
-                    latestDocument = DomainAgentSessionMetadataDocument(
+                    DomainAgentSessionMetadataDocument(
                         profileIdentifier: profileIdentifier,
                         revision: 0,
                         sessions: [],
@@ -1386,7 +1371,7 @@ package actor DomainAgentRunSessionStore {
             let rhsPriority = rhs.state == .active || rhs.state == .interrupted ? 0 : 1
             if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
             return lhs.updatedAt > rhs.updatedAt
-        }.prefix(retainedMetadataLimit).map { $0 }
+        }.prefix(retainedMetadataLimit).map(\.self)
     }
 
     private func persistMetadata() async {
@@ -1395,24 +1380,15 @@ package actor DomainAgentRunSessionStore {
 }
 
 #if DEBUG
-    extension DomainAgentRunSessionStore {
-        package func test_waiterCount(registration: Registration) -> Int {
+    package extension DomainAgentRunSessionStore {
+        func test_waiterCount(registration: Registration) -> Int {
             guard records[registration.sessionID]?.registration == registration else { return 0 }
             return records[registration.sessionID]?.waiters.count ?? 0
         }
 
-        package func test_waiterIDs(registration: Registration) -> [UUID] {
-            guard records[registration.sessionID]?.registration == registration else { return [] }
-            return records[registration.sessionID]?.waiters.map(\.id) ?? []
-        }
-
-        package func test_cancelWaiter(sessionID: UUID, waiterID: UUID) {
-            cancelWaiter(sessionID: sessionID, waiterID: waiterID)
-        }
-
         /// Exercises the same exact-registration capability shutdown consumes, without shutting
         /// down the shared process runtime used by app integration tests.
-        package func test_invokeCancellationHandler(registration: Registration) async -> Bool {
+        func test_invokeCancellationHandler(registration: Registration) async -> Bool {
             guard records[registration.sessionID]?.registration == registration,
                   let handler = cancellationHandlers[registration.sessionID]
             else { return false }
@@ -1420,35 +1396,18 @@ package actor DomainAgentRunSessionStore {
             return true
         }
 
-        package func test_shutdownOwnedState() -> (recordCount: Int, cancellationHandlerCount: Int) {
+        func test_shutdownOwnedState() -> (recordCount: Int, cancellationHandlerCount: Int) {
             (records.count, cancellationHandlers.count)
         }
 
-        package func test_setShutdownAfterDetach(
-            _ hook: (@Sendable () async -> Void)?
-        ) {
-            testShutdownAfterDetach = hook
-        }
-
-        package func test_expire(cursor: WaitCursor) {
+        func test_expire(cursor: WaitCursor) {
             expire(cursor: cursor)
         }
 
-        package func test_setMetadataFlushBeforeCAS(
+        func test_setMetadataFlushBeforeCAS(
             _ hook: (@Sendable () async -> Void)?
         ) {
             testMetadataFlushBeforeCAS = hook
-        }
-
-        package func test_setTerminalCommitID(_ commitID: UUID, cursor: WaitCursor) {
-            guard var record = records[cursor.registration.sessionID],
-                  record.registration == cursor.registration,
-                  let epoch = cursor.epoch,
-                  var state = record.epochStates[epoch.id]
-            else { return }
-            state.terminalCommitID = commitID
-            record.epochStates[epoch.id] = state
-            records[cursor.registration.sessionID] = record
         }
     }
 #endif

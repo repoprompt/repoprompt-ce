@@ -255,11 +255,6 @@ final class AgentRepromptOperation {
         pendingQuestions?.draftsByQuestionID[questionID] = draft
     }
 
-    func setQuestionIndex(_ index: Int) {
-        guard validate(), let pending = pendingQuestions, pending.interaction.questions.indices.contains(index) else { return }
-        pendingQuestions?.currentQuestionIndex = index
-    }
-
     func completeQuestions(skipAll: Bool = false) {
         guard validate(), task == nil, let firstResult, let pending = pendingQuestions else { return }
         let response = skipAll ? pending.interaction.buildSkippedResponse(elapsedSeconds: 0)

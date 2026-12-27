@@ -32,14 +32,6 @@ package enum ToolOutputFormatter {
         return warning ? "⚠️" : "✅"
     }
 
-    package static func bracketedModeList(chat: Bool, plan: Bool, review: Bool) -> String {
-        var items: [String] = []
-        if chat { items.append("Chat") }
-        if plan { items.append("Plan") }
-        if review { items.append("Review") }
-        return "[\(items.joined(separator: ", "))]"
-    }
-
     package enum WorktreeScopeOperation {
         case codeStructure
         case fileTree
@@ -419,18 +411,6 @@ package enum ToolOutputFormatter {
 
     // MARK: - Selected Code Structure
 
-    package static func selectedCodeStructure(fileCount: Int, content: String) -> String {
-        var out: [String] = []
-        out.reserveCapacity(6 + (content.isEmpty ? 0 : content.split(separator: "\n").count + 4))
-        out.append("## Selected Code Structure \(statusIcon(success: fileCount > 0))")
-        out.append("- **Files**: \(fileCount)")
-        if !content.isEmpty {
-            out.append("")
-            out.append("```text\n\(content)\n```")
-        }
-        return out.joined(separator: "\n")
-    }
-
     // MARK: - Read File
 
     package static func readFile(
@@ -621,21 +601,6 @@ package enum ToolOutputFormatter {
     }
 
     // MARK: - Chats List
-
-    package static func chatsList(_ entries: [(id: String, name: String, last: String, count: Int, files: Int, current: Bool)]) -> String {
-        var out: [String] = []
-        out.reserveCapacity(6 + entries.count)
-        out.append("## Chats \(statusIcon(success: true))")
-        out.append("- **Count**: \(entries.count)")
-        if !entries.isEmpty {
-            out.append("")
-            for c in entries {
-                let star = c.current ? " ⭐" : ""
-                out.append("- `\(c.id)`: \(c.name) — messages=\(c.count), files=\(c.files), last=\(c.last)\(star)")
-            }
-        }
-        return out.joined(separator: "\n")
-    }
 
     // MARK: - Generic Object Summary
 

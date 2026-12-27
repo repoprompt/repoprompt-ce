@@ -3,7 +3,6 @@ import RepoPromptSettingsCore
 
 // MARK: - Connection Management Components
 
-import Combine
 import CryptoKit
 import Darwin
 import Dispatch
@@ -62,11 +61,6 @@ extension ServerNetworkManager {
         if let unregistration = toolObserverUnregistrationsByRunID[runID] {
             await unregistration.task.value
         }
-    }
-
-    /// Unregister all tool event observers for a specific run
-    func unregisterToolEventObservers(for runID: UUID) async {
-        await unregisterToolObservers(for: runID)
     }
 
     func toolEventObserverCount(for runID: UUID? = nil) -> Int {
@@ -802,17 +796,11 @@ extension ServerNetworkManager {
             if delay > 0 {
                 try? await restartSleep(delay)
             }
-            #if DEBUG
-                await self?.debugSuspendLifecycleFenceCheckpointIfNeeded(.restartTaskBeforePerform)
-            #endif
             await self?.performBootstrapRestart(
                 reason: reason,
                 token: token,
                 lifecycleGeneration: expectedLifecycleGeneration
             )
-            #if DEBUG
-                await self?.debugRecordBootstrapRestartTaskCompletion()
-            #endif
         }
     }
 
@@ -921,9 +909,6 @@ extension ServerNetworkManager {
         }
         bootstrapStartingSocketServer = server
         bootstrapStartingSocketServerLifecycleGeneration = expectedLifecycleGeneration
-        #if DEBUG
-            await debugSuspendLifecycleFenceCheckpointIfNeeded(.listenerCandidateRegisteredBeforeStartInvocation)
-        #endif
 
         do {
             #if DEBUG
@@ -942,18 +927,6 @@ extension ServerNetworkManager {
                     clientName: clientName
                 )
             }
-            guard isCurrentBootstrapStartingListener(server, lifecycleGeneration: expectedLifecycleGeneration),
-                  bootstrapSocketServer == nil
-            else {
-                await stopBootstrapStartingSocketServer(
-                    server: server,
-                    lifecycleGeneration: expectedLifecycleGeneration
-                )
-                return
-            }
-            #if DEBUG
-                await debugSuspendLifecycleFenceCheckpointIfNeeded(.listenerStartedBeforeReadyPublication)
-            #endif
             guard isCurrentBootstrapStartingListener(server, lifecycleGeneration: expectedLifecycleGeneration),
                   bootstrapSocketServer == nil
             else {

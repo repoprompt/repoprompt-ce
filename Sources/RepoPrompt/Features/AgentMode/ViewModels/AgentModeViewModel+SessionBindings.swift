@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import MCP
 import OSLog
@@ -220,11 +219,6 @@ extension AgentModeViewModel {
             activeAgentSessionID: composerSourceAgentSessionID(tabID: tabID, session: resolvedSession),
             worktreeBindings: resolvedSession?.worktreeBindings ?? []
         ).identity
-    }
-
-    func activeAgentWorkspaceLookupContext() async -> WorkspaceLookupContext {
-        guard let tabID = currentTabID else { return .visibleWorkspace }
-        return await agentWorkspaceLookupContext(tabID: tabID, session: sessions[tabID])
     }
 
     func agentWorkspaceLookupContext(tabID: UUID, session: TabSession? = nil) async -> WorkspaceLookupContext {

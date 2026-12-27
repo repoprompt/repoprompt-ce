@@ -78,10 +78,6 @@ final class AgentNavigationHUDViewModel {
         snapshot.items.count { $0.isSubagent }
     }
 
-    var showsSubagentToggleHint: Bool {
-        roleFilter == .all && !hasSearchTerms && hiddenSubagentCount > 0
-    }
-
     var queryIsEmpty: Bool {
         // Esc clears any entered text, even text such as two quotes that parses to no tokens.
         parsedQuery.rawValue.isEmpty

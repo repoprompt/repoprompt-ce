@@ -1,4 +1,3 @@
-import Combine
 import CryptoKit
 import Foundation
 import os
@@ -1010,12 +1009,6 @@ extension WorkspaceManagerViewModel {
             _ handler: (@MainActor () async -> Void)?
         ) {
             workspaceSwitchReadinessDidInvalidateHandlerForTesting = handler
-        }
-
-        func setWorkspaceHydrationGenerationDidAdvanceHandlerForTesting(
-            _ handler: (@MainActor () -> Void)?
-        ) {
-            workspaceHydrationGenerationDidAdvanceHandlerForTesting = handler
         }
 
         /// Fires after `activeWorkspaceID` is published and before root hydration is spawned,

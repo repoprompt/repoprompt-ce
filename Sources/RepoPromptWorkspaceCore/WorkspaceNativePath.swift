@@ -21,15 +21,6 @@ package struct WorkspacePathDisplay: Equatable {
     }
 }
 
-/// Human search input is deliberately distinct from an exact native path.
-package struct WorkspacePathSearchQuery: Equatable {
-    package let searchText: String
-
-    package init(userText: String) {
-        searchText = userText
-    }
-}
-
 /// Native user input with an explicitly supplied home-directory expansion policy.
 /// Unlike WorkspaceExactFileInput, this does not interpret workspace root aliases.
 package enum WorkspaceNativePathInput: Hashable {

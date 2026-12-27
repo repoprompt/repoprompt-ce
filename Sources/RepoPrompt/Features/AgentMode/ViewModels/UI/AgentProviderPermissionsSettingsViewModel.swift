@@ -18,6 +18,16 @@ final class AgentProviderPermissionsSettingsViewModel {
     /// re-reads preference helpers, summaries, and controls snapshots.
     private(set) var revision: Int = 0
 
+    /// Summaries built off the main thread; secure-store reads can block on Keychain IPC.
+    private var loadedSummaries: (key: SummariesKey, values: [AgentPermissionCapabilitySummary])?
+    @ObservationIgnored private var latestSummariesRequest = 0
+
+    /// Restart identity for the view's refresh task.
+    struct SummariesKey: Equatable {
+        let revision: Int
+        let availability: AgentModelCatalog.AvailabilityContext
+    }
+
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored let bindingService: AgentModeProviderBindingService?
     @ObservationIgnored let securePermissions: AgentPermissionSecureStore?
@@ -88,14 +98,45 @@ final class AgentProviderPermissionsSettingsViewModel {
         )
     }
 
-    func summaries(
-        availability: AgentModelCatalog.AvailabilityContext
-    ) -> [AgentPermissionCapabilitySummary] {
-        _ = revision
-        return AgentPermissionCapabilitySummaryBuilder(
-            defaults: defaults,
-            securePermissions: securePermissions
-        ).summaries(profile: .userConfigured, availability: availability)
+    func summariesKey(availability: AgentModelCatalog.AvailabilityContext) -> SummariesKey {
+        SummariesKey(revision: revision, availability: availability)
+    }
+
+    /// SwiftUI may evaluate the rows before the replacement task starts. Do not
+    /// offer controls for a disconnected provider or show an obsolete permission warning.
+    func cachedSummaries(availability: AgentModelCatalog.AvailabilityContext) -> [AgentPermissionCapabilitySummary]? {
+        guard let loadedSummaries, loadedSummaries.key == summariesKey(availability: availability) else { return nil }
+        return loadedSummaries.values
+    }
+
+    /// Always rebuilds: summaries also read `UserDefaults` values that other surfaces edit
+    /// without bumping `revision`, so a matching key does not prove the cache is current.
+    func refreshSummaries(availability: AgentModelCatalog.AvailabilityContext) async {
+        guard !Task.isCancelled else { return }
+        latestSummariesRequest &+= 1
+        let request = latestSummariesRequest
+        let key = summariesKey(availability: availability)
+
+        // `UserDefaults` is documented as thread-safe but is not marked `Sendable`.
+        nonisolated(unsafe) let defaults = defaults
+        let summaries: [AgentPermissionCapabilitySummary] = if let securePermissions {
+            await securePermissions.readOffMain { store in
+                AgentPermissionCapabilitySummaryBuilder(
+                    defaults: defaults,
+                    securePermissions: store
+                ).summaries(profile: .userConfigured, availability: availability)
+            }
+        } else {
+            AgentPermissionCapabilitySummaryBuilder(
+                defaults: defaults,
+                securePermissions: nil
+            ).summaries(profile: .userConfigured, availability: availability)
+        }
+
+        // `readOffMain` runs to completion even when the view's task is cancelled, so only
+        // the newest request may publish, and never values read before a later mutation.
+        guard !Task.isCancelled, request == latestSummariesRequest, revision == key.revision else { return }
+        loadedSummaries = (key, summaries)
     }
 
     func setPermissionLevel(_ id: AgentProviderPermissionLevelID) {

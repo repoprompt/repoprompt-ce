@@ -54,37 +54,6 @@ package final class DurableArtifactReadLease {
         metadata.payloadByteCount
     }
 
-    package func forEachRecord(_ body: @escaping (Data) throws -> Void) throws {
-        stateLock.lock()
-        guard !reading, let descriptor = objectDescriptor else {
-            stateLock.unlock()
-            throw DurableArtifactStoreError.insecureEntry
-        }
-        reading = true
-        stateLock.unlock()
-        defer {
-            stateLock.lock()
-            reading = false
-            let detached = closeRequested ? detachDescriptorsLocked() : nil
-            stateLock.unlock()
-            Self.close(detached)
-        }
-        _ = try DurableArtifactObjectFrame.validate(
-            descriptor: descriptor.rawValue,
-            expectedFileSize: objectIdentity.size,
-            expected: expectation,
-            policy: store.framingPolicy,
-            hooks: store.hooks,
-            recordBody: body
-        )
-        guard try DurableArtifactSecureIO.identity(descriptor.rawValue) == objectIdentity,
-              try DurableArtifactSecureIO.pathIdentity(
-                  parent: objectParent,
-                  name: expectation.id.digest.hex
-              ) == objectIdentity
-        else { throw DurableArtifactStoreError.insecureEntry }
-    }
-
     package func close() {
         stateLock.lock()
         guard !reading else {

@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -901,25 +900,6 @@ extension OracleViewModel {
         guard let session = sessions.first(where: { $0.shortID == shortID }) else { return }
         Task {
             await switchToSession(session.id)
-        }
-    }
-
-    @MainActor
-    func reloadCurrentSession() async {
-        if let currentSessionID, isSessionStreaming(currentSessionID) {
-            print("Cannot reload current session while AI streaming is in progress.")
-            return
-        }
-        guard let session = currentSession else {
-            print("No current session to reload.")
-            return
-        }
-
-        if let fileURL = session.fileURL {
-            await loadChatSession(from: fileURL)
-        } else {
-            dropMessagesSafely()
-            await reloadSessionFromMemory(session)
         }
     }
 

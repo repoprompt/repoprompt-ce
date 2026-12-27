@@ -214,23 +214,10 @@ final class CodeMapPipelinePerfStats: @unchecked Sendable {
         lock.withLock { storage }
     }
 
-    func addDuration(_ keyPath: WritableKeyPath<CodeMapPipelinePerfSnapshot, TimeInterval>, _ duration: TimeInterval) {
-        lock.withLock {
-            storage[keyPath: keyPath] += duration
-        }
-    }
-
     func increment(_ keyPath: WritableKeyPath<CodeMapPipelinePerfSnapshot, Int>, by amount: Int = 1) {
         guard amount != 0 else { return }
         lock.withLock {
             storage[keyPath: keyPath] += amount
-        }
-    }
-
-    func recordResultBatch(size: Int) {
-        lock.withLock {
-            storage.resultBatchCount += 1
-            storage.maxResultBatchSize = max(storage.maxResultBatchSize, size)
         }
     }
 
@@ -463,15 +450,6 @@ enum CodeMapPerfRuntime {
     }
 
     @inline(__always)
-    static func activeOptions(_ options: CodeMapPerfOptions) -> CodeMapPerfOptions {
-        #if DEBUG || CODEMAP_PERF
-            return options
-        #else
-            return .disabled
-        #endif
-    }
-
-    @inline(__always)
     static func activeStats(_ stats: CodeMapPerformanceCollector?) -> CodeMapPerformanceCollector? {
         #if DEBUG || CODEMAP_PERF
             return stats
@@ -504,10 +482,6 @@ enum CodeMapPerfRuntime {
 
     static func currentTime() -> DispatchTime {
         DispatchTime.now()
-    }
-
-    static func durationSince(_ start: DispatchTime) -> TimeInterval {
-        Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000_000.0
     }
 }
 

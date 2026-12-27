@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
@@ -1414,21 +1413,6 @@ extension APISettingsViewModel {
 
     func hasGrokBuildTrace() -> Bool {
         grokBuildLogCollector?.isEmpty == false
-    }
-
-    func dumpGrokBuildTrace() throws -> URL {
-        guard let collector = grokBuildLogCollector else {
-            throw CLIProcessLogCollectorError.noEntries
-        }
-        collector.append("Exporting trace to Downloads folder")
-        let exportDate = Date()
-        let url = try collector.writeMarkdownToDownloads(
-            baseFilename: "RepoPrompt-GrokBuildTrace",
-            title: "Grok Build CLI Connection Trace",
-            timestamp: exportDate
-        )
-        collector.append("Trace exported to \(url.lastPathComponent)")
-        return url
     }
 
     func startGrokBuildModelsSubscriptionIfNeeded(workspacePath: String?) {

@@ -378,10 +378,6 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
             atomicWriteGateForTesting = gate
         }
 
-        package func decodeWorkSnapshotForTesting() -> (identityPayloadCount: Int, fullWorkspacePayloadCount: Int) {
-            (identityPayloadCount, fullWorkspacePayloadCount)
-        }
-
         package func removeAllForTesting() {
             for pending in pendingByURL.values {
                 pending.task?.cancel()

@@ -575,13 +575,6 @@ extension ACPIntegratedAgentModeRunner {
             )
         }
 
-        func testSyncACPSelectedModelFromRegistryIfNeeded(
-            agentKind: AgentProviderKind,
-            session: AgentTabSession
-        ) -> Bool {
-            syncACPSelectedModelFromRegistryIfNeeded(agentKind: agentKind, session: session)
-        }
-
         static func testClassifyTransientTerminal(
             state: AgentSessionRunState,
             errorText: String?

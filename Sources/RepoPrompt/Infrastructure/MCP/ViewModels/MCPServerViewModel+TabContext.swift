@@ -55,8 +55,6 @@ extension MCPServerViewModel {
     /// does not change persisted `WorkspaceModel` / `ComposeTabState` schemas.
     typealias TabContextSnapshot = MCPTabContextSnapshot
 
-    typealias TabContextSnapshotSource = MCPTabContextSnapshotSource
-
     enum MCPTabContextSelectionMirrorPolicy {
         struct Result: Equatable {
             let selection: StoredSelection
@@ -99,8 +97,6 @@ extension MCPServerViewModel {
     }
 
     typealias TabContextHint = MCPTabContextHint
-
-    typealias TabContextResolution = MCPTabContextResolution
 
     typealias ConnectionBindingSnapshot = MCPConnectionBindingSnapshot
 
@@ -186,16 +182,6 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    private func removeRunIDMapping(route routeResources: MCPHostRouteResources, runID: UUID, connectionID: UUID) {
-        if routeResources.runRouteBindings.connectionIDByRunID[runID] == connectionID {
-            routeResources.runRouteBindings.connectionIDByRunID.removeValue(forKey: runID)
-        }
-        if routeResources.runRouteBindings.connectionIDToRunID[connectionID] == runID {
-            routeResources.runRouteBindings.connectionIDToRunID.removeValue(forKey: connectionID)
-        }
-    }
-
-    @MainActor
     func readFileAutoSelectionContextKey(
         connectionID: UUID,
         context: MCPTabContextSnapshot
@@ -248,38 +234,14 @@ extension MCPServerViewModel {
         invalidateReadFileAutoSelection(route: routeResources, connectionID: connectionID, context: context)
         endMirroringForConnection(route: routeResources, connectionID)
         routeResources.runRouteBindings.presentationWindowByConnection.removeValue(forKey: connectionID)
-        let updatedMappings = Self.runMappingsAfterBindingRelease(
-            contextRunID: context.runID,
-            connectionID: connectionID,
-            connectionIDByRunID: routeResources.runRouteBindings.connectionIDByRunID,
-            connectionIDToRunID: routeResources.runRouteBindings.connectionIDToRunID,
-            preserveConnectionRunIDMapping: preserveConnectionRunIDMapping
-        )
-        routeResources.runRouteBindings.connectionIDByRunID = updatedMappings.connectionIDByRunID
-        routeResources.runRouteBindings.connectionIDToRunID = updatedMappings.connectionIDToRunID
-        tabContextLog("releaseBinding connectionID=\(connectionID) tab=\(context.tabID) window=\(context.windowID) preserveRunMapping=\(preserveConnectionRunIDMapping)")
-    }
-
-    nonisolated static func runMappingsAfterBindingRelease(
-        contextRunID: UUID?,
-        connectionID: UUID,
-        connectionIDByRunID: [UUID: UUID],
-        connectionIDToRunID: [UUID: UUID],
-        preserveConnectionRunIDMapping: Bool
-    ) -> (connectionIDByRunID: [UUID: UUID], connectionIDToRunID: [UUID: UUID]) {
-        var byRun = connectionIDByRunID
-        var toRun = connectionIDToRunID
-        if let contextRunID {
-            if byRun[contextRunID] == connectionID {
-                byRun.removeValue(forKey: contextRunID)
-            }
-            if !preserveConnectionRunIDMapping, toRun[connectionID] == contextRunID {
-                toRun.removeValue(forKey: connectionID)
-            }
-        } else if !preserveConnectionRunIDMapping {
-            toRun.removeValue(forKey: connectionID)
+        let bindings = routeResources.runRouteBindings
+        if let runID = context.runID, bindings.connectionIDByRunID[runID] == connectionID {
+            bindings.connectionIDByRunID.removeValue(forKey: runID)
         }
-        return (byRun, toRun)
+        if !preserveConnectionRunIDMapping, context.runID == nil || bindings.connectionIDToRunID[connectionID] == context.runID {
+            bindings.connectionIDToRunID.removeValue(forKey: connectionID)
+        }
+        tabContextLog("releaseBinding connectionID=\(connectionID) tab=\(context.tabID) window=\(context.windowID) preserveRunMapping=\(preserveConnectionRunIDMapping)")
     }
 
     @MainActor
@@ -415,13 +377,6 @@ extension MCPServerViewModel {
         return ctx.tabID
     }
 
-    #if DEBUG
-        @MainActor
-        func debugSelectionRevisionForBoundConnection(_ connectionID: UUID) -> UInt64? {
-            routeResources.runRouteBindings.tabContextByConnectionID[connectionID]?.selectionRevision
-        }
-    #endif
-
     @MainActor
     func connectionBindingSnapshot(route routeResources: MCPHostRouteResources, forConnection connectionID: UUID) -> MCPConnectionBindingSnapshot {
         if let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
@@ -475,21 +430,6 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    func clearExplicitBinding(route routeResources: MCPHostRouteResources, forConnection connectionID: UUID) -> MCPConnectionBindingSnapshot? {
-        guard let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
-              context.windowID == routeResources.identity.routeID,
-              context.runID == nil,
-              context.explicitlyBound
-        else {
-            return nil
-        }
-
-        let snapshot = connectionBindingSnapshot(route: routeResources, forConnection: connectionID)
-        releaseBinding(route: routeResources, connectionID: connectionID)
-        return snapshot
-    }
-
-    @MainActor
     func clearNonRunScopedBinding(route routeResources: MCPHostRouteResources, forConnection connectionID: UUID) -> MCPConnectionBindingSnapshot? {
         guard let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
               context.windowID == routeResources.identity.routeID,
@@ -507,7 +447,7 @@ extension MCPServerViewModel {
     @MainActor
     func purgeClosedTabContext(route routeResources: MCPHostRouteResources, tabID: UUID) {
         gitArtifactAdvertisementRegistry.removeTab(tabID: tabID)
-        let boundConnections = routeResources.runRouteBindings.tabContextByConnectionID.compactMap { connectionID, context in
+        let boundConnections = routeResources.runRouteBindings.tabContextByConnectionID.snapshot.compactMap { connectionID, context in
             context.tabID == tabID ? connectionID : nil
         }
 

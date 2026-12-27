@@ -1,6 +1,6 @@
 import Foundation
 
-package enum DomainAgentWorktreeBindingStoreError: Error, LocalizedError, Equatable, Sendable {
+package enum DomainAgentWorktreeBindingStoreError: Error, LocalizedError, Equatable {
     case futureDocument
     case wrongProfile
     case corruptDocument
@@ -18,8 +18,8 @@ package enum DomainAgentWorktreeBindingStoreError: Error, LocalizedError, Equata
     }
 }
 
-private struct DomainAgentWorktreeBindingDocument: Codable, Sendable {
-    struct Record: Codable, Sendable {
+private struct DomainAgentWorktreeBindingDocument: Codable {
+    struct Record: Codable {
         let sessionID: UUID
         let bindings: [AgentSessionWorktreeBinding]
     }
@@ -55,10 +55,6 @@ package actor DomainAgentWorktreeBindingStore {
 
     package func bindings(sessionID: UUID) -> [AgentSessionWorktreeBinding] {
         bindingsBySessionID[sessionID] ?? []
-    }
-
-    package func allBindings() -> [UUID: [AgentSessionWorktreeBinding]] {
-        bindingsBySessionID
     }
 
     package func upsert(

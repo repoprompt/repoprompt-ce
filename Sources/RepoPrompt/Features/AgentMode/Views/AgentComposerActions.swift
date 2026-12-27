@@ -152,6 +152,10 @@ extension AgentComposerActions {
             slashSkillSuggestions: { query in guard isCurrent() else { return [] }
                 return await agentModeVM.slashSkillSuggestions(for: query, tabID: active ? nil : currentTabID)
             },
+            modelMentionCandidates: { agent in
+                guard isCurrent() else { return [] }
+                return agentModeVM.modelMentionCandidates(selectedAgent: agent)
+            },
             modelOptions: { agent, includeClaudeEffortVariants in
                 agentModeVM.modelOptions(for: agent, includeClaudeEffortVariants: includeClaudeEffortVariants)
             },
@@ -246,6 +250,10 @@ extension AgentComposerActions {
             commitTaggedFile: { _, _, _ in open() }, removeTaggedFile: { _, _ in open() },
             agentWorkspaceLookupContext: { _ in .visibleWorkspace },
             slashSkillSuggestions: { _ in [] }, // Never queried by the unbound draft's plain editor.
+            modelMentionCandidates: { agent in
+                guard isCurrent() else { return [] }
+                return donor?.modelMentionCandidates(selectedAgent: agent) ?? []
+            },
             modelOptions: { agent, variants in donor?.modelOptions(for: agent, includeClaudeEffortVariants: variants) ?? AgentModelCatalog.options(for: agent, includeClaudeEffortVariants: variants) },
             canSelectAgentInCurrentChat: { _ in true },
             selectAgentModel: { agent, raw in if isCurrent() { configure(agent.rawValue, raw, nil, []) } },

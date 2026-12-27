@@ -16,9 +16,7 @@ extension AgentModeViewModel {
             let storeUpdateStartMS = syncStartMS
         #endif
         ui.sessionSidebar.update(
-            searchText: sessionSidebarSearchText,
-            visibleSessionCount: sessionSidebarVisibleSessionCount,
-            archivedVisibleSessionCount: sessionSidebarArchivedVisibleSessionCount
+            searchText: sessionSidebarSearchText
         )
         #if DEBUG
             let storeUpdateDurationMS = storeUpdateStartMS.map { perfRecorder.elapsedMS(since: $0) }
@@ -131,16 +129,6 @@ extension AgentModeViewModel {
         setSessionSidebarSearchText("")
     }
 
-    func showMoreSidebarSessions(after rows: [SidebarSession]) {
-        let shown = AgentSidebarSessionPaging.ordinaryCount(in: rows)
-        sessionSidebarVisibleSessionCount = max(sessionSidebarVisibleSessionCount, shown) + Self.sessionSidebarPageSize
-    }
-
-    func showMoreArchivedSidebarSessions() {
-        sessionSidebarArchivedVisibleSessionCount += Self.sessionSidebarArchivedPageSize
-        syncSidebarUIState()
-    }
-
     func handleSidebarSelectionGesture(
         _ gesture: AgentSidebarSelectionGesture,
         identity: AgentSidebarSelectionIdentity,
@@ -163,17 +151,34 @@ extension AgentModeViewModel {
             && !selectionState.showsSelectionPresentation
     }
 
-    /// A context menu can outlive the conversation displayed in its row.
+    /// A menu or drag can outlive the conversation displayed in its row.
+    func canPerformDirectSidebarCommand(
+        workspaceID: UUID, tabID: UUID, expectedSessionID: UUID?, prompt: PromptViewModel,
+        sourceSection: AgentSidebarSectionID? = nil
+    ) -> Bool {
+        guard canPerformDirectSidebarCommand(workspaceID: workspaceID),
+              let workspaceManager, promptManager === prompt, prompt.workspaceManager === workspaceManager,
+              let tab = workspaceManager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
+              workspaceManager.canPresentComposeTab(workspaceID: workspaceID, tabID: tabID),
+              tab.activeAgentSessionID == nil || tab.activeAgentSessionID == expectedSessionID,
+              boundSessionID(for: tabID) == expectedSessionID
+        else { return false }
+        guard let sourceSection else { return true }
+        switch sourceSection {
+        case .pinned: return tab.isPinned && tab.sidebarGroup == nil
+        case let .group(name): return tab.sidebarGroup == name
+        case .allSessions, .dateBucket: return tab.sidebarGroup == nil && !tab.isPinned
+        case .archived, .overseers, .overseenElsewhere: return false
+        }
+    }
+
     @discardableResult
     func setSidebarSessionColor(
         _ color: WorkspaceColor?, workspaceID: UUID, tabID: UUID, expectedSessionID: UUID?
     ) -> Bool {
-        guard canPerformDirectSidebarCommand(workspaceID: workspaceID),
-              let workspaceManager, let promptManager, promptManager.workspaceManager === workspaceManager,
-              let tab = workspaceManager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
-              tab.activeAgentSessionID == nil || tab.activeAgentSessionID == expectedSessionID,
-              boundSessionID(for: tabID) == expectedSessionID
-        else { return false }
+        guard let promptManager, canPerformDirectSidebarCommand(
+            workspaceID: workspaceID, tabID: tabID, expectedSessionID: expectedSessionID, prompt: promptManager
+        ) else { return false }
         return promptManager.setComposeTabColor(color, for: tabID)
     }
 
@@ -619,6 +624,7 @@ extension AgentModeViewModel {
             pinnedOrder: tab.pinnedOrder,
             sidebarGroup: tab.sidebarGroup,
             sidebarGroupOrder: tab.sidebarGroupOrder,
+            sidebarGroupItemOrder: tab.sidebarGroupItemOrder,
             color: tab.color,
             lastModified: tab.lastModified
         )
@@ -801,6 +807,7 @@ extension AgentModeViewModel {
                 }
                 if previousTab.sidebarGroup != currentTab.sidebarGroup
                     || previousTab.sidebarGroupOrder != currentTab.sidebarGroupOrder
+                    || previousTab.sidebarGroupItemOrder != currentTab.sidebarGroupItemOrder
                 {
                     categories.insert("tabMetadata.sidebarGroup")
                     changed = true

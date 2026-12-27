@@ -477,11 +477,6 @@ final actor ServerController {
         await mcpService?.notifyDashboardUpdate()
     }
 
-    /// Forcefully disconnect a specific connection (legacy - use terminateConnection instead)
-    func bootConnection(id: UUID) async {
-        await terminateConnection(id: id, reason: .userBootFromDashboard)
-    }
-
     /// Terminates a connection with explicit kill semantics.
     /// CLI will exit without retrying.
     func terminateConnection(id: UUID, reason: TerminationReason, message: String? = nil) async {

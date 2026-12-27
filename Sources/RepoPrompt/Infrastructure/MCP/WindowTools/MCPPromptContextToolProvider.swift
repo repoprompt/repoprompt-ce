@@ -8,7 +8,6 @@ import RepoPromptWorkspaceCore
 @MainActor
 final class MCPPromptContextToolProvider {
     private typealias Dependencies = (
-        execution: MCPAppPhysicalCapabilityAdapters.Execution,
         context: MCPAppPhysicalCapabilityAdapters.Context,
         selection: MCPAppPhysicalCapabilityAdapters.Selection,
         files: MCPAppPhysicalCapabilityAdapters.Files,
@@ -17,8 +16,13 @@ final class MCPPromptContextToolProvider {
 
     private let dependencies: Dependencies
 
-    init(runtime _: MCPAppToolBinder, execution: MCPAppPhysicalCapabilityAdapters.Execution, context: MCPAppPhysicalCapabilityAdapters.Context, selection: MCPAppPhysicalCapabilityAdapters.Selection, files: MCPAppPhysicalCapabilityAdapters.Files, prompt: MCPAppPhysicalCapabilityAdapters.Prompt) {
-        dependencies = (execution: execution, context: context, selection: selection, files: files, prompt: prompt)
+    init(
+        context: MCPAppPhysicalCapabilityAdapters.Context,
+        selection: MCPAppPhysicalCapabilityAdapters.Selection,
+        files: MCPAppPhysicalCapabilityAdapters.Files,
+        prompt: MCPAppPhysicalCapabilityAdapters.Prompt
+    ) {
+        dependencies = (context: context, selection: selection, files: files, prompt: prompt)
     }
 
     func executeDomainRead(
@@ -92,7 +96,7 @@ final class MCPPromptContextToolProvider {
             overridePreset,
             false
         )
-        return try Value(dto)
+        return try await Self.encodeValueOffMain(dto)
     }
 
     func executePrompt(
@@ -164,26 +168,25 @@ final class MCPPromptContextToolProvider {
         let tabContext = resolvedContext.snapshot
         switch operation {
         case .get:
-            return try Value(Self.simplePromptReply(tabContext.promptText, op: operation.rawValue))
+            return try await Self.encodePromptReply(tabContext.promptText, op: operation.rawValue)
         case .set:
             guard let text = args["text"]?.stringValue else { throw MCPError.invalidParams("text required for set") }
             try await MCPDomainMutationCommitContext.willCommit()
             let prompt = try await dependencies.context.updateCurrentTabPrompt(MCPWindowToolName.prompt) { $0 = text }
-            return try Value(Self.simplePromptReply(prompt, op: operation.rawValue))
+            return try await Self.encodePromptReply(prompt, op: operation.rawValue)
         case .append:
             guard let text = args["text"]?.stringValue else { throw MCPError.invalidParams("text required for append") }
             try await MCPDomainMutationCommitContext.willCommit()
             let prompt = try await dependencies.context.updateCurrentTabPrompt(MCPWindowToolName.prompt) { $0 += text }
-            return try Value(Self.simplePromptReply(prompt, op: operation.rawValue))
+            return try await Self.encodePromptReply(prompt, op: operation.rawValue)
         case .clear:
             try await MCPDomainMutationCommitContext.willCommit()
             let prompt = try await dependencies.context.updateCurrentTabPrompt(MCPWindowToolName.prompt) { $0 = "" }
-            return try Value(Self.simplePromptReply(prompt, op: operation.rawValue))
+            return try await Self.encodePromptReply(prompt, op: operation.rawValue)
         case .export:
             return try await exportPrompt(
                 args: args,
                 metadata: metadata,
-                resolvedContext: resolvedContext,
                 tabContext: tabContext
             )
         case .selectPreset:
@@ -223,60 +226,14 @@ final class MCPPromptContextToolProvider {
         return refreshed
     }
 
+    @concurrent
+    private static func encodePromptReply(_ text: String, op: String) async throws -> Value {
+        try Value(simplePromptReply(text, op: op))
+    }
+
     nonisolated static func simplePromptReply(_ text: String, op: String) -> ToolResultDTOs.PromptToolEnvelope {
         let lines = text.isEmpty ? 0 : text.components(separatedBy: "\n").count
         return .forPrompt(ToolResultDTOs.PromptReply(prompt: text, lines: lines, copyPresetName: nil, chatPresetName: nil, chatMode: nil, includesFiles: nil, includesFileTree: nil, includesCodemaps: nil, includesGitDiff: nil, includesUserPrompt: nil, includesMetaPrompts: nil, includesStoredPrompts: nil, fileTreeMode: nil, codeMapUsage: nil, gitInclusion: nil, effectiveTokens: nil, fullFilesTokens: nil, codeMapFileCount: nil, codeMapTokens: nil, codeMapFiles: nil), op: op)
-    }
-
-    private func activePromptReply(op: String) async throws -> Value {
-        let prompt = try await (dependencies.context.requirePromptVM()).promptText
-        let lines = prompt.isEmpty ? 0 : prompt.components(separatedBy: "\n").count
-        let copyPreset = try await (dependencies.context.requirePromptVM()).currentCopyPreset()
-        let chatPreset = try await (dependencies.context.requirePromptVM()).currentChatPreset()
-        let resolved = try await (dependencies.context.requirePromptVM()).resolvePromptContext()
-        let effectiveTokens = try await (dependencies.context.requirePromptVM()).calculateTokensForChatContext()
-        let fullFilesTokens = try await (dependencies.context.requirePromptVM()).tokenCountingViewModel.totalTokenCountFilesOnly
-        let includesCodemaps = resolved.codeMapUsage != .none
-        let includesGitDiff = resolved.gitInclusion != .none
-        let hasStoredPrompts = resolved.storedPromptIds?.isEmpty == false
-        let codeMapFileCount = try includesCodemaps ? await (dependencies.context.requirePromptVM()).codeMapFileCount : nil
-        let codeMapTokens = try includesCodemaps ? await (dependencies.context.requirePromptVM()).codeMapTokenCount : nil
-        let codeMapFiles: [String]? = try await {
-            guard includesCodemaps else { return nil }
-            let collections = try await dependencies.prompt.selectionCollectionsForCurrentTabContext()
-            let roots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
-            let display = try (dependencies.context.requirePromptVM()).filePathDisplayOption
-            return collections.codemap.map { entry in
-                if display == .full {
-                    return entry.file.fullPath
-                }
-                guard let root = roots.first(where: { $0.id == entry.file.rootID }) else { return entry.file.relativePath }
-                return ClientPathFormatter.displayPath(root: root, relativePath: entry.file.standardizedRelativePath, visibleRoots: roots)
-            }
-        }()
-        let envelope = ToolResultDTOs.PromptToolEnvelope.forPrompt(ToolResultDTOs.PromptReply(
-            prompt: prompt,
-            lines: lines,
-            copyPresetName: copyPreset.name,
-            chatPresetName: chatPreset.name,
-            chatMode: chatPreset.mode.rawValue,
-            includesFiles: resolved.includeFiles,
-            includesFileTree: resolved.rendersFileTree,
-            includesCodemaps: includesCodemaps,
-            includesGitDiff: includesGitDiff,
-            includesUserPrompt: resolved.includeUserPrompt,
-            includesMetaPrompts: resolved.includeMetaPrompts,
-            includesStoredPrompts: hasStoredPrompts,
-            fileTreeMode: resolved.effectiveFileTreeMode.rawValue,
-            codeMapUsage: resolved.codeMapUsage.rawValue,
-            gitInclusion: resolved.gitInclusion.rawValue,
-            effectiveTokens: effectiveTokens,
-            fullFilesTokens: fullFilesTokens,
-            codeMapFileCount: codeMapFileCount,
-            codeMapTokens: codeMapTokens,
-            codeMapFiles: codeMapFiles
-        ), op: op)
-        return try Value(envelope)
     }
 
     private func validateExportAuthority(_ authority: MCPFrozenFileToolAuthority) async throws {
@@ -290,8 +247,7 @@ final class MCPPromptContextToolProvider {
     private func exportPrompt(
         args: [String: Value],
         metadata: MCPRequestMetadata,
-        resolvedContext: MCPResolvedTabContextSnapshot,
-        tabContext: MCPTabContextSnapshot?
+        tabContext: MCPTabContextSnapshot
     ) async throws -> Value {
         guard let rawPath = args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty else {
             throw MCPError.invalidParams("path required for export")
@@ -312,32 +268,28 @@ final class MCPPromptContextToolProvider {
         }
 
         let text = try await withPromptExportPhase(.promptExportContentAssembly) {
-            if let tabContext {
-                try await dependencies.prompt.buildTabClipboardContent(
-                    preset.cfg,
-                    tabContext,
-                    exportLookupContext
-                )
-            } else {
-                try await (dependencies.context.requirePromptVM()).buildClipboard(for: preset.cfg)
-            }
+            try await dependencies.prompt.buildTabClipboardContent(
+                preset.cfg,
+                tabContext,
+                exportLookupContext
+            )
         }
 
         let exportMetadata = try await withPromptExportPhase(.promptExportMetadataAssembly) {
             let pathDisplay = try (dependencies.context.requirePromptVM()).filePathDisplayOption
-            let effectiveContext = tabContext.map { MCPResolvedTabContextSnapshot(snapshot: $0) } ?? resolvedContext
             let files = try await dependencies.prompt.buildExportSelectedFileInfos(
-                effectiveContext,
+                MCPResolvedTabContextSnapshot(snapshot: tabContext),
                 preset.cfg,
-                tabContext?.selection,
+                tabContext.selection,
                 pathDisplay,
                 exportLookupContext
             )
+            let stats = await Self.estimateExportTextStatsOffMain(text)
             return (
                 pathDisplay: pathDisplay,
                 files: files,
-                tokens: TokenCalculationService.estimateTokens(for: text),
-                bytes: text.lengthOfBytes(using: .utf8)
+                tokens: stats.tokens,
+                bytes: stats.bytes
             )
         }
 
@@ -361,7 +313,8 @@ final class MCPPromptContextToolProvider {
                 destination.physicalPath,
                 text,
                 destination.lookupRootScope,
-                destination.mutationRootMappings
+                destination.mutationRootMappings,
+                .init(tabContext.selection.selectedPaths, lookup: exportLookupContext)
             )
             await dependencies.prompt.reachExportPhaseHook(.afterDurableWrite)
             return receipt
@@ -394,8 +347,18 @@ final class MCPPromptContextToolProvider {
                 files: exportMetadata.files,
                 copyPreset: dependencies.prompt.copyPresetDescriptorDTO(preset.effectivePreset)
             ))
-            return try Value(envelope)
+            return try await Self.encodeValueOffMain(envelope)
         }
+    }
+
+    @concurrent
+    private static func encodeValueOffMain(_ dto: some Codable & Sendable) async throws -> Value {
+        try Value(dto)
+    }
+
+    @concurrent
+    private static func estimateExportTextStatsOffMain(_ text: String) async -> (tokens: Int, bytes: Int) {
+        (TokenCalculationService.estimateTokens(for: text), text.lengthOfBytes(using: .utf8))
     }
 
     @concurrent

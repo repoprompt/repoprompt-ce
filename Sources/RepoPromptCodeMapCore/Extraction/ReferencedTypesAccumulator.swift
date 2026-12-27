@@ -161,8 +161,4 @@ struct ReferencedTypesAccumulator {
     func finalizeSorted() -> [String] {
         Array(types).sorted()
     }
-
-    var rawInsertions: Int {
-        rawInsertCount
-    }
 }

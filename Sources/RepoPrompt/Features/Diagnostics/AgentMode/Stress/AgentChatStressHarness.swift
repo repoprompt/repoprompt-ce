@@ -393,17 +393,6 @@
             let assistantText: String
         }
 
-        struct StreamingOverlapLiveBash {
-            let command: String
-            let processID: String
-            let initialResultJSON: String
-            let outputChunks: [String]
-            let finalResultJSON: String
-        }
-
-        static let finalAssistantOverlapBashAssistantChunkStride = 4
-        static let finalAssistantOverlapBashChunkCount = 120
-
         static let encoder: JSONEncoder = {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]

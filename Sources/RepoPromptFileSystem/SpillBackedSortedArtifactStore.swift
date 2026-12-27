@@ -351,12 +351,6 @@ package final class SpillBackedSortedArtifactStore: @unchecked Sendable {
         }
     }
 
-    #if DEBUG
-        package func setCleanupWillEnumerateHandlerForTesting(_ handler: (@Sendable () -> Void)?) {
-            lock.withArtifactLock { cleanupWillEnumerateHandlerForTesting = handler }
-        }
-    #endif
-
     fileprivate func admit(
         _ policy: SpillBackedSortedArtifactResourcePolicy,
         format: some SpillBackedSortedArtifactFormat
@@ -865,15 +859,6 @@ package actor SpillBackedSortedArtifactWriter<Format: SpillBackedSortedArtifactF
 
     package func cancel() {
         abort()
-    }
-
-    package func makeIsolatedWriter() throws -> SpillBackedSortedArtifactWriter<Format> {
-        guard !isClosed else { throw format.error(.closed) }
-        return try store.makeWriter(
-            format: format,
-            header: header,
-            resourcePolicy: policy
-        )
     }
 
     private func flushRun() throws {

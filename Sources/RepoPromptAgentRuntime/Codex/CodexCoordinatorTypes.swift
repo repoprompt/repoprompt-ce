@@ -235,23 +235,3 @@ package enum CodexLiveBashRunningApplyResult: Equatable {
         }
     }
 }
-
-package struct CodexRunningBashProcessScanEntry: Equatable {
-    package let index: Int
-    package let processID: String
-
-    package init(index: Int, processID: String) {
-        self.index = index
-        self.processID = processID
-    }
-}
-
-package struct CodexRunningBashProcessScan: Equatable {
-    package let entries: [CodexRunningBashProcessScanEntry]
-    package let processIDs: Set<String>
-
-    package init(entries: [CodexRunningBashProcessScanEntry], processIDs: Set<String>) {
-        self.entries = entries
-        self.processIDs = processIDs
-    }
-}

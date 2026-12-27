@@ -125,12 +125,6 @@ public actor VCSService {
         return available
     }
 
-    /// Check if git is available on this system.
-    /// Git is assumed available via /usr/bin/git on macOS.
-    public func isGitAvailable() -> Bool {
-        FileManager.default.isExecutableFile(atPath: "/usr/bin/git")
-    }
-
     // MARK: - Repository Resolution
 
     /// Resolve a path to its VCS repository information.

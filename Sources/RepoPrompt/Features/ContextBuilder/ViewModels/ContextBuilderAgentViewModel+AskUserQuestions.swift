@@ -17,52 +17,6 @@ import SwiftUI
 // AgentLogEntry and AgentLogEntryType are defined in Models/Agent/AgentLogModels.swift
 
 extension ContextBuilderAgentViewModel {
-    var questionTimeout: TimeInterval {
-        questionTimeoutSeconds
-    }
-
-    /// Ask the user a clarifying question and wait for their response.
-    /// Called by the ask_user tool implementation in MCPServerViewModel.
-    ///
-    /// Legacy single-question adapter retained for existing in-process callers during migration.
-    @MainActor
-    func askUserQuestion(
-        tabID: UUID,
-        question: String,
-        options: [String]?,
-        context: String?,
-        multiSelect: Bool = false,
-        timeout: TimeInterval? = nil
-    ) async throws -> UserQuestionResponse {
-        let questionID = "response"
-        let interaction = AgentAskUserInteraction(
-            title: "Question",
-            context: context,
-            timeoutSeconds: timeout ?? questionTimeout,
-            questions: [
-                AgentAskUserQuestion(
-                    id: questionID,
-                    question: question,
-                    options: (options ?? []).map { AgentAskUserOption(label: $0) },
-                    allowsMultiple: multiSelect,
-                    allowsCustom: true
-                )
-            ]
-        )
-        let response = try await askUser(tabID: tabID, interaction: interaction, expectedRunID: nil)
-        if response.timedOut {
-            return .timeout(elapsedSeconds: response.elapsedSeconds)
-        }
-        if response.skipped {
-            return .skipped(elapsedSeconds: response.elapsedSeconds)
-        }
-        let answer = response.answersByQuestionID[questionID]
-        if answer?.skipped == true {
-            return .skipped(elapsedSeconds: response.elapsedSeconds)
-        }
-        return .answered(answer?.answers.joined(separator: "\n") ?? "", elapsedSeconds: response.elapsedSeconds)
-    }
-
     /// Ask the user one structured ask_user interaction and wait for their response.
     @MainActor
     func canPresentAskUserInteraction(tabID: UUID, runID: UUID) -> Bool {
@@ -356,33 +310,6 @@ extension ContextBuilderAgentViewModel {
               pendingAskUserIsOwnedByActiveRun(session, interactionID: interactionID)
         else { return }
         try? resolveAskUserResponse(for: session, interactionID: interactionID, skipAll: true)
-    }
-
-    /// Legacy single-question UI shim retained for tests and old call sites during migration.
-    func noteQuestionCardActivity(tabID: UUID, questionID: UUID) {
-        noteAskUserCardActivity(tabID: tabID, interactionID: questionID)
-    }
-
-    /// Legacy single-question UI shim retained for tests and old call sites during migration.
-    func submitQuestionResponse(tabID: UUID, interactionID: UUID, response: String) {
-        guard let session = sessions[tabID],
-              let pending = session.pendingAskUser,
-              pending.interaction.id == interactionID,
-              let question = pending.interaction.questions.first
-        else {
-            debugLog("submitQuestionResponse: no pending question for tab \(tabID)")
-            return
-        }
-        var draft = AgentAskUserDraft(customResponse: response)
-        if let matchedOption = question.optionLabels.first(where: { $0 == response }) {
-            draft = AgentAskUserDraft(selectedOptionLabels: [matchedOption])
-        }
-        try? submitAskUserResponse(tabID: tabID, interactionID: interactionID, draftsByQuestionID: [question.id: draft])
-    }
-
-    /// Legacy single-question UI shim retained for tests and old call sites during migration.
-    func skipQuestion(tabID: UUID, interactionID: UUID) {
-        skipAskUser(tabID: tabID, interactionID: interactionID)
     }
 
     /// Get pending structured ask_user interaction for a specific tab (for UI to query).

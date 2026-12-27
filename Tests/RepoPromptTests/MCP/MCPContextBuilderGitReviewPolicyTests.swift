@@ -136,6 +136,106 @@ final class MCPContextBuilderGitReviewPolicyTests: XCTestCase {
         XCTAssertNil(try MCPGitToolProvider.frozenDefaultRepository(for: generic))
     }
 
+    private enum RootFailure: LocalizedError {
+        case offline
+
+        var errorDescription: String? {
+            "Git-data root offline"
+        }
+    }
+
+    func testArtifactRootFailureDoesNotBypassPublishedCheckoutValidation() async throws {
+        let repo = GitRepoDescriptor(rootURL: URL(fileURLWithPath: "/tmp/frozen-review-target"))
+        let fence = MCPContextBuilderGitPublicationFence(target: Self.target(primaryCheckout: repo))
+        let now = Date()
+        let manifest = GitDiffSnapshotManifest(
+            snapshotID: "other-checkout",
+            generatedAt: now,
+            mode: .standard,
+            compare: "HEAD",
+            compareInput: nil,
+            scope: .all,
+            requestedPaths: nil,
+            fingerprint: .init(headSHA: "abc", baseRef: "HEAD", statusHash: "clean", generatedAt: now),
+            contextLines: 3,
+            detectRenames: true,
+            summary: .init(files: 1, insertions: 1, deletions: 0),
+            files: [],
+            repoKey: repo.repoKey,
+            repoRoot: "/tmp/different-checkout"
+        )
+        for failsToLoad in [true, false] {
+            do {
+                _ = try await MCPContextBuilderGitReviewPolicy().resolvePublishedArtifactRoot(
+                    using: {
+                        if failsToLoad { throw RootFailure.offline }
+                        return WorkspaceRootRef(id: UUID(), name: "git", fullPath: "/tmp/git-data")
+                    },
+                    outcomes: [.init(repository: repo, manifest: manifest, hasPublishedArtifacts: true)],
+                    publishedArtifactSetCount: 1,
+                    fence: fence,
+                    store: WorkspaceFileContextStore()
+                )
+                XCTFail("The reply must reject the other checkout even when auto-selection is unavailable")
+            } catch let error as MCPContextBuilderGitReviewPolicyError {
+                XCTAssertEqual(error, .publishedCheckoutMismatch)
+            }
+        }
+    }
+
+    func testUnfencedArtifactRootFailureRetainsWarning() async throws {
+        let resolution = try await MCPContextBuilderGitReviewPolicy().resolvePublishedArtifactRoot(
+            using: { throw RootFailure.offline },
+            outcomes: [],
+            publishedArtifactSetCount: 1,
+            fence: nil,
+            store: WorkspaceFileContextStore()
+        )
+
+        guard case let .unavailable(reason) = resolution else {
+            return XCTFail("An unavailable root must disable auto-selection")
+        }
+        XCTAssertEqual(reason, "Git-data root offline")
+    }
+
+    func testArtifactRootPropagatesLoaderCancellation() async {
+        do {
+            _ = try await MCPContextBuilderGitReviewPolicy().resolvePublishedArtifactRoot(
+                using: { throw CancellationError() },
+                outcomes: [],
+                publishedArtifactSetCount: 1,
+                fence: nil,
+                store: WorkspaceFileContextStore()
+            )
+            XCTFail("Loader cancellation must not become a readiness warning")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    func testArtifactRootRejectsCancellationDuringLoad() async {
+        let child = Task { @MainActor in
+            try await MCPContextBuilderGitReviewPolicy().resolvePublishedArtifactRoot(
+                using: {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return WorkspaceRootRef(id: UUID(), name: "git", fullPath: "/tmp/git-data")
+                },
+                outcomes: [],
+                publishedArtifactSetCount: 1,
+                fence: nil,
+                store: WorkspaceFileContextStore()
+            )
+        }
+
+        do {
+            _ = try await child.value
+            XCTFail("A cancelled load must not admit auto-selection")
+        } catch {
+            XCTAssertTrue(child.isCancelled)
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
     private static func target(primaryCheckout repo: GitRepoDescriptor) -> ContextBuilderReviewTarget {
         let root = WorkspaceRootRef(id: UUID(), name: repo.displayName, fullPath: repo.rootPath)
         let checkout = ContextBuilderReviewCheckoutTarget(

@@ -938,9 +938,6 @@ final class DomainWorkspacePresentationBridge {
             projectionObservationSubject.eraseToAnyPublisher()
         }
 
-        func suppressSelfEchoForTesting(_ event: DomainWorkspaceEvent) async -> Bool {
-            await suppressSelfEcho(for: event, runID: nil)
-        }
     #endif
 
     /// Records a completed manager application for the still-current incarnation (DEBUG only).
@@ -1379,7 +1376,7 @@ final class DomainWorkspacePresentationBridge {
                         AgentModePerfDiagnostics.increment("workspace.prepare.projectionReplanned")
                     }
                 #endif
-                catalogStore?.storeDecodedModels(prepared.models, for: recordsToDecode)
+                catalogStore?.storeDecodedModels(prepared, for: recordsToDecode)
                 nextModels.merge(prepared.models) { _, prepared in prepared }
                 failedIDs.formUnion(prepared.failedIDs)
             } catch {

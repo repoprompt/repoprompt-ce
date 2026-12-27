@@ -394,7 +394,6 @@ package extension AgentSessionDataService {
     /// the deletion boundary and remove its derived metadata.
     func persistSessionAndMetadata(
         _ session: AgentSession,
-        encodedData: Data,
         fileURL: URL,
         folder: URL,
         isLoadRepair: Bool,
@@ -414,7 +413,8 @@ package extension AgentSessionDataService {
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
         let sessionID = session.id
         let receipt = try await diskWriter.enqueueAndWait(
-            data: encodedData, url: fileURL, protectsSubscriptionBinding: true, location: location, isLoadRepair: isLoadRepair,
+            encode: { try JSONEncoder().encode(session) },
+            url: fileURL, protectsSubscriptionBinding: true, location: location, isLoadRepair: isLoadRepair,
             queuedFiles: session.pendingComposerQueueRecovery?.flatMap(\.attachments) ?? []
         ) {
             try location?.validateAgent(sessionID)

@@ -477,13 +477,16 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         /// Invoked on every candidate read so a test can simulate drift between reads.
         var onCandidatesRead: ((Int) -> Void)?
         private(set) var candidateReadCount = 0
+        var lastExactIncludesLocation: Bool?
+        var lastUUIDIncludesLocation: Bool?
         var exactCandidateReadCount = 0
         var uuidCandidateReadCount = 0
         var onUUIDCandidatesRead: ((Set<UUID>) -> Void)?
 
         func agentSessionLinkCandidate(
-            for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation _: Bool
+            for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
         ) -> AgentSessionLinkEndpointCandidate? {
+            lastExactIncludesLocation = includeLocation
             exactCandidateReadCount += 1
             let candidate = candidatesByEndpoint[endpoint].flatMap(currentCandidate)
             boundedCandidateVisits += candidate == nil ? 0 : 1
@@ -491,8 +494,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         }
 
         func agentSessionLinkCandidates(
-            forSessionIDs sessionIDs: Set<UUID>, includeLocation _: Bool
+            forSessionIDs sessionIDs: Set<UUID>, includeLocation: Bool
         ) -> [UUID: [AgentSessionLinkEndpointCandidate]] {
+            lastUUIDIncludesLocation = includeLocation
             uuidCandidateReadCount += 1
             onUUIDCandidatesRead?(sessionIDs)
             return Dictionary(uniqueKeysWithValues: sessionIDs.map { id in
@@ -2254,6 +2258,28 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
         let observed2 = await fixture.authority.snapshot().activeLinkCount
         XCTAssertEqual(observed2, 0)
+    }
+
+    func testPreviewAndObserverNameUseBoundedReadsAndKeepTheTargetsLocation() throws {
+        let fixture = makeFixture()
+        let host = fixture.host
+        let observer = fixture.observer
+        let target = fixture.target
+        host.candidates += (3 ... 32).map { makeCandidate(windowID: $0) }
+        let scans = host.candidateReadCount
+        let visits = host.boundedCandidateVisits
+
+        let preview = try fixture.bridge.resolveTargetCandidate(
+            observerSessionID: observer.sessionID, rawTargetSessionID: target.sessionID.uuidString,
+            existingOutboundTargetIDs: []
+        ).get()
+        XCTAssertEqual(preview.domainEndpoint, target.domainEndpoint)
+        XCTAssertEqual(preview.locationLabel, "worktree/main")
+        XCTAssertEqual(host.lastUUIDIncludesLocation, true)
+        XCTAssertEqual(fixture.bridge.liveCandidateDisplayName(for: observer.domainEndpoint), "Planning")
+        XCTAssertEqual(host.lastExactIncludesLocation, false)
+        XCTAssertEqual(host.candidateReadCount, scans)
+        XCTAssertEqual(host.boundedCandidateVisits - visits, 2)
     }
 
     func testAmbiguousTargetIsNeverSilentlyResolved() async {
@@ -4659,6 +4685,67 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     }
 
     // MARK: - Unlink and fresh-link recovery
+
+    func testWakeUndoKeepsEditsMadeDuringConfigurationAdmission() async {
+        let fixture = makeFixture()
+        let host = fixture.host
+        let endpoint = fixture.observer.domainEndpoint
+        let replacement = UUID()
+        let before = host.exactCandidateReadCount
+        host.autoWakeTargetsByEndpoint[endpoint] = [UUID()]
+        host.resolveCurrentCandidate = { [weak host] candidate in
+            if let host, host.exactCandidateReadCount == before + 2, candidate.domainEndpoint == endpoint {
+                host.autoWakeTargetsByEndpoint[endpoint] = [replacement]
+                host.resolveCurrentCandidate = nil
+            }
+            return candidate
+        }
+        defer { host.resolveCurrentCandidate = nil }
+
+        let result = await fixture.bridge.restoreAutoWakeTargetSelection(
+            targetSessionID: fixture.target.sessionID, observerSessionID: endpoint.sessionID
+        )
+        guard case .changed = result else { return XCTFail("Expected an additive restore") }
+        XCTAssertEqual(host.autoWakeTargetsByEndpoint[endpoint], [replacement, fixture.target.sessionID])
+    }
+
+    func testWakeUndoRejectsAnAmbiguousObserverInsteadOfUsingTheFirstWindow() async {
+        let fixture = makeFixture()
+        let observer = fixture.observer
+        let duplicate = makeCandidate(windowID: 3, sessionID: observer.sessionID)
+        fixture.host.candidates = [observer, duplicate, fixture.target]
+        fixture.host.autoWakeTargetsByEndpoint[observer.domainEndpoint] = [UUID()]
+        fixture.host.autoWakeTargetsByEndpoint[duplicate.domainEndpoint] = [UUID()]
+        let before = fixture.host.autoWakeTargetsByEndpoint
+
+        XCTAssertTrue(fixture.bridge.autoWakeTargetSelection(observerSessionID: observer.sessionID).isEmpty)
+        let outcome = await fixture.bridge.restoreAutoWakeTargetSelection(
+            targetSessionID: fixture.target.sessionID, observerSessionID: observer.sessionID
+        )
+        guard case .failed = outcome else { return XCTFail("A UUID alone cannot choose a wake policy owner") }
+        XCTAssertEqual(fixture.host.autoWakeTargetsByEndpoint, before)
+    }
+
+    func testWakeUndoRechecksOwnershipAfterConfigurationAdmission() async {
+        let fixture = makeFixture()
+        let observer = fixture.observer
+        let duplicate = makeCandidate(windowID: 3, sessionID: observer.sessionID)
+        let host = fixture.host
+        var reads = 0
+        host.onUUIDCandidatesRead = { [weak host] ids in
+            guard ids == [observer.sessionID] else { return }
+            reads += 1
+            if reads == 2 { host?.candidates.append(duplicate) }
+        }
+        defer { host.onUUIDCandidatesRead = nil }
+
+        let outcome = await fixture.bridge.restoreAutoWakeTargetSelection(
+            targetSessionID: fixture.target.sessionID, observerSessionID: observer.sessionID
+        )
+        XCTAssertEqual(reads, 2)
+        guard case .failed = outcome else { return XCTFail("A duplicate appeared before the write") }
+        XCTAssertTrue(host.autoWakeTargetsByEndpoint.isEmpty)
+    }
 
     /// Undo restores the Auto-wake selection from the *observer's* saved set, whichever row it was
     /// offered on.

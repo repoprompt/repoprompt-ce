@@ -90,12 +90,6 @@ package final class GitProcessLifecycleController: @unchecked Sendable {
         requestTermination(terminationGrace: terminationGrace, isCancellation: false)
     }
 
-    package func shouldKeepNormalTimeout() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return !cancellationRequested && !internalTerminationRequested && !finalized
-    }
-
     /// Serializes timer installation with cancellation/internal termination so
     /// a callback can never revive a timeout after lifecycle termination wins.
     package func installNormalTimeoutIfActive(_ install: () -> Void) {

@@ -166,12 +166,4 @@ extension MCPExternalClientEvent {
     static var eventsDirectoryURL: URL {
         MCPFilesystemConstants.eventsDirectoryURL()
     }
-
-    /// Ensures the events directory exists
-    static func ensureEventsDirectoryExists() throws {
-        try FileManager.default.createDirectory(
-            at: eventsDirectoryURL,
-            withIntermediateDirectories: true
-        )
-    }
 }

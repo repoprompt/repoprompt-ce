@@ -565,20 +565,6 @@ import RepoPromptWorkspaceContext
             }
         }
 
-        func beginPreparationForTesting(
-            preparationID: UUID,
-            scope: DebugWorktreeStartupBenchmarkScope
-        ) throws -> WorktreeStartupPreparationInstrumentation.Recorder {
-            try beginPreparation(preparationID: preparationID, scope: scope)
-        }
-
-        func terminalizePreparationForTesting(
-            preparationID: UUID,
-            state: WorktreeStartupPreparationInstrumentation.TerminalState
-        ) {
-            terminalizePreparation(preparationID, state: state)
-        }
-
         @discardableResult
         func restoreFlags(scope: DebugWorktreeStartupBenchmarkScope, controlID: UUID) throws -> UUID? {
             try WorktreeStartupBenchmarkGate.shared.requireEnabled { _ in
@@ -1913,18 +1899,6 @@ import RepoPromptWorkspaceContext
                 valid: invalidReasons.isEmpty,
                 invalidReasons: invalidReasons.sorted()
             )
-        }
-
-        static func boundaryEvidenceForTesting(
-            _ events: [WorktreeStartupPhase: UInt64],
-            baseline: UInt64
-        ) -> (milestones: [String: Any], valid: Bool, invalidReasons: [String]) {
-            let evidence = boundaryEvidence(events, baseline: baseline)
-            return (evidence.milestones, evidence.valid, evidence.invalidReasons)
-        }
-
-        static var requiredBoundaryPhasesForTesting: [WorktreeStartupPhase] {
-            requiredBoundaryPhases
         }
 
         private static func durationPayload(_ events: [WorktreeStartupPhase: UInt64]) -> [String: UInt64] {

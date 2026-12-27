@@ -139,10 +139,6 @@ struct WorkspaceLandingView: View {
         .frame(maxWidth: maxWidth)
     }
 
-    private var effectiveGreetingText: String {
-        greetingText ?? "Welcome back"
-    }
-
     // MARK: - Legacy Helpers (for compact mode)
 
     private func headerBlock(centered: Bool) -> some View {
@@ -366,28 +362,6 @@ struct WorkspaceChooserResultsView: View {
 }
 
 // MARK: - Help Link Button (underline on hover)
-
-private struct HelpLinkButton: View {
-    let title: String
-    let icon: String
-    let action: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 12))
-                Text(title)
-                    .font(.system(size: 12))
-                    .underline(isHovering)
-            }
-            .foregroundColor(.accentColor)
-        }
-        .buttonStyle(PlainButtonStyle())
-        .onHover { isHovering = $0 }
-    }
-}
 
 private struct ManageButton: View {
     let action: () -> Void

@@ -90,20 +90,6 @@ actor CodexModelPollingService {
             continuations.count
         }
 
-        func test_isSuspendedForManagedSignOut() -> Bool {
-            isSuspendedForManagedSignOut
-        }
-
-        func test_subscriberCountUpdates() -> AsyncStream<Int> {
-            let id = UUID()
-            let (stream, continuation) = AsyncStream<Int>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            testSubscriberCountObservers[id] = continuation
-            continuation.onTermination = { [weak self] _ in
-                Task { await self?.removeTestSubscriberCountObserver(id) }
-            }
-            continuation.yield(continuations.count)
-            return stream
-        }
     #endif
 
     /// Subscribe to model snapshot updates.
@@ -252,9 +238,6 @@ actor CodexModelPollingService {
             }
         }
 
-        private func removeTestSubscriberCountObserver(_ id: UUID) {
-            testSubscriberCountObservers.removeValue(forKey: id)
-        }
     #endif
 
     private func performRefresh() async -> RefreshOutcome {

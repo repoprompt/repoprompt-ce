@@ -183,30 +183,3 @@ private final class CancelSpinnerLayerView: NSView {
         arcLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
     }
 }
-
-struct EmptyChatOverlay: View {
-    let textIsEmpty: Bool
-    @Environment(\.font) private var envFont
-
-    var body: some View {
-        VStack(spacing: 20) {
-            if textIsEmpty {
-                Text("Type a message to send...")
-                    .font(envFont != nil ? envFont!.weight(.semibold).scale(1.5) : .system(size: 19.5, weight: .semibold))
-                    .foregroundColor(.secondary)
-            } else {
-                Text("Hit send or ↵ to start chatting")
-                    .font(envFont != nil ? envFont!.weight(.semibold).scale(1.5) : .system(size: 19.5, weight: .semibold))
-                    .foregroundColor(.secondary)
-            }
-
-            Text("Select files from the sidebar, then ask Oracle for chat, planning, or review help.")
-                .font(envFont ?? .body)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .padding()
-        .background(Color.gray.opacity(0.1))
-        .cornerRadius(10)
-    }
-}

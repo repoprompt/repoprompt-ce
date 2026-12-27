@@ -89,6 +89,9 @@ struct AgentStashedSessionRow: View {
     }
 
     var body: some View {
+        #if DEBUG
+            let _ = AgentSidebarRowRenderProbe.onStashedRowBody?(stashed.id)
+        #endif
         HStack(spacing: metrics.rowSpacing) {
             if showsSelectionPresentation {
                 agentSidebarSelectionButton(isSelected: isSelected, isInteractionEnabled: isInteractionEnabled, title: stashed.tab.name, action: toggleSelection)
@@ -123,15 +126,10 @@ struct AgentStashedSessionRow: View {
                         .hoverTooltip(tooltip)
                         .accessibilityLabel(tooltip)
                     }
-                    if stashed.tab.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: metrics.pinIconSize))
-                            .foregroundStyle(.secondary)
-                    }
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             if let commandProgressKind {
                 ProgressView()
@@ -143,6 +141,11 @@ struct AgentStashedSessionRow: View {
                 agentSidebarRowActionButton(systemImage: "tray.and.arrow.up", isHovered: $isRestoreHovered, highlightColor: .accentColor, tooltip: restoreActionLabel, action: onRestore)
 
                 agentSidebarRowActionButton(systemImage: "trash", isHovered: $isDeleteHovered, highlightColor: .red, tooltip: deleteActionLabel, action: onDelete)
+            } else if stashed.tab.isPinned {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: metrics.pinIconSize))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityLabel("Pinned")
             }
         }
         .padding(.horizontal, metrics.rowHorizontalPadding)

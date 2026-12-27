@@ -49,10 +49,6 @@ package struct WorkspaceFileMutationWriteResult: Equatable {
     package var catalogIneligibility: CatalogRegularFileIneligibilityReason? {
         catalogResult?.ineligibilityReason
     }
-
-    var catalogMaterialized: Bool {
-        materializedFile != nil
-    }
 }
 
 package struct WorkspaceFileMutationService {

@@ -1972,14 +1972,3 @@ private struct SettingsToggleRow: View {
         .cornerRadius(6)
     }
 }
-
-private extension View {
-    @ViewBuilder
-    func contextBuilderKeyboardShortcut(enabled: Bool) -> some View {
-        if enabled {
-            keyboardShortcut(.return, modifiers: .command)
-        } else {
-            self
-        }
-    }
-}

@@ -11,14 +11,6 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
 
-#if DEBUG
-    func routingLog(_ message: @autoclosure () -> String) {
-        // print("[WindowRouting] \(message())")
-    }
-#else
-    func routingLog(_ message: @autoclosure () -> String) {}
-#endif
-
 public typealias MCPWorkspaceSummary = RepoPromptShared.MCPWorkspaceSummary
 
 public typealias MCPComposeTabSummary = RepoPromptShared.MCPComposeTabSummary
@@ -278,15 +270,6 @@ final class WindowRoutingService: Service {
         await updateCachedTools()
     }
 
-    /// Materializes and registers the static M1 routing definitions. The process
-    /// composition owns the returned handle; constructing a service is inert.
-    @MainActor
-    @discardableResult
-    func registerDomainTools() async throws -> MCPDomainToolRegistrationResult {
-        await prepareDomainTools()
-        return try await AppDomainRuntimeComposition.shared.register(self)
-    }
-
     // ---------------------------------------------------------------------
 
     // MARK: Workspace Resolution Helpers
@@ -454,18 +437,6 @@ final class WindowRoutingService: Service {
             rawWorkspaceParam,
             in: workspaces,
             mode: .visibleNameByDefault(action: action, includeHidden: includeHiddenForName)
-        )
-    }
-
-    nonisolated static func test_resolveWorkspaceHiddenMutationReference(
-        _ rawWorkspaceParam: String,
-        workspaces: [WorkspaceModel],
-        hidden: Bool
-    ) throws -> WorkspaceModel {
-        try resolveWorkspaceReference(
-            rawWorkspaceParam,
-            in: workspaces,
-            mode: hidden ? .hide : .unhide
         )
     }
 
@@ -1010,29 +981,6 @@ final class WindowRoutingService: Service {
         }
     }
 
-    private func workspaceMatchesFromDisk(
-        normalizedWorkingDirs: [String],
-        kind: WorkingDirsWorkspaceMatchKind
-    ) async throws -> [WorkspaceMatch] {
-        let windows = windowStates.allWindows
-        guard let inventoryWindow = windows.first else {
-            throw MCPError.invalidParams("No windows available to load workspace list. Open at least one window first.")
-        }
-        let activeWindowSnapshots = Self.activeWorkspaceSnapshots(from: windows)
-        let diskWorkspaces = await loadWorkspaceInventorySnapshot(
-            from: inventoryWindow.workspaceManager,
-            includeHidden: false
-        )
-        return Self.collapsedWorkspaceMatches(
-            normalizedWorkingDirs: normalizedWorkingDirs,
-            kind: kind,
-            diskWorkspaces: diskWorkspaces,
-            activeWindowSnapshots: activeWindowSnapshots,
-            includeActiveWindowWorkspaces: false,
-            includeHidden: false
-        )
-    }
-
     private func workspaceMatchesIncludingActiveWindows(
         normalizedWorkingDirs: [String],
         kind: WorkingDirsWorkspaceMatchKind
@@ -1097,46 +1045,6 @@ final class WindowRoutingService: Service {
         exactMatches.isEmpty ? supersetMatches : exactMatches
     }
 
-    nonisolated static func test_exactWorkspaceMatchForWindowID(
-        _ windowID: Int,
-        matches: [(workspace: WorkspaceModel, showingWindowIDs: [Int])]
-    ) -> WorkspaceModel? {
-        workspaceMatch(
-            inRequestedWindow: windowID,
-            matches: matches.map { match in
-                WorkspaceMatch(workspace: match.workspace, showingWindowIDs: match.showingWindowIDs, kind: .exact)
-            }
-        )?.workspace
-    }
-
-    nonisolated static func test_selectedWorkingDirsWorkspaceMatch(
-        windowID: Int?,
-        exactMatches: [(workspace: WorkspaceModel, showingWindowIDs: [Int])],
-        supersetMatches: [(workspace: WorkspaceModel, showingWindowIDs: [Int])]
-    ) -> (workspace: WorkspaceModel, kind: String, matchedBy: String)? {
-        let matches = workingDirsMatchCandidates(
-            exactMatches: exactMatches.map { match in
-                WorkspaceMatch(workspace: match.workspace, showingWindowIDs: match.showingWindowIDs, kind: .exact)
-            },
-            supersetMatches: supersetMatches.map { match in
-                WorkspaceMatch(workspace: match.workspace, showingWindowIDs: match.showingWindowIDs, kind: .superset)
-            }
-        )
-        guard let selection = selectedWorkingDirsMatch(in: matches, requestedWindowID: windowID) else { return nil }
-        let kindDescription = switch selection.match.kind {
-        case .exact:
-            "exact"
-        case .superset:
-            "superset"
-        }
-        let matchedBy = workingDirsMatchedBy(
-            matchKind: selection.match.kind,
-            candidateCount: matches.count,
-            disambiguatedByWindowID: selection.disambiguatedByWindowID
-        )
-        return (selection.match.workspace, kindDescription, matchedBy)
-    }
-
     nonisolated static func test_collapsedWorkingDirsWorkspaceMatches(
         workingDirs: [String],
         diskWorkspaces: [WorkspaceModel],
@@ -1186,18 +1094,6 @@ final class WindowRoutingService: Service {
         return showingWindowIDs.sorted().first
     }
 
-    nonisolated static func test_preferredOpenWindowID(
-        showingWindowIDs: [Int],
-        selectedWindowID: Int?,
-        focusedWindowID: Int?
-    ) -> Int? {
-        preferredOpenWindowID(
-            showingWindowIDs: showingWindowIDs,
-            selectedWindowID: selectedWindowID,
-            focusedWindowID: focusedWindowID
-        )
-    }
-
     func openRoutingWindow() async throws -> WindowState {
         do {
             return try await windowStates.openNewMainWindow()
@@ -1208,12 +1104,6 @@ final class WindowRoutingService: Service {
         } catch {
             throw MCPError.internalError("Failed to open new window: \(error)")
         }
-    }
-
-    private func openInitializedWindow() async throws -> WindowState {
-        let newWindow = try await openRoutingWindow()
-        await newWindow.workspaceManager.awaitInitialized()
-        return newWindow
     }
 
     private func openNewWindowShowingWorkspace(
@@ -1507,14 +1397,6 @@ final class WindowRoutingService: Service {
         }
     }
 
-    nonisolated static func test_workingDirsMatchedBy(candidateCount: Int, disambiguatedByWindowID: Bool) -> String {
-        workingDirsMatchedBy(matchKind: .exact, candidateCount: candidateCount, disambiguatedByWindowID: disambiguatedByWindowID)
-    }
-
-    nonisolated static func test_supersetWorkingDirsMatchedBy(candidateCount: Int, disambiguatedByWindowID: Bool) -> String {
-        workingDirsMatchedBy(matchKind: .superset, candidateCount: candidateCount, disambiguatedByWindowID: disambiguatedByWindowID)
-    }
-
     private func workingDirsResolution(
         windowID: Int,
         workspace: WorkspaceModel,
@@ -1692,31 +1574,6 @@ final class WindowRoutingService: Service {
         )
         try ensureResolvedWorkspaceIsLoaded(resolution)
         return resolution
-    }
-
-    private func createBlankBindTarget(
-        in window: WindowState,
-        tabName: String?,
-        matchedBy: String,
-        normalizedWorkingDirs: [String]? = nil
-    ) async throws -> ResolvedBindTarget {
-        guard let workspace = window.workspaceManager.activeWorkspace else {
-            throw MCPError.invalidParams("No active workspace in target window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
-        }
-        guard let createdTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank, name: tabName) else {
-            throw MCPError.internalError("Failed to create a blank compose tab in window \(window.windowID).")
-        }
-        return ResolvedBindTarget(
-            windowID: window.windowID,
-            workspaceID: workspace.id,
-            workspaceName: workspace.name,
-            tabID: createdTab.id,
-            tabName: createdTab.name,
-            repoPaths: workspace.repoPaths,
-            matchedBy: matchedBy,
-            createdTab: true,
-            normalizedWorkingDirs: normalizedWorkingDirs
-        )
     }
 
     func resolveWindowForBinding(windowID: Int?) throws -> WindowState {

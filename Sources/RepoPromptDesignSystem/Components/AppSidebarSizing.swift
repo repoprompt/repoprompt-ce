@@ -1,11 +1,5 @@
 import SwiftUI
 
-package enum AppSidebarSizing {
-    package static let minWidth: CGFloat = 325
-    package static let idealWidth: CGFloat = 364
-    package static let maxWidth: CGFloat = 425
-}
-
 package enum AgentSidebarSizing {
     package static let minWidth: CGFloat = 300
     package static let idealWidth: CGFloat = 340

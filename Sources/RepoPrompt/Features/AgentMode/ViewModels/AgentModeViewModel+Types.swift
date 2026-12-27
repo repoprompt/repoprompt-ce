@@ -93,14 +93,33 @@ struct AgentSidebarRenderedActiveRow: Identifiable {
     let showsHeader: Bool
     let isFirstHeader: Bool
     let headerTitle: String
-    /// Set on the first row of a sidebar group section; its header is collapsible.
-    var groupName: String?
-    var isGroupCollapsed = false
-    var groupRowCount = 0
-    /// A collapsed group's first row carries only the header.
+    /// Typed section identifier for the header when `showsHeader` is true.
+    var sectionID: AgentSidebarSectionID?
+    /// Section this row belongs to (present on every row for drag/drop and pin suppression).
+    var containingSection: AgentSidebarSectionID?
+    var isSectionCollapsed = false
+    var sectionRowCount = 0
+    var sectionContainsActive = false
+    var sectionAttentionCount = 0
+    /// True when the row renders inside the dedicated `Pinned` section so inline pin icons hide.
+    var suppressesInlinePinIndicator = false
+    /// A collapsed section's first row carries only the header.
     var hidesRow = false
     /// Set only when a session can render more than once (Overseers tab).
     var occurrenceID: AgentSidebarActiveOccurrenceID?
+
+    /// Convenience accessor for custom group headers.
+    var groupName: String? {
+        sectionID?.groupName
+    }
+
+    var isGroupCollapsed: Bool {
+        sectionID?.groupName != nil && isSectionCollapsed
+    }
+
+    var groupRowCount: Int {
+        sectionID?.groupName != nil ? sectionRowCount : 0
+    }
 
     var id: AgentSidebarActiveOccurrenceID {
         occurrenceID ?? .canonical(session.id)
@@ -120,10 +139,6 @@ extension AgentModeViewModel {
 
     typealias AgentComposerSubmitClaimRejection = AgentSessionComposerSubmitClaimRejection
     typealias AgentComposerSubmitClaimResult = AgentSessionComposerSubmitClaimResult
-
-    typealias RunInteractionStateChangeReason = AgentRunInteractionStateChangeReason
-
-    typealias AgentInteractionTransport = AgentRunInteractionTransport
 
     typealias UIRefreshScope = AgentSessionPresentationRefreshScope
 
@@ -201,22 +216,56 @@ extension AgentModeViewModel {
         var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
 
+    struct ArchivedSidebarProjectionCacheKey: Equatable {
+        let workspaceID: UUID?
+        let rowContentRevision: Int
+        let searchText: String
+        let sortConfig: AgentSidebarSortConfiguration
+        let isAllTab: Bool
+        let stashedTabSignatures: [AgentSessionSidebarStashedTabSignature]
+        let archivedSessionsExpanded: Bool
+        let restorePresentation: SidebarRestorePresentationKey
+        let dateSectionDayBoundaries: AgentSidebarDateSectionBucket.DayBoundaries
+    }
+
+    struct ArchivedSidebarProjection {
+        let tabsForHeader: [StashedTab]
+        let tabsForRows: [StashedTab]
+        let dateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
+        let sessionIDByStashedTabID: [UUID: UUID]
+        let renderedRows: [AgentSidebarRenderedArchivedRow]
+    }
+
     struct SidebarListProjectionCacheKey: Equatable {
         let workspaceID: UUID?
         let sidebarSnapshot: AgentSessionSidebarSnapshot
-        let currentTabID: UUID?
         let composeTabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
         let stashedTabSignatures: [AgentSessionSidebarStashedTabSignature]
         let archivedSessionsExpanded: Bool
         let showComposeTabsWithoutAgentSessions: Bool
         let restorePresentation: SidebarRestorePresentationKey
+        let dateSectionDayBoundaries: AgentSidebarDateSectionBucket.DayBoundaries
         /// Live oversight pairs; non-empty only while the Overseers tab is selected, so link changes
         /// (including a retarget that keeps the same overseers) rebuild that tab and no other.
         var liveOverseerRelations: Set<AgentSidebarOverseerRelation> = []
         /// Live running/waiting tabs; non-empty only while the Active tab is selected.
         var liveActiveTabIDs: Set<UUID> = []
+        /// Live run states keyed by tab ID; populated only when Attention sort mode is active.
+        var liveAttentionRunStates: [UUID: AgentSessionRunState] = [:]
         /// Live unsent foreground draft tabs (opened via New Session before first send).
         var unsentForegroundDraftTabIDs: Set<UUID> = []
+    }
+
+    struct SidebarListProjectionCacheEntry {
+        let key: SidebarListProjectionCacheKey
+        let currentTabID: UUID?
+        /// True when the cached projection depends on `currentTabID` (either a collapsed thread/overseer
+        /// branch was held open for it, or a collapsed section header's active indicator reflects it).
+        let currentTabIDAffectsCollapsedPresentation: Bool
+        /// Tab IDs whose selection would expand a collapsed thread/overseer branch or flip a collapsed
+        /// section header's active indicator.
+        let collapsedSensitiveTabIDs: Set<UUID>
+        let projection: SidebarListProjection
     }
 
     struct SidebarListProjection {
@@ -225,34 +274,25 @@ extension AgentModeViewModel {
         /// An actual switch/queued adoption is unresolved: no outgoing rows and no target headings (§5.3).
         let isOwnerPending: Bool
         let filteredSessions: [SidebarSession]
-        let pagedSessions: [SidebarSession]
-        let effectiveVisibleSessionCount: Int
+        /// Prebuilt rendered active rows (collapsible sections or overseer groups), keyed by row/occurrence id.
+        let renderedActiveRows: [AgentSidebarRenderedActiveRow]
+        var sectionSummaries: [AgentSidebarSectionID: AgentSidebarSectionSummary] = [:]
+        var rootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
+        var availableSectionIDs: [AgentSidebarSectionID] = []
+        var availableGroupNames: [String] = []
+        var hasManualOrder: Bool = false
+        var isRestoringBaseline: Bool = false
         let archivedSessionTabsForHeader: [StashedTab]
-        let pagedArchivedSessionTabsForRows: [StashedTab]
+        let archivedSessionTabsForRows: [StashedTab]
+        let renderedArchivedRows: [AgentSidebarRenderedArchivedRow]
         let archivedDateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
         let archivedSessionIDByStashedTabID: [UUID: UUID]
         let defaultCollapseSeedKeys: [AgentSidebarThreadKey]
         let existingSelectionIdentities: Set<AgentSidebarSelectionIdentity>
         let renderedSelectionOrder: [AgentSidebarSelectionIdentity]
         /// Overseers tab only: prebuilt occurrences (a session may appear under several overseers).
-        /// Nil for every other tab, which renders through the ordinary group/date sections.
+        /// Nil for every other tab, which renders through the ordinary collapsible sections.
         var overseerRenderedRows: [AgentSidebarRenderedActiveRow]?
-
-        var hasMoreSessions: Bool {
-            filteredSessions.count > effectiveVisibleSessionCount
-        }
-
-        var remainingSessionCount: Int {
-            max(0, filteredSessions.count - effectiveVisibleSessionCount)
-        }
-
-        var hasMoreArchivedSessions: Bool {
-            archivedSessionTabsForHeader.count > pagedArchivedSessionTabsForRows.count
-        }
-
-        var remainingArchivedSessionCount: Int {
-            max(0, archivedSessionTabsForHeader.count - pagedArchivedSessionTabsForRows.count)
-        }
     }
 
     struct SidebarBulkMutationTargets: Equatable {
@@ -296,6 +336,7 @@ extension AgentModeViewModel {
         let pinnedOrder: Int?
         let sidebarGroup: String?
         let sidebarGroupOrder: Int?
+        var sidebarGroupItemOrder: Int?
         let color: String?
         let lastModified: Date
     }
@@ -494,12 +535,9 @@ extension AgentModeViewModel {
     /// provider-neutral domain command vocabulary directly.
     typealias AttachmentTurnDisposition = DomainAgentRunAttachmentTurnDisposition
 
-    typealias AttachmentTurnState = AgentAttachmentTurnState
-
     struct NativeSlashPreparedUserTurn: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
         let argumentsText: String
-        let providerText: String
         let bubbleWorkflow: AgentWorkflowDefinition?
         let shouldEnableCodexComputerUse: Bool
     }
@@ -512,17 +550,11 @@ extension AgentModeViewModel {
 
     typealias CodexNativeStartupDisposition = AgentCodexNativeStartupDisposition
 
-    typealias CodexOversizedResumeTarget = AgentCodexOversizedResumeTarget
-
-    typealias CodexResumeTimeoutState = AgentCodexResumeTimeoutState
-
     typealias CodexNativeToolLivenessState = AgentCodexNativeToolLivenessState
 
     typealias BashLiveExecutionState = AgentBashLiveExecutionState
 
     typealias AgentTranscriptAutoFollowArmingState = RepoPromptAgentRuntime.AgentTranscriptAutoFollowArmingState
-
-    typealias DerivedTranscriptSyncState = AgentDerivedTranscriptSyncState
 
     struct ActiveTranscriptFollowBindingState: Equatable {
         var tabID: UUID?
@@ -737,7 +769,6 @@ extension AgentModeViewModel {
     typealias DraftRestorationEvent = AgentComposerDraftRestorationEvent
 
     typealias SlashSkillToken = AgentSlashSkillToken
-    typealias ResolvedSlashSkillInvocation = AgentResolvedSlashSkillInvocation
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     struct ResolvedNativeSlashCommand: Equatable {

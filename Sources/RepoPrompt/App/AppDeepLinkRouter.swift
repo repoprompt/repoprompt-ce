@@ -134,14 +134,18 @@ final class AppDeepLinkRouter {
             guard let window = self.windowStatesManager.allWindows.first(where: {
                 $0.windowID == route.windowID && !$0.isClosing
             }), window.promptManager.activeComposeTabID == route.tabID else { return }
-            let background = MCPBackgroundModeCoordinator.shared
-            Self.revealLoadedSession(
-                minimized: window.nsWindow?.isMiniaturized == true,
-                backgrounded: background.backgroundedWindowID == window.windowID,
-                deminiaturize: { window.nsWindow?.deminiaturize(nil) },
-                restore: background.restore, focus: window.focusWindowIfPossible
-            )
+            Self.revealWindow(window)
         })
+    }
+
+    static func revealWindow(_ window: WindowState) {
+        let background = MCPBackgroundModeCoordinator.shared
+        revealLoadedSession(
+            minimized: window.nsWindow?.isMiniaturized == true,
+            backgrounded: background.backgroundedWindowID == window.windowID,
+            deminiaturize: { window.nsWindow?.deminiaturize(nil) },
+            restore: background.restore, focus: window.focusWindowIfPossible
+        )
     }
 
     static func revealLoadedSession(
@@ -219,6 +223,7 @@ final class AppDeepLinkRouter {
         }
 
         let routingCatalog = await receivingWindow.workspaceManager.workspaceRoutingCatalogSnapshot()
+        guard !Task.isCancelled else { return }
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
         guard liveWindows.contains(where: { $0 === receivingWindow }) else {
             await rerouteOpenCommand(

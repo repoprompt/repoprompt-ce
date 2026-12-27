@@ -56,60 +56,6 @@ extension MCPServerViewModel {
         }
     }
 
-    /// Returns selection-aware workspace records for the resolved tab context snapshot.
-    @MainActor
-    func selectedRecordsForCurrentTabContext(
-        route routeResources: MCPHostRouteResources,
-        metadataOverride: MCPRequestMetadata? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async throws -> [WorkspaceFileRecord] {
-        do {
-            let collections = try await selectionCollectionsForCurrentTabContext(
-                route: routeResources,
-                metadataOverride: metadataOverride,
-                lookupContextOverride: lookupContextOverride
-            )
-            return collections.selected.map(\.entry.file)
-        } catch let error as StabilizedSelectionReadSnapshotError {
-            throw MCPError.invalidParams(error.localizedDescription)
-        }
-    }
-
-    /// Returns the identifiers of files selected in the resolved tab context snapshot.
-    @MainActor
-    func selectedRecordIDsForCurrentTabContext(route routeResources: MCPHostRouteResources) async throws -> Set<UUID> {
-        let collections = try await selectionCollectionsForCurrentTabContext(route: routeResources)
-        var ids = Set(collections.selected.map(\.entry.file.id))
-        if effectiveMCPCodeMapUsage(promptVM.codeMapUsage) == .selected {
-            ids.formUnion(collections.codemap.map(\.entry.file.id))
-        }
-        return ids
-    }
-
-    @MainActor
-    func selectionCollections(
-        for context: MCPTabContextSnapshot,
-        codeMapUsageOverride: CodeMapUsage? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async -> SelectionReplyAssembler.SelectionCollections {
-        let requestedUsage = codeMapUsageOverride ?? promptVM.codeMapUsage
-        let lookupContext: WorkspaceLookupContext = if let lookupContextOverride {
-            lookupContextOverride
-        } else {
-            await self.lookupContext(for: context)
-        }
-        let source = StoredSelectionSource(
-            stored: lookupContext.physicalizeSelection(context.selection),
-            codeMapUsage: effectiveMCPCodeMapUsage(requestedUsage)
-        )
-        return await SelectionReplyAssembler.collect(
-            from: source,
-            owner: self,
-            rootScope: lookupContext.rootScope,
-            lookupContext: lookupContext
-        )
-    }
-
     @MainActor
     func lookupContext(for context: MCPTabContextSnapshot) async -> WorkspaceLookupContext {
         if let authority = context.frozenFileToolAuthority,
@@ -132,60 +78,6 @@ extension MCPServerViewModel {
             ),
             store: promptVM.workspaceFileContextStore
         )
-    }
-
-    @MainActor
-    func selectionCollectionsForCurrentTabContext(
-        route routeResources: MCPHostRouteResources,
-        metadataOverride: MCPRequestMetadata? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async throws -> SelectionReplyAssembler.SelectionCollections {
-        let metadata: MCPRequestMetadata = if let metadataOverride {
-            metadataOverride
-        } else {
-            await captureRequestMetadata()
-        }
-        let resolved = try resolveTabContextSnapshot(
-            route: routeResources,
-            from: metadata,
-            toolName: "selection",
-            startMirroring: false
-        )
-        let stabilized = try stabilizedSelectionReadSnapshot(resolved)
-        return await selectionCollections(
-            for: stabilized.snapshot,
-            lookupContextOverride: lookupContextOverride
-        )
-    }
-
-    @MainActor
-    func physicalSelectionForCurrentTabContext(
-        route routeResources: MCPHostRouteResources,
-        metadataOverride: MCPRequestMetadata? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async throws -> StoredSelection {
-        do {
-            let metadata: MCPRequestMetadata = if let metadataOverride {
-                metadataOverride
-            } else {
-                await captureRequestMetadata()
-            }
-            let resolved = try resolveTabContextSnapshot(
-                route: routeResources,
-                from: metadata,
-                toolName: "selection",
-                startMirroring: false
-            )
-            let stabilized = try stabilizedSelectionReadSnapshot(resolved)
-            let lookupContext: WorkspaceLookupContext = if let lookupContextOverride {
-                lookupContextOverride
-            } else {
-                await self.lookupContext(for: stabilized.snapshot)
-            }
-            return lookupContext.physicalizeSelection(stabilized.snapshot.selection)
-        } catch let error as StabilizedSelectionReadSnapshotError {
-            throw MCPError.invalidParams(error.localizedDescription)
-        }
     }
 
     struct PathFormatter {
@@ -1072,42 +964,6 @@ extension MCPServerViewModel {
             return reply
         }
 
-        static func buildSelectionReply(
-            collections: SelectionCollections,
-            includeBlocks: Bool,
-            display: FilePathDisplay,
-            formatter: PathFormatter,
-            tokens: TokenServices,
-            status: String,
-            extraInvalid: [String],
-            userPresetState: UserPresetState? = nil,
-            copyUsage: CodeMapUsage? = nil,
-            projection: MCPServerViewModel.CopyPresetProjectionConfig? = nil,
-            tokenStatsOverride: ToolResultDTOs.TokenStats? = nil
-        ) async -> ToolResultDTOs.SelectionReply {
-            let filesReply = await buildSelectedFilesReply(
-                collections: collections,
-                formatter: formatter,
-                tokens: tokens,
-                userPresetState: userPresetState,
-                copyUsage: copyUsage,
-                projection: projection
-            )
-
-            return await makeSelectionReply(
-                filesReply: filesReply,
-                collections: collections,
-                includeBlocks: includeBlocks,
-                display: display,
-                status: status,
-                extraInvalid: extraInvalid,
-                userPresetState: userPresetState,
-                tokens: tokens,
-                tokenStatsOverride: tokenStatsOverride,
-                pathProjection: formatter.projection
-            )
-        }
-
         static func makeSelectionReply(
             filesReply: ToolResultDTOs.SelectedFilesReply,
             collections: SelectionCollections,
@@ -1233,34 +1089,6 @@ extension MCPServerViewModel {
                 }
             )
             return contentBlocks + codemapBlocks
-        }
-
-        /// Builds lightweight FileSliceDTO array from collections without token calculations.
-        /// Only produces entries for files with at least one slice.
-        static func buildFileSlices(
-            collections: SelectionCollections,
-            formatter: PathFormatter
-        ) async -> [ToolResultDTOs.FileSliceDTO] {
-            var slices: [ToolResultDTOs.FileSliceDTO] = []
-            slices.reserveCapacity(collections.selected.count)
-
-            for entry in collections.selected {
-                let file = entry.file
-                let ranges = entry.ranges ?? []
-                guard !ranges.isEmpty else { continue }
-
-                let displayPath = await formatter.displayPath(for: file)
-                let metadata = await pathMetadata(for: file, entry: entry.entry, formatter: formatter)
-                let dtoRanges = ranges.map { ToolResultDTOs.LineRangeDTO(range: $0) }
-                slices.append(.init(
-                    path: displayPath,
-                    ranges: dtoRanges,
-                    rootPath: metadata.rootPath,
-                    pathWithinRoot: metadata.pathWithinRoot
-                ))
-            }
-
-            return slices
         }
     }
 

@@ -42,6 +42,8 @@ package protocol AgentCodexControllerHandle: AnyObject {}
 package protocol NativeAgentRuntimeControlling: Actor {
     var hasActiveSession: Bool { get async }
     var hasTurnInFlight: Bool { get async }
+    /// Capture the resume ID and revocable idle decision in the same provider turn.
+    func claimIdleRetirement() async -> (claim: AgentIdleRetirement.Claim, sessionID: String?)?
     var supportsCooperativeSteering: Bool { get async }
     var events: AsyncStream<NativeAgentRuntimeEvent> { get async }
     var eventStreamSnapshot: (generation: UInt64, stream: AsyncStream<NativeAgentRuntimeEvent>) { get async }
@@ -98,6 +100,11 @@ package protocol NativeAgentRuntimeControlling: Actor {
 }
 
 package extension NativeAgentRuntimeControlling {
+    /// Runtimes without a safe detach operation cannot participate in manual reconnect.
+    func claimIdleRetirement() async -> (claim: AgentIdleRetirement.Claim, sessionID: String?)? {
+        nil
+    }
+
     nonisolated func stagePermissionPolicy(_: NativeAgentRuntimePermissionPolicy) -> UInt64? {
         nil
     }

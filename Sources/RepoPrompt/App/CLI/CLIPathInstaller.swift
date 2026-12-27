@@ -55,10 +55,6 @@ enum CLIPathInstaller {
     private static let claudeRPDisallowedTools = ["Read", "Write", "Edit", "Glob", "Grep"]
     private static let claudeRPManagedMarker = ManagedCLIPathPolicy.currentClaudeWrapperMarker
 
-    private static func isManagedClaudeRPScript(_ content: String) -> Bool {
-        ManagedCLIPathPolicy.isManagedWrapper(content)
-    }
-
     /// Path to the stable MCP config file used by claude-rp wrapper.
     private static var claudeRPConfigPath: String {
         MCPConfigExportService.stableWrapperConfigURL.path
@@ -345,23 +341,6 @@ enum CLIPathInstaller {
             return .installedButOutdated
         case .unmanaged:
             return .installedByOther
-        }
-    }
-
-    /// Human-readable description of claude-rp status
-    @MainActor
-    static func claudeRPStatusDescription() -> String {
-        switch checkClaudeRPStatus() {
-        case .notInstalled:
-            "Not installed"
-        case .installed:
-            "Installed at \(claudeRPInstallPath)"
-        case .installedButOutdated:
-            "Installed but needs update"
-        case .installedByOther:
-            "Path exists but not managed by RepoPrompt"
-        case .directoryMissing:
-            "\(installDirectory) does not exist"
         }
     }
 

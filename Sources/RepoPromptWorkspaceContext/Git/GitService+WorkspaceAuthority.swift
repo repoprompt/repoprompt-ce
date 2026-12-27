@@ -151,43 +151,6 @@ package extension GitService {
         )
     }
 
-    /// Returns without issuing Git commands while the retained lease is
-    /// current. Once invalidated, all already accepted signals coalesce into
-    /// one generation-fenced recapture. A changed snapshot, an event during
-    /// recapture, or any later invalidation fails closed and releases the
-    /// consumed fence. No timer or polling path exists.
-    func validateOrRevalidatePendingInitializationAuthorityFence(
-        _ fence: GitWorkspacePendingInitializationAuthorityFence
-    ) async throws -> GitWorkspacePendingInitializationAuthorityFence {
-        switch await workspaceStateAuthority.pendingInitializationFenceDecision(fence) {
-        case .current:
-            return fence
-        case .fallback:
-            await workspaceStateAuthority.releasePendingInitializationAuthorityFence(fence)
-            throw GitWorkspaceAuthorityUnavailableReason.superseded
-        case let .revalidationRequired(latestAcceptedMetadataWatermark):
-            do {
-                let replacement = try await capturePendingInitializationAuthorityFence(
-                    layout: fence.targetLayout,
-                    prefix: fence.repositoryRelativeRootPrefix,
-                    revalidationUsed: true
-                )
-                guard replacement.snapshot == fence.snapshot,
-                      replacement.acceptedMetadataWatermark >= latestAcceptedMetadataWatermark,
-                      await workspaceStateAuthority.pendingInitializationAuthorityFenceIsCurrent(replacement)
-                else {
-                    await workspaceStateAuthority.releasePendingInitializationAuthorityFence(replacement)
-                    throw GitWorkspaceAuthorityUnavailableReason.superseded
-                }
-                await workspaceStateAuthority.releasePendingInitializationAuthorityFence(fence)
-                return replacement
-            } catch {
-                await workspaceStateAuthority.releasePendingInitializationAuthorityFence(fence)
-                throw error
-            }
-        }
-    }
-
     func releasePendingInitializationAuthorityFence(
         _ fence: GitWorkspacePendingInitializationAuthorityFence
     ) async {

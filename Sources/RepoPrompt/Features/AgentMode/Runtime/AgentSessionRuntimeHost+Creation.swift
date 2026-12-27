@@ -54,6 +54,10 @@ extension AgentSessionRuntimeHost {
             throw WorkspaceOpeningAvailability.documentUnavailable
         }
         try await WorkspaceOpeningAvailability.requireAvailable(snapshot)
+        // Decode the captured revision off the main actor. Recheck the unbound editor
+        // after preparation, before allocating a session or changing its binding.
+        let preparation = authority.documentPreparation
+        let baselineWorkspace = try await preparation.workspaceForAgentCreation(from: snapshot.document)
         guard !Task.isCancelled, !route.isClosing,
               workspaceOwnerIsCurrent(),
               membership.permitsBindingPreparation, scope.submissions.isCurrent(submission),
@@ -61,7 +65,6 @@ extension AgentSessionRuntimeHost {
               session.runID == nil, session.activeRunOwnership == nil, !session.runState.isActive,
               snapshot.document.workspaceID == workspaceID
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let baselineWorkspace = try WorkspaceModel.sessionWorkspace(from: snapshot.document)
         var draftMayBeInserted = !baselineWorkspace.composeTabs.contains { $0.id == session.tabID }
         func insertingDraftIfNeeded(in workspace: WorkspaceModel) throws -> (WorkspaceModel, Int) {
             let matches = workspace.composeTabs.indices.filter { workspace.composeTabs[$0].id == session.tabID }
@@ -127,7 +130,7 @@ extension AgentSessionRuntimeHost {
                 var candidate = currentWorkspace
                 candidate.composeTabs[currentIndex].activeAgentSessionID = allocation.sessionID
                 candidate.composeTabs[currentIndex].lastModified = Date()
-                let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(
+                let document = try await preparation.document(
                     for: candidate, fileURL: currentSnapshot.document.fileURL
                 )
                 try requireOrigin()
@@ -148,7 +151,7 @@ extension AgentSessionRuntimeHost {
                       attempt + 1 < maxPublicationAttempts,
                       let latest = await authority.canonicalWorkspaceSnapshot(workspaceID),
                       canRebase(on: latest),
-                      let latestWorkspace = try? WorkspaceModel.sessionWorkspace(from: latest.document)
+                      let latestWorkspace = try? await preparation.workspaceForAgentCreation(from: latest.document)
                 else {
                     throw AgentHostWorkspaceResources.Failure.contextUnavailable
                 }

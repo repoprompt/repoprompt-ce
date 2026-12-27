@@ -42,15 +42,6 @@ package final class PatternPool {
     }
 
     #if DEBUG
-        package var countForTesting: Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return set.count
-        }
-
-        package var capacityForTesting: Int {
-            maxEntries
-        }
 
         package func resetForTesting() {
             lock.lock()

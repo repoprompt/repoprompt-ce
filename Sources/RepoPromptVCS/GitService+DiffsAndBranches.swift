@@ -465,36 +465,6 @@ package extension GitService {
         )
     }
 
-    /// Get diff for specific files with error handling per file
-    /// Returns tuple of (combinedDiff, failedFiles)
-    func getDiffWithFailures(for files: [String], at repoURL: URL) async -> (String, [String]) {
-        var combinedDiff = ""
-        var failedFiles: [String] = []
-
-        // Try to get diff for all files at once first
-        do {
-            let diff = try await getDiff(for: files, at: repoURL)
-            return (diff, [])
-        } catch {
-            // If batch diff fails, try each file individually
-            for file in files {
-                do {
-                    let fileDiff = try await getDiff(for: [file], at: repoURL)
-                    if !fileDiff.isEmpty {
-                        combinedDiff += fileDiff
-                        if !combinedDiff.hasSuffix("\n") {
-                            combinedDiff += "\n"
-                        }
-                    }
-                } catch {
-                    failedFiles.append(file)
-                }
-            }
-        }
-
-        return (combinedDiff, failedFiles)
-    }
-
     /// Get list of local branches with last commit dates
     func getLocalBranches(at repoURL: URL, limit: Int? = nil) async throws -> [VCSBranch] {
         var arguments = [

@@ -295,19 +295,6 @@ extension WorkspaceFileContextStore {
         return true
     }
 
-    func releaseReadyCodemapArtifactDemandRetain(
-        _ ticket: WorkspaceCodemapArtifactDemandTicket,
-        deadline: ContinuousClock.Instant? = nil
-    ) async -> Bool {
-        guard codemapDemandIsCurrent(ticket),
-              let record = codemapSessionsByRootEpoch[ticket.rootEpoch]?
-              .demandsByFileID[ticket.fileID],
-              codemapTicketsShareDemand(record.ticket, ticket),
-              case .ready = record.result
-        else { return false }
-        return await cancelCodemapArtifactDemand(ticket, deadline: deadline)
-    }
-
     func codemapDeadlineIsCurrent(_ deadline: ContinuousClock.Instant?) -> Bool {
         !Task.isCancelled && deadline.map { ContinuousClock.now < $0 } != false
     }
@@ -439,38 +426,11 @@ extension WorkspaceFileContextStore {
             codemapPresentationRenderHookForTesting = handler
         }
 
-        func codemapPathQuiescenceWaiterCountForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch
-        ) -> Int {
-            codemapPathQuiescenceWaitersByRootEpoch[rootEpoch]?.count ?? 0
-        }
-
         func codemapPathFenceCountForTesting(rootID: UUID, relativePath: String) -> Int {
             let path = StandardizedPath.relative(relativePath)
             return codemapPathFenceTokensByID.values.count { token in
                 token.rootEpoch.rootID == rootID && token.standardizedRelativePaths.contains(path)
             }
-        }
-
-        func discardedCodemapPathFenceReleaseCountForTesting() -> Int {
-            discardedCodemapPathFenceReleaseCounterForTesting
-        }
-
-        func pendingCodemapGraphIndexRescheduleCountForTesting() -> Int {
-            codemapGraphIndexBuildReschedulePendingRootEpochs.count
-        }
-
-        func revokeReadyCodemapArtifactContributionForTesting(
-            _ ticket: WorkspaceCodemapArtifactDemandTicket
-        ) async -> Bool {
-            guard codemapDemandIsCurrent(ticket),
-                  let engine = codemapSessionsByRootEpoch[ticket.rootEpoch]?.engine
-            else { return false }
-            return await engine.revokeReadyArtifact(
-                rootEpoch: ticket.rootEpoch,
-                fileID: ticket.fileID,
-                requestGeneration: ticket.requestGeneration
-            )
         }
 
         func codemapPresentationOperationCountsForTesting() -> CodemapPresentationOperationCounts {
@@ -520,26 +480,6 @@ extension WorkspaceFileContextStore {
             )
         }
 
-        func codemapArtifactDemandRetainCountForTesting(
-            _ ticket: WorkspaceCodemapArtifactDemandTicket
-        ) -> Int {
-            guard let record = codemapSessionsByRootEpoch[ticket.rootEpoch]?
-                .demandsByFileID[ticket.fileID],
-                codemapTicketsShareDemand(record.ticket, ticket)
-            else { return 0 }
-            return record.retainIDs.count
-        }
-
-        func codemapArtifactDemandWaiterCountForTesting(
-            _ ticket: WorkspaceCodemapArtifactDemandTicket
-        ) -> Int {
-            guard let record = codemapSessionsByRootEpoch[ticket.rootEpoch]?
-                .demandsByFileID[ticket.fileID],
-                codemapTicketsShareDemand(record.ticket, ticket)
-            else { return 0 }
-            return record.completion.waiterCount
-        }
-
         func waitForCodemapArtifactDemandCompletionForTesting(
             _ ticket: WorkspaceCodemapArtifactDemandTicket
         ) async -> WorkspaceCodemapArtifactDemandResult {
@@ -559,48 +499,6 @@ extension WorkspaceFileContextStore {
             return codemapArtifactDemandStatus(ticket)
         }
 
-        func codemapArtifactDemandRetainCountForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch,
-            fileID: UUID
-        ) -> Int {
-            codemapSessionsByRootEpoch[rootEpoch]?.demandsByFileID[fileID]?.retainIDs.count ?? 0
-        }
-
-        struct CodemapArtifactDemandCleanupSnapshot: Equatable {
-            let demandRecordPresent: Bool
-            let bundlePresent: Bool
-            let ownerCount: Int
-            let liveOverlayPresent: Bool
-        }
-
-        func codemapArtifactDemandCleanupSnapshotForTesting(
-            _ ticket: WorkspaceCodemapArtifactDemandTicket
-        ) async -> CodemapArtifactDemandCleanupSnapshot {
-            let session = codemapSessionsByRootEpoch[ticket.rootEpoch]
-            let demandRecordPresent = session?.demandsByFileID[ticket.fileID] != nil
-            let bundlePresent = session?.bundlesByRequestID[ticket.requestID] != nil
-            let engine = session?.engine
-            let ownerCount = await engine?.accounting().ownerCount ?? 0
-            let liveBundle = await engine?.freezeReadyArtifact(
-                rootEpoch: ticket.rootEpoch,
-                fileID: ticket.fileID,
-                requestGeneration: ticket.requestGeneration
-            )
-            let liveOverlayPresent = liveBundle != nil
-            liveBundle?.close()
-            return CodemapArtifactDemandCleanupSnapshot(
-                demandRecordPresent: demandRecordPresent,
-                bundlePresent: bundlePresent,
-                ownerCount: ownerCount,
-                liveOverlayPresent: liveOverlayPresent
-            )
-        }
-
-        func codemapPresentationRetainCountForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch
-        ) -> Int {
-            codemapSessionsByRootEpoch[rootEpoch]?.presentationRecordsByID.count ?? 0
-        }
     #endif
 
     func performCodemapSetup(
@@ -1500,58 +1398,6 @@ extension WorkspaceFileContextStore {
         yieldCodemapMarkerReadiness(event)
         return true
     }
-
-    #if DEBUG
-        func acceptCodemapMarkerReadinessUpdateForTesting(
-            _ update: WorkspaceCodemapMarkerReadinessUpdate
-        ) async -> Bool {
-            guard let authority = codemapSessionsByRootEpoch[update.rootEpoch]?.authority else {
-                return false
-            }
-            return await acceptCodemapMarkerReadinessUpdate(update, authority: authority)
-        }
-
-        func codemapMarkerReadinessSnapshotForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch
-        ) -> (revision: UInt64, changes: [WorkspaceCodemapMarkerReadinessChange])? {
-            codemapSessionsByRootEpoch[rootEpoch].map {
-                (
-                    revision: $0.markerReadinessRevision,
-                    changes: $0.markerReadinessByFileID.values.sorted {
-                        $0.standardizedRelativePath < $1.standardizedRelativePath
-                    }
-                )
-            }
-        }
-
-        @discardableResult
-        func clearCodemapMarkerReadinessForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch,
-            fileID: UUID
-        ) -> Bool {
-            guard var session = codemapSessionsByRootEpoch[rootEpoch],
-                  let removed = session.markerReadinessByFileID.removeValue(forKey: fileID)
-            else { return false }
-            let pathGeneration = session.pathGenerationsByRelativePath[
-                removed.standardizedRelativePath
-            ] ?? session.authority.ingressGeneration
-            let change = WorkspaceCodemapMarkerReadinessChange(
-                fileID: removed.fileID,
-                standardizedRelativePath: removed.standardizedRelativePath,
-                requestGeneration: pathGeneration,
-                pathGeneration: pathGeneration,
-                state: .unavailable
-            )
-            session.markerReadinessRevision &+= 1
-            codemapSessionsByRootEpoch[rootEpoch] = session
-            yieldCodemapMarkerReadiness(WorkspaceCodemapMarkerReadinessEvent(
-                rootEpoch: rootEpoch,
-                revision: session.markerReadinessRevision,
-                changes: [change]
-            ))
-            return true
-        }
-    #endif
 
     func codemapManifestCandidate(
         rootEpoch: WorkspaceCodemapRootEpoch,

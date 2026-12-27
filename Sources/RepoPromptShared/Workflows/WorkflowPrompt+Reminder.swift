@@ -114,7 +114,4 @@ Continue with your task using these tools.
 """
 	}
 
-	/// CLI variant of rp-mcp (reminder) - uses rpce-cli commands.
-	static var rpReminderCLI: String { rpReminder(variant: .cli) }
-
 }

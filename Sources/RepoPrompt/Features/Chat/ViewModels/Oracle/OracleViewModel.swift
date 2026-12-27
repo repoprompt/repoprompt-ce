@@ -172,17 +172,6 @@ final class OracleViewModel {
         }
     }
 
-    /// Estimate tokens for the conversation history that will actually be
-    /// re-sent with the next prompt.  This follows the same compression rules
-    /// used in `buildConversationEntries()`.
-    func estimateHistoryTokens() -> Int {
-        guard let sessionID = currentSessionID else { return 0 }
-        let entries = buildConversationEntries(for: sessionID)
-        return entries.reduce(0) { partial, entry in
-            partial + TokenCalculationService.estimateTokens(for: entry.content)
-        }
-    }
-
     @MainActor
     func updateUpcomingInputTokenText() {
         // Cancel any previous run
@@ -465,10 +454,6 @@ final class OracleViewModel {
             return nil
         }
         return stableScopedSession(loaded)
-    }
-
-    var isAnySessionStreaming: Bool {
-        !streamingSessions.isEmpty
     }
 
     @MainActor
@@ -838,12 +823,6 @@ final class OracleViewModel {
 
         func loadSessionsFromWorkspaceForTesting(_ workspace: WorkspaceModel?) async {
             await handleWorkspaceSwitched(to: workspace)
-        }
-
-        func setOracleReviewPackagingTraceObserverForTesting(
-            _ observer: OracleReviewPackagingTraceContext.Observer?
-        ) {
-            oracleReviewPackagingTraceObserverForTesting = observer
         }
 
         func setOracleRetryTaskForTesting(_ task: Task<Void, Error>?) {

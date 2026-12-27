@@ -296,7 +296,8 @@ class FakeGitHub:
         self.artifacts = []
         self.annotations = [{'annotation_level': 'failure', 'message': STARTUP}]
         self.log = ''
-        self.main = self.run['head_sha']
+        self.main = BASE if self.run['event'] == 'pull_request' else self.run['head_sha']
+        self.merge_ref = MERGE
         self.latest = self.run['id']
         self.pull = {'state': 'open', 'merged': False,
                      'head': {'sha': SHA, 'ref': 'fix/ci', 'repo': {'full_name': REPOSITORY}},
@@ -323,6 +324,8 @@ class FakeGitHub:
             return {'workflow_runs': [{'id': self.latest}]}
         if path == 'pulls/7':
             return self.pull
+        if path == 'git/ref/pull/7/merge':
+            return {'object': {'sha': self.merge_ref}}
         if path == 'git/commits/' + MERGE:
             return self.merge
         if path.startswith('actions/jobs/') and path.endswith('/logs'):
@@ -394,19 +397,56 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(recovery.recover(api, payload, True)[0].action, 'none')
                 self.assertEqual(api.writes, [])
 
-    def test_pr_head_base_and_open_state_are_current(self):
+    def pr_candidate(self):
         reference = {'path': REPOSITORY + '/' + recovery.PRODUCT_WORKFLOW + '@' + MERGE,
                      'sha': MERGE, 'ref': 'refs/pull/7/merge'}
         run = source(event='pull_request', head_branch='fix/ci', pull_requests=[{'number': 7}],
                      referenced_workflows=[reference])
-        self.assertEqual(recovery.recover(FakeGitHub(run), event(run), False)[0].action, 'retry_failed')
+        return FakeGitHub(run)
+
+    def test_current_merge_can_recover_when_pull_base_reports_the_branch_point(self):
+        api = self.pr_candidate()
+        api.pull['base']['sha'] = 'd' * 40
+        self.assertEqual(recovery.recover(api, event(api.run), True)[0].action, 'retry_failed')
+        self.assertEqual(api.writes, ['actions/runs/101/rerun-failed-jobs'])
+
+    def test_stale_pull_snapshot_cannot_authorize_retry_after_main_advances(self):
+        api = self.pr_candidate()
+        api.main = 'd' * 40
+        self.assertEqual(recovery.recover(api, event(api.run), True)[0].action, 'none')
+        self.assertEqual(api.writes, [])
+
+    def test_moved_merge_ref_blocks_recovery_even_if_the_two_branches_look_current(self):
+        api = self.pr_candidate()
+        api.merge_ref = 'd' * 40
+        self.assertEqual(recovery.recover(api, event(api.run), True)[0].action, 'none')
+        self.assertEqual(api.writes, [])
+
+    def test_recheck_live_refs_before_submitting_recovery(self):
+        for name in ('main', 'merge_ref'):
+            with self.subTest(name=name):
+                api = self.pr_candidate()
+                request = api.request
+
+                def move_ref(path, *args, **kwargs):
+                    if path == 'actions/runs/101' and api.run_reads == 1:
+                        setattr(api, name, 'd' * 40)
+                    return request(path, *args, **kwargs)
+
+                with mock.patch.object(api, 'request', side_effect=move_ref):
+                    self.assertEqual(recovery.recover(api, event(api.run), True)[0].action, 'none')
+                self.assertEqual(api.writes, [])
+
+    def test_pr_head_base_and_open_state_are_current(self):
+        api = self.pr_candidate()
+        self.assertEqual(recovery.recover(api, event(api.run), False)[0].action, 'retry_failed')
         for kind in ('head', 'base', 'closed', 'fork', 'missing_merge', 'ambiguous_merge', 'wrong_parents'):
             with self.subTest(kind=kind):
-                api = FakeGitHub(run)
+                api = self.pr_candidate()
                 if kind == 'head':
                     api.pull['head']['sha'] = 'c' * 40
                 elif kind == 'base':
-                    api.pull['base']['sha'] = 'c' * 40
+                    api.pull['base']['ref'] = 'release'
                 elif kind == 'closed':
                     api.pull['state'] = 'closed'
                 elif kind == 'fork':
@@ -429,6 +469,7 @@ class ControllerTests(unittest.TestCase):
                      referenced_workflows=[reference])
         api = FakeGitHub(run)
         api.pull['base']['sha'] = current_base
+        api.main = current_base
         self.assertEqual(recovery.recover(api, event(api.run), True)[0].action, 'none')
         self.assertEqual(api.writes, [])
 

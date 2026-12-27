@@ -1310,6 +1310,30 @@ import XCTest
             }
         }
 
+        func testDeferredRouteRecoveryRequiresPhysicalSocketDisconnect() async throws {
+            try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, receipt, route in
+                let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
+                session.runState = .completed
+                XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred route recovery"))
+                await manager.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: true)
+                let retained = await manager.deferredTransports[agent.runID]
+                XCTAssertEqual(retained?.policyID, receipt.policyID)
+                XCTAssertNil(agent.host.route.runRouteBindings.connectionID(forRunID: agent.runID))
+                XCTAssertTrue(manager.hasLiveProviderInputConnection(route))
+                let warm = await ACPDeferredRouteRecovery.droppedTransport(runID: agent.runID, network: manager)
+                XCTAssertNil(warm)
+
+                agent.endpoint.client.close()
+                let disconnected = await Self.waitUntil { !manager.hasLiveProviderInputConnection(route) }
+                XCTAssertTrue(disconnected)
+                let dropped = await ACPDeferredRouteRecovery.droppedTransport(runID: agent.runID, network: manager)
+                XCTAssertEqual(dropped?.route, route)
+                XCTAssertEqual(dropped?.policyID, receipt.policyID)
+                XCTAssertEqual(dropped?.providerPID, getpid())
+                XCTAssertEqual(dropped?.writer, retained?.binding.writer)
+            }
+        }
+
         func testAntigravityWarmLinkTabCleanupDropsCompletedEvidence() async throws {
             try await checkWarmLink(.closedTab)
         }
@@ -8392,7 +8416,7 @@ import XCTest
         case routingServiceUnavailable
     }
 
-    private extension ServerNetworkManager {
+    extension ServerNetworkManager {
         func debugInstallAntigravityToolListPacerForTesting(_ pacer: MCPToolListAdmissionPacer) {
             antigravityToolListPacer.dropAllWaiters()
             antigravityToolListPacer = pacer

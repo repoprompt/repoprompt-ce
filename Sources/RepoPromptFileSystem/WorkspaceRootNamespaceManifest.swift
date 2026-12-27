@@ -154,10 +154,6 @@ package enum WorkspaceRootNamespaceManifestReaderValidationState: Equatable {
     case failed
 }
 
-package struct WorkspaceRootNamespaceManifestReaderConsumptionToken: Equatable {
-    fileprivate let id: UUID
-}
-
 /// A forward-only reader over one identity-validated descriptor. Yielded
 /// records remain provisional until `next()` returns `nil`, at which point the
 /// footer, counts, ordering, artifact identity, and exact EOF are verified.
@@ -174,7 +170,6 @@ package final class WorkspaceRootNamespaceManifestReader: @unchecked Sendable {
     private var fileCount: UInt64 = 0
     private var directoryCount: UInt64 = 0
     private var payloadByteCount: UInt64 = 0
-    private var exclusiveConsumerID: UUID?
     private let lock = NSLock()
 
     package init(descriptor: Int32, lease: WorkspaceRootNamespaceManifestLease) throws {
@@ -198,77 +193,6 @@ package final class WorkspaceRootNamespaceManifestReader: @unchecked Sendable {
     package func next() throws -> WorkspaceRootNamespaceRecord? {
         lock.lock()
         defer { lock.unlock() }
-        guard exclusiveConsumerID == nil else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "reader is owned by an exclusive transaction"
-            )
-        }
-        return try nextLocked()
-    }
-
-    package func beginExclusiveConsumption() throws -> WorkspaceRootNamespaceManifestReaderConsumptionToken {
-        lock.lock()
-        defer { lock.unlock() }
-        guard exclusiveConsumerID == nil else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "reader is owned by an exclusive transaction"
-            )
-        }
-        guard validationState == .reading,
-              recordCount == 0,
-              previousPath == nil
-        else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "reader transaction requires a pristine source"
-            )
-        }
-        let token = WorkspaceRootNamespaceManifestReaderConsumptionToken(id: UUID())
-        exclusiveConsumerID = token.id
-        return token
-    }
-
-    package func next(
-        exclusive token: WorkspaceRootNamespaceManifestReaderConsumptionToken
-    ) throws -> WorkspaceRootNamespaceRecord? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard exclusiveConsumerID == token.id else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "invalid reader transaction ownership"
-            )
-        }
-        return try nextLocked()
-    }
-
-    package func completeExclusiveConsumption(
-        _ token: WorkspaceRootNamespaceManifestReaderConsumptionToken
-    ) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard exclusiveConsumerID == token.id else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "invalid reader transaction ownership"
-            )
-        }
-        guard validationState == .verified else {
-            throw WorkspaceRootNamespaceManifestError.corrupt(
-                "source reader did not reach verified EOF"
-            )
-        }
-        exclusiveConsumerID = nil
-    }
-
-    package func abandonExclusiveConsumption(
-        _ token: WorkspaceRootNamespaceManifestReaderConsumptionToken
-    ) {
-        lock.lock()
-        defer { lock.unlock() }
-        if exclusiveConsumerID == token.id {
-            exclusiveConsumerID = nil
-        }
-    }
-
-    private func nextLocked() throws -> WorkspaceRootNamespaceRecord? {
         switch validationState {
         case .verified:
             return nil
