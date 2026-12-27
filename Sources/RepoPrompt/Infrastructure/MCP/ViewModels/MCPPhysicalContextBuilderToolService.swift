@@ -611,16 +611,7 @@ enum MCPPhysicalContextBuilderToolService {
                    planReply != nil || reviewReply != nil
                 {
                     let resultForExport = makeResult(oracleExportPath: nil)
-                    let markdown = ToolOutputFormatter.formatDiscoverContext(value: resultForExport.toMCPValue())
-                        .compactMap { block -> String? in
-                            switch block {
-                            case .text(text: let text, annotations: _, _meta: _):
-                                return text
-                            default:
-                                return nil
-                            }
-                        }
-                        .joined(separator: "\n")
+                    let markdown = await Self.formatExportMarkdown(resultForExport)
                     let exportMode = responseType?.rawValue ?? planReply?.mode ?? reviewReply?.mode ?? "response"
                     let chatID = planReply?.shortId ?? reviewReply?.shortId
                     guard let capturedOracleExportDestination else {
@@ -652,6 +643,20 @@ enum MCPPhysicalContextBuilderToolService {
             }
             return try await runContextBuilderAndPlan()
         }
+    }
+
+    @concurrent
+    private static func formatExportMarkdown(_ result: ContextBuilderToolResult) async -> String {
+        ToolOutputFormatter.formatDiscoverContext(value: result.toMCPValue())
+            .compactMap { block -> String? in
+                switch block {
+                case let .text(text: text, annotations: _, _meta: _):
+                    text
+                default:
+                    nil
+                }
+            }
+            .joined(separator: "\n")
     }
 
     private static func withHeartbeat<T: Sendable>(

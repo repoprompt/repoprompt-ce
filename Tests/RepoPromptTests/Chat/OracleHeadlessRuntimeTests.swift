@@ -201,6 +201,86 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
         XCTAssertFalse(observed.contains { $0.contains("late") }, "late chunk leaked after abort: \(observed)")
     }
 
+    func testExecuteRunsOffMainActorAndCoalescesRapidProgressUpdates() async throws {
+        let tabID = UUID()
+        let sendRanOnMainThread = LateChunkRecorder()
+        let progressSnapshots = LateChunkRecorder()
+        let runtime = OracleHeadlessRuntime(
+            sendPrompt: { _, _ in
+                await sendRanOnMainThread.record(Thread.isMainThread ? "main" : "background")
+                let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                    for index in 1 ... 10 {
+                        continuation.yield(
+                            ChatStreamOutput(
+                                text: "chunk-\(index) ",
+                                reasoning: "r\(index)",
+                                tokens: ChatTokenInfo(),
+                                terminalOutcome: index == 10 ? .completed : nil
+                            )
+                        )
+                    }
+                    continuation.finish()
+                }
+                return (UUID(), stream)
+            },
+            cancelStream: { _ in },
+            cleanupConversation: { _, _ in },
+            progressThrottleInterval: .seconds(10)
+        )
+
+        let output = try await runtime.execute(
+            message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
+            model: .claude4Sonnet,
+            tabID: tabID,
+            completionPolicy: .providerCompleted,
+            onProgress: { text, _ in Task { await progressSnapshots.record(text) } }
+        )
+
+        XCTAssertEqual(output.text, (1 ... 10).map { "chunk-\($0)" }.joined(separator: " "))
+        XCTAssertFalse(runtime.hasActiveStream(for: tabID))
+        let threads = await sendRanOnMainThread.values()
+        XCTAssertEqual(threads, ["background"])
+        try await Self.waitUntil("coalesced first and terminal progress delivered") {
+            let values = await progressSnapshots.values()
+            return values.count == 2 && values.first == "chunk-1 " && values.last?.hasSuffix("chunk-10 ") == true
+        }
+    }
+
+    func testProgressCoalescerFlushesTrailingEdgeWhileStreamStaysOpen() async throws {
+        let tabID = UUID()
+        let progressSnapshots = LateChunkRecorder()
+        let streamPair = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let runtime = OracleHeadlessRuntime(
+            sendPrompt: { _, _ in (UUID(), streamPair.stream) },
+            cancelStream: { _ in },
+            cleanupConversation: { _, _ in },
+            progressThrottleInterval: .milliseconds(25)
+        )
+
+        let execution = Task {
+            try await runtime.execute(
+                message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
+                model: .claude4Sonnet,
+                tabID: tabID,
+                completionPolicy: .providerCompleted,
+                onProgress: { text, _ in Task { await progressSnapshots.record(text) } }
+            )
+        }
+
+        streamPair.continuation.yield(ChatStreamOutput(text: "one", reasoning: nil, tokens: ChatTokenInfo()))
+        streamPair.continuation.yield(ChatStreamOutput(text: " two", reasoning: nil, tokens: ChatTokenInfo()))
+        try await Self.waitUntil("trailing progress flushed while stream stays open") {
+            await progressSnapshots.values().last == "one two"
+        }
+
+        streamPair.continuation.yield(
+            ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed)
+        )
+        streamPair.continuation.finish()
+        let output = try await execution.value
+        XCTAssertEqual(output.text, "one two")
+    }
+
     private static func waitUntil(
         _ description: String,
         timeout: Duration = .seconds(5),
