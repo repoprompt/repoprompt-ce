@@ -1056,7 +1056,7 @@ extension OracleViewModel {
         agentModeSessionID: UUID? = nil,
         agentModeRunID: UUID? = nil,
         completionPolicy: OracleResponseCompletionPolicy = .interactive,
-        onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil
+        onProgress: (@MainActor @Sendable (_ text: String, _ reasoning: String?) -> Void)? = nil
     ) async throws -> ChatSendReply {
         // Check cancellation at entry
         try Task.checkCancellation()

@@ -6,7 +6,6 @@ import RepoPromptDomainRuntime
 
 /// Storage is qualified by the admitted workspace, including its custom sidecar location.
 /// The presenter observes completed writes and never supplies the conversation for a host send.
-@MainActor
 struct OracleConversationHistory {
     enum Change {
         case turnStarted(ChatSession, queryID: UUID, message: String, modelName: String, presenter: ObjectIdentifier?, cancel: @MainActor () -> Void)
@@ -19,7 +18,7 @@ struct OracleConversationHistory {
         case finished(invocationID: UUID)
     }
 
-    static let changes = PassthroughSubject<(UUID, Change), Never>()
+    @MainActor static let changes = PassthroughSubject<(UUID, Change), Never>()
 
     private struct ActiveTurn {
         let session: ChatSession
@@ -37,15 +36,17 @@ struct OracleConversationHistory {
         var laneModels: [OracleLaneID: Change] = [:]
     }
 
-    private static var activeTurns: [UUID: ActiveTurn] = [:]
-    private static var activeGroups: [UUID: ActiveGroup] = [:]
+    @MainActor private static var activeTurns: [UUID: ActiveTurn] = [:]
+    @MainActor private static var activeGroups: [UUID: ActiveGroup] = [:]
 
+    @MainActor
     static func cancelSingles(workspaceID: UUID) {
         for turn in activeTurns.values where turn.session.workspaceID == workspaceID && turn.session.oracleGroupID == nil {
             turn.cancel()
         }
     }
 
+    @MainActor
     static func replay(workspaceID: UUID, receive: (Change) -> Void) {
         for (invocationID, group) in activeGroups where group.workspaceID == workspaceID {
             receive(.group(group.document, invocationID: invocationID))
@@ -59,6 +60,7 @@ struct OracleConversationHistory {
         }
     }
 
+    @MainActor
     func publish(_ change: Change) {
         switch change {
         case let .turnStarted(session, queryID, _, _, _, cancel):
@@ -82,6 +84,7 @@ struct OracleConversationHistory {
         Self.changes.send((workspace.id, change))
     }
 
+    @MainActor
     func publishGroupLaneModel(_ name: String, providerID: String?, member: OracleGroupMember, invocationID: UUID) {
         guard let group = Self.activeGroups[invocationID], group.workspaceID == workspace.id,
               group.document.members.contains(member), let turn = group.document.turns.last, turn.state == .prepared
@@ -101,6 +104,7 @@ struct OracleConversationHistory {
     let runID: UUID?
     var presenter: ObjectIdentifier?
 
+    @concurrent
     func lookup(_ rawID: String?) async throws -> ChatSession {
         let trimmed = rawID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = (trimmed?.isEmpty == false) ? trimmed : nil
@@ -132,6 +136,7 @@ struct OracleConversationHistory {
         return full
     }
 
+    @concurrent
     func revalidateContinuation(_ observed: ChatSession) async throws -> ChatSession {
         guard let file = observed.fileURL else { return observed }
         // Directory listing for a short ID can canonicalize system storage
@@ -147,6 +152,7 @@ struct OracleConversationHistory {
         return current
     }
 
+    @concurrent
     func projection(_ member: OracleGroupMember, in group: OracleGroupDocument) async throws -> ChatSession? {
         guard let session = try await data.oracleSession(id: member.memberID.rawValue, workspace: workspace) else {
             guard !group.turns.contains(where: { turn in
@@ -163,6 +169,7 @@ struct OracleConversationHistory {
         return session
     }
 
+    @MainActor
     func backgroundControl(store: DomainOracleConversationStore) -> OracleBackgroundControl {
         .init(store: store, projectionMatches: { group, provenance, caller in
             for member in group.members {
@@ -189,11 +196,13 @@ struct OracleConversationHistory {
         })
     }
 
+    @concurrent
     func ownedStandaloneChatID(_ raw: String) async -> UUID? {
         guard let session = try? await lookup(raw), session.oracleGroupID == nil else { return nil }
         return session.id
     }
 
+    @concurrent
     func querySnapshot(_ query: OracleBackgroundInvocationRegistry.QueryIdentity) async -> OracleBackgroundControl.QuerySnapshot {
         guard let session = try? await data.oracleSession(id: query.sessionID, workspace: workspace),
               session.workspaceID == workspace.id, session.composeTabID == tabID, session.agentModeSessionID == sessionID,
@@ -215,14 +224,17 @@ struct OracleConversationHistory {
         }
     }
 
+    @concurrent
     func save(_ session: ChatSession, ticket: OracleHistoryAdmission.Ticket, requireCurrent: @MainActor @Sendable () async throws -> Void) async throws -> ChatSession {
         try requireOwner(session)
         try await requireCurrent()
-        let copy = try await data.saveOracleSession(session, for: workspace, requireCurrent: requireCurrent, requireHistory: {
+        let copy = try await data.saveOracleSession(session, for: workspace, requireCurrent: requireCurrent, requireHistory: { @MainActor in
             try OracleHistoryAdmission.shared.require(ticket, sessionID: session.id, groupID: session.oracleGroupID)
         })
-        if OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: session.id, groupID: session.oracleGroupID) {
-            publish(.saved(copy))
+        await MainActor.run {
+            if OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: session.id, groupID: session.oracleGroupID) {
+                publish(.saved(copy))
+            }
         }
         return copy
     }

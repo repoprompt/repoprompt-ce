@@ -375,7 +375,7 @@ struct OracleConversationExecution {
         let executionLane = Lane(session: executionSession, model: lane.model, configuration: lane.configuration)
         let modelName = lane.model.displayName
         let task = Task {
-            try await executeLane(executionLane, message: message, context: context, queryID: queryID, modelName: modelName, ticket: ticket, onDelta: onDelta, tolerateFinalSaveFailure: tolerateFinalSaveFailure) { text, reasoning in
+            try await executeLane(executionLane, message: message, context: context, queryID: queryID, modelName: modelName, ticket: ticket, onDelta: onDelta, tolerateFinalSaveFailure: tolerateFinalSaveFailure) { @MainActor text, reasoning in
                 guard OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID) else { return }
                 onPartial?(text)
                 history.publish(.turnProgress(sessionID: lane.session.id, queryID: queryID, text: text, reasoning: reasoning))
@@ -431,7 +431,7 @@ struct OracleConversationExecution {
         }
     }
 
-    private func executeLane(_ lane: Lane, message: String, context: Context, queryID: UUID, modelName: String, ticket: OracleHistoryAdmission.Ticket, onDelta: (@Sendable (String) async -> Void)?, tolerateFinalSaveFailure: Bool = false, onProgress: ((String, String?) -> Void)? = nil) async throws -> StreamedLaneResult {
+    private func executeLane(_ lane: Lane, message: String, context: Context, queryID: UUID, modelName: String, ticket: OracleHistoryAdmission.Ticket, onDelta: (@Sendable (String) async -> Void)?, tolerateFinalSaveFailure: Bool = false, onProgress: (@MainActor @Sendable (String, String?) -> Void)? = nil) async throws -> StreamedLaneResult {
         try await requireCurrent()
         var session = lane.session
         let paths = context.packaging.selection.selectedPaths
@@ -496,7 +496,7 @@ struct OracleConversationExecution {
     }
 }
 
-extension OracleConversationExecution {
+nonisolated extension OracleConversationExecution {
     static func oracleProjectionName(base: String, laneIndex: Int) -> String {
         laneIndex == 0 ? base : "\(base) · \(oracleLabel(laneIndex: laneIndex))"
     }

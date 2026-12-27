@@ -201,6 +201,182 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
         XCTAssertFalse(observed.contains { $0.contains("late") }, "late chunk leaked after abort: \(observed)")
     }
 
+    @MainActor
+    func testExecuteRunsOffMainActorAndCoalescesRapidProgressUpdates() async throws {
+        let tabID = UUID()
+        let sendRanOnMainThread = LateChunkRecorder()
+        var progressSnapshots: [String] = []
+        let runtime = OracleHeadlessRuntime(
+            sendPrompt: { _, _ in
+                await sendRanOnMainThread.record(Self.callingThread())
+                let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                    for index in 1 ... 10 {
+                        continuation.yield(
+                            ChatStreamOutput(
+                                text: "chunk-\(index) ",
+                                reasoning: "r\(index)",
+                                tokens: ChatTokenInfo(),
+                                terminalOutcome: index == 10 ? .completed : nil
+                            )
+                        )
+                    }
+                    continuation.finish()
+                }
+                return (UUID(), stream)
+            },
+            cancelStream: { _ in },
+            cleanupConversation: { _, _ in },
+            progressThrottleInterval: .seconds(10)
+        )
+
+        let output = try await runtime.execute(
+            message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
+            model: .claude4Sonnet,
+            tabID: tabID,
+            completionPolicy: .providerCompleted,
+            onProgress: { text, _ in progressSnapshots.append(text) }
+        )
+
+        XCTAssertEqual(output.text, (1 ... 10).map { "chunk-\($0)" }.joined(separator: " "))
+        XCTAssertFalse(runtime.hasActiveStream(for: tabID))
+        let threads = await sendRanOnMainThread.values()
+        XCTAssertEqual(threads, ["background"])
+        XCTAssertEqual(progressSnapshots, ["chunk-1 ", output.text + " "])
+    }
+
+    @MainActor
+    func testProgressCoalescerFlushesTrailingEdgeWhileStreamStaysOpen() async throws {
+        let tabID = UUID()
+        let trailing = expectation(description: "trailing progress before stream termination")
+        var snapshots: [String] = []
+        let streamPair = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let runtime = OracleHeadlessRuntime(
+            sendPrompt: { _, _ in (UUID(), streamPair.stream) },
+            cancelStream: { _ in },
+            cleanupConversation: { _, _ in },
+            progressThrottleInterval: .milliseconds(25)
+        )
+
+        let execution = Task {
+            try await runtime.execute(
+                message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
+                model: .claude4Sonnet,
+                tabID: tabID,
+                completionPolicy: .providerCompleted,
+                onProgress: { text, _ in
+                    snapshots.append(text)
+                    if text == "one two" { trailing.fulfill() }
+                }
+            )
+        }
+
+        streamPair.continuation.yield(ChatStreamOutput(text: "one", reasoning: nil, tokens: ChatTokenInfo()))
+        streamPair.continuation.yield(ChatStreamOutput(text: " two", reasoning: nil, tokens: ChatTokenInfo()))
+        await fulfillment(of: [trailing], timeout: 5)
+        XCTAssertEqual(snapshots, ["one", "one two"])
+
+        streamPair.continuation.yield(
+            ChatStreamOutput(text: " three", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed)
+        )
+        streamPair.continuation.finish()
+        let output = try await execution.value
+        XCTAssertEqual(output.text, "one two three")
+        XCTAssertEqual(snapshots, ["one", "one two", "one two three"])
+    }
+
+    @MainActor
+    func testProviderFailureDeliversPendingPartialAndReasoningBeforeRethrowing() async throws {
+        enum Failure: Error { case disconnected }
+        let pair = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let runtime = OracleHeadlessRuntime(
+            sendPrompt: { _, _ in (UUID(), pair.stream) },
+            cancelStream: { _ in },
+            cleanupConversation: { _, _ in },
+            progressThrottleInterval: .seconds(60)
+        )
+        pair.continuation.yield(.init(text: "", reasoning: "**one**", tokens: .init()))
+        pair.continuation.yield(.init(text: "saved", reasoning: "**two**", tokens: .init()))
+        pair.continuation.yield(.init(text: " partial", reasoning: nil, tokens: .init()))
+        pair.continuation.finish(throwing: Failure.disconnected)
+        var snapshots: [String] = []
+        var lastReasoning: String?
+        do {
+            _ = try await runtime.execute(
+                message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
+                model: .claude4Sonnet, tabID: UUID(), completionPolicy: .providerCompleted,
+                onProgress: { text, reasoning in
+                    snapshots.append(text)
+                    lastReasoning = reasoning
+                }
+            )
+            XCTFail("Provider failure must propagate")
+        } catch Failure.disconnected {}
+        XCTAssertEqual(snapshots, ["", "saved partial"])
+        XCTAssertEqual(lastReasoning, "**one**\n\n**two**")
+    }
+
+    @MainActor
+    func testAbortingOlderStreamPreservesItsPartialAndLeavesNewStreamActiveInSameTab() async throws {
+        let tabID = UUID()
+        let firstID = UUID()
+        let secondID = UUID()
+        let first = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let second = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let pending = expectation(description: "first stream has accepted the second delta")
+        let replacement = expectation(description: "replacement stream registered")
+        let cancelled = LateChunkRecorder()
+        let runtime = OracleHeadlessRuntime(
+            sendPrompt: { message, _ in
+                message.systemPrompt == "first" ? (firstID, first.stream) : (secondID, second.stream)
+            },
+            cancelStream: { id in await cancelled.record(id.uuidString) },
+            cleanupConversation: { _, _ in },
+            progressThrottleInterval: .seconds(60)
+        )
+        var snapshots: [String] = []
+        let older = Task {
+            try await runtime.execute(
+                message: AIMessage(systemPrompt: "first", userMessage: "prompt"),
+                model: .claude4Sonnet, tabID: tabID, completionPolicy: .providerCompleted,
+                onDelta: { if $0 == " partial" { pending.fulfill() } },
+                onProgress: { text, _ in snapshots.append(text) }
+            )
+        }
+        first.continuation.yield(.init(text: "old", reasoning: nil, tokens: .init()))
+        first.continuation.yield(.init(text: " partial", reasoning: nil, tokens: .init()))
+        await fulfillment(of: [pending], timeout: 5)
+        let newer = Task {
+            try await runtime.execute(
+                message: AIMessage(systemPrompt: "second", userMessage: "prompt"),
+                model: .claude4Sonnet, tabID: tabID, completionPolicy: .providerCompleted,
+                onDelta: { if $0 == "new" { replacement.fulfill() } }
+            )
+        }
+        defer {
+            first.continuation.finish()
+            second.continuation.finish()
+        }
+        second.continuation.yield(.init(text: "new", reasoning: nil, tokens: .init()))
+        await fulfillment(of: [replacement], timeout: 5)
+        older.cancel()
+        do {
+            _ = try await older.value
+            XCTFail("The old execution must propagate cancellation")
+        } catch is CancellationError {}
+        let cancelledIDs = await cancelled.values()
+        XCTAssertEqual(cancelledIDs, [firstID.uuidString])
+        XCTAssertEqual(snapshots, ["old", "old partial"])
+        XCTAssertTrue(runtime.hasActiveStream(for: tabID))
+        second.continuation.yield(.init(text: " answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+        let output = try await newer.value
+        XCTAssertEqual(output.text, "new answer")
+        XCTAssertFalse(runtime.hasActiveStream(for: tabID))
+    }
+
+    private static func callingThread() -> String {
+        Thread.isMainThread ? "main" : "background"
+    }
+
     private static func waitUntil(
         _ description: String,
         timeout: Duration = .seconds(5),
