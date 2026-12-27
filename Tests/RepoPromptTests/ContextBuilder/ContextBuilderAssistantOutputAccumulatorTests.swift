@@ -1,5 +1,7 @@
 import Foundation
+import os
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 final class ContextBuilderAssistantOutputAccumulatorTests: XCTestCase {
@@ -84,5 +86,21 @@ final class ContextBuilderAssistantOutputAccumulatorTests: XCTestCase {
             return compacted
         }
         return "…" + String(compacted.suffix(ContextBuilderAssistantOutputAccumulator.previewLimit - 1))
+    }
+
+    @MainActor
+    func testHostContextBuilderRunConsumeStreamRunsOffMainActor() async throws {
+        let stream = AsyncThrowingStream<AIStreamResult, Error> { continuation in
+            continuation.yield(AIStreamResult(type: "content", text: "Hello "))
+            continuation.yield(AIStreamResult(type: "content", text: "world"))
+            continuation.yield(AIStreamResult(type: "final_content", text: "Final prompt"))
+            continuation.finish()
+        }
+        let observedMainThread = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        let output = try await HostContextBuilderRun.consumeStreamOffMain(stream) { isMain in
+            observedMainThread.withLock { $0.append(isMain) }
+        }
+        XCTAssertEqual(output, "Final prompt")
+        XCTAssertEqual(observedMainThread.withLock { $0 }, [false, false, false])
     }
 }

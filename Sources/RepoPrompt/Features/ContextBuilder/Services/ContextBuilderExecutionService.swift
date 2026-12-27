@@ -74,14 +74,10 @@ enum ContextBuilderExecutionService {
                 userInfo: [NSLocalizedDescriptionKey: "The target workspace has no usable provider root. Open or repair that workspace before running Context Builder."]
             )
         }
-        let directoryExists: Bool
-        if let workspaceContext {
-            directoryExists = try await workspaceContext.isProviderWorkspaceAvailableForRunAuthority()
+        let directoryExists: Bool = if let workspaceContext {
+            try await workspaceContext.isProviderWorkspaceAvailableForRunAuthority()
         } else {
-            // Preserve the existing context-free/UI path; bound MCP invocations probe off MainActor.
-            var isDirectory: ObjCBool = false
-            directoryExists = FileManager.default.fileExists(atPath: providerWorkspacePath, isDirectory: &isDirectory)
-                && isDirectory.boolValue
+            await directoryExistsOffMain(atPath: providerWorkspacePath)
         }
         guard directoryExists else {
             throw NSError(
@@ -135,12 +131,35 @@ enum ContextBuilderExecutionService {
         )
     }
 
+    @concurrent
+    private nonisolated static func directoryExistsOffMain(atPath path: String) async -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
     static func makeUserMessage(
         fileTree: String,
         userPrompt: String,
         discoverInstructions: String,
         adjustedBudget: Int,
         contextBuilderPromptIDs: Set<UUID> = []
+    ) -> String {
+        let metaPromptText = ContextBuilderPromptStorage.shared.promptText(for: contextBuilderPromptIDs)
+        return assembleUserMessage(
+            fileTree: fileTree,
+            userPrompt: userPrompt,
+            discoverInstructions: discoverInstructions,
+            adjustedBudget: adjustedBudget,
+            metaPromptText: metaPromptText
+        )
+    }
+
+    nonisolated static func assembleUserMessage(
+        fileTree: String,
+        userPrompt: String,
+        discoverInstructions: String,
+        adjustedBudget: Int,
+        metaPromptText: String?
     ) -> String {
         var message = ""
 
@@ -165,7 +184,7 @@ enum ContextBuilderExecutionService {
         }
 
         // Include context builder custom prompts (meta prompts) before user instructions
-        if let metaPromptText = ContextBuilderPromptStorage.shared.promptText(for: contextBuilderPromptIDs) {
+        if let metaPromptText {
             message += """
             \(metaPromptText)
 

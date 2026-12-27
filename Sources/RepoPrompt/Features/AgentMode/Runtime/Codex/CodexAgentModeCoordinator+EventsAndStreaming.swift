@@ -340,7 +340,8 @@ extension CodexAgentModeCoordinator {
 
     @discardableResult
     private static func endActiveAssistantSegmentState(_ session: AgentTabSession) -> Bool {
-        session.mutateItemsBatch(touchActivity: false) { items in
+        guard session.items.contains(where: { $0.kind == .assistant && $0.isStreaming }) else { return false }
+        return session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
                 items[index].isStreaming = false
             }
@@ -768,6 +769,7 @@ extension CodexAgentModeCoordinator {
     }
 
     private func finalizeStreamingItems(in session: AgentTabSession) {
+        guard session.items.contains(where: \.isStreaming) else { return }
         session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].isStreaming {
                 items[index].isStreaming = false

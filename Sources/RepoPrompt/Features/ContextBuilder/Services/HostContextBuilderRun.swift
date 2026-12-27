@@ -119,6 +119,16 @@ extension HostContextBuilderRun {
         let budget = max(0, behavior.tokenBudget - 1500)
         let discoveryInstructions = request.instructions.isEmpty ? tab.contextBuilder.instructions : request.instructions
         let tree = await AgentProviderContextBuilder.initialFileTree(selection: tab.selection, store: files, lookupContext: lookup)
+        let metaPromptText = ContextBuilderPromptStorage.shared.promptText(
+            for: Set(tab.contextBuilder.selectedContextBuilderPromptIDs)
+        )
+        let userMessage = await Self.assembleUserMessageOffMain(
+            fileTree: tree,
+            userPrompt: tab.promptText,
+            discoverInstructions: discoveryInstructions,
+            adjustedBudget: budget,
+            metaPromptText: metaPromptText
+        )
         let message = AgentMessage(
             systemPrompt: SystemPromptService.discoverPrompt(
                 tokenBudget: budget,
@@ -131,13 +141,7 @@ extension HostContextBuilderRun {
                 restrictsReviewGitToExplicitReadOnly: workspaceContext.reviewTargetResolution.restrictsGitToExplicitReadOnly,
                 reviewRootNames: workspaceContext.reviewGitContext.displayContext.roots.map(\.logicalRootName)
             ),
-            userMessage: ContextBuilderExecutionService.makeUserMessage(
-                fileTree: tree,
-                userPrompt: tab.promptText,
-                discoverInstructions: discoveryInstructions,
-                adjustedBudget: budget,
-                contextBuilderPromptIDs: Set(tab.contextBuilder.selectedContextBuilderPromptIDs)
-            )
+            userMessage: userMessage
         )
         try await requireCurrent()
         if let deadline = callBudget?.discoveryDeadline, deadline <= .now {
@@ -254,7 +258,8 @@ extension HostContextBuilderRun {
             }
         }
         try await validateResult()
-        let formatted = ToolOutputFormatter.formatSelectionReplyToString(rendered.selectionReply(status: "ok", invalid: [], autoEnabled: tab.selection.codemapAutoEnabled)) + (rendered.tokenStatsNote.map { "\n" + $0 } ?? "")
+        let selectionReply = rendered.selectionReply(status: "ok", invalid: [], autoEnabled: tab.selection.codemapAutoEnabled)
+        let formatted = await Self.formatSelectionSummaryOffMain(selectionReply: selectionReply, tokenStatsNote: rendered.tokenStatsNote)
         func result(_ export: OracleExportFile?) -> Value {
             ContextBuilderToolResult(
                 tabID: tab.id.uuidString,
@@ -286,10 +291,7 @@ extension HostContextBuilderRun {
         if let destination, let reply {
             let writer = GeneratedOracleExportFileWriter(store: files, requireCreateAuthority: { try await validateCommit(exact) })
             let path = try writer.resolvedDefaultOracleExportPath(mode: request.responseType?.rawValue ?? reply.mode, chatID: reply.shortId, destination: destination)
-            let markdown = ToolOutputFormatter.formatDiscoverContext(value: result(nil)).compactMap { block -> String? in
-                if case let .text(text, _, _) = block { return text }
-                return nil
-            }.joined(separator: "\n")
+            let markdown = await Self.formatExportMarkdownOffMain(result(nil))
             let output = try await writer.write(path: path, content: markdown, destination: destination)
             export = .init(path: output, instruction: AgentOracleExport.instruction(path: output, oracleLaneCount: reply.oracleGroup?.result.oracleCount))
         }
@@ -357,13 +359,8 @@ extension HostContextBuilderRun {
                     try Task.checkCancellation()
                     if let deadline = callBudget?.discoveryDeadline, deadline <= .now { return .budgetReached }
                     let stream = try await provider.streamAgentMessage(message, runID: id)
-                    var output = ContextBuilderAssistantOutputAccumulator()
-                    for try await event in stream {
-                        try Task.checkCancellation()
-                        if event.type == "content" { output.append(event.text ?? "", messageID: event.contentMessageID) }
-                        if event.type == "final_content", let text = event.text { output.replace(with: text) }
-                    }
-                    return .completed(output.fullOutput())
+                    let fullOutput = try await Self.consumeStreamOffMain(stream)
+                    return .completed(fullOutput)
                 } catch is CancellationError { throw CancellationError() }
                 catch let error as MCPFileToolAuthorityFailure { throw error }
                 catch { throw ProviderStreamFailure.failed(error.localizedDescription) }
@@ -436,5 +433,57 @@ extension HostContextBuilderRun {
         }, beforeTerminationJoin: {}, cleanupMapping: { cid in self.route.removeProviderContext(connectionID: cid, runID: self.id) })
         if let commitError { throw commitError }
         guard completed else { throw MCPError.invalidRequest("Context Builder could not drain its discovery connection") }
+    }
+
+    private nonisolated static func currentThreadIsMain() -> Bool {
+        Thread.isMainThread
+    }
+
+    @concurrent
+    nonisolated static func consumeStreamOffMain(
+        _ stream: AsyncThrowingStream<AIStreamResult, Error>,
+        onEventConsumed: (@Sendable (Bool) -> Void)? = nil
+    ) async throws -> String? {
+        var output = ContextBuilderAssistantOutputAccumulator()
+        for try await event in stream {
+            try Task.checkCancellation()
+            onEventConsumed?(currentThreadIsMain())
+            if event.type == "content" { output.append(event.text ?? "", messageID: event.contentMessageID) }
+            if event.type == "final_content", let text = event.text { output.replace(with: text) }
+        }
+        return output.fullOutput()
+    }
+
+    @concurrent
+    private nonisolated static func assembleUserMessageOffMain(
+        fileTree: String,
+        userPrompt: String,
+        discoverInstructions: String,
+        adjustedBudget: Int,
+        metaPromptText: String?
+    ) async -> String {
+        ContextBuilderExecutionService.assembleUserMessage(
+            fileTree: fileTree,
+            userPrompt: userPrompt,
+            discoverInstructions: discoverInstructions,
+            adjustedBudget: adjustedBudget,
+            metaPromptText: metaPromptText
+        )
+    }
+
+    @concurrent
+    private nonisolated static func formatSelectionSummaryOffMain(
+        selectionReply: ToolResultDTOs.SelectionReply,
+        tokenStatsNote: String?
+    ) async -> String {
+        ToolOutputFormatter.formatSelectionReplyToString(selectionReply) + (tokenStatsNote.map { "\n" + $0 } ?? "")
+    }
+
+    @concurrent
+    private nonisolated static func formatExportMarkdownOffMain(_ value: Value) async -> String {
+        ToolOutputFormatter.formatDiscoverContext(value: value).compactMap { block -> String? in
+            if case let .text(text, _, _) = block { return text }
+            return nil
+        }.joined(separator: "\n")
     }
 }
