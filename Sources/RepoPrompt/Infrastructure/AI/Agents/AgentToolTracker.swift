@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptMCPServer
 
 /// Observes MCP tool usage for a single agent session and emits uniform events.
@@ -251,6 +252,19 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
 /// - CodexAgentModeCoordinator: /RepoPrompt/Services/AgentMode/Codex/CodexAgentModeCoordinator.swift
 /// - ACPIntegratedAgentModeRunner: /RepoPrompt/Services/AgentMode/Runners/ACPIntegratedAgentModeRunner.swift
 final class AgentToolTrackingController {
+    private struct PreencodedArgsPayload {
+        let invocationID: UUID
+        let json: String?
+    }
+
+    private struct CachedInvocationArgs {
+        let args: [String: Value]?
+        let json: String?
+    }
+
+    @TaskLocal private static var preencodedArgsForCurrentDelivery: PreencodedArgsPayload?
+    private static let maxCachedInvocationArgsCount = 256
+
     private let tracker = AgentToolTracker()
     private let eventDeliveryMailbox = AgentToolEventDeliveryMailbox()
     private var trackingTask: Task<Void, Never>?
@@ -304,6 +318,7 @@ final class AgentToolTrackingController {
                 return trackedRunID == runID && trackingGeneration == generation
             }
             guard shouldRegister else { return }
+            let preencodedArgsByInvocationID = OSAllocatedUnfairLock<[UUID: CachedInvocationArgs]>(initialState: [:])
             let token = await tracker.registerEnhancedObserver(
                 runID: runID,
                 onCalled: { [weak self, eventDeliveryMailbox] invocationID, toolName, args in
@@ -320,6 +335,14 @@ final class AgentToolTrackingController {
                         scannedItemCount: 0
                     )
                     eventDeliveryMailbox.enqueue { [weak self] in
+                        let preencodedJSON = Self.encodeArgsToJSONUncached(args)
+                        preencodedArgsByInvocationID.withLock { cache in
+                            if cache.count >= Self.maxCachedInvocationArgsCount {
+                                cache.removeAll(keepingCapacity: true)
+                            }
+                            cache[invocationID] = CachedInvocationArgs(args: args, json: preencodedJSON)
+                        }
+                        let preencodedPayload = PreencodedArgsPayload(invocationID: invocationID, json: preencodedJSON)
                         #if DEBUG
                             let bodyDurationMicroseconds = await MainActor.run { [weak self] in
                                 let enteredAt = DispatchTime.now().uptimeNanoseconds
@@ -333,7 +356,11 @@ final class AgentToolTrackingController {
                                     )
                                 )
                                 guard let self, shouldDeliverCallback(for: runID) else { return 0 }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCalled(invocationID, toolName, args) }
+                                Self.$preencodedArgsForCurrentDelivery.withValue(preencodedPayload) {
+                                    MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+                                        onCalled(invocationID, toolName, args)
+                                    }
+                                }
                                 return Int((DispatchTime.now().uptimeNanoseconds - enteredAt) / 1000)
                             }
                             EditFlowPerf.lifecycleEvent(
@@ -348,7 +375,11 @@ final class AgentToolTrackingController {
                         #else
                             await MainActor.run { [weak self] in
                                 guard let self, shouldDeliverCallback(for: runID) else { return }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCalled(invocationID, toolName, args) }
+                                Self.$preencodedArgsForCurrentDelivery.withValue(preencodedPayload) {
+                                    MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+                                        onCalled(invocationID, toolName, args)
+                                    }
+                                }
                             }
                         #endif
                     }
@@ -367,6 +398,13 @@ final class AgentToolTrackingController {
                         scannedItemCount: 0
                     )
                     eventDeliveryMailbox.enqueue { [weak self] in
+                        let cached = preencodedArgsByInvocationID.withLock { $0.removeValue(forKey: invocationID) }
+                        let preencodedJSON: String? = if let cached, cached.args == args {
+                            cached.json
+                        } else {
+                            Self.encodeArgsToJSONUncached(args)
+                        }
+                        let preencodedPayload = PreencodedArgsPayload(invocationID: invocationID, json: preencodedJSON)
                         #if DEBUG
                             let bodyDurationMicroseconds = await MainActor.run { [weak self] in
                                 let enteredAt = DispatchTime.now().uptimeNanoseconds
@@ -380,7 +418,11 @@ final class AgentToolTrackingController {
                                     )
                                 )
                                 guard let self, shouldDeliverCallback(for: runID) else { return 0 }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCompleted(invocationID, toolName, args, resultJSON, isError) }
+                                Self.$preencodedArgsForCurrentDelivery.withValue(preencodedPayload) {
+                                    MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+                                        onCompleted(invocationID, toolName, args, resultJSON, isError)
+                                    }
+                                }
                                 return Int((DispatchTime.now().uptimeNanoseconds - enteredAt) / 1000)
                             }
                             EditFlowPerf.lifecycleEvent(
@@ -396,7 +438,11 @@ final class AgentToolTrackingController {
                         #else
                             await MainActor.run { [weak self] in
                                 guard let self, shouldDeliverCallback(for: runID) else { return }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCompleted(invocationID, toolName, args, resultJSON, isError) }
+                                Self.$preencodedArgsForCurrentDelivery.withValue(preencodedPayload) {
+                                    MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+                                        onCompleted(invocationID, toolName, args, resultJSON, isError)
+                                    }
+                                }
                             }
                         #endif
                     }
@@ -532,8 +578,19 @@ final class AgentToolTrackingController {
 
     // MARK: - Helpers
 
-    /// Encode tool arguments to JSON string for display.
-    static func encodeArgsToJSON(_ args: [String: Value]?) -> String? {
+    /// Encode tool arguments to JSON string for display, reusing off-MainActor pre-encoded
+    /// output when invoked within a tracker delivery for the same `invocationID`.
+    static func encodeArgsToJSON(_ args: [String: Value]?, invocationID: UUID? = nil) -> String? {
+        if let invocationID,
+           let preencoded = preencodedArgsForCurrentDelivery,
+           preencoded.invocationID == invocationID
+        {
+            return preencoded.json
+        }
+        return encodeArgsToJSONUncached(args)
+    }
+
+    private static func encodeArgsToJSONUncached(_ args: [String: Value]?) -> String? {
         guard let args, !args.isEmpty else { return nil }
         do {
             let encoder = JSONEncoder()

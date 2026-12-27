@@ -179,7 +179,7 @@ extension ACPIntegratedAgentModeRunner {
         toolTrackingHooks.flushPendingAssistantDelta(session)
         toolTrackingHooks.endActiveAssistantSegment(session)
         toolTrackingHooks.endActiveReasoningSegment(session)
-        let argsJSON = AgentToolTrackingController.encodeArgsToJSON(args)
+        let argsJSON = AgentToolTrackingController.encodeArgsToJSON(args, invocationID: invocationID)
         let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
         toolTrackingState.correlation.recordTrackerInvocation(invocationID, tabID: session.tabID)
         let resolvedInvocationID = providerInvocation(forTrackerInvocationID: invocationID, tabID: session.tabID) ?? invocationID

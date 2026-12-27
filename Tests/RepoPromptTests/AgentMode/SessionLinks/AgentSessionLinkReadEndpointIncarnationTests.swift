@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -254,5 +255,48 @@ final class AgentSessionLinkReadEndpointIncarnationTests: XCTestCase {
             fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: UUID()),
             "An unrouted tab must yield no endpoint rather than an invented one"
         )
+    }
+
+    func testReadCachesCanonicalTranscriptPerRevisionAndInvalidatesOnTranscriptUpdate() async throws {
+        let fixture = try makeFixture()
+        let buildCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        AgentSessionLinkCanonicalTranscript.test_setCanonicalBuildObserver {
+            buildCount.withLock { $0 += 1 }
+        }
+        defer { AgentSessionLinkCanonicalTranscript.test_setCanonicalBuildObserver(nil) }
+
+        // Ensure derived transcript is populated before measuring repeated reads.
+        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
+        XCTAssertNil(fixture.session.cachedCanonicalLinkTranscript)
+
+        guard case let .success(firstPage) = await page(fixture) else {
+            return XCTFail("Expected first page to succeed")
+        }
+        XCTAssertEqual(firstPage.items.map(\.text), ["first request", "first response"])
+        XCTAssertEqual(buildCount.withLock { $0 }, 1)
+        XCTAssertEqual(
+            fixture.session.cachedCanonicalLinkTranscript?.transcriptRevision,
+            fixture.session.remoteTranscriptMutationRevision
+        )
+
+        // Repeated reads on an unchanged transcript reuse the cached canonical projection (O(page)).
+        guard case let .success(secondPage) = await page(fixture) else {
+            return XCTFail("Expected second page to succeed")
+        }
+        XCTAssertEqual(secondPage.items.map(\.text), ["first request", "first response"])
+        XCTAssertEqual(buildCount.withLock { $0 }, 1)
+
+        // Updating session.transcript immediately clears the cache and advances the revision.
+        fixture.session.appendItem(
+            AgentChatItem.assistant("second response", sequenceIndex: fixture.session.nextSequenceIndex)
+        )
+        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
+        XCTAssertNil(fixture.session.cachedCanonicalLinkTranscript)
+
+        guard case let .success(thirdPage) = await page(fixture) else {
+            return XCTFail("Expected third page to succeed after transcript update")
+        }
+        XCTAssertEqual(thirdPage.items.map(\.text), ["first request", "first response", "second response"])
+        XCTAssertEqual(buildCount.withLock { $0 }, 2)
     }
 }

@@ -61,25 +61,11 @@ extension AgentSessionLinkExecutionRuntime {
     /// `nonisolated` and `static` because it is a pure function of its inputs, which is what makes
     /// the projection/summary-classification behaviour testable without constructing a view model.
     ///
-    /// **Cost, why it runs off the actor, and why it is not memoized.** This is `O(transcript)` for
-    /// every authorized read: `runtimeTranscript` rebuilds the projection and re-runs the tool-result
-    /// policy until the visible tool-result set stabilizes, and the merge below sorts every row. The
-    /// sanitizer's page walk downstream *is* page-bounded, so this is the whole remaining
-    /// transcript-proportional cost of a read — the page-bounded claim belongs to the walk, not to
-    /// the read as a whole. Because it is a pure function of a `Sendable` snapshot, the read path
-    /// runs it off the `@MainActor` (see `agentSessionLinkTranscriptPage`), so a `max_items: 1` read
-    /// against a long transcript no longer stalls the target's UI. Genuine `O(page)` still needs a
-    /// transcript-side revision or a revision-scoped canonical projection maintained by the refresh
-    /// pipeline; that is a change to the transcript contract, not to oversight.
-    ///
-    /// Memoizing it needs a key that changes whenever `session.transcript` changes, and no such key
-    /// exists at this layer. `sourceItemsRevision` counts mutations to `session.items`, while
-    /// `session.transcript` is rewritten later and asynchronously by the derived-transcript refresh
-    /// at an *unchanged* revision. A revision-keyed cache would therefore pin the pre-refresh
-    /// projection and withhold rows the target has already produced — the same silent-skip failure
-    /// the cursor rules exist to prevent. A sound cache needs a transcript-side revision, or reuse of
-    /// the session's own derived-transcript sync token, which is a change to the transcript refresh
-    /// contract rather than to oversight.
+    /// Live reads (`agentSessionLinkTranscriptPage`) memoize this projection per session keyed by
+    /// `AgentTabSession.remoteTranscriptMutationRevision` (which increments and clears the cache on
+    /// every `session.transcript` write), turning repeated polls and multi-page reads on an
+    /// unchanged transcript from `O(transcript)` into `O(page)`. Cache misses still materialize off
+    /// `@MainActor` so even a first read against a long transcript never stalls the UI.
     nonisolated static func canonicalTranscript(
         from transcript: AgentTranscript,
         sourceItemsRevision: UInt64?
@@ -92,9 +78,9 @@ extension AgentSessionLinkExecutionRuntime {
 
     /// Sanitized, bounded transcript page for one exact live endpoint.
     ///
-    /// Three steps, in this order: prove the endpoint and snapshot the transcript on the actor,
-    /// materialize and page the snapshot **off** the actor, then re-prove the exact endpoint before
-    /// releasing the page.
+    /// Three steps, in this order: prove the endpoint and snapshot the transcript (or its
+    /// revision-matched canonical cache) on the actor, materialize/page the snapshot **off** the
+    /// actor, then re-prove the exact endpoint before releasing the page and populating the cache.
     ///
     /// The snapshot is a `Sendable` value copy, so the off-actor step observes no mutable view-model
     /// state and the page can only be as stale as the instant it was taken — which is harmless,
@@ -117,22 +103,32 @@ extension AgentSessionLinkExecutionRuntime {
         guard sourceIsAvailable(), !Task.isCancelled else { return .failure(.endpointInvalidated) }
         let identity: AgentSessionRuntimeStore.WriterIdentity
         let transcript: AgentTranscript
+        let transcriptRevision: UInt64
+        let cachedCanonical: AgentSessionLinkCanonicalTranscript?
         let sourceItemsRevision: UInt64
         switch transcriptWriter(for: candidate) {
         case let .success(writer):
             identity = writer.identity
             transcript = writer.session.transcript
+            transcriptRevision = writer.session.remoteTranscriptMutationRevision
+            if let cached = writer.session.cachedCanonicalLinkTranscript,
+               cached.transcriptRevision == transcriptRevision
+            {
+                cachedCanonical = cached.canonical
+            } else {
+                cachedCanonical = nil
+            }
             sourceItemsRevision = UInt64(max(0, writer.session.sourceItemsRevision))
         case let .failure(reason):
             return .failure(reason)
         }
 
-        let page = await Task.detached(priority: .userInitiated) {
-            let canonical = AgentSessionLinkExecutionRuntime.canonicalTranscript(
+        let (canonical, page) = await Task.detached(priority: .userInitiated) {
+            let canonical = cachedCanonical ?? AgentSessionLinkExecutionRuntime.canonicalTranscript(
                 from: transcript,
                 sourceItemsRevision: sourceItemsRevision
             )
-            return AgentSessionLinkTranscriptSanitizer.page(
+            let page = AgentSessionLinkTranscriptSanitizer.page(
                 rows: canonical.rows,
                 summaryRowIDs: canonical.summaryRowIDs,
                 anchor: anchor,
@@ -141,6 +137,7 @@ extension AgentSessionLinkExecutionRuntime {
                 maxOutputBytes: maxOutputBytes,
                 readerSessionID: readerSessionID
             )
+            return (canonical, page)
         }.value
 
         #if DEBUG
@@ -152,6 +149,9 @@ extension AgentSessionLinkExecutionRuntime {
         guard sourceIsAvailable(), !Task.isCancelled else { return .failure(.endpointInvalidated) }
         switch transcriptWriter(for: candidate) {
         case let .success(current) where current.identity == identity:
+            if cachedCanonical == nil, current.session.remoteTranscriptMutationRevision == transcriptRevision {
+                current.session.cachedCanonicalLinkTranscript = (transcriptRevision, canonical)
+            }
             return .success(page)
         case let .failure(reason):
             return .failure(reason)
