@@ -103,4 +103,20 @@ final class ContextBuilderAssistantOutputAccumulatorTests: XCTestCase {
         XCTAssertEqual(output, "Final prompt")
         XCTAssertEqual(observedMainThread.withLock { $0 }, [false, false, false])
     }
+
+    func testHostStreamCancellationAfterLastChunkDoesNotReturnPartialPrompt() async throws {
+        let stream = AsyncThrowingStream<AIStreamResult, Error> { continuation in
+            continuation.yield(AIStreamResult(type: "content", text: "partial"))
+            continuation.finish()
+        }
+        let consumer = Task {
+            try await HostContextBuilderRun.consumeStreamOffMain(stream) { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do {
+            let output = try await consumer.value
+            XCTFail("Cancellation must not publish a partial prompt: \(String(describing: output))")
+        } catch is CancellationError {}
+    }
 }

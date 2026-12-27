@@ -435,16 +435,12 @@ extension CodexAgentModeCoordinator {
     ) {
         let terminalStatus = Self.terminalCommandStatusWord(for: turnStatus)
         let shouldError = (turnStatus == .failed)
+        flushPendingCommandRunningUpdatesBeforeFinalization(session: session, observedAt: Date())
         for execution in Array(session.bashLiveExecutionByKey.values) where execution.isRunning {
-            _ = finalizeLiveBashExecution(
-                toolName: execution.toolName,
-                invocationID: execution.invocationID,
-                argsJSON: session.items.first(where: { $0.id == execution.transcriptItemID })?.toolArgsJSON,
-                resultJSON: nil,
-                statusWord: terminalStatus,
-                isError: shouldError,
-                session: session,
-                observedAt: Date()
+            // Teardown already owns the exact anchor, including PID-only commands.
+            commitBashCompletion(
+                execution, invocationID: execution.invocationID, argsJSON: nil, resultJSON: nil,
+                statusWord: terminalStatus, isError: shouldError, session: session
             )
         }
 

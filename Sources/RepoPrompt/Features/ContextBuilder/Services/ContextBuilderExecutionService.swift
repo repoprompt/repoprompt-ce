@@ -79,6 +79,7 @@ enum ContextBuilderExecutionService {
         } else {
             await directoryExistsOffMain(atPath: providerWorkspacePath)
         }
+        try Task.checkCancellation()
         guard directoryExists else {
             throw NSError(
                 domain: "DiscoverAgent",

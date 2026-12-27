@@ -129,6 +129,7 @@ extension HostContextBuilderRun {
             adjustedBudget: budget,
             metaPromptText: metaPromptText
         )
+        try Task.checkCancellation()
         let message = AgentMessage(
             systemPrompt: SystemPromptService.discoverPrompt(
                 tokenBudget: budget,
@@ -196,6 +197,7 @@ extension HostContextBuilderRun {
                     callBudget: callBudget
                 )
                 discoveryBudgetReached = consumed.budgetReached
+                try Task.checkCancellation()
                 try await finalize(output: consumed.output, commitCarrier: commitCarrier)
             } onCancel: { Task { @MainActor in await disposal.join() } }
         } catch {
@@ -260,7 +262,7 @@ extension HostContextBuilderRun {
         try await validateResult()
         let selectionReply = rendered.selectionReply(status: "ok", invalid: [], autoEnabled: tab.selection.codemapAutoEnabled)
         let formatted = await Self.formatSelectionSummaryOffMain(selectionReply: selectionReply, tokenStatsNote: rendered.tokenStatsNote)
-        func result(_ export: OracleExportFile?) -> Value {
+        func result(_ export: OracleExportFile?) -> ContextBuilderToolResult {
             ContextBuilderToolResult(
                 tabID: tab.id.uuidString,
                 status: failure.map { "failed: " + $0 } ?? (discoveryBudgetReached ? "completed_partial_budget" : "completed"),
@@ -285,19 +287,21 @@ extension HostContextBuilderRun {
                 ) } ?? budgetHandoffHint,
                 oracleExportPath: export?.path,
                 oracleExportInstruction: export?.instruction
-            ).toMCPValue()
+            )
         }
         var export: OracleExportFile?
         if let destination, let reply {
             let writer = GeneratedOracleExportFileWriter(store: files, requireCreateAuthority: { try await validateCommit(exact) })
             let path = try writer.resolvedDefaultOracleExportPath(mode: request.responseType?.rawValue ?? reply.mode, chatID: reply.shortId, destination: destination)
             let markdown = await Self.formatExportMarkdownOffMain(result(nil))
+            try Task.checkCancellation()
+            try await validateResult()
             let output = try await writer.write(path: path, content: markdown, destination: destination)
             export = .init(path: output, instruction: AgentOracleExport.instruction(path: output, oracleLaneCount: reply.oracleGroup?.result.oracleCount))
         }
         try await validateResult()
         await progress("complete", "Context Builder complete")
-        return result(export)
+        return result(export).toMCPValue()
     }
 
     private func progress(_ stage: String, _ message: String) async {
@@ -451,6 +455,8 @@ extension HostContextBuilderRun {
             if event.type == "content" { output.append(event.text ?? "", messageID: event.contentMessageID) }
             if event.type == "final_content", let text = event.text { output.replace(with: text) }
         }
+        // A cancelled AsyncThrowingStream can end with nil without yielding another event.
+        try Task.checkCancellation()
         return output.fullOutput()
     }
 
@@ -480,8 +486,8 @@ extension HostContextBuilderRun {
     }
 
     @concurrent
-    private nonisolated static func formatExportMarkdownOffMain(_ value: Value) async -> String {
-        ToolOutputFormatter.formatDiscoverContext(value: value).compactMap { block -> String? in
+    private nonisolated static func formatExportMarkdownOffMain(_ result: ContextBuilderToolResult) async -> String {
+        ToolOutputFormatter.formatDiscoverContext(value: result.toMCPValue()).compactMap { block -> String? in
             if case let .text(text, _, _) = block { return text }
             return nil
         }.joined(separator: "\n")
