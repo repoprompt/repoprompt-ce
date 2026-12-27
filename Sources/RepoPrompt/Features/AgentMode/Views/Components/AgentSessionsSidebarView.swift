@@ -479,12 +479,12 @@ struct AgentModeSessionsListView: View, Equatable {
         projection: AgentModeViewModel.SidebarListProjection,
         sidebarSnapshot: AgentSessionSidebarSnapshot,
         selectionState: AgentSidebarSelectionState,
-        oversight: AgentSidebarRowOversightFacts,
         rootTabIDsBySection: [AgentSidebarSectionID: [UUID]]
     ) -> AgentSidebarActiveRowModel {
         let session = item.session
         let identity = AgentSidebarSelectionIdentity.active(tabID: session.tabID)
         let hasAgentSession = session.sessionID != nil
+        let oversight = rowActions.resolveAndRecordOversightFacts(for: session, occurrenceID: item.id)
         let showsPinIndicator = !item.suppressesInlinePinIndicator && sidebarSnapshot.sidebarTab != .pinned
         let section = item.containingSection
         let isReorderableSection = section == .pinned || section?.groupName != nil
@@ -518,7 +518,63 @@ struct AgentModeSessionsListView: View, Equatable {
         )
     }
 
-    /// Session-link notifications are global; re-render only when a rendered row's facts changed.
+    private func archivedRowModel(
+        for item: AgentSidebarRenderedArchivedRow,
+        projection: AgentModeViewModel.SidebarListProjection,
+        selectionState: AgentSidebarSelectionState,
+        creatorDisplayNames: [UUID: String],
+        metrics: AgentStashedSessionRowMetrics
+    ) -> AgentSidebarArchivedRowModel {
+        let stashed = item.row.stashed
+        let identity = AgentSidebarSelectionIdentity.archived(
+            stashedTabID: stashed.id,
+            tabID: stashed.tab.id
+        )
+        let stashedSessionID = projection.archivedSessionIDByStashedTabID[stashed.id]
+        let creator = stashedSessionID.flatMap {
+            agentModeVM.agentSidebarLaneCreator(
+                tabID: stashed.tab.id,
+                expectedSessionID: $0,
+                names: creatorDisplayNames,
+                archived: true
+            )
+        }
+        return AgentSidebarArchivedRowModel(
+            stashedID: stashed.id,
+            tabID: stashed.tab.id,
+            title: stashed.tab.name,
+            isPinned: stashed.tab.isPinned,
+            workspaceID: projection.workspaceID,
+            sessionID: stashedSessionID,
+            creatorSessionID: creator?.sessionID,
+            creatorDisplayName: creator?.label,
+            isSelected: selectionState.selectedIdentities.contains(identity),
+            showsSelectionPresentation: selectionState.showsSelectionPresentation,
+            isInteractionEnabled: !selectionState.isMutationInFlight,
+            commandProgressKind: selectionState.commandRowProgressOperation(
+                for: identity,
+                workspaceID: projection.workspaceID
+            )?.kind,
+            metrics: metrics
+        )
+    }
+
+    private func fallbackProgressOperation(
+        for snapshot: AgentModeViewModel.SidebarListProjection,
+        selectionState: AgentSidebarSelectionState
+    ) -> AgentSidebarBulkActionOperation? {
+        guard let operation = selectionState.inFlightAction,
+              operation.origin == .command,
+              operation.commandProgressPlacement == .row
+        else { return nil }
+        return selectionState.commandFallbackProgressOperation(
+            existingIdentities: snapshot.existingSelectionIdentities,
+            renderedIdentities: Set(snapshot.renderedSelectionOrder),
+            workspaceID: snapshot.workspaceID
+        )
+    }
+
+    /// Session-link notifications are global; re-render only when a materialized row's facts changed.
     /// Expanded archived rows derive creator labels from the same projections and are not tracked
     /// as facts, so they keep the previous unconditional invalidation.
     private func reconcileSessionLinkProjection() {
@@ -526,25 +582,6 @@ struct AgentModeSessionsListView: View, Equatable {
             || rowActions.renderedOversightFactsChanged()
         else { return }
         sessionLinkProjectionRevision &+= 1
-    }
-
-    static func uniqueVisibleSessions(_ rows: [AgentSidebarRenderedActiveRow]) -> [AgentModeViewModel.SidebarSession] {
-        var seen = Set<UUID>()
-        return rows.filter { !$0.hidesRow }.map(\.session).filter { seen.insert($0.tabID).inserted }
-    }
-
-    private func rootTabIDsBySection(
-        in filteredSessions: [AgentModeViewModel.SidebarSession]
-    ) -> [AgentSidebarSectionID: [UUID]] {
-        var map: [AgentSidebarSectionID: [UUID]] = [:]
-        for session in filteredSessions where session.depth == 0 {
-            if let group = session.searchFieldSource.sidebarGroup {
-                map[.group(group), default: []].append(session.tabID)
-            } else if session.isPinned {
-                map[.pinned, default: []].append(session.tabID)
-            }
-        }
-        return map
     }
 
     private func sectionHeaderContextMenuItems(
@@ -887,14 +924,6 @@ struct AgentModeSessionsListView: View, Equatable {
         AgentSidebarMetrics(preset: fontPreset).rowHorizontalPadding
     }
 
-    private var showMoreHorizontalPadding: CGFloat {
-        fontPreset.scaledClamped(10, max: 14)
-    }
-
-    private var showMoreVerticalPadding: CGFloat {
-        fontPreset.scaledClamped(8, max: 12)
-    }
-
     private var dividerVerticalPadding: CGFloat {
         fontPreset.scaledClamped(8, max: 12)
     }
@@ -945,21 +974,7 @@ struct AgentModeSessionsListView: View, Equatable {
             renderedOrder: snapshot.renderedSelectionOrder
         )
         let defaultCollapseSeedKeys = snapshot.defaultCollapseSeedKeys
-        // The Overseers tab arrives prebuilt (one-level groups, possibly repeating a session);
-        // every other tab renders through the unified collapsible section pipeline.
-        let renderedActiveRows = snapshot.overseerRenderedRows
-            ?? AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
-                for: snapshot.pagedSessions,
-                sortConfig: sidebarSnapshot.sortConfig,
-                collapsedSections: sidebarSnapshot.collapsedSections,
-                sectionSummaries: snapshot.sectionSummaries,
-                searchText: sidebarSnapshot.searchText,
-                currentTabID: currentTabID,
-                attentionTabIDs: Set(sidebarSnapshot.attentionRunStateByTabID.keys),
-                isRestoringBaseline: snapshot.isRestoringBaseline,
-                now: dateSectionNow,
-                perfRecorder: perfRecorder
-            )
+        let renderedActiveRows = snapshot.renderedActiveRows
         #if DEBUG
             let _ = AgentSidebarRowRenderProbe.onActiveRowsRendered?(renderedActiveRows)
         #endif
@@ -970,33 +985,19 @@ struct AgentModeSessionsListView: View, Equatable {
         let archivedHeaderProgressOperation = selectionState.archivedHeaderCommandProgressOperation.flatMap {
             $0.workspaceID == snapshot.workspaceID ? $0 : nil
         }
-        let renderedProgressRowIdentities = snapshot.pagedSessions.map {
-            AgentSidebarSelectionIdentity.active(tabID: $0.tabID)
-        } + (archivedSessionsExpanded ? snapshot.pagedArchivedSessionTabsForRows.map {
-            AgentSidebarSelectionIdentity.archived(stashedTabID: $0.id, tabID: $0.tab.id)
-        } : [])
-        let fallbackProgressOperation = selectionState.commandFallbackProgressOperation(
-            existingIdentities: snapshot.existingSelectionIdentities,
-            renderedIdentities: Set(renderedProgressRowIdentities),
-            workspaceID: snapshot.workspaceID
-        )
-        // Bind before resolving any facts: an unbound owner resolves `.none`, and a first render
-        // recorded with `.none` facts would stay stale behind row equality and the notification filter.
+        let fallbackProgressOperation = fallbackProgressOperation(for: snapshot, selectionState: selectionState)
+        // Bind before any lazy row resolves oversight facts: an unbound owner resolves `.none`,
+        // which row equality and the notification filter would otherwise hold stale.
         let _ = rowActions.bind(agentModeVM: agentModeVM, promptManager: promptManager)
-        // One entry per session: an occurrence repeated under several overseers shares its facts.
-        let renderedRowSessions = Self.uniqueVisibleSessions(renderedActiveRows)
-        let sectionRootTabIDs = rootTabIDsBySection(in: snapshot.filteredSessions)
-        let oversightFactsByTabID = Dictionary(
-            renderedRowSessions.map { ($0.tabID, rowActions.oversightFacts(for: $0)) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let sectionRootTabIDs = snapshot.rootTabIDsBySection
         // Non-observed bookkeeping: rows skipped by equality read the current order from here.
         let _ = rowActions.recordRender(
-            sessions: renderedRowSessions,
+            workspaceID: snapshot.workspaceID,
             renderedSelectionOrder: snapshot.renderedSelectionOrder,
-            oversightFacts: oversightFactsByTabID,
             rootTabIDsBySection: sectionRootTabIDs
         )
+        let creatorDisplayNames = archivedSessionsExpanded ? agentModeVM.sidebarCreatorDisplayNames : [:]
+        let stashedRowMetrics = AgentStashedSessionRowMetrics(fontPreset: fontPreset)
         VStack(spacing: 4) {
             if showsSelectionPresentation {
                 if let operation = selectionState.inFlightAction {
@@ -1020,7 +1021,7 @@ struct AgentModeSessionsListView: View, Equatable {
                     .padding(.top, 4)
             }
             ScrollView {
-                VStack(spacing: listRowSpacing) {
+                LazyVStack(spacing: listRowSpacing) {
                     if snapshot.isOwnerPending {
                         // Owner adoption unresolved: no outgoing rows or target headings (§5.3).
                         HStack(spacing: 6) {
@@ -1049,6 +1050,7 @@ struct AgentModeSessionsListView: View, Equatable {
                     let allowsDragReorder = allowsDirectMutations && !isSearching && sidebarSnapshot.sidebarTab != .overseers
                     AgentSidebarKeyedRowList(
                         items: renderedActiveRows,
+                        spacing: listRowSpacing,
                         showsHeader: \.showsHeader,
                         headerTitle: \.headerTitle,
                         isFirstHeader: \.isFirstHeader,
@@ -1068,33 +1070,19 @@ struct AgentModeSessionsListView: View, Equatable {
                             projection: snapshot,
                             sidebarSnapshot: sidebarSnapshot,
                             selectionState: selectionState,
-                            oversight: oversightFactsByTabID[item.session.tabID] ?? .none,
                             rootTabIDsBySection: sectionRootTabIDs,
                             allowsDragReorder: allowsDragReorder
                         )
                     }
 
-                    if snapshot.hasMoreSessions {
-                        Button {
-                            agentModeVM.showMoreSidebarSessions(after: snapshot.pagedSessions, exemptRowIDs: snapshot.collapsedHeaderRowIDs)
-                        } label: {
-                            Text("Show more (\(snapshot.remainingSessionCount))")
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, showMoreHorizontalPadding)
-                        .padding(.vertical, showMoreVerticalPadding)
-                        .foregroundColor(.accentColor)
-                    }
-
                     if !snapshot.archivedSessionTabsForHeader.isEmpty || archivedHeaderProgressOperation != nil {
                         archivedSessionsSectionView(
                             projection: snapshot,
-                            sidebarSnapshot: sidebarSnapshot,
                             selectionState: selectionState,
                             allowsDirectMutations: allowsDirectMutations,
-                            archivedHeaderProgressOperation: archivedHeaderProgressOperation
+                            archivedHeaderProgressOperation: archivedHeaderProgressOperation,
+                            creatorDisplayNames: creatorDisplayNames,
+                            stashedRowMetrics: stashedRowMetrics
                         )
                     }
                 }
@@ -1196,7 +1184,6 @@ struct AgentModeSessionsListView: View, Equatable {
         projection: AgentModeViewModel.SidebarListProjection,
         sidebarSnapshot: AgentSessionSidebarSnapshot,
         selectionState: AgentSidebarSelectionState,
-        oversight: AgentSidebarRowOversightFacts,
         rootTabIDsBySection: [AgentSidebarSectionID: [UUID]],
         allowsDragReorder: Bool
     ) -> some View {
@@ -1205,10 +1192,22 @@ struct AgentModeSessionsListView: View, Equatable {
             projection: projection,
             sidebarSnapshot: sidebarSnapshot,
             selectionState: selectionState,
-            oversight: oversight,
             rootTabIDsBySection: rootTabIDsBySection
         )
-        let rowView = AgentSidebarActiveRow(model: model, actions: rowActions).equatable()
+        let rowView = AgentSidebarActiveRow(model: model, actions: rowActions)
+            .equatable()
+            .onAppear {
+                if rowActions.recordRowAppeared(
+                    occurrenceID: item.id,
+                    session: item.session,
+                    renderedFacts: model.oversight
+                ) {
+                    sessionLinkProjectionRevision &+= 1
+                }
+            }
+            .onDisappear {
+                rowActions.recordRowDisappeared(occurrenceID: item.id)
+            }
         if allowsDragReorder, item.session.depth == 0, let section = item.containingSection {
             let dropEdge = dragCoordinator.dropEdge(for: .row(item.session.tabID))
             rowView
@@ -1253,52 +1252,57 @@ struct AgentModeSessionsListView: View, Equatable {
     @ViewBuilder
     private func archivedSessionsSectionView(
         projection: AgentModeViewModel.SidebarListProjection,
-        sidebarSnapshot: AgentSessionSidebarSnapshot,
         selectionState: AgentSidebarSelectionState,
         allowsDirectMutations: Bool,
-        archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?
+        archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?,
+        creatorDisplayNames: [UUID: String],
+        stashedRowMetrics: AgentStashedSessionRowMetrics
     ) -> some View {
         Divider()
             .padding(.vertical, dividerVerticalPadding)
 
-        VStack(spacing: listRowSpacing) {
-            let archivedCount = archivedHeaderProgressOperation?.targetCount
-                ?? projection.archivedSessionTabsForHeader.count
-            AgentSidebarSectionHeader(
-                title: "Archived Sessions",
-                rowCount: archivedCount,
-                isCollapsed: !archivedSessionsExpanded,
-                isFirst: true,
-                isToggleDisabled: isSearchingSessions,
-                onToggle: {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        agentModeVM.toggleSidebarSectionCollapsed(.archived)
-                    }
+        let archivedCount = archivedHeaderProgressOperation?.targetCount
+            ?? projection.archivedSessionTabsForHeader.count
+        AgentSidebarSectionHeader(
+            title: "Archived Sessions",
+            rowCount: archivedCount,
+            isCollapsed: !archivedSessionsExpanded,
+            isFirst: true,
+            isToggleDisabled: isSearchingSessions,
+            onToggle: {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    agentModeVM.toggleSidebarSectionCollapsed(.archived)
                 }
-            ) {
-                archivedSectionTrailingControls(
-                    projection: projection,
-                    allowsDirectMutations: allowsDirectMutations,
-                    archivedHeaderProgressOperation: archivedHeaderProgressOperation
-                )
             }
+        ) {
+            archivedSectionTrailingControls(
+                projection: projection,
+                allowsDirectMutations: allowsDirectMutations,
+                archivedHeaderProgressOperation: archivedHeaderProgressOperation
+            )
+        }
+        .padding(.bottom, archivedSessionsExpanded ? fontPreset.scaledClamped(4, max: 6) : 0)
 
-            if archivedSessionsExpanded {
-                ArchivedSessionsList(
-                    tabs: projection.pagedArchivedSessionTabsForRows,
-                    hasMore: projection.hasMoreArchivedSessions,
-                    remainingCount: projection.remainingArchivedSessionCount,
-                    dateInfoByStashedTabID: projection.archivedDateInfoByStashedTabID,
-                    sessionIDByStashedTabID: projection.archivedSessionIDByStashedTabID,
-                    workspaceID: projection.workspaceID,
-                    selectionState: selectionState,
-                    renderedOrder: projection.renderedSelectionOrder,
-                    agentModeVM: agentModeVM,
-                    creatorDisplayNames: agentModeVM.sidebarCreatorDisplayNames,
-                    dateSectionNow: dateSectionNow,
-                    usesDateBuckets: sidebarSnapshot.sortConfig.mode.usesDateBuckets,
-                    promptManager: promptManager
+        if archivedSessionsExpanded {
+            AgentSidebarKeyedRowList(
+                items: projection.renderedArchivedRows,
+                spacing: listRowSpacing,
+                showsHeader: \.showsHeader,
+                headerTitle: \.headerTitle,
+                isFirstHeader: \.isFirstHeader
+            ) { item in
+                AgentSidebarArchivedRow(
+                    stashed: item.row.stashed,
+                    model: archivedRowModel(
+                        for: item,
+                        projection: projection,
+                        selectionState: selectionState,
+                        creatorDisplayNames: creatorDisplayNames,
+                        metrics: stashedRowMetrics
+                    ),
+                    actions: rowActions
                 )
+                .equatable()
             }
         }
     }
@@ -1653,6 +1657,7 @@ enum AgentSidebarDayClock {
 /// `ForEach` around these rows changes identity during a press and cancels the tap.
 struct AgentSidebarKeyedRowList<Item: Identifiable, Row: View>: View {
     let items: [Item]
+    var spacing: CGFloat = 2
     let showsHeader: (Item) -> Bool
     let headerTitle: (Item) -> String
     let isFirstHeader: (Item) -> Bool
@@ -1663,170 +1668,31 @@ struct AgentSidebarKeyedRowList<Item: Identifiable, Row: View>: View {
 
     var body: some View {
         ForEach(items) { item in
-            if let header = customHeader?(item) {
-                header
-            } else if showsHeader(item) {
-                AgentSidebarDateSectionHeader(
-                    title: headerTitle(item),
-                    isFirst: isFirstHeader(item)
-                )
-            }
-            if showsRow(item) {
-                row(item)
+            AgentSidebarRowContainer(spacing: spacing) {
+                if let header = customHeader?(item) {
+                    header
+                } else if showsHeader(item) {
+                    AgentSidebarDateSectionHeader(
+                        title: headerTitle(item),
+                        isFirst: isFirstHeader(item)
+                    )
+                }
+                if showsRow(item) {
+                    row(item)
+                }
             }
         }
     }
 }
 
-// MARK: - Archived Sessions List
-
-struct ArchivedSessionsList: View {
-    @Environment(\.agentModePerfRecorder) private var perfRecorder
-    let tabs: [StashedTab]
-    let hasMore: Bool
-    let remainingCount: Int
-    let dateInfoByStashedTabID: [UUID: AgentModeViewModel.SidebarSessionDateInfo]
-    let sessionIDByStashedTabID: [UUID: UUID]
-    let workspaceID: UUID?
-    let selectionState: AgentSidebarSelectionState
-    let renderedOrder: [AgentSidebarSelectionIdentity]
-    let agentModeVM: AgentModeViewModel
-    let creatorDisplayNames: [UUID: String]
-    /// Day anchor for Today/Yesterday buckets; owned by the list and refreshed at midnight.
-    let dateSectionNow: Date
-    var usesDateBuckets: Bool = true
-    let promptManager: PromptViewModel
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
-
-    private func deleteArchived(_ stashed: StashedTab) {
-        guard let workspaceID,
-              agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-        else { return }
-        let target = PromptViewModel.ArchivedTabMutationTarget(
-            stashedTabID: stashed.id,
-            tabID: stashed.tab.id
-        )
-        let targets = AgentModeViewModel.SidebarBulkMutationTargets(
-            workspaceID: workspaceID,
-            activeDeleteTabIDs: [],
-            archivedDeleteTargets: [target],
-            stashTabIDs: [],
-            pinTabIDs: [],
-            unpinTabIDs: []
-        )
-        Task {
-            await agentModeVM.performSidebarBulkAction(
-                .delete,
-                origin: .command,
-                commandProgressPlacement: .row,
-                targets: targets,
-                promptManager: promptManager
-            )
-        }
-    }
+/// Give the lazy stack one child per occurrence. Defer the header and row builders
+/// until the child is materialized, including the row's live oversight lookups.
+private struct AgentSidebarRowContainer<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let renderedItems: [AgentSidebarRenderedArchivedRow] = if usesDateBuckets {
-            AgentSidebarDateSectionBuilder.renderedArchivedRows(
-                for: AgentSidebarDateSectionBuilder.archivedSections(
-                    for: tabs,
-                    now: dateSectionNow,
-                    dateInfo: { dateInfoByStashedTabID[$0.id] ?? agentModeVM.archivedSessionDateInfo(for: $0) },
-                    perfRecorder: perfRecorder
-                )
-            )
-        } else {
-            tabs.map { stashed in
-                let info = dateInfoByStashedTabID[stashed.id] ?? agentModeVM.archivedSessionDateInfo(for: stashed)
-                return AgentSidebarRenderedArchivedRow(
-                    row: AgentSidebarArchivedDateRow(stashed: stashed, dateInfo: info),
-                    showsHeader: false,
-                    isFirstHeader: false,
-                    headerTitle: ""
-                )
-            }
-        }
-        VStack(spacing: fontPreset.scaledClamped(2, max: 3)) {
-            AgentSidebarKeyedRowList(
-                items: renderedItems,
-                showsHeader: \.showsHeader,
-                headerTitle: \.headerTitle,
-                isFirstHeader: \.isFirstHeader
-            ) { item in
-                let stashed = item.row.stashed
-                let identity = AgentSidebarSelectionIdentity.archived(
-                    stashedTabID: stashed.id,
-                    tabID: stashed.tab.id
-                )
-                let stashedSessionID = sessionIDByStashedTabID[stashed.id]
-                let creator = stashedSessionID.flatMap {
-                    agentModeVM.agentSidebarLaneCreator(
-                        tabID: stashed.tab.id,
-                        expectedSessionID: $0,
-                        names: creatorDisplayNames,
-                        archived: true
-                    )
-                }
-                AgentStashedSessionRow(
-                    stashed: stashed,
-                    createdByLabel: creator?.label,
-                    onOpenCreator: {
-                        guard let stashedSessionID,
-                              let creatorSessionID = creator?.sessionID,
-                              agentModeVM.agentSessionLinkLaneCreatorSessionID(tabID: stashed.tab.id, expectedSessionID: stashedSessionID) == creatorSessionID
-                        else { return }
-                        Task { await AgentSidebarCreatorNavigation.openIfAvailable(creatorSessionID) }
-                    },
-                    isSelected: selectionState.selectedIdentities.contains(identity),
-                    showsSelectionPresentation: selectionState.showsSelectionPresentation,
-                    isInteractionEnabled: !selectionState.isMutationInFlight,
-                    commandProgressKind: selectionState.commandRowProgressOperation(
-                        for: identity,
-                        workspaceID: workspaceID
-                    )?.kind,
-                    onSelectionGesture: { gesture in
-                        agentModeVM.handleSidebarSelectionGesture(
-                            gesture,
-                            identity: identity,
-                            renderedOrder: renderedOrder,
-                            workspaceID: workspaceID
-                        )
-                    },
-                    onRestore: {
-                        Task {
-                            guard let workspaceID,
-                                  agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-                            else { return }
-                            if let workspace = agentModeVM.workspaceManager?.activeWorkspace, workspace.id == workspaceID,
-                               agentModeVM.presentRunningSessionTranscript(
-                                   tabID: stashed.tab.id, expectedSessionID: stashedSessionID, in: workspace
-                               )
-                            { return }
-                            await promptManager.unstashTab(stashed.id)
-                        }
-                    },
-                    onDelete: { deleteArchived(stashed) },
-                    sessionIDCopyAction: .systemClipboard(
-                        sessionID: sessionIDByStashedTabID[stashed.id]
-                    ),
-                    metrics: AgentStashedSessionRowMetrics(fontPreset: fontPreset)
-                )
-            }
-            if hasMore {
-                Button {
-                    agentModeVM.showMoreArchivedSidebarSessions()
-                } label: {
-                    Text("Show more (\(remainingCount))")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, fontPreset.scaledClamped(10, max: 14))
-                .padding(.vertical, fontPreset.scaledClamped(8, max: 12))
-                .foregroundColor(.accentColor)
-            }
-        }
-        .padding(.top, fontPreset.scaledClamped(4, max: 6))
+        VStack(spacing: spacing, content: content)
     }
 }
 

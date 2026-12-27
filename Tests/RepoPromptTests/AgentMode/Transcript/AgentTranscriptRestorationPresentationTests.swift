@@ -3760,10 +3760,12 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
                 showComposeTabsWithoutAgentSessions: true
             )
             XCTAssertTrue(projection.isOwnerPending)
-            XCTAssertTrue(projection.pagedSessions.isEmpty, "no outgoing or target rows")
-            XCTAssertTrue(projection.pagedArchivedSessionTabsForRows.isEmpty, "no archived rows")
+            XCTAssertTrue(projection.filteredSessions.isEmpty, "no outgoing or target rows")
+            XCTAssertTrue(projection.renderedActiveRows.isEmpty, "no rendered active rows")
+            XCTAssertTrue(projection.archivedSessionTabsForRows.isEmpty, "no archived rows")
+            XCTAssertTrue(projection.renderedArchivedRows.isEmpty, "no rendered archived rows")
             XCTAssertTrue(projection.renderedSelectionOrder.isEmpty, "no navigation targets")
-            XCTAssertTrue(AgentSidebarDateSectionBuilder.activeSections(for: projection.pagedSessions).isEmpty)
+            XCTAssertTrue(AgentSidebarDateSectionBuilder.activeSections(for: projection.filteredSessions).isEmpty)
             XCTAssertEqual(
                 viewModel.sidebarCollapseAllState(for: incoming.composeTabs, currentTabID: incomingTabID, searchText: ""),
                 .unavailable

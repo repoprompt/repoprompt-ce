@@ -16,9 +16,7 @@ extension AgentModeViewModel {
             let storeUpdateStartMS = syncStartMS
         #endif
         ui.sessionSidebar.update(
-            searchText: sessionSidebarSearchText,
-            visibleSessionCount: sessionSidebarVisibleSessionCount,
-            archivedVisibleSessionCount: sessionSidebarArchivedVisibleSessionCount
+            searchText: sessionSidebarSearchText
         )
         #if DEBUG
             let storeUpdateDurationMS = storeUpdateStartMS.map { perfRecorder.elapsedMS(since: $0) }
@@ -129,16 +127,6 @@ extension AgentModeViewModel {
 
     func clearSessionSidebarSearchText() {
         setSessionSidebarSearchText("")
-    }
-
-    func showMoreSidebarSessions(after rows: [SidebarSession], exemptRowIDs: Set<UUID> = []) {
-        let shown = AgentSidebarSessionPaging.ordinaryCount(in: rows, exemptRowIDs: exemptRowIDs)
-        sessionSidebarVisibleSessionCount = max(sessionSidebarVisibleSessionCount, shown) + Self.sessionSidebarPageSize
-    }
-
-    func showMoreArchivedSidebarSessions() {
-        sessionSidebarArchivedVisibleSessionCount += Self.sessionSidebarArchivedPageSize
-        syncSidebarUIState()
     }
 
     func handleSidebarSelectionGesture(

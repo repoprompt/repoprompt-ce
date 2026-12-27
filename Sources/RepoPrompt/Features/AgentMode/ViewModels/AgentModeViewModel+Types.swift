@@ -216,15 +216,35 @@ extension AgentModeViewModel {
         var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
 
+    struct ArchivedSidebarProjectionCacheKey: Equatable {
+        let workspaceID: UUID?
+        let rowContentRevision: Int
+        let searchText: String
+        let sortConfig: AgentSidebarSortConfiguration
+        let isAllTab: Bool
+        let stashedTabSignatures: [AgentSessionSidebarStashedTabSignature]
+        let archivedSessionsExpanded: Bool
+        let restorePresentation: SidebarRestorePresentationKey
+        let dateSectionDayBoundaries: AgentSidebarDateSectionBucket.DayBoundaries
+    }
+
+    struct ArchivedSidebarProjection {
+        let tabsForHeader: [StashedTab]
+        let tabsForRows: [StashedTab]
+        let dateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
+        let sessionIDByStashedTabID: [UUID: UUID]
+        let renderedRows: [AgentSidebarRenderedArchivedRow]
+    }
+
     struct SidebarListProjectionCacheKey: Equatable {
         let workspaceID: UUID?
         let sidebarSnapshot: AgentSessionSidebarSnapshot
-        let currentTabID: UUID?
         let composeTabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
         let stashedTabSignatures: [AgentSessionSidebarStashedTabSignature]
         let archivedSessionsExpanded: Bool
         let showComposeTabsWithoutAgentSessions: Bool
         let restorePresentation: SidebarRestorePresentationKey
+        let dateSectionDayBoundaries: AgentSidebarDateSectionBucket.DayBoundaries
         /// Live oversight pairs; non-empty only while the Overseers tab is selected, so link changes
         /// (including a retarget that keeps the same overseers) rebuild that tab and no other.
         var liveOverseerRelations: Set<AgentSidebarOverseerRelation> = []
@@ -236,48 +256,43 @@ extension AgentModeViewModel {
         var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
 
+    struct SidebarListProjectionCacheEntry {
+        let key: SidebarListProjectionCacheKey
+        let currentTabID: UUID?
+        /// True when the cached projection depends on `currentTabID` (either a collapsed thread/overseer
+        /// branch was held open for it, or a collapsed section header's active indicator reflects it).
+        let currentTabIDAffectsCollapsedPresentation: Bool
+        /// Tab IDs whose selection would expand a collapsed thread/overseer branch or flip a collapsed
+        /// section header's active indicator.
+        let collapsedSensitiveTabIDs: Set<UUID>
+        let projection: SidebarListProjection
+    }
+
     struct SidebarListProjection {
         let workspaceID: UUID?
         var foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
         /// An actual switch/queued adoption is unresolved: no outgoing rows and no target headings (§5.3).
         let isOwnerPending: Bool
         let filteredSessions: [SidebarSession]
-        let pagedSessions: [SidebarSession]
-        let effectiveVisibleSessionCount: Int
-        /// Count of filtered rows eligible for paging (excludes rows hidden inside collapsed sections).
-        var expandableSessionCount: Int?
+        /// Prebuilt rendered active rows (collapsible sections or overseer groups), keyed by row/occurrence id.
+        let renderedActiveRows: [AgentSidebarRenderedActiveRow]
         var sectionSummaries: [AgentSidebarSectionID: AgentSidebarSectionSummary] = [:]
-        var collapsedHeaderRowIDs: Set<UUID> = []
+        var rootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
         var availableSectionIDs: [AgentSidebarSectionID] = []
         var availableGroupNames: [String] = []
         var hasManualOrder: Bool = false
         var isRestoringBaseline: Bool = false
         let archivedSessionTabsForHeader: [StashedTab]
-        let pagedArchivedSessionTabsForRows: [StashedTab]
+        let archivedSessionTabsForRows: [StashedTab]
+        let renderedArchivedRows: [AgentSidebarRenderedArchivedRow]
         let archivedDateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
         let archivedSessionIDByStashedTabID: [UUID: UUID]
         let defaultCollapseSeedKeys: [AgentSidebarThreadKey]
         let existingSelectionIdentities: Set<AgentSidebarSelectionIdentity>
         let renderedSelectionOrder: [AgentSidebarSelectionIdentity]
         /// Overseers tab only: prebuilt occurrences (a session may appear under several overseers).
-        /// Nil for every other tab, which renders through the ordinary group/date sections.
+        /// Nil for every other tab, which renders through the ordinary collapsible sections.
         var overseerRenderedRows: [AgentSidebarRenderedActiveRow]?
-
-        var hasMoreSessions: Bool {
-            (expandableSessionCount ?? filteredSessions.count) > effectiveVisibleSessionCount
-        }
-
-        var remainingSessionCount: Int {
-            max(0, (expandableSessionCount ?? filteredSessions.count) - effectiveVisibleSessionCount)
-        }
-
-        var hasMoreArchivedSessions: Bool {
-            archivedSessionTabsForHeader.count > pagedArchivedSessionTabsForRows.count
-        }
-
-        var remainingArchivedSessionCount: Int {
-            max(0, archivedSessionTabsForHeader.count - pagedArchivedSessionTabsForRows.count)
-        }
     }
 
     struct SidebarBulkMutationTargets: Equatable {

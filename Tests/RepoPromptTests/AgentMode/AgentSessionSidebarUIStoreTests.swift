@@ -696,14 +696,14 @@ final class AgentSessionSidebarUIStoreTests: XCTestCase {
         )
     }
 
-    /// `update(searchText:...)` and `refresh()` are the two remaining publish paths.
-    /// Search/pagination stays presentation-only; `refresh()` is the single
+    /// `update(searchText:)` and `refresh()` are the two remaining publish paths.
+    /// Search stays presentation-only; `refresh()` is the single
     /// row-content invalidation path, used only after its caller's content
     /// fingerprint has already proven sidebar-visible content changed.
     func testSearchAndPaginationStayPresentationOnlyWhileRefreshInvalidatesRowContent() {
         let store = AgentSessionSidebarUIStore()
 
-        store.update(searchText: "query", visibleSessionCount: 25, archivedVisibleSessionCount: 10)
+        store.update(searchText: "query")
         XCTAssertEqual(store.snapshot.searchText, "query")
         XCTAssertEqual(store.snapshot.rowContentRevision, 0)
 
@@ -914,7 +914,7 @@ final class AgentSidebarTabFilterTests: XCTestCase {
                 workspaceID: workspace.id, composeTabs: [], stashedTabs: [stashed], currentTabID: nil,
                 sidebarSnapshot: viewModel.ui.sessionSidebar.snapshot, archivedSessionsExpanded: true,
                 showComposeTabsWithoutAgentSessions: true
-            ).pagedArchivedSessionTabsForRows.map(\.id)
+            ).archivedSessionTabsForRows.map(\.id)
         }
         for search in ["", "Archived"] {
             viewModel.setSessionSidebarSearchText(search)

@@ -623,29 +623,9 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         sessionIndexStore.sidebarRestoreBaseline
     }
 
-    static let sessionSidebarPageSize = 15
-    static let sessionSidebarArchivedPageSize = 20
     var sessionSidebarSearchText: String = "" {
         didSet {
             guard sessionSidebarSearchText != oldValue else { return }
-            guard sessionSidebarVisibleSessionCount != Self.sessionSidebarPageSize else {
-                syncSidebarUIState()
-                return
-            }
-            sessionSidebarVisibleSessionCount = Self.sessionSidebarPageSize
-        }
-    }
-
-    var sessionSidebarVisibleSessionCount: Int = AgentModeViewModel.sessionSidebarPageSize {
-        didSet {
-            guard sessionSidebarVisibleSessionCount != oldValue else { return }
-            syncSidebarUIState()
-        }
-    }
-
-    var sessionSidebarArchivedVisibleSessionCount: Int = AgentModeViewModel.sessionSidebarArchivedPageSize {
-        didSet {
-            guard sessionSidebarArchivedVisibleSessionCount != oldValue else { return }
             syncSidebarUIState()
         }
     }
@@ -1096,7 +1076,8 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var lastPublishedSidebarOwnerPending = false
     @ObservationIgnored var sidebarSessionRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
     @ObservationIgnored var agentChatsSidebarRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
-    @ObservationIgnored var sidebarListProjectionCache: (key: SidebarListProjectionCacheKey, projection: SidebarListProjection)?
+    @ObservationIgnored var archivedSidebarProjectionCache: (key: ArchivedSidebarProjectionCacheKey, projection: ArchivedSidebarProjection)?
+    @ObservationIgnored var sidebarListProjectionCache: SidebarListProjectionCacheEntry?
     /// Memoized normalized search fields, keyed by sidebar row id. Populated only
     /// while a sidebar search query is active and replaced by the current row set
     /// on each call, so it stays bounded by the visible sidebar.
@@ -1138,6 +1119,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         @ObservationIgnored var test_persistentBindingClaimRowsVisited = 0
         @ObservationIgnored var test_sidebarSessionRowsBuildCount = 0
         @ObservationIgnored var test_sidebarListProjectionBuildCount = 0
+        @ObservationIgnored var test_archivedSidebarProjectionBuildCount = 0
         /// Counts rows whose normalized search fields were actually materialized.
         /// Stays at zero while the sidebar search box is empty.
         @ObservationIgnored var test_sidebarSearchFieldsMaterializationCount = 0

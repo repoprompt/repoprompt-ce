@@ -286,7 +286,6 @@ extension AgentModeViewModel {
         guard sessionIndexStore.isWorkspaceActivationCurrent(owner, workspace: workspace) else { return }
         beginDestructiveWorkspaceAdoption(owner)
         ui.sessionSidebar.invalidateSelectionForWorkspaceChange()
-        sessionSidebarArchivedVisibleSessionCount = Self.sessionSidebarArchivedPageSize
         ui.sharedSession.detach()
         lastKnownWorkspaceSnapshot = workspace
         installSessionIndexOwner(owner, workspace: workspace)
