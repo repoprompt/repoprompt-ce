@@ -192,9 +192,18 @@ package final class AgentSessionObservationRuntime {
     /// publication revision. Use the originating writer, not new-command admission: retirement
     /// must still finish an accepted turn. Optional presentation cleanup cannot replace that writer.
     package func prepareTerminalPublication(for session: AgentTabSession) {
-        guard let scope, let sessionID = session.activeAgentSessionID,
-              case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
-              writer.scope === scope, writer.session === session else { return }
+        guard let scope, let sessionID = session.activeAgentSessionID else { return }
+        let resolution = scope.resolveWriter(sessionID: sessionID)
+        guard case let .unique(writer) = resolution, writer.scope === scope, writer.session === session else {
+            // A queued worker must not publish the terminal state after a competing
+            // writer invalidates our claim. Leave the source mutation pending.
+            if case .conflicting = resolution, let membership = session.derivedTranscriptRefreshMembership,
+               scope.holds(membership, for: session)
+            {
+                session.derivedTranscriptRefreshTask?.cancel()
+            }
+            return
+        }
         if session.runState == .failed || session.runState == .cancelled
             || (session.selectedAgent.acpProviderID != nil && session.acpController == nil)
         {

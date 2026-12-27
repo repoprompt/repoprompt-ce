@@ -380,6 +380,11 @@ extension AgentSessionLinkExecutionRuntime {
                 return
             }
 
+            // Project the prior reply before a requestless follow-up, then recheck eligibility.
+            if !session.runState.isActive, let refresh = session.derivedTranscriptRefreshTask {
+                await refresh.value
+                continue
+            }
             agentSelfCompactSettleStaleParkedNote(session)
             if attempt.isPeriodic {
                 switch await agentSessionLinkPrepareClaudeWake(attempt, session: session) {
@@ -423,10 +428,7 @@ extension AgentSessionLinkExecutionRuntime {
                     return
                 }
             }
-            guard agentSessionLinkSelectAutoWakeAdmissionBasis(
-                wakeID: wakeID,
-                endpoint: endpoint
-            ) else {
+            guard agentSessionLinkSelectAutoWakeAdmissionBasis(wakeID: wakeID, endpoint: endpoint) else {
                 cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
                 return
             }

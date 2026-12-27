@@ -505,6 +505,7 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
         let f = Fixture()
         let pending = try XCTUnwrap(f.stageTranscript())
         let generation = f.session.derivedTranscriptRefreshGeneration
+        var generationAfterRebind: UInt64?
         var cleanupCount = 0
         let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
             prepareTerminal: { session in
@@ -513,16 +514,25 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
                     tabID: session.tabID, sessionID: UUID(), workspaceID: f.binding.workspaceID
                 ))
                 session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                generationAfterRebind = session.derivedTranscriptRefreshGeneration
             }
         ))
         f.scope.observation.prepareTerminalPublication(for: f.session)
         XCTAssertEqual(cleanupCount, 1)
+        let replacementGeneration = try XCTUnwrap(generationAfterRebind)
+        XCTAssertEqual(replacementGeneration, generation &+ 1)
+        XCTAssertTrue(pending.isCancelled)
+        XCTAssertNil(f.session.derivedTranscriptRefreshTask)
+        XCTAssertNil(f.session.pendingDerivedTranscriptRefreshReason)
         XCTAssertTrue(f.session.transcript.turns.isEmpty)
-        XCTAssertEqual(f.session.derivedTranscriptRefreshGeneration, generation)
+        XCTAssertEqual(f.session.derivedTranscriptRefreshGeneration, replacementGeneration)
         XCTAssertFalse(f.scope.presentation.isActiveUISyncSuppressed)
         f.scope.presentation.detach(attachment)
-        pending.cancel()
         await pending.value
+        XCTAssertEqual(f.session.derivedTranscriptRefreshGeneration, replacementGeneration)
+        XCTAssertTrue(f.session.transcript.turns.isEmpty)
+        XCTAssertNil(f.session.derivedTranscriptRefreshTask)
+        XCTAssertNil(f.session.pendingDerivedTranscriptRefreshReason)
     }
 
     func testConflictingWriterRefusesTerminalRefreshWithoutInvokingPresentation() async throws {
@@ -548,8 +558,11 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
         XCTAssertEqual(cleanupCount, 0)
         XCTAssertTrue(f.session.transcript.turns.isEmpty)
         f.scope.presentation.detach(attachment)
-        pending.cancel()
+        XCTAssertTrue(pending.isCancelled)
         await pending.value
+        XCTAssertTrue(f.session.transcript.turns.isEmpty)
+        XCTAssertNil(f.session.derivedTranscriptRefreshTask)
+        XCTAssertNotNil(f.session.pendingDerivedTranscriptRefreshReason)
         otherScope.replaceSessions([:])
     }
 
