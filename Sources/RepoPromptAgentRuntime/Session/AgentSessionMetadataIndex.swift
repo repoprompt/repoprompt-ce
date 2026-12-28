@@ -382,6 +382,90 @@ package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         transcriptTurnCount = try container.decodeIfPresent(Int.self, forKey: .transcriptTurnCount) ?? 0
     }
 
+    package func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(filename, forKey: .filename)
+        try container.encodeIfPresent(workspaceID, forKey: .workspaceID)
+        try container.encodeIfPresent(composeTabID, forKey: .composeTabID)
+        try container.encode(name, forKey: .name)
+        try container.encode(savedAt, forKey: .savedAt)
+        try container.encodeIfPresent(lastUserMessageAt, forKey: .lastUserMessageAt)
+        try container.encode(itemCount, forKey: .itemCount)
+        try container.encodeIfPresent(transcriptProjectionCounts, forKey: .transcriptProjectionCounts)
+        if hasUnknownConversationContent {
+            try container.encode(true, forKey: .hasUnknownConversationContent)
+        }
+        try container.encodeIfPresent(agentKindRaw, forKey: .agentKindRaw)
+        try container.encodeIfPresent(agentModelRaw, forKey: .agentModelRaw)
+        try container.encodeIfPresent(agentReasoningEffortRaw, forKey: .agentReasoningEffortRaw)
+        if !acpModelParameterSelections.isEmpty {
+            try container.encode(acpModelParameterSelections, forKey: .acpModelParameterSelections)
+        }
+        try container.encodeIfPresent(lastRunStateRaw, forKey: .lastRunStateRaw)
+        try container.encodeIfPresent(originWorkflowID, forKey: .originWorkflowID)
+        try container.encodeIfPresent(originWorkflowDisplayName, forKey: .originWorkflowDisplayName)
+        try container.encodeIfPresent(lastRunStartedAt, forKey: .lastRunStartedAt)
+        if !autoEditEnabled {
+            try container.encode(false, forKey: .autoEditEnabled)
+        }
+        if autoWakeOnOversightUpdates {
+            try container.encode(true, forKey: .autoWakeOnOversightUpdates)
+        }
+        if !agentSessionLinkAutoWakeTargetSessionIDs.isEmpty {
+            try container.encode(agentSessionLinkAutoWakeTargetSessionIDs, forKey: .agentSessionLinkAutoWakeTargetSessionIDs)
+        }
+        if routineWakeIntervalEnabled {
+            try container.encode(true, forKey: .routineWakeIntervalEnabled)
+        }
+        if routineWakeIntervalSeconds != AgentSessionLinkRoutineWakeInterval.defaultSeconds {
+            try container.encode(routineWakeIntervalSeconds, forKey: .routineWakeIntervalSeconds)
+        }
+        if periodicIdleWakeEnabled {
+            try container.encode(true, forKey: .periodicIdleWakeEnabled)
+        }
+        if periodicIdleWakeIntervalSeconds != AgentSessionLinkPeriodicWakeInterval.defaultSeconds {
+            try container.encode(periodicIdleWakeIntervalSeconds, forKey: .periodicIdleWakeIntervalSeconds)
+        }
+        try container.encodeIfPresent(parentSessionID, forKey: .parentSessionID)
+        try container.encodeIfPresent(createdByOverseerSessionID, forKey: .createdByOverseerSessionID)
+        try container.encodeIfPresent(ownedSubagentOf, forKey: .ownedSubagentOf)
+        try container.encodeIfPresent(organizationalParentID, forKey: .organizationalParentID)
+        try container.encodeIfPresent(delegationScopeID, forKey: .delegationScopeID)
+        if isMCPOriginated {
+            try container.encode(true, forKey: .isMCPOriginated)
+        }
+        if !worktreeBindingSummaries.isEmpty {
+            try container.encode(worktreeBindingSummaries, forKey: .worktreeBindingSummaries)
+        }
+        if !activeWorktreeMergeSummaries.isEmpty {
+            try container.encode(activeWorktreeMergeSummaries, forKey: .activeWorktreeMergeSummaries)
+        }
+        try container.encodeIfPresent(serializationVersion, forKey: .serializationVersion)
+        try container.encodeIfPresent(observedFileSize, forKey: .observedFileSize)
+        try container.encodeIfPresent(observedFileModificationDate, forKey: .observedFileModificationDate)
+        if lastIndexedAt != savedAt {
+            try container.encode(lastIndexedAt, forKey: .lastIndexedAt)
+        }
+        try container.encodeIfPresent(firstActivityAt, forKey: .firstActivityAt)
+        try container.encodeIfPresent(lastActivityAt, forKey: .lastActivityAt)
+        if !keyPaths.isEmpty {
+            try container.encode(keyPaths, forKey: .keyPaths)
+        }
+        if coveredTurnDurationSeconds != 0 {
+            try container.encode(coveredTurnDurationSeconds, forKey: .coveredTurnDurationSeconds)
+        }
+        if !interActiveIntervalGapSeconds.isEmpty {
+            try container.encode(interActiveIntervalGapSeconds, forKey: .interActiveIntervalGapSeconds)
+        }
+        if toolCallCount != 0 {
+            try container.encode(toolCallCount, forKey: .toolCallCount)
+        }
+        if transcriptTurnCount != 0 {
+            try container.encode(transcriptTurnCount, forKey: .transcriptTurnCount)
+        }
+    }
+
     package func sidebarEntry(tabID overrideTabID: UUID? = nil, displayName: String? = nil) -> AgentSessionIndexEntry? {
         guard let tabID = overrideTabID ?? composeTabID else { return nil }
         return AgentSessionIndexEntry(
@@ -728,15 +812,29 @@ package struct AgentSessionMetadataQuarantineRecord: Codable, Equatable {
 }
 
 package extension [AgentSessionMetadataRecord] {
-    func sortedForAgentSessionMetadataIndex() -> [AgentSessionMetadataRecord] {
-        sorted { lhs, rhs in
-            if lhs.activityDate != rhs.activityDate {
-                return lhs.activityDate > rhs.activityDate
-            }
-            if lhs.savedAt != rhs.savedAt {
-                return lhs.savedAt > rhs.savedAt
-            }
-            return lhs.id.uuidString < rhs.id.uuidString
+    static func isOrderedBefore(
+        _ lhs: AgentSessionMetadataRecord,
+        _ rhs: AgentSessionMetadataRecord
+    ) -> Bool {
+        if lhs.activityDate != rhs.activityDate {
+            return lhs.activityDate > rhs.activityDate
         }
+        if lhs.savedAt != rhs.savedAt {
+            return lhs.savedAt > rhs.savedAt
+        }
+        return lhs.id.uuidString < rhs.id.uuidString
+    }
+
+    func isSortedForAgentSessionMetadataIndex() -> Bool {
+        guard count > 1 else { return true }
+        for index in 1 ..< count where Self.isOrderedBefore(self[index], self[index - 1]) {
+            return false
+        }
+        return true
+    }
+
+    func sortedForAgentSessionMetadataIndex() -> [AgentSessionMetadataRecord] {
+        guard !isSortedForAgentSessionMetadataIndex() else { return self }
+        return sorted(by: Self.isOrderedBefore)
     }
 }
