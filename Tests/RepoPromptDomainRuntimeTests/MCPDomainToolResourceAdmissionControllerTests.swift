@@ -1,5 +1,5 @@
 import Foundation
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import XCTest
 
 final class MCPDomainToolResourceAdmissionControllerTests: XCTestCase {
@@ -44,6 +44,30 @@ final class MCPDomainToolResourceAdmissionControllerTests: XCTestCase {
         }
         XCTAssertEqual(controller.snapshot().activeLeaseCount, 0)
         XCTAssertEqual(controller.snapshot().waiterCount, 0)
+    }
+
+    func testOneReleaseWakesAllAvailabilityWaitersWithoutAssigningLeases() async throws {
+        let controller = MCPDomainToolResourceAdmissionController(limit: 1)
+        defer { controller.close() }
+        let resource = MCPDomainToolResourceAdmissionController.Resource.workspace(UUID())
+        let owner = try XCTUnwrap(controller.tryAcquire(resource))
+        XCTAssertNil(try controller.tryAcquire(resource))
+        let waiters = (0 ..< 3).map { _ in Task { try await controller.waitForAvailability(resource) } }
+        try await waitUntil("availability waiters queued") { controller.waiterCount(for: resource) == 3 }
+        waiters[1].cancel()
+        do {
+            try await waiters[1].value
+            XCTFail("Cancelled waiter must leave before the write finishes")
+        } catch is CancellationError {}
+        XCTAssertEqual(controller.waiterCount(for: resource), 2)
+        XCTAssertTrue(owner.release())
+        // Synchronous handoff must leave no reservation even if the tasks have yet to resume.
+        XCTAssertEqual(controller.waiterCount(for: resource), 0)
+        XCTAssertEqual(controller.activeCount(for: resource), 0)
+        let successor = try XCTUnwrap(controller.tryAcquire(resource))
+        try await waiters[0].value
+        try await waiters[2].value
+        XCTAssertTrue(successor.release())
     }
 
     func testCloseSettlesEveryQueuedResourceAndRejectsNewAcquisition() async throws {
