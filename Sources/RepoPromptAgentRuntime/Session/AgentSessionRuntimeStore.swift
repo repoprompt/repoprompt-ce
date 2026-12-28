@@ -447,6 +447,32 @@ package final class AgentSessionRuntimeStore {
         return WriterRunState(identity: writer.identity, state: writer.session.runState, parentSessionID: retainedParent(of: writer))
     }
 
+    /// Snapshot all active writer run states in `workspaceID` in O(live sessions) instead of probing
+    /// thousands of persisted tabs one by one.
+    package func writerRunStatesBySessionID(
+        workspaceID: UUID
+    ) -> [UUID: (tabID: UUID, status: WriterRunState)] {
+        guard !scopeIDsBySessionID.isEmpty else { return [:] }
+        var result: [UUID: (tabID: UUID, status: WriterRunState)] = [:]
+        for sessionID in scopeIDsBySessionID.keys {
+            guard let writer = indexedWriter(workspaceID: workspaceID, sessionID: sessionID),
+                  writer.session.tabID == writer.binding.tabID,
+                  !writer.scope.isRetiring, !writer.scope.isAwaitingWorkspaceAdoption,
+                  writer.scope.sessionRemovalDrains[ObjectIdentifier(writer.session)] == nil,
+                  laneArchiveTargets[sessionID] == nil
+            else { continue }
+            result[sessionID] = (
+                tabID: writer.session.tabID,
+                status: WriterRunState(
+                    identity: writer.identity,
+                    state: writer.session.runState,
+                    parentSessionID: retainedParent(of: writer)
+                )
+            )
+        }
+        return result
+    }
+
     /// Retain the executable owner, not merely the weak writer census, through recovery.
     private var drainingHosts: [UUID: AgentSessionHostDrainRuntime] = [:]
 

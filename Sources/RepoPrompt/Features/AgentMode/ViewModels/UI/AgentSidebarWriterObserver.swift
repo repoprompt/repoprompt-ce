@@ -6,6 +6,12 @@ import RepoPromptDomainRuntime
 @MainActor
 final class AgentSidebarWriterObserver {
     typealias Status = AgentSessionRuntimeStore.WriterRunState
+
+    struct ForeignWriterKey: Hashable {
+        let tabID: UUID
+        let sessionID: UUID
+    }
+
     private(set) var observed: [UUID: Status] = [:]
 
     func resolve(in model: AgentModeViewModel, tabID: UUID, sessionID: UUID) -> Status? {
@@ -18,6 +24,28 @@ final class AgentSidebarWriterObserver {
         guard carriers.count == 1, let carrier = carriers.first, carrier.workspaceID == workspaceID,
               carrier.tab.id == tabID, carrier.tab.activeAgentSessionID == sessionID else { return nil }
         return writer
+    }
+
+    /// Resolve every active foreign writer for `model`'s active workspace in O(live writers)
+    /// rather than probing every persisted compose/stashed tab.
+    func resolvedForeignWriters(in model: AgentModeViewModel) -> [ForeignWriterKey: Status] {
+        guard let workspaceID = model.sidebarRuntimeWorkspaceID,
+              let manager = model.workspaceManager,
+              manager.activeWorkspaceID == workspaceID,
+              !model.isSidebarOwnerPending
+        else { return [:] }
+        let activeWriters = model.runtimeSessionStore.store.writerRunStatesBySessionID(workspaceID: workspaceID)
+        guard !activeWriters.isEmpty else { return [:] }
+
+        var foreign: [ForeignWriterKey: Status] = [:]
+        for (sessionID, entry) in activeWriters where model.sessions[entry.tabID] == nil {
+            let carriers = manager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [entry.tabID])
+            guard carriers.count == 1, let carrier = carriers.first, carrier.workspaceID == workspaceID,
+                  carrier.tab.id == entry.tabID, carrier.tab.activeAgentSessionID == sessionID
+            else { continue }
+            foreign[ForeignWriterKey(tabID: entry.tabID, sessionID: sessionID)] = entry.status
+        }
+        return foreign
     }
 
     func archivedState(for tab: ComposeTabState, entry: AgentSessionIndexEntry?, in model: AgentModeViewModel) -> AgentSessionRunState? {

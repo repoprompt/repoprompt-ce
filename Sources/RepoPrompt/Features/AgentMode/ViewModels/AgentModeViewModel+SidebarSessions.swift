@@ -383,20 +383,69 @@ extension AgentModeViewModel {
         return sortedTabs
     }
 
-    private func makeSessionSidebarStashedTabSignatures(
-        for stashedTabs: [StashedTab]
-    ) -> [AgentSessionSidebarStashedTabSignature] {
-        stashedTabs.enumerated().map { index, stashedTab in
-            AgentSessionSidebarStashedTabSignature(
-                stashedTabID: stashedTab.id,
-                stashedAt: stashedTab.stashedAt,
-                rawTabName: stashedTab.tab.name,
-                tabMetadata: makeSessionSidebarTabMetadataSignature(
-                    for: stashedTab.tab,
-                    order: index
+    private static let emptyStashedTabSignaturesBox =
+        SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>(revision: 0, elements: [])
+
+    private func memoizedStashedTabSignatures(
+        for stashedTabs: [StashedTab],
+        precomputedForeignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]? = nil
+    ) -> SidebarStashedTabSignaturesMemo {
+        // Empty input never evicts the retained non-empty workspace stash memo.
+        if stashedTabs.isEmpty {
+            return SidebarStashedTabSignaturesMemo(
+                retainedStashedTabs: [],
+                bufferAddress: nil,
+                count: 0,
+                foreignWriters: [:],
+                box: Self.emptyStashedTabSignaturesBox
+            )
+        }
+        let foreignWriters = precomputedForeignWriters ?? sidebarWriters.resolvedForeignWriters(in: self)
+        let bufferAddress = Self.sidebarArrayBufferAddress(stashedTabs)
+        let count = stashedTabs.count
+        if let cached = sidebarStashedTabSignaturesMemo,
+           cached.count == count,
+           cached.bufferAddress == bufferAddress,
+           cached.foreignWriters == foreignWriters
+        {
+            return cached
+        }
+
+        var signatures: [AgentSessionSidebarStashedTabSignature] = []
+        signatures.reserveCapacity(count)
+        for (index, stashedTab) in stashedTabs.enumerated() {
+            signatures.append(
+                AgentSessionSidebarStashedTabSignature(
+                    stashedTabID: stashedTab.id,
+                    stashedAt: stashedTab.stashedAt,
+                    rawTabName: stashedTab.tab.name,
+                    tabMetadata: makeSessionSidebarTabMetadataSignature(
+                        for: stashedTab.tab,
+                        order: index,
+                        foreignWriters: foreignWriters
+                    )
                 )
             )
         }
+        #if DEBUG
+            test_sidebarStashedTabSignatureRecomputeCount &+= 1
+        #endif
+        let box: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature> = if let cached = sidebarStashedTabSignaturesMemo,
+                                                                                  cached.signatures == signatures
+        {
+            cached.box
+        } else {
+            SidebarSignatureBox(revision: allocateSidebarTabSignatureRevision(), elements: signatures)
+        }
+        let memo = SidebarStashedTabSignaturesMemo(
+            retainedStashedTabs: stashedTabs,
+            bufferAddress: bufferAddress,
+            count: count,
+            foreignWriters: foreignWriters,
+            box: box
+        )
+        sidebarStashedTabSignaturesMemo = memo
+        return memo
     }
 
     /// Session-linked sidebar data source for runtime behavior and navigation.
@@ -428,28 +477,42 @@ extension AgentModeViewModel {
         return writer.state
     }
 
-    private func sidebarUnsentForegroundDraftTabIDs(for workspaceID: UUID?, tabs: [ComposeTabState]) -> Set<UUID> {
-        guard let workspaceID, sidebarRuntimeWorkspaceID == workspaceID else { return [] }
-        return Set(tabs.compactMap { tab in
-            guard tab.activeAgentSessionID == nil else { return nil }
-            if let live = sessions[tab.id] {
-                return live.localConversationOrigin == .foregroundDraft ? tab.id : nil
+    private func sidebarUnsentForegroundDraftTabIDs(
+        for workspaceID: UUID?,
+        unboundCandidates: [(id: UUID, isForegroundAgentDraft: Bool)]
+    ) -> Set<UUID> {
+        guard let workspaceID, sidebarRuntimeWorkspaceID == workspaceID, !unboundCandidates.isEmpty else {
+            return []
+        }
+        var result: Set<UUID> = []
+        for candidate in unboundCandidates {
+            if let live = sessions[candidate.id] {
+                if live.localConversationOrigin == .foregroundDraft {
+                    result.insert(candidate.id)
+                }
+            } else if candidate.isForegroundAgentDraft {
+                result.insert(candidate.id)
             }
-            return tab.isForegroundAgentDraft ? tab.id : nil
-        })
+        }
+        return result
     }
 
     private func buildSidebarSessions(
         for tabs: [ComposeTabState],
         workspaceID: UUID?,
-        includeComposeTabsWithoutAgentSessions: Bool
+        includeComposeTabsWithoutAgentSessions: Bool,
+        precomputedComposeMemo: SidebarComposeTabSignaturesMemo? = nil
     ) -> [SidebarSession] {
         let restorePresentation = sidebarRestorePresentationKey
-        let unsentForegroundDraftTabIDs = sidebarUnsentForegroundDraftTabIDs(for: workspaceID, tabs: tabs)
+        let composeMemo = precomputedComposeMemo ?? memoizedComposeTabMetadataSignatures(for: tabs)
+        let unsentForegroundDraftTabIDs = sidebarUnsentForegroundDraftTabIDs(
+            for: workspaceID,
+            unboundCandidates: composeMemo.unboundDraftCandidates
+        )
         let cacheKey = SidebarSessionRowsCacheKey(
             workspaceID: workspaceID,
             rowContentRevision: ui.sessionSidebar.snapshot.rowContentRevision,
-            tabMetadataSignatures: makeSessionSidebarTabMetadataSignatures(for: tabs),
+            tabMetadataSignatures: composeMemo.box,
             restorePresentation: restorePresentation,
             unsentForegroundDraftTabIDs: unsentForegroundDraftTabIDs
         )
@@ -502,11 +565,14 @@ extension AgentModeViewModel {
             }
         }
         let liveSessions = sidebarRuntimeWorkspaceID == workspaceID ? sessions : [:]
+        let foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = composeMemo.foreignWriters.isEmpty
+            ? [:]
+            : AgentSidebarWriterObserver.projection(for: composeMemo.signatures, workspaceID: workspaceID)
         let rows = AgentModeSidebarSessionBuilder(
             allTabs: tabs,
             rowTabs: rowTabs,
             sessions: liveSessions,
-            foreignWriters: AgentSidebarWriterObserver.projection(for: cacheKey.tabMetadataSignatures, workspaceID: workspaceID),
+            foreignWriters: foreignWriters,
             authoritativeSessionIDByTabID: authoritativeSessionIDByTabID,
             sessionIndex: currentIndex,
             sessionListSortDates: ownerValidatedSessionListSortDates,
@@ -593,7 +659,7 @@ extension AgentModeViewModel {
     private func archivedSidebarProjection(
         workspaceID: UUID?,
         stashedTabs: [StashedTab],
-        stashedTabSignatures: [AgentSessionSidebarStashedTabSignature],
+        stashedTabSignatures: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>,
         sidebarSnapshot: AgentSessionSidebarSnapshot,
         archivedSessionsExpanded: Bool,
         restorePresentation: SidebarRestorePresentationKey,
@@ -680,15 +746,23 @@ extension AgentModeViewModel {
         let liveAttentionRunStates: [UUID: AgentSessionRunState] = sidebarSnapshot.sortConfig.mode == .attention
             ? sessions.mapValues(\.runState)
             : [:]
-        let stashedTabSignatures = makeSessionSidebarStashedTabSignatures(for: stashedTabs)
+        let resolvedForeignWriters = sidebarWriters.resolvedForeignWriters(in: self)
+        let composeMemo = memoizedComposeTabMetadataSignatures(
+            for: composeTabs,
+            precomputedForeignWriters: resolvedForeignWriters
+        )
+        let stashedMemo = memoizedStashedTabSignatures(
+            for: stashedTabs,
+            precomputedForeignWriters: resolvedForeignWriters
+        )
         let restorePresentation = sidebarRestorePresentationKey
         let dateSectionNow = sidebarSnapshot.calendarDay
         let dateSectionDayBoundaries = AgentSidebarDateSectionBucket.DayBoundaries(now: dateSectionNow)
         let key = SidebarListProjectionCacheKey(
             workspaceID: workspaceID,
             sidebarSnapshot: sidebarSnapshot,
-            composeTabMetadataSignatures: makeSessionSidebarTabMetadataSignatures(for: composeTabs),
-            stashedTabSignatures: stashedTabSignatures,
+            composeTabMetadataSignatures: composeMemo.box,
+            stashedTabSignatures: stashedMemo.box,
             archivedSessionsExpanded: archivedSessionsExpanded,
             showComposeTabsWithoutAgentSessions: showComposeTabsWithoutAgentSessions,
             restorePresentation: restorePresentation,
@@ -696,7 +770,10 @@ extension AgentModeViewModel {
             liveOverseerRelations: liveOverseerRelations,
             liveActiveTabIDs: sidebarSnapshot.sidebarTab == .active ? sidebarLiveActiveTabIDs() : [],
             liveAttentionRunStates: liveAttentionRunStates,
-            unsentForegroundDraftTabIDs: sidebarUnsentForegroundDraftTabIDs(for: workspaceID, tabs: composeTabs)
+            unsentForegroundDraftTabIDs: sidebarUnsentForegroundDraftTabIDs(
+                for: workspaceID,
+                unboundCandidates: composeMemo.unboundDraftCandidates
+            )
         )
         if let cached = sidebarListProjectionCache,
            cached.key == key,
@@ -718,7 +795,8 @@ extension AgentModeViewModel {
         let canonicalRows = buildSidebarSessions(
             for: composeTabs,
             workspaceID: workspaceID,
-            includeComposeTabsWithoutAgentSessions: showComposeTabsWithoutAgentSessions
+            includeComposeTabsWithoutAgentSessions: showComposeTabsWithoutAgentSessions,
+            precomputedComposeMemo: composeMemo
         )
         let isRestoringBaseline = restorePresentation.baselineRevision != nil
         // The Overseers tab has its own one-level layout (sessions may appear under several
@@ -779,7 +857,7 @@ extension AgentModeViewModel {
         let archivedProjection = archivedSidebarProjection(
             workspaceID: workspaceID,
             stashedTabs: stashedTabs,
-            stashedTabSignatures: stashedTabSignatures,
+            stashedTabSignatures: stashedMemo.box,
             sidebarSnapshot: sidebarSnapshot,
             archivedSessionsExpanded: archivedSessionsExpanded,
             restorePresentation: restorePresentation,
@@ -799,9 +877,12 @@ extension AgentModeViewModel {
         assert(Set(renderedSelectionOrder).count == renderedSelectionOrder.count)
 
         let orgMetadata = AgentSidebarProjectionSupport.workspaceOrganizationMetadata(for: composeTabs)
+        let projectionForeignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = composeMemo.foreignWriters.isEmpty
+            ? [:]
+            : AgentSidebarWriterObserver.projection(for: composeMemo.signatures, workspaceID: workspaceID)
         let projection = SidebarListProjection(
             workspaceID: workspaceID,
-            foreignWriters: AgentSidebarWriterObserver.projection(for: key.composeTabMetadataSignatures, workspaceID: workspaceID),
+            foreignWriters: projectionForeignWriters,
             isOwnerPending: restorePresentation.isOwnerPending,
             filteredSessions: filteredSessions,
             renderedActiveRows: renderedActiveRows,

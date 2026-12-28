@@ -1079,6 +1079,13 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var agentChatsSidebarRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
     @ObservationIgnored var archivedSidebarProjectionCache: (key: ArchivedSidebarProjectionCacheKey, projection: ArchivedSidebarProjection)?
     @ObservationIgnored var sidebarListProjectionCache: SidebarListProjectionCacheEntry?
+    @ObservationIgnored var sidebarComposeTabSignaturesMemo: SidebarComposeTabSignaturesMemo?
+    @ObservationIgnored var sidebarStashedTabSignaturesMemo: SidebarStashedTabSignaturesMemo?
+    @ObservationIgnored var nextSidebarTabSignatureRevision: UInt64 = 1
+    #if DEBUG
+        @ObservationIgnored var test_sidebarComposeTabSignatureRecomputeCount = 0
+        @ObservationIgnored var test_sidebarStashedTabSignatureRecomputeCount = 0
+    #endif
     /// Memoized normalized search fields, keyed by sidebar row id. Populated only
     /// while a sidebar search query is active and replaced by the current row set
     /// on each call, so it stays bounded by the visible sidebar.
