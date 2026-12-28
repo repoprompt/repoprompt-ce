@@ -1238,7 +1238,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertEqual(native.argumentsText, "inspect @\(model)")
                 XCTAssertEqual(preview, message)
                 XCTAssertEqual(message.components(separatedBy: "agent_run model_id: \(model)").count, 2)
-                XCTAssertFalse(AgentSessionProviderInputRuntime.extractTaggedPaths(from: message).contains(model))
+                XCTAssertFalse(AgentUserTurnPreparationPolicy.extractTaggedPaths(from: message).contains(model))
             }
         }
 
@@ -1259,7 +1259,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertEqual(instruction.localDraftText, draft)
                 XCTAssertEqual(instruction.queuedTurn?.displayText, "compare @\(model)")
                 XCTAssertEqual(instruction.providerText.components(separatedBy: "agent_run model_id: \(model)").count, 2)
-                XCTAssertTrue(AgentSessionProviderInputRuntime.extractTaggedPaths(from: instruction.providerText).isEmpty)
+                XCTAssertTrue(AgentUserTurnPreparationPolicy.extractTaggedPaths(from: instruction.providerText).isEmpty)
             }
         }
 
@@ -5290,10 +5290,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.pendingFileAttachments = [.init(source: .localFile(path: fixture.rootURL.appendingPathComponent("image.png").path), title: "destination image")]
                 await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
                 let preview = try XCTUnwrap(vm.providerSwitchPreview)
-                let expected = AgentSessionProviderInputRuntime.renderProviderMessage(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: .openCode)
+                let expected = AgentUserTurnPreparationPolicy.renderProviderMessage(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: .openCode)
                 let actual = await vm.augmentUserMessageForProviderSend(draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: .openCode, session: session, ignoresPendingHandoff: true)
                 XCTAssertEqual(actual, expected, "Explicit destination must win over the still-selected source")
-                XCTAssertNotEqual(actual, AgentSessionProviderInputRuntime.renderProviderMessage(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: session.selectedAgent))
+                XCTAssertNotEqual(actual, AgentUserTurnPreparationPolicy.renderProviderMessage(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: session.selectedAgent))
                 XCTAssertEqual(try XCTUnwrap(preview.budget).inputTokens, max(2048, AgentProviderHandover.estimate("\n\n" + expected)), accuracy: 0.000001)
                 XCTAssertEqual(session.draftText, draft)
                 XCTAssertNil(session.pendingHandoff.payload)

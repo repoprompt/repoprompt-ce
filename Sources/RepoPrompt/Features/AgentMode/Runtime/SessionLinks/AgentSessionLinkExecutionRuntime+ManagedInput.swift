@@ -166,7 +166,7 @@ extension AgentSessionLinkExecutionRuntime {
         wakeInputWaiters(session: session, message: turn.externalInputMetadata == nil ? displayText : turn.providerText, environment: environment, isManaged: true)
 
         if session.selectedAgent != .codexExec {
-            let preview = AgentSessionProviderInputRuntime.renderProviderMessage(text: wrapped, attachments: [], agent: session.selectedAgent)
+            let preview = AgentUserTurnPreparationPolicy.renderProviderMessage(text: wrapped, attachments: [], agent: session.selectedAgent)
             _ = owner.usage.nonCodexContextUsageEstimator(for: session.selectedAgent)?
                 .enqueueUserTurnEstimate(messageForProvider: preview, session: session)
             if route == .waitingInstruction { _ = owner.usage.dequeuePendingNonCodexUserTokens(for: session) }
@@ -263,7 +263,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let prior = session.items.last(where: { $0.kind == .user && $0.sequenceIndex < row.sequenceIndex }) else { return nil }
         if let dispatched = prior.dispatchedProviderText { return dispatched }
         guard !prior.hasNonLocalProvenance else { return nil }
-        let text = AgentSessionProviderInputRuntime.renderProviderMessage(text: prior.text, attachments: prior.attachments, agent: session.selectedAgent)
+        let text = AgentUserTurnPreparationPolicy.renderProviderMessage(text: prior.text, attachments: prior.attachments, agent: session.selectedAgent)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }

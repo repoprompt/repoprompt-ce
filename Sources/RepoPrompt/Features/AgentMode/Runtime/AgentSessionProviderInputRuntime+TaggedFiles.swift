@@ -68,7 +68,7 @@ extension AgentSessionProviderInputRuntime {
         var requests: [TaggedPathRequest] = []
         var indices: [String: Int] = [:]
         func add(_ path: String, attachment: AgentTaggedFileAttachment?) {
-            let normalized = unescapeTaggedPath(path)
+            let normalized = StoredSelectionPathPromotion.unescapeTaggedPath(path)
             if let index = indices[normalized] {
                 if let attachment { requests[index].attachments.append(attachment) }
             } else {
@@ -82,7 +82,7 @@ extension AgentSessionProviderInputRuntime {
             add(attachment.relativePath, attachment: attachment)
         }
         if !text.contains("<file_contents>") {
-            for path in inferredPaths ?? extractTaggedPaths(from: text) {
+            for path in inferredPaths ?? AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text) {
                 add(path, attachment: nil)
             }
         }

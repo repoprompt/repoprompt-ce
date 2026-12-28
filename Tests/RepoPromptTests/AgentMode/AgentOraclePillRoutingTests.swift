@@ -2501,7 +2501,7 @@ final class AgentOracleAttachmentForwardingTests: XCTestCase {
         }
     }
 
-    func testNativeImageTransportsReceiveAttachmentPathsAsText() {
+    func testNativeImageTransportsReceiveAttachmentPathsAsText() async {
         let viewModel = makeViewModel()
         let attachments = [
             AgentFileAttachment(source: .localFile(path: "/tmp/agent_attachments/A.png")),
@@ -2511,28 +2511,23 @@ final class AgentOracleAttachmentForwardingTests: XCTestCase {
         let expected = [
             "what do you see?",
             "",
-            AgentModeViewModel.attachmentPathNoteHeader,
+            AgentUserTurnPreparationPolicy.attachmentPathNoteHeader,
             "- /tmp/agent_attachments/A.png",
             "- /tmp/agent_attachments/B.jpg"
         ].joined(separator: "\n")
         for agent in [AgentProviderKind.devin, .codexExec, .grokBuild] {
-            XCTAssertEqual(
-                AgentSessionProviderInputRuntime.renderProviderMessage(text: "what do you see?", attachments: attachments, agent: agent),
-                expected,
-                "\(agent)"
+            let actual = await viewModel.augmentUserMessageForProviderSend(
+                "what do you see?", attachments: attachments, agent: agent, skipsSlashExpansion: true
             )
+            XCTAssertEqual(actual, expected, "\(agent)")
         }
-        // Image-only turns carry just the note; text-only turns are unchanged.
-        XCTAssertTrue(
-            AgentSessionProviderInputRuntime.renderProviderMessage(text: "", attachments: attachments, agent: .devin)
-                .hasPrefix(AgentModeViewModel.attachmentPathNoteHeader)
-        )
-        XCTAssertEqual(AgentSessionProviderInputRuntime.renderProviderMessage(text: "hi", attachments: [], agent: .devin), "hi")
-        // @path agents keep their existing rendering.
-        XCTAssertFalse(
-            AgentSessionProviderInputRuntime.renderProviderMessage(text: "hi", attachments: attachments, agent: .claudeCode)
-                .contains(AgentModeViewModel.attachmentPathNoteHeader)
-        )
+        // Image-only turns carry just the note, and text-only turns are unchanged.
+        let images = await viewModel.augmentUserMessageForProviderSend("", attachments: attachments, agent: .devin, skipsSlashExpansion: true)
+        XCTAssertTrue(images.hasPrefix(AgentUserTurnPreparationPolicy.attachmentPathNoteHeader))
+        let plain = await viewModel.augmentUserMessageForProviderSend("hi", agent: .devin, skipsSlashExpansion: true)
+        XCTAssertEqual(plain, "hi")
+        let atPath = await viewModel.augmentUserMessageForProviderSend("hi", attachments: attachments, agent: .claudeCode, skipsSlashExpansion: true)
+        XCTAssertFalse(atPath.contains(AgentUserTurnPreparationPolicy.attachmentPathNoteHeader))
     }
 
     func testOracleAuthorizedAttachmentPathsAreSessionScopedManagedFiles() {
@@ -3360,7 +3355,7 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
                 XCTAssertEqual(Set(session.pendingFileAttachments.map(\.fileName)), Set(sources.map(\.lastPathComponent)))
                 XCTAssertEqual(session.pendingFileAttachments.count, sources.count)
                 XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("NotAFile") })
-                let message = AgentSessionProviderInputRuntime.renderProviderMessage(text: "Inspect these files", attachments: session.pendingFileAttachments, agent: agent)
+                let message = AgentUserTurnPreparationPolicy.renderProviderMessage(text: "Inspect these files", attachments: session.pendingFileAttachments, agent: agent)
                 for attachment in session.pendingFileAttachments {
                     guard case let .localFile(path) = attachment.source else { return XCTFail("Expected owned local file") }
                     XCTAssertTrue(message.contains(path), "Non-images must reach the provider as file references, not be silently discarded")

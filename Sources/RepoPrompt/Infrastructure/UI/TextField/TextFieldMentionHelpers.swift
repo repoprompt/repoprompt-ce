@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptWorkspaceContext
 
@@ -410,9 +411,9 @@ final class FileTagMentionHelper {
             .trimmingCharacters(in: .whitespacesAndNewlines),
             !commitDisplayText.isEmpty
         {
-            return "@\(AgentSessionProviderInputRuntime.escapePathForAtCommand(commitDisplayText)) "
+            return "@\(AgentUserTurnPreparationPolicy.escapePathForAtCommand(commitDisplayText)) "
         }
-        return "@\(AgentSessionProviderInputRuntime.escapePathForAtCommand(suggestion.relativePath)) "
+        return "@\(AgentUserTurnPreparationPolicy.escapePathForAtCommand(suggestion.relativePath)) "
     }
 
     static func committedInsertionPoint(triggerRange: NSRange, replacement: String) -> Int {

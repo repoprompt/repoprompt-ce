@@ -426,14 +426,6 @@ extension AgentModeViewModel {
     typealias AgentRunEpochTransitionIntent = RepoPromptAgentRuntime.AgentRunEpochTransitionIntent
     typealias AgentMCPControlContext = RepoPromptAgentRuntime.AgentMCPControlContext
 
-    /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
-    enum MCPActiveInstructionDeliverySignalTiming: Equatable {
-        /// The instruction can wake MCP waiters as soon as the local optimistic submit is accepted.
-        case afterOptimisticSubmit
-        /// The runtime has a provider-specific handoff path and wakes MCP waiters after provider send.
-        case afterProviderSend
-    }
-
     typealias ActiveProviderSteeringRoute = AgentSessionInputRouting.ActiveSteeringRoute
 
     typealias MCPInstructionDispatch = AgentMCPInstructionDispatch
@@ -768,12 +760,10 @@ extension AgentModeViewModel {
     /// (e.g., steering send failed, or the user cancelled the run while messages were queued).
     typealias DraftRestorationEvent = AgentComposerDraftRestorationEvent
 
-    typealias SlashSkillToken = AgentSlashSkillToken
-
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     struct ResolvedNativeSlashCommand: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
-        let token: SlashSkillToken
+        let token: AgentSlashSkillToken
         let argumentsText: String
     }
 }

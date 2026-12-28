@@ -299,28 +299,13 @@ extension AgentModeViewModel {
         // target user's composer.
         let restorationDraftText = managedTurn == nil ? (rawDraftText ?? originalText) : ""
 
-        let bubbleText: String
-        if !trimmedText.isEmpty {
-            // When a slash-skill is active, strip the `/skillname` prefix from the bubble
-            // so the user sees only their arguments (the skill pill shows the command name).
-            if repromptedText == nil, let workflow = activeWorkflow, workflow.displayName.hasPrefix("/") {
-                let tokens = AgentSessionProviderInputRuntime.extractSlashSkillTokens(from: trimmedText)
-                if let token = tokens.first {
-                    let argsText = (trimmedText as NSString)
-                        .substring(with: token.argumentsRange)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    bubbleText = argsText.isEmpty ? trimmedText : argsText
-                } else {
-                    bubbleText = trimmedText
-                }
-            } else {
-                bubbleText = trimmedText
-            }
-        } else if !attachmentsToSend.isEmpty {
-            bubbleText = "Sent \(attachmentsToSend.count) attachment\(attachmentsToSend.count == 1 ? "" : "s")"
-        } else {
-            bubbleText = "Included \(taggedFilesToSend.count) file\(taggedFilesToSend.count == 1 ? "" : "s")"
-        }
+        let bubbleText = AgentUserTurnPreparationPolicy.bubbleText(
+            trimmedText: trimmedText,
+            repromptedText: repromptedText,
+            activeWorkflowDisplayName: activeWorkflow?.displayName,
+            attachmentCount: attachmentsToSend.count,
+            taggedFileCount: taggedFilesToSend.count
+        )
         // Prepend interview instruction to the user message if enabled (first message only).
         // A managed steer carries its own RepoPrompt-framed provider text and never consumes the
         // target user's interview preference.
@@ -639,29 +624,18 @@ extension AgentModeViewModel {
         }
         managedTurn?.sink.noteAppended(itemID: userItem.id)
         let routerConfiguration = modelRouterSettingsStore.modelRouterConfiguration()
-        let defaultRouterAudit = AgentAutomationTurnAudit.Feature(
-            configured: routerConfiguration.enabled,
-            eligible: false,
-            judgmentRequested: false,
-            decision: routerConfiguration.enabled ? .ineligible : .disabled
-        )
-        let autoEffortEnabled = modelRouterSettingsStore.autoEffortEnabled()
-        let defaultAutoAudit = AgentAutomationTurnAudit.Feature(
-            configured: autoEffortEnabled,
-            eligible: false,
-            judgmentRequested: false,
-            decision: autoEffortEnabled ? .ineligible : .disabled
-        )
         session.appendAutomationAudit(
-            AgentAutomationTurnAudit(
+            AgentUserTurnPreparationPolicy.makeAutomationTurnAudit(
                 turnID: userItem.id,
                 createdAt: userItem.timestamp,
-                router: routerAudit ?? defaultRouterAudit,
-                autoEffort: autoEffortAudit ?? defaultAutoAudit,
+                routerEnabled: routerConfiguration.enabled,
+                autoEffortEnabled: modelRouterSettingsStore.autoEffortEnabled(),
+                routerAudit: routerAudit,
+                autoEffortAudit: autoEffortAudit,
                 acceptedProviderRaw: session.selectedAgent.rawValue,
                 acceptedModelRaw: session.selectedModelRaw,
                 acceptedEffortRaw: session.selectedReasoningEffortRaw,
-                reprompt: repromptAudit
+                repromptAudit: repromptAudit
             )
         )
         session.clearAgentSessionLinkWaitingOnAfterAcceptedTurn()
@@ -1307,44 +1281,36 @@ extension AgentModeViewModel {
         deferComputerUseRuntimeCheckUntilArming: Bool = false
     ) -> UserTurnSubmissionResult? {
         let argumentsText = invocation.argumentsText
-        if activeWorkflow != nil,
-           invocation.command.behavior == .userTurnWrapper
+        if let blockedMessage = AgentUserTurnPreparationPolicy.validateNativeSlashPreconditions(
+            command: invocation.command,
+            argumentsText: argumentsText,
+            hasAttachmentsOrTaggedFiles: !attachments.isEmpty || !taggedFiles.isEmpty,
+            hasActiveWorkflow: activeWorkflow != nil
+        ) {
+            return .blocked(message: blockedMessage)
+        }
+        if invocation.command == .goal,
+           case let .setObjective(objective) = CodexAgentModeCoordinator.goalSlashAction(from: argumentsText)
         {
-            return .blocked(message: "/\(invocation.command.rawValue) is a Codex native workflow that starts its own provider turn. Clear the selected prompt workflow before using it.")
-        }
-        if !attachments.isEmpty || !taggedFiles.isEmpty {
-            let suffix = invocation.command == .computerUse ? " yet" : ""
-            return .blocked(message: "The /\(invocation.command.rawValue) command cannot be used with attachments or tagged files\(suffix).")
-        }
-        switch invocation.command {
-        case .compact:
-            if !argumentsText.isEmpty {
-                return .blocked(message: "/compact does not take arguments.")
+            if let message = CodexAgentModeCoordinator.goalObjectiveValidationMessage(objective) {
+                return .blocked(message: message)
             }
-        case .goal:
-            if case let .setObjective(objective) = CodexAgentModeCoordinator.goalSlashAction(from: argumentsText) {
-                if let message = CodexAgentModeCoordinator.goalObjectiveValidationMessage(objective) {
+            if let activeWorkflow {
+                if case let .unavailable(reason) = effectiveWorkflowAvailability(for: activeWorkflow, session: session) {
+                    return .blocked(message: reason.message)
+                }
+                let includeBuiltInCleanupGuidance = GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
+                switch CodexAgentModeCoordinator.composeGoalObjective(
+                    rawObjective: objective,
+                    selectedWorkflow: activeWorkflow,
+                    housekeeping: runtimeHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: includeBuiltInCleanupGuidance)
+                ) {
+                case .success:
+                    break
+                case let .failure(message):
                     return .blocked(message: message)
                 }
-                if let activeWorkflow {
-                    if case let .unavailable(reason) = effectiveWorkflowAvailability(for: activeWorkflow, session: session) {
-                        return .blocked(message: reason.message)
-                    }
-                    let includeBuiltInCleanupGuidance = GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
-                    switch CodexAgentModeCoordinator.composeGoalObjective(
-                        rawObjective: objective,
-                        selectedWorkflow: activeWorkflow,
-                        housekeeping: runtimeHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: includeBuiltInCleanupGuidance)
-                    ) {
-                    case .success:
-                        break
-                    case let .failure(message):
-                        return .blocked(message: message)
-                    }
-                }
             }
-        case .computerUse:
-            break
         }
         let shouldCheckAvailability = invocation.command == .computerUse
             || session.activeAgentSessionID == nil
@@ -1368,16 +1334,13 @@ extension AgentModeViewModel {
         agentKind: AgentProviderKind
     ) -> UserTurnSubmissionResult? {
         let invocations = providerInputRuntime.resolvedSlashSkillInvocations(in: text, agentKind: agentKind)
-        guard !invocations.isEmpty else {
+        guard let message = AgentUserTurnPreparationPolicy.validateSlashSkillUsage(
+            invocationCount: invocations.count,
+            hasActiveWorkflow: activeWorkflow != nil
+        ) else {
             return nil
         }
-        if invocations.count > 1 {
-            return .blocked(message: "Only one /skill can be used per message.")
-        }
-        if activeWorkflow != nil {
-            return .blocked(message: "Use either a selected workflow or a /skill, not both.")
-        }
-        return nil
+        return .blocked(message: message)
     }
 
     private func shouldSignalMCPInstructionDeliveredAfterOptimisticSubmit(for session: TabSession) -> Bool {
@@ -1387,23 +1350,11 @@ extension AgentModeViewModel {
         else {
             return false
         }
-        return mcpActiveInstructionDeliverySignalTiming(for: session) == .afterOptimisticSubmit
+        return AgentUserTurnPreparationPolicy.mcpActiveInstructionDeliverySignalTiming(
+            activeSteeringRoute: activeProviderSteeringRoute(for: session),
+            selectedAgent: session.selectedAgent
+        ) == .afterOptimisticSubmit
     }
-
-    private func mcpActiveInstructionDeliverySignalTiming(
-        for session: TabSession
-    ) -> MCPActiveInstructionDeliverySignalTiming {
-        switch activeProviderSteeringRoute(for: session) {
-        case .claudeNativeInterrupt, .acpPrompt:
-            .afterProviderSend
-        case nil:
-            session.selectedAgent == .codexExec
-                ? .afterProviderSend
-                : .afterOptimisticSubmit
-        }
-    }
-
-    static let attachmentPathNoteHeader = AgentSessionProviderInputRuntime.attachmentPathNoteHeader
 
     @MainActor
     private func autoSelectTaggedFilesForTurn(
@@ -1430,7 +1381,7 @@ extension AgentModeViewModel {
         text: String,
         taggedFileAttachments: [AgentTaggedFileAttachment]
     ) -> [String] {
-        var rawPaths = AgentSessionProviderInputRuntime.extractTaggedPaths(from: text)
+        var rawPaths = AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text)
         rawPaths.append(contentsOf: taggedFileAttachments.map(\.relativePath))
         return rawPaths
     }
@@ -1449,7 +1400,7 @@ extension AgentModeViewModel {
 
         let store = promptManager.workspaceFileContextStore
         let lookupContext = await agentWorkspaceLookupContext(tabID: tabID, session: session(for: tabID, createIfNeeded: false))
-        let resolvedPaths = await resolvedWorkspaceTaggedSelectionPaths(
+        let resolvedPaths = await StoredSelectionPathPromotion.resolveWorkspacePaths(
             rawPaths: rawPaths,
             store: store,
             lookupContext: lookupContext
@@ -1460,7 +1411,7 @@ extension AgentModeViewModel {
             workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true)
         }
         guard var tab = workspaceManager.composeTab(with: tabID) else { return }
-        let updatedSelection = Self.selectionByPromotingPathsToFullSelection(
+        let updatedSelection = StoredSelectionPathPromotion.promotingPathsToFullSelection(
             tab.selection,
             paths: resolvedPaths,
             lookupContext: lookupContext
@@ -1474,91 +1425,7 @@ extension AgentModeViewModel {
         text: String,
         taggedFileAttachments: [AgentTaggedFileAttachment]
     ) -> Bool {
-        !taggedFileAttachments.isEmpty || !AgentSessionProviderInputRuntime.extractTaggedPaths(from: text).isEmpty
-    }
-
-    private func resolvedWorkspaceTaggedSelectionPaths(
-        rawPaths: [String],
-        store: WorkspaceFileContextStore,
-        lookupContext: WorkspaceLookupContext
-    ) async -> [String] {
-        var normalizedPaths: [String] = []
-        normalizedPaths.reserveCapacity(rawPaths.count)
-        var seenInputs = Set<String>()
-        for rawPath in rawPaths {
-            let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(rawPath)
-            guard !normalizedPath.isEmpty, seenInputs.insert(normalizedPath).inserted else { continue }
-            normalizedPaths.append(normalizedPath)
-        }
-        guard !normalizedPaths.isEmpty else { return [] }
-
-        let translatedPaths = normalizedPaths.map { lookupContext.translateInputPath($0) }
-        let requests = translatedPaths.map {
-            WorkspacePathLookupRequest(userPath: $0, profile: .mcpRead, rootScope: lookupContext.rootScope)
-        }
-        let lookupResults = await store.lookupPaths(requests)
-        var resolvedPaths: [String] = []
-        resolvedPaths.reserveCapacity(normalizedPaths.count)
-        var seenResolved = Set<String>()
-        for translatedPath in translatedPaths {
-            guard let file = lookupResults[translatedPath]?.file else { continue }
-            let physicalPath = file.standardizedFullPath
-            guard seenResolved.insert(physicalPath).inserted else { continue }
-            resolvedPaths.append(lookupContext.displayPath(forPhysicalPath: physicalPath, display: .full))
-        }
-        return resolvedPaths
-    }
-
-    nonisolated static func selectionByPromotingPathsToFullSelection(
-        _ selection: StoredSelection,
-        paths: [String],
-        lookupContext: WorkspaceLookupContext = .visibleWorkspace
-    ) -> StoredSelection {
-        let logicalSelection = lookupContext.logicalizeSelection(selection)
-        let promotedPaths = StoredSelectionPathNormalization.standardizedPaths(paths)
-        guard !promotedPaths.isEmpty else { return logicalSelection == selection ? selection : logicalSelection }
-
-        let existingPaths = StoredSelectionPathNormalization.standardizedPaths(logicalSelection.selectedPaths)
-        let existingSlices = StoredSelectionPathNormalization.standardizedSlices(logicalSelection.slices)
-        let promotedKeys = Set(promotedPaths.map { physicalizedSelectionKey($0, lookupContext: lookupContext) })
-
-        var mergedPaths = existingPaths
-        var seen = Set(existingPaths.map { physicalizedSelectionKey($0, lookupContext: lookupContext) })
-        for path in promotedPaths where seen.insert(physicalizedSelectionKey(path, lookupContext: lookupContext)).inserted {
-            mergedPaths.append(path)
-        }
-
-        let filteredSlices = existingSlices.filter {
-            !promotedKeys.contains(physicalizedSelectionKey($0.key, lookupContext: lookupContext))
-        }
-
-        let normalizedSelection = StoredSelection(
-            selectedPaths: existingPaths,
-            manualCodemapPaths: logicalSelection.manualCodemapPaths,
-            slices: existingSlices,
-            codemapAutoEnabled: selection.codemapAutoEnabled
-        )
-        let updatedSelection = StoredSelection(
-            selectedPaths: mergedPaths,
-            manualCodemapPaths: logicalSelection.manualCodemapPaths.filter {
-                !promotedKeys.contains(physicalizedSelectionKey($0, lookupContext: lookupContext))
-            },
-            slices: filteredSlices,
-            codemapAutoEnabled: selection.codemapAutoEnabled
-        )
-        return updatedSelection == normalizedSelection && logicalSelection == selection ? selection : updatedSelection
-    }
-
-    private nonisolated static func physicalizedSelectionKey(
-        _ path: String,
-        lookupContext: WorkspaceLookupContext
-    ) -> String {
-        let translated = lookupContext.translateInputPath(path)
-        let expanded = (translated as NSString).expandingTildeInPath
-        if expanded.hasPrefix("/") {
-            return StandardizedPath.absolute(expanded)
-        }
-        return StandardizedPath.relative(expanded)
+        !taggedFileAttachments.isEmpty || !AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text).isEmpty
     }
 
     /// - Parameter ignoresPendingHandoff: when `true`, a staged handoff payload is neither prepended

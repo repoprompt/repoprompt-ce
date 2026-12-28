@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptWorkspaceContext
 
 @MainActor
 extension AgentModeViewModel {
@@ -140,7 +141,7 @@ extension AgentModeViewModel {
         let targetAgent = session?.selectedAgent ?? (tabID == currentTabID ? selectedAgent : nil)
         guard targetAgent == .codexExec else { return nil }
         let draftText = draftTextOverride ?? session?.draftText ?? tabDraftText[tabID] ?? ""
-        guard let token = AgentSessionProviderInputRuntime.extractSlashSkillTokens(from: draftText).first else { return nil }
+        guard let token = AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: draftText).first else { return nil }
         let normalizedName = token.name.lowercased()
         guard normalizedName == CodexAgentModeCoordinator.NativeSlashCommand.goal.rawValue else { return nil }
         let argumentsText = (draftText as NSString).substring(with: token.argumentsRange).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -442,7 +443,7 @@ extension AgentModeViewModel {
     func addPendingTaggedFile(tabID: UUID, relativePath: String, displayName: String? = nil) {
         let trimmedPath = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else { return }
-        let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(trimmedPath)
+        let normalizedPath = StoredSelectionPathPromotion.unescapeTaggedPath(trimmedPath)
         let session = session(for: tabID)
         if session.pendingTaggedFileAttachments.contains(where: { $0.relativePath == normalizedPath }) {
             return
@@ -459,7 +460,7 @@ extension AgentModeViewModel {
 
     @MainActor
     func commitPendingTaggedFile(tabID: UUID, relativePath: String, displayName: String? = nil) {
-        let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(relativePath)
+        let normalizedPath = StoredSelectionPathPromotion.unescapeTaggedPath(relativePath)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedPath.isEmpty else { return }
         addPendingTaggedFile(tabID: tabID, relativePath: normalizedPath, displayName: displayName)
