@@ -16,9 +16,12 @@ import RepoPromptWorkspaceCore
 
 package extension WorkspaceFileContextStore {
     func file(rootID: UUID, relativePath: String) -> WorkspaceFileRecord? {
+        file(rootID: rootID, standardizedRelativePath: StandardizedPath.relative(relativePath))
+    }
+
+    internal func file(rootID: UUID, standardizedRelativePath: String) -> WorkspaceFileRecord? {
         guard let state = rootStatesByID[rootID] else { return nil }
-        let key = StandardizedPath.relative(relativePath)
-        guard let fileID = state.fileIDsByRelativePath[key] else { return nil }
+        guard let fileID = state.fileIDsByRelativePath[standardizedRelativePath] else { return nil }
         return filesByID[fileID]
     }
 
@@ -37,7 +40,7 @@ package extension WorkspaceFileContextStore {
         }
         guard let current = file(
             rootID: expectedRecord.rootID,
-            relativePath: expectedRecord.standardizedRelativePath
+            standardizedRelativePath: expectedRecord.standardizedRelativePath
         ), current.id == expectedRecord.id else {
             return staleSearchContentSnapshot(for: expectedRecord)
         }
@@ -77,7 +80,7 @@ package extension WorkspaceFileContextStore {
         for attempt in 0 ..< 2 {
             try Task.checkCancellation()
             guard let state = rootStatesByID[expectedRecord.rootID],
-                  let current = file(rootID: expectedRecord.rootID, relativePath: expectedRecord.standardizedRelativePath),
+                  let current = file(rootID: expectedRecord.rootID, standardizedRelativePath: expectedRecord.standardizedRelativePath),
                   current.id == expectedRecord.id
             else {
                 return staleSearchContentSnapshot(for: expectedRecord)
@@ -90,56 +93,28 @@ package extension WorkspaceFileContextStore {
                 fileID: current.id,
                 standardizedRelativePath: current.standardizedRelativePath
             )
-            if case .cachedMetadata = freshnessPolicy,
-               let cached = await searchDecodedContentCache.cachedSnapshot(
-                   for: cacheKey,
-                   invalidationEpoch: epoch
-               )
-            {
-                guard searchContentRecordIsCurrent(current, invalidationEpoch: epoch) else {
-                    if attempt == 0 { continue }
-                    return staleSearchContentSnapshot(for: current)
-                }
-                retainSliceRebaseSource(
-                    content: cached.content,
-                    modificationDate: cached.modificationDate,
-                    file: current,
-                    rootLifetimeID: state.lifetimeID
-                )
-                try await requirePublishedSeededAuthorityFresh(rootID: current.rootID)
-                return FileSearchContentSnapshot(
-                    content: cached.content,
-                    contentRevision: cached.revision,
-                    modificationDate: cached.modificationDate,
-                    isFresh: true
-                )
-            }
-            let fingerprint: FileContentFingerprint
-            do {
-                fingerprint = try await service.contentFingerprint(
-                    ofRelativePath: current.standardizedRelativePath,
-                    workloadClass: .contentSearch,
-                    schedulerOwnerID: searchContentSchedulerOwnerID
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let error as ContentReadSchedulerError {
-                throw error
-            } catch FileSystemError.fileNotFound {
-                await pruneCatalogFileIfStillCurrent(current)
-                return staleSearchContentSnapshot(for: current)
-            } catch {
-                return staleSearchContentSnapshot(for: current)
-            }
-
-            guard searchContentRecordIsCurrent(current, invalidationEpoch: epoch) else {
-                if attempt == 0 { continue }
-                return staleSearchContentSnapshot(for: current)
-            }
-
             let schedulerOwnerID = searchContentSchedulerOwnerID
+            let entry: WorkspaceSearchDecodedContentEntry?
             do {
-                let cached = try await searchDecodedContentCache.snapshot(
+                let fingerprint: FileContentFingerprint?
+                switch freshnessPolicy {
+                case .cachedMetadata where attempt == 0:
+                    // The first read validates the opened file without a separate probe.
+                    fingerprint = nil
+                case .cachedMetadata, .validateDiskMetadata:
+                    // A competing load may have published different bytes under
+                    // the same watcher epoch. Resolve a retry against disk.
+                    fingerprint = try await service.contentFingerprint(
+                        ofRelativePath: current.standardizedRelativePath,
+                        workloadClass: .contentSearch,
+                        schedulerOwnerID: schedulerOwnerID
+                    )
+                    guard searchContentRecordIsCurrent(current, invalidationEpoch: epoch) else {
+                        if attempt == 0 { continue }
+                        return staleSearchContentSnapshot(for: current)
+                    }
+                }
+                entry = try await searchDecodedContentCache.snapshot(
                     for: cacheKey,
                     fingerprint: fingerprint,
                     invalidationEpoch: epoch
@@ -151,27 +126,6 @@ package extension WorkspaceFileContextStore {
                         schedulerOwnerID: schedulerOwnerID
                     )
                 }
-                guard let cached else {
-                    if attempt == 0 { continue }
-                    return staleSearchContentSnapshot(for: current)
-                }
-                guard searchContentRecordIsCurrent(current, invalidationEpoch: epoch) else {
-                    if attempt == 0 { continue }
-                    return staleSearchContentSnapshot(for: current)
-                }
-                retainSliceRebaseSource(
-                    content: cached.content,
-                    modificationDate: cached.modificationDate,
-                    file: current,
-                    rootLifetimeID: state.lifetimeID
-                )
-                try await requirePublishedSeededAuthorityFresh(rootID: current.rootID)
-                return FileSearchContentSnapshot(
-                    content: cached.content,
-                    contentRevision: cached.revision,
-                    modificationDate: cached.modificationDate,
-                    isFresh: true
-                )
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as ContentReadSchedulerError {
@@ -185,6 +139,23 @@ package extension WorkspaceFileContextStore {
             } catch {
                 return staleSearchContentSnapshot(for: current)
             }
+            try await requirePublishedSeededAuthorityFresh(rootID: current.rootID)
+            guard let cached = entry, searchContentRecordIsCurrent(current, invalidationEpoch: epoch) else {
+                if attempt == 0 { continue }
+                return staleSearchContentSnapshot(for: current)
+            }
+            retainSliceRebaseSource(
+                content: cached.content,
+                modificationDate: cached.modificationDate,
+                file: current,
+                rootLifetimeID: state.lifetimeID
+            )
+            return FileSearchContentSnapshot(
+                content: cached.content,
+                contentRevision: cached.revision,
+                modificationDate: cached.modificationDate,
+                isFresh: true
+            )
         }
         return staleSearchContentSnapshot(for: expectedRecord)
     }

@@ -496,11 +496,17 @@ package struct PCRE2PathSuffixPattern: Equatable {
 }
 
 package extension PCRE2Regex.MatchSession {
+    /// Counts all matching lines by default, even if only a prefix is collected.
+    /// Callers that only need the prefix can stop before matching later lines.
     func scanMatchingLines(
         in subject: String,
         options: PCRE2LineScanOptions,
+        stopAtCollectionLimit: Bool = false,
         shouldCancel: () -> Bool = { false }
     ) throws -> PCRE2LineScanResult {
+        if stopAtCollectionLimit, options.collectMatches, let limit = options.maxCollectedMatches, limit <= 0 {
+            return PCRE2LineScanResult(matchingLineNumbers: [], lineMatchCount: 0)
+        }
         let prefilterMatcher = options.prefilter.flatMap { PCRE2LinePrefilterMatcher(prefilter: $0) }
         var matchingLines: [Int] = []
         if options.collectMatches {
@@ -527,6 +533,9 @@ package extension PCRE2Regex.MatchSession {
                     matchCount += 1
                     if options.collectMatches, options.maxCollectedMatches.map({ matchingLines.count < $0 }) ?? true {
                         matchingLines.append(lineNumber)
+                        if stopAtCollectionLimit, matchingLines.count == options.maxCollectedMatches {
+                            return false
+                        }
                     }
                 }
                 return true

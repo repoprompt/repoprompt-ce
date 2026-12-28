@@ -52,7 +52,7 @@ actor WorkspaceSearchDecodedContentCache {
 
     private struct FlightKey: Hashable {
         let cacheKey: WorkspaceSearchContentCacheKey
-        let fingerprint: FileContentFingerprint
+        let fingerprint: FileContentFingerprint?
         let invalidationEpoch: UInt64
     }
 
@@ -95,10 +95,12 @@ actor WorkspaceSearchDecodedContentCache {
 
     func cachedSnapshot(
         for key: WorkspaceSearchContentCacheKey,
-        invalidationEpoch: UInt64
+        invalidationEpoch: UInt64,
+        matching fingerprint: FileContentFingerprint? = nil
     ) -> WorkspaceSearchDecodedContentEntry? {
         guard var cached = entries[key],
-              cached.invalidationEpoch == invalidationEpoch
+              cached.invalidationEpoch == invalidationEpoch,
+              fingerprint == nil || cached.value.fingerprint == fingerprint
         else {
             return nil
         }
@@ -111,26 +113,23 @@ actor WorkspaceSearchDecodedContentCache {
         return cached.value
     }
 
+    /// With watcher-backed freshness the epoch is sufficient for a cache hit.
+    /// On a miss the validated read supplies the fingerprint. Strict reads
+    /// still require the exact fingerprint observed on disk before lookup.
     func snapshot(
         for key: WorkspaceSearchContentCacheKey,
-        fingerprint: FileContentFingerprint,
+        fingerprint: FileContentFingerprint?,
         invalidationEpoch: UInt64,
         loader: @escaping @Sendable () async throws -> ValidatedFileContentSnapshot
     ) async throws -> WorkspaceSearchDecodedContentEntry? {
         try Task.checkCancellation()
-        if var cached = entries[key],
-           cached.value.fingerprint == fingerprint,
-           cached.invalidationEpoch == invalidationEpoch
-        {
-            nextAccessOrdinal &+= 1
-            cached.accessOrdinal = nextAccessOrdinal
-            entries[key] = cached
-            #if DEBUG
-                hitCount += 1
-            #endif
-            return cached.value
+        if let cached = cachedSnapshot(for: key, invalidationEpoch: invalidationEpoch, matching: fingerprint) {
+            return cached
         }
-        removeEntry(for: key)
+        if let entry = entries[key] {
+            guard entry.invalidationEpoch <= invalidationEpoch else { return nil }
+            evictEntry(for: key)
+        }
 
         let flightKey = FlightKey(
             cacheKey: key,
@@ -213,13 +212,24 @@ actor WorkspaceSearchDecodedContentCache {
             return
         }
         if var flight = flights[flightKey] {
-            flight.waiters[waiterID] = continuation
-            flights[flightKey] = flight
-            flightKeyByWaiterID[waiterID] = flightKey
-            #if DEBUG
-                joinCount += 1
-            #endif
-            return
+            if flight.publishable {
+                flight.waiters[waiterID] = continuation
+                flights[flightKey] = flight
+                flightKeyByWaiterID[waiterID] = flightKey
+                #if DEBUG
+                    joinCount += 1
+                #endif
+                return
+            }
+
+            // A retry must not join a read that can no longer publish. The
+            // replacement gets a new ID so the old completion cannot claim it.
+            flights.removeValue(forKey: flightKey)
+            flight.task.cancel()
+            for (id, waiter) in flight.waiters {
+                flightKeyByWaiterID.removeValue(forKey: id)
+                waiter.resume(returning: nil)
+            }
         }
 
         let flightID = UUID()
@@ -277,30 +287,7 @@ actor WorkspaceSearchDecodedContentCache {
 
         switch result {
         case let .success(loaded):
-            guard loaded.fingerprint == flightKey.fingerprint, flight.publishable else {
-                for continuation in flight.waiters.values {
-                    continuation.resume(returning: nil)
-                }
-                return
-            }
-            nextRevision &+= 1
-            nextAccessOrdinal &+= 1
-            let value = WorkspaceSearchDecodedContentEntry(
-                content: loaded.content,
-                modificationDate: loaded.modificationDate,
-                fingerprint: loaded.fingerprint,
-                revision: nextRevision
-            )
-            let cached = CachedEntry(
-                value: value,
-                invalidationEpoch: flightKey.invalidationEpoch,
-                cost: loaded.estimatedDecodedCost,
-                accessOrdinal: nextAccessOrdinal
-            )
-            insert(cached, for: flightKey.cacheKey)
-            #if DEBUG
-                acceptedLoadCount += 1
-            #endif
+            let value = flight.publishable ? publish(loaded, for: flightKey) : nil
             for continuation in flight.waiters.values {
                 continuation.resume(returning: value)
             }
@@ -309,6 +296,43 @@ actor WorkspaceSearchDecodedContentCache {
                 continuation.resume(throwing: error)
             }
         }
+    }
+
+    private func publish(
+        _ loaded: ValidatedFileContentSnapshot,
+        for flightKey: FlightKey
+    ) -> WorkspaceSearchDecodedContentEntry? {
+        if let expected = flightKey.fingerprint, loaded.fingerprint != expected { return nil }
+        // Another freshness policy may have published during this read.
+        // Share the same revision or retry the lookup on a conflict. An older
+        // completion must never overwrite the winning version.
+        if entries[flightKey.cacheKey] != nil {
+            return cachedSnapshot(
+                for: flightKey.cacheKey,
+                invalidationEpoch: flightKey.invalidationEpoch,
+                matching: loaded.fingerprint
+            )
+        }
+
+        nextRevision &+= 1
+        nextAccessOrdinal &+= 1
+        let value = WorkspaceSearchDecodedContentEntry(
+            content: loaded.content,
+            modificationDate: loaded.modificationDate,
+            fingerprint: loaded.fingerprint,
+            revision: nextRevision
+        )
+        let cached = CachedEntry(
+            value: value,
+            invalidationEpoch: flightKey.invalidationEpoch,
+            cost: loaded.estimatedDecodedCost,
+            accessOrdinal: nextAccessOrdinal
+        )
+        insert(cached, for: flightKey.cacheKey)
+        #if DEBUG
+            acceptedLoadCount += 1
+        #endif
+        return value
     }
 
     private func insert(_ entry: CachedEntry, for key: WorkspaceSearchContentCacheKey) {
@@ -323,6 +347,16 @@ actor WorkspaceSearchDecodedContentCache {
         estimatedCost = max(0, estimatedCost - removed.cost)
     }
 
+    private func evictEntry(for key: WorkspaceSearchContentCacheKey) {
+        guard let entry = entries[key] else { return }
+        removeEntry(for: key)
+        // The entry itself blocks older completions while it is resident.
+        // Keep that protection on outstanding reads after it leaves the cache.
+        markFlightsNonPublishable {
+            $0.cacheKey == key && $0.invalidationEpoch <= entry.invalidationEpoch
+        }
+    }
+
     private func trimToBudget() {
         guard entries.count > maxEntryCount || estimatedCost > maxEstimatedCost else { return }
         let targetEntryCount = max(0, maxEntryCount - max(1, maxEntryCount / 10))
@@ -330,9 +364,20 @@ actor WorkspaceSearchDecodedContentCache {
         let evictionOrder = entries
             .map { (key: $0.key, accessOrdinal: $0.value.accessOrdinal) }
             .sorted { lhs, rhs in lhs.accessOrdinal < rhs.accessOrdinal }
+        // Searches scan in stable path order. Evicting a contiguous LRU prefix
+        // makes the next scan evict each remaining file just before reuse.
+        // Spread the normal trim across older entries, leaving the most
+        // recent quarter available for repeated, narrowly scoped queries.
+        let eligible = evictionOrder.count - evictionOrder.count / 4
+        let interval = max(1, eligible / max(1, evictionOrder.count / 10))
+        for index in stride(from: 0, to: eligible, by: interval) {
+            guard entries.count > targetEntryCount || estimatedCost > targetEstimatedCost else { return }
+            evictEntry(for: evictionOrder[index].key)
+        }
+        // Unusually large entries can require more than the normal trim.
         for candidate in evictionOrder {
             guard entries.count > targetEntryCount || estimatedCost > targetEstimatedCost else { break }
-            removeEntry(for: candidate.key)
+            evictEntry(for: candidate.key)
         }
     }
 

@@ -60,6 +60,10 @@ package struct ValidatedFileContentSnapshot {
 
     package var estimatedDecodedCost: Int {
         guard let content else { return 0 }
+        // The decoded cache retains a single String. Native UTF-8 storage
+        // doesn't also retain a UTF-16 copy for its temporary NSString views.
+        // Keep the conservative estimate for opaque, bridged storage.
+        if content.isContiguousUTF8 { return content.utf8.count }
         return content.utf8.count + content.utf16.count * MemoryLayout<UInt16>.stride
     }
 }
