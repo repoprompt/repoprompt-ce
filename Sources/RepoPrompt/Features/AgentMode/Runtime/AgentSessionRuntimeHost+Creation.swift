@@ -151,7 +151,10 @@ extension AgentSessionRuntimeHost {
                 guard publication.disposition == .conflict,
                       publication.errorCode == .stateConflict,
                       attempt + 1 < maxPublicationAttempts,
-                      let latest = await authority.canonicalWorkspaceSnapshot(workspaceID),
+                      let latest = await authority.store.agentCarrierRebaseSnapshot(
+                          workspaceID: workspaceID, contextID: session.tabID,
+                          sinceWorkingRevision: snapshot.revisions.workingRevision
+                      ),
                       canRebase(on: latest)
                 else {
                     throw AgentHostWorkspaceResources.Failure.contextUnavailable

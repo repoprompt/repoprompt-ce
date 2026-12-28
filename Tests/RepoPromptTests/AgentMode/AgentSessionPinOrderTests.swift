@@ -647,6 +647,14 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
     }
 
     func testForegroundFirstSendRebasesOntoAutosavedDraftAndPreservesOpaqueTabData() async throws {
+        try await checkForegroundDraftRebase(removeAfterAutosave: false)
+    }
+
+    func testFirstSendCannotReinsertADraftThatWasPublishedThenRemovedDuringTheWrite() async throws {
+        try await checkForegroundDraftRebase(removeAfterAutosave: true)
+    }
+
+    private func checkForegroundDraftRebase(removeAfterAutosave: Bool) async throws {
         let gate = PinRaceGate()
         let harness = try await makeHarness(
             boundCanonicalCarrier: false,
@@ -688,8 +696,25 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             documentBytes: JSONSerialization.data(withJSONObject: json), fileURL: snapshot.document.fileURL
         )
         let autosave = try await peer.replaceWorkingFailClosed(document, expectedWorkspaceRevision: snapshot.revisions.workingRevision)
-        await gate.open()
         XCTAssertEqual(autosave.disposition, .applied)
+        if removeAfterAutosave {
+            // The original bytes are current again, but the intervening removal must win.
+            let removal = try await peer.replaceWorkingFailClosed(
+                snapshot.document, expectedWorkspaceRevision: XCTUnwrap(autosave.after).workingRevision
+            )
+            await gate.open()
+            XCTAssertEqual(removal.disposition, .applied)
+            do {
+                _ = try await pending.value
+                XCTFail("An older send must not resurrect a removed draft")
+            } catch AgentHostWorkspaceResources.Failure.contextUnavailable {}
+            let latest = await peer.canonicalWorkspaceSnapshot(harness.workspaceID)
+            XCTAssertEqual(latest?.revisions, removal.after)
+            XCTAssertEqual(latest?.document.contentDigest, snapshot.document.contentDigest)
+            XCTAssertNil(harness.session.activeAgentSessionID)
+            return
+        }
+        await gate.open()
         let prepared = try await pending.value
         XCTAssertTrue(prepared.command.isCurrent)
         XCTAssertEqual(prepared.command.writer.identity.sessionID, allocated)
@@ -712,7 +737,9 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot.document.documentBytes) as? [String: Any])
         raw.removeValue(forKey: "composeTabs")
         raw.removeValue(forKey: "activeComposeTabID")
+        let selectedPrompt = UUID()
         raw["currentPromptText"] = "unsaved legacy prompt"
+        raw["selectedMetaPromptIDs"] = [selectedPrompt.uuidString]
         raw["future"] = "keep"
         let legacy = try DomainWorkspaceDocument.decode(
             documentBytes: JSONSerialization.data(withJSONObject: raw), fileURL: snapshot.document.fileURL
@@ -729,6 +756,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         let bytes = try XCTUnwrap(latest?.document.documentBytes)
         let updated = try JSONDecoder().decode(WorkspaceModel.self, from: bytes)
         XCTAssertEqual(updated.composeTabs.map(\.promptText), ["unsaved legacy prompt", "new chat"])
+        XCTAssertEqual(updated.composeTabs.first?.selectedMetaPromptIDs, [selectedPrompt])
         XCTAssertEqual(updated.activeComposeTabID, updated.composeTabs.first?.id)
         XCTAssertNil(updated.composeTabs.first?.activeAgentSessionID)
         XCTAssertEqual(updated.composeTabs.last?.activeAgentSessionID, prepared.command.writer.identity.sessionID)

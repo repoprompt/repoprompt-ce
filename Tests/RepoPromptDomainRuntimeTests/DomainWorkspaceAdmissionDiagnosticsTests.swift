@@ -324,6 +324,37 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
     }
 
     #if DEBUG
+        func testBusyCatalogCacheCannotHoldUpPublicationOrHideANewerJournal() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            let created = try await authority.execute(fixture.command(.createWorkspace(fixture.document("saved"))))
+            XCTAssertEqual(created.disposition, .applied)
+            let cache = fixture.runtimeRoot.appendingPathComponent("workspace-catalog-cache.json")
+            let initial = try Data(contentsOf: cache)
+            let lock = fixture.runtimeRoot.appendingPathComponent("locks/workspace-catalog-cache.lock")
+            let fd = Darwin.open(lock.path, O_RDWR)
+            guard fd >= 0 else { return XCTFail("Cache lock missing") }
+            defer { Darwin.close(fd) }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return XCTFail("Cache lock busy") }
+
+            let candidate = try fixture.document("working", addingAgentSession: UUID())
+            let bound = await authority.execute(fixture.command(.replaceWorkingDocument(candidate)))
+            XCTAssertEqual(bound.disposition, .applied)
+            let uncached = await fixture.authority().fastCatalogSummarySnapshot()
+            XCTAssertEqual(uncached.entries.first?.name, "working")
+            XCTAssertEqual(uncached.entries.first?.revisions, bound.after)
+            let restored = await fixture.authority().readySnapshot()
+            XCTAssertEqual(restored.workspaces.first?.document.contentDigest, candidate.contentDigest)
+            XCTAssertEqual(try Data(contentsOf: cache), initial, "Neither reader may overwrite a busy cache")
+
+            XCTAssertEqual(flock(fd, LOCK_UN), 0)
+            let rebuilt = await fixture.authority().fastCatalogSummarySnapshot()
+            XCTAssertEqual(rebuilt.entries.first?.revisions, bound.after)
+            XCTAssertEqual(rebuilt.entries.first?.name, "working")
+            XCTAssertNotEqual(try Data(contentsOf: cache), initial)
+        }
+
         func testFirstSendRepairsOnlyAWorkspaceWithADurableCreateMarker() async throws {
             let fixture = try Fixture()
             defer { fixture.remove() }
@@ -353,14 +384,30 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: catalog), repaired)
         }
 
+        private func assertWriteQueued(_ persistence: DomainPersistenceCoordinator, workspaceID: UUID) async {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while persistence.queuedWorkspaceWritesForTesting(workspaceID) == 0, ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            XCTAssertEqual(persistence.queuedWorkspaceWritesForTesting(workspaceID), 1)
+        }
+
         func testFirstSendInAnotherWorkspaceCompletesWhileAutosaveIsWriting() async throws {
+            try await checkUnrelatedFirstSend(editStartsFirst: false)
+        }
+
+        func testAutosaveOvertakingAnAdmittedEditCannotStallAnotherFirstSend() async throws {
+            try await checkUnrelatedFirstSend(editStartsFirst: true)
+        }
+
+        private func checkUnrelatedFirstSend(editStartsFirst: Bool) async throws {
             let saving = expectation(description: "first workspace is saving")
             let release = DispatchSemaphore(value: 0)
             let first = try Fixture()
             defer { first.remove() }
             defer { release.signal() }
             let other = Fixture(root: first.root)
-            let (authority, _) = first.authorityWithPersistence(guardPolicy: .init { replacement in
+            let (authority, persistence) = first.authorityWithPersistence(guardPolicy: .init { replacement in
                 guard replacement.location == .savedDocument, replacement.workspaceID == first.workspaceID else { return }
                 saving.fulfill()
                 guard release.wait(timeout: .now() + 30) == .success else { throw CocoaError(.fileWriteUnknown) }
@@ -368,6 +415,25 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             _ = try await first.makeDirty(authority)
             let created = try await authority.execute(other.command(.createWorkspace(other.document("other"))))
             XCTAssertEqual(created.disposition, .applied)
+            let local = try first.document("working-secret", addingAgentSession: UUID())
+            let editGate = Gate()
+            let edit: Task<DomainCommandOutcome, Never>
+            if editStartsFirst {
+                let reachedWrite = expectation(description: "edit about to acquire the physical write")
+                await authority.testSetBeforeWorkingPersistence { id in
+                    guard id == first.workspaceID else { return }
+                    reachedWrite.fulfill()
+                    await editGate.wait()
+                }
+                edit = Task { await authority.execute(first.command(.replaceWorkingDocument(local))) }
+                await fulfillment(of: [reachedWrite], timeout: 5)
+                await authority.testSetBeforeWorkingPersistence(nil)
+            } else {
+                edit = Task {
+                    await editGate.wait()
+                    return await authority.execute(first.command(.replaceWorkingDocument(local)))
+                }
+            }
             let save = Task { await authority.execute(first.command(.saveWorkspaceDocument(workspaceID: first.workspaceID))) }
             await fulfillment(of: [saving], timeout: 5)
 
@@ -381,6 +447,11 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             XCTAssertEqual(exclusive, -1)
             XCTAssertEqual(lockError, EWOULDBLOCK)
 
+            // Queue an edit in the saving workspace first. Waiting for its disk turn
+            // must not monopolize the in-memory catalog gate needed by the other send.
+            await editGate.release()
+            await assertWriteQueued(persistence, workspaceID: first.workspaceID)
+
             let sessionID = UUID()
             let draft = try other.document("other", addingAgentSession: sessionID)
             let sent = expectation(description: "unrelated first send committed before releasing the save")
@@ -393,14 +464,58 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             release.signal()
             let bound = await send.value
             let saved = await save.value
+            let edited = await edit.value
+            XCTAssertEqual(edited.disposition, .applied)
             XCTAssertEqual(bound.disposition, .applied)
             XCTAssertEqual(saved.disposition, .applied)
             let reopened = await first.authority().readySnapshot()
             let firstRecord = try XCTUnwrap(reopened.workspaces.first { $0.document.workspaceID == first.workspaceID })
             let otherRecord = try XCTUnwrap(reopened.workspaces.first { $0.document.workspaceID == other.workspaceID })
-            XCTAssertNil(firstRecord.revisions.dirtyRevision)
+            XCTAssertEqual(firstRecord.revisions, .init(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
+            XCTAssertEqual(firstRecord.document.contentDigest, local.contentDigest)
             XCTAssertEqual(otherRecord.document.metadata.contexts.last?.activeAgentSessionID, sessionID)
             XCTAssertEqual(otherRecord.revisions.dirtyRevision, 2)
+        }
+
+        func testQueuedMetadataEditRechecksItsCatalogRevisionAfterAnAutosave() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let saving = expectation(description: "autosave owns the workspace")
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            let (authority, persistence) = fixture.authorityWithPersistence(guardPolicy: .init { replacement in
+                guard replacement.location == .savedDocument, replacement.workspaceID == fixture.workspaceID else { return }
+                saving.fulfill()
+                guard release.wait(timeout: .now() + 30) == .success else { throw CocoaError(.fileWriteUnknown) }
+            })
+            let dirty = try await fixture.makeDirty(authority)
+            let initial = await authority.readySnapshot()
+            let autosave = Task { await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))) }
+            await fulfillment(of: [saving], timeout: 5)
+            let metadata = DomainWorkspaceCommandEnvelope(
+                operationID: UUID(), expectedCatalogRevision: initial.catalogRevision,
+                expectedWorkspaceRevision: dirty.workingRevision, origin: .standalone,
+                command: .updateWorkspaceMetadata(workspaceID: fixture.workspaceID, patch: .init(isHiddenInMenus: .set(true)))
+            )
+            let edit = Task { await authority.execute(metadata) }
+            await assertWriteQueued(persistence, workspaceID: fixture.workspaceID)
+
+            // This create owns the catalog gate before the autosave's disk slot is released.
+            let other = Fixture(root: fixture.root)
+            let create = try other.command(.createWorkspace(other.document("new")))
+            let created = await authority.executeContextMutation(create) {
+                release.signal()
+                return true
+            }
+            let saved = await autosave.value
+            let result = await edit.value
+            XCTAssertEqual(saved.disposition, .applied)
+            XCTAssertEqual(created.disposition, .applied)
+            XCTAssertEqual(result.errorCode, .stateConflict)
+            XCTAssertEqual(result.diagnostic, "catalog_revision_mismatch")
+            let latest = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            XCTAssertEqual(latest?.document.metadata.isHiddenInMenus, false)
+            XCTAssertEqual(latest?.revisions, saved.after)
         }
 
         func testFirstSendQueuesBehindPhysicalSaveAndCanWithdrawBeforeWriting() async throws {
@@ -436,11 +551,7 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
                         (try? Data(contentsOf: savingDocument.fileURL)) == savingDocument.documentBytes
                     }
                 }
-                let deadline = ContinuousClock.now + .seconds(5)
-                while persistence.queuedWorkspaceWritesForTesting(fixture.workspaceID) == 0, ContinuousClock.now < deadline {
-                    await Task.yield()
-                }
-                XCTAssertEqual(persistence.queuedWorkspaceWritesForTesting(fixture.workspaceID), 1)
+                await assertWriteQueued(persistence, workspaceID: fixture.workspaceID)
                 return task
             }
 
