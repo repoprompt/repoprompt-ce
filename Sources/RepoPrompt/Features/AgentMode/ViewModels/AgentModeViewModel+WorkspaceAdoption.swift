@@ -1256,7 +1256,7 @@ extension AgentModeViewModel {
             let approvalCleanup = interactionRuntime.beginApprovalSyncTeardown(for: session, cleanupScope: true)
             let runID = session.runID
             let retire = retiringHost.detachProviderResourcesForRetirement(session, retirementOverride: ownedSubagentRetirementOverride)
-            removeRuntimeSession(tabID: tabID)
+            removeRuntimeSession(tabID: tabID, preservingDisclosures: true)
             transcriptRestoration.removeTab(tabID)
             removePendingUIRefresh(for: tabID)
             detachedTabs.insert(tabID)
@@ -1384,7 +1384,7 @@ extension AgentModeViewModel {
             if let capturedSession = capturedSessionsByTabID[tabID] ?? nil,
                sessions[tabID] === capturedSession
             {
-                removeRuntimeSession(tabID: tabID)
+                removeRuntimeSession(tabID: tabID, preservingDisclosures: reason == .stash)
                 // Tab removal drops that tab's ephemeral presentation state (§4.1).
                 transcriptRestoration.removeTab(tabID)
             }

@@ -1757,6 +1757,11 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
 
         state.pendingAnchor = pending
         XCTAssertEqual(settle([older, anchor], supportsOffsets: false), .anchor("anchor"))
+        state.pendingAnchor = AgentTranscriptHistoryNavigationPolicy.makePendingPrependAnchor(
+            tabID: tab, blocks: [anchor], metrics: metrics, revealsArchivedHistory: true, expandsExistingRows: true
+        )
+        XCTAssertEqual(settle([older, anchor]), .anchor("anchor"))
+        XCTAssertNil(state.pendingAnchor)
         state.pendingAnchor = pending
         XCTAssertEqual(settle([older, anchor, replyBlock("tail")]), .anchor("anchor"))
         state.pendingAnchor = pending
@@ -1836,15 +1841,15 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
     }
 
     func testBulkToolDisclosureOverridesAndAllowsIndividualToggle() {
-        let store = AgentTranscriptUIStore()
+        let store = AgentTranscriptDisclosureStore()
         let workspaceID = UUID()
         let tabA = UUID()
         let tabB = UUID()
         let itemID = UUID()
-        let keyA = AgentTranscriptUIStore.DisclosureKey(
+        let keyA = AgentTranscriptDisclosureStore.Key(
             workspaceID: workspaceID, tabID: tabA, itemID: itemID, control: "BashResultCard", isTool: true
         )
-        let keyB = AgentTranscriptUIStore.DisclosureKey(
+        let keyB = AgentTranscriptDisclosureStore.Key(
             workspaceID: workspaceID, tabID: tabB, itemID: itemID, control: "BashResultCard", isTool: true
         )
 
@@ -1852,10 +1857,10 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         store.setDisclosureChoice(true, for: keyB)
         store.setBlockDisclosureChoice(true, workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1")
 
-        let initialRevision = store.bulkToolDisclosureRevision
+        let initialRevision = store.revision
         store.setAllToolDisclosures(expanded: false, workspaceID: workspaceID, tabID: tabA)
 
-        XCTAssertEqual(store.bulkToolDisclosureRevision, initialRevision + 1)
+        XCTAssertEqual(store.revision, initialRevision + 1)
         XCTAssertEqual(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID), false)
         XCTAssertEqual(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"), false)
         XCTAssertNil(store.disclosureChoice(for: keyA))
@@ -1869,7 +1874,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertEqual(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID), true)
         XCTAssertEqual(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"), true)
 
-        store.clearDisclosureChoices(for: tabA)
+        store.clearDisclosureChoices(for: tabA, workspaceID: workspaceID)
         XCTAssertNil(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID))
         XCTAssertNil(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"))
     }
@@ -1891,19 +1896,23 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             binding.wrappedValue = true
         }
         decision.wrappedValue = false
-        store.setBlockDisclosureChoice(true, workspaceID: other, tabID: tab, blockID: "block")
+        store.disclosures.setBlockDisclosureChoice(true, workspaceID: other, tabID: tab, blockID: "block")
 
-        store.setAllToolDisclosures(expanded: false, workspaceID: workspace, tabID: tab)
+        store.disclosures.setAllToolDisclosures(expanded: false, workspaceID: workspace, tabID: tab)
         XCTAssertFalse(tool.wrappedValue)
         XCTAssertTrue(assistant.wrappedValue)
         XCTAssertTrue(sibling.wrappedValue)
-        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: other, tabID: tab, blockID: "block"), true)
+        XCTAssertEqual(store.disclosures.blockDisclosureChoice(workspaceID: other, tabID: tab, blockID: "block"), true)
         tool.wrappedValue = true
         XCTAssertTrue(tool.wrappedValue)
 
-        store.setAllToolDisclosures(expanded: true, workspaceID: workspace, tabID: tab)
+        store.disclosures.setAllToolDisclosures(expanded: true, workspaceID: workspace, tabID: tab)
         XCTAssertTrue(tool.wrappedValue)
         XCTAssertFalse(decision.wrappedValue)
+        XCTAssertFalse(store.disclosures.summary(for: tab, workspaceID: workspace).hasFoldedContent)
+        store.disclosures.clearDisclosureChoices(for: tab, workspaceID: workspace)
+        XCTAssertTrue(sibling.wrappedValue)
+        XCTAssertEqual(store.disclosures.blockDisclosureChoice(workspaceID: other, tabID: tab, blockID: "block"), true)
         XCTAssertFalse(untouched.wrappedValue)
         tool.wrappedValue = false
         XCTAssertFalse(tool.wrappedValue)
@@ -2056,99 +2065,98 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertEqual(redundantChangeCount.withLock { $0 }, 0)
     }
 
-    func testExpandAllExpandsFoldedShowMoreMessagesAndPersistsPreviousFoldedStateAcrossReload() {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AgentTranscriptDisclosurePersist-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let storeURL = tempDir.appendingPathComponent("transcript_disclosure_state.json")
+    func testExpandAllThenFoldToolsKeepsTheSameMountedAssistantOpen() {
+        let store = AgentTranscriptUIStore()
+        let workspace = UUID(), tab = UUID()
+        let assistant = AgentTranscriptDisclosureScope(store: store, workspaceID: workspace, tabID: tab, itemID: UUID())
+        let tool = AgentTranscriptDisclosureScope(store: store, workspaceID: workspace, tabID: tab, itemID: UUID(), isTool: true)
+        var local = true
+        let reply = assistant.binding(
+            for: AgentTranscriptDisclosureStore.assistantMessage, fallback: Binding(get: { local }, set: { local = $0 })
+        )
+        let card = tool.binding(for: "ReadFileResultCard", fallback: .constant(false))
+        let choices = store.disclosures
+        XCTAssertTrue(reply.wrappedValue)
+        XCTAssertFalse(choices.summary(for: tab, workspaceID: workspace).hasFoldedContent)
+        reply.wrappedValue = false
+        XCTAssertFalse(reply.wrappedValue)
+        XCTAssertTrue(choices.summary(for: tab, workspaceID: workspace).hasFoldedContent)
+        XCTAssertFalse(choices.summary(for: tab, workspaceID: workspace).hasFoldedBlocks)
+        choices.setAllToolDisclosures(expanded: true, workspaceID: workspace, tabID: tab)
+        XCTAssertTrue(reply.wrappedValue)
+        XCTAssertTrue(card.wrappedValue)
+        XCTAssertFalse(choices.summary(for: tab, workspaceID: workspace).hasFoldedContent)
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = choices.blockDisclosureChoice(workspaceID: workspace, tabID: tab, blockID: "activity")
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
+        choices.setAllToolDisclosures(expanded: false, workspaceID: workspace, tabID: tab)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertTrue(reply.wrappedValue)
+        XCTAssertFalse(card.wrappedValue)
+        XCTAssertTrue(choices.summary(for: tab, workspaceID: workspace).hasFoldedBlocks)
+        XCTAssertTrue(choices.isFoldedByToolCommand(workspaceID: workspace, tabID: tab, blockID: "activity"))
+        choices.setBlockDisclosureChoice(false, workspaceID: workspace, tabID: tab, blockID: "activity")
+        XCTAssertFalse(choices.isFoldedByToolCommand(workspaceID: workspace, tabID: tab, blockID: "activity"))
+        reply.wrappedValue = false
+        XCTAssertFalse(reply.wrappedValue)
+    }
 
-        let workspaceID = UUID()
-        let tabID = UUID()
-        let assistantItemID = UUID()
-        let toolItemID = UUID()
+    func testWindowsShareFoldsWithoutSharingTranscriptsAndRestoreEditsMadeDuringLoad() async {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("disclosures.json")
+        let workspace = UUID(), tab = UUID(), second = UUID()
+        let choices = AgentTranscriptDisclosureStore(persistenceURL: url)
+        let a = AgentModeUIFacades(disclosures: choices).transcript
+        let b = AgentModeUIFacades(disclosures: choices).transcript
+        XCTAssertFalse(a === b)
+        let item = UUID()
+        func reply(in store: AgentTranscriptUIStore) -> Binding<Bool> {
+            AgentTranscriptDisclosureScope(
+                store: store, workspaceID: workspace, tabID: tab, itemID: item
+            ).binding(for: AgentTranscriptDisclosureStore.assistantMessage, fallback: .constant(true))
+        }
+        reply(in: a).wrappedValue = false
+        XCTAssertFalse(reply(in: b).wrappedValue)
+        b.disclosures.setBlockDisclosureChoice(false, workspaceID: workspace, tabID: second, blockID: "group")
+        await choices.waitForPersistence()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
 
-        let store = AgentTranscriptUIStore(persistenceURL: storeURL)
-        XCTAssertFalse(store.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
+        let restored = AgentTranscriptDisclosureStore(persistenceURL: url)
+        // These operations run before the initial load can publish on the main actor.
+        restored.setAllToolDisclosures(expanded: false, workspaceID: workspace, tabID: second)
+        restored.setBlockDisclosureChoice(true, workspaceID: workspace, tabID: second, blockID: "group")
+        await restored.waitForPersistence()
+        let restoredWindow = AgentTranscriptUIStore(disclosures: restored)
+        XCTAssertFalse(reply(in: restoredWindow).wrappedValue)
+        XCTAssertTrue(restored.summary(for: tab, workspaceID: workspace).hasFoldedContent)
+        XCTAssertEqual(restored.blockDisclosureChoice(workspaceID: workspace, tabID: second, blockID: "group"), true)
+        XCTAssertEqual(restored.blockDisclosureChoice(workspaceID: workspace, tabID: second, blockID: "other"), false)
+        restored.setAllToolDisclosures(expanded: true, workspaceID: workspace, tabID: tab)
+        await restored.waitForPersistence()
 
-        let assistantScope = AgentTranscriptDisclosureScope(
-            store: store, workspaceID: workspaceID, tabID: tabID, itemID: assistantItemID, isTool: false
-        )
-        let toolScope = AgentTranscriptDisclosureScope(
-            store: store, workspaceID: workspaceID, tabID: tabID, itemID: toolItemID, isTool: true
-        )
+        let final = AgentTranscriptDisclosureStore(persistenceURL: url)
+        await final.waitForPersistence()
+        XCTAssertTrue(reply(in: AgentTranscriptUIStore(disclosures: final)).wrappedValue)
+        XCTAssertFalse(final.summary(for: tab, workspaceID: workspace).hasFoldedContent)
+        XCTAssertEqual(final.activeBulkToolFoldTarget(for: second, workspaceID: workspace), false)
+        XCTAssertEqual(final.blockDisclosureChoice(workspaceID: workspace, tabID: second, blockID: "group"), true)
+    }
 
-        var assistantFallback = true
-        let assistantBinding = assistantScope.binding(
-            for: AgentTranscriptUIStore.assistantMessageDisclosureControl,
-            fallback: Binding(get: { assistantFallback }, set: { assistantFallback = $0 })
-        )
-        var toolFallback = false
-        let toolBinding = toolScope.binding(
-            for: "ReadFileResultCard",
-            fallback: Binding(get: { toolFallback }, set: { toolFallback = $0 })
-        )
-
-        // Default state: assistant messages stay expanded; nothing is flagged as folded.
-        XCTAssertTrue(assistantBinding.wrappedValue)
-
-        // User manually folds an assistant message ("Show less" -> "Show N more lines") and a block.
-        assistantBinding.wrappedValue = false
-        store.setBlockDisclosureChoice(false, workspaceID: workspaceID, tabID: tabID, blockID: "group:1")
-        XCTAssertTrue(store.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
-        store.flushPersistedDisclosuresForTesting()
-
-        // Reloading into a fresh store preserves only what was previously folded.
-        let reloaded = AgentTranscriptUIStore(persistenceURL: storeURL)
-        XCTAssertTrue(reloaded.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
-        XCTAssertEqual(
-            reloaded.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabID, blockID: "group:1"),
-            false
-        )
-        let reloadedAssistantScope = AgentTranscriptDisclosureScope(
-            store: reloaded, workspaceID: workspaceID, tabID: tabID, itemID: assistantItemID
-        )
-        XCTAssertFalse(
-            reloadedAssistantScope.binding(
-                for: AgentTranscriptUIStore.assistantMessageDisclosureControl,
-                fallback: .constant(true)
-            ).wrappedValue
-        )
-
-        // "Expand all" expands tool cards, blocks, AND folded "Show more" assistant messages.
-        reloaded.setAllToolDisclosures(expanded: true, workspaceID: workspaceID, tabID: tabID)
-        XCTAssertFalse(reloaded.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
-        XCTAssertTrue(
-            reloadedAssistantScope.binding(
-                for: AgentTranscriptUIStore.assistantMessageDisclosureControl,
-                fallback: .constant(true)
-            ).wrappedValue
-        )
-        let reloadedToolScope = AgentTranscriptDisclosureScope(
-            store: reloaded, workspaceID: workspaceID, tabID: tabID, itemID: toolItemID, isTool: true
-        )
-        XCTAssertTrue(
-            reloadedToolScope.binding(
-                for: "ReadFileResultCard",
-                fallback: .constant(false)
-            ).wrappedValue
-        )
-
-        // "Fold all tool calls" folds tools & blocks without hiding expanded assistant messages.
-        reloaded.setAllToolDisclosures(expanded: false, workspaceID: workspaceID, tabID: tabID)
-        XCTAssertTrue(reloaded.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
-        XCTAssertFalse(
-            reloadedToolScope.binding(
-                for: "ReadFileResultCard",
-                fallback: .constant(false)
-            ).wrappedValue
-        )
-        XCTAssertTrue(
-            reloadedAssistantScope.binding(
-                for: AgentTranscriptUIStore.assistantMessageDisclosureControl,
-                fallback: .constant(true)
-            ).wrappedValue
-        )
-        _ = toolBinding
+    func testUnreadableDisclosureStateIsNotOverwrittenByEarlyClicks() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let newer = Data(#"{"version":2,"order":[],"tabs":[],"future":true}"#.utf8)
+        try newer.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let choices = AgentTranscriptDisclosureStore(persistenceURL: url)
+        let tab = UUID()
+        choices.setAllToolDisclosures(expanded: false, workspaceID: nil, tabID: tab)
+        await choices.waitForPersistence()
+        XCTAssertEqual(choices.activeBulkToolFoldTarget(for: tab, workspaceID: nil), false)
+        XCTAssertEqual(try Data(contentsOf: url), newer)
     }
 
     func testInteractiveColdLoadRetainsExpandableGroupedHistorySections() {

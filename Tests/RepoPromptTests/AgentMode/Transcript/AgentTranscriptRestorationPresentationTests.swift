@@ -4703,6 +4703,8 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertTrue(group.showsInlineAssistantRows(liveTurnID: turn.id, isExpanded: false))
         XCTAssertFalse(group.showsInlineAssistantRows(liveTurnID: turn.id, isExpanded: true))
         XCTAssertFalse(group.showsInlineAssistantRows(liveTurnID: nil, isExpanded: false))
+        XCTAssertTrue(group.showsInlineAssistantRows(liveTurnID: nil, isExpanded: false, toolsOnly: true))
+        XCTAssertFalse(group.showsInlineAssistantRows(liveTurnID: nil, isExpanded: true, toolsOnly: true))
         try assertLinkedRows(blocks.flatMap(\.rows), expected: items.filter { $0.kind == .assistant })
     }
 

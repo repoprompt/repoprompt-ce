@@ -450,21 +450,16 @@ extension AgentModeChatDetailView {
     }
 
     func handleToggleFoldAllToolsTap() {
-        let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let ownerTabID = transcriptPresentation.tabID ?? transcriptSnapshot.currentTabID ?? currentTabID
-        let nextExpanded = transcriptUI.hasFoldedStateForBulkExpand(
-            for: ownerTabID,
-            workspaceID: ownerWorkspaceID
-        ) || hasLoadableOlderHistory
-        transcriptUI.setAllToolDisclosures(expanded: nextExpanded, workspaceID: ownerWorkspaceID, tabID: ownerTabID)
-        for block in visibleTranscriptBlocks where block.supportsActivityExpansion {
-            transcriptBlockExpansion[block.id] = nextExpanded
-            transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
+        guard let tabID = transcriptDisclosureTabID, tabID == currentTabID else { return }
+        let expand = hasFoldedTranscriptContent
+        if expand, hasLoadableOlderHistory, !isPinnedToLiveBottom {
+            prepareHistoryPrepend(revealsArchivedHistory: shouldShowStreamingHistoryIndicator, expandsExistingRows: true)
         }
-        if nextExpanded {
-            if hasCollapsedHistoryRangeBlock {
-                expandTranscriptWindowIfNeeded(preservingTopAnchor: true)
-            }
+        transcriptUI.disclosures.setAllToolDisclosures(
+            expanded: expand, workspaceID: transcriptDisclosureWorkspaceID, tabID: tabID
+        )
+        if expand {
+            if hasCollapsedHistoryRangeBlock { expandTranscriptWindowIfNeeded(preservingTopAnchor: true) }
             if shouldShowStreamingHistoryIndicator {
                 revealCompressedHistoryIfNeeded(userInitiated: true, preservingTopAnchor: true)
             }
@@ -511,13 +506,13 @@ extension AgentModeChatDetailView {
         #endif
     }
 
-    func loadOlderHistoryPreservingAnchor() {
-        guard hasLoadableOlderHistory else { return }
+    private func prepareHistoryPrepend(revealsArchivedHistory: Bool, expandsExistingRows: Bool = false) {
         if let pending = AgentTranscriptHistoryNavigationPolicy.makePendingPrependAnchor(
             tabID: currentTabID,
             blocks: visibleTranscriptBlocks,
             metrics: scrollMetrics,
-            revealsArchivedHistory: !hasCollapsedHistoryRangeBlock
+            revealsArchivedHistory: revealsArchivedHistory,
+            expandsExistingRows: expandsExistingRows
         ) {
             scrollEngine.historyPrepend.pendingAnchor = pending
             invalidatePinnedMaintenance(.detached)
@@ -525,6 +520,11 @@ extension AgentModeChatDetailView {
             detachFromLiveBottom(markUserDetached: true)
         }
         scrollEngine.historyPrepend.isArmedForTopAutoLoad = false
+    }
+
+    func loadOlderHistoryPreservingAnchor() {
+        guard hasLoadableOlderHistory else { return }
+        prepareHistoryPrepend(revealsArchivedHistory: !hasCollapsedHistoryRangeBlock)
         if hasCollapsedHistoryRangeBlock {
             expandTranscriptWindowIfNeeded(preservingTopAnchor: true)
         } else if shouldShowStreamingHistoryIndicator {

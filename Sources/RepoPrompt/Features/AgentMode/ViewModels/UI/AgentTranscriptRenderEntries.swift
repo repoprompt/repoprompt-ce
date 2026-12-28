@@ -22,7 +22,6 @@ struct AgentTranscriptRenderEntries {
         let assistantChunk: AssistantChunk?
         let isFirstInBlock: Bool
         let groupedChildren: [GroupEntry]
-        let groupedRowCount: Int
     }
 
     struct GroupEntry: Identifiable {
@@ -229,15 +228,14 @@ struct AgentTranscriptRenderEntries {
     ) {
         switch block.kind {
         case .activityCluster, .groupedHistory, .collapsedHistoryRange:
-            let (children, rowCount) = Self.groupEntries(for: block)
+            let children = Self.groupEntries(for: block)
             entries.append(.init(
                 id: .block(block.id),
                 block: block,
                 item: nil,
                 assistantChunk: nil,
                 isFirstInBlock: true,
-                groupedChildren: children,
-                groupedRowCount: rowCount
+                groupedChildren: children
             ))
         default:
             for (offset, item) in block.rows.enumerated() {
@@ -255,8 +253,7 @@ struct AgentTranscriptRenderEntries {
                                     isLastChunk: false
                                 ),
                                 isFirstInBlock: offset == 0 && chunkIndex == 0,
-                                groupedChildren: [],
-                                groupedRowCount: 0
+                                groupedChildren: []
                             ))
                         }
                         entries.append(.init(
@@ -269,8 +266,7 @@ struct AgentTranscriptRenderEntries {
                                 isLastChunk: true
                             ),
                             isFirstInBlock: false,
-                            groupedChildren: [],
-                            groupedRowCount: 0
+                            groupedChildren: []
                         ))
                         continue
                     }
@@ -281,8 +277,7 @@ struct AgentTranscriptRenderEntries {
                     item: item,
                     assistantChunk: nil,
                     isFirstInBlock: offset == 0,
-                    groupedChildren: [],
-                    groupedRowCount: 0
+                    groupedChildren: []
                 ))
             }
         }
@@ -380,9 +375,8 @@ struct AgentTranscriptRenderEntries {
         )
     }
 
-    private static func groupEntries(for block: AgentTranscriptRenderBlock) -> ([GroupEntry], Int) {
+    private static func groupEntries(for block: AgentTranscriptRenderBlock) -> [GroupEntry] {
         var entries: [GroupEntry] = []
-        var rowCount = 0
         for section in block.groupedHistory?.sections ?? [] {
             let start = entries.count
             if section.title != nil || section.clusterSummary != nil {
@@ -400,10 +394,9 @@ struct AgentTranscriptRenderEntries {
                         content: .row(child, item),
                         spacingBefore: spacing
                     ))
-                    rowCount += 1
                 }
             }
         }
-        return (entries, rowCount)
+        return entries
     }
 }

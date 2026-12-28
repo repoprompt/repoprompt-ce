@@ -17,11 +17,11 @@ extension AgentTranscriptRenderBlock {
         }
     }
 
-    /// A live answer remains readable while its tools are folded. Once expanded,
-    /// the grouped sections own these same rows and must display them only once.
-    func showsInlineAssistantRows(liveTurnID: UUID?, isExpanded: Bool) -> Bool {
+    /// Folding tools leaves replies visible, including when a live reply finishes.
+    /// An explicit fold on a completed group still hides the whole group.
+    func showsInlineAssistantRows(liveTurnID: UUID?, isExpanded: Bool, toolsOnly: Bool = false) -> Bool {
         kind == .groupedHistory && !rows.isEmpty
-            && (!supportsActivityExpansion || (turnID == liveTurnID && !isExpanded))
+            && (!supportsActivityExpansion || (!isExpanded && (toolsOnly || turnID == liveTurnID)))
     }
 }
 
@@ -940,16 +940,9 @@ extension AgentModeChatDetailView {
 
     func persistedTranscriptBlockExpansion(for block: AgentTranscriptRenderBlock) -> Bool {
         guard block.supportsActivityExpansion else { return false }
-        let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let ownerTabID = transcriptPresentation.tabID ?? transcriptSnapshot.currentTabID ?? currentTabID
-        if let stored = transcriptUI.blockDisclosureChoice(
-            workspaceID: ownerWorkspaceID,
-            tabID: ownerTabID,
-            blockID: block.id
-        ) {
-            return stored
-        }
-        return transcriptBlockExpansion[block.id] ?? true
+        return transcriptUI.disclosures.blockDisclosureChoice(
+            workspaceID: transcriptDisclosureWorkspaceID, tabID: transcriptDisclosureTabID, blockID: block.id
+        ) ?? true
     }
 
     func isDynamicToolSummaryBlock(_ block: AgentTranscriptRenderBlock) -> Bool {
@@ -961,7 +954,13 @@ extension AgentModeChatDetailView {
     }
 
     func showsInlineAssistantRows(for block: AgentTranscriptRenderBlock) -> Bool {
-        block.showsInlineAssistantRows(liveTurnID: dynamicSummaryLockTargetTurnID, isExpanded: isTranscriptBlockExpanded(block))
+        block.showsInlineAssistantRows(
+            liveTurnID: dynamicSummaryLockTargetTurnID,
+            isExpanded: isTranscriptBlockExpanded(block),
+            toolsOnly: transcriptUI.disclosures.isFoldedByToolCommand(
+                workspaceID: transcriptDisclosureWorkspaceID, tabID: transcriptDisclosureTabID, blockID: block.id
+            )
+        )
     }
 
     func expandedDynamicToolSummaryBlockCount() -> Int {
@@ -1011,8 +1010,10 @@ extension AgentModeChatDetailView {
 
     func transcriptRenderMetadata(for blocks: [AgentTranscriptRenderBlock]) -> AgentTranscriptPresentationMetadata {
         let snapshotMetadata = transcriptPresentation.metadata
-        if transcriptBlockExpansion.isEmpty,
-           let cached = transcriptSnapshot.renderEntries?.defaultRenderMetadata
+        if !transcriptUI.disclosures.summary(
+            for: transcriptDisclosureTabID, workspaceID: transcriptDisclosureWorkspaceID
+        ).hasFoldedBlocks,
+            let cached = transcriptSnapshot.renderEntries?.defaultRenderMetadata
         {
             return .init(
                 latestUserMessageID: snapshotMetadata.latestUserMessageID,

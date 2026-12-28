@@ -25,7 +25,6 @@ struct AgentMessageBubble: View {
     let cancelActiveToolsAction: (() -> Void)?
     let codexManagedLoginAction: CodexManagedLoginAction?
     @Environment(\.colorScheme) private var colorScheme
-    private let recentAssistantItemIDs: Set<UUID>
     private let runtimeFooter: AgentMessageRuntimeFooter?
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var activeCodexManagedLoginFlow: CodexManagedLoginFlow?
@@ -50,7 +49,6 @@ struct AgentMessageBubble: View {
         showRunScopedToolCancel: Bool = false,
         cancelActiveToolsAction: (() -> Void)? = nil,
         codexManagedLoginAction: CodexManagedLoginAction? = nil,
-        recentAssistantItemIDs: Set<UUID> = [],
         runtimeFooter: AgentMessageRuntimeFooter? = nil,
         isReadOnly: Bool = false
     ) {
@@ -69,7 +67,6 @@ struct AgentMessageBubble: View {
         self.showRunScopedToolCancel = showRunScopedToolCancel
         self.cancelActiveToolsAction = cancelActiveToolsAction
         self.codexManagedLoginAction = codexManagedLoginAction
-        self.recentAssistantItemIDs = recentAssistantItemIDs
         self.runtimeFooter = runtimeFooter
     }
 
