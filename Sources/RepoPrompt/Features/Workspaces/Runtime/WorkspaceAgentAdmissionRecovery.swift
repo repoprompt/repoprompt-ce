@@ -118,6 +118,7 @@ enum WorkspaceAgentAdmissionRecovery {
                     }
                     removal = applied
                     await projection.drainWrites()
+                    guard projection.canContinue() else { return .ownershipChanged }
                 }
                 if preserveWorkingJournal || snapshot.revisions.dirtyRevision == nil {
                     projection.reconcile(removal, snapshot)
@@ -207,6 +208,7 @@ enum WorkspaceAgentAdmissionRecovery {
                     }
                     removal = applied
                     await projection.drainWrites()
+                    guard projection.canContinue() else { return .ownershipChanged }
                 }
                 let anticipated = AgentAdmissionRecoveryWorkingCommit(
                     revision: snapshot.revisions.workingRevision &+ 1,

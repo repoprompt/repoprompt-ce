@@ -232,7 +232,7 @@ struct DomainWorkspaceAuthorityClient {
 
         let canonical: WorkspaceModel
         do {
-            canonical = try await documentPreparation.projection(from: outcomeWorkspace.document)
+            canonical = try await documentPreparation.committedProjection(from: outcomeWorkspace.document)
         } catch {
             throw FolderWorkspaceResolutionFailure.projection(error)
         }
@@ -292,7 +292,7 @@ struct DomainWorkspaceAuthorityClient {
         }
         let canonical: WorkspaceModel
         do {
-            canonical = try await documentPreparation.projection(from: outcomeWorkspace.document)
+            canonical = try await documentPreparation.committedProjection(from: outcomeWorkspace.document)
         } catch {
             throw FolderWorkspaceResolutionFailure.projection(error)
         }

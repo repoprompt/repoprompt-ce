@@ -166,7 +166,6 @@ extension WorkspaceManagerViewModel {
         _ identity: AgentProvisionalAdmissionIdentity,
         mutation: AgentAdmissionRecoveryMutation
     ) async -> AgentAdmissionRecoveryOutcome {
-        agentAdmissionRecoveryOwners.insert(identity)
         let key = AgentAdmissionRecoveryKey(identity: identity, mutation: mutation)
         if let existing = agentAdmissionRecoveryTasks[key] {
             #if DEBUG
@@ -174,6 +173,8 @@ extension WorkspaceManagerViewModel {
             #endif
             return await existing.task.value
         }
+        // Joining a recovery must not restore an identity that was released while it was suspended.
+        agentAdmissionRecoveryOwners.insert(identity)
         let token = UUID()
         let task = Task<AgentAdmissionRecoveryOutcome, Never> { @MainActor [weak self] in
             guard let self else {
@@ -414,7 +415,8 @@ extension WorkspaceManagerViewModel {
                     self.terminalRecoveryOutcomeForCanonicalConflict(
                         identity, mutation: mutation, removal: $0, canonical: $1, snapshot: $2
                     )
-                }
+                },
+                canContinue: { self.agentAdmissionRecoveryOwners.contains(identity) }
             ),
             hooks: hooks
         )

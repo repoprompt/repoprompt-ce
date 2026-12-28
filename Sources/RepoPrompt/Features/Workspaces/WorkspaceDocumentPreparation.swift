@@ -29,7 +29,7 @@ extension DomainWorkspaceAuthorityClient {
         // Bytes the app encodes from a model always decode back without loss; recording that here,
         // outside every domain lock, spares the recovery guard a full decode when they are later
         // discarded (#335).
-        WorkspaceUnreadableDocumentBackup.recordAppEncodedDocument(bytes)
+        WorkspaceUnreadableDocumentBackup.recordAppEncodedDocument(document)
         return document
     }
 }
@@ -299,6 +299,12 @@ actor WorkspaceDocumentPreparation {
         let digest = try DomainWorkspaceAuthorityClient.documentDigest(for: workspace)
         try Task.checkCancellation()
         return digest
+    }
+
+    /// Once the authority has accepted a command, cancellation cannot roll it back.
+    /// Finish decoding its receipt so callers can reconcile even in a cancelled task.
+    func committedProjection(from document: DomainWorkspaceDocument) throws -> WorkspaceModel {
+        try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(document)
     }
 
     func projection(

@@ -766,6 +766,7 @@ extension WorkspaceManagerViewModel {
 
     func refreshCanonicalRootState(workspaceID: UUID) async {
         guard let client = domainWorkspaceAuthorityClient else { return }
+        let healthGeneration = domainAuthorityHealthGeneration
         let snapshot = await client.canonicalWorkspaceSnapshot(workspaceID)
         guard !rootReconciliationClosing, workspaceIndex(for: workspaceID) != nil else { return }
         guard let snapshot else {
@@ -777,13 +778,20 @@ extension WorkspaceManagerViewModel {
         guard snapshot.revisions.workingRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.workingRevision ?? 0),
               snapshot.revisions.savedRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.savedRevision ?? 0) else { return }
         do {
-            let canonical = try await WorkspaceFileDecodeCache.shared.documentPreparation.projection(
+            let canonical = try await WorkspaceFileDecodeCache.shared.documentPreparation.committedProjection(
                 from: snapshot.document
             )
             guard !rootReconciliationClosing, workspaceIndex(for: workspaceID) != nil else { return }
             guard snapshot.revisions.workingRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.workingRevision ?? 0),
                   snapshot.revisions.savedRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.savedRevision ?? 0) else { return }
-            applyDomainAuthorityBaseline(workspaceID: workspaceID, revisions: snapshot.revisions, digest: snapshot.document.contentDigest, health: snapshot.health, catalogRevision: domainWorkspaceCatalogRevision)
+            let newerHealth = hasNewerConflictingDomainHealth(
+                workspaceID: workspaceID, health: snapshot.health, since: healthGeneration
+            )
+            applyDomainAuthorityBaseline(
+                workspaceID: workspaceID, revisions: snapshot.revisions, digest: snapshot.document.contentDigest,
+                health: newerHealth ? nil : snapshot.health, catalogRevision: domainWorkspaceCatalogRevision
+            )
+            synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
             observeCanonicalRoots(canonical, revisions: snapshot.revisions)
         } catch { reportDomainProjectionFailure(error) }
     }

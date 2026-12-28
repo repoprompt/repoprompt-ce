@@ -358,6 +358,119 @@ import XCTest
             }
         }
 
+        func testOpeningFolderCannotUseWorkspaceWithRemovalInProgress() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let before = try await fixture.capturePassive()
+                let removed = fixture.rootPaths[0]
+                let remaining = [fixture.rootPaths[1]]
+                var checked = false
+                manager.rootEditDidApplyHandlerForTesting = { id, source in
+                    guard id == before.model.id, source == .rootRemove else { return }
+                    XCTAssertEqual(manager.qualifiedDomainWorkspaceDescendant(before.canonical)?.repoPaths, remaining)
+                    do {
+                        _ = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(
+                            fromFolderURL: URL(fileURLWithPath: removed, isDirectory: true)
+                        )
+                        XCTFail("The local workspace no longer contains the requested root")
+                    } catch PersistentFolderOpenError.authorityConflictUnresolved {
+                        checked = true
+                    } catch { XCTFail("Unexpected resolution error: \(error)") }
+                    XCTAssertEqual(manager.workspace(withID: id)?.repoPaths, remaining)
+                }
+                defer { manager.rootEditDidApplyHandlerForTesting = nil }
+                await manager.removeFolder(removed, from: before.model)
+                XCTAssertTrue(checked)
+                let latest = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(before.model.id)
+                XCTAssertEqual(latest?.document.metadata.repoPaths, remaining)
+            }
+        }
+
+        func testReplayedFolderCreationReportsCommitEvenIfCallerCancelledAfterAcceptance() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                fixture.bridge.stop()
+                let folder = URL(fileURLWithPath: fixture.rootPaths[1], isDirectory: true)
+                let reports = manager.domainProjectionReportGeneration
+                var acceptedID: UUID?
+                fixture.commandWillExecute = { envelope in
+                    guard case .resolveOrCreateWorkspaceForExactRoot = envelope.command else { return }
+                    // Simulate a lost response. The client will receive the real authority's
+                    // deduplicated receipt for this exact operation while already cancelled.
+                    let receipt = await fixture.runtime.workspaceStore.execute(envelope)
+                    XCTAssertEqual(receipt.disposition, .applied)
+                    XCTAssertEqual(receipt.exactRootResolution, .created)
+                    acceptedID = receipt.workspace?.document.workspaceID
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                var resolution: PersistentFolderOpenResolutionDetails?
+                let open = fixture.startOwnedTask {
+                    do {
+                        resolution = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+                    } catch { XCTFail("Lost the committed workspace on cancellation: \(error)") }
+                }
+                await open.value
+                XCTAssertTrue(open.isCancelled)
+                let id = try XCTUnwrap(acceptedID)
+                XCTAssertEqual(manager.domainProjectionReportGeneration, reports)
+                XCTAssertEqual(manager.workspaces.count(where: { $0.id == id }), 1)
+                XCTAssertEqual(resolution?.workspace.id, id)
+                XCTAssertEqual(resolution?.creationCommitted, true)
+            }
+        }
+
+        func testRootEditStopsWhenHealthChangesAtSameRevisionDuringPreparation() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let before = try await fixture.capturePassive()
+                let original = before.canonical
+                let id = before.model.id
+                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { preparingID, _, _ in
+                    guard preparingID == id else { return }
+                    await MainActor.run {
+                        manager.applyDomainAuthorityBaseline(
+                            workspaceID: id, revisions: original.revisions,
+                            digest: original.document.contentDigest,
+                            health: .degradedReadOnly(reason: "external_workspace_decode_failed"),
+                            catalogRevision: manager.domainWorkspaceCatalogRevision
+                        )
+                    }
+                }
+                defer { manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil) }
+                do {
+                    try await manager.addFolder(URL(fileURLWithPath: fixture.rootPaths[1]), to: fixture.workspace)
+                    XCTFail("A newer read-only observation must stop the prepared write")
+                } catch let failure as WorkspaceRootReadinessFailure {
+                    XCTAssertEqual(failure.reason, .rootsChanging)
+                }
+                let after = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(id)
+                XCTAssertEqual(after?.revisions, original.revisions)
+                XCTAssertEqual(after?.document.contentDigest, original.document.contentDigest)
+                XCTAssertEqual(manager.workspace(withID: id)?.repoPaths, before.model.repoPaths)
+            }
+        }
+
+        func testCanonicalRootRefreshStillRunsAfterCallerCancellation() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let before = try await fixture.capturePassive()
+                let manager = try XCTUnwrap(fixture.manager)
+                let id = before.model.id
+                let reports = manager.domainProjectionReportGeneration
+                manager.canonicalRootStateByWorkspaceID.removeValue(forKey: id)
+                // The edit task must reconcile an already committed working document,
+                // even when its caller cancelled before receiving the save response.
+                let refresh = Task { @MainActor in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    await manager.refreshCanonicalRootState(workspaceID: id)
+                }
+                await refresh.value
+                XCTAssertEqual(manager.domainProjectionReportGeneration, reports)
+                let observed = try XCTUnwrap(manager.canonicalRootStateByWorkspaceID[id])
+                XCTAssertEqual(observed.repoPaths, before.canonical.document.metadata.repoPaths)
+                XCTAssertEqual(observed.revisions, before.canonical.revisions)
+            }
+        }
+
         func testCancelledAddAfterWorkingCommitAdoptsCanonicalRootsAndReportsCancellation() async throws {
             try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
                 let before = try await fixture.capturePassive()
@@ -379,9 +492,11 @@ import XCTest
                     done.fulfill()
                 }
                 try await fixture.awaitGateEvent(entered)
+                let reports = fixture.manager.domainProjectionReportGeneration
                 add.cancel()
                 gate.release()
                 try await fixture.awaitGateEvent(done)
+                XCTAssertEqual(fixture.manager.domainProjectionReportGeneration, reports)
                 // A new independent consumer can await the accepted working root flight.
                 _ = try await fixture.manager.readyPrimaryRootSnapshot(workspaceID: fixture.workspace.id, expectedRepoPaths: fixture.rootPaths)
                 // Observe the operation checkpoint before independent resolver validation replaces its cached result.

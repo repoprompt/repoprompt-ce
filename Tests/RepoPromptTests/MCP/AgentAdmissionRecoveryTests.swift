@@ -62,7 +62,9 @@ import XCTest
             if superseded {
                 var changed = try JSONDecoder().decode(WorkspaceModel.self, from: dirty.document.documentBytes)
                 changed.composeTabs[0].promptText = "unrelated dirty peer edit"
-                let document = try WorkspaceAgentAdmissionDocument.encode(changed, fileURL: dirty.document.fileURL)
+                let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(
+                    for: changed, fileURL: dirty.document.fileURL
+                )
                 let competing = await WorkspaceAgentAdmissionDocument.execute(
                     .replaceWorkingDocument(document), store: store, origin: .appMCP(connectionID: UUID()),
                     expectedRevision: owned.revision
@@ -2692,6 +2694,34 @@ import XCTest
                     XCTAssertFalse(disk.composeTabs.contains { $0.id == fixture.identity.tabID }, label)
                 }
             }
+        }
+
+        func testReleasedOwnershipDuringPreparationCannotRemoveProvisionalTab() async throws {
+            let fixture = try await makeFixture()
+            let manager = fixture.manager
+            let identity = fixture.identity
+            let before = try XCTUnwrap(manager.workspace(withID: identity.workspaceID))
+            let initial = await fixture.client.canonicalWorkspaceSnapshot(identity.workspaceID)
+            let original = try XCTUnwrap(initial)
+            let disk = try Data(contentsOf: fixture.workspaceAURL)
+            var released = false
+            manager.setAgentAdmissionRecoveryReplacementPreparationHandlerForTesting { id in
+                XCTAssertEqual(id, identity.workspaceID)
+                manager.finishProvisionalAgentAdmissionRecovery(identity)
+                released = true
+                return true
+            }
+            defer { manager.setAgentAdmissionRecoveryReplacementPreparationHandlerForTesting(nil) }
+
+            let result = await manager.recoverProvisionalAgentAdmission(identity)
+
+            XCTAssertTrue(released)
+            XCTAssertEqual(result, .ownershipChanged)
+            XCTAssertEqual(manager.workspace(withID: identity.workspaceID), before)
+            let after = await fixture.client.canonicalWorkspaceSnapshot(identity.workspaceID)
+            XCTAssertEqual(after?.revisions, original.revisions)
+            XCTAssertEqual(after?.document.contentDigest, original.document.contentDigest)
+            XCTAssertEqual(try Data(contentsOf: fixture.workspaceAURL), disk)
         }
 
         func testReplacementPreparationFailureLeavesEveryProjectionAndCanonicalStateUnchanged() async throws {
