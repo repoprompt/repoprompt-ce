@@ -18,6 +18,7 @@ The runtime reads existing `Workspaces/workspacesIndex.json` and `workspace.json
 DomainRuntime/v1/<profile>-<digest>/
   workspace-catalog.json
   working-journals/<workspace-id>.json
+  working-documents/<workspace-id>-<sha256>.json
   revisions/<workspace-id>.json
   deletion-tombstones/<workspace-id>.json
   locks/
@@ -26,6 +27,8 @@ DomainRuntime/v1/<profile>-<digest>/
 ```
 
 The first runtime-owned mutation, not startup, performs migration. It atomically writes a canonical sidecar catalog, exact rollback copies of the legacy index/workspace documents, a digest manifest, and copies of runtime-owned legacy defaults. Legacy files/defaults are not deleted. Workspace creation and deletion are explicit revisioned runtime commands: creation commits an intent journal and document before catalog publication; deletion publishes a catalog tombstone before best-effort artifact pruning, so a stale legacy index cannot resurrect it. Explicit save publishes a pending-save journal before atomically replacing `workspace.json`, then finalizes the clean journal/revision sidecars; restart resolves a matching pending digest as committed and otherwise retains dirty rollback state. There is no startup normalization or bulk rewrite.
+
+Clean journals and existing inline drafts use journal version 1. A new draft or save intent uses version 2 so older readers refuse to overwrite an unrecognized draft. Under the workspace lock, the writer publishes the raw document before publishing its digest in the journal. Readers verify the digest and workspace identity. Once a pending save matches the canonical file, recovery uses that file even if the draft is missing. After replacing the journal, cleanup targets only its previous payload.
 
 Each workspace and context carries independent `workingRevision`, `savedRevision`, and optional `dirtyRevision`. Commands carry operation IDs plus optional catalog/workspace/context CAS expectations. Applied and unchanged operation results are durably deduplicated across restart and indexed across the whole profile; exact create retries also finish a crash-recovered catalog publication. Operation-ID reuse with different input fails closed.
 

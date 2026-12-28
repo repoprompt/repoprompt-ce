@@ -232,6 +232,25 @@ enum DebugStateBootstrap {
             return data
         }
 
+        private struct WorkingJournal: Decodable {
+            struct Pending: Decodable {
+                let documentDigest: String
+                let operationID: UUID
+            }
+
+            struct Revisions: Decodable {
+                let dirtyRevision: UInt64?
+            }
+
+            let version: Int
+            let workspaceID: String
+            let fileURL: URL
+            let workingDocument: Data?
+            let workingDocumentDigest: String?
+            let revisions: Revisions?
+            let pendingSave: Pending?
+        }
+
         mutating func addWorkspaces() throws {
             let workspaceRoot = (releasePreferences["GlobalCustomStorageURL"] as? String).map {
                 URL(fileURLWithPath: $0, isDirectory: true)
@@ -277,19 +296,26 @@ enum DebugStateBootstrap {
                 }
             }
             let journalDirectory = runtime.appendingPathComponent("working-journals")
-            var journals: [String: [String: Any]] = [:]
-            var journalURLs: [String: URL] = [:]
+            var journals: [String: (url: URL, record: WorkingJournal)] = [:]
             if fm.fileExists(atPath: journalDirectory.path) {
                 for url in try plan.children(journalDirectory) where url.pathExtension == "json" {
-                    guard let record = try object(url) as? [String: Any], (record["version"] as? Int) == 1,
-                          let id = record["workspaceID"] as? String,
-                          let path = record["fileURL"] as? String, let file = URL(string: path), file.isFileURL
+                    let bytes = try plan.read(url)
+                    guard let record = try? JSONDecoder().decode(WorkingJournal.self, from: bytes),
+                          DomainWorkingDocumentStore.accepts(
+                              version: record.version,
+                              hasInline: record.workingDocument != nil,
+                              digest: record.workingDocumentDigest,
+                              isDirty: record.revisions?.dirtyRevision != nil,
+                              pendingDigest: record.pendingSave?.documentDigest
+                          ),
+                          let uuid = UUID(uuidString: record.workspaceID),
+                          UUID(uuidString: url.deletingPathExtension().lastPathComponent) == uuid,
+                          record.fileURL.isFileURL, journals[record.workspaceID] == nil
                     else {
                         throw DebugStateSnapshot.Failure.unsafeFile
                     }
-                    journals[id] = record
-                    journalURLs[id] = url
-                    if files[id] == nil { files[id] = file }
+                    journals[record.workspaceID] = (url, record)
+                    if files[record.workspaceID] == nil { files[record.workspaceID] = record.fileURL }
                 }
             }
             for id in deleted {
@@ -299,42 +325,46 @@ enum DebugStateBootstrap {
             var seededIndex: [[String: Any]] = []
             for (id, url) in files.sorted(by: { $0.key < $1.key }) {
                 if retainedIdentities != nil { try locations.validateCustomWorkspaceDirectory(url.deletingLastPathComponent()) }
-                let encodedWorking = journals[id]?["workingDocument"] as? String
-                // Stale index rows can reference an already-removed workspace;
-                // omit only that unavailable row, not its surviving history files.
+                guard let uuid = UUID(uuidString: id) else { throw DebugStateSnapshot.Failure.unsafeFile }
+                let journal = journals[id]
+                if let journal, journal.record.fileURL.standardizedFileURL != url.standardizedFileURL {
+                    throw DebugStateSnapshot.Failure.unsafeFile
+                }
                 let saved = fm.fileExists(atPath: url.path) ? try plan.read(url) : nil
-                guard saved != nil || encodedWorking != nil else {
+                let documentURL: URL
+                let bytes: Data
+                if let saved, let pending = journal?.record.pendingSave,
+                   DomainContentDigest.sha256(saved) == pending.documentDigest
+                {
+                    // The canonical write landed before the clean journal swap.
+                    documentURL = url
+                    bytes = saved
+                } else if let digest = journal?.record.workingDocumentDigest {
+                    guard let path = try? DomainWorkingDocumentStore.relativePath(workspaceID: uuid, digest: digest) else {
+                        throw DebugStateSnapshot.Failure.unsafeFile
+                    }
+                    documentURL = runtime.appendingPathComponent(path)
+                    bytes = try plan.read(documentURL)
+                    guard DomainContentDigest.sha256(bytes) == digest else { throw DebugStateSnapshot.Failure.unsafeFile }
+                } else if let journal, let inline = journal.record.workingDocument {
+                    documentURL = journal.url
+                    bytes = inline
+                } else if let saved {
+                    documentURL = url
+                    bytes = saved
+                } else {
+                    // A stale index row may outlive its workspace.
                     unavailable.append(id)
                     continue
                 }
-                // A working journal supersedes the saved document; the stamp of whichever
-                // carrier supplied the bytes identifies the parsed, decoded and rebased results.
-                let documentURL = encodedWorking == nil ? url : journalURLs[id]
-                guard let uuid = UUID(uuidString: id), let documentURL, let documentStamp = plan.observed[documentURL] else {
-                    throw DebugStateSnapshot.Failure.unsafeFile
-                }
-                var documentBytes: Data?
-                func document() throws -> Data {
-                    if let cached = documentBytes { return cached }
-                    let data: Data
-                    if let encodedWorking {
-                        guard let decoded = Data(base64Encoded: encodedWorking) else { throw DebugStateSnapshot.Failure.unsafeFile }
-                        data = decoded
-                    } else if let saved {
-                        data = saved
-                    } else {
-                        throw DebugStateSnapshot.Failure.unsafeFile
-                    }
-                    documentBytes = data
-                    return data
-                }
+                guard let documentStamp = plan.observed[documentURL] else { throw DebugStateSnapshot.Failure.unsafeFile }
                 let recordKey = documentURL.path + "\u{0}" + url.path + "\u{0}" + id
                 var parsed: [String: Any]?
                 var record: DebugStateSnapshot.CaptureCache.WorkspaceRecord
                 if let cached = plan.cache.workspaceRecord(recordKey, stamp: documentStamp) {
                     record = cached
                 } else {
-                    guard let workspace = try JSONSerialization.jsonObject(with: document()) as? [String: Any],
+                    guard let workspace = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
                           let actualID = workspace["id"] as? String, UUID(uuidString: actualID) == uuid,
                           let name = workspace["name"] as? String
                     else {
@@ -364,7 +394,7 @@ enum DebugStateBootstrap {
                 }
                 // Decode against this binary before any publish or normalization.
                 if !record.decoded {
-                    _ = try DomainWorkspaceDocument.decode(documentBytes: document(), fileURL: url)
+                    _ = try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: url)
                     record.decoded = true
                     plan.cache.storeWorkspaceRecord(record, recordKey, stamp: documentStamp)
                 }
@@ -377,7 +407,7 @@ enum DebugStateBootstrap {
                 if let cached = plan.cache.derived(kind: "workspace-document", url: documentURL, stamp: documentStamp, context: context) {
                     data = cached
                 } else {
-                    guard var workspace = try parsed ?? (JSONSerialization.jsonObject(with: document()) as? [String: Any]) else {
+                    guard var workspace = try parsed ?? (JSONSerialization.jsonObject(with: bytes) as? [String: Any]) else {
                         throw DebugStateSnapshot.Failure.unsafeFile
                     }
                     workspace.removeValue(forKey: "customStoragePath")
