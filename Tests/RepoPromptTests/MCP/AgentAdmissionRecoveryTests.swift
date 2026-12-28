@@ -279,8 +279,210 @@ import XCTest
             XCTAssertEqual(try Data(contentsOf: before.document.fileURL), savedBytes)
         }
 
-        private func seedIndependentWorkspace(_ workspace: WorkspaceModel) async throws -> DomainWorkspaceStore {
-            _ = try writeWorkspace(workspace)
+        func testCanonicalBackgroundAdmissionRetainsLegacyPromptAndSelectionAfterDiscard() async throws {
+            let workspace = WorkspaceModel(name: "Before tabs", repoPaths: [])
+            let selected = UUID()
+            let store = try await seedIndependentWorkspace(workspace) { raw in
+                raw.removeValue(forKey: "composeTabs")
+                raw.removeValue(forKey: "activeComposeTabID")
+                raw["currentPromptText"] = "original prompt"
+                raw["selectedMetaPromptIDs"] = [selected.uuidString]
+                raw["futureSetting"] = ["untouched": true]
+            }
+            let sessionID = UUID()
+            let child = ComposeTabState(name: "Background", activeAgentSessionID: sessionID)
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(
+                authority: .init(store: store, windowID: -910), connectionID: UUID(), coordinator: WorkspaceAgentAdmissionCoordinator()
+            )
+            let result = try await transaction.publish(workspaceID: workspace.id, sessionID: sessionID, adapters: .init(
+                makeTab: { _ in child }, prepareWriter: { _ in true }, ownsWriter: { true }, validateSource: { true }, sourceIsCurrent: { true }
+            ))
+            guard case let .created(_, _, claim) = result else { return XCTFail("Expected a published carrier") }
+            let during = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let published = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(during).document.documentBytes)
+            XCTAssertEqual(published.composeTabs.map(\.name), ["T1", "Background"])
+            let original = try XCTUnwrap(published.composeTabs.first)
+            XCTAssertEqual(original.promptText, "original prompt")
+            XCTAssertEqual(original.selectedMetaPromptIDs, [selected])
+            XCTAssertEqual(published.activeComposeTabID, original.id)
+            guard case .recovered = await transaction.discard(claim, ownsWriter: { true }) else { return XCTFail("Discard failed") }
+            let after = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let bytes = try XCTUnwrap(after).document.documentBytes
+            let restored = try JSONDecoder().decode(WorkspaceModel.self, from: bytes)
+            XCTAssertEqual(restored.composeTabs, [original])
+            XCTAssertEqual(restored.activeComposeTabID, original.id)
+            let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            XCTAssertEqual(raw["futureSetting"] as? [String: Bool], ["untouched": true])
+        }
+
+        func testCanonicalEmptyCarrierDiscardRetainsUnknownFieldsAndOriginalDraft() async throws {
+            var draft = ComposeTabState(name: "T1", promptText: "keep me")
+            draft.isForegroundAgentDraft = true
+            let other = ComposeTabState(name: "Other")
+            let workspace = WorkspaceModel(name: "Opaque tabs", repoPaths: [], composeTabs: [draft, other], activeComposeTabID: other.id)
+            let store = try await seedIndependentWorkspace(workspace) { raw in
+                var tabs = try XCTUnwrap(raw["composeTabs"] as? [[String: Any]])
+                tabs[0]["futureDraftField"] = ["data": 7]
+                tabs[1]["futureSiblingField"] = "kept"
+                raw["composeTabs"] = tabs
+            }
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(
+                authority: .init(store: store, windowID: -910), connectionID: UUID(), bindingEmptyTabID: draft.id,
+                bindingEmptyTabName: "Provisional", coordinator: WorkspaceAgentAdmissionCoordinator()
+            )
+            let result = try await transaction.publish(workspaceID: workspace.id, sessionID: UUID(), adapters: .init(
+                makeTab: { _ in nil }, prepareWriter: { _ in true }, ownsWriter: { true }, validateSource: { true }, sourceIsCurrent: { true }
+            ))
+            guard case let .created(bound, _, claim) = result else { return XCTFail("Expected a published binding") }
+            XCTAssertEqual(bound.name, "Provisional")
+            guard case .recovered = await transaction.discard(claim, ownsWriter: { true }) else { return XCTFail("Discard failed") }
+            let after = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let bytes = try XCTUnwrap(after).document.documentBytes
+            let restored = try JSONDecoder().decode(WorkspaceModel.self, from: bytes)
+            let retained = try XCTUnwrap(restored.composeTabs.first)
+            XCTAssertNil(retained.activeAgentSessionID)
+            XCTAssertEqual(retained.id, draft.id)
+            XCTAssertEqual(retained.name, draft.name)
+            XCTAssertEqual(retained.promptText, draft.promptText)
+            XCTAssertTrue(retained.isForegroundAgentDraft)
+            XCTAssertEqual(restored.activeComposeTabID, other.id)
+            let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let tabs = try XCTUnwrap(raw["composeTabs"] as? [[String: Any]])
+            XCTAssertEqual(tabs.first?["futureDraftField"] as? [String: Int], ["data": 7])
+            XCTAssertEqual(tabs.last?["futureSiblingField"] as? String, "kept")
+        }
+
+        func testCanonicalBindingRefusesAnEmptyTabRecreatedDuringAdmission() async throws {
+            let source = ComposeTabState(name: "Source")
+            let target = ComposeTabState(name: "Target")
+            let workspace = WorkspaceModel(name: "Recreated tab", repoPaths: [], composeTabs: [source, target], activeComposeTabID: source.id)
+            let store = try await seedIndependentWorkspace(workspace)
+            let authority = DomainWorkspaceAuthorityClient(store: store, windowID: -910)
+            let initial = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let baseline = try XCTUnwrap(initial)
+            let sessionID = UUID()
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(
+                authority: authority, connectionID: UUID(), bindingEmptyTabID: target.id, coordinator: WorkspaceAgentAdmissionCoordinator()
+            )
+            var prepared = false
+            var replaced = false
+            var recreated = target
+            recreated.promptText = "new owner"
+            let result = try await transaction.publish(workspaceID: workspace.id, sessionID: sessionID, adapters: .init(
+                makeTab: { _ in nil }, prepareWriter: { _ in
+                    prepared = true
+                    return true
+                }, ownsWriter: { prepared }, validateSource: {
+                    if prepared, !replaced {
+                        replaced = true
+                        var peer = workspace
+                        peer.composeTabs = [source]
+                        let removed = try? await authority.replaceWorkingFailClosed(
+                            peer, fileURL: baseline.document.fileURL, expectedWorkspaceRevision: baseline.revisions.workingRevision
+                        )
+                        guard let revision = removed?.after, removed?.disposition == .applied else {
+                            XCTFail("Peer removal did not commit")
+                            return false
+                        }
+                        peer.composeTabs.append(recreated)
+                        let inserted = try? await authority.replaceWorkingFailClosed(
+                            peer, fileURL: baseline.document.fileURL, expectedWorkspaceRevision: revision.workingRevision
+                        )
+                        XCTAssertEqual(inserted?.disposition, .applied)
+                    }
+                    return true
+                }, sourceIsCurrent: { true }
+            ))
+            XCTAssertTrue(replaced)
+            if case .created = result { XCTFail("A reused ID does not identify the original tab") }
+            let after = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let current = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(after).document.documentBytes)
+            XCTAssertEqual(current.composeTabs, [source, recreated])
+        }
+
+        func testCanonicalDiscardPreservesRestoredChildWithMatchingTabAndSessionIDs() async throws {
+            let source = ComposeTabState(name: "Parent")
+            let workspace = WorkspaceModel(name: "Restored child", repoPaths: [], composeTabs: [source], activeComposeTabID: source.id)
+            let store = try await seedIndependentWorkspace(workspace)
+            let authority = DomainWorkspaceAuthorityClient(store: store, windowID: -910)
+            let coordinator = WorkspaceAgentAdmissionCoordinator()
+            let sessionID = UUID()
+            let child = ComposeTabState(name: "Child", activeAgentSessionID: sessionID)
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(authority: authority, connectionID: UUID(), coordinator: coordinator)
+            let result = try await transaction.publish(workspaceID: workspace.id, sessionID: sessionID, adapters: .init(
+                makeTab: { _ in child }, prepareWriter: { _ in true }, ownsWriter: { true }, validateSource: { true }, sourceIsCurrent: { true }
+            ))
+            guard case let .created(_, _, claim) = result else { return XCTFail("Expected a provisional child") }
+            let initial = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let published = try XCTUnwrap(initial)
+            var peer = workspace
+            peer.stashedTabs = [StashedTab(tab: child)]
+            let stashed = try await authority.replaceWorkingFailClosed(
+                peer, fileURL: published.document.fileURL, expectedWorkspaceRevision: published.revisions.workingRevision
+            )
+            XCTAssertEqual(stashed.disposition, .applied)
+            var restored = peer.stashedTabs.removeFirst().tab
+            restored.promptText = "written after restore"
+            peer.composeTabs.append(restored)
+            peer.activeComposeTabID = restored.id
+            let replacement = try await authority.replaceWorkingFailClosed(
+                peer, fileURL: published.document.fileURL, expectedWorkspaceRevision: XCTUnwrap(stashed.after).workingRevision
+            )
+            XCTAssertEqual(replacement.disposition, .applied)
+            let before = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let outcome = await transaction.discard(claim, ownsWriter: { true })
+            XCTAssertEqual(outcome, .ownershipChanged)
+            let after = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let current = try XCTUnwrap(after)
+            XCTAssertEqual(current.revisions.workingRevision, try XCTUnwrap(before).revisions.workingRevision)
+            XCTAssertEqual(current.document.contentDigest, before?.document.contentDigest)
+            let final = try JSONDecoder().decode(WorkspaceModel.self, from: current.document.documentBytes)
+            XCTAssertEqual(final.composeTabs, [source, restored])
+            XCTAssertEqual(final.activeComposeTabID, restored.id)
+            XCTAssertFalse(coordinator.hasActiveProvisionalSession(workspaceID: workspace.id, sessionID: sessionID))
+        }
+
+        func testCanonicalCancellationAtCarrierValidationCompensatesBeforeReturning() async throws {
+            let foreground = ComposeTabState(name: "Source", promptText: "preserve")
+            let workspace = WorkspaceModel(name: "Cancel child", repoPaths: [], composeTabs: [foreground], activeComposeTabID: foreground.id)
+            let store = try await seedIndependentWorkspace(workspace)
+            let coordinator = WorkspaceAgentAdmissionCoordinator()
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(
+                authority: .init(store: store, windowID: -910), connectionID: UUID(), coordinator: coordinator
+            )
+            let sessionID = UUID()
+            let child = ComposeTabState(name: "Background", activeAgentSessionID: sessionID)
+            let task = Task { @MainActor in
+                _ = try await transaction.publish(workspaceID: workspace.id, sessionID: sessionID, adapters: .init(
+                    makeTab: { _ in child }, prepareWriter: { _ in true }, ownsWriter: { true }, validateSource: { true }, sourceIsCurrent: { true },
+                    provesSourceInSnapshot: { snapshot in
+                        if snapshot.document.metadata.contexts.contains(where: { $0.activeAgentSessionID == sessionID }) {
+                            withUnsafeCurrentTask { $0?.cancel() }
+                        }
+                        return true
+                    }
+                ))
+            }
+            do {
+                try await task.value
+                XCTFail("Cancellation during final validation cannot accept a provisional session")
+            } catch is CancellationError {}
+            let after = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let restored = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(after).document.documentBytes)
+            XCTAssertEqual(restored.composeTabs, [foreground])
+            XCTAssertFalse(coordinator.hasActiveProvisionalSession(workspaceID: workspace.id, sessionID: sessionID))
+        }
+
+        private func seedIndependentWorkspace(
+            _ workspace: WorkspaceModel,
+            edit: ((inout [String: Any]) throws -> Void)? = nil
+        ) async throws -> DomainWorkspaceStore {
+            let url = try writeWorkspace(workspace)
+            if let edit {
+                var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+                try edit(&object)
+                try JSONSerialization.data(withJSONObject: object).write(to: url, options: .atomic)
+            }
             try writeIndex([workspace])
             let runtime = MCPDomainRuntime(configuration: .init(
                 mode: .app, profileIdentifier: "independent-admission-\(UUID().uuidString)",

@@ -249,6 +249,12 @@ private final class DomainWorkspaceContextCache: Sendable {
         }
     }
 
+    func peekDigestTable(for key: DigestTableKey) -> [UUID: String]? {
+        lock.withLock { state in
+            state.digestTables[key]?.digests
+        }
+    }
+
     func digestTable(for key: DigestTableKey) -> [UUID: String]? {
         lock.withLock { state in
             guard let entry = state.digestTables[key] else {
@@ -907,7 +913,7 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
     package func bindingAgentSession(
         _ sessionID: UUID, to contextID: UUID, insertingDraft: Data?, legacyTab: Data? = nil, modified: Date
     ) throws -> DomainWorkspaceDocument {
-        try patchingAgentTab(contextID, insertingDraft: insertingDraft, legacyTab: legacyTab, modified: modified) { tab in
+        try patchingAgentTab(contextID, insertingDraft: insertingDraft, legacyTab: legacyTab, modified: modified) { tab, _, _ in
             guard tab["activeAgentSessionID"] == nil || tab["activeAgentSessionID"] is NSNull else {
                 throw DomainWorkspaceDocumentError.invalidContext(contextID)
             }
@@ -921,7 +927,7 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
     package func patchingAgentTabName(
         _ name: String, contextID: UUID, sessionID: UUID, modified: Date
     ) throws -> DomainWorkspaceDocument {
-        try patchingAgentTab(contextID, modified: modified) { tab in
+        try patchingAgentTab(contextID, modified: modified) { tab, _, _ in
             guard (tab["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)) == sessionID else {
                 throw DomainWorkspaceDocumentError.invalidContext(contextID)
             }
@@ -929,9 +935,10 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
         }
     }
 
-    private func patchingAgentTab(
-        _ contextID: UUID, insertingDraft: Data? = nil, legacyTab: Data? = nil, modified: Date,
-        _ edit: (inout [String: Any]) throws -> Void
+    func patchingAgentTab(
+        _ contextID: UUID, insertingDraft: Data? = nil, legacyTab: Data? = nil,
+        modified: Date, workspaceModified: Date? = nil,
+        _ edit: (inout [String: Any], [Any], [Any]) throws -> Void
     ) throws -> DomainWorkspaceDocument {
         try Task.checkCancellation()
         return try autoreleasepool {
@@ -939,6 +946,8 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
                   var tabs = (object["composeTabs"] is NSNull ? [] : object["composeTabs"] ?? []) as? [Any],
                   tabs.count == metadata.contexts.count
             else { throw DomainWorkspaceDocumentError.invalidTopLevel }
+            let stashedTabs = (object["stashedTabs"] as? [Any]) ?? []
+            let priorTabs = tabs
             let index: Int
             if let insertingDraft {
                 guard !metadata.contexts.contains(where: { $0.identity.contextID == contextID }) else {
@@ -967,16 +976,19 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
             else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
             // Metadata rejects duplicate active IDs, but intentionally normalizes away
             // collisions with stashed IDs. A write must not pick a winner in that case.
-            for stash in (object["stashedTabs"] as? [Any]) ?? [] {
+            for stash in stashedTabs {
                 let archived = (stash as? [String: Any])?["tab"] as? [String: Any]
                 if (archived?["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID {
                     throw DomainWorkspaceDocumentError.invalidContext(contextID)
                 }
             }
-            try edit(&tab)
+            try edit(&tab, priorTabs, stashedTabs)
             tab["lastModified"] = modified.timeIntervalSinceReferenceDate
             tabs[index] = tab
             object["composeTabs"] = tabs
+            if let workspaceModified {
+                object["dateModified"] = workspaceModified.timeIntervalSinceReferenceDate
+            }
             try Task.checkCancellation()
             let bytes = try JSONSerialization.data(withJSONObject: object)
             try Task.checkCancellation()
@@ -1040,7 +1052,18 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
             withJSONObject: object,
             options: [.sortedKeys]
         )
-        return try Self.decode(documentBytes: patchedBytes, fileURL: fileURL)
+        let updated = try Self.decode(documentBytes: patchedBytes, fileURL: fileURL)
+        // Metadata edits leave every tab unchanged. Only carry a table that is
+        // already warm, so updating lastUsed never forces a cold extraction.
+        if let original = metadata.contexts.first?.deferredIndexIfShared(across: metadata.contexts),
+           original.workspaceDigest == contentDigest,
+           let next = updated.metadata.contexts.first?.deferredIndex,
+           let cached = DomainWorkspaceContextCache.shared.peekDigestTable(for: original.digestTableKey),
+           cached.count == updated.metadata.contexts.count
+        {
+            DomainWorkspaceContextCache.shared.storeDigestTable(cached, for: next.digestTableKey, extracted: false)
+        }
+        return updated
     }
 }
 

@@ -687,15 +687,18 @@ extension WorkspaceManagerViewModel {
             // Preserve the ordinary merge/retry chronology. Only its root-source input
             // changes under runtime authority; legacy saves still read the saved file.
             await Task.detached(priority: .utility) {
-                let diskWorkspace: WorkspaceModel? = if FileManager.default.fileExists(atPath: targetURL.path) {
-                    try? Self.loadWorkspaceFromFile(at: targetURL, scheduleNormalizationWriteback: false)
-                } else {
-                    nil
-                }
-                var rootAuthorityWorkspace = diskWorkspace
+                let rootAuthorityWorkspace: WorkspaceModel?
                 if let canonicalRepoPaths {
-                    rootAuthorityWorkspace = workspace
-                    rootAuthorityWorkspace?.repoPaths = canonicalRepoPaths
+                    var canonical = workspace
+                    canonical.repoPaths = canonicalRepoPaths
+                    rootAuthorityWorkspace = canonical
+                } else if FileManager.default.fileExists(atPath: targetURL.path) {
+                    rootAuthorityWorkspace = try? Self.loadWorkspaceFromFile(
+                        at: targetURL,
+                        scheduleNormalizationWriteback: false
+                    )
+                } else {
+                    rootAuthorityWorkspace = nil
                 }
                 return Self.workspaceForSavePreservingDiskRepoPaths(
                     current: workspace,
