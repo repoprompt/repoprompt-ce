@@ -36,6 +36,7 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
     package enum Resource: Hashable, Sendable {
         case appWide
         case window(Int)
+        case workspace(UUID)
         case repository(String)
     }
 
@@ -64,11 +65,23 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
         }
     }
 
+    private enum Request {
+        case lease(CheckedContinuation<Lease, Error>)
+        case availability(CheckedContinuation<Void, Error>)
+
+        func reject(_ error: Error) {
+            switch self {
+            case let .lease(continuation): continuation.resume(throwing: error)
+            case let .availability(continuation): continuation.resume(throwing: error)
+            }
+        }
+    }
+
     /// Indexed FIFO so handing off the head or cancelling any queued waiter
     /// only touches that waiter and its neighbors under the controller lock.
     private struct WaiterQueue {
         struct Waiter {
-            let continuation: CheckedContinuation<Lease, Error>
+            let request: Request
             var previousID: UUID?
             var nextID: UUID?
         }
@@ -77,22 +90,22 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
         private var firstID: UUID?
         private var lastID: UUID?
 
-        mutating func append(_ id: UUID, continuation: CheckedContinuation<Lease, Error>) {
+        mutating func append(_ id: UUID, request: Request) {
             if let lastID {
                 waiters[lastID]?.nextID = id
             } else {
                 firstID = id
             }
-            waiters[id] = Waiter(continuation: continuation, previousID: lastID)
+            waiters[id] = Waiter(request: request, previousID: lastID)
             lastID = id
         }
 
-        mutating func popFirst() -> CheckedContinuation<Lease, Error>? {
+        mutating func popFirst() -> Request? {
             guard let firstID else { return nil }
             return remove(firstID)
         }
 
-        mutating func remove(_ id: UUID) -> CheckedContinuation<Lease, Error>? {
+        mutating func remove(_ id: UUID) -> Request? {
             guard let waiter = waiters.removeValue(forKey: id) else { return nil }
             if let previousID = waiter.previousID {
                 waiters[previousID]?.nextID = waiter.nextID
@@ -104,7 +117,7 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
             } else {
                 lastID = waiter.previousID
             }
-            return waiter.continuation
+            return waiter.request
         }
     }
 
@@ -153,42 +166,70 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
         }
     }
 
-    private func acquireWithoutDeadline(_ resource: Resource) async throws -> Lease {
-        try Task.checkCancellation()
-
-        let waiterID = UUID()
-        let lease = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let immediateResult: Result<Lease, Error>? = lock.withLock {
-                    // Cancellation before insertion is visible on the task;
-                    // after insertion the handler removes the waiter under the same lock.
-                    if Task.isCancelled {
-                        return .failure(CancellationError())
-                    }
-                    guard !isClosed else {
-                        return .failure(AdmissionError.closed)
-                    }
-                    guard canAcquire(resource), waitersByResource[resource] == nil else {
-                        waitersByResource[resource, default: WaiterQueue()].append(waiterID, continuation: continuation)
-                        return nil
-                    }
-                    activate(resource)
-                    return .success(makeLease(for: resource))
-                }
-                if let immediateResult {
-                    continuation.resume(with: immediateResult)
-                }
-            }
-        } onCancel: {
-            self.cancelWaiter(waiterID, for: resource)
+    /// A caller holding a broader gate may need to drop it before queueing.
+    func tryAcquire(_ resource: Resource) throws -> Lease? {
+        try lock.withLock {
+            try Task.checkCancellation()
+            guard !isClosed else { throw AdmissionError.closed }
+            guard canAcquire(resource), waitersByResource[resource] == nil else { return nil }
+            activate(resource)
+            return makeLease(for: resource)
         }
+    }
 
+    /// Observe an opening without reserving it. Peers rechecking under another gate
+    /// must never pass a lease back and forth solely to signal that a writer finished.
+    func waitForAvailability(_ resource: Resource) async throws {
+        try await enqueue(resource, request: Request.availability)
+        try Task.checkCancellation()
+    }
+
+    private func acquireWithoutDeadline(_ resource: Resource) async throws -> Lease {
+        let lease = try await enqueue(resource, request: Request.lease)
         do {
             try Task.checkCancellation()
             return lease
         } catch {
             lease.release()
             throw error
+        }
+    }
+
+    private func enqueue<T: Sendable>(
+        _ resource: Resource, request: (CheckedContinuation<T, Error>) -> Request
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let pending = request(continuation)
+                let resume: (() -> Void)? = lock.withLock {
+                    // Cancellation before insertion is visible on the task;
+                    // after insertion the handler removes the waiter under the same lock.
+                    if Task.isCancelled { return { pending.reject(CancellationError()) } }
+                    if isClosed { return { pending.reject(AdmissionError.closed) } }
+                    guard canAcquire(resource), waitersByResource[resource] == nil else {
+                        waitersByResource[resource, default: WaiterQueue()].append(waiterID, request: pending)
+                        return nil
+                    }
+                    return grantLocked(pending, for: resource)
+                }
+                resume?()
+            }
+        } onCancel: {
+            self.cancelWaiter(waiterID, for: resource)
+        }
+    }
+
+    /// Update counts under the lock. Always resume outside it.
+    private func grantLocked(_ request: Request, for resource: Resource) -> () -> Void {
+        switch request {
+        case let .lease(continuation):
+            activate(resource)
+            let lease = makeLease(for: resource)
+            return { continuation.resume(returning: lease) }
+        case let .availability(continuation):
+            return { continuation.resume() }
         }
     }
 
@@ -222,7 +263,7 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
         var cancelledCount = 0
         for queue in queues.values {
             for waiter in queue.waiters.values {
-                waiter.continuation.resume(throwing: AdmissionError.closed)
+                waiter.request.reject(AdmissionError.closed)
                 cancelledCount += 1
             }
         }
@@ -244,7 +285,7 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
     }
 
     private func release(_ resource: Resource) {
-        let handoffs: [(CheckedContinuation<Lease, Error>, Lease)] = lock.withLock {
+        let handoffs: [() -> Void] = lock.withLock {
             let nextCount = max(0, (activeCountByResource[resource] ?? 0) - 1)
             if nextCount == 0 {
                 activeCountByResource.removeValue(forKey: resource)
@@ -252,26 +293,23 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
                 activeCountByResource[resource] = nextCount
             }
 
-            var handoffs: [(CheckedContinuation<Lease, Error>, Lease)] = []
+            var handoffs: [() -> Void] = []
             while !isClosed, canAcquire(resource), let next = waitersByResource[resource]?.popFirst() {
                 removeEmptyWaiterQueue(for: resource)
-                activate(resource)
-                handoffs.append((next, makeLease(for: resource)))
+                handoffs.append(grantLocked(next, for: resource))
             }
             return handoffs
         }
-        for handoff in handoffs {
-            handoff.0.resume(returning: handoff.1)
-        }
+        for resume in handoffs { resume() }
     }
 
     private func cancelWaiter(_ waiterID: UUID, for resource: Resource) {
-        let continuation = lock.withLock {
+        let request = lock.withLock {
             let removed = waitersByResource[resource]?.remove(waiterID)
             removeEmptyWaiterQueue(for: resource)
             return removed
         }
-        continuation?.resume(throwing: CancellationError())
+        request?.reject(CancellationError())
     }
 
     private func removeEmptyWaiterQueue(for resource: Resource) {

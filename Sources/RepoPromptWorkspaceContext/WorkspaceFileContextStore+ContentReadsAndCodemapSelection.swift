@@ -98,11 +98,12 @@ package extension WorkspaceFileContextStore {
             do {
                 let fingerprint: FileContentFingerprint?
                 switch freshnessPolicy {
-                case .cachedMetadata:
-                    // A miss already validates the path and file identity in
-                    // loadValidatedContent. Avoid a separate metadata job.
+                case .cachedMetadata where attempt == 0:
+                    // The first read validates the opened file without a separate probe.
                     fingerprint = nil
-                case .validateDiskMetadata:
+                case .cachedMetadata, .validateDiskMetadata:
+                    // A competing load may have published different bytes under
+                    // the same watcher epoch. Resolve a retry against disk.
                     fingerprint = try await service.contentFingerprint(
                         ofRelativePath: current.standardizedRelativePath,
                         workloadClass: .contentSearch,

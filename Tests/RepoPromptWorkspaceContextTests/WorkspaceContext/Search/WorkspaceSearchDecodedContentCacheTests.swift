@@ -85,6 +85,62 @@ final class WorkspaceSearchDecodedContentCacheTests: XCTestCase {
         XCTAssertEqual(retained?.content, "new")
     }
 
+    func testEvictionCannotLetAnOlderWatchedReadPublishAfterItsReplacement() async throws {
+        let cache = WorkspaceSearchDecodedContentCache(maxEntryCount: 2)
+        let root = UUID()
+        let key = WorkspaceSearchContentCacheKey(rootID: root, fileID: UUID(), standardizedRelativePath: "file")
+        let current = Self.snapshot("new", fileNumber: 2)
+        let late = try await cache.snapshot(for: key, fingerprint: nil, invalidationEpoch: 0) {
+            _ = try await cache.snapshot(for: key, fingerprint: current.fingerprint, invalidationEpoch: 0) { current }
+            for path in ["second", "third"] {
+                let other = WorkspaceSearchContentCacheKey(rootID: root, fileID: UUID(), standardizedRelativePath: path)
+                _ = try await cache.snapshot(for: other, fingerprint: nil, invalidationEpoch: 0) { Self.snapshot("other") }
+            }
+            let evicted = await cache.cachedSnapshot(for: key, invalidationEpoch: 0)
+            XCTAssertNil(evicted)
+            return Self.snapshot("old")
+        }
+        XCTAssertNil(late)
+        let retained = await cache.cachedSnapshot(for: key, invalidationEpoch: 0)
+        XCTAssertNil(retained)
+    }
+
+    func testStrictRetryDoesNotJoinAReadFencedByACompetingResult() async throws {
+        let cache = WorkspaceSearchDecodedContentCache()
+        let key = WorkspaceSearchContentCacheKey(rootID: UUID(), fileID: UUID(), standardizedRelativePath: "file")
+        let requested = Self.snapshot("new", fileNumber: 2)
+        let entered = expectation(description: "Strict read started")
+        let retryEntered = expectation(description: "Retry started a fresh validated read")
+        let barrier = AsyncStream<Void>.makeStream()
+        defer { barrier.continuation.finish() }
+        let first = Task {
+            try await cache.snapshot(for: key, fingerprint: requested.fingerprint, invalidationEpoch: 0) {
+                entered.fulfill()
+                for await _ in barrier.stream {}
+                return requested
+            }
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        let competing = try await cache.snapshot(for: key, fingerprint: nil, invalidationEpoch: 0) {
+            Self.snapshot("old")
+        }
+        XCTAssertEqual(competing?.content, "old")
+        let retry = Task {
+            try await cache.snapshot(for: key, fingerprint: requested.fingerprint, invalidationEpoch: 0) {
+                retryEntered.fulfill()
+                return requested
+            }
+        }
+        await fulfillment(of: [retryEntered], timeout: 5)
+        barrier.continuation.finish()
+        let retired = try await first.value
+        let result = try await retry.value
+        XCTAssertNil(retired)
+        XCTAssertEqual(result?.content, "new")
+        let cached = await cache.cachedSnapshot(for: key, invalidationEpoch: 0)
+        XCTAssertEqual(cached?.revision, result?.revision)
+    }
+
     func testWatchedReadInvalidatedInFlightIsNeverPublished() async throws {
         let cache = WorkspaceSearchDecodedContentCache()
         let key = WorkspaceSearchContentCacheKey(rootID: UUID(), fileID: UUID(), standardizedRelativePath: "file")

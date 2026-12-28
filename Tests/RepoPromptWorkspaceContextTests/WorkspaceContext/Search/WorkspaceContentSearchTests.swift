@@ -142,7 +142,22 @@ final class WorkspaceContentSearchTests: XCTestCase {
     }
 
     #if DEBUG
-        func testCachedMetadataMissSkipsExtraProbeAndRejectsReplacementDuringRead() async throws {
+        func testUncontendedWatchedMissAndHitSkipTheSeparateMetadataProbe() async throws {
+            let (store, root, files) = try await fixture(["unchanged"])
+            let file = try XCTUnwrap(files.first)
+            let rootService = await store.fileSystemServiceForTesting(rootID: root.id)
+            let service = try XCTUnwrap(rootService)
+            let probes = await service.contentFingerprintRequestCountForTesting
+            let first = try await store.searchContentSnapshot(for: file, freshnessPolicy: .cachedMetadata)
+            let next = try await store.searchContentSnapshot(for: file, freshnessPolicy: .cachedMetadata)
+            XCTAssertEqual(first.content, "unchanged")
+            XCTAssertNotNil(first.contentRevision)
+            XCTAssertEqual(next.contentRevision, first.contentRevision)
+            let after = await service.contentFingerprintRequestCountForTesting
+            XCTAssertEqual(after, probes)
+        }
+
+        func testWatchedReplacementDuringReadRevalidatesOnceBeforeReusingTheResult() async throws {
             let (store, root, files) = try await fixture(["old\n"])
             let file = try XCTUnwrap(files.first)
             let rootService = await store.fileSystemServiceForTesting(rootID: root.id)
@@ -165,14 +180,52 @@ final class WorkspaceContentSearchTests: XCTestCase {
             XCTAssertNotNil(first.contentRevision)
             XCTAssertEqual(next.contentRevision, first.contentRevision)
             let cachedProbes = await service.contentFingerprintRequestCountForTesting
-            XCTAssertEqual(cachedProbes, probes)
+            XCTAssertEqual(cachedProbes, probes + 1)
 
             try "now\n".write(toFile: file.fullPath, atomically: true, encoding: .utf8)
             let validated = try await store.searchContentSnapshot(for: file, freshnessPolicy: .validateDiskMetadata)
             let validatedProbes = await service.contentFingerprintRequestCountForTesting
-            XCTAssertEqual(validatedProbes, probes + 1)
+            XCTAssertEqual(validatedProbes, cachedProbes + 1)
             XCTAssertEqual(validated.content, "now\n")
             XCTAssertNotEqual(validated.contentRevision, first.contentRevision)
+        }
+
+        func testWatchedReadRevalidatesWhenACompetingLoadPublishedAnOlderVersion() async throws {
+            let (store, root, files) = try await fixture(["old"])
+            let file = try XCTUnwrap(files.first)
+            let rootService = await store.fileSystemServiceForTesting(rootID: root.id)
+            let service = try XCTUnwrap(rootService)
+            let key = WorkspaceSearchContentCacheKey(
+                rootID: root.id, fileID: file.id, standardizedRelativePath: file.standardizedRelativePath
+            )
+            let cache = await store.searchDecodedContentCache
+            let previous = try await service.loadValidatedContent(ofRelativePath: file.relativePath, expectedFingerprint: nil)
+            let probes = await service.contentFingerprintRequestCountForTesting
+            try "new".write(toFile: file.fullPath, atomically: true, encoding: .utf8)
+            let epoch = await store.searchContentInvalidationEpochsByFileID[file.id] ?? 0
+            await service.setContentReadCacheCommitHandlerForTesting {
+                await service.setContentReadCacheCommitHandlerForTesting(nil)
+                // A strict read of the old file finishes after the watched read
+                // validated the new bytes, but before it can publish them.
+                do {
+                    let winner = try await cache.snapshot(for: key, fingerprint: previous.fingerprint, invalidationEpoch: epoch) {
+                        previous
+                    }
+                    XCTAssertEqual(winner?.content, "old")
+                } catch {
+                    XCTFail("Could not publish the competing read: \(error)")
+                }
+            }
+            addTeardownBlock { await service.setContentReadCacheCommitHandlerForTesting(nil) }
+
+            let result = try await store.searchContentSnapshot(for: file, freshnessPolicy: .cachedMetadata)
+            XCTAssertTrue(result.isFresh)
+            XCTAssertEqual(result.content, "new")
+            let next = await store.cachedSearchContentSnapshot(for: file)
+            XCTAssertEqual(next.content, "new")
+            XCTAssertEqual(next.contentRevision, result.contentRevision)
+            let after = await service.contentFingerprintRequestCountForTesting
+            XCTAssertEqual(after, probes + 1)
         }
 
         func testOnlyMatchingFilesRequestALineIndex() async throws {

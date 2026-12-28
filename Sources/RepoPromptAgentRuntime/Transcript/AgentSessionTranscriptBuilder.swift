@@ -108,6 +108,7 @@ package enum AgentSessionTranscriptBuilder {
         projectionProtection: AgentTranscriptProjectionProtection = .none,
         isCompressedHistoryRevealed: Bool = false,
         isColdLoad: Bool = false,
+        degradeCollapsedBlocksOnColdLoad: Bool = true,
         trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
         trustedEqualPrefixTurnCount: Int? = nil
     ) -> AgentBuiltTranscriptPresentation {
@@ -352,7 +353,7 @@ package enum AgentSessionTranscriptBuilder {
         }
         let fullProjection = degradeCollapsedTranscriptBlocksIfNeeded(
             baseProjection,
-            isColdLoad: isColdLoad
+            isColdLoad: isColdLoad && degradeCollapsedBlocksOnColdLoad
         )
         // The sanitizer already validated the equal prefix. With the same protection and no
         // archived turns at or after `reusedTurnCount`, no archived projection block can change.

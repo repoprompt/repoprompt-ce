@@ -69,6 +69,7 @@ struct PendingHistoryPrependAnchor {
     let previousSuffixCount: Int
     let previousTail: AgentTranscriptRenderBlock
     let revealsArchivedHistory: Bool
+    let expandsExistingRows: Bool
 }
 
 struct HistoryPrependAnchorState {
@@ -95,8 +96,6 @@ struct TranscriptPresentationViewState {
     var legacyIsNearBottom = false
     var transcriptScrollResetRevision = 0
     var showCompressedHistory = false
-    var transcriptBlockExpansion: [String: Bool] = [:]
-    var transcriptBlockDefaultExpansion: [String: Bool] = [:]
     var composerBottomInset: CGFloat = 0
     var transcriptBottomClearance: CGFloat = 0
 }

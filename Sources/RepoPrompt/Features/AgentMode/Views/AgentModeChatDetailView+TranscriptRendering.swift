@@ -108,7 +108,6 @@ extension AgentModeChatDetailView {
                     agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: isTranscriptWindowExpanded)
                 }
                 debugLog("onAppear", details: "visibleBlocks=\(visibleTranscriptBlocks.count) rows=\(renderedTranscriptRows.count)")
-                syncTranscriptBlockExpansion(for: visibleTranscriptBlocks)
                 publishGroupingSnapshot()
                 publishStressTelemetrySnapshot()
                 lastSeenUserMessageID = latestTranscriptUserMessageID
@@ -147,6 +146,9 @@ extension AgentModeChatDetailView {
                     to: newSnapshot,
                     proxy: proxy
                 )
+            }
+            .onChange(of: transcriptUI.disclosures.revision) { _, _ in
+                syncScrollOverlayButtons()
             }
     }
 
@@ -288,12 +290,6 @@ extension AgentModeChatDetailView {
                 }
                 pendingCompressionRestoreStrategy = nil
                 scrollEngine.historyPrepend.reset()
-                if !transcriptBlockExpansion.isEmpty {
-                    transcriptBlockExpansion.removeAll()
-                }
-                if !transcriptBlockDefaultExpansion.isEmpty {
-                    transcriptBlockDefaultExpansion.removeAll()
-                }
                 hasUserInteractedWithScroll = false
                 isUserInteractingWithScroll = false
                 repinGraceState = nil
@@ -400,7 +396,6 @@ extension AgentModeChatDetailView {
             isTranscriptWindowExpanded = newSnapshot.isTranscriptWindowExpanded
         }
 
-        syncTranscriptBlockExpansion(for: newSnapshot.visibleBlocks)
         #if DEBUG
             if visibleBlocksChanged {
                 stressHarness?.readingProbe?.retainFrames(for: Set(newSnapshot.visibleBlocks.map(\.id)))
@@ -1046,7 +1041,6 @@ extension AgentModeChatDetailView {
         let activeContextBuilderResultID: UUID?
         let mostRecentEditID: UUID?
 
-        let recentAssistantItemIDs: Set<UUID>
         let interactionBlockerVisible: Bool
     }
 
@@ -1060,7 +1054,6 @@ extension AgentModeChatDetailView {
             activeContextBuilderResultID: renderMetadata.activeContextBuilderResultItemID,
             mostRecentEditID: renderMetadata.mostRecentEditItemID,
 
-            recentAssistantItemIDs: renderMetadata.recentAssistantItemIDs,
             interactionBlockerVisible: isInteractionBlockerVisible
         )
         TranscriptRowStack(rows: transcriptSnapshot.renderEntries?.entries ?? [], spacing: 12) { entry in
@@ -1122,7 +1115,7 @@ extension AgentModeChatDetailView {
             #endif
         }
         .id(currentTabID)
-        .environment(\.agentTranscriptBulkToolDisclosureRevision, transcriptUI.bulkToolDisclosureRevision)
+        .environment(\.agentTranscriptBulkToolDisclosureRevision, transcriptUI.disclosures.revision)
         .messageTimestampEnvironment()
     }
 
@@ -1134,9 +1127,7 @@ extension AgentModeChatDetailView {
             expandableTranscriptBlock(block) { isExpanded in
                 clusterSummaryLabel(for: block, isExpanded: isExpanded)
             } expandedContent: {
-                // Ordinary activity groups flow with the transcript. Bound unusually large
-                // groups so expanding one cannot dominate the outer list's layout.
-                expandedTranscriptSurface(scrollHeight: block.rows.count > 20 ? 360 : nil) {
+                expandedTranscriptSurface {
                     transcriptBlockContent(block: block, renderContext: renderContext)
                 }
             }
@@ -1152,7 +1143,7 @@ extension AgentModeChatDetailView {
                 groupedHistorySummaryLabel(for: block, showingMessages: showInline || isExpanded)
             } expandedContent: {
                 if block.groupedHistory != nil {
-                    expandedTranscriptSurface(scrollHeight: entry.groupedRowCount > 5 ? 260 : nil) {
+                    expandedTranscriptSurface {
                         expandedGroupedContent(entries: entry.groupedChildren, renderContext: renderContext)
                     }
                 }
@@ -1214,7 +1205,7 @@ extension AgentModeChatDetailView {
     ) -> some View {
         let showCancel = showRunScopedToolCancel(for: item, in: block, runInteraction: runInteraction)
         let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
-        let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
+        let ownerWorkspaceID = transcript.paneTarget.scope?.owner.workspaceID ?? oracleViewModel.workspaceManager.activeWorkspaceID
         let isToolRow = item.kind == .toolCall || item.kind == .toolResult
         let handoffDefaults = isToolRow ? nil : AgentRowHandoffDefaults(from: runInteraction)
         return AgentTranscriptRow(
@@ -1232,7 +1223,6 @@ extension AgentModeChatDetailView {
                 runtimeFooter: transcript.runtimeFooterByItemID[item.id],
                 autoExpandEnabled: autoExpandEnabled,
                 liveBashExecution: transcript.activeBashLiveExecutionByItemID[item.id],
-                isRecentAssistant: renderContext.recentAssistantItemIDs.contains(item.id),
                 approvalVisible: renderContext.interactionBlockerVisible
             ),
             agentModeVM: agentModeVM,
@@ -1280,14 +1270,13 @@ extension AgentModeChatDetailView {
                 } else {
                     Button {
                         let nextExpanded = !persistedExpansion
-                        transcriptBlockExpansion[block.id] = nextExpanded
-                        transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
-                        transcriptUI.setBlockDisclosureChoice(
+                        transcriptUI.disclosures.setBlockDisclosureChoice(
                             nextExpanded,
-                            workspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
-                            tabID: currentTabID,
+                            workspaceID: transcriptDisclosureWorkspaceID,
+                            tabID: transcriptDisclosureTabID,
                             blockID: block.id
                         )
+                        syncScrollOverlayButtons()
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -1306,26 +1295,18 @@ extension AgentModeChatDetailView {
         }
     }
 
-    func expandedTranscriptSurface(scrollHeight: CGFloat?, @ViewBuilder content: () -> some View) -> some View {
-        Group {
-            if let scrollHeight {
-                ScrollView {
-                    content().frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: scrollHeight)
-            } else {
-                content().frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.secondary.opacity(0.04))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.secondary.opacity(0.08), lineWidth: 0.5)
-        )
+    func expandedTranscriptSurface(@ViewBuilder content: () -> some View) -> some View {
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.secondary.opacity(0.04))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.secondary.opacity(0.08), lineWidth: 0.5)
+            )
     }
 
     func transcriptBlockRow(@ViewBuilder content: () -> some View) -> some View {
@@ -1609,14 +1590,6 @@ extension AgentModeChatDetailView {
 
     func summaryTitle(for summary: AgentTranscriptClusterSummary?, fallbackCount: Int) -> String {
         AgentTranscriptSummaryTextFormatter.summaryTitle(for: summary, fallbackCount: fallbackCount)
-    }
-
-    func syncTranscriptBlockExpansion(for blocks: [AgentTranscriptRenderBlock]) {
-        AgentTranscriptHistoryNavigationPolicy.syncBlockExpansion(
-            blocks: blocks,
-            expansion: &transcriptBlockExpansion,
-            defaults: &transcriptBlockDefaultExpansion
-        )
     }
 }
 

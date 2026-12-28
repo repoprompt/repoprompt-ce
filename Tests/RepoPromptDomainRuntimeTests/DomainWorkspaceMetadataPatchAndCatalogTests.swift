@@ -76,6 +76,79 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
     }
 
     #if DEBUG
+        func testFirstSendPatchesOnlyTheDraftAndReusesUnchangedContextDigests() throws {
+            DomainContextCacheDiagnosticsForTesting.reset()
+            defer { DomainContextCacheDiagnosticsForTesting.reset() }
+            let workspaceID = UUID()
+            let tabID = UUID()
+            let sessionID = UUID()
+            let siblingID = UUID()
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+            let draft: [String: Any] = [
+                "id": tabID.uuidString, "name": "T3", "isForegroundAgentDraft": true,
+                "promptText": "keep", "isPinned": true, "future": ["color": "green"]
+            ]
+            let sibling: [String: Any] = [
+                "id": siblingID.uuidString, "name": "Other", "promptText": "another edit",
+                "opaque": ["items": [1, 2, 3], "fraction": 1.25, "flag": true] as [String: Any]
+            ]
+            let archived = ["tab": ["id": UUID().uuidString, "opaque": "archive"]]
+            for alreadySaved in [false, true] {
+                var raw: [String: Any] = [
+                    "id": workspaceID.uuidString, "composeTabs": alreadySaved ? [sibling, draft] : [sibling],
+                    "stashedTabs": [archived], "future": "metadata", "activeComposeTabID": siblingID.uuidString
+                ]
+                let original = try DomainWorkspaceDocument.decode(
+                    documentBytes: JSONSerialization.data(withJSONObject: raw), fileURL: file
+                )
+                // Exercise both a warm table and a cold restore.
+                DomainContextCacheDiagnosticsForTesting.reset()
+                if alreadySaved { _ = original.contextDigests() }
+                let bound = try original.bindingAgentSession(
+                    sessionID, to: tabID, insertingDraft: alreadySaved ? nil : JSONSerialization.data(withJSONObject: draft),
+                    modified: Date(timeIntervalSinceReferenceDate: 1234)
+                )
+                var expected = draft
+                expected.removeValue(forKey: "isForegroundAgentDraft")
+                expected["activeAgentSessionID"] = sessionID.uuidString
+                expected["lastModified"] = 1234
+                raw["composeTabs"] = [sibling, expected]
+                let result = try XCTUnwrap(JSONSerialization.jsonObject(with: bound.documentBytes) as? NSDictionary)
+                XCTAssertEqual(result, raw as NSDictionary)
+                XCTAssertFalse(original.hasSameExecutionContent(as: bound))
+                let before = original.contextDigests()
+                let digests = bound.contextDigests()
+                XCTAssertEqual(digests[siblingID], before[siblingID])
+                XCTAssertNotEqual(digests[tabID], before[tabID])
+                XCTAssertEqual(DomainContextCacheDiagnosticsForTesting.stats().digestTableExtractions, 1)
+                DomainContextCacheDiagnosticsForTesting.reset()
+                XCTAssertEqual(bound.contextDigests(), digests, "Reopening must reproduce the incremental digest table")
+                XCTAssertThrowsError(try bound.bindingAgentSession(UUID(), to: tabID, insertingDraft: nil, modified: Date()))
+            }
+        }
+
+        func testFirstSendRejectsMissingMismatchedOrStashedCarriers() throws {
+            let workspaceID = UUID()
+            let tabID = UUID()
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+            let tab = ["id": tabID.uuidString]
+            var raw: [String: Any] = ["id": workspaceID.uuidString, "composeTabs": []]
+            func bind(_ draft: [String: String]?) throws -> DomainWorkspaceDocument {
+                let document = try DomainWorkspaceDocument.decode(
+                    documentBytes: JSONSerialization.data(withJSONObject: raw), fileURL: url
+                )
+                return try document.bindingAgentSession(
+                    UUID(), to: tabID, insertingDraft: draft.map { try JSONEncoder().encode($0) }, modified: Date()
+                )
+            }
+            XCTAssertThrowsError(try bind(nil))
+            XCTAssertThrowsError(try bind(["id": UUID().uuidString]))
+            raw["stashedTabs"] = [["tab": tab]]
+            XCTAssertThrowsError(try bind(tab))
+            raw["composeTabs"] = [tab]
+            XCTAssertThrowsError(try bind(nil))
+        }
+
         func testLazyContextPayloadExtractsSingleTabAndEvictsLosslessly() throws {
             let savedLimits = DomainContextCacheDiagnosticsForTesting.limits()
             DomainContextCacheDiagnosticsForTesting.reset()

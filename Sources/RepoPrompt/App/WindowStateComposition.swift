@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -101,6 +102,13 @@ struct WindowStateComposition {
 
 @MainActor
 enum WindowStateCompositionFactory {
+    private static let transcriptDisclosures: AgentTranscriptDisclosureStore? = {
+        guard !AppLaunchConfiguration.isUnitTestProcess, !AppLaunchConfiguration.current.suppressesWindowPersistence,
+              !AppLaunchConfiguration.current.suppressesAgentSessionPersistence else { return nil }
+        let url = AppProfileLocations.current.applicationSupportRoot.appendingPathComponent("transcript_disclosure_state.json")
+        return AgentTranscriptDisclosureStore(persistenceURL: url)
+    }()
+
     typealias AgentModeViewModelFactory = (Int, PromptViewModel, WorkspaceManagerViewModel, MCPServerViewModel) -> AgentModeViewModel
     typealias VisibleAgentInstaller = @MainActor (AgentSessionRuntimeHost, AgentHostWorkspaceResources.Lease) async throws -> Void
 
@@ -530,6 +538,7 @@ enum WindowStateCompositionFactory {
                 workspaceManager: workspaceManager,
                 mcpServer: mcpServer,
                 attachmentPersistenceIsSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
+                transcriptDisclosures: transcriptDisclosures,
                 oracleViewModel: oracleViewModel,
                 applyEditsApprovalStore: applyEditsApprovalStore,
                 modelRouterSettingsStore: settingsStore,

@@ -8,7 +8,7 @@ final class AgentModeUIFacades {
     let runtimeMetrics = AgentRuntimeMetricsUIStore()
     let contextDrawer = AgentContextDrawerUIStore()
     let sessionSidebar = AgentSessionSidebarUIStore()
-    let transcript = AgentTranscriptUIStore()
+    let transcript: AgentTranscriptUIStore
     let sharedSession = AgentWindowSessionStore()
     let peerSessionIndex = AgentPeerSessionIndexObserver()
     let runningSessionTranscript = AgentRunningSessionTranscriptStore()
@@ -26,7 +26,11 @@ final class AgentModeUIFacades {
         return store
     }
 
-    init(perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
+    init(
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+        disclosures: AgentTranscriptDisclosureStore? = nil
+    ) {
+        transcript = AgentTranscriptUIStore(disclosures: disclosures)
         composer.perfRecorder = perfRecorder
         statusPills.perfRecorder = perfRecorder
         runtimeMetrics.perfRecorder = perfRecorder

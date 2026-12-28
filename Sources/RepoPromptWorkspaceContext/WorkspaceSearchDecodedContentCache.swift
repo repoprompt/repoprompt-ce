@@ -126,8 +126,10 @@ actor WorkspaceSearchDecodedContentCache {
         if let cached = cachedSnapshot(for: key, invalidationEpoch: invalidationEpoch, matching: fingerprint) {
             return cached
         }
-        if let entry = entries[key], entry.invalidationEpoch > invalidationEpoch { return nil }
-        removeEntry(for: key)
+        if let entry = entries[key] {
+            guard entry.invalidationEpoch <= invalidationEpoch else { return nil }
+            evictEntry(for: key)
+        }
 
         let flightKey = FlightKey(
             cacheKey: key,
@@ -210,13 +212,24 @@ actor WorkspaceSearchDecodedContentCache {
             return
         }
         if var flight = flights[flightKey] {
-            flight.waiters[waiterID] = continuation
-            flights[flightKey] = flight
-            flightKeyByWaiterID[waiterID] = flightKey
-            #if DEBUG
-                joinCount += 1
-            #endif
-            return
+            if flight.publishable {
+                flight.waiters[waiterID] = continuation
+                flights[flightKey] = flight
+                flightKeyByWaiterID[waiterID] = flightKey
+                #if DEBUG
+                    joinCount += 1
+                #endif
+                return
+            }
+
+            // A retry must not join a read that can no longer publish. The
+            // replacement gets a new ID so the old completion cannot claim it.
+            flights.removeValue(forKey: flightKey)
+            flight.task.cancel()
+            for (id, waiter) in flight.waiters {
+                flightKeyByWaiterID.removeValue(forKey: id)
+                waiter.resume(returning: nil)
+            }
         }
 
         let flightID = UUID()
@@ -334,6 +347,16 @@ actor WorkspaceSearchDecodedContentCache {
         estimatedCost = max(0, estimatedCost - removed.cost)
     }
 
+    private func evictEntry(for key: WorkspaceSearchContentCacheKey) {
+        guard let entry = entries[key] else { return }
+        removeEntry(for: key)
+        // The entry itself blocks older completions while it is resident.
+        // Keep that protection on outstanding reads after it leaves the cache.
+        markFlightsNonPublishable {
+            $0.cacheKey == key && $0.invalidationEpoch <= entry.invalidationEpoch
+        }
+    }
+
     private func trimToBudget() {
         guard entries.count > maxEntryCount || estimatedCost > maxEstimatedCost else { return }
         let targetEntryCount = max(0, maxEntryCount - max(1, maxEntryCount / 10))
@@ -349,12 +372,12 @@ actor WorkspaceSearchDecodedContentCache {
         let interval = max(1, eligible / max(1, evictionOrder.count / 10))
         for index in stride(from: 0, to: eligible, by: interval) {
             guard entries.count > targetEntryCount || estimatedCost > targetEstimatedCost else { return }
-            removeEntry(for: evictionOrder[index].key)
+            evictEntry(for: evictionOrder[index].key)
         }
         // Unusually large entries can require more than the normal trim.
         for candidate in evictionOrder {
             guard entries.count > targetEntryCount || estimatedCost > targetEstimatedCost else { break }
-            removeEntry(for: candidate.key)
+            evictEntry(for: candidate.key)
         }
     }
 

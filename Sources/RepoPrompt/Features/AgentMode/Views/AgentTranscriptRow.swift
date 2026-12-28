@@ -248,7 +248,6 @@ struct AgentTranscriptRowInputs: Equatable {
     let runtimeFooter: AgentMessageRuntimeFooter?
     let autoExpandEnabled: Bool
     let liveBashExecution: AgentModeViewModel.BashLiveExecutionState?
-    let isRecentAssistant: Bool
     let approvalVisible: Bool
 }
 
@@ -367,7 +366,6 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
             showRunScopedToolCancel: inputs.cancelRunID != nil,
             cancelActiveToolsAction: cancelAction,
             codexManagedLoginAction: codexManagedLoginAction,
-            recentAssistantItemIDs: inputs.isRecentAssistant ? [inputs.item.id] : [],
             runtimeFooter: inputs.runtimeFooter
         )
         #if DEBUG

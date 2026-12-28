@@ -169,6 +169,7 @@ struct DomainPersistenceBootstrap {
         let operations: [DomainRecordedOperation]
         let health: DomainAuthorityHealth
         let fileMetadata: DomainFileMetadata
+        let journalMetadata: DomainFileMetadata
     }
 
     struct UnavailableWorkspace: Equatable {
@@ -408,7 +409,10 @@ package struct DomainPersistenceCoordinator {
     private let configuration: DomainRuntimeConfiguration
     private let identity: DomainRuntimeIdentity
     private let runtimeRoot: URL
-    private let cancellation: DomainBlockingCancellation?
+    private var cancellation: DomainBlockingCancellation?
+    // Queue writers for the same workspace before starting the cross-process
+    // lock timeout. A save in another workspace can still make progress.
+    private let workspaceWrites = MCPDomainToolResourceAdmissionController(limit: 1)
 
     package init(
         configuration: DomainRuntimeConfiguration,
@@ -422,18 +426,6 @@ package struct DomainPersistenceCoordinator {
         cancellation = nil
     }
 
-    private init(
-        configuration: DomainRuntimeConfiguration,
-        identity: DomainRuntimeIdentity,
-        runtimeRoot: URL,
-        cancellation: DomainBlockingCancellation
-    ) {
-        self.configuration = configuration
-        self.identity = identity
-        self.runtimeRoot = runtimeRoot
-        self.cancellation = cancellation
-    }
-
     private var fileManager: FileManager {
         .default
     }
@@ -444,11 +436,6 @@ package struct DomainPersistenceCoordinator {
 
     private func validateReadOnlyNonReleasePath(_ url: URL) throws {
         try configuration.metadataPathPolicy?.validateReadOnlyNonReleasePath(url)
-    }
-
-    private func withValidatedLock<T>(at url: URL, cancellation: DomainBlockingCancellation?, _ body: () throws -> T) throws -> T {
-        try validateMetadata(url)
-        return try DomainPersistenceLock.withLock(at: url, cancellation: cancellation, body)
     }
 
     /// Runs the host recovery-backup guard for bytes a durable replacement is about to discard.
@@ -502,15 +489,69 @@ package struct DomainPersistenceCoordinator {
     }
 
     private func blockingWorker(_ cancellation: DomainBlockingCancellation) -> Self {
-        Self(configuration: configuration, identity: identity, runtimeRoot: runtimeRoot, cancellation: cancellation)
+        var worker = self
+        worker.cancellation = cancellation
+        return worker
     }
 
-    private func withLock<T>(at url: URL, _ body: () throws -> T) throws -> T {
-        try withValidatedLock(
-            at: url,
-            cancellation: cancellation,
-            body
-        )
+    struct OriginRevoked: Error {}
+
+    /// No validation or I/O has started. The caller must release the catalog
+    /// gate before waiting, then re-read the command's preconditions.
+    struct WorkspaceWriteBusy: Error {}
+
+    private func acquireWorkspaceWrite(
+        _ workspaceID: UUID, waitIfBusy: Bool
+    ) async throws -> MCPDomainToolResourceAdmissionController.Lease {
+        let resource = MCPDomainToolResourceAdmissionController.Resource.workspace(workspaceID)
+        do {
+            if waitIfBusy { return try await workspaceWrites.acquire(resource) }
+            guard let lease = try workspaceWrites.tryAcquire(resource) else { throw WorkspaceWriteBusy() }
+            return lease
+        } catch is CancellationError {
+            throw DomainPersistenceError.cancelled
+        }
+    }
+
+    func waitForPendingWrite(to workspaceID: UUID) async throws {
+        do {
+            try await workspaceWrites.waitForAvailability(.workspace(workspaceID))
+        } catch is CancellationError {
+            throw DomainPersistenceError.cancelled
+        }
+    }
+
+    private func runWorkspaceWrite<T: Sendable>(
+        for workspaceID: UUID,
+        waitIfBusy: Bool = true,
+        validatesOrigin: (@Sendable () async -> Bool)? = nil,
+        _ operation: @escaping @Sendable (Self) throws -> T
+    ) async throws -> T {
+        let lease = try await acquireWorkspaceWrite(workspaceID, waitIfBusy: waitIfBusy)
+        defer { lease.release() }
+        // A source can be withdrawn while queued. Check it after admission,
+        // before entering blocking I/O or holding either file lock.
+        if let validatesOrigin {
+            guard await validatesOrigin(), !Task.isCancelled else { throw OriginRevoked() }
+        }
+        // The foreground send waits for this write. Preserve its priority even
+        // when the machine is busy with lower-priority indexing and builds.
+        let priority = Task.currentPriority
+        let qos: DispatchQoS.QoSClass = priority >= .high ? .userInitiated : (priority >= .medium ? .default : .utility)
+        return try await DomainBlockingIO.run(qos: qos) { cancellation in
+            try operation(blockingWorker(cancellation))
+        }
+    }
+
+    #if DEBUG
+        func queuedWorkspaceWritesForTesting(_ workspaceID: UUID) -> Int {
+            workspaceWrites.waiterCount(for: .workspace(workspaceID))
+        }
+    #endif
+
+    private func withLock<T>(at url: URL, shared: Bool = false, _ body: () throws -> T) throws -> T {
+        try validateMetadata(url)
+        return try DomainPersistenceLock.withLock(at: url, shared: shared, cancellation: cancellation, body)
     }
 
     private var workspaceRoot: URL {
@@ -818,10 +859,11 @@ package struct DomainPersistenceCoordinator {
         operationID: UUID,
         contextRevisions: [UUID: DomainRevisionState],
         operation: DomainRecordedOperation,
+        validatesOrigin: (@Sendable () async -> Bool)? = nil,
         now: Date
     ) async throws -> DomainPersistenceSavedCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistCreatedBlocking(
+        try await runWorkspaceWrite(for: document.workspaceID, validatesOrigin: validatesOrigin) { worker in
+            try worker.persistCreatedBlocking(
                 document: document,
                 expectedCatalogRevision: expectedCatalogRevision,
                 operationID: operationID,
@@ -836,8 +878,8 @@ package struct DomainPersistenceCoordinator {
         document: DomainWorkspaceDocument,
         now: Date
     ) async throws -> UInt64 {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).withExistingWorkspaceLocks(document: document, now: now) { revision in
+        try await runWorkspaceWrite(for: document.workspaceID) { worker in
+            try worker.withExistingWorkspaceLocks(document: document, now: now) { revision in
                 revision
             }
         }
@@ -847,10 +889,11 @@ package struct DomainPersistenceCoordinator {
         document: DomainWorkspaceDocument,
         expectedRevision: UInt64,
         operation: DomainRecordedOperation,
+        waitIfBusy: Bool = true,
         now: Date
     ) async throws -> DomainPersistenceWorkingCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistUnchangedBlocking(
+        try await runWorkspaceWrite(for: document.workspaceID, waitIfBusy: waitIfBusy) { worker in
+            try worker.persistUnchangedBlocking(
                 document: document,
                 expectedRevision: expectedRevision,
                 operation: operation,
@@ -893,10 +936,12 @@ package struct DomainPersistenceCoordinator {
         operation: DomainRecordedOperation?,
         requiresMatchingConsolidationLifecycle: Bool = false,
         requiresMatchingSavedDigest: Bool = true,
+        validatesOrigin: (@Sendable () async -> Bool)? = nil,
+        waitIfBusy: Bool = true,
         now: Date
     ) async throws -> DomainPersistenceWorkingCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistWorkingBlocking(
+        try await runWorkspaceWrite(for: document.workspaceID, waitIfBusy: waitIfBusy, validatesOrigin: validatesOrigin) { worker in
+            try worker.persistWorkingBlocking(
                 document: document,
                 expectedRevision: expectedRevision,
                 newRevision: newRevision,
@@ -917,10 +962,11 @@ package struct DomainPersistenceCoordinator {
         operation: DomainRecordedOperation,
         contextRevisions: [UUID: DomainRevisionState],
         contextTombstones: [UUID: UInt64],
+        waitIfBusy: Bool = true,
         now: Date
     ) async throws -> DomainPersistenceSavedCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistSavedBlocking(
+        try await runWorkspaceWrite(for: document.workspaceID, waitIfBusy: waitIfBusy) { worker in
+            try worker.persistSavedBlocking(
                 document: document,
                 expectedWorkingRevision: expectedWorkingRevision,
                 metadataBaseDigest: metadataBaseDigest,
@@ -941,8 +987,8 @@ package struct DomainPersistenceCoordinator {
         operations: [DomainRecordedOperation],
         now: Date
     ) async throws -> DomainPersistenceSavedCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistExternalReloadBlocking(
+        try await runWorkspaceWrite(for: document.workspaceID) { worker in
+            try worker.persistExternalReloadBlocking(
                 document: document,
                 expectedRevision: expectedRevision,
                 newRevision: newRevision,
@@ -964,8 +1010,8 @@ package struct DomainPersistenceCoordinator {
         operations: [DomainRecordedOperation],
         now: Date
     ) async throws -> DomainPersistenceWorkingCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistConflictRebaseBlocking(
+        try await runWorkspaceWrite(for: document.workspaceID) { worker in
+            try worker.persistConflictRebaseBlocking(
                 document: document,
                 externalSavedDigest: externalSavedDigest,
                 expectedRevisions: expectedRevisions,
@@ -985,8 +1031,8 @@ package struct DomainPersistenceCoordinator {
         operation: DomainRecordedOperation,
         now: Date
     ) async throws -> DomainPersistenceDeleteCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistDeletedBlocking(
+        try await runWorkspaceWrite(for: document.workspaceID) { worker in
+            try worker.persistDeletedBlocking(
                 document: document,
                 expectedWorkspaceRevision: expectedWorkspaceRevision,
                 expectedCatalogRevision: expectedCatalogRevision,
@@ -1437,11 +1483,13 @@ package struct DomainPersistenceCoordinator {
         }
 
         if catalog != nil {
-            writeCatalogCacheBestEffort(
-                entries: loaded.compactMap(makeCatalogCacheEntry(from:)),
-                catalogRevision: catalog?.revision ?? 0,
-                now: Date()
-            )
+            withCatalogCacheLock {
+                writeCatalogCacheBestEffort(
+                    entries: loaded.compactMap(makeCatalogCacheEntry(from:)),
+                    catalogRevision: catalog?.revision ?? 0,
+                    now: Date()
+                )
+            }
         }
 
         return DomainPersistenceBootstrap(
@@ -1573,11 +1621,13 @@ package struct DomainPersistenceCoordinator {
 
         let catalogRevision = catalog?.revision ?? 0
         if cacheNeedsRewrite {
-            writeCatalogCacheBestEffort(
-                entries: nextCacheEntries,
-                catalogRevision: catalogRevision,
-                now: Date()
-            )
+            withCatalogCacheLock {
+                writeCatalogCacheBestEffort(
+                    entries: nextCacheEntries,
+                    catalogRevision: catalogRevision,
+                    now: Date()
+                )
+            }
         }
 
         summaryEntries.sort {
@@ -1620,14 +1670,12 @@ package struct DomainPersistenceCoordinator {
     private func makeCatalogCacheEntry(
         from workspace: DomainPersistenceBootstrap.Workspace
     ) -> RuntimeWorkspaceCatalogCache.Entry? {
-        guard workspace.health.acceptsMutations else { return nil }
-        let fileMeta = fileMetadata(at: workspace.document.fileURL)
-        guard fileMeta.exists else { return nil }
+        guard workspace.health.acceptsMutations, workspace.fileMetadata.exists else { return nil }
         return makeCatalogCacheEntry(
             document: workspace.document,
             revisions: workspace.revisions,
-            fileMetadata: fileMeta,
-            journalMetadata: fileMetadata(at: journalURL(workspace.document.workspaceID))
+            fileMetadata: workspace.fileMetadata,
+            journalMetadata: workspace.journalMetadata
         )
     }
 
@@ -1667,6 +1715,18 @@ package struct DomainPersistenceCoordinator {
         return Dictionary(cache.entries.map { ($0.workspaceID, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
+    /// A cache miss can be rebuilt. Never stall a durable write behind a cache
+    /// refresh, and serialize full rebuilds with single-workspace updates.
+    private func withCatalogCacheLock(_ update: () -> Void) {
+        let url = lockDirectory.appendingPathComponent("workspace-catalog-cache.lock")
+        do {
+            try validateMetadata(url)
+            try DomainPersistenceLock.withLock(at: url, waitIfBusy: false, cancellation: cancellation, update)
+        } catch {
+            // Advisory only. Readers validate both file identities before trusting an entry.
+        }
+    }
+
     private func writeCatalogCacheBestEffort(
         entries: [RuntimeWorkspaceCatalogCache.Entry],
         catalogRevision: UInt64,
@@ -1690,18 +1750,20 @@ package struct DomainPersistenceCoordinator {
     ) {
         let fileMeta = fileMetadata(at: document.fileURL)
         guard fileMeta.exists else { return }
-        var entries = loadCatalogCacheEntriesBestEffort()
-        entries[document.workspaceID] = makeCatalogCacheEntry(
-            document: document,
-            revisions: revisions,
-            fileMetadata: fileMeta,
-            journalMetadata: fileMetadata(at: journalURL(document.workspaceID))
-        )
-        writeCatalogCacheBestEffort(
-            entries: Array(entries.values),
-            catalogRevision: catalogRevision,
-            now: now
-        )
+        withCatalogCacheLock {
+            var entries = loadCatalogCacheEntriesBestEffort()
+            entries[document.workspaceID] = makeCatalogCacheEntry(
+                document: document,
+                revisions: revisions,
+                fileMetadata: fileMeta,
+                journalMetadata: fileMetadata(at: journalURL(document.workspaceID))
+            )
+            writeCatalogCacheBestEffort(
+                entries: Array(entries.values),
+                catalogRevision: catalogRevision,
+                now: now
+            )
+        }
     }
 
     private func removeCatalogCacheEntryBestEffort(
@@ -1709,13 +1771,15 @@ package struct DomainPersistenceCoordinator {
         catalogRevision: UInt64,
         now: Date
     ) {
-        var entries = loadCatalogCacheEntriesBestEffort()
-        guard entries.removeValue(forKey: workspaceID) != nil else { return }
-        writeCatalogCacheBestEffort(
-            entries: Array(entries.values),
-            catalogRevision: catalogRevision,
-            now: now
-        )
+        withCatalogCacheLock {
+            var entries = loadCatalogCacheEntriesBestEffort()
+            guard entries.removeValue(forKey: workspaceID) != nil else { return }
+            writeCatalogCacheBestEffort(
+                entries: Array(entries.values),
+                catalogRevision: catalogRevision,
+                now: now
+            )
+        }
     }
 
     private func legacyCatalogEntries() throws -> [RuntimeWorkspaceCatalog.Entry] {
@@ -1737,7 +1801,10 @@ package struct DomainPersistenceCoordinator {
         fileURL: URL
     ) -> (workspace: DomainPersistenceBootstrap.Workspace, degradedReason: String?)? {
         do { try validateMetadata(fileURL) } catch { return nil }
+        // Associate a read with the files it observed, never with replacements written
+        // between this read and a later catalog cache rebuild.
         let observedMetadata = fileMetadata(at: fileURL)
+        let observedJournalMetadata = fileMetadata(at: journalURL(workspaceID))
         let savedBytes = try? Data(contentsOf: fileURL)
         let savedBytesDigest = savedBytes.map(DomainContentDigest.sha256)
         let savedDocument = savedBytes.flatMap {
@@ -1776,7 +1843,8 @@ package struct DomainPersistenceCoordinator {
                 contextTombstones: journal?.contextTombstones ?? [:],
                 operations: journal?.committedOperations ?? [],
                 health: .degradedReadOnly(reason: reason),
-                fileMetadata: observedMetadata
+                fileMetadata: observedMetadata,
+                journalMetadata: observedJournalMetadata
             ), reason)
         }
 
@@ -1799,7 +1867,8 @@ package struct DomainPersistenceCoordinator {
                     contextTombstones: recovered.journal.contextTombstones,
                     operations: recovered.journal.operations,
                     health: .writable,
-                    fileMetadata: trustedMetadata(matching: recovered.journal.savedDigest)
+                    fileMetadata: trustedMetadata(matching: recovered.journal.savedDigest),
+                    journalMetadata: observedJournalMetadata
                 ), nil)
             }
             if let workingBytes = journal.workingDocument {
@@ -1821,7 +1890,8 @@ package struct DomainPersistenceCoordinator {
                     contextTombstones: journal.contextTombstones,
                     operations: journal.committedOperations,
                     health: .writable,
-                    fileMetadata: trustedMetadata(matching: journal.savedDigest)
+                    fileMetadata: trustedMetadata(matching: journal.savedDigest),
+                    journalMetadata: observedJournalMetadata
                 ), nil)
             }
             guard let savedDocument else { return nil }
@@ -1833,7 +1903,8 @@ package struct DomainPersistenceCoordinator {
                 contextTombstones: journal.contextTombstones,
                 operations: journal.committedOperations,
                 health: .writable,
-                fileMetadata: trustedMetadata(matching: journal.savedDigest)
+                fileMetadata: trustedMetadata(matching: journal.savedDigest),
+                journalMetadata: observedJournalMetadata
             ), nil)
         case .success(nil):
             guard let savedDocument else { return nil }
@@ -1848,7 +1919,8 @@ package struct DomainPersistenceCoordinator {
                 contextTombstones: [:],
                 operations: [],
                 health: .writable,
-                fileMetadata: observedMetadata
+                fileMetadata: observedMetadata,
+                journalMetadata: observedJournalMetadata
             ), nil)
         case .failure:
             return degradedSavedWorkspace(reason: "working_journal_decode_failed")
@@ -2836,29 +2908,36 @@ package struct DomainPersistenceCoordinator {
         now: Date,
         _ body: (UInt64) throws -> T
     ) throws -> T {
-        try withLock(at: lockDirectory.appendingPathComponent("workspace-catalog.lock")) {
-            let catalog = try loadCurrentCatalog(now: now)
-            let isDeleted = (catalog.deletions ?? []).contains {
-                $0.workspaceID == document.workspaceID
-            }
-            guard !isDeleted else {
+        let catalogLock = lockDirectory.appendingPathComponent("workspace-catalog.lock")
+        func isRegistered(in catalog: RuntimeWorkspaceCatalog) throws -> Bool {
+            let entry = catalog.entries.first { $0.workspaceID == document.workspaceID }
+            guard !(catalog.deletions ?? []).contains(where: { $0.workspaceID == document.workspaceID }),
+                  entry == nil || entry?.fileURL.standardizedFileURL == document.fileURL.standardizedFileURL
+            else {
                 throw DomainPersistenceError.stateConflict(
                     expected: catalog.revision,
                     actual: catalog.revision &+ 1
                 )
             }
+            return entry != nil
+        }
+
+        // Existing workspaces only read the catalog. Keep its shared lock through
+        // the commit so create/delete cannot change identity under a writer.
+        let registered: T? = try withLock(at: catalogLock, shared: true) {
+            let catalog = try loadCurrentCatalog(now: now)
+            guard try isRegistered(in: catalog) else { return nil }
+            return try withLock(at: lockURL(document.workspaceID)) { try body(catalog.revision) }
+        }
+        if let registered { return registered }
+
+        // Recovery can add a registration. Drop the shared lock before taking
+        // the exclusive lock and revalidate against any intervening mutation.
+        return try withLock(at: catalogLock) {
+            let catalog = try loadCurrentCatalog(now: now)
+            let alreadyRepaired = try isRegistered(in: catalog)
             return try withLock(at: lockURL(document.workspaceID)) {
-                if let entry = catalog.entries.first(where: {
-                    $0.workspaceID == document.workspaceID
-                }) {
-                    guard entry.fileURL.standardizedFileURL == document.fileURL.standardizedFileURL else {
-                        throw DomainPersistenceError.stateConflict(
-                            expected: catalog.revision,
-                            actual: catalog.revision &+ 1
-                        )
-                    }
-                    return try body(catalog.revision)
-                }
+                if alreadyRepaired { return try body(catalog.revision) }
 
                 // A process may die after the create intent/document commit but before catalog
                 // publication. Only that runtime-owned create marker may complete identity here;
@@ -3006,6 +3085,8 @@ package enum DomainPersistenceLock {
 
     static func withLock<T>(
         at url: URL,
+        shared: Bool = false,
+        waitIfBusy: Bool = true,
         cancellation: DomainBlockingCancellation?,
         _ body: () throws -> T
     ) throws -> T {
@@ -3019,12 +3100,13 @@ package enum DomainPersistenceLock {
         }
         defer { close(descriptor) }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ waitTimeoutNanoseconds
-        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+        let mode = shared ? LOCK_SH : LOCK_EX
+        while flock(descriptor, mode | LOCK_NB) != 0 {
             guard errno == EWOULDBLOCK || errno == EAGAIN else {
                 throw DomainPersistenceError.writeFailed("lock_acquire_failed_\(errno)")
             }
             try cancellation?.check()
-            guard DispatchTime.now().uptimeNanoseconds < deadline else {
+            guard waitIfBusy, DispatchTime.now().uptimeNanoseconds < deadline else {
                 throw DomainPersistenceError.lockTimedOut
             }
             usleep(retryDelayMicroseconds)
