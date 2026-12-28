@@ -282,7 +282,7 @@ enum AgentFileMentionText {
         appendNonEmpty(relativePath, to: &candidates)
         guard !candidates.isEmpty else { return text }
 
-        let paths = candidates.map { AgentSessionProviderInputRuntime.escapePathForAtCommand($0) }
+        let paths = candidates.map { AgentUserTurnPreparationPolicy.escapePathForAtCommand($0) }
         let reduced = paths.reduce(text) { removingTaggedPath($1, from: $0) }
         // A restored draft may also have a legacy file token. If both spellings
         // occur, protect the plain one only when it names a current model.

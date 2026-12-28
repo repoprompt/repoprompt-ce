@@ -227,16 +227,14 @@ package enum AgentUserTurnPreparationPolicy {
         repromptedText: String?,
         activeWorkflowDisplayName: String?,
         attachmentCount: Int,
-        taggedFileCount: Int,
-        firstSlashArgumentsRange: NSRange?
+        taggedFileCount: Int
     ) -> String {
         if !trimmedText.isEmpty {
             // When a slash-skill is active, strip the `/skillname` prefix from the bubble
             // so the user sees only their arguments (the skill pill shows the command name).
             if repromptedText == nil,
-               let displayName = activeWorkflowDisplayName,
-               displayName.hasPrefix("/"),
-               let argsRange = firstSlashArgumentsRange
+               activeWorkflowDisplayName?.hasPrefix("/") == true,
+               let argsRange = extractSlashSkillTokens(from: trimmedText).first?.argumentsRange
             {
                 let argsText = (trimmedText as NSString)
                     .substring(with: argsRange)
@@ -252,22 +250,19 @@ package enum AgentUserTurnPreparationPolicy {
     }
 
     package static func validateNativeSlashPreconditions(
-        commandRawValue: String,
-        isUserTurnWrapper: Bool,
-        isCompact: Bool,
-        isComputerUse: Bool,
+        command: CodexNativeSlashCommand,
         argumentsText: String,
         hasAttachmentsOrTaggedFiles: Bool,
         hasActiveWorkflow: Bool
     ) -> String? {
-        if hasActiveWorkflow, isUserTurnWrapper {
-            return "/\(commandRawValue) is a Codex native workflow that starts its own provider turn. Clear the selected prompt workflow before using it."
+        if hasActiveWorkflow, command.behavior == .userTurnWrapper {
+            return "/\(command.rawValue) is a Codex native workflow that starts its own provider turn. Clear the selected prompt workflow before using it."
         }
         if hasAttachmentsOrTaggedFiles {
-            let suffix = isComputerUse ? " yet" : ""
-            return "The /\(commandRawValue) command cannot be used with attachments or tagged files\(suffix)."
+            let suffix = command == .computerUse ? " yet" : ""
+            return "The /\(command.rawValue) command cannot be used with attachments or tagged files\(suffix)."
         }
-        if isCompact, !argumentsText.isEmpty {
+        if command == .compact, !argumentsText.isEmpty {
             return "/compact does not take arguments."
         }
         return nil

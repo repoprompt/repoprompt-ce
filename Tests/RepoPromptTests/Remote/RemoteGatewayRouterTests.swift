@@ -2035,7 +2035,7 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         guard case let .localFile(path) = attachment.source else {
             return XCTFail("Expected the uploaded file in managed attachment storage.")
         }
-        let escapedPath = AgentSessionProviderInputRuntime.escapePathForAtCommand(path)
+        let escapedPath = AgentUserTurnPreparationPolicy.escapePathForAtCommand(path)
         let input = try XCTUnwrap(inputAtDispatch)
         XCTAssertTrue(input.contains("@\(escapedPath)"))
         XCTAssertTrue(input.contains("<interview_first>"))
@@ -2503,7 +2503,7 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertEqual(attachment.kind, .pdf)
         let store = AgentSessionAttachmentStore(rootURL: root)
         let retained = try XCTUnwrap(store.locateRetainedFile(attachmentID: attachment.id, sessionID: sessionID))
-        let initialMessage = AgentSessionProviderInputRuntime.renderProviderMessage(
+        let initialMessage = AgentUserTurnPreparationPolicy.renderProviderMessage(
             text: "Read the PDF", attachments: attachments, agent: .codexExec
         )
         XCTAssertTrue(initialMessage.contains(retained.path))

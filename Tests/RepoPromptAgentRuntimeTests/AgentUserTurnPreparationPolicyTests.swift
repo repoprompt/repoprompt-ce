@@ -5,15 +5,16 @@ import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentUserTurnPreparationPolicyTests: XCTestCase {
-    func testExtractSlashSkillTokensRequiresLeadingSlashAndSupportsSkillPrefix() {
-        let plain = AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: "  /review check auth")
-        XCTAssertEqual(plain.count, 1)
-        XCTAssertEqual(plain[0].name, "review")
-        XCTAssertEqual(("  /review check auth" as NSString).substring(with: plain[0].argumentsRange), " check auth")
+    func testExtractSlashSkillTokensRequiresLeadingSlashAndSupportsSkillPrefix() throws {
+        let text = "  /review check auth"
+        let plain = AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text)
+        XCTAssertEqual(plain.map(\.name), ["review"])
+        let token = try XCTUnwrap(plain.first)
+        let arguments = try XCTUnwrap(Range(token.argumentsRange, in: text))
+        XCTAssertEqual(String(text[arguments]), " check auth")
 
         let prefixed = AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: "/skill:compact now")
-        XCTAssertEqual(prefixed.count, 1)
-        XCTAssertEqual(prefixed[0].name, "skill:compact")
+        XCTAssertEqual(prefixed.map(\.name), ["skill:compact"])
 
         XCTAssertTrue(AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: "look at /Sources/App.swift").isEmpty)
         XCTAssertTrue(AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: "/bad:prefix").isEmpty)
@@ -29,16 +30,19 @@ final class AgentUserTurnPreparationPolicyTests: XCTestCase {
     }
 
     func testBubbleTextStripsActiveSlashPrefixAndFallsBackForAttachments() {
-        let tokens = AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: "/review inspect PR")
         let stripped = AgentUserTurnPreparationPolicy.bubbleText(
             trimmedText: "/review inspect PR",
             repromptedText: nil,
             activeWorkflowDisplayName: "/review",
             attachmentCount: 0,
-            taggedFileCount: 0,
-            firstSlashArgumentsRange: tokens.first?.argumentsRange
+            taggedFileCount: 0
         )
         XCTAssertEqual(stripped, "inspect PR")
+        for (text, expected) in [("/review", "/review"), ("/review  🧪 日本語", "🧪 日本語"), ("check /path", "check /path")] {
+            XCTAssertEqual(AgentUserTurnPreparationPolicy.bubbleText(
+                trimmedText: text, repromptedText: nil, activeWorkflowDisplayName: "/review", attachmentCount: 0, taggedFileCount: 0
+            ), expected)
+        }
 
         // Reprompted text is never stripped.
         let reprompted = AgentUserTurnPreparationPolicy.bubbleText(
@@ -46,8 +50,7 @@ final class AgentUserTurnPreparationPolicyTests: XCTestCase {
             repromptedText: "/review rewritten",
             activeWorkflowDisplayName: "/review",
             attachmentCount: 0,
-            taggedFileCount: 0,
-            firstSlashArgumentsRange: tokens.first?.argumentsRange
+            taggedFileCount: 0
         )
         XCTAssertEqual(reprompted, "/review rewritten")
 
@@ -57,8 +60,7 @@ final class AgentUserTurnPreparationPolicyTests: XCTestCase {
                 repromptedText: nil,
                 activeWorkflowDisplayName: nil,
                 attachmentCount: 2,
-                taggedFileCount: 0,
-                firstSlashArgumentsRange: nil
+                taggedFileCount: 0
             ),
             "Sent 2 attachments"
         )
@@ -68,8 +70,7 @@ final class AgentUserTurnPreparationPolicyTests: XCTestCase {
                 repromptedText: nil,
                 activeWorkflowDisplayName: nil,
                 attachmentCount: 0,
-                taggedFileCount: 1,
-                firstSlashArgumentsRange: nil
+                taggedFileCount: 1
             ),
             "Included 1 file"
         )
@@ -77,42 +78,34 @@ final class AgentUserTurnPreparationPolicyTests: XCTestCase {
 
     func testValidateNativeSlashPreconditionsAndSlashSkillUsage() {
         XCTAssertNotNil(AgentUserTurnPreparationPolicy.validateNativeSlashPreconditions(
-            commandRawValue: "computer-use",
-            isUserTurnWrapper: true,
-            isCompact: false,
-            isComputerUse: true,
+            command: .computerUse,
             argumentsText: "",
             hasAttachmentsOrTaggedFiles: false,
             hasActiveWorkflow: true
         ))
         XCTAssertTrue(
             AgentUserTurnPreparationPolicy.validateNativeSlashPreconditions(
-                commandRawValue: "computer-use",
-                isUserTurnWrapper: true,
-                isCompact: false,
-                isComputerUse: true,
+                command: .computerUse,
                 argumentsText: "",
                 hasAttachmentsOrTaggedFiles: true,
                 hasActiveWorkflow: false
             )?.hasSuffix("yet.") == true
         )
         XCTAssertNotNil(AgentUserTurnPreparationPolicy.validateNativeSlashPreconditions(
-            commandRawValue: "compact",
-            isUserTurnWrapper: false,
-            isCompact: true,
-            isComputerUse: false,
+            command: .compact,
             argumentsText: "extra",
             hasAttachmentsOrTaggedFiles: false,
             hasActiveWorkflow: false
         ))
         XCTAssertNil(AgentUserTurnPreparationPolicy.validateNativeSlashPreconditions(
-            commandRawValue: "compact",
-            isUserTurnWrapper: false,
-            isCompact: true,
-            isComputerUse: false,
+            command: .compact,
             argumentsText: "",
             hasAttachmentsOrTaggedFiles: false,
             hasActiveWorkflow: false
+        ))
+
+        XCTAssertNil(AgentUserTurnPreparationPolicy.validateNativeSlashPreconditions(
+            command: .goal, argumentsText: "ship", hasAttachmentsOrTaggedFiles: false, hasActiveWorkflow: true
         ))
 
         XCTAssertNil(AgentUserTurnPreparationPolicy.validateSlashSkillUsage(invocationCount: 0, hasActiveWorkflow: true))

@@ -55,7 +55,7 @@ final class AgentSessionProviderInputRuntime {
         let withTaggedFiles = tagged.warningText
         guard isCurrent() else { return withTaggedFiles }
         onTaggedFileFailures(tagged.failures)
-        let rendered = Self.renderProviderMessage(text: withTaggedFiles, attachments: attachments, agent: agent)
+        let rendered = AgentUserTurnPreparationPolicy.renderProviderMessage(text: withTaggedFiles, attachments: attachments, agent: agent)
         if let session, !ignoresPendingHandoff {
             return handoff.prependPendingHandoffIfNeeded(rendered, session: session)
         }
@@ -70,7 +70,7 @@ final class AgentSessionProviderInputRuntime {
     }
 
     private static func localSlashSkillTokens(in text: String, agentKind: AgentProviderKind) -> [AgentSlashSkillToken] {
-        extractSlashSkillTokens(from: text).filter { token in
+        AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text).filter { token in
             // Claude's native /compact remains distinct from an explicit /skill:compact.
             agentKind != .claudeCode || token.name.lowercased() != AgentProviderControlCommand.Kind.compact.rawValue
         }
@@ -98,15 +98,11 @@ final class AgentSessionProviderInputRuntime {
         in text: String, provider: AgentProviderKind
     ) -> (command: CodexNativeSlashCommand, token: AgentSlashSkillToken)? {
         guard provider == .codexExec,
-              let token = extractSlashSkillTokens(from: text).first,
+              let token = AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text).first,
               !token.name.lowercased().hasPrefix("skill:"),
               let command = CodexNativeSlashCommand(rawValue: token.name.lowercased())
         else { return nil }
         return (command, token)
-    }
-
-    static func extractSlashSkillTokens(from text: String) -> [AgentSlashSkillToken] {
-        AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text)
     }
 
     static func renderOrdinaryUserTurn(
@@ -144,28 +140,6 @@ final class AgentSessionProviderInputRuntime {
 
         let wrapped = workflow?.wrapUserText(effectiveUserText, housekeeping: housekeeping()) ?? effectiveUserText
         return mentions?.appendingMetadata(to: wrapped) ?? wrapped
-    }
-
-    static func renderProviderMessage(
-        text: String,
-        attachments: [AgentFileAttachment],
-        agent: AgentProviderKind
-    ) -> String {
-        AgentUserTurnPreparationPolicy.renderProviderMessage(text: text, attachments: attachments, agent: agent)
-    }
-
-    static let attachmentPathNoteHeader = AgentUserTurnPreparationPolicy.attachmentPathNoteHeader
-
-    nonisolated static func escapePathForAtCommand(_ path: String) -> String {
-        AgentUserTurnPreparationPolicy.escapePathForAtCommand(path)
-    }
-
-    static func extractTaggedPaths(from text: String) -> [String] {
-        AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text)
-    }
-
-    static func unescapeTaggedPath(_ value: String) -> String {
-        StoredSelectionPathPromotion.unescapeTaggedPath(value)
     }
 
     static func taggedFileContentsXMLForTaggedPaths(
@@ -364,7 +338,7 @@ final class AgentSessionProviderInputRuntime {
 
     func buildConversationHistory(for session: AgentTabSession) -> String {
         AgentTranscriptIO.buildConversationHistory(from: session.transcript, perfRecorder: perfRecorder) { request in
-            Self.renderProviderMessage(
+            AgentUserTurnPreparationPolicy.renderProviderMessage(
                 text: request.text,
                 attachments: request.attachments,
                 agent: session.selectedAgent
@@ -410,7 +384,7 @@ extension AgentSessionProviderInputRuntime {
     ) -> String {
         var input = released
         if input.tabNamingCue != nil,
-           extractSlashSkillTokens(from: text).first?.name.lowercased() == AgentProviderControlCommand.Kind.compact.rawValue
+           AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text).first?.name.lowercased() == AgentProviderControlCommand.Kind.compact.rawValue
         {
             input.tabNamingCue = nil
         }

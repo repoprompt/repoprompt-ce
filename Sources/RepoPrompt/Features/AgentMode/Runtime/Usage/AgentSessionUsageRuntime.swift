@@ -178,7 +178,7 @@ final class AgentSessionUsageRuntime {
     func enqueueUserTurnEstimate(message: String, attachments: [AgentFileAttachment], for session: AgentTabSession) {
         let provider = session.selectedAgent
         nonCodexContextUsageEstimator(for: provider)?.enqueueUserTurnEstimate(
-            messageForProvider: AgentSessionProviderInputRuntime.renderProviderMessage(text: message, attachments: attachments, agent: provider),
+            messageForProvider: AgentUserTurnPreparationPolicy.renderProviderMessage(text: message, attachments: attachments, agent: provider),
             session: session
         )
     }

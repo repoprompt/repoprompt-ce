@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
@@ -467,7 +468,7 @@ struct AgentModelMentions {
         if !explicitFiles.isEmpty, draft.contains("\\:") {
             let escaped = Set(draft.split(whereSeparator: \.isWhitespace))
             explicitFiles = explicitFiles.filter { name in
-                let file = "@" + AgentSessionProviderInputRuntime.escapePathForAtCommand(name)
+                let file = "@" + AgentUserTurnPreparationPolicy.escapePathForAtCommand(name)
                 return !escaped.contains(file[...])
             }
         }

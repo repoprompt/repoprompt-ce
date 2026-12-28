@@ -3275,7 +3275,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             XCTAssertFalse(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
             return
         }
-        let expectedText = AgentSessionProviderInputRuntime.renderProviderMessage(text: secondPrompt, attachments: files, agent: .codexExec)
+        let expectedText = AgentUserTurnPreparationPolicy.renderProviderMessage(text: secondPrompt, attachments: files, agent: .codexExec)
         XCTAssertEqual(controller.submittedTurns, [.init(text: expectedText, attachments: files, expectedTurnID: "row1-active-turn")])
         XCTAssertEqual(session.items.filter { $0.kind == .user && $0.text == secondPrompt }.map(\.attachments), [files])
         XCTAssertEqual(session.activeRunOwnership, ownership)

@@ -299,16 +299,12 @@ extension AgentModeViewModel {
         // target user's composer.
         let restorationDraftText = managedTurn == nil ? (rawDraftText ?? originalText) : ""
 
-        let firstSlashArgsRange: NSRange? = repromptedText == nil && activeWorkflow?.displayName.hasPrefix("/") == true
-            ? AgentSessionProviderInputRuntime.extractSlashSkillTokens(from: trimmedText).first?.argumentsRange
-            : nil
         let bubbleText = AgentUserTurnPreparationPolicy.bubbleText(
             trimmedText: trimmedText,
             repromptedText: repromptedText,
             activeWorkflowDisplayName: activeWorkflow?.displayName,
             attachmentCount: attachmentsToSend.count,
-            taggedFileCount: taggedFilesToSend.count,
-            firstSlashArgumentsRange: firstSlashArgsRange
+            taggedFileCount: taggedFilesToSend.count
         )
         // Prepend interview instruction to the user message if enabled (first message only).
         // A managed steer carries its own RepoPrompt-framed provider text and never consumes the
@@ -1286,10 +1282,7 @@ extension AgentModeViewModel {
     ) -> UserTurnSubmissionResult? {
         let argumentsText = invocation.argumentsText
         if let blockedMessage = AgentUserTurnPreparationPolicy.validateNativeSlashPreconditions(
-            commandRawValue: invocation.command.rawValue,
-            isUserTurnWrapper: invocation.command.behavior == .userTurnWrapper,
-            isCompact: invocation.command == .compact,
-            isComputerUse: invocation.command == .computerUse,
+            command: invocation.command,
             argumentsText: argumentsText,
             hasAttachmentsOrTaggedFiles: !attachments.isEmpty || !taggedFiles.isEmpty,
             hasActiveWorkflow: activeWorkflow != nil
@@ -1363,8 +1356,6 @@ extension AgentModeViewModel {
         ) == .afterOptimisticSubmit
     }
 
-    static let attachmentPathNoteHeader = AgentSessionProviderInputRuntime.attachmentPathNoteHeader
-
     @MainActor
     private func autoSelectTaggedFilesForTurn(
         tabID: UUID,
@@ -1390,7 +1381,7 @@ extension AgentModeViewModel {
         text: String,
         taggedFileAttachments: [AgentTaggedFileAttachment]
     ) -> [String] {
-        var rawPaths = AgentSessionProviderInputRuntime.extractTaggedPaths(from: text)
+        var rawPaths = AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text)
         rawPaths.append(contentsOf: taggedFileAttachments.map(\.relativePath))
         return rawPaths
     }
@@ -1434,7 +1425,7 @@ extension AgentModeViewModel {
         text: String,
         taggedFileAttachments: [AgentTaggedFileAttachment]
     ) -> Bool {
-        !taggedFileAttachments.isEmpty || !AgentSessionProviderInputRuntime.extractTaggedPaths(from: text).isEmpty
+        !taggedFileAttachments.isEmpty || !AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text).isEmpty
     }
 
     /// - Parameter ignoresPendingHandoff: when `true`, a staged handoff payload is neither prepended

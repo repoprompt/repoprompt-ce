@@ -760,12 +760,10 @@ extension AgentModeViewModel {
     /// (e.g., steering send failed, or the user cancelled the run while messages were queued).
     typealias DraftRestorationEvent = AgentComposerDraftRestorationEvent
 
-    typealias SlashSkillToken = AgentSlashSkillToken
-
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     struct ResolvedNativeSlashCommand: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
-        let token: SlashSkillToken
+        let token: AgentSlashSkillToken
         let argumentsText: String
     }
 }

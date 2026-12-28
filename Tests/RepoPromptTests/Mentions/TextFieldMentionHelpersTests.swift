@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -755,7 +756,7 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
         let draft = "Compare @Sources/App.swift using @claudeCode:opus[1m]. and @openAI:gpt-5.4-high @claudeCode:opus[1m]"
         let references = AgentModelMentions(draft: draft, files: []) { sampleCandidates() + [opusCandidate] }
         let message = references.appendingMetadata(to: references.providerText)
-        XCTAssertEqual(AgentSessionProviderInputRuntime.extractTaggedPaths(from: message), ["Sources/App.swift"])
+        XCTAssertEqual(AgentUserTurnPreparationPolicy.extractTaggedPaths(from: message), ["Sources/App.swift"])
         let block = try XCTUnwrap(references.metadata)
         XCTAssertTrue(block.contains("ask_oracle model: gpt-5.4-high"))
         XCTAssertEqual(block.components(separatedBy: "agent_run model_id: claudeCode:opus[1m]").count, 2)
@@ -768,7 +769,7 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
         let references = AgentModelMentions(draft: draft, files: []) { sampleCandidates() }
         XCTAssertNil(references.metadata)
         XCTAssertEqual(references.providerText, draft)
-        XCTAssertEqual(AgentSessionProviderInputRuntime.extractTaggedPaths(from: references.providerText), [
+        XCTAssertEqual(AgentUserTurnPreparationPolicy.extractTaggedPaths(from: references.providerText), [
             "anthropic:gpt-5.4-high", "claudeCode:notes.swift", "openAI:unknown", "ollama:ollama_old"
         ])
     }
@@ -782,10 +783,10 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
         XCTAssertEqual(merged.map(\.kind), [.file, .model])
         let picked = FileTagMentionHelper.committedReplacementText(for: row)
         XCTAssertEqual(picked, "@claudeCode\\:opus\\[1m\\] ")
-        XCTAssertEqual(AgentSessionProviderInputRuntime.extractTaggedPaths(from: picked), [path])
+        XCTAssertEqual(AgentUserTurnPreparationPolicy.extractTaggedPaths(from: picked), [path])
         let attachment = AgentTaggedFileAttachment(relativePath: "Sources/" + path, displayName: path)
         let both = AgentModelMentions(draft: picked + "@" + path, files: [attachment]) { [opusCandidate] }
-        XCTAssertEqual(AgentSessionProviderInputRuntime.extractTaggedPaths(from: both.providerText), [path])
+        XCTAssertEqual(AgentUserTurnPreparationPolicy.extractTaggedPaths(from: both.providerText), [path])
         XCTAssertTrue(both.metadata?.contains("agent_run model_id: " + path) == true)
         for message in ["plain text", "@Sources/App.swift", picked, "@" + path] {
             let result = AgentModelMentions(draft: message, files: [attachment]) {

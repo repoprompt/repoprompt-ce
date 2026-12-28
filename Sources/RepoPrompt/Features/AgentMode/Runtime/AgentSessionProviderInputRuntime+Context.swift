@@ -170,7 +170,7 @@ extension AgentSessionProviderInputRuntime {
         _ text: String, attachments: [AgentTaggedFileAttachment], source: WorkspaceSource?
     ) async -> (context: Context?, inferredPaths: [String]) {
         let inferred: [String] = if text.unicodeScalars.contains("@"), !text.contains("<file_contents>") {
-            Self.extractTaggedPaths(from: text)
+            AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text)
         } else {
             []
         }

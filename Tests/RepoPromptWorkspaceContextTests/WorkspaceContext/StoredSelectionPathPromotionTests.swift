@@ -77,8 +77,6 @@ final class StoredSelectionPathPromotionTests: XCTestCase {
             store: store,
             lookupContext: .visibleWorkspace
         )
-        XCTAssertEqual(resolved.count, 2)
-        XCTAssertEqual(resolved[0], StandardizedPath.absolute(spacedFile.path))
-        XCTAssertEqual(resolved[1], StandardizedPath.absolute(plainFile.path))
+        XCTAssertEqual(resolved, [StandardizedPath.absolute(spacedFile.path), StandardizedPath.absolute(plainFile.path)])
     }
 }

@@ -727,14 +727,14 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         )
     }
 
-    func testRemovingRestoredFileChipRecognizesUnescapedColon() async {
+    func testRemovingRestoredFileChipRecognizesUnescapedColon() {
         for mentions in ["@dir/foo:notes.swift", "@dir/foo:notes.swift @dir/foo\\:notes.swift"] {
             let text = AgentFileMentionText.removingTaggedMention(
                 displayName: "foo:notes.swift", relativePath: "dir/foo:notes.swift",
                 from: "Read \(mentions) before continuing", isEligibleModel: { _ in false }
             )
             XCTAssertEqual(text, "Read before continuing")
-            let inferred = await AgentSessionProviderInputRuntime.extractTaggedPaths(from: text)
+            let inferred = AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text)
             XCTAssertTrue(inferred.isEmpty)
         }
     }
