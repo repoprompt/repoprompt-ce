@@ -1461,6 +1461,9 @@ extension AgentModeViewModel {
         if lookup != nil {
             session.finishPersistentBindingTransition(generation: transitionGeneration)
         }
+        if let currentBinding, currentBinding != sessionID {
+            ui.transcript.disclosures.clearDisclosureChoices(for: tabID, workspaceID: workspace.id)
+        }
         prepareSessionForRouteActivation(session)
         guard let binding = session.persistentSessionBindingIdentity else {
             return .sessionNotFound
@@ -1496,7 +1499,6 @@ extension AgentModeViewModel {
         session.ownedSubagentOf = nil
         session.organizationalParentID = nil
         session.delegationScopeID = nil
-        ui.transcript.clearDisclosureChoices(for: session.tabID)
         session.setItemsSilently([], reason: .routeActivation)
         session.clearDerivedTranscriptCaches()
         session.hasSentFirstMessage = false
