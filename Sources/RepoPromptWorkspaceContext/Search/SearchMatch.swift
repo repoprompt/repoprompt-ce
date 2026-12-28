@@ -239,41 +239,45 @@ private struct SearchContentResult {
 
 private struct SearchLineIndex {
     let lineRanges: [NSRange]
-    let lineStartsUTF16: [Int]
     let lineStartsUTF8: [Int]
 
     init(content: String) {
-        guard !content.isEmpty else {
-            lineRanges = []
-            lineStartsUTF16 = []
-            lineStartsUTF8 = []
-            return
-        }
-
         var ranges: [NSRange] = []
-        var startsUTF16: [Int] = []
         var startsUTF8: [Int] = []
         ranges.reserveCapacity(32)
-        startsUTF16.reserveCapacity(32)
         startsUTF8.reserveCapacity(32)
+        Self.forEachLine(in: content) { _, bytes, range in
+            startsUTF8.append(bytes.startIndex)
+            ranges.append(range)
+            return true
+        }
+        lineRanges = ranges
+        lineStartsUTF8 = startsUTF8
+    }
 
+    /// The plain matcher and snippet index must agree on CR, LF and CRLF.
+    /// Callers can stop at a result limit without allocating an index.
+    static func forEachLine(
+        in content: String,
+        _ visit: (Int, Slice<UnsafeBufferPointer<UInt8>>, NSRange) -> Bool
+    ) {
+        var line = 0
         var lineStartUTF16 = 0
         var lineStartUTF8 = 0
         var offsetUTF16 = 0
         var previousWasCarriageReturn = false
 
-        func appendLine(endingAtUTF16 endUTF16: Int) {
-            startsUTF16.append(lineStartUTF16)
-            startsUTF8.append(lineStartUTF8)
-            ranges.append(NSRange(location: lineStartUTF16, length: endUTF16 - lineStartUTF16))
-        }
-
         var utf8Content = content
         utf8Content.withUTF8 { utf8 in
+            func visitLine(endingAt end: Int) -> Bool {
+                let range = NSRange(location: lineStartUTF16, length: offsetUTF16 - lineStartUTF16)
+                return visit(line, utf8[lineStartUTF8 ..< end], range)
+            }
             for (offsetUTF8, byte) in utf8.enumerated() {
                 if byte == 0x0D || byte == 0x0A { // CR, LF, or a single CRLF boundary
                     if byte == 0x0D || !previousWasCarriageReturn {
-                        appendLine(endingAtUTF16: offsetUTF16)
+                        guard visitLine(endingAt: offsetUTF8) else { return }
+                        line += 1
                     }
                     offsetUTF16 += 1
                     lineStartUTF16 = offsetUTF16
@@ -288,26 +292,14 @@ private struct SearchLineIndex {
                     previousWasCarriageReturn = false
                 }
             }
+            if lineStartUTF16 < offsetUTF16 {
+                _ = visitLine(endingAt: utf8.count)
+            }
         }
-
-        if lineStartUTF16 < offsetUTF16 {
-            appendLine(endingAtUTF16: offsetUTF16)
-        }
-
-        lineRanges = ranges
-        lineStartsUTF16 = startsUTF16
-        lineStartsUTF8 = startsUTF8
-    }
-
-    func lineNumber(forUTF16Offset offset: Int) -> Int {
-        lineNumber(forOffset: offset, starts: lineStartsUTF16)
     }
 
     func lineNumber(forUTF8Offset offset: Int) -> Int {
-        lineNumber(forOffset: offset, starts: lineStartsUTF8)
-    }
-
-    private func lineNumber(forOffset offset: Int, starts: [Int]) -> Int {
+        let starts = lineStartsUTF8
         guard !starts.isEmpty else { return -1 }
 
         var lo = 0
@@ -355,72 +347,67 @@ private enum SearchLineIndexCacheIdentity {
     }
 }
 
-private struct SearchDocument {
+/// Owned by one synchronous file scan. Most files have no hits, so defer
+/// indexing (including the fallback content hash) until an offset needs it.
+private final class SearchDocument {
     let filePath: String
     let text: String
-    let lineIndex: SearchLineIndex
     let contextLines: Int
+    private let makeLineIndex: () -> SearchLineIndex
+    private var cachedLineIndex: SearchLineIndex?
 
-    var nsText: NSString {
-        text as NSString
+    init(filePath: String, text: String, contextLines: Int, makeLineIndex: @escaping () -> SearchLineIndex) {
+        self.filePath = filePath
+        self.text = text
+        self.contextLines = contextLines
+        self.makeLineIndex = makeLineIndex
     }
 
-    var fullRange: NSRange {
-        NSRange(location: 0, length: nsText.length)
+    private var lineIndex: SearchLineIndex {
+        if let cachedLineIndex { return cachedLineIndex }
+        let index = makeLineIndex()
+        cachedLineIndex = index
+        return index
     }
 
-    var lineRanges: [NSRange] {
-        lineIndex.lineRanges
-    }
-
-    func lineNumber(forUTF16Offset offset: Int) -> Int {
-        lineIndex.lineNumber(forUTF16Offset: offset)
+    var indexedLineCount: Int? {
+        cachedLineIndex?.lineRanges.count
     }
 
     func lineNumber(forUTF8Offset offset: Int) -> Int {
         lineIndex.lineNumber(forUTF8Offset: offset)
     }
 
-    func lineText(at lineNumber: Int) -> String {
-        guard lineNumber >= 0, lineNumber < lineIndex.lineRanges.count else { return "" }
-        return nsText.substring(with: lineIndex.lineRanges[lineNumber])
-    }
+    func materialize(_ hits: ArraySlice<SearchHit>) -> [SearchMatch] {
+        let ranges = lineIndex.lineRanges
+        let subject = text as NSString
 
-    func lineSlice(at lineNumber: Int) -> Substring {
-        guard lineNumber >= 0, lineNumber < lineIndex.lineRanges.count,
-              let range = Range(lineIndex.lineRanges[lineNumber], in: text)
-        else {
-            return Substring()
+        func lineText(at line: Int) -> String {
+            guard ranges.indices.contains(line) else { return "" }
+            return subject.substring(with: ranges[line])
         }
-        return text[range]
-    }
 
-    func contextBefore(at lineNumber: Int) -> [String]? {
-        guard contextLines > 0, lineNumber > 0 else { return nil }
-        let start = max(0, lineNumber - contextLines)
-        return (start ..< lineNumber).map { lineText(at: $0) }
-    }
+        func contextBefore(at line: Int) -> [String]? {
+            guard contextLines > 0, line > 0 else { return nil }
+            return (max(0, line - contextLines) ..< line).map(lineText)
+        }
 
-    func contextAfter(at lineNumber: Int) -> [String]? {
-        guard contextLines > 0, lineNumber + 1 < lineIndex.lineRanges.count else { return nil }
-        let end = min(lineIndex.lineRanges.count, lineNumber + contextLines + 1)
-        guard lineNumber + 1 < end else { return nil }
-        return ((lineNumber + 1) ..< end).map { lineText(at: $0) }
-    }
+        func contextAfter(at line: Int) -> [String]? {
+            let start = line + 1
+            guard contextLines > 0, start < ranges.count else { return nil }
+            return (start ..< start + min(contextLines, ranges.count - start)).map(lineText)
+        }
 
-    func materialize(_ hit: SearchHit) -> SearchMatch {
-        SearchMatch(
-            filePath: filePath,
-            lineNumber: hit.lineNumber,
-            lineText: lineText(at: hit.lineNumber),
-            contextBefore: contextBefore(at: hit.lineNumber),
-            contextAfter: contextAfter(at: hit.lineNumber)
-        )
+        return hits.map { hit in
+            SearchMatch(
+                filePath: filePath,
+                lineNumber: hit.lineNumber,
+                lineText: lineText(at: hit.lineNumber),
+                contextBefore: contextBefore(at: hit.lineNumber),
+                contextAfter: contextAfter(at: hit.lineNumber)
+            )
+        }
     }
-}
-
-private struct SearchDocumentBuildResult {
-    let document: SearchDocument
 }
 
 private struct SearchFileScanBatch {
@@ -431,13 +418,53 @@ private struct SearchFileScanBatch {
     let errors: [(String, RegexPatternFailure)]
 }
 
+private struct LiteralLinePlan {
+    let asciiWholeWord: PCRE2ASCIIWholeWordLiteral?
+    let regex: Result<PCRE2Regex, Error>
+}
+
+/// A necessary condition only. Folding bit 5 merges ASCII letter cases
+/// and a few punctuation pairs. Foundation verifies every candidate.
+private struct ASCIILiteralPrefix {
+    private static let width = MemoryLayout<UInt32>.size
+    private let prefix: UInt32
+
+    init?(_ pattern: String) {
+        guard pattern.utf8.count >= Self.width, pattern.utf8.allSatisfy({ $0 < 0x80 }) else { return nil }
+        prefix = pattern.utf8.prefix(Self.width).reduce(0, Self.appending)
+    }
+
+    private static func appending(_ window: UInt32, _ byte: UInt8) -> UInt32 {
+        (window << 8) | UInt32(byte | 0x20)
+    }
+
+    func candidateRange(in bytes: Slice<UnsafeBufferPointer<UInt8>>, line: NSRange) -> NSRange? {
+        // Every non-ASCII scalar needs more UTF-8 bytes than UTF-16 units.
+        // Such lines always need Foundation's full Unicode comparison.
+        guard bytes.count == line.length else { return line }
+        var window: UInt32 = 0
+        for (index, byte) in bytes.enumerated() {
+            window = Self.appending(window, byte)
+            if window == prefix {
+                // On an ASCII line, UTF-8 and UTF-16 offsets are identical.
+                // Search the entire suffix in case this candidate was a false positive.
+                let skipped = index + 1 - Self.width
+                return NSRange(location: line.location + skipped, length: line.length - skipped)
+            }
+        }
+        return nil
+    }
+}
+
 private struct SearchScanPlan {
     let hostBudget: HostResourceBudget
     let engine: RegexEngine?
     let literalPattern: String
     let caseInsensitive: Bool
     let wholeWord: Bool
-    let fuzzySpaceMatching: Bool
+    let fuzzyLiteral: Bool
+    let literalLinePlan: LiteralLinePlan?
+    let asciiPrefix: ASCIILiteralPrefix?
     let contextLines: Int
     let countOnly: Bool
     let maxCollectedMatches: Int?
@@ -484,7 +511,7 @@ private struct SearchFileDescriptor {
 
     init(
         record: WorkspaceFileRecord,
-        rootPath: String,
+        standardizedRootPath: String,
         store: WorkspaceFileContextStore
     ) {
         id = record.id
@@ -493,7 +520,7 @@ private struct SearchFileDescriptor {
         standardizedRelativePath = record.standardizedRelativePath
         fullPath = record.fullPath
         standardizedFullPath = record.standardizedFullPath
-        standardizedRootFolderPath = StandardizedPath.absolute(rootPath)
+        standardizedRootFolderPath = standardizedRootPath
         fileExtension = {
             let ext = (record.name as NSString).pathExtension
             return ext.isEmpty ? nil : ext
@@ -635,7 +662,7 @@ package actor FileSearchActor {
             guard let root = rootsByID[file.rootID] else { return nil }
             return SearchFileDescriptor(
                 record: file,
-                rootPath: root.standardizedFullPath,
+                standardizedRootPath: root.standardizedFullPath,
                 store: store
             )
         }
@@ -950,12 +977,10 @@ package actor FileSearchActor {
         }
     }
 
-    private static func searchDocument(
+    private static func searchLineIndex(
         for content: String,
-        filePath: String,
-        contextLines: Int,
         cacheIdentity: SearchLineIndexCacheIdentity
-    ) -> SearchDocumentBuildResult {
+    ) -> SearchLineIndex {
         let key = lineIndexCacheKey(identity: cacheIdentity)
         let lookupState = EditFlowPerf.begin(
             EditFlowPerf.Stage.Search.lineIndexLookup,
@@ -972,9 +997,7 @@ package actor FileSearchActor {
                     cacheHit: true
                 )
             )
-            return SearchDocumentBuildResult(
-                document: SearchDocument(filePath: filePath, text: content, lineIndex: cached.lineIndex, contextLines: contextLines)
-            )
+            return cached.lineIndex
         }
         EditFlowPerf.end(
             EditFlowPerf.Stage.Search.lineIndexLookup,
@@ -997,9 +1020,7 @@ package actor FileSearchActor {
             )
         )
         lineIndexCache.setObject(SearchLineIndexBox(lineIndex: lineIndex), forKey: key, cost: cacheIdentity.utf16Length)
-        return SearchDocumentBuildResult(
-            document: SearchDocument(filePath: filePath, text: content, lineIndex: lineIndex, contextLines: contextLines)
-        )
+        return lineIndex
     }
 
     private static func materializeMatches(
@@ -1007,17 +1028,17 @@ package actor FileSearchActor {
         summary: SearchScanSummary,
         remaining: Int
     ) -> [SearchMatch] {
-        guard remaining > 0 else { return [] }
+        guard remaining > 0, !summary.hits.isEmpty else { return [] }
         let matchLimit = min(remaining, summary.hits.count)
         return EditFlowPerf.measure(
             EditFlowPerf.Stage.Search.materializeMatches,
             EditFlowPerf.Dimensions(
-                lineCount: document.lineRanges.count,
+                lineCount: document.indexedLineCount,
                 matchCount: matchLimit,
                 contextLines: document.contextLines
             )
         ) {
-            Array(summary.hits.prefix(remaining)).map { document.materialize($0) }
+            document.materialize(summary.hits.prefix(remaining))
         }
     }
 
@@ -1242,7 +1263,8 @@ package actor FileSearchActor {
 
     /// Filter files based on include/exclude patterns
     private func filterFiles(_ files: [SearchFileDescriptor], options: SearchOptions) -> [SearchFileDescriptor] {
-        files.filter { file in
+        guard !options.includeExtensions.isEmpty || !options.excludePatterns.isEmpty else { return files }
+        return files.filter { file in
             // Check include extensions
             if !options.includeExtensions.isEmpty {
                 let fileExtension = "." + (file.fileExtension ?? "")
@@ -1325,18 +1347,35 @@ package actor FileSearchActor {
             )
         }()
 
-        var literalPattern = pattern
-        if !isRegex, fuzzySpaceMatching, pattern.contains(" ") {
-            literalPattern = pattern
-        }
+        let fuzzyLiteral = !isRegex && fuzzySpaceMatching && pattern.contains(" ")
+        let linePlan: LiteralLinePlan? = {
+            guard !isRegex, fuzzyLiteral || wholeWord else { return nil }
+            let linePattern = fuzzyLiteral
+                ? Self.convertSpacesToFuzzyRegex(pattern)
+                : "\\b\(RepoPromptPCRE2Adapter.escapedLiteral(pattern))\\b"
+            // Prepare once. Report a compile failure at the original per-file
+            // boundary, only if this file actually needs the PCRE2 fallback.
+            return LiteralLinePlan(
+                asciiWholeWord: fuzzyLiteral ? nil : RepoPromptPCRE2Adapter.asciiWholeWordLiteralPlan(
+                    pattern: pattern, isRegex: false, wholeWord: wholeWord, caseInsensitive: caseInsensitive
+                ),
+                regex: Result {
+                    try RegexCache.pcre2Regex(for: RepoPromptPCRE2CompileRequest(
+                        pattern: linePattern, caseInsensitive: caseInsensitive, multilineAnchors: false
+                    ))
+                }
+            )
+        }()
 
         let plan = SearchScanPlan(
             hostBudget: contentBudget,
             engine: engine,
-            literalPattern: literalPattern,
+            literalPattern: pattern,
             caseInsensitive: caseInsensitive,
             wholeWord: wholeWord,
-            fuzzySpaceMatching: fuzzySpaceMatching,
+            fuzzyLiteral: fuzzyLiteral,
+            literalLinePlan: linePlan,
+            asciiPrefix: !isRegex && linePlan == nil ? ASCIILiteralPrefix(pattern) : nil,
             contextLines: contextLines,
             countOnly: countOnly,
             maxCollectedMatches: countOnly ? nil : max(0, maxResults),
@@ -1656,25 +1695,11 @@ package actor FileSearchActor {
                     )
                 }
 
-                let cacheIdentity = Self.lineIndexCacheIdentity(for: file, content: text, contentRevision: snapshot.contentRevision)
-                let documentBuild = Self.searchDocument(
-                    for: text,
-                    filePath: file.fullPath,
-                    contextLines: plan.contextLines,
-                    cacheIdentity: cacheIdentity
-                )
-                let document = documentBuild.document
-                let summary = try Self.scan(
-                    engine: plan.engine,
-                    in: document,
-                    literalPattern: plan.literalPattern,
-                    caseInsensitive: plan.caseInsensitive,
-                    wholeWord: plan.wholeWord,
-                    fuzzySpaceMatching: plan.fuzzySpaceMatching,
-                    countOnly: plan.countOnly,
-                    maxCollectedMatches: plan.maxCollectedMatches,
-                    regexTraits: plan.regexTraits
-                )
+                let document = SearchDocument(filePath: file.fullPath, text: text, contextLines: plan.contextLines) {
+                    let identity = Self.lineIndexCacheIdentity(for: file, content: text, contentRevision: snapshot.contentRevision)
+                    return Self.searchLineIndex(for: text, cacheIdentity: identity)
+                }
+                let summary = try Self.scan(plan: plan, in: document)
 
                 return SearchFileScanBatch(
                     ordinal: input.ordinal,
@@ -1728,13 +1753,7 @@ package actor FileSearchActor {
         if let engine = plan.engine {
             return try scanRegexCountOnlyFastPath(engine: engine, text: text, regexTraits: plan.regexTraits)
         }
-        return try scanLiteralCountOnlyFastPath(
-            plan.literalPattern,
-            in: text,
-            caseInsensitive: plan.caseInsensitive,
-            wholeWord: plan.wholeWord,
-            fuzzySpaceMatching: plan.fuzzySpaceMatching
-        )
+        return try matchLiteral(plan: plan, in: text)
     }
 
     private static func scanRegexCountOnlyFastPath(
@@ -1778,123 +1797,68 @@ package actor FileSearchActor {
         }
     }
 
-    private static func scanLiteralCountOnlyFastPath(
-        _ needle: String,
-        in text: String,
-        caseInsensitive: Bool,
-        wholeWord: Bool,
-        fuzzySpaceMatching: Bool
-    ) throws -> SearchScanSummary? {
-        if needle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return SearchScanSummary(hits: [], lineMatchCount: 0)
+    private static func matchLiteral(plan: SearchScanPlan, in text: String) throws -> SearchScanSummary {
+        guard let linePlan = plan.literalLinePlan else {
+            return scanPlainLiteral(plan: plan, in: text)
         }
 
-        if fuzzySpaceMatching, needle.contains(" ") {
-            let fuzzyPattern = convertSpacesToFuzzyRegex(needle)
-            let regex = try RegexCache.pcre2Regex(for: RepoPromptPCRE2CompileRequest(
-                pattern: fuzzyPattern,
-                caseInsensitive: caseInsensitive,
-                multilineAnchors: false
-            ))
-            let result = try regex.withMatchSession(matchLimits: RepoPromptPCRE2MatchPolicy.fileSearchLine) { session in
-                try session.scanMatchingLines(
-                    in: text,
-                    options: PCRE2LineScanOptions(collectMatches: false),
-                    shouldCancel: { Task.isCancelled }
-                )
-            }
-            return SearchScanSummary(hits: [], lineMatchCount: result.lineMatchCount)
-        }
-
-        if let wholeWordLiteral = RepoPromptPCRE2Adapter.asciiWholeWordLiteralPlan(
-            pattern: needle,
-            isRegex: false,
-            wholeWord: wholeWord,
-            caseInsensitive: caseInsensitive
+        let result: PCRE2LineScanResult
+        if let fast = linePlan.asciiWholeWord?.scanMatchingLines(
+            in: text,
+            collectMatches: !plan.countOnly,
+            maxCollectedMatches: plan.maxCollectedMatches,
+            shouldCancel: { Task.isCancelled }
         ) {
-            guard let lineCount = wholeWordLiteral.countMatchingLines(in: text) else { return nil }
-            return SearchScanSummary(hits: [], lineMatchCount: lineCount)
-        }
-
-        if wholeWord {
-            let escaped = RepoPromptPCRE2Adapter.escapedLiteral(needle)
-            let regex = try RegexCache.pcre2Regex(for: RepoPromptPCRE2CompileRequest(
-                pattern: "\\b\(escaped)\\b",
-                caseInsensitive: caseInsensitive,
-                multilineAnchors: false
-            ))
-            let result = try regex.withMatchSession(matchLimits: RepoPromptPCRE2MatchPolicy.fileSearchLine) { session in
+            result = fast
+        } else {
+            let regex = try linePlan.regex.get()
+            result = try regex.withMatchSession(matchLimits: RepoPromptPCRE2MatchPolicy.fileSearchLine) { session in
                 try session.scanMatchingLines(
                     in: text,
-                    options: PCRE2LineScanOptions(collectMatches: false),
+                    options: PCRE2LineScanOptions(
+                        collectMatches: !plan.countOnly,
+                        maxCollectedMatches: plan.maxCollectedMatches
+                    ),
+                    stopAtCollectionLimit: true,
                     shouldCancel: { Task.isCancelled }
                 )
             }
-            return SearchScanSummary(hits: [], lineMatchCount: result.lineMatchCount)
         }
-
         return SearchScanSummary(
-            hits: [],
-            lineMatchCount: countLiteralMatchingLines(needle, in: text, caseInsensitive: caseInsensitive)
+            hits: result.matchingLineNumbers.map(SearchHit.init(lineNumber:)),
+            lineMatchCount: result.lineMatchCount
         )
     }
 
-    private static func countLiteralMatchingLines(
-        _ needle: String,
-        in text: String,
-        caseInsensitive: Bool
-    ) -> Int {
-        let nsText = text as NSString
-        let length = nsText.length
-        guard length > 0 else { return 0 }
-        let compareOptions: NSString.CompareOptions = caseInsensitive ? [.caseInsensitive] : []
-        var lineStartUTF16 = 0
-        var offsetUTF16 = 0
-        var lineNumber = 0
-        var matchCount = 0
-        let scalars = text.unicodeScalars
-        var index = scalars.startIndex
-
-        func scanLine(endingAtUTF16 endUTF16: Int) {
-            if nsText.range(
-                of: needle,
-                options: compareOptions,
-                range: NSRange(location: lineStartUTF16, length: max(0, endUTF16 - lineStartUTF16))
-            ).location != NSNotFound {
-                matchCount += 1
-            }
-            lineNumber += 1
+    private static func scanPlainLiteral(plan: SearchScanPlan, in text: String) -> SearchScanSummary {
+        guard plan.maxCollectedMatches != 0 else {
+            return SearchScanSummary(hits: [], lineMatchCount: 0)
         }
-
-        func consume(_ scalar: UnicodeScalar) {
-            offsetUTF16 += scalar.utf16.count
-        }
-
-        while index < scalars.endIndex {
-            if (lineNumber & 0xFF) == 0, Task.isCancelled { break }
-            let scalar = scalars[index]
-            if scalar.value == 13 || scalar.value == 10 { // CR or LF; mirrors SearchLineIndex line boundaries.
-                scanLine(endingAtUTF16: offsetUTF16)
-                consume(scalar)
-                index = scalars.index(after: index)
-
-                if scalar.value == 13, index < scalars.endIndex, scalars[index].value == 10 {
-                    consume(scalars[index])
-                    index = scalars.index(after: index)
-                }
-
-                lineStartUTF16 = offsetUTF16
+        let options: NSString.CompareOptions = plan.caseInsensitive ? [.caseInsensitive] : []
+        let subject = text as NSString
+        var hits: [SearchHit] = []
+        var count = 0
+        SearchLineIndex.forEachLine(in: text) { line, bytes, lineRange in
+            if (line & 0xFF) == 0, Task.isCancelled { return false }
+            // Keep the exact range on Unicode lines. Searching beyond a
+            // line can change Foundation's handling of combining characters.
+            let range: NSRange
+            if let prefix = plan.asciiPrefix {
+                guard let candidate = prefix.candidateRange(in: bytes, line: lineRange) else { return true }
+                range = candidate
             } else {
-                consume(scalar)
-                index = scalars.index(after: index)
+                range = lineRange
             }
+            if subject.range(of: plan.literalPattern, options: options, range: range).location != NSNotFound {
+                count += 1
+                if !plan.countOnly {
+                    hits.append(SearchHit(lineNumber: line))
+                    if hits.count == plan.maxCollectedMatches { return false }
+                }
+            }
+            return true
         }
-
-        if lineStartUTF16 < length, !Task.isCancelled {
-            scanLine(endingAtUTF16: length)
-        }
-
-        return matchCount
+        return SearchScanSummary(hits: hits, lineMatchCount: count)
     }
 
     // MARK: - Unified scan function ------------------------------------------
@@ -1903,19 +1867,11 @@ package actor FileSearchActor {
     ///
     /// PCRE2 is the primary engine. We still fall back to line-by-line scans for
     /// risky or very large inputs because PCRE2 calls are synchronous C calls.
-    private static func scan(
-        engine: RegexEngine?,
-        in document: SearchDocument,
-        literalPattern: String,
-        caseInsensitive: Bool,
-        wholeWord: Bool,
-        fuzzySpaceMatching: Bool,
-        countOnly: Bool,
-        maxCollectedMatches: Int?,
-        regexTraits: RegexScanTraits?
-    ) throws -> SearchScanSummary {
-        if let engine {
-            let traits = regexTraits ?? RegexScanTraits(anchored: false, expensiveUnanchored: false, highRisk: false, linePrefilter: nil)
+    private static func scan(plan: SearchScanPlan, in document: SearchDocument) throws -> SearchScanSummary {
+        if let engine = plan.engine {
+            let countOnly = plan.countOnly
+            let maxCollectedMatches = plan.maxCollectedMatches
+            let traits = plan.regexTraits ?? RegexScanTraits(anchored: false, expensiveUnanchored: false, highRisk: false, linePrefilter: nil)
             switch engine {
             case let .pcre2(regex):
                 if traits.anchored || traits.expensiveUnanchored || document.text.utf8.count > Self.maxPCRE2FullScanBytes {
@@ -1986,37 +1942,21 @@ package actor FileSearchActor {
             }
         }
 
-        return try scanLiteral(
-            literalPattern,
-            in: document,
-            caseInsensitive: caseInsensitive,
-            wholeWord: wholeWord,
-            fuzzySpaceMatching: fuzzySpaceMatching,
-            countOnly: countOnly,
-            maxCollectedMatches: maxCollectedMatches
-        )
+        return try scanLiteral(plan: plan, in: document)
     }
 
     // MARK: - Literal fast path -----------------------------------------------
 
-    private static func scanLiteral(
-        _ needle: String,
-        in document: SearchDocument,
-        caseInsensitive: Bool,
-        wholeWord: Bool = false,
-        fuzzySpaceMatching: Bool = true,
-        countOnly: Bool = false,
-        maxCollectedMatches: Int? = nil
-    ) throws -> SearchScanSummary {
+    private static func scanLiteral(plan: SearchScanPlan, in document: SearchDocument) throws -> SearchScanSummary {
         let perfState = EditFlowPerf.begin(
             EditFlowPerf.Stage.Search.literalScan,
             EditFlowPerf.Dimensions(
                 fileBytes: document.text.utf8.count,
-                lineCount: document.lineRanges.count,
-                scanKind: fuzzySpaceMatching && needle.contains(" ") ? "literal-fuzzy" : "literal",
-                countOnly: countOnly,
-                caseInsensitive: caseInsensitive,
-                wholeWord: wholeWord,
+                lineCount: document.indexedLineCount,
+                scanKind: plan.fuzzyLiteral ? "literal-fuzzy" : "literal",
+                countOnly: plan.countOnly,
+                caseInsensitive: plan.caseInsensitive,
+                wholeWord: plan.wholeWord,
                 contextLines: document.contextLines
             )
         )
@@ -2027,117 +1967,19 @@ package actor FileSearchActor {
                 perfState,
                 EditFlowPerf.Dimensions(
                     fileBytes: document.text.utf8.count,
-                    lineCount: document.lineRanges.count,
+                    lineCount: document.indexedLineCount,
                     matchCount: perfMatchCount,
-                    scanKind: fuzzySpaceMatching && needle.contains(" ") ? "literal-fuzzy" : "literal",
-                    countOnly: countOnly,
-                    caseInsensitive: caseInsensitive,
-                    wholeWord: wholeWord,
+                    scanKind: plan.fuzzyLiteral ? "literal-fuzzy" : "literal",
+                    countOnly: plan.countOnly,
+                    caseInsensitive: plan.caseInsensitive,
+                    wholeWord: plan.wholeWord,
                     contextLines: document.contextLines
                 )
             )
         }
-        func finish(_ summary: SearchScanSummary) -> SearchScanSummary {
-            perfMatchCount = summary.lineMatchCount
-            return summary
-        }
-        func reachedCollectionLimit() -> Bool {
-            !countOnly && (maxCollectedMatches.map { hits.count >= $0 } ?? false)
-        }
-
-        if needle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return finish(SearchScanSummary(hits: [], lineMatchCount: 0))
-        }
-
-        let nsText = document.nsText
-        let compareOptions: NSString.CompareOptions = caseInsensitive ? [.caseInsensitive] : []
-        var hitCount = 0
-        var hits: [SearchHit] = []
-        if !countOnly {
-            hits.reserveCapacity(8)
-        }
-
-        let fuzzyRegex: PCRE2Regex? = try {
-            guard fuzzySpaceMatching, needle.contains(" ") else { return nil }
-            let fuzzyPattern = convertSpacesToFuzzyRegex(needle)
-            return try RegexCache.pcre2Regex(for: RepoPromptPCRE2CompileRequest(
-                pattern: fuzzyPattern,
-                caseInsensitive: caseInsensitive,
-                multilineAnchors: false
-            ))
-        }()
-
-        let wholeWordLiteral = fuzzyRegex == nil
-            ? RepoPromptPCRE2Adapter.asciiWholeWordLiteralPlan(
-                pattern: needle,
-                isRegex: false,
-                wholeWord: wholeWord,
-                caseInsensitive: caseInsensitive
-            )
-            : nil
-
-        if let wholeWordLiteral,
-           let result = wholeWordLiteral.scanMatchingLines(
-               in: document.text,
-               collectMatches: !countOnly,
-               maxCollectedMatches: maxCollectedMatches,
-               shouldCancel: { Task.isCancelled }
-           )
-        {
-            return finish(SearchScanSummary(
-                hits: result.matchingLineNumbers.map(SearchHit.init(lineNumber:)),
-                lineMatchCount: result.lineMatchCount
-            ))
-        }
-
-        let wholeWordRegex: PCRE2Regex? = try {
-            guard fuzzyRegex == nil, wholeWord else { return nil }
-            let escaped = RepoPromptPCRE2Adapter.escapedLiteral(needle)
-            let pattern = "\\b\(escaped)\\b"
-            return try RegexCache.pcre2Regex(for: RepoPromptPCRE2CompileRequest(
-                pattern: pattern,
-                caseInsensitive: caseInsensitive,
-                multilineAnchors: false
-            ))
-        }()
-
-        if let regex = fuzzyRegex ?? wholeWordRegex {
-            return try regex.withMatchSession(matchLimits: RepoPromptPCRE2MatchPolicy.fileSearchLine) { session in
-                for lineNumber in document.lineRanges.indices {
-                    if (lineNumber & 0xFF) == 0, Task.isCancelled {
-                        return finish(SearchScanSummary(hits: hits, lineMatchCount: hitCount))
-                    }
-
-                    if try session.containsMatch(in: document.lineSlice(at: lineNumber)) {
-                        hitCount += 1
-                        if !countOnly, maxCollectedMatches.map({ hits.count < $0 }) ?? true {
-                            hits.append(SearchHit(lineNumber: lineNumber))
-                            if reachedCollectionLimit() {
-                                return finish(SearchScanSummary(hits: hits, lineMatchCount: hitCount))
-                            }
-                        }
-                    }
-                }
-
-                return finish(SearchScanSummary(hits: hits, lineMatchCount: hitCount))
-            }
-        }
-
-        for (lineNumber, lineRange) in document.lineRanges.enumerated() {
-            if (lineNumber & 0xFF) == 0, Task.isCancelled {
-                return finish(SearchScanSummary(hits: hits, lineMatchCount: hitCount))
-            }
-
-            if nsText.range(of: needle, options: compareOptions, range: lineRange).location != NSNotFound {
-                hitCount += 1
-                if !countOnly, maxCollectedMatches.map({ hits.count < $0 }) ?? true {
-                    hits.append(SearchHit(lineNumber: lineNumber))
-                    if reachedCollectionLimit() { break }
-                }
-            }
-        }
-
-        return finish(SearchScanSummary(hits: hits, lineMatchCount: hitCount))
+        let result = try matchLiteral(plan: plan, in: document.text)
+        perfMatchCount = result.lineMatchCount
+        return result
     }
 
     // MARK: - Regex path ------------------------------------------------------
@@ -2152,7 +1994,7 @@ package actor FileSearchActor {
             EditFlowPerf.Stage.Search.regexFullBufferScan,
             EditFlowPerf.Dimensions(
                 fileBytes: document.text.utf8.count,
-                lineCount: document.lineRanges.count,
+                lineCount: document.indexedLineCount,
                 scanKind: "regex-full-buffer",
                 countOnly: countOnly,
                 contextLines: document.contextLines
@@ -2165,7 +2007,7 @@ package actor FileSearchActor {
                 perfState,
                 EditFlowPerf.Dimensions(
                     fileBytes: document.text.utf8.count,
-                    lineCount: document.lineRanges.count,
+                    lineCount: document.indexedLineCount,
                     matchCount: perfMatchCount,
                     scanKind: "regex-full-buffer",
                     countOnly: countOnly,
@@ -2226,7 +2068,7 @@ package actor FileSearchActor {
             EditFlowPerf.Stage.Search.regexLineByLineScan,
             EditFlowPerf.Dimensions(
                 fileBytes: document.text.utf8.count,
-                lineCount: document.lineRanges.count,
+                lineCount: document.indexedLineCount,
                 scanKind: highRisk ? "regex-line-high-risk" : "regex-line",
                 countOnly: countOnly,
                 contextLines: document.contextLines
@@ -2239,7 +2081,7 @@ package actor FileSearchActor {
                 perfState,
                 EditFlowPerf.Dimensions(
                     fileBytes: document.text.utf8.count,
-                    lineCount: document.lineRanges.count,
+                    lineCount: document.indexedLineCount,
                     matchCount: perfMatchCount,
                     scanKind: highRisk ? "regex-line-high-risk" : "regex-line",
                     countOnly: countOnly,

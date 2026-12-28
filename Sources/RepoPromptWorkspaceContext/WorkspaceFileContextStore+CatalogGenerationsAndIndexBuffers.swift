@@ -345,7 +345,7 @@ extension WorkspaceFileContextStore {
         _ record: WorkspaceFileRecord,
         invalidationEpoch: UInt64
     ) -> Bool {
-        guard let current = file(rootID: record.rootID, relativePath: record.standardizedRelativePath),
+        guard let current = file(rootID: record.rootID, standardizedRelativePath: record.standardizedRelativePath),
               current.id == record.id
         else { return false }
         return (searchContentInvalidationEpochsByFileID[record.id] ?? 0) == invalidationEpoch
@@ -374,7 +374,7 @@ extension WorkspaceFileContextStore {
         guard let content,
               let state = rootStatesByID[file.rootID],
               state.lifetimeID == rootLifetimeID,
-              self.file(rootID: file.rootID, relativePath: file.standardizedRelativePath)?.id == file.id
+              self.file(rootID: file.rootID, standardizedRelativePath: file.standardizedRelativePath)?.id == file.id
         else { return }
         sliceRebaseSourceCache.retain(
             content: content,

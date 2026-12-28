@@ -1204,9 +1204,11 @@ extension FileSystemService {
         )
     }
 
+    /// Always validates the path, opened file and post-read identity. Supply a
+    /// prior fingerprint to also require the version seen by an earlier probe.
     package func loadValidatedContent(
         ofRelativePath relativePath: String,
-        expectedFingerprint: FileContentFingerprint,
+        expectedFingerprint: FileContentFingerprint?,
         workloadClass: ContentReadWorkloadClass = .contentSearch,
         schedulerOwnerID: UUID? = nil
     ) async throws -> ValidatedFileContentSnapshot {
@@ -1226,7 +1228,7 @@ extension FileSystemService {
         )
         try Task.checkCancellation()
         guard let acceptedFingerprint = result.fingerprint,
-              acceptedFingerprint == expectedFingerprint
+              expectedFingerprint == nil || acceptedFingerprint == expectedFingerprint
         else {
             throw FileContentValidationError.fingerprintChanged
         }

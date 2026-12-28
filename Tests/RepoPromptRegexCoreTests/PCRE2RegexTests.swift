@@ -2,6 +2,25 @@
 import XCTest
 
 final class PCRE2RegexTests: XCTestCase {
+    func testLineScanStopsAtCollectionLimitOnlyWhenRequested() throws {
+        let regex = try PCRE2Regex("hit", jit: .disabled)
+        let subject = "hit\r\nmiss\rhit hit\nhit"
+        let options = PCRE2LineScanOptions(maxCollectedMatches: 2, cancellationCheckStride: 1)
+        try regex.withMatchSession { session in
+            var visited = 0
+            let prefix = try session.scanMatchingLines(in: subject, options: options, stopAtCollectionLimit: true) {
+                visited += 1
+                return false
+            }
+            XCTAssertEqual(visited, 3)
+            XCTAssertEqual(prefix.matchingLineNumbers, [0, 2])
+            XCTAssertEqual(prefix.lineMatchCount, 2)
+            let full = try session.scanMatchingLines(in: subject, options: options)
+            XCTAssertEqual(full.matchingLineNumbers, [0, 2])
+            XCTAssertEqual(full.lineMatchCount, 3)
+        }
+    }
+
     func testCompileMatchCapturesAndUTF8ByteRanges() throws {
         let regex = try PCRE2Regex(#"^(é)(.)$"#, jit: .disabled)
         let match = try XCTUnwrap(regex.firstMatch(in: "é🙂"))
