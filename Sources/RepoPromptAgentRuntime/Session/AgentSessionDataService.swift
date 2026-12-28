@@ -81,9 +81,27 @@ package actor AgentSessionDataService {
         let task: Task<Void, Never>
     }
 
+    enum MetadataIndexDiskReadOutcome {
+        case missing
+        case schemaMismatch(entryCount: Int)
+        case decoded(AgentSessionMetadataIndex, byteCount: Int)
+        case failed(String)
+    }
+
+    struct MetadataIndexDiskReadState {
+        let epoch: UInt64
+        let task: Task<MetadataIndexDiskReadOutcome, Never>
+    }
+
     var metadataIndexUpdateTasksByFolder: [URL: MetadataIndexUpdateTask] = [:]
     var metadataIndexCacheByFolder: [URL: AgentSessionMetadataIndex] = [:]
     var metadataLocationsByFolder: [URL: WorkspaceSessionLocation] = [:]
+    var metadataIndexReadEpochByFolder: [URL: UInt64] = [:]
+    var metadataIndexWriteEpochByFolder: [URL: UInt64] = [:]
+    var metadataIndexSortedFolders: Set<URL> = []
+    var metadataIndexDiskReadStatesByFolder: [URL: MetadataIndexDiskReadState] = [:]
+    var metadataIndexDiskCommitTailsByFolder: [URL: Task<Void, Never>] = [:]
+    var metadataIndexLatestWriteTasksByFolder: [URL: (epoch: UInt64, task: Task<Void, Never>)] = [:]
 
     /// A nil delay retains synchronous index publication for standalone service consumers.
     /// App composition supplies the bounded coalescing window; tests can gate that same path.
