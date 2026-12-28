@@ -232,10 +232,7 @@ struct DomainWorkspaceAuthorityClient {
 
         let canonical: WorkspaceModel
         do {
-            canonical = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                documentBytes: outcomeWorkspace.document.documentBytes,
-                fileURL: outcomeWorkspace.document.fileURL
-            )
+            canonical = try await documentPreparation.projection(from: outcomeWorkspace.document)
         } catch {
             throw FolderWorkspaceResolutionFailure.projection(error)
         }
@@ -295,10 +292,7 @@ struct DomainWorkspaceAuthorityClient {
         }
         let canonical: WorkspaceModel
         do {
-            canonical = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                documentBytes: outcomeWorkspace.document.documentBytes,
-                fileURL: outcomeWorkspace.document.fileURL
-            )
+            canonical = try await documentPreparation.projection(from: outcomeWorkspace.document)
         } catch {
             throw FolderWorkspaceResolutionFailure.projection(error)
         }

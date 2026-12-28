@@ -293,4 +293,24 @@ actor WorkspaceDocumentPreparation {
         #endif
         return document
     }
+
+    func digest(for workspace: WorkspaceModel) throws -> String {
+        try Task.checkCancellation()
+        let digest = try DomainWorkspaceAuthorityClient.documentDigest(for: workspace)
+        try Task.checkCancellation()
+        return digest
+    }
+
+    func projection(
+        from document: DomainWorkspaceDocument,
+        preserveUnreadableDocument: Bool = true
+    ) throws -> WorkspaceModel {
+        try Task.checkCancellation()
+        let workspace = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+            document,
+            preserveUnreadableDocument: preserveUnreadableDocument
+        )
+        try Task.checkCancellation()
+        return workspace
+    }
 }

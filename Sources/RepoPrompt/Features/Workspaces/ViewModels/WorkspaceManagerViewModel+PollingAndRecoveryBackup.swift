@@ -694,10 +694,7 @@ extension WorkspaceManagerViewModel {
                   block.id == blockID,
                   block.base == nil,
                   snapshot.document.contentDigest == block.baseDigest,
-                  let base = try? Self.decodeDomainWorkspaceProjection(
-                      documentBytes: snapshot.document.documentBytes,
-                      fileURL: snapshot.document.fileURL
-                  )
+                  let base = try? Self.decodeDomainWorkspaceProjection(snapshot.document)
             else { return }
             block.base = base
             setRecoveryBackupBlock(block, for: workspaceID)
@@ -974,10 +971,7 @@ extension WorkspaceManagerViewModel {
     ) -> Bool {
         guard snapshot.document.workspaceID == workspaceID,
               snapshot.health.acceptsMutations,
-              let workspace = try? Self.decodeDomainWorkspaceProjection(
-                  documentBytes: snapshot.document.documentBytes,
-                  fileURL: snapshot.document.fileURL
-              )
+              let workspace = try? Self.decodeDomainWorkspaceProjection(snapshot.document)
         else { return false }
         return workspace.id == workspaceID
     }

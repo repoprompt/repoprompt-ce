@@ -507,8 +507,8 @@ final class AppDeepLinkRouter {
         func canonicalWorkspace() async -> WorkspaceModel? {
             let store = workspaceStore ?? AppDomainRuntimeComposition.shared.runtime.workspaceStore
             guard let snapshot = await store.canonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
-                  let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                      documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL,
+                  let workspace = try? await WorkspaceFileDecodeCache.shared.documentPreparation.projection(
+                      from: snapshot.document,
                       preserveUnreadableDocument: false
                   ), workspace.id == id, !workspace.isEphemeral, !workspace.composeTabsDecodeWasLossy,
                   workspace.consolidatedIntoWorkspaceID == nil else { return nil }
@@ -630,8 +630,8 @@ final class AppDeepLinkRouter {
         await Self.routeWorkspaceTarget(resolve: { () -> WorkspaceModel? in
             let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
             guard let snapshot = await store.canonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
-                  let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                      documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL
+                  let workspace = try? await WorkspaceFileDecodeCache.shared.documentPreparation.projection(
+                      from: snapshot.document
                   ), workspace.id == id, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
                   !self.windowStatesManager.isTerminating, !Task.isCancelled else { return nil }
             return workspace
@@ -767,9 +767,8 @@ final class AppDeepLinkRouter {
         }, resolveWorkspace: {
             let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
             guard let snapshot = await store.canonicalWorkspaceSnapshot(route.workspaceID), snapshot.health.acceptsMutations else { return nil }
-            return try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                documentBytes: snapshot.document.documentBytes,
-                fileURL: snapshot.document.fileURL,
+            return try? await WorkspaceFileDecodeCache.shared.documentPreparation.projection(
+                from: snapshot.document,
                 preserveUnreadableDocument: false
             )
         }, navigate: { window, workspace in

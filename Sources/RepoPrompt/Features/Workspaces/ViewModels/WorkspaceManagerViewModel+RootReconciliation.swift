@@ -777,7 +777,12 @@ extension WorkspaceManagerViewModel {
         guard snapshot.revisions.workingRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.workingRevision ?? 0),
               snapshot.revisions.savedRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.savedRevision ?? 0) else { return }
         do {
-            let canonical = try Self.decodeDomainWorkspaceProjection(documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL)
+            let canonical = try await WorkspaceFileDecodeCache.shared.documentPreparation.projection(
+                from: snapshot.document
+            )
+            guard !rootReconciliationClosing, workspaceIndex(for: workspaceID) != nil else { return }
+            guard snapshot.revisions.workingRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.workingRevision ?? 0),
+                  snapshot.revisions.savedRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.savedRevision ?? 0) else { return }
             applyDomainAuthorityBaseline(workspaceID: workspaceID, revisions: snapshot.revisions, digest: snapshot.document.contentDigest, health: snapshot.health, catalogRevision: domainWorkspaceCatalogRevision)
             observeCanonicalRoots(canonical, revisions: snapshot.revisions)
         } catch { reportDomainProjectionFailure(error) }

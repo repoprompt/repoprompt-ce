@@ -885,6 +885,41 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(cache.fileCacheStatsForTesting().entries, 0)
             XCTAssertEqual(cache.fileCacheStatsForTesting().decodedBytes, 0)
         }
+
+        @MainActor
+        func testDocumentPreparationDigestAndProjectionReuseKnownDigestCache() async throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.removeAllForTesting()
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("doc-prep-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let fileURL = dir.appendingPathComponent("workspace.json")
+
+            let workspace = WorkspaceModel(
+                name: "OffMainPrep",
+                repoPaths: ["/tmp/repo"],
+                composeTabs: [ComposeTabState(name: "T1", promptText: "hello")]
+            )
+            let preparedDoc = try await cache.documentPreparation.document(for: workspace, fileURL: fileURL)
+            let preparedDigest = try await cache.documentPreparation.digest(for: workspace)
+            XCTAssertEqual(preparedDigest, preparedDoc.contentDigest)
+            XCTAssertEqual(preparedDigest, try DomainWorkspaceAuthorityClient.documentDigest(for: workspace))
+
+            let first = try await cache.documentPreparation.projection(from: preparedDoc)
+            XCTAssertEqual(first.id, workspace.id)
+            let statsAfterFirst = cache.digestDecodeStatsForTesting()
+            XCTAssertEqual(statsAfterFirst.misses, 1)
+
+            // Subsequent projection via DomainWorkspaceDocument overload must hit the known-digest cache.
+            let second = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(preparedDoc)
+            let third = try await cache.documentPreparation.projection(from: preparedDoc)
+            XCTAssertEqual(second.id, workspace.id)
+            XCTAssertEqual(third.id, workspace.id)
+            let statsAfterWarm = cache.digestDecodeStatsForTesting()
+            XCTAssertEqual(statsAfterWarm.misses, 1)
+            XCTAssertEqual(statsAfterWarm.hits, statsAfterFirst.hits + 2)
+        }
     }
 #endif
 

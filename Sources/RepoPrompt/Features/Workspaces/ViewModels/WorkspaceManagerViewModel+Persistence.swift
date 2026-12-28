@@ -530,10 +530,15 @@ extension WorkspaceManagerViewModel {
            domainWorkspaceRevisionsByID[proposal.id]?.workingRevision != capture.revisions?.workingRevision
            || domainWorkspaceDigestsByID[proposal.id] != capture.digest
         {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .sortedKeys
-            let digest = try DomainContentDigest.sha256(encoder.encode(current))
-            guard digest == domainWorkspaceDigestsByID[proposal.id] else {
+            let expectedDigest = domainWorkspaceDigestsByID[proposal.id]
+            let digest = try await WorkspaceFileDecodeCache.shared.documentPreparation.digest(for: current)
+            guard !Task.isCancelled, isOwnSaveFenceCurrent(ownSaveFence, workspaceID: proposal.id) else {
+                throw WorkspacePersistenceFailure(category: .cancelled)
+            }
+            guard workspace(withID: proposal.id) == current,
+                  domainWorkspaceDigestsByID[proposal.id] == expectedDigest,
+                  digest == expectedDigest
+            else {
                 throw WorkspacePersistenceFailure(category: .workspaceChanged)
             }
         }
@@ -833,10 +838,24 @@ extension WorkspaceManagerViewModel {
                 // observed local model is exactly the canonical model it just read. Otherwise
                 // adopting this revision would rebase an unproven old payload onto newer data.
                 if capture.revisions == nil || capture.digest == nil {
-                    let canonical = try Self.decodeDomainWorkspaceProjection(
-                        documentBytes: existing.document.documentBytes,
-                        fileURL: existing.document.fileURL
+                    let canonical = try await WorkspaceFileDecodeCache.shared.documentPreparation.projection(
+                        from: existing.document
                     )
+                    guard !Task.isCancelled,
+                          isOwnSaveFenceCurrent(ownSaveFence, workspaceID: workspaceToSave.id)
+                    else {
+                        throw WorkspacePersistenceFailure(category: .cancelled)
+                    }
+                    guard domainAuthoritySaveCaptureIsCurrent(capture) else {
+                        return try await retryStaleDomainAuthoritySave(
+                            proposal: workspace, capture: capture, targetURL: targetURL,
+                            preserveDiskRepoPathsIfUnchangedSinceBaseline: preserveDiskRepoPathsIfUnchangedSinceBaseline,
+                            source: source, remainingRetryCount: remainingRetryCount,
+                            creationOperationID: creationOperationID, issueClearance: issueClearance,
+                            ownedPublicationGeneration: ownedPublicationGeneration, ownSaveFence: ownSaveFence,
+                            recaptureActivationGeneration: recaptureActivationGeneration
+                        )
+                    }
                     guard canonical == capture.localWorkspace else {
                         throw WorkspacePersistenceFailure(category: .workspaceChanged)
                     }
@@ -999,7 +1018,11 @@ extension WorkspaceManagerViewModel {
             guard remainingRetryCount > 0 else { throw rootFailure(.rootsChanging) }
             return try await persistRootEditThroughDomainAuthority(context, source: source, remainingRetryCount: remainingRetryCount - 1)
         }
-        let canonical = try Self.decodeDomainWorkspaceProjection(documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL)
+        let canonical = try await WorkspaceFileDecodeCache.shared.documentPreparation.projection(
+            from: snapshot.document
+        )
+        try Task.checkCancellation()
+        guard rootEditIsCurrent(context) else { throw rootFailure(workspace(withID: context.workspaceID) == nil ? .workspaceUnavailable : .staleInvocation) }
         let rootWriteBaseline = fullDocumentWriteBaseline(workspaceID: context.workspaceID).flatMap { baseline in
             baseline.workingRevision == snapshot.revisions.workingRevision && baseline.contentDigest == snapshot.document.contentDigest ? baseline : nil
         }
@@ -1031,19 +1054,38 @@ extension WorkspaceManagerViewModel {
             return try await persistRootEditThroughDomainAuthority(context, source: source, remainingRetryCount: remainingRetryCount - 1)
         }
         try validateConsolidationLifecycle(prepared)
+        let preparedDocument = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(
+            for: prepared,
+            fileURL: targetURL
+        )
+        try Task.checkCancellation()
+        guard rootEditIsCurrent(context) else { throw rootFailure(workspace(withID: context.workspaceID) == nil ? .workspaceUnavailable : .staleInvocation) }
+        guard workspace(withID: context.workspaceID) == current,
+              stateVersionByWorkspaceID[context.workspaceID, default: 0] == version,
+              domainWorkspaceRevisionsByID[context.workspaceID] == revision,
+              domainWorkspaceDigestsByID[context.workspaceID] == digest
+        else {
+            guard remainingRetryCount > 0 else { throw rootFailure(.rootsChanging) }
+            return try await persistRootEditThroughDomainAuthority(context, source: source, remainingRetryCount: remainingRetryCount - 1)
+        }
         let operationIDs = DomainWorkspaceSaveOperationIDs()
         if let rootWriteBaseline {
             // A root patch may advance already-adopted whole-model ancestry while retaining a
             // legitimate local draft. A fresh but unadopted peer snapshot cannot receive credit.
-            try registerPendingFullDocumentWrite(prepared, baseline: rootWriteBaseline, operationIDs: [operationIDs.working, operationIDs.saved], permitsLocalDescendants: true)
+            try registerPendingFullDocumentWrite(
+                prepared,
+                baseline: rootWriteBaseline,
+                operationIDs: [operationIDs.working, operationIDs.saved],
+                permitsLocalDescendants: true,
+                preparedDigest: preparedDocument.contentDigest
+            )
         }
         defer {
             pendingFullDocumentWrites.removeValue(forKey: operationIDs.working)
             pendingFullDocumentWrites.removeValue(forKey: operationIDs.saved)
         }
         let phased = try await client.saveFailClosed(
-            prepared,
-            fileURL: targetURL,
+            preparedDocument,
             expectedWorkspaceRevision: revision.workingRevision,
             expectedContentDigest: digest,
             operationIDs: operationIDs
@@ -1258,6 +1300,18 @@ extension WorkspaceManagerViewModel {
             return true
         }
         return decoded.workspace.composeTabsDecodeWasLossy
+    }
+
+    nonisolated static func decodeDomainWorkspaceProjection(
+        _ document: DomainWorkspaceDocument,
+        preserveUnreadableDocument: Bool = true
+    ) throws -> WorkspaceModel {
+        try decodeDomainWorkspaceProjection(
+            documentBytes: document.documentBytes,
+            fileURL: document.fileURL,
+            knownDigest: document.contentDigest,
+            preserveUnreadableDocument: preserveUnreadableDocument
+        )
     }
 
     nonisolated static func decodeDomainWorkspaceProjection(
