@@ -65,7 +65,7 @@ final class WorkspaceAgentCanonicalFreshAdmission {
             guard await adapters.validateSource(), claim == nil,
                   let baseline = await authority.canonicalWorkspaceSnapshot(workspaceID),
                   baseline.health.acceptsMutations,
-                  let workspace = try? Self.decode(baseline.document), workspace.id == workspaceID, !workspace.isEphemeral,
+                  let workspace = try? await Self.decodeOffMain(baseline.document), workspace.id == workspaceID, !workspace.isEphemeral,
                   !Task.isCancelled, adapters.sourceIsCurrent(), adapters.provesSourceInSnapshot(baseline)
             else { return WorkspaceAgentFreshAdmission.rejected("workspace_changed", reason: .workspaceChanged) }
             let preparation = WorkspaceAgentFreshAdmission.prepare(
@@ -166,13 +166,17 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         let sourceUnchanged = await adapters.validateSource()
         let after = await authority.canonicalWorkspaceSnapshot(identity.workspaceID)
         let isCancelled = Task.isCancelled
-        let currentCarrier = after.flatMap { snapshot -> ComposeTabState? in
-            guard let workspace = try? Self.decode(snapshot.document),
-                  WorkspaceAgentAdmissionDocument.recoveryProjection(
-                      in: workspace, identity: identity, mutation: recoveryMutation
-                  ).containsIdentity
-            else { return nil }
-            return workspace.composeTabs.first { $0.id == identity.tabID }
+        let currentCarrier: ComposeTabState? = if let after {
+            await {
+                guard let workspace = try? await Self.decodeOffMain(after.document),
+                      WorkspaceAgentAdmissionDocument.recoveryProjection(
+                          in: workspace, identity: identity, mutation: recoveryMutation
+                      ).containsIdentity
+                else { return nil }
+                return workspace.composeTabs.first { $0.id == identity.tabID }
+            }()
+        } else {
+            nil
         }
         let sourceSharesSnapshot = after.map {
             $0.health.acceptsMutations && $0.hasSamePlacement(as: baseline) && adapters.provesSourceInSnapshot($0)
@@ -215,11 +219,24 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         defer { timing.end() }
         for _ in 0 ..< 4 {
             guard adapters.provesSourceInSnapshot(current),
-                  let insertion = Self.inserting(
+                  let plan = Self.insertionPlan(
                       tab, bindingEmptyTabID: bindingEmptyTabID, bindingEmptyTabName: bindingEmptyTabName, in: model
                   ) else { break }
-            emptyTabRestore = insertion.restore
-            let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: insertion.workspace, fileURL: current.document.fileURL)
+            emptyTabRestore = plan.restore
+            let document: DomainWorkspaceDocument
+            do {
+                document = try await WorkspaceFileDecodeCache.shared.documentPreparation.publishingCanonicalAgentCarrier(
+                    in: current.document,
+                    contextID: tab.id,
+                    sessionID: plan.sessionID,
+                    renameTo: plan.renameTo,
+                    tabModified: plan.tabModified,
+                    workspaceModified: plan.workspaceModified,
+                    insertingTab: plan.insertingTab
+                )
+            } catch is DomainWorkspaceDocumentError {
+                break
+            }
             guard await validateOrigin() else { break }
             timing.recordSaveAttempt()
             let working = await authority.store.replaceWorkingAgentCarrier(
@@ -244,7 +261,7 @@ final class WorkspaceAgentCanonicalFreshAdmission {
                   let latest = await authority.canonicalWorkspaceSnapshot(workspace.id),
                   latest.revisions.workingRevision > current.revisions.workingRevision,
                   latest.health.acceptsMutations, latest.hasSamePlacement(as: baseline),
-                  let decoded = try? Self.decode(latest.document)
+                  let decoded = try? await Self.decodeOffMain(latest.document)
             else { break }
             current = latest
             model = decoded
@@ -252,13 +269,20 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         return last
     }
 
-    private static func inserting(
+    private struct InsertionPlan {
+        let sessionID: UUID
+        let renameTo: String?
+        let tabModified: Date
+        let workspaceModified: Date
+        let insertingTab: ComposeTabState?
+        let restore: AgentProvisionalAdmissionClaim.EmptyTabRestore
+    }
+
+    private static func insertionPlan(
         _ tab: ComposeTabState, bindingEmptyTabID: UUID?, bindingEmptyTabName: String?, in workspace: WorkspaceModel
-    ) -> (workspace: WorkspaceModel, restore: AgentProvisionalAdmissionClaim.EmptyTabRestore)? {
+    ) -> InsertionPlan? {
         let carriers = workspace.composeTabs + workspace.stashedTabs.map(\.tab)
         guard let sessionID = tab.activeAgentSessionID, !carriers.contains(where: { $0.activeAgentSessionID == sessionID }) else { return nil }
-        var proposed = workspace
-        var carrier = tab
         var restore = AgentProvisionalAdmissionClaim.EmptyTabRestore()
         if let bindingEmptyTabID {
             guard tab.id == bindingEmptyTabID,
@@ -266,21 +290,34 @@ final class WorkspaceAgentCanonicalFreshAdmission {
                   let index = workspace.composeTabs.firstIndex(where: { $0.id == tab.id && $0.activeAgentSessionID == nil })
             else { return nil }
             // Rebase the binding onto the latest tab; the prepared tab only identifies the writer.
-            carrier = workspace.composeTabs[index]
+            let carrier = workspace.composeTabs[index]
             restore.wasForegroundDraft = carrier.isForegroundAgentDraft
+            var renameTo: String?
             if carrier.hasDefaultName, let bindingEmptyTabName, carrier.name != bindingEmptyTabName {
                 restore.rename = .init(applied: bindingEmptyTabName, original: carrier.name)
-                carrier.name = bindingEmptyTabName
+                renameTo = bindingEmptyTabName
             }
-            carrier.activeAgentSessionID = sessionID
-            carrier.lastModified = max(carrier.lastModified, tab.lastModified)
-            proposed.composeTabs[index] = carrier
-        } else {
-            guard !carriers.contains(where: { $0.id == tab.id }) else { return nil }
-            proposed.composeTabs.append(tab)
+            let tabModified = max(carrier.lastModified, tab.lastModified)
+            let workspaceModified = max(workspace.dateModified, tabModified)
+            return InsertionPlan(
+                sessionID: sessionID,
+                renameTo: renameTo,
+                tabModified: tabModified,
+                workspaceModified: workspaceModified,
+                insertingTab: nil,
+                restore: restore
+            )
         }
-        proposed.dateModified = max(workspace.dateModified, carrier.lastModified)
-        return (proposed, restore)
+        guard !carriers.contains(where: { $0.id == tab.id }) else { return nil }
+        let workspaceModified = max(workspace.dateModified, tab.lastModified)
+        return InsertionPlan(
+            sessionID: sessionID,
+            renameTo: nil,
+            tabModified: tab.lastModified,
+            workspaceModified: workspaceModified,
+            insertingTab: tab,
+            restore: restore
+        )
     }
 
     private static func acceptedRevision(
@@ -398,6 +435,12 @@ final class WorkspaceAgentCanonicalFreshAdmission {
     private func releaseReservation(_ identity: AgentProvisionalAdmissionIdentity) {
         ownsPreparedWriter = nil
         coordinator.releaseProvisionalSession(workspaceID: identity.workspaceID, sessionID: identity.sessionID, ownerID: identity.recoveryID)
+    }
+
+    private static func decodeOffMain(_ document: DomainWorkspaceDocument) async throws -> WorkspaceModel {
+        let workspace = try await WorkspaceFileDecodeCache.shared.documentPreparation.sessionWorkspace(from: document)
+        guard !workspace.composeTabsDecodeWasLossy else { throw WorkspaceAgentCanonicalAdmissionFailure.lossyWorkspace }
+        return workspace
     }
 
     private static func decode(_ document: DomainWorkspaceDocument) throws -> WorkspaceModel {

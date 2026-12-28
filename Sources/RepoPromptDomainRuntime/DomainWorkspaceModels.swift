@@ -249,6 +249,12 @@ private final class DomainWorkspaceContextCache: Sendable {
         }
     }
 
+    func peekDigestTable(for key: DigestTableKey) -> [UUID: String]? {
+        lock.withLock { state in
+            state.digestTables[key]?.digests
+        }
+    }
+
     func digestTable(for key: DigestTableKey) -> [UUID: String]? {
         lock.withLock { state in
             guard let entry = state.digestTables[key] else {
@@ -907,7 +913,7 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
     package func bindingAgentSession(
         _ sessionID: UUID, to contextID: UUID, insertingDraft: Data?, legacyTab: Data? = nil, modified: Date
     ) throws -> DomainWorkspaceDocument {
-        try patchingAgentTab(contextID, insertingDraft: insertingDraft, legacyTab: legacyTab, modified: modified) { tab in
+        try patchingAgentTab(contextID, insertingDraft: insertingDraft, legacyTab: legacyTab, modified: modified) { tab, _, _ in
             guard tab["activeAgentSessionID"] == nil || tab["activeAgentSessionID"] is NSNull else {
                 throw DomainWorkspaceDocumentError.invalidContext(contextID)
             }
@@ -916,12 +922,66 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
         }
     }
 
+    /// Publish a background/MCP agent session carrier by either binding an existing unbound
+    /// compose tab (with optional rename) or appending a newly encoded tab directly on the
+    /// canonical JSON. Preserves unrecognized fields on sibling tabs and carries forward
+    /// cached per-tab digests in O(1).
+    package func patchingCanonicalAgentCarrier(
+        contextID: UUID,
+        sessionID: UUID,
+        renameTo newName: String?,
+        tabModified: Date,
+        workspaceModified: Date,
+        insertingTab: Data?
+    ) throws -> DomainWorkspaceDocument {
+        try patchingAgentTab(
+            contextID,
+            insertingDraft: insertingTab,
+            modified: tabModified,
+            workspaceModified: workspaceModified
+        ) { tab, allTabs, stashedTabs in
+            let sessionIDString = sessionID.uuidString
+            for raw in allTabs {
+                guard let existing = raw as? [String: Any] else { continue }
+                if (existing["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID,
+                   insertingTab != nil
+                {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+                if (existing["activeAgentSessionID"] as? String)?.caseInsensitiveCompare(sessionIDString) == .orderedSame {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+            }
+            for stash in stashedTabs {
+                let archived = (stash as? [String: Any])?["tab"] as? [String: Any]
+                if (archived?["activeAgentSessionID"] as? String)?.caseInsensitiveCompare(sessionIDString) == .orderedSame {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+            }
+            if insertingTab == nil {
+                guard tab["activeAgentSessionID"] == nil || tab["activeAgentSessionID"] is NSNull else {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+                if let newName {
+                    tab["name"] = newName
+                }
+                tab["activeAgentSessionID"] = sessionIDString
+                tab.removeValue(forKey: "isForegroundAgentDraft")
+            } else {
+                guard (tab["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)) == sessionID else {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+                tab.removeValue(forKey: "isForegroundAgentDraft")
+            }
+        }
+    }
+
     /// Change just the presentation fields of the bound tab. A model round trip would
     /// discard unrecognized fields and can inadvertently change execution identity.
     package func patchingAgentTabName(
         _ name: String, contextID: UUID, sessionID: UUID, modified: Date
     ) throws -> DomainWorkspaceDocument {
-        try patchingAgentTab(contextID, modified: modified) { tab in
+        try patchingAgentTab(contextID, modified: modified) { tab, _, _ in
             guard (tab["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)) == sessionID else {
                 throw DomainWorkspaceDocumentError.invalidContext(contextID)
             }
@@ -930,8 +990,9 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
     }
 
     private func patchingAgentTab(
-        _ contextID: UUID, insertingDraft: Data? = nil, legacyTab: Data? = nil, modified: Date,
-        _ edit: (inout [String: Any]) throws -> Void
+        _ contextID: UUID, insertingDraft: Data? = nil, legacyTab: Data? = nil,
+        modified: Date, workspaceModified: Date? = nil,
+        _ edit: (inout [String: Any], [Any], [Any]) throws -> Void
     ) throws -> DomainWorkspaceDocument {
         try Task.checkCancellation()
         return try autoreleasepool {
@@ -939,6 +1000,8 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
                   var tabs = (object["composeTabs"] is NSNull ? [] : object["composeTabs"] ?? []) as? [Any],
                   tabs.count == metadata.contexts.count
             else { throw DomainWorkspaceDocumentError.invalidTopLevel }
+            let stashedTabs = (object["stashedTabs"] as? [Any]) ?? []
+            let priorTabs = tabs
             let index: Int
             if let insertingDraft {
                 guard !metadata.contexts.contains(where: { $0.identity.contextID == contextID }) else {
@@ -967,16 +1030,19 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
             else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
             // Metadata rejects duplicate active IDs, but intentionally normalizes away
             // collisions with stashed IDs. A write must not pick a winner in that case.
-            for stash in (object["stashedTabs"] as? [Any]) ?? [] {
+            for stash in stashedTabs {
                 let archived = (stash as? [String: Any])?["tab"] as? [String: Any]
                 if (archived?["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID {
                     throw DomainWorkspaceDocumentError.invalidContext(contextID)
                 }
             }
-            try edit(&tab)
+            try edit(&tab, priorTabs, stashedTabs)
             tab["lastModified"] = modified.timeIntervalSinceReferenceDate
             tabs[index] = tab
             object["composeTabs"] = tabs
+            if let workspaceModified {
+                object["dateModified"] = workspaceModified.timeIntervalSinceReferenceDate
+            }
             try Task.checkCancellation()
             let bytes = try JSONSerialization.data(withJSONObject: object)
             try Task.checkCancellation()
@@ -1040,7 +1106,18 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
             withJSONObject: object,
             options: [.sortedKeys]
         )
-        return try Self.decode(documentBytes: patchedBytes, fileURL: fileURL)
+        let updated = try Self.decode(documentBytes: patchedBytes, fileURL: fileURL)
+        // Metadata patches never modify composeTabs; carry forward any warm per-tab digest
+        // table in O(1) so persistence does not re-hash every tab on workspace switch / lastUsed.
+        if let original = metadata.contexts.first?.deferredIndexIfShared(across: metadata.contexts),
+           original.workspaceDigest == contentDigest,
+           let next = updated.metadata.contexts.first?.deferredIndex,
+           let cached = DomainWorkspaceContextCache.shared.peekDigestTable(for: original.digestTableKey),
+           cached.count == updated.metadata.contexts.count
+        {
+            DomainWorkspaceContextCache.shared.storeDigestTable(cached, for: next.digestTableKey, extracted: false)
+        }
+        return updated
     }
 }
 

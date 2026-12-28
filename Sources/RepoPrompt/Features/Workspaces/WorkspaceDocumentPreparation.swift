@@ -218,6 +218,29 @@ actor WorkspaceDocumentPreparation {
         )
     }
 
+    /// Publish a canonical background/MCP agent carrier directly on canonical JSON so
+    /// subagent/MCP session creation never re-encodes or re-hashes every sibling tab.
+    func publishingCanonicalAgentCarrier(
+        in document: DomainWorkspaceDocument,
+        contextID: UUID,
+        sessionID: UUID,
+        renameTo newName: String?,
+        tabModified: Date,
+        workspaceModified: Date,
+        insertingTab: ComposeTabState?
+    ) throws -> DomainWorkspaceDocument {
+        try Task.checkCancellation()
+        let encodedTab = try insertingTab.map { try JSONEncoder().encode($0) }
+        return try document.patchingCanonicalAgentCarrier(
+            contextID: contextID,
+            sessionID: sessionID,
+            renameTo: newName,
+            tabModified: tabModified,
+            workspaceModified: workspaceModified,
+            insertingTab: encodedTab
+        )
+    }
+
     /// The session may have been named while the provider was preparing a reply.
     /// Check the exact document that will be patched, on the same actor as first send.
     func namingDefaultAgentTab(
