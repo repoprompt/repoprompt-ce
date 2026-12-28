@@ -31,6 +31,10 @@ if case let .policyAdministration(arguments) = mode {
     await exit(RuntimePolicyAdministration.run(arguments: arguments))
 }
 
+if case let .exportChatGPTPlugin(arguments) = mode {
+    exit(ChatGPTPluginExport.run(arguments: arguments))
+}
+
 if DirectHeadlessChildBridge.isRequested() {
     do {
         try await DirectHeadlessChildBridge.run()
@@ -134,7 +138,7 @@ case let .interactive(options):
     service = InteractiveMCPService(options: options, logger: log)
 case let .exec(options):
     service = ExecMCPService(options: options, logger: log)
-case .policyAdministration, .agentsMapSend, .externalClientSend:
+case .policyAdministration, .exportChatGPTPlugin, .agentsMapSend, .externalClientSend:
     fatalError("Dedicated commands exit before service composition")
 }
 

@@ -42,6 +42,32 @@ private struct CompletedCatalogList {
 }
 
 extension ServerNetworkManager {
+    func workspacePanel(for connectionID: UUID) -> MCPWorkspaceApp? {
+        guard runIDByConnectionID[connectionID] == nil, runPurpose(for: connectionID) == .unknown,
+              MCPClientPresentation.supportsWorkspacePanel(clientIdentifier(forConnection: connectionID))
+        else { return nil }
+        return MCPClientPresentation.workspaceResource
+    }
+
+    /// Recheck the same catalog that advertised the entry point, including disabled
+    /// tools and the socket incarnation. Never build an independent UI allowlist.
+    func workspacePanelTools(for connectionID: UUID, opening: Bool) async throws -> [String]? {
+        // Ordinary clients and run-scoped sockets also use bind_context.list.
+        // Leave their results alone, even if they supply custom UI metadata.
+        guard workspacePanel(for: connectionID) != nil else {
+            if !opening { return nil }
+            throw MCPError.invalidParams("The RepoPrompt workspace panel is unavailable.")
+        }
+        guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else {
+            throw MCPError.invalidParams("The RepoPrompt workspace connection is no longer available.")
+        }
+        let tools = try await handleListTools(incarnation: incarnation).tools
+        guard runCatalogSocketIsCurrent(incarnation), workspacePanel(for: connectionID) != nil,
+              tools.contains(where: { $0.name == MCPWorkspaceApp.openToolName })
+        else { throw MCPError.invalidParams("The workspace panel requires context discovery on this connection.") }
+        return tools.map(\.name)
+    }
+
     private enum AgentsMapSendMethod: MCP.Method {
         static let name = AgentsMapDirectSend.method
         typealias Parameters = AgentsMapDirectSend.Request
@@ -193,76 +219,7 @@ extension ServerNetworkManager {
             return await service.handleExternalClient(request)
         }
 
-        // ------------------------------------------------------------------
-        //  prompts/list
-        // ------------------------------------------------------------------
-        await server.withMethodHandler(ListPrompts.self) { _ in
-            connectionLog("Handling ListPrompts request for \(connectionID)")
-            return await ListPrompts.Result(prompts: MCPPromptRegistry.listPrompts(agent: self.workflowPromptContext(for: connectionID)))
-        }
-
-        // ------------------------------------------------------------------
-        //  prompts/get
-        // ------------------------------------------------------------------
-        await server.withMethodHandler(GetPrompt.self) { params in
-            connectionLog("Handling GetPrompt request name=\(params.name) for \(connectionID)")
-            let promptArguments = params.arguments?.mapValues { Value.string($0) }
-            return try await MCPPromptRegistry.getPrompt(named: params.name, arguments: promptArguments, agent: self.workflowPromptContext(for: connectionID))
-        }
-
-        // ------------------------------------------------------------------
-        //  resources/list
-        // ------------------------------------------------------------------
-        await server.withMethodHandler(ListResources.self) { _ in
-            connectionLog("Handling ListResources request for \(connectionID)")
-            return ListResources.Result(
-                resources: [
-                    Resource(
-                        name: "RepoPrompt Instructions",
-                        uri: "repoprompt://instructions",
-                        description: "Usage instructions for RepoPrompt MCP tools - read this to understand how to effectively use the available tools",
-                        mimeType: "text/plain"
-                    )
-                ],
-                nextCursor: nil
-            )
-        }
-
-        // ------------------------------------------------------------------
-        //  resources/templates/list
-        // ------------------------------------------------------------------
-        await server.withMethodHandler(ListResourceTemplates.self) { _ in
-            connectionLog("Handling ListResourceTemplates request for \(connectionID)")
-            return ListResourceTemplates.Result(templates: [], nextCursor: nil)
-        }
-
-        // ------------------------------------------------------------------
-        //  resources/read
-        // ------------------------------------------------------------------
-        await server.withMethodHandler(ReadResource.self) { [weak self] params in
-            guard let self else { throw MCPError.internalError("Server unavailable") }
-            connectionLog("Handling ReadResource request for \(connectionID), uri=\(params.uri)")
-
-            switch params.uri {
-            case "repoprompt://instructions":
-                let hydratedPolicy = await hydratePersistedAgentModePolicyForConnectionIfNeeded(
-                    connectionID: connectionID,
-                    reason: "resources/read-instructions"
-                )
-                let purpose = await effectivePolicyState(for: connectionID).purpose
-                if hydratedPolicy {
-                    mcpPolicyLog("hydrated policy before resources/read instructions connection=\(connectionID) purpose=\(purpose.rawValue)")
-                }
-                let codeMapsDisabled = await MainActor.run { GlobalSettingsStore.shared.globalCodeMapsDisabled() }
-                return ReadResource.Result(
-                    contents: [
-                        .text(RepoPromptMCPInstructions.text(for: purpose, codeMapsDisabled: codeMapsDisabled), uri: params.uri, mimeType: "text/plain")
-                    ]
-                )
-            default:
-                throw MCPError.invalidParams("Unknown resource URI: \(params.uri)")
-            }
-        }
+        await MCPClientPresentation.register(on: server, manager: self, connectionID: connectionID)
 
         // ------------------------------------------------------------------
         //  tools/list  (UPDATED)
@@ -614,6 +571,9 @@ extension ServerNetworkManager {
             }
         #endif
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
+        if policy.purpose == .unknown, let entry = workspacePanel(for: connectionID)?.openingTool(in: tools) {
+            tools.append(entry)
+        }
         let returnedSessionLinkPresence = tools.contains { $0.name == MCPWindowToolName.agentSessionLink }
         let qualifiedOfferExpiry = offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil
         let completion = try await completeRunCatalogObservation(

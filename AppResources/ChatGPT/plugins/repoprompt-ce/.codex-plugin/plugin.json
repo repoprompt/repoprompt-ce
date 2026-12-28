@@ -1,0 +1,32 @@
+{
+  "name": "repoprompt-ce",
+  "version": "1.0.0",
+  "description": "Connect ChatGPT on this Mac to RepoPrompt CE's open projects, code context, Git changes, Oracle conversations and agent sessions.",
+  "author": { "name": "RepoPrompt CE contributors" },
+  "repository": "https://github.com/repoprompt/repoprompt-ce",
+  "license": "Apache-2.0",
+  "keywords": ["repoprompt", "rpce", "code", "context", "git", "oracle", "mcp"],
+  "requires_local_executor": true,
+  "skills": "./skills/",
+  "extensions": {
+    "com.openai": { "onboardingSkill": "./skills/setup/SKILL.md" }
+  },
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "RepoPrompt CE",
+    "shortDescription": "Explore code and bring the right files into chat",
+    "longDescription": "Choose a project open in RepoPrompt CE. Find implementations, inspect changes, and assemble full files, line ranges and CodeMaps with native token counts. Use CE’s editing, Oracle and agent tools when requested. Requires RepoPrompt CE on this Mac with MCP enabled. Tool results enter the conversation. Configured providers may charge for runs.",
+    "developerName": "RepoPrompt CE contributors",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "brandColor": "#C34C25",
+    "composerIcon": "./assets/repoprompt.png",
+    "logo": "./assets/repoprompt.png",
+    "websiteURL": "https://github.com/repoprompt/repoprompt-ce",
+    "defaultPrompt": [
+      "Show my open projects and the context selected in RepoPrompt CE.",
+      "Review my uncommitted changes, including the callers and tests they affect.",
+      "Find the code behind this bug and build a focused context under 20,000 tokens."
+    ]
+  }
+}

@@ -1,5 +1,7 @@
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptShared
 import XCTest
 
@@ -171,6 +173,58 @@ final class MCPConfigExportServiceTests: XCTestCase {
     private func temporaryRoot() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("MCPConfigExportServiceTests-\(UUID().uuidString)", isDirectory: true)
+    }
+}
+
+// MARK: - ChatGPT desktop MCP configuration
+
+@MainActor
+final class ChatGPTPluginInstallerTests: XCTestCase {
+    func testPanelPresentationRecognizesTheDesktopHostWithoutMatchingUnrelatedClients() {
+        for name in ["codex-mcp-client", "Codex MCP Client v1.2", "ChatGPT", "ChatGPT-Desktop"] {
+            XCTAssertTrue(MCPClientPresentation.supportsWorkspacePanel(name))
+        }
+        for name in ["codex-mcp-client-preview", "NotChatGPT", "claude-code", "rpce-cli"] {
+            XCTAssertFalse(MCPClientPresentation.supportsWorkspacePanel(name))
+        }
+        XCTAssertFalse(MCPClientPresentation.supportsWorkspacePanel(nil))
+    }
+
+    /// The integration uses only the exact package verified by make codex-acquire,
+    /// without a user runtime, an MCP connection or a model request.
+    func testPinnedManagerRegistersAndUpdatesThePluginInAFreshProfile() async throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let version = CodexRuntimeAuthority.bundledVersion.description
+        let package = repo.appendingPathComponent(".build/codex-runtime/\(version)")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: package.path), "Requires make codex-acquire CODEX_ARCH=host")
+        let home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Fixture \(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let resources = home.appendingPathComponent("Resources")
+        let bundled = resources.appendingPathComponent("BundledRuntimes")
+        try FileManager.default.createDirectory(at: bundled, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: bundled.appendingPathComponent("Codex"), withDestinationURL: package)
+        let runtime = try CodexRuntimeAuthority.resolve(resourcesURL: resources).get()
+        let source = home.appendingPathComponent("Application Support/CE/ChatGPT")
+        for helper in ["CE Debug", "CE Debug", "Moved CE Debug"] {
+            let plugin = try ChatGPTPluginPackage(
+                templates: repo.appendingPathComponent("AppResources/ChatGPT"),
+                server: .init(command: home.appendingPathComponent(helper).path, args: ["--backend", "app"]), flavor: .debug
+            )
+            let installed = try await ChatGPTPluginInstaller.run(.install, plugin: plugin, source: source, home: home, executable: runtime.executableURL)
+            let checked = try await ChatGPTPluginInstaller.run(.check, plugin: plugin, source: source, home: home, executable: runtime.executableURL)
+            let createdAt = try XCTUnwrap(installed.copyCreatedAt)
+            XCTAssertEqual(checked.source, source)
+            XCTAssertEqual(checked.copyCreatedAt, createdAt, "Check must preserve the installation time")
+            XCTAssertTrue(checked.suggestsRestart(launchedAt: createdAt.addingTimeInterval(-1)))
+            XCTAssertFalse(checked.suggestsRestart(launchedAt: createdAt.addingTimeInterval(1)))
+            XCTAssertFalse(checked.suggestsRestart(launchedAt: nil))
+            try plugin.verify(at: home.appendingPathComponent(".codex/plugins/cache/\(plugin.marketplace)/\(plugin.name)/\(plugin.version)"))
+            let config = try String(contentsOf: home.appendingPathComponent(".codex/config.toml"), encoding: .utf8)
+            XCTAssertTrue(config.contains(plugin.pluginID))
+            XCTAssertTrue(config.contains(source.path))
+        }
     }
 }
 
