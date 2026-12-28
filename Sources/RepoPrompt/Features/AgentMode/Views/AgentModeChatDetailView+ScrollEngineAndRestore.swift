@@ -450,12 +450,19 @@ extension AgentModeChatDetailView {
     }
 
     func handleToggleFoldAllToolsTap() {
-        let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let nextExpanded = transcriptUI.activeBulkToolFoldTarget(for: currentTabID, workspaceID: ownerWorkspaceID) == false
-        transcriptUI.setAllToolDisclosures(expanded: nextExpanded, workspaceID: ownerWorkspaceID, tabID: currentTabID)
-        for block in visibleTranscriptBlocks where block.supportsActivityExpansion {
-            transcriptBlockExpansion[block.id] = nextExpanded
-            transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
+        guard let tabID = transcriptDisclosureTabID, tabID == currentTabID else { return }
+        let expand = hasFoldedTranscriptContent
+        if expand, hasLoadableOlderHistory, !isPinnedToLiveBottom {
+            prepareHistoryPrepend(revealsArchivedHistory: shouldShowStreamingHistoryIndicator, expandsExistingRows: true)
+        }
+        transcriptUI.disclosures.setAllToolDisclosures(
+            expanded: expand, workspaceID: transcriptDisclosureWorkspaceID, tabID: tabID
+        )
+        if expand {
+            if hasCollapsedHistoryRangeBlock { expandTranscriptWindowIfNeeded(preservingTopAnchor: true) }
+            if shouldShowStreamingHistoryIndicator {
+                revealCompressedHistoryIfNeeded(userInitiated: true, preservingTopAnchor: true)
+            }
         }
         syncScrollOverlayButtons()
     }
@@ -499,13 +506,13 @@ extension AgentModeChatDetailView {
         #endif
     }
 
-    func loadOlderHistoryPreservingAnchor() {
-        guard hasLoadableOlderHistory else { return }
+    private func prepareHistoryPrepend(revealsArchivedHistory: Bool, expandsExistingRows: Bool = false) {
         if let pending = AgentTranscriptHistoryNavigationPolicy.makePendingPrependAnchor(
             tabID: currentTabID,
             blocks: visibleTranscriptBlocks,
             metrics: scrollMetrics,
-            revealsArchivedHistory: !hasCollapsedHistoryRangeBlock
+            revealsArchivedHistory: revealsArchivedHistory,
+            expandsExistingRows: expandsExistingRows
         ) {
             scrollEngine.historyPrepend.pendingAnchor = pending
             invalidatePinnedMaintenance(.detached)
@@ -513,6 +520,11 @@ extension AgentModeChatDetailView {
             detachFromLiveBottom(markUserDetached: true)
         }
         scrollEngine.historyPrepend.isArmedForTopAutoLoad = false
+    }
+
+    func loadOlderHistoryPreservingAnchor() {
+        guard hasLoadableOlderHistory else { return }
+        prepareHistoryPrepend(revealsArchivedHistory: !hasCollapsedHistoryRangeBlock)
         if hasCollapsedHistoryRangeBlock {
             expandTranscriptWindowIfNeeded(preservingTopAnchor: true)
         } else if shouldShowStreamingHistoryIndicator {

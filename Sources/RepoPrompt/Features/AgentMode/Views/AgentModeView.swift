@@ -335,19 +335,15 @@ struct AgentModeChatDetailView: View {
         let currentIndex = resolvedNavigationResponseIndex
         let canHopPrevious = hasMultipleResponses && (currentIndex > 0 || hasLoadableOlderHistory)
         let canHopNext = hasMultipleResponses && (currentIndex < responseIDs.count - 1 || !isNearBottom)
-        let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let areToolsFolded = transcriptUI.activeBulkToolFoldTarget(
-            for: currentTabID,
-            workspaceID: ownerWorkspaceID
-        ) == false
+        let hasFoldedContent = hasFoldedTranscriptContent
         scrollEngine.scrollOverlayButtonStore.update(
             showScrollToBottom: shouldShowScrollToBottomButton,
             showScrollToTop: shouldShowScrollToTopButton,
             showResponseHopControls: hasMultipleResponses,
             canHopToPreviousResponse: canHopPrevious,
             canHopToNextResponse: canHopNext,
-            hasExpandableToolContent: hasExpandableToolContent,
-            areToolsBulkFolded: areToolsFolded,
+            hasExpandableToolContent: hasExpandableToolContent || hasFoldedContent,
+            areToolsBulkFolded: hasFoldedContent,
             showStressForceDetach: showForceDetach
         )
     }
@@ -443,14 +439,18 @@ struct AgentModeChatDetailView: View {
         nonmutating set { scrollEngine.pendingCompressionRestoreStrategy = newValue }
     }
 
-    var transcriptBlockExpansion: [String: Bool] {
-        get { presentation.transcriptBlockExpansion }
-        nonmutating set { presentation.transcriptBlockExpansion = newValue }
+    var transcriptDisclosureTabID: UUID? {
+        transcriptPresentation.tabID ?? transcriptSnapshot.currentTabID ?? currentTabID
     }
 
-    var transcriptBlockDefaultExpansion: [String: Bool] {
-        get { presentation.transcriptBlockDefaultExpansion }
-        nonmutating set { presentation.transcriptBlockDefaultExpansion = newValue }
+    var transcriptDisclosureWorkspaceID: UUID? {
+        transcriptSnapshot.paneTarget.scope?.owner.workspaceID ?? oracleViewModel.workspaceManager.activeWorkspaceID
+    }
+
+    var hasFoldedTranscriptContent: Bool {
+        hasLoadableOlderHistory || transcriptUI.disclosures.summary(
+            for: transcriptDisclosureTabID, workspaceID: transcriptDisclosureWorkspaceID
+        ).hasFoldedContent
     }
 
     var hasUserInteractedWithScroll: Bool {

@@ -137,6 +137,7 @@
             vm.test_removeSession(tabID: removedTab)
 
             XCTAssertFalse(removed.hasChoice(for: "reply"))
+            vm.removeRuntimeSession(tabID: retainedTab, preservingDisclosures: true)
             XCTAssertTrue(retained.binding(for: "reply", fallback: .constant(false)).wrappedValue)
         }
 
@@ -799,7 +800,7 @@
                         suppressAskUserTranscriptUI: false, activeContextBuilderCallID: nil, activeContextBuilderResultID: nil,
                         rawToolResultPayload: payload, rawToolResultPayloadRenderRevision: revision, cancelRunID: run.activeRunID,
                         handoffDefaults: AgentRowHandoffDefaults(from: run), runtimeFooter: nil, autoExpandEnabled: true,
-                        liveBashExecution: nil, isRecentAssistant: false, approvalVisible: false
+                        liveBashExecution: nil, approvalVisible: false
                     ),
                     agentModeVM: vm,
                     promptManager: fixture.state.promptManager,

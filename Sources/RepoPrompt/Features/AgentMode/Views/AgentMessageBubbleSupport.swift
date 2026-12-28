@@ -289,7 +289,7 @@ struct CollapsibleAssistantTranscriptContent: View {
     var bareURLLinkificationPolicy: BareURLLinkificationPolicy = .disabled
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
-    @AgentTranscriptDisclosure("CollapsibleAssistantTranscriptContent") private var isExpanded = false
+    @AgentTranscriptDisclosure(AgentTranscriptDisclosureStore.assistantMessage) private var isExpanded = true
     private let previewLineCount = 10
 
     private var collapsedPreviewMaxHeight: CGFloat {

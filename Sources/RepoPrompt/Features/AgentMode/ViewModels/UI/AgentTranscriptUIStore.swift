@@ -86,21 +86,28 @@ struct AgentTranscriptDisclosureScope {
 
     @MainActor
     func binding(for control: String, fallback: Binding<Bool>, recordsChoice: Bool = true) -> Binding<Bool> {
-        let key = AgentTranscriptUIStore.DisclosureKey(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)
+        let key = AgentTranscriptDisclosureStore.Key(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)
         return Binding(
             get: {
-                if let choice = store.disclosureChoice(for: key) {
+                if let choice = store.disclosures.disclosureChoice(for: key) {
                     return choice
                 }
-                if isTool, let bulkTarget = store.activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID) {
-                    return bulkTarget
+                if isTool, let bulk = store.disclosures.activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID) {
+                    return bulk
+                }
+                // Manual assistant choices live in the scope. Clearing one with Expand all
+                // must also clear its effect in a row that remains mounted.
+                if tabID != nil, control == AgentTranscriptDisclosureStore.assistantMessage,
+                   store.disclosures.activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID) != nil
+                {
+                    return true
                 }
                 return fallback.wrappedValue
             },
             set: {
                 if recordsChoice {
-                    store.setDisclosureChoice($0, for: key)
-                } else if store.disclosureChoice(for: key) != nil {
+                    store.disclosures.setDisclosureChoice($0, for: key)
+                } else if store.disclosures.disclosureChoice(for: key) != nil {
                     return
                 }
                 fallback.wrappedValue = $0
@@ -110,7 +117,7 @@ struct AgentTranscriptDisclosureScope {
 
     @MainActor
     func hasChoice(for control: String) -> Bool {
-        store.disclosureChoice(for: .init(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)) != nil
+        store.disclosures.disclosureChoice(for: .init(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)) != nil
     }
 }
 
@@ -119,7 +126,7 @@ extension EnvironmentValues {
     @Entry var agentTranscriptBulkToolDisclosureRevision: UInt64 = 0
 }
 
-/// The mounted row invalidates locally; only explicit interaction creates a retained choice.
+/// Only explicit interaction creates a retained choice.
 @MainActor
 @propertyWrapper
 struct AgentTranscriptDisclosure: DynamicProperty {
@@ -136,8 +143,7 @@ struct AgentTranscriptDisclosure: DynamicProperty {
 
     var wrappedValue: Bool {
         get {
-            _ = bulkToolDisclosureRevision
-            return projectedValue.wrappedValue
+            projectedValue.wrappedValue
         }
         nonmutating set {
             binding(recordsChoice: false).wrappedValue = newValue
@@ -153,6 +159,11 @@ struct AgentTranscriptDisclosure: DynamicProperty {
     }
 
     private func binding(recordsChoice: Bool) -> Binding<Bool> {
+        // Read revision via both environment and direct `@Observable` store access so
+        // `$isExpanded` (ToolCards) and `isExpanded` (`CollapsibleAssistantTranscriptContent`)
+        // always invalidate on bulk expand/fold even beneath `.equatable()` row wrappers.
+        _ = bulkToolDisclosureRevision
+        _ = scope?.store.disclosures.revision
         let fallback = Binding(get: { localChange ?? initialValue }, set: { localChange = $0 })
         return scope?.binding(for: control, fallback: fallback, recordsChoice: recordsChoice) ?? fallback
     }
@@ -168,7 +179,6 @@ final class AgentTranscriptUIStore {
     #if DEBUG
         @ObservationIgnored private let snapshotUpdatesForTesting = PassthroughSubject<AgentTranscriptUISnapshot, Never>()
     #endif
-    private(set) var bulkToolDisclosureRevision: UInt64 = 0
     private(set) var snapshot: AgentTranscriptUISnapshot = .empty {
         didSet {
             if snapshot.paneTarget != oldValue.paneTarget {
@@ -196,72 +206,10 @@ final class AgentTranscriptUIStore {
         }
     #endif
 
-    struct DisclosureKey: Hashable {
-        let workspaceID: UUID?
-        let tabID: UUID?
-        let itemID: UUID
-        let control: String
-        var isTool = false
-    }
+    let disclosures: AgentTranscriptDisclosureStore
 
-    struct BlockDisclosureKey: Hashable {
-        let workspaceID: UUID?
-        let tabID: UUID?
-        let blockID: String
-    }
-
-    private struct BulkToolDisclosureScope: Hashable {
-        let workspaceID: UUID?
-        let tabID: UUID
-    }
-
-    /// Only user-operated disclosures are recorded; reading a row does not populate this map.
-    @ObservationIgnored private var disclosureChoices: [UUID: [DisclosureKey: Bool]] = [:]
-    @ObservationIgnored private var blockDisclosureChoices: [UUID: [BlockDisclosureKey: Bool]] = [:]
-    @ObservationIgnored private var bulkToolFoldTargetByScope: [BulkToolDisclosureScope: Bool] = [:]
-
-    func disclosureChoice(for key: DisclosureKey) -> Bool? {
-        guard let tabID = key.tabID else { return nil }
-        return disclosureChoices[tabID]?[key]
-    }
-
-    func setDisclosureChoice(_ value: Bool, for key: DisclosureKey) {
-        guard let tabID = key.tabID else { return }
-        disclosureChoices[tabID, default: [:]][key] = value
-    }
-
-    func blockDisclosureChoice(workspaceID: UUID?, tabID: UUID?, blockID: String) -> Bool? {
-        guard let tabID else { return nil }
-        let key = BlockDisclosureKey(workspaceID: workspaceID, tabID: tabID, blockID: blockID)
-        if let explicit = blockDisclosureChoices[tabID]?[key] {
-            return explicit
-        }
-        return activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID)
-    }
-
-    func setBlockDisclosureChoice(_ value: Bool, workspaceID: UUID?, tabID: UUID?, blockID: String) {
-        guard let tabID else { return }
-        let key = BlockDisclosureKey(workspaceID: workspaceID, tabID: tabID, blockID: blockID)
-        blockDisclosureChoices[tabID, default: [:]][key] = value
-    }
-
-    func activeBulkToolFoldTarget(for tabID: UUID?, workspaceID: UUID?) -> Bool? {
-        guard let tabID else { return nil }
-        return bulkToolFoldTargetByScope[.init(workspaceID: workspaceID, tabID: tabID)]
-    }
-
-    func setAllToolDisclosures(expanded: Bool, workspaceID: UUID?, tabID: UUID?) {
-        guard let tabID else { return }
-        disclosureChoices[tabID] = disclosureChoices[tabID]?.filter { !$0.key.isTool || $0.key.workspaceID != workspaceID }
-        blockDisclosureChoices[tabID] = blockDisclosureChoices[tabID]?.filter { $0.key.workspaceID != workspaceID }
-        bulkToolFoldTargetByScope[.init(workspaceID: workspaceID, tabID: tabID)] = expanded
-        bulkToolDisclosureRevision &+= 1
-    }
-
-    func clearDisclosureChoices(for tabID: UUID) {
-        disclosureChoices.removeValue(forKey: tabID)
-        blockDisclosureChoices.removeValue(forKey: tabID)
-        bulkToolFoldTargetByScope = bulkToolFoldTargetByScope.filter { $0.key.tabID != tabID }
+    init(disclosures: AgentTranscriptDisclosureStore? = nil) {
+        self.disclosures = disclosures ?? AgentTranscriptDisclosureStore()
     }
 
     func update(_ snapshot: AgentTranscriptUISnapshot) {

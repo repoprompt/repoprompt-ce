@@ -31,7 +31,8 @@ enum AgentTranscriptHistoryNavigationPolicy {
         tabID: UUID?,
         blocks: [AgentTranscriptRenderBlock],
         metrics: AgentTranscriptScrollMetrics,
-        revealsArchivedHistory: Bool
+        revealsArchivedHistory: Bool,
+        expandsExistingRows: Bool = false
     ) -> PendingHistoryPrependAnchor? {
         guard let index = blocks.firstIndex(where: { $0.kind != .collapsedHistoryRange }), let last = blocks.last else {
             return nil
@@ -42,7 +43,8 @@ enum AgentTranscriptHistoryNavigationPolicy {
             previousMetrics: metrics,
             previousSuffixCount: blocks.count - index,
             previousTail: last,
-            revealsArchivedHistory: revealsArchivedHistory
+            revealsArchivedHistory: revealsArchivedHistory,
+            expandsExistingRows: expandsExistingRows
         )
     }
 
@@ -105,7 +107,8 @@ enum AgentTranscriptHistoryNavigationPolicy {
         // macOS 14 has no scroll geometry callback. Also use the stable row if a
         // simultaneous tail update or resize makes total height an unsafe estimate.
         let previous = pending.previousMetrics
-        guard supportsOffsets, previous.viewportHeight > 0, previous.viewportHeight == metrics.viewportHeight,
+        // Expand all can also resize rows below the reader without changing their identities.
+        guard supportsOffsets, !pending.expandsExistingRows, previous.viewportHeight > 0, previous.viewportHeight == metrics.viewportHeight,
               blocks.count - anchor == pending.previousSuffixCount, blocks.last == pending.previousTail
         else {
             state.pendingAnchor = nil
@@ -116,30 +119,6 @@ enum AgentTranscriptHistoryNavigationPolicy {
         state.pendingAnchor = nil
         guard delta > 0 else { return .anchor(pending.anchorBlockID) }
         return .offset(max(0, previous.visibleMinY + delta))
-    }
-
-    static func syncBlockExpansion(
-        blocks: [AgentTranscriptRenderBlock],
-        expansion: inout [String: Bool],
-        defaults: inout [String: Bool]
-    ) {
-        // Retain already-presented expansion states and explicit choices rather than
-        // auto-folding open blocks when defaultPresentation transitions to `.collapsed`.
-        guard !expansion.isEmpty || !defaults.isEmpty else { return }
-        let validIDs = Set(blocks.map(\.id))
-        var nextExpansion = expansion.filter { validIDs.contains($0.key) }
-        var nextDefaults = defaults.filter { validIDs.contains($0.key) }
-        for block in blocks {
-            guard nextExpansion[block.id] != nil || nextDefaults[block.id] != nil else { continue }
-            guard block.supportsActivityExpansion else {
-                nextExpansion.removeValue(forKey: block.id)
-                nextDefaults.removeValue(forKey: block.id)
-                continue
-            }
-            nextDefaults[block.id] = block.defaultPresentation == .expanded
-        }
-        if nextExpansion != expansion { expansion = nextExpansion }
-        if nextDefaults != defaults { defaults = nextDefaults }
     }
 }
 
@@ -466,7 +445,7 @@ struct AgentTranscriptScrollOverlayButtons: View {
                                 ? "rectangle.expand.vertical"
                                 : "rectangle.compress.vertical",
                             tooltip: store.areToolsBulkFolded
-                                ? "Expand all tool calls"
+                                ? "Expand all"
                                 : "Fold all tool calls",
                             identifier: "agentTranscript.toggleFoldAllTools",
                             action: onToggleFoldAllTools

@@ -31,7 +31,7 @@ extension AgentModeViewModel {
         guard let session = sessions[tabID] else { return }
         runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).closeOracleBackground(for: session)
 
-        ui.transcript.clearDisclosureChoices(for: tabID)
+        ui.transcript.disclosures.clearDisclosureChoices(for: tabID, workspaceID: session.persistentSessionBindingIdentity?.workspaceID ?? workspaceManager?.activeWorkspaceID)
         session.setItemsSilently([], reason: .clearedChat)
         session.clearDerivedTranscriptCaches()
         session.pendingFileAttachments.removeAll()

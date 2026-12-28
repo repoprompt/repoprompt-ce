@@ -518,16 +518,10 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         runtimeSessionStore.observation[tabID]
     }
 
-    private func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, _ mutate: () -> Void) {
+    private func applyRuntimeSessionMutation(keepsOversight: Bool = false, publishWillChange: Bool = true, _ mutate: () -> Void) {
         let previous = runtimeSessionStore.sessions
         if publishWillChange { events.sendSessionsWillChange() }
         mutate()
-        // Reset the presentation for the requested removal even while its writer drains.
-        if let shouldClearDisclosure {
-            for tabID in previous.keys where shouldClearDisclosure(tabID) {
-                ui.transcript.clearDisclosureChoices(for: tabID)
-            }
-        }
         synchronizeRunPresentationAttachments(previous: previous)
         rebuildAgentSessionLinkSubagentCensus()
         syncSidebarUIState(refresh: true, reason: .sessionList)
@@ -548,20 +542,26 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         }
     }
 
-    func removeRuntimeSession(tabID: UUID) {
-        applyRuntimeSessionMutation(removing: { $0 == tabID }) {
+    func removeRuntimeSession(tabID: UUID, preservingDisclosures: Bool = false) {
+        if !preservingDisclosures, let session = runtimeSessionStore.sessions[tabID] {
+            ui.transcript.disclosures.clearDisclosureChoices(
+                for: tabID, workspaceID: session.persistentSessionBindingIdentity?.workspaceID ?? workspaceManager?.activeWorkspaceID
+            )
+        }
+        applyRuntimeSessionMutation {
             runtimeSessionStore.removeSession(tabID: tabID)
         }
     }
 
     func clearRuntimeSessions() {
-        applyRuntimeSessionMutation(removing: { _ in true }) {
+        // Workspace adoption unmounts a presenter. It must not erase saved folds.
+        applyRuntimeSessionMutation {
             runtimeSessionStore.removeAllSessions()
         }
     }
 
     func detachUnavailableRuntimeSession(tabID: UUID) {
-        applyRuntimeSessionMutation(removing: { $0 == tabID }, keepsOversight: true, publishWillChange: false) {
+        applyRuntimeSessionMutation(keepsOversight: true, publishWillChange: false) {
             runtimeSessionStore.removeSession(tabID: tabID)
         }
     }
@@ -653,7 +653,8 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         }
     }
 
-    @ObservationIgnored lazy var ui = AgentModeUIFacades(perfRecorder: perfRecorder)
+    private let transcriptDisclosures: AgentTranscriptDisclosureStore?
+    @ObservationIgnored lazy var ui = AgentModeUIFacades(perfRecorder: perfRecorder, disclosures: transcriptDisclosures)
 
     var monitorPillPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] {
         get { runtimeSessionStore.presentation.monitorPropsByEndpoint }
@@ -1264,6 +1265,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         workspaceManager: WorkspaceManagerViewModel,
         mcpServer: MCPServerViewModel,
         attachmentPersistenceIsSuppressed: @escaping () -> Bool,
+        transcriptDisclosures: AgentTranscriptDisclosureStore? = nil,
         oracleViewModel: OracleViewModel? = nil,
         applyEditsApprovalStore: ApplyEditsApprovalStore = .shared,
         clearConsumedAttachmentsAfterProviderConsumption: Bool = true,
@@ -1284,6 +1286,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         self.workspaceManager = workspaceManager
         self.mcpServer = mcpServer
         self.attachmentPersistenceIsSuppressed = attachmentPersistenceIsSuppressed
+        self.transcriptDisclosures = transcriptDisclosures
         self.oracleViewModel = oracleViewModel
         self.applyEditsApprovalStore = applyEditsApprovalStore
         self.modelRouterSettingsStore = modelRouterSettingsStore
@@ -1456,6 +1459,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
             oracleViewModel = testOracleViewModel
             mcpServer = testMCPServer
             self.attachmentPersistenceIsSuppressed = attachmentPersistenceIsSuppressed
+            transcriptDisclosures = nil
             modelRouterSettingsStore = testModelRouterSettingsStore
             self.applyEditsApprovalStore = applyEditsApprovalStore
             catalogDiagnosticsSink = testCatalogDiagnosticsSink
