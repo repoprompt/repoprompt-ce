@@ -10,12 +10,6 @@ import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-struct AgentSlashSkillToken: Equatable {
-    let name: String
-    let tokenRange: NSRange
-    let argumentsRange: NSRange
-}
-
 struct AgentResolvedSlashSkillInvocation: Equatable {
     let definition: AgentSkillDefinition
     let token: AgentSlashSkillToken
@@ -68,11 +62,8 @@ final class AgentSessionProviderInputRuntime {
         return rendered
     }
 
-    private static let taggedFileTrailingTrimSet = CharacterSet(charactersIn: ").,;:!?]}")
-    private static let taggedFileTerminatingScalars = CharacterSet.whitespacesAndNewlines
     nonisolated static let taggedFileContentsTokenBudget = 12000
     nonisolated static let taggedFileContentsMaxFiles = 5
-    private static let slashSkillNameScalars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
 
     func resolvedSlashSkillInvocations(in text: String, agentKind: AgentProviderKind) -> [AgentResolvedSlashSkillInvocation] {
         resolvedSlashSkillInvocations(tokens: Self.localSlashSkillTokens(in: text, agentKind: agentKind))
@@ -114,64 +105,8 @@ final class AgentSessionProviderInputRuntime {
         return (command, token)
     }
 
-    /// Extract a slash-skill token only when `/` is the first non-whitespace character in the text.
-    /// This allows literal slashes deeper in the input (e.g. file paths) without triggering skill expansion.
     static func extractSlashSkillTokens(from text: String) -> [AgentSlashSkillToken] {
-        guard !text.isEmpty else { return [] }
-        let fullText = text as NSString
-        let length = fullText.length
-        guard length > 0 else { return [] }
-
-        // Find the first non-whitespace character; it must be `/` for a skill token.
-        var slashIndex = 0
-        while slashIndex < length {
-            let ch = fullText.character(at: slashIndex)
-            if let scalar = UnicodeScalar(ch), CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                slashIndex += 1
-                continue
-            }
-            break
-        }
-        guard slashIndex < length, fullText.character(at: slashIndex) == 47 /* "/" */ else {
-            return []
-        }
-
-        // Scan the skill name immediately after the `/`
-        var cursor = slashIndex + 1
-        var hasNameCharacter = false
-        var isInvalidToken = false
-        while cursor < length {
-            let current = fullText.character(at: cursor)
-            guard let scalar = UnicodeScalar(current) else {
-                isInvalidToken = true
-                break
-            }
-            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                break
-            }
-            if Self.slashSkillNameScalars.contains(scalar) {
-                hasNameCharacter = true
-                cursor += 1
-                continue
-            }
-            if scalar == ":",
-               fullText.substring(with: NSRange(location: slashIndex + 1, length: cursor - slashIndex - 1)).lowercased() == "skill"
-            {
-                hasNameCharacter = true
-                cursor += 1
-                continue
-            }
-            isInvalidToken = true
-            break
-        }
-
-        guard hasNameCharacter, !isInvalidToken else { return [] }
-
-        let nameRange = NSRange(location: slashIndex + 1, length: cursor - slashIndex - 1)
-        let name = fullText.substring(with: nameRange)
-        let tokenRange = NSRange(location: slashIndex, length: cursor - slashIndex)
-        let argumentsRange = NSRange(location: cursor, length: length - cursor)
-        return [AgentSlashSkillToken(name: name, tokenRange: tokenRange, argumentsRange: argumentsRange)]
+        AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text)
     }
 
     static func renderOrdinaryUserTurn(
@@ -216,162 +151,21 @@ final class AgentSessionProviderInputRuntime {
         attachments: [AgentFileAttachment],
         agent: AgentProviderKind
     ) -> String {
-        guard !attachments.isEmpty else { return text }
-        switch agent {
-        case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible, .openCode, .cursor, .antigravity:
-            return renderAtPathAttachmentMessage(text: text, attachments: attachments)
-        case .codexExec, .grokBuild, .devin:
-            // These transports deliver pixels natively but no file path, so the agent could not
-            // otherwise name the file in ask_oracle `attachments`.
-            return renderAttachmentPathNote(text: text, attachments: attachments)
-        }
+        AgentUserTurnPreparationPolicy.renderProviderMessage(text: text, attachments: attachments, agent: agent)
     }
 
-    static let attachmentPathNoteHeader =
-        "Attached files (to share one with the Oracle, pass its path in ask_oracle `attachments`):"
-
-    private static func renderAttachmentPathNote(text: String, attachments: [AgentFileAttachment]) -> String {
-        let paths = attachments.compactMap { attachment -> String? in
-            guard case let .localFile(path) = attachment.source else { return nil }
-            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-        guard !paths.isEmpty else { return text }
-        let note = ([Self.attachmentPathNoteHeader] + paths.map { "- \($0)" }).joined(separator: "\n")
-        return text.isEmpty ? note : text + "\n\n" + note
-    }
-
-    private static func renderAtPathAttachmentMessage(text: String, attachments: [AgentFileAttachment]) -> String {
-        var lines: [String] = []
-        for attachment in attachments {
-            switch attachment.source {
-            case let .localFile(path):
-                let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedPath.isEmpty else { continue }
-                lines.append("@\(escapePathForAtCommand(trimmedPath))")
-            case let .url(url):
-                let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedURL.isEmpty else { continue }
-                lines.append(trimmedURL)
-            }
-        }
-        guard !lines.isEmpty else { return text }
-        if !text.isEmpty {
-            lines.append("")
-            lines.append(text)
-        }
-        return lines.joined(separator: "\n")
-    }
+    static let attachmentPathNoteHeader = AgentUserTurnPreparationPolicy.attachmentPathNoteHeader
 
     nonisolated static func escapePathForAtCommand(_ path: String) -> String {
-        var escaped = ""
-        for character in path {
-            switch character {
-            case "\\", " ", ":", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
-                escaped.append("\\")
-                escaped.append(character)
-            default:
-                escaped.append(character)
-            }
-        }
-        return escaped
+        AgentUserTurnPreparationPolicy.escapePathForAtCommand(path)
     }
 
     static func extractTaggedPaths(from text: String) -> [String] {
-        guard !text.isEmpty else { return [] }
-        let scalars = Array(text.unicodeScalars)
-        var ordered: [String] = []
-        ordered.reserveCapacity(8)
-        var seen = Set<String>()
-        var index = 0
-
-        while index < scalars.count {
-            let scalar = scalars[index]
-            guard scalar == "@" else {
-                index += 1
-                continue
-            }
-            if index > 0 {
-                let previous = scalars[index - 1]
-                if !taggedFileTerminatingScalars.contains(previous) {
-                    index += 1
-                    continue
-                }
-            }
-
-            var cursor = index + 1
-            var tokenScalars: [UnicodeScalar] = []
-            var isEscaped = false
-            var lastEscapedEnd = 0
-
-            while cursor < scalars.count {
-                let current = scalars[cursor]
-                if isEscaped {
-                    tokenScalars.append(current)
-                    lastEscapedEnd = tokenScalars.count
-                    isEscaped = false
-                    cursor += 1
-                    continue
-                }
-                if current == "\\" {
-                    isEscaped = true
-                    cursor += 1
-                    continue
-                }
-                if taggedFileTerminatingScalars.contains(current) {
-                    break
-                }
-                tokenScalars.append(current)
-                cursor += 1
-            }
-
-            while tokenScalars.count > lastEscapedEnd, let last = tokenScalars.last, taggedFileTrailingTrimSet.contains(last) {
-                tokenScalars.removeLast()
-            }
-            let token = String(String.UnicodeScalarView(tokenScalars))
-            if !token.isEmpty {
-                let lowered = token.lowercased()
-                if !lowered.hasPrefix("/"),
-                   !lowered.hasPrefix("~"),
-                   !lowered.hasPrefix("file://"),
-                   seen.insert(token).inserted
-                {
-                    ordered.append(token)
-                }
-            }
-
-            index = cursor
-        }
-
-        return ordered
+        AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text)
     }
 
     static func unescapeTaggedPath(_ value: String) -> String {
-        guard value.contains("\\") else {
-            return value.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let scalars = Array(value.unicodeScalars)
-        var output: [UnicodeScalar] = []
-        output.reserveCapacity(scalars.count)
-        var index = 0
-        while index < scalars.count {
-            let current = scalars[index]
-            if current == "\\", index + 1 < scalars.count {
-                let next = scalars[index + 1]
-                switch next {
-                case "\\", " ", ":", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
-                    output.append(next)
-                default:
-                    output.append(current)
-                    output.append(next)
-                }
-                index += 2
-                continue
-            }
-            output.append(current)
-            index += 1
-        }
-        return String(String.UnicodeScalarView(output)).trimmingCharacters(in: .whitespacesAndNewlines)
+        StoredSelectionPathPromotion.unescapeTaggedPath(value)
     }
 
     static func taggedFileContentsXMLForTaggedPaths(

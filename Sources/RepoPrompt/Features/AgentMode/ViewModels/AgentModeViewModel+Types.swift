@@ -426,14 +426,6 @@ extension AgentModeViewModel {
     typealias AgentRunEpochTransitionIntent = RepoPromptAgentRuntime.AgentRunEpochTransitionIntent
     typealias AgentMCPControlContext = RepoPromptAgentRuntime.AgentMCPControlContext
 
-    /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
-    enum MCPActiveInstructionDeliverySignalTiming: Equatable {
-        /// The instruction can wake MCP waiters as soon as the local optimistic submit is accepted.
-        case afterOptimisticSubmit
-        /// The runtime has a provider-specific handoff path and wakes MCP waiters after provider send.
-        case afterProviderSend
-    }
-
     typealias ActiveProviderSteeringRoute = AgentSessionInputRouting.ActiveSteeringRoute
 
     typealias MCPInstructionDispatch = AgentMCPInstructionDispatch

@@ -472,7 +472,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
             codemapAutoEnabled: false
         )
 
-        let updated = AgentModeViewModel.selectionByPromotingPathsToFullSelection(
+        let updated = StoredSelectionPathPromotion.promotingPathsToFullSelection(
             staleSelection,
             paths: [logicalPath],
             lookupContext: lookupContext
