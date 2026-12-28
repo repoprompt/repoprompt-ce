@@ -384,35 +384,29 @@ extension AgentModeViewModel {
     }
 
     private static let emptyStashedTabSignaturesBox =
-        SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>(revision: 0, elements: [])
+        SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>(elements: [])
 
     private func memoizedStashedTabSignatures(
-        for stashedTabs: [StashedTab],
-        precomputedForeignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]? = nil
+        for stashedTabs: [StashedTab]
     ) -> SidebarStashedTabSignaturesMemo {
         // Empty input never evicts the retained non-empty workspace stash memo.
         if stashedTabs.isEmpty {
             return SidebarStashedTabSignaturesMemo(
                 retainedStashedTabs: [],
-                bufferAddress: nil,
-                count: 0,
+                boundSessionIDs: [],
                 foreignWriters: [:],
                 box: Self.emptyStashedTabSignaturesBox
             )
         }
-        let foreignWriters = precomputedForeignWriters ?? sidebarWriters.resolvedForeignWriters(in: self)
-        let bufferAddress = Self.sidebarArrayBufferAddress(stashedTabs)
-        let count = stashedTabs.count
-        if let cached = sidebarStashedTabSignaturesMemo,
-           cached.count == count,
-           cached.bufferAddress == bufferAddress,
-           cached.foreignWriters == foreignWriters
-        {
-            return cached
+        let cached = sidebarStashedTabSignaturesMemo.flatMap { memo in
+            Self.sharesSidebarStorage(memo.retainedStashedTabs, stashedTabs) ? memo : nil
         }
+        let boundSessionIDs = cached?.boundSessionIDs ?? Set(stashedTabs.lazy.compactMap(\.tab.activeAgentSessionID))
+        let foreignWriters = sidebarWriters.resolvedForeignWriters(in: self, matching: boundSessionIDs)
+        if let cached, cached.foreignWriters == foreignWriters { return cached }
 
         var signatures: [AgentSessionSidebarStashedTabSignature] = []
-        signatures.reserveCapacity(count)
+        signatures.reserveCapacity(stashedTabs.count)
         for (index, stashedTab) in stashedTabs.enumerated() {
             signatures.append(
                 AgentSessionSidebarStashedTabSignature(
@@ -435,12 +429,11 @@ extension AgentModeViewModel {
         {
             cached.box
         } else {
-            SidebarSignatureBox(revision: allocateSidebarTabSignatureRevision(), elements: signatures)
+            SidebarSignatureBox(elements: signatures)
         }
         let memo = SidebarStashedTabSignaturesMemo(
             retainedStashedTabs: stashedTabs,
-            bufferAddress: bufferAddress,
-            count: count,
+            boundSessionIDs: boundSessionIDs,
             foreignWriters: foreignWriters,
             box: box
         )
@@ -746,15 +739,8 @@ extension AgentModeViewModel {
         let liveAttentionRunStates: [UUID: AgentSessionRunState] = sidebarSnapshot.sortConfig.mode == .attention
             ? sessions.mapValues(\.runState)
             : [:]
-        let resolvedForeignWriters = sidebarWriters.resolvedForeignWriters(in: self)
-        let composeMemo = memoizedComposeTabMetadataSignatures(
-            for: composeTabs,
-            precomputedForeignWriters: resolvedForeignWriters
-        )
-        let stashedMemo = memoizedStashedTabSignatures(
-            for: stashedTabs,
-            precomputedForeignWriters: resolvedForeignWriters
-        )
+        let composeMemo = memoizedComposeTabMetadataSignatures(for: composeTabs)
+        let stashedMemo = memoizedStashedTabSignatures(for: stashedTabs)
         let restorePresentation = sidebarRestorePresentationKey
         let dateSectionNow = sidebarSnapshot.calendarDay
         let dateSectionDayBoundaries = AgentSidebarDateSectionBucket.DayBoundaries(now: dateSectionNow)

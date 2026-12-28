@@ -1081,7 +1081,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var sidebarListProjectionCache: SidebarListProjectionCacheEntry?
     @ObservationIgnored var sidebarComposeTabSignaturesMemo: SidebarComposeTabSignaturesMemo?
     @ObservationIgnored var sidebarStashedTabSignaturesMemo: SidebarStashedTabSignaturesMemo?
-    @ObservationIgnored var nextSidebarTabSignatureRevision: UInt64 = 1
     #if DEBUG
         @ObservationIgnored var test_sidebarComposeTabSignatureRecomputeCount = 0
         @ObservationIgnored var test_sidebarStashedTabSignatureRecomputeCount = 0
@@ -1090,7 +1089,14 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     /// while a sidebar search query is active and replaced by the current row set
     /// on each call, so it stays bounded by the visible sidebar.
     @ObservationIgnored var sidebarSearchFieldsMemo: [UUID: (source: AgentSessionSearchFieldSource, fields: AgentSessionSearchFields)] = [:]
-    @ObservationIgnored var lastKnownWorkspaceSnapshot: WorkspaceModel?
+    @ObservationIgnored var lastKnownWorkspaceSnapshot: WorkspaceModel? {
+        willSet {
+            guard lastKnownWorkspaceSnapshot?.id != newValue?.id else { return }
+            sidebarComposeTabSignaturesMemo = nil
+            sidebarStashedTabSignaturesMemo = nil
+        }
+    }
+
     var sidebarRuntimeWorkspaceID: UUID? {
         lastKnownWorkspaceSnapshot?.id
     }

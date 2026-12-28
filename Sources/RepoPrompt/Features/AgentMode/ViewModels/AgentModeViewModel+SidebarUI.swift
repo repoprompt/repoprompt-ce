@@ -608,15 +608,14 @@ extension AgentModeViewModel {
         _ = ui.sessionSidebar.clearRunStateAttention(for: tabIDs)
     }
 
-    static func sidebarArrayBufferAddress(_ array: [some Any]) -> UnsafeRawPointer? {
-        guard !array.isEmpty else { return nil }
-        return array.withUnsafeBufferPointer { $0.baseAddress.map(UnsafeRawPointer.init) }
-    }
-
-    func allocateSidebarTabSignatureRevision() -> UInt64 {
-        let revision = nextSidebarTabSignatureRevision
-        nextSidebarTabSignatureRevision &+= 1
-        return revision
+    /// Compare storage only for the lifetime of both scoped buffer views.
+    static func sharesSidebarStorage<Element>(_ lhs: [Element], _ rhs: [Element]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return lhs.withUnsafeBufferPointer { left in
+            rhs.withUnsafeBufferPointer { right in
+                left.baseAddress == right.baseAddress
+            }
+        }
     }
 
     /// Captures the compact compose-tab metadata that can affect sidebar rows.
@@ -650,36 +649,30 @@ extension AgentModeViewModel {
     }
 
     private static let emptyComposeTabSignaturesBox =
-        SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>(revision: 0, elements: [])
+        SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>(elements: [])
 
     func memoizedComposeTabMetadataSignatures(
-        for tabs: [ComposeTabState],
-        precomputedForeignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]? = nil
+        for tabs: [ComposeTabState]
     ) -> SidebarComposeTabSignaturesMemo {
         // Empty input never evicts the retained non-empty workspace tab memo.
         if tabs.isEmpty {
             return SidebarComposeTabSignaturesMemo(
                 retainedTabs: [],
-                bufferAddress: nil,
-                count: 0,
+                boundSessionIDs: [],
                 foreignWriters: [:],
                 box: Self.emptyComposeTabSignaturesBox,
                 unboundDraftCandidates: []
             )
         }
-        let foreignWriters = precomputedForeignWriters ?? sidebarWriters.resolvedForeignWriters(in: self)
-        let bufferAddress = Self.sidebarArrayBufferAddress(tabs)
-        let count = tabs.count
-        if let cached = sidebarComposeTabSignaturesMemo,
-           cached.count == count,
-           cached.bufferAddress == bufferAddress,
-           cached.foreignWriters == foreignWriters
-        {
-            return cached
+        let cached = sidebarComposeTabSignaturesMemo.flatMap { memo in
+            Self.sharesSidebarStorage(memo.retainedTabs, tabs) ? memo : nil
         }
+        let boundSessionIDs = cached?.boundSessionIDs ?? Set(tabs.lazy.compactMap(\.activeAgentSessionID))
+        let foreignWriters = sidebarWriters.resolvedForeignWriters(in: self, matching: boundSessionIDs)
+        if let cached, cached.foreignWriters == foreignWriters { return cached }
 
         var signatures: [AgentSessionSidebarTabMetadataSignature] = []
-        signatures.reserveCapacity(count)
+        signatures.reserveCapacity(tabs.count)
         var unboundDraftCandidates: [(id: UUID, isForegroundAgentDraft: Bool)] = []
         for (index, tab) in tabs.enumerated() {
             signatures.append(
@@ -701,12 +694,11 @@ extension AgentModeViewModel {
         {
             cached.box
         } else {
-            SidebarSignatureBox(revision: allocateSidebarTabSignatureRevision(), elements: signatures)
+            SidebarSignatureBox(elements: signatures)
         }
         let memo = SidebarComposeTabSignaturesMemo(
             retainedTabs: tabs,
-            bufferAddress: bufferAddress,
-            count: count,
+            boundSessionIDs: boundSessionIDs,
             foreignWriters: foreignWriters,
             box: box,
             unboundDraftCandidates: unboundDraftCandidates

@@ -14,36 +14,37 @@ final class AgentSidebarWriterObserver {
 
     private(set) var observed: [UUID: Status] = [:]
 
+    private func activeOwner(in model: AgentModeViewModel) -> (UUID, WorkspaceManagerViewModel)? {
+        guard let id = model.sidebarRuntimeWorkspaceID, let manager = model.workspaceManager,
+              manager.activeWorkspaceID == id, !model.isSidebarOwnerPending else { return nil }
+        return (id, manager)
+    }
+
+    private func hasUniqueCarrier(_ key: ForeignWriterKey, workspaceID: UUID, in manager: WorkspaceManagerViewModel) -> Bool {
+        // Hidden workspaces and stashes count toward uniqueness.
+        let carriers = manager.sessionCarriers(sessionIDs: [key.sessionID], tabIDs: [key.tabID])
+        guard carriers.count == 1, let carrier = carriers.first else { return false }
+        return carrier.workspaceID == workspaceID && carrier.tab.id == key.tabID && carrier.tab.activeAgentSessionID == key.sessionID
+    }
+
     func resolve(in model: AgentModeViewModel, tabID: UUID, sessionID: UUID) -> Status? {
-        guard model.sessions[tabID] == nil, let workspaceID = model.sidebarRuntimeWorkspaceID,
-              let manager = model.workspaceManager, manager.activeWorkspaceID == workspaceID, !model.isSidebarOwnerPending,
-              let writer = model.runtimeSessionStore.store.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+        guard model.sessions[tabID] == nil, let (workspaceID, manager) = activeOwner(in: model),
+              let writer = model.runtimeSessionStore.store.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID),
+              hasUniqueCarrier(.init(tabID: tabID, sessionID: sessionID), workspaceID: workspaceID, in: manager)
         else { return nil }
-        // The index includes hidden workspaces and stashes. Check uniqueness before filtering.
-        let carriers = manager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [tabID])
-        guard carriers.count == 1, let carrier = carriers.first, carrier.workspaceID == workspaceID,
-              carrier.tab.id == tabID, carrier.tab.activeAgentSessionID == sessionID else { return nil }
         return writer
     }
 
-    /// Resolve every active foreign writer for `model`'s active workspace in O(live writers)
-    /// rather than probing every persisted compose/stashed tab.
-    func resolvedForeignWriters(in model: AgentModeViewModel) -> [ForeignWriterKey: Status] {
-        guard let workspaceID = model.sidebarRuntimeWorkspaceID,
-              let manager = model.workspaceManager,
-              manager.activeWorkspaceID == workspaceID,
-              !model.isSidebarOwnerPending
-        else { return [:] }
-        let activeWriters = model.runtimeSessionStore.store.writerRunStatesBySessionID(workspaceID: workspaceID)
-        guard !activeWriters.isEmpty else { return [:] }
-
+    func resolvedForeignWriters(in model: AgentModeViewModel, matching sessionIDs: Set<UUID>) -> [ForeignWriterKey: Status] {
+        guard !sessionIDs.isEmpty, let (workspaceID, manager) = activeOwner(in: model) else { return [:] }
+        let activeWriters = model.runtimeSessionStore.store.writerRunStatesBySessionID(
+            workspaceID: workspaceID, matching: sessionIDs, includingTab: { model.sessions[$0] == nil }
+        )
         var foreign: [ForeignWriterKey: Status] = [:]
-        for (sessionID, entry) in activeWriters where model.sessions[entry.tabID] == nil {
-            let carriers = manager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [entry.tabID])
-            guard carriers.count == 1, let carrier = carriers.first, carrier.workspaceID == workspaceID,
-                  carrier.tab.id == entry.tabID, carrier.tab.activeAgentSessionID == sessionID
-            else { continue }
-            foreign[ForeignWriterKey(tabID: entry.tabID, sessionID: sessionID)] = entry.status
+        for (sessionID, entry) in activeWriters {
+            let key = ForeignWriterKey(tabID: entry.tabID, sessionID: sessionID)
+            guard hasUniqueCarrier(key, workspaceID: workspaceID, in: manager) else { continue }
+            foreign[key] = entry.status
         }
         return foreign
     }

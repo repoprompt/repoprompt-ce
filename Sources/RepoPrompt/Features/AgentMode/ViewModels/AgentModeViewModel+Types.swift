@@ -208,32 +208,23 @@ extension AgentModeViewModel {
         case restoreProjection
     }
 
-    /// Reference-backed wrapper for memoized sidebar signature arrays. Identical memo hits
-    /// short-circuit in O(1) via pointer/revision equality while still falling back to exact
-    /// element equality if two distinct arrays alternate through the single-slot memo.
+    /// The common case reuses the box. Distinct boxes can come from different windows.
     final class SidebarSignatureBox<Element: Equatable>: Equatable {
-        let revision: UInt64
         let elements: [Element]
 
-        init(revision: UInt64, elements: [Element]) {
-            self.revision = revision
+        init(elements: [Element]) {
             self.elements = elements
         }
 
         static func == (lhs: SidebarSignatureBox<Element>, rhs: SidebarSignatureBox<Element>) -> Bool {
-            if lhs === rhs || lhs.revision == rhs.revision {
-                return true
-            }
-            return lhs.elements == rhs.elements
+            lhs === rhs || lhs.elements == rhs.elements
         }
     }
 
     struct SidebarComposeTabSignaturesMemo {
-        /// Retaining the Swift `Array` value pins its CoW buffer address so an identical
-        /// `(bufferAddress, count)` guarantees exact element-for-element equality in O(1).
+        /// Retention keeps the array immutable under copy-on-write while it is cached.
         let retainedTabs: [ComposeTabState]
-        let bufferAddress: UnsafeRawPointer?
-        let count: Int
+        let boundSessionIDs: Set<UUID>
         let foreignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]
         let box: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
         /// Subset of tabs with `activeAgentSessionID == nil` so foreground-draft checks
@@ -247,8 +238,7 @@ extension AgentModeViewModel {
 
     struct SidebarStashedTabSignaturesMemo {
         let retainedStashedTabs: [StashedTab]
-        let bufferAddress: UnsafeRawPointer?
-        let count: Int
+        let boundSessionIDs: Set<UUID>
         let foreignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]
         let box: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>
 
