@@ -142,13 +142,41 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         XCTAssertEqual(latch.activeAttemptID(for: session.tabID), newAttempt.id)
     }
 
+    func testBlockedSendNoticeStaysOnItsTabAndSurvivesAnOlderDismissal() throws {
+        var latch = AgentComposerSubmissionLatch()
+        let first = UUID()
+        let second = UUID()
+        latch.presentNotice("Busy", for: first)
+        let old = try XCTUnwrap(latch.notice(for: first))
+        latch.presentNotice("Busy", for: first, blockedSend: true)
+        let replacement = try XCTUnwrap(latch.notice(for: first))
+        XCTAssertGreaterThan(replacement.duration, old.duration)
+        XCTAssertNil(latch.notice(for: second))
+        latch.dismissNotice(revision: old.revision)
+        XCTAssertEqual(latch.notice(for: first), replacement)
+        latch.dismissNotice(revision: replacement.revision)
+        XCTAssertNil(latch.notice(for: first))
+    }
+
+    func testDepartureInvalidatesLateBlockedNoticeEvenWithTheSameCapturedDraft() throws {
+        var latch = AgentComposerSubmissionLatch()
+        let session = AgentModeViewModel.TabSession(tabID: UUID())
+        let attempt = try XCTUnwrap(latch.begin(target: makeTarget(session: session), rawDraftSnapshot: "draft"))
+        latch.retireNotices()
+        let effects = latch.complete(
+            attempt, result: .blocked(message: "old notice"), currentTabID: session.tabID, currentRawDraft: "draft"
+        )
+        XCTAssertTrue(effects.matchedAttempt)
+        XCTAssertNil(effects.blockedMessage)
+    }
+
     func testBlockedCompletionCannotOverwriteNewerNotice() throws {
         var latch = AgentComposerSubmissionLatch()
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         let attempt = try XCTUnwrap(
             latch.begin(target: makeTarget(session: session), rawDraftSnapshot: "draft")
         )
-        latch.advanceNoticeRevision()
+        latch.presentNotice("newer notice", for: session.tabID)
 
         let effects = latch.complete(
             attempt,
@@ -2405,6 +2433,37 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testRestoredSubmissionShowsItsFailureOnlyInTheOriginatingComposer() throws {
+        let vm = AgentModeViewModel(
+            testWorkspacePath: nil,
+            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Editor must not launch a provider") },
+            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "editor only") }
+        )
+        vm.test_setSuppressesAgentSessionPersistence(true)
+        let tabID = UUID(), other = UUID()
+        vm.test_setCurrentTabIDOverride(tabID)
+        let session = vm.session(for: tabID)
+        defer {
+            session.saveDebounceTask?.cancel()
+            session.persistedLoadTask?.cancel()
+        }
+        vm.storeDraftText(for: tabID, "newer typing")
+        let message = try XCTUnwrap(FirstSendWorkspaceFailure.readOnly.errorDescription)
+        vm.restoreComposerDraft(tabID: tabID, text: "failed send", message: message, strategy: .prependAlways)
+        let event = try XCTUnwrap(AgentComposerProjection.props(vm: vm, subject: .currentTab).draftRestorationEvent)
+        XCTAssertEqual(event.text, "failed send\nnewer typing")
+
+        var latch = AgentComposerSubmissionLatch()
+        latch.presentNotice("Other tab", for: other)
+        let original = try XCTUnwrap(latch.notice(for: other))
+        latch.presentRestorationNotice(event, for: other)
+        XCTAssertEqual(latch.notice(for: other), original)
+        latch.presentRestorationNotice(event, for: tabID)
+        let notice = try XCTUnwrap(latch.notice(for: tabID))
+        XCTAssertEqual(notice.message, message)
+        XCTAssertGreaterThan(notice.duration, original.duration)
     }
 
     func testExplicitEditorSubjectAndCanonicalRestorationDoNotFollowForegroundTab() {

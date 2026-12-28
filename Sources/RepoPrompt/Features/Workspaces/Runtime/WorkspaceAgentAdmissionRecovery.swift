@@ -47,6 +47,11 @@ enum WorkspaceAgentAdmissionRecovery {
         let forget: () -> Void
     }
 
+    struct CarrierRecovery {
+        let sinceWorkingRevision: UInt64
+        let prepareReplacement: @MainActor (DomainWorkspaceDocument, WorkspaceModel) async throws -> DomainWorkspaceDocument
+    }
+
     static func recover<Removal>(
         identity: AgentProvisionalAdmissionIdentity,
         mutation: AgentProvisionalAdmissionClaim.RecoveryMutation,
@@ -54,6 +59,7 @@ enum WorkspaceAgentAdmissionRecovery {
         origin: DomainCommandOrigin,
         preservePendingWorkingChanges: Bool = false,
         decode: (DomainWorkspaceDocument) throws -> WorkspaceModel,
+        carrierRecovery: CarrierRecovery? = nil,
         workingCommit: WorkingCommit,
         projection: Projection<Removal>,
         hooks: Hooks = .init()
@@ -172,10 +178,25 @@ enum WorkspaceAgentAdmissionRecovery {
                 #endif
                 let replacementDocument: DomainWorkspaceDocument
                 do {
-                    replacementDocument = try WorkspaceAgentAdmissionDocument.encode(
-                        recovered,
-                        fileURL: snapshot.document.fileURL
-                    )
+                    if let carrierRecovery {
+                        // Stash and restore can reuse both identifiers. Only remove a
+                        // continuously present carrier, and keep the exact revision CAS.
+                        // An absent tab above may already be our own successful removal.
+                        guard let current = await store.agentCarrierRebaseSnapshot(
+                            workspaceID: identity.workspaceID, contextID: identity.tabID,
+                            sinceWorkingRevision: carrierRecovery.sinceWorkingRevision
+                        ) else { return .ownershipChanged }
+                        guard projection.canContinue() else { return .ownershipChanged }
+                        guard current.revisions.workingRevision == snapshot.revisions.workingRevision,
+                              current.document.contentDigest == snapshot.document.contentDigest else { continue }
+                        replacementDocument = try await carrierRecovery.prepareReplacement(snapshot.document, recovered)
+                        guard projection.canContinue() else { return .ownershipChanged }
+                    } else {
+                        replacementDocument = try WorkspaceAgentAdmissionDocument.encode(
+                            recovered,
+                            fileURL: snapshot.document.fileURL
+                        )
+                    }
                 } catch {
                     return .failed(.persistenceFailure)
                 }

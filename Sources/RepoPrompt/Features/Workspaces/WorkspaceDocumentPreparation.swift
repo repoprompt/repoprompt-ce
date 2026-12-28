@@ -227,17 +227,38 @@ actor WorkspaceDocumentPreparation {
         renameTo newName: String?,
         tabModified: Date,
         workspaceModified: Date,
-        insertingTab: ComposeTabState?
+        inserting insertion: DraftInsertion?
     ) throws -> DomainWorkspaceDocument {
         try Task.checkCancellation()
-        let encodedTab = try insertingTab.map { try JSONEncoder().encode($0) }
+        let encoder = JSONEncoder()
         return try document.patchingCanonicalAgentCarrier(
             contextID: contextID,
             sessionID: sessionID,
             renameTo: newName,
             tabModified: tabModified,
             workspaceModified: workspaceModified,
-            insertingTab: encodedTab
+            insertingTab: insertion.map { try encoder.encode($0.draft) },
+            legacyTab: (insertion?.legacyTab).map { try encoder.encode($0) }
+        )
+    }
+
+    /// Recovery has already determined the surviving tab and selection. Only
+    /// transfer the fields it owns back into the exact document being replaced.
+    func recoveringAgentCarrier(
+        in document: DomainWorkspaceDocument, contextID: UUID, sessionID: UUID, recovered: WorkspaceModel
+    ) throws -> DomainWorkspaceDocument {
+        guard recovered.id == document.workspaceID else { throw DomainWorkspaceDocumentError.invalidTopLevel }
+        let change: DomainWorkspaceDocument.AgentCarrierRecovery
+        if let tab = recovered.composeTabs.first(where: { $0.id == contextID }) {
+            guard tab.activeAgentSessionID == nil else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
+            change = .clearBinding(name: tab.name, foregroundDraft: tab.isForegroundAgentDraft)
+        } else {
+            guard let selected = recovered.activeComposeTabID else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
+            let replacement = document.metadata.contexts.count == 1 ? recovered.composeTabs.first : nil
+            change = try .removeTab(activeID: selected, replacement: replacement.map { try JSONEncoder().encode($0) })
+        }
+        return try document.recoveringAgentCarrier(
+            contextID: contextID, sessionID: sessionID, change: change, modified: recovered.dateModified
         )
     }
 

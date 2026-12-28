@@ -5,10 +5,20 @@ import RepoPromptDomainRuntime
 
 private let firstSendLog = Logger(subsystem: "com.repoprompt.agents", category: "FirstSend")
 
-private struct FirstSendWorkspaceBusy: LocalizedError {
-    var errorDescription: String? {
-        "The workspace is busy. Your draft was kept. Try sending again in a moment."
-    }
+private typealias PublicationRejection = (attempt: Int, disposition: DomainCommandDisposition, code: DomainCommandErrorCode?)
+
+private func logFirstSendFailure(_ error: Error, stage: String, rejection: PublicationRejection?) {
+    let failure = (error as? AgentHostWorkspaceResources.Failure).map { String(describing: $0) }
+        ?? String(describing: type(of: error))
+    let code = rejection?.code?.rawValue ?? "none"
+    let disposition = rejection?.disposition.rawValue ?? "none"
+    firstSendLog.error(
+        """
+        First send refused at \(stage, privacy: .public): \(failure, privacy: .public) \
+        attempt=\(rejection?.attempt ?? 0, privacy: .public) disposition=\(disposition, privacy: .public) \
+        workspaceError=\(code, privacy: .public)
+        """
+    )
 }
 
 extension AgentSessionRuntimeHost {
@@ -59,6 +69,7 @@ extension AgentSessionRuntimeHost {
         guard let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID) else {
             throw WorkspaceOpeningAvailability.documentUnavailable
         }
+        if draftCarrier != nil { try FirstSendWorkspaceFailure.checkHealth(snapshot.health) }
         try await WorkspaceOpeningAvailability.requireAvailable(snapshot)
         // Decode the captured revision off the main actor. Recheck the unbound editor
         // after preparation, before allocating a session or changing its binding.
@@ -121,7 +132,7 @@ extension AgentSessionRuntimeHost {
         }
         var publicationMayHaveCommitted = false
         var stage = "carrier publication"
-        var publicationFailure: DomainCommandErrorCode?
+        var rejection: PublicationRejection?
         do {
             let maxPublicationAttempts = 4
             var currentSnapshot = snapshot
@@ -138,16 +149,14 @@ extension AgentSessionRuntimeHost {
                 if publication.errorCode == nil,
                    [.applied, .unchanged, .deduplicated].contains(publication.disposition)
                 {
-                    publicationFailure = nil
+                    rejection = nil
                     published = true
                     break
                 }
                 publicationMayHaveCommitted = false
-                publicationFailure = publication.errorCode
+                rejection = (attempt + 1, publication.disposition, publication.errorCode)
                 try requireOrigin()
-                if publicationFailure == .lockTimedOut, draftCarrier != nil {
-                    throw FirstSendWorkspaceBusy()
-                }
+                if draftCarrier != nil { try FirstSendWorkspaceFailure.checkPublication(publication) }
                 guard publication.disposition == .conflict,
                       publication.errorCode == .stateConflict,
                       attempt + 1 < maxPublicationAttempts,
@@ -207,10 +216,7 @@ extension AgentSessionRuntimeHost {
             return (restored, stop)
         } catch {
             if !submission.cancellation.isWithdrawn {
-                let failure = (error as? AgentHostWorkspaceResources.Failure).map { String(describing: $0) }
-                    ?? String(describing: type(of: error))
-                let code = publicationFailure?.rawValue ?? "none"
-                firstSendLog.error("First send refused at \(stage, privacy: .public): \(failure, privacy: .public) workspaceError=\(code, privacy: .public)")
+                logFirstSendFailure(error, stage: stage, rejection: rejection)
             }
             if command.writer.ownsPersistentClaim {
                 if draftCarrier != nil, !publicationMayHaveCommitted, session.creationHandleIsCurrent(creation) {

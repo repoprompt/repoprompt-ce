@@ -198,4 +198,32 @@ final class DomainWorkspaceMetadataAndCarrierDigestCarryTests: XCTestCase {
             }
         }
     }
+
+    func testCanonicalCarrierRecoveryChecksOwnershipAndKeepsASelectedFallback() throws {
+        let workspaceID = UUID(), contextID = UUID(), sessionID = UUID(), fallbackID = UUID()
+        let active = ["id": contextID.uuidString, "activeAgentSessionID": sessionID.uuidString, "name": "Child"]
+        let bytes = try JSONSerialization.data(withJSONObject: [
+            "id": workspaceID.uuidString, "name": "Active", "composeTabs": [active],
+            "activeComposeTabID": contextID.uuidString, "futureTopLevel": ["keep": true]
+        ])
+        let document = try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: URL(fileURLWithPath: "/test/workspace.json"))
+        let fallback = try JSONSerialization.data(withJSONObject: ["id": fallbackID.uuidString, "name": "T1"])
+        let recovery = DomainWorkspaceDocument.AgentCarrierRecovery.removeTab(activeID: fallbackID, replacement: fallback)
+        let modified = Date(timeIntervalSinceReferenceDate: 40)
+        XCTAssertThrowsError(try document.recoveringAgentCarrier(
+            contextID: contextID, sessionID: UUID(), change: recovery, modified: modified
+        )) { error in
+            XCTAssertEqual(error as? DomainWorkspaceDocumentError, .invalidContext(contextID))
+        }
+        XCTAssertThrowsError(try document.recoveringAgentCarrier(
+            contextID: contextID, sessionID: sessionID, change: .removeTab(activeID: fallbackID, replacement: nil), modified: modified
+        ))
+        let restored = try document.recoveringAgentCarrier(
+            contextID: contextID, sessionID: sessionID, change: recovery, modified: modified
+        )
+        XCTAssertEqual(restored.metadata.contexts.map(\.identity.contextID), [fallbackID])
+        XCTAssertEqual(restored.metadata.activeContextID, fallbackID)
+        let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: restored.documentBytes) as? [String: Any])
+        XCTAssertEqual(raw["futureTopLevel"] as? [String: Bool], ["keep": true])
+    }
 }

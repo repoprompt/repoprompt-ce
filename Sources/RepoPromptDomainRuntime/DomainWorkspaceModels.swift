@@ -922,60 +922,6 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
         }
     }
 
-    /// Publish a background/MCP agent session carrier by either binding an existing unbound
-    /// compose tab (with optional rename) or appending a newly encoded tab directly on the
-    /// canonical JSON. Preserves unrecognized fields on sibling tabs and carries forward
-    /// cached per-tab digests in O(1).
-    package func patchingCanonicalAgentCarrier(
-        contextID: UUID,
-        sessionID: UUID,
-        renameTo newName: String?,
-        tabModified: Date,
-        workspaceModified: Date,
-        insertingTab: Data?
-    ) throws -> DomainWorkspaceDocument {
-        try patchingAgentTab(
-            contextID,
-            insertingDraft: insertingTab,
-            modified: tabModified,
-            workspaceModified: workspaceModified
-        ) { tab, allTabs, stashedTabs in
-            let sessionIDString = sessionID.uuidString
-            for raw in allTabs {
-                guard let existing = raw as? [String: Any] else { continue }
-                if (existing["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID,
-                   insertingTab != nil
-                {
-                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
-                }
-                if (existing["activeAgentSessionID"] as? String)?.caseInsensitiveCompare(sessionIDString) == .orderedSame {
-                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
-                }
-            }
-            for stash in stashedTabs {
-                let archived = (stash as? [String: Any])?["tab"] as? [String: Any]
-                if (archived?["activeAgentSessionID"] as? String)?.caseInsensitiveCompare(sessionIDString) == .orderedSame {
-                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
-                }
-            }
-            if insertingTab == nil {
-                guard tab["activeAgentSessionID"] == nil || tab["activeAgentSessionID"] is NSNull else {
-                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
-                }
-                if let newName {
-                    tab["name"] = newName
-                }
-                tab["activeAgentSessionID"] = sessionIDString
-                tab.removeValue(forKey: "isForegroundAgentDraft")
-            } else {
-                guard (tab["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)) == sessionID else {
-                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
-                }
-                tab.removeValue(forKey: "isForegroundAgentDraft")
-            }
-        }
-    }
-
     /// Change just the presentation fields of the bound tab. A model round trip would
     /// discard unrecognized fields and can inadvertently change execution identity.
     package func patchingAgentTabName(
@@ -989,7 +935,7 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
         }
     }
 
-    private func patchingAgentTab(
+    func patchingAgentTab(
         _ contextID: UUID, insertingDraft: Data? = nil, legacyTab: Data? = nil,
         modified: Date, workspaceModified: Date? = nil,
         _ edit: (inout [String: Any], [Any], [Any]) throws -> Void
@@ -1107,8 +1053,8 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
             options: [.sortedKeys]
         )
         let updated = try Self.decode(documentBytes: patchedBytes, fileURL: fileURL)
-        // Metadata patches never modify composeTabs; carry forward any warm per-tab digest
-        // table in O(1) so persistence does not re-hash every tab on workspace switch / lastUsed.
+        // Metadata edits leave every tab unchanged. Only carry a table that is
+        // already warm, so updating lastUsed never forces a cold extraction.
         if let original = metadata.contexts.first?.deferredIndexIfShared(across: metadata.contexts),
            original.workspaceDigest == contentDigest,
            let next = updated.metadata.contexts.first?.deferredIndex,
