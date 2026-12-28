@@ -238,7 +238,8 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
             ("pendingSave", ["operationID": UUID().uuidString, "documentDigest": document.contentDigest]),
             ("revisions", dirty),
             ("revisions", unequal),
-            ("version", 2),
+            ("version", 2), // v2 requires a payload and cannot prove a clean document.
+            ("version", DomainWorkingJournal.schemaVersion + 1),
             ("workspaceID", UUID().uuidString),
             ("fileURL", try fixture.document().fileURL.absoluteString)
         ]

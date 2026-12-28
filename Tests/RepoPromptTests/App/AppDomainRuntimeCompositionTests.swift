@@ -3428,7 +3428,7 @@ final class DebugStateBootstrapTests: XCTestCase {
         let externalURL = runtime.appendingPathComponent("working-documents/\(id.uuidString)-\(digest).json")
         try f.write(workingBytes, externalURL)
         try f.writeJSON(
-            ["version": 1, "workspaceID": id.uuidString, "fileURL": savedURL.absoluteString, "workingDocumentDigest": digest],
+            ["version": 2, "workspaceID": id.uuidString, "fileURL": savedURL.absoluteString, "workingDocumentDigest": digest],
             runtime.appendingPathComponent("working-journals/\(id.uuidString).json")
         )
         _ = try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: [:])
@@ -3437,8 +3437,44 @@ final class DebugStateBootstrapTests: XCTestCase {
             "ExternalWorking"
         )
 
-        // Tampered external payload digest must fail closed on a fresh empty debug profile.
         try FileManager.default.removeItem(at: f.debug.applicationSupportRoot)
+        let journal = runtime.appendingPathComponent("working-journals/\(id.uuidString).json")
+        let record = try f.object(journal)
+        let pending: [String: Any] = ["operationID": UUID().uuidString, "documentDigest": digest]
+        // The catalog and journal must identify the same document before
+        // copying any sessions from the catalog directory.
+        try f.writeJSON(
+            ["version": 1, "entries": [["workspaceID": id.uuidString, "fileURL": savedURL.absoluteString]]],
+            runtime.appendingPathComponent("workspace-catalog.json")
+        )
+        let invalid: [[String: Any]] = [
+            ["version": 1],
+            ["fileURL": f.release.workspaceRoot.appendingPathComponent("Other/workspace.json").absoluteString],
+            ["pendingSave": ["operationID": UUID().uuidString, "documentDigest": String(repeating: "f", count: 64)]],
+            ["workingDocument": workingBytes.base64EncodedString()],
+            ["workingDocumentDigest": 42],
+            ["version": 3]
+        ]
+        for change in invalid {
+            try f.writeJSON(record.merging(change) { _, new in new }, journal)
+            XCTAssertThrowsError(try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: [:])) { error in
+                guard case .unsafeFile = error as? DebugStateSnapshot.Failure else {
+                    return XCTFail("Expected .unsafeFile, got \(error)")
+                }
+            }
+            try? FileManager.default.removeItem(at: f.debug.applicationSupportRoot)
+        }
+        try f.writeJSON(record.merging(["pendingSave": pending]) { _, new in new }, journal)
+        let originalSaved = try Data(contentsOf: savedURL)
+        try f.write(workingBytes, savedURL)
+        try FileManager.default.removeItem(at: externalURL)
+        _ = try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: [:])
+        let recoveredURL = f.debug.workspaceRoot.appendingPathComponent("Workspace-ExternalWorking-" + id.uuidString + "/workspace.json")
+        XCTAssertEqual(try f.object(recoveredURL)["name"] as? String, "ExternalWorking")
+        try FileManager.default.removeItem(at: f.debug.applicationSupportRoot)
+        try f.write(originalSaved, savedURL)
+        try f.writeJSON(record, journal)
+        // Tampered external payload digest must fail closed on a fresh empty debug profile.
         try f.write(Data("{\"id\":\"\(id.uuidString)\",\"name\":\"Tampered\"}".utf8), externalURL)
         XCTAssertThrowsError(try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: [:])) { error in
             guard case .unsafeFile = error as? DebugStateSnapshot.Failure else {
@@ -3449,7 +3485,7 @@ final class DebugStateBootstrapTests: XCTestCase {
         // Malformed / traversal digest in journal must fail closed.
         try? FileManager.default.removeItem(at: f.debug.applicationSupportRoot)
         try f.writeJSON(
-            ["version": 1, "workspaceID": id.uuidString, "fileURL": savedURL.absoluteString, "workingDocumentDigest": "../escape"],
+            ["version": 2, "workspaceID": id.uuidString, "fileURL": savedURL.absoluteString, "workingDocumentDigest": "../escape"],
             runtime.appendingPathComponent("working-journals/\(id.uuidString).json")
         )
         XCTAssertThrowsError(try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: [:])) { error in
