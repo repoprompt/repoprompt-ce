@@ -646,6 +646,89 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         XCTAssertEqual(persistedTab.pinnedOrder, 0)
     }
 
+    func testFirstSendDistinguishesWorkspaceRefusalsFromRebasableConflicts() {
+        let diagnostic = "/private/workspace"
+        func check(_ code: DomainCommandErrorCode, _ disposition: DomainCommandDisposition = .failed) throws {
+            try FirstSendWorkspaceFailure.checkPublication(.init(
+                operationID: UUID(), disposition: disposition,
+                before: nil, after: nil, catalogRevision: 0, resultingDigest: nil,
+                errorCode: code, diagnostic: diagnostic
+            ))
+        }
+
+        let conflicts: [(DomainAuthorityHealth, DomainCommandErrorCode, FirstSendWorkspaceFailure)] = [
+            (.externalConflict(reason: diagnostic), .workspaceExternalConflict, .externalConflict),
+            (.degradedReadOnly(reason: diagnostic), .workspaceReadOnlyDegraded, .readOnly)
+        ]
+        for (health, code, refusal) in conflicts {
+            XCTAssertThrowsError(try FirstSendWorkspaceFailure.checkHealth(health)) {
+                XCTAssertEqual($0 as? FirstSendWorkspaceFailure, refusal)
+            }
+            XCTAssertThrowsError(try check(code, code == .workspaceExternalConflict ? .conflict : .readOnly)) {
+                XCTAssertEqual($0 as? FirstSendWorkspaceFailure, refusal)
+                XCTAssertFalse($0.localizedDescription.contains(diagnostic))
+            }
+        }
+        XCTAssertThrowsError(try check(.lockTimedOut)) { XCTAssertEqual($0 as? FirstSendWorkspaceFailure, .busy) }
+        XCTAssertThrowsError(try check(.runtimeReadOnlyDegraded, .readOnly)) { XCTAssertEqual($0 as? FirstSendWorkspaceFailure, .readOnly) }
+        XCTAssertThrowsError(try check(.persistenceFailure)) { XCTAssertEqual($0 as? FirstSendWorkspaceFailure, .saveFailed) }
+        XCTAssertNoThrow(try check(.stateConflict, .conflict))
+        XCTAssertNoThrow(try check(.cancelled))
+    }
+
+    func testFirstSendReportsRecoveryRefusalWithoutPublishingOrBindingTheDraft() async throws {
+        struct FullDisk: Error, CustomStringConvertible {
+            var description: String {
+                "temp_open_failed_28 /private/workspace"
+            }
+        }
+
+        let harness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            durableReplacementGuard: .init { replacement in
+                if replacement.location == .workingDocument { throw FullDisk() }
+            }
+        )
+        let original = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let model = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(original).document.documentBytes)
+        var draft = try XCTUnwrap(model.composeTabs.first { $0.id == harness.tabID })
+        draft.isForegroundAgentDraft = true
+        // First create a dirty working copy. Publishing the draft would replace those bytes.
+        try await mutateCanonicalWorkspace(in: harness) { workspace in
+            workspace.composeTabs.removeAll { $0.id == harness.tabID }
+        }
+        let captured = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let before = try XCTUnwrap(captured)
+        XCTAssertNotNil(before.revisions.dirtyRevision)
+        harness.session.initializeUnboundConversation(isForegroundDraft: true)
+        harness.host.scope.drafts.write(tabID: harness.tabID, text: "first message")
+        let submission = try claimFreshSubmission(in: harness)
+        defer { _ = harness.host.scope.submissions.release(submission) }
+        harness.host.scope.submissions.captureSubmittedDraft(submission)
+        XCTAssertEqual(harness.session.draftText, "")
+        harness.host.scope.drafts.write(tabID: harness.tabID, text: "newer typing")
+
+        do {
+            _ = try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: draft)
+            XCTFail("A failed recovery backup must block publication")
+        } catch let error as WorkspaceRecoveryBackupBlockedError {
+            let message = try XCTUnwrap(error.errorDescription)
+            XCTAssertTrue(message.contains("disk is full"))
+            XCTAssertFalse(message.contains("/private/workspace"))
+            XCTAssertFalse(message.contains("temp_open_failed"))
+            submission.cancellation.restoreOwedDraftIfNeeded(message: message)
+            XCTAssertEqual(harness.session.draftText, "first message\nnewer typing")
+        }
+
+        let after = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        XCTAssertEqual(after?.revisions, before.revisions)
+        XCTAssertEqual(after?.document.documentBytes, before.document.documentBytes)
+        XCTAssertNil(harness.session.activeAgentSessionID)
+        XCTAssertNil(harness.session.persistentSessionBindingIdentity)
+        XCTAssertTrue(harness.session.isUnsentForegroundComposer)
+        XCTAssertTrue(harness.provider.promptedMessages.isEmpty)
+    }
+
     func testForegroundFirstSendRebasesOntoAutosavedDraftAndPreservesOpaqueTabData() async throws {
         try await checkForegroundDraftRebase(removeAfterAutosave: false)
     }
@@ -1101,6 +1184,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
 
     private func makeHarness(
         boundCanonicalCarrier: Bool,
+        durableReplacementGuard: DomainDurableReplacementGuard? = nil,
         commandWillExecute: (@Sendable (DomainWorkspaceCommandEnvelope) async -> Void)? = nil
     ) async throws -> Harness {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PinDuringInit-\(UUID())")
@@ -1112,7 +1196,8 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
             eventDirectory: directory.appendingPathComponent("events"),
             temporaryDirectory: directory.appendingPathComponent("tmp"),
-            externalReloadInterval: nil
+            externalReloadInterval: nil,
+            durableReplacementGuard: durableReplacementGuard
         ))
         try await domain.start()
         addTeardownBlock {

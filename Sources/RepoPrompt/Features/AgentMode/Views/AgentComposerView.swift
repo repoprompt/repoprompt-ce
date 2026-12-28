@@ -155,9 +155,6 @@ struct AgentComposerView: View, Equatable {
     @State var showCodexToolsPopover: Bool = false
     @State var showPermissionPopover: Bool = false
     @State var showClaudeToolsPopover: Bool = false
-    @State var steeringUnsupportedMessage: String? = nil
-    @State var steeringUnsupportedDismissTask: Task<Void, Never>?
-    @State var presentedAttachmentNotice: (tabID: UUID, revision: UInt64)?
     @State var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
@@ -331,6 +328,10 @@ struct AgentComposerView: View, Equatable {
         permissionBinding?.externallyManagedReason != nil
     }
 
+    var steeringUnsupportedMessage: String? {
+        submissionLatch.notice(for: currentTabID)?.message
+    }
+
     var hasSteeringUnsupportedNotice: Bool {
         guard let message = steeringUnsupportedMessage else { return false }
         return !message.isEmpty
@@ -405,10 +406,7 @@ struct AgentComposerView: View, Equatable {
         binding.wrappedValue = newValue
     }
 
-    var body: some View {
-        #if DEBUG
-            let _ = perfRecorder.increment("ui.body.composer")
-        #endif
+    private var composerWithSessionLifecycle: some View {
         VStack(spacing: 0) {
             ComposerChrome(
                 bottomOcclusion: $chromeOcclusion,
@@ -450,20 +448,23 @@ struct AgentComposerView: View, Equatable {
                 flushDraftOnDeparture(tabID: tabID)
             }
             pendingInteractionHandoffTask?.cancel()
-            steeringUnsupportedDismissTask?.cancel()
-            steeringUnsupportedDismissTask = nil
+            submissionLatch.retireNotices()
             modelMenuSnapshotReleaseTask?.cancel()
             modelMenuSnapshotReleaseTask = nil
             modelMenuSnapshotByAgent = nil
         }
+        .task(id: submissionLatch.notice(for: currentTabID)?.revision) {
+            guard let notice = submissionLatch.notice(for: currentTabID) else { return }
+            do {
+                try await Task.sleep(for: notice.duration)
+            } catch { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                submissionLatch.dismissNotice(revision: notice.revision)
+            }
+        }
         .onChange(of: currentTabID) { oldTabID, newTabID in
-            if let presentedAttachmentNotice, presentedAttachmentNotice.tabID != newTabID {
-                if presentedAttachmentNotice.revision == submissionLatch.noticeRevision {
-                    steeringUnsupportedDismissTask?.cancel()
-                    steeringUnsupportedDismissTask = nil
-                    steeringUnsupportedMessage = nil
-                }
-                self.presentedAttachmentNotice = nil
+            if submissionLatch.notice(for: newTabID) == nil {
+                submissionLatch.retireNotices()
             }
             composerFocusRestoreRequest = nil
             // Switch drafts when tab changes
@@ -489,104 +490,114 @@ struct AgentComposerView: View, Equatable {
                 AgentComposerPendingInteractionObserver(store: store, onChange: handlePendingInteractionChange)
             }
         }
-        .onChange(of: localInputText) { _, newValue in
-            isInputEmpty = newValue.isEmpty
-            if draftSubmissionPending, newValue == draftSubmittedText,
-               submissionLatch.inputRevision == draftSubmittedRevision { return }
-            guard let tabID = currentTabID, !isSyncingDraftFromSession else { return }
-            actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        }
-        .onChange(of: props.draftReplacementSequence) { _, replacement in
-            guard let tabID = currentTabID, (acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) < replacement else { return }
-            loadDraftFromSession(for: tabID)
-        }
-        .onChange(of: props.draftText) { _, text in
-            guard !subject.isCurrent, let text, text != localInputText, let tabID = currentTabID else { return }
-            loadDraftFromSession(for: tabID)
-        }
-        .onChange(of: repromptStore.composerFocusRestoreRequest) { _, request in
-            guard subject.isCurrent, let request, request.tabID == currentTabID,
-                  repromptViewModel?.currentTabID == request.tabID else { return }
-            composerFocusRestoreRequest = request.id
-        }
-        .onChange(of: currentTabID.flatMap { repromptStore.draftPublications[$0] }) { _, publication in
-            guard let tabID = currentTabID, let publication,
-                  repromptStore.draftPublications[tabID] == publication,
-                  acknowledgedRepromptPublicationsByTab[tabID] != publication else { return }
-            loadDraftFromSession(for: tabID)
-        }
-        .task(id: repromptAutoSendReadyID) { @MainActor in
-            // Submit after the observed request has committed.
-            // Automatic mode sends the operation-owned draft, not a possibly older native
-            // streaming chunk. Native edits already revoke the operation before mutation.
-            await Task.yield()
-            guard !Task.isCancelled, let tabID = currentTabID, let request = repromptStore.autoSendRequests[tabID],
-                  repromptAutoSendReadyID == request.operationID,
-                  let viewModel = repromptViewModel,
-                  viewModel.consumeRepromptAutoSend(
-                      request, tabID: currentTabID, visibleDraft: localInputText,
-                      hasMarkedText: nativeComposerEditor.snapshot(matching: AnyHashable(request.tabID))?.hasMarkedText == true
-                  ) else { return }
-            submitMessage(rawDraftSnapshot: request.text, restoreFocus: false)
-        }
-        .onChange(of: props.draftRestorationEvent) { _, event in
-            guard let event, event.tabID == currentTabID else { return }
-            if !subject.isCurrent || (acknowledgedDraftRestorationSequenceByTab[event.tabID] ?? 0) < props.draftReplacementSequence {
-                // The canonical snapshot already includes all rejection fragments and any
-                // newer typing. Never replay a throttled window-global event over that truth.
-                loadDraftFromSession(for: event.tabID)
-                if !event.message.isEmpty { showSteeringUnsupportedNotice(event.message) }
-                return
+    }
+
+    var body: some View {
+        #if DEBUG
+            let _ = perfRecorder.increment("ui.body.composer")
+        #endif
+        composerWithSessionLifecycle
+            .onChange(of: localInputText) { _, newValue in
+                isInputEmpty = newValue.isEmpty
+                if draftSubmissionPending, newValue == draftSubmittedText,
+                   submissionLatch.inputRevision == draftSubmittedRevision { return }
+                guard let tabID = currentTabID, !isSyncingDraftFromSession else { return }
+                actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
             }
-            isSyncingDraftFromSession = true
-            let restoredText: String
-            switch event.strategy {
-            case .replaceIfEmpty:
-                let trimmed = localInputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.isEmpty else {
-                    isSyncingDraftFromSession = false
+            .onChange(of: props.draftReplacementSequence) { _, replacement in
+                guard let tabID = currentTabID, (acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) < replacement else { return }
+                loadDraftFromSession(for: tabID)
+            }
+            .onChange(of: props.draftText) { _, text in
+                guard !subject.isCurrent, let text, text != localInputText, let tabID = currentTabID else { return }
+                loadDraftFromSession(for: tabID)
+            }
+            .onChange(of: repromptStore.composerFocusRestoreRequest) { _, request in
+                guard subject.isCurrent, let request, request.tabID == currentTabID,
+                      repromptViewModel?.currentTabID == request.tabID else { return }
+                composerFocusRestoreRequest = request.id
+            }
+            .onChange(of: currentTabID.flatMap { repromptStore.draftPublications[$0] }) { _, publication in
+                guard let tabID = currentTabID, let publication,
+                      repromptStore.draftPublications[tabID] == publication,
+                      acknowledgedRepromptPublicationsByTab[tabID] != publication else { return }
+                loadDraftFromSession(for: tabID)
+            }
+            .task(id: repromptAutoSendReadyID) { @MainActor in
+                // Submit after the observed request has committed.
+                // Automatic mode sends the operation-owned draft, not a possibly older native
+                // streaming chunk. Native edits already revoke the operation before mutation.
+                await Task.yield()
+                submitReadyReprompt()
+            }
+            .onChange(of: props.draftRestorationEvent) { _, event in
+                guard let event, event.tabID == currentTabID else { return }
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    submissionLatch.presentRestorationNotice(event, for: currentTabID)
+                }
+                if !subject.isCurrent || (acknowledgedDraftRestorationSequenceByTab[event.tabID] ?? 0) < props.draftReplacementSequence {
+                    // The canonical snapshot already includes all rejection fragments and any
+                    // newer typing. Never replay a throttled window-global event over that truth.
+                    loadDraftFromSession(for: event.tabID)
                     return
                 }
-                restoredText = event.text
-            case .prependAlways:
-                let existing = localInputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if existing.isEmpty {
+                isSyncingDraftFromSession = true
+                let restoredText: String
+                switch event.strategy {
+                case .replaceIfEmpty:
+                    let trimmed = localInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.isEmpty else {
+                        isSyncingDraftFromSession = false
+                        return
+                    }
                     restoredText = event.text
-                } else {
-                    restoredText = event.text + "\n" + existing
+                case .prependAlways:
+                    let existing = localInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if existing.isEmpty {
+                        restoredText = event.text
+                    } else {
+                        restoredText = event.text + "\n" + existing
+                    }
+                case .replaceAlways:
+                    if let operation = event.operation {
+                        restoredText = AgentComposerDraftRestorationReducer.apply(
+                            operation,
+                            to: localInputText,
+                            acknowledgedSequence: acknowledgedDraftRestorationSequenceByTab[event.tabID] ?? 0
+                        )
+                    } else {
+                        restoredText = event.text
+                    }
                 }
-            case .replaceAlways:
-                if let operation = event.operation {
-                    restoredText = AgentComposerDraftRestorationReducer.apply(
-                        operation,
-                        to: localInputText,
-                        acknowledgedSequence: acknowledgedDraftRestorationSequenceByTab[event.tabID] ?? 0
-                    )
-                } else {
-                    restoredText = event.text
+                let sequence = max(
+                    acknowledgedDraftRestorationSequenceByTab[event.tabID] ?? 0,
+                    event.operation?.fragments.last?.sequence ?? 0
+                )
+                acknowledgedDraftRestorationSequenceByTab[event.tabID] = sequence
+                setLocalInputText(restoredText, forceRevision: true, isExternalUpdate: true)
+                composerFocusRestoreRequest = UUID()
+                actions.storeDraft(event.tabID, restoredText, sequence)
+                DispatchQueue.main.async {
+                    isSyncingDraftFromSession = false
                 }
             }
-            let sequence = max(
-                acknowledgedDraftRestorationSequenceByTab[event.tabID] ?? 0,
-                event.operation?.fragments.last?.sequence ?? 0
-            )
-            acknowledgedDraftRestorationSequenceByTab[event.tabID] = sequence
-            setLocalInputText(restoredText, forceRevision: true, isExternalUpdate: true)
-            composerFocusRestoreRequest = UUID()
-            actions.storeDraft(event.tabID, restoredText, sequence)
-            DispatchQueue.main.async {
-                isSyncingDraftFromSession = false
+            .onChange(of: props.imageAttachmentNotice, initial: true) { _, notice in
+                guard let notice, notice.tabID == currentTabID else { return }
+                showSteeringUnsupportedNotice(notice.message)
+                actions.acknowledgeAttachmentNotice(notice)
             }
-            if !event.message.isEmpty {
-                showSteeringUnsupportedNotice(event.message)
-            }
-        }
-        .onChange(of: props.imageAttachmentNotice, initial: true) { _, notice in
-            guard let notice, notice.tabID == currentTabID else { return }
-            showSteeringUnsupportedNotice(notice.message)
-            presentedAttachmentNotice = (notice.tabID, submissionLatch.noticeRevision)
-            actions.acknowledgeAttachmentNotice(notice)
-        }
+    }
+
+    private func submitReadyReprompt() {
+        guard !Task.isCancelled, let tabID = currentTabID,
+              let request = repromptStore.autoSendRequests[tabID],
+              repromptAutoSendReadyID == request.operationID,
+              let viewModel = repromptViewModel else { return }
+        let editor = nativeComposerEditor.snapshot(matching: AnyHashable(request.tabID))
+        guard viewModel.consumeRepromptAutoSend(
+            request, tabID: tabID, visibleDraft: localInputText, hasMarkedText: editor?.hasMarkedText == true
+        ) else { return }
+        submitMessage(rawDraftSnapshot: request.text, restoreFocus: false)
     }
 
     // MARK: - Transient Submit Guidance
