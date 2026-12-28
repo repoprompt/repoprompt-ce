@@ -88,20 +88,30 @@ package actor AgentSessionDataService {
         case failed(String)
     }
 
-    struct MetadataIndexDiskReadState {
-        let epoch: UInt64
-        let task: Task<MetadataIndexDiskReadOutcome, Never>
+    /// Owned exclusively by this actor. Discarding the state also revokes suspended work,
+    /// even if the same folder is later bound to the original workspace again.
+    final class MetadataIndexState {
+        private let device: dev_t
+        private let inode: ino_t
+
+        init(directory: stat) {
+            device = directory.st_dev
+            inode = directory.st_ino
+        }
+
+        func matches(_ directory: stat) -> Bool {
+            device == directory.st_dev && inode == directory.st_ino
+        }
+
+        var index: AgentSessionMetadataIndex?
+        var read: Task<MetadataIndexDiskReadOutcome, Never>?
+        var writing: Task<Void, Error>?
+        var pending: Task<Void, Error>?
     }
 
     var metadataIndexUpdateTasksByFolder: [URL: MetadataIndexUpdateTask] = [:]
-    var metadataIndexCacheByFolder: [URL: AgentSessionMetadataIndex] = [:]
+    var metadataIndexStates: [URL: MetadataIndexState] = [:]
     var metadataLocationsByFolder: [URL: WorkspaceSessionLocation] = [:]
-    var metadataIndexReadEpochByFolder: [URL: UInt64] = [:]
-    var metadataIndexWriteEpochByFolder: [URL: UInt64] = [:]
-    var metadataIndexSortedFolders: Set<URL> = []
-    var metadataIndexDiskReadStatesByFolder: [URL: MetadataIndexDiskReadState] = [:]
-    var metadataIndexDiskCommitTailsByFolder: [URL: Task<Void, Never>] = [:]
-    var metadataIndexLatestWriteTasksByFolder: [URL: (epoch: UInt64, task: Task<Void, Never>)] = [:]
 
     /// A nil delay retains synchronous index publication for standalone service consumers.
     /// App composition supplies the bounded coalescing window; tests can gate that same path.
@@ -132,6 +142,8 @@ package actor AgentSessionDataService {
     /// Overlapping reversible deletions share the local save fence; one failure cannot clear another.
     var deletionAttemptsByFileURL: [URL: DeletionAttempts] = [:]
     #if DEBUG
+        var testBeforeMetadataIndexRead: (@Sendable () async -> Void)?
+        var testBeforeMetadataIndexCommit: (@Sendable () async -> Void)?
         var metadataIndexWriteCountsByFolder: [URL: Int] = [:]
         var deletionTombstoneWaitersByURL: [URL: [CheckedContinuation<Void, Never>]] = [:]
         var workspaceRootOverrideForTesting: URL?
@@ -678,9 +690,6 @@ package actor AgentSessionDataService {
         package func test_clearMetadataIndexCache(forAgentSessionsFolder folder: URL) {
             let key = canonicalMetadataFolderKey(folder)
             invalidateMetadataIndexCache(forFolderKey: key)
-            metadataIndexReconciliationTasksByFolder[key]?.task.cancel()
-            metadataIndexReconciliationTasksByFolder.removeValue(forKey: key)
-            metadataIndexReconciledThisProcess.remove(key)
         }
 
         package func test_metadataIndexWriteCount(forAgentSessionsFolder folder: URL) -> Int {
@@ -697,7 +706,7 @@ package actor AgentSessionDataService {
         }
 
         package func test_cachedMetadataIndexEntryCount(forAgentSessionsFolder folder: URL) -> Int? {
-            metadataIndexCacheByFolder[canonicalMetadataFolderKey(folder)]?.entries.count
+            metadataIndexStates[canonicalMetadataFolderKey(folder)]?.index?.entries.count
         }
 
     #endif

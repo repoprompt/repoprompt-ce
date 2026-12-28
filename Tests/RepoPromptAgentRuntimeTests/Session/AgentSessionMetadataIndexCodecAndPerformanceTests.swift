@@ -136,7 +136,7 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
         XCTAssertEqual(decodedRich, nonDefaultRecord)
     }
 
-    func testSortedPredicateAndCanonicalOrdering() {
+    func testSortedPredicateAndCanonicalOrdering() throws {
         let baseDate = Date(timeIntervalSinceReferenceDate: 800_000_000)
         func makeRecord(id: UUID, savedAt: Date, lastUserMessageAt: Date? = nil) -> AgentSessionMetadataRecord {
             AgentSessionMetadataRecord(
@@ -168,6 +168,18 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
         let middle = makeRecord(id: UUID(), savedAt: baseDate.addingTimeInterval(60))
         let newest = makeRecord(id: UUID(), savedAt: baseDate.addingTimeInterval(120))
 
+        let first = try makeRecord(
+            id: XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001")),
+            savedAt: newest.savedAt, lastUserMessageAt: middle.savedAt
+        )
+        let second = try makeRecord(
+            id: XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002")),
+            savedAt: newest.savedAt, lastUserMessageAt: middle.savedAt
+        )
+        XCTAssertEqual(
+            [second, oldest, middle, first, newest].sortedForAgentSessionMetadataIndex().map(\.id),
+            [newest.id, first.id, second.id, middle.id, oldest.id]
+        )
         XCTAssertTrue([newest, middle, oldest].isSortedForAgentSessionMetadataIndex())
         XCTAssertFalse([oldest, newest, middle].isSortedForAgentSessionMetadataIndex())
         XCTAssertEqual(
@@ -205,7 +217,7 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
         try await withThrowingTaskGroup(of: URL.self) { group in
             for session in sessions {
                 group.addTask {
-                    try await service.saveAgentSession(session, for: workspace)
+                    try await service.saveAgentSession(session, for: workspace, preparation: .alreadyCanonicalTranscript)
                 }
             }
             for try await _ in group {}
@@ -216,7 +228,8 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
             AgentSessionMetadataIndex.self,
             from: Data(contentsOf: folder.appendingPathComponent("AgentSessionIndex.json"))
         )
-        XCTAssertEqual(Set(diskIndex.entries.map(\.id)), Set(sessions.map(\.id)))
+        let expectedOrder = sessions.reversed().map(\.id)
+        XCTAssertEqual(diskIndex.entries.map(\.id), expectedOrder)
         XCTAssertTrue(diskIndex.entries.isSortedForAgentSessionMetadataIndex())
 
         // Clear memory cache and fire concurrent cold reads to exercise single-flight off-actor decode.
@@ -234,7 +247,6 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
             }
             return collected
         }
-        let expectedOrder = diskIndex.entries.map(\.id)
         for ids in readResults {
             XCTAssertEqual(ids, expectedOrder)
         }

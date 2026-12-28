@@ -995,6 +995,208 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
 
+    func testColdIndexUpsertCannotAdoptReplacementWorkspace() async throws {
+        let fixture = Fixture()
+        let read = MetadataIndexCoalescingGate()
+        defer {
+            read.release()
+            fixture.cleanUp()
+        }
+        let service = fixture.service
+        let owner = fixture.workspace
+        let folder = try await service.ensureAgentSessionsFolder(for: owner)
+        let indexURL = folder.appendingPathComponent("AgentSessionIndex.json")
+        let replacement = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Replacement", customStoragePath: fixture.root)
+        let session = fixture.session(name: "Active under the original owner")
+        await service.setIndexGates(read: read)
+        let pending = Task { try await service.saveAgentSession(session, for: owner) }
+        guard await read.waitUntilEntered() else { return }
+
+        _ = try await service.existingAgentSessionsFolder(for: replacement)
+        let replacementBytes = try JSONEncoder().encode(AgentSessionMetadataIndex())
+        try replacementBytes.write(to: indexURL, options: .atomic)
+        read.release()
+        _ = try await pending.value
+        XCTAssertEqual(try Data(contentsOf: indexURL), replacementBytes)
+        let cached = await service.test_cachedMetadataIndexEntryCount(forAgentSessionsFolder: folder)
+        XCTAssertNil(cached)
+    }
+
+    func testColdReadRejectsReplacementDirectoryWithSameWorkspace() async throws {
+        let fixture = Fixture()
+        let read = MetadataIndexCoalescingGate()
+        defer {
+            read.release()
+            fixture.cleanUp()
+        }
+        let service = fixture.service
+        let owner = fixture.workspace
+        let folder = try await service.ensureAgentSessionsFolder(for: owner)
+        let original = fixture.root.appendingPathComponent("PreviousSessions", isDirectory: true)
+        let session = fixture.session(name: "Saved before move")
+        await service.setIndexGates(read: read)
+        let pending = Task { try await service.saveAgentSession(session, for: owner) }
+        guard await read.waitUntilEntered() else { return }
+
+        try FileManager.default.moveItem(at: folder, to: original)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let indexURL = folder.appendingPathComponent("AgentSessionIndex.json")
+        let sentinel = try JSONEncoder().encode(AgentSessionMetadataIndex())
+        try sentinel.write(to: indexURL)
+        read.release()
+        let saved = try await pending.value
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.appendingPathComponent(saved.lastPathComponent).path))
+        XCTAssertEqual(try Data(contentsOf: indexURL), sentinel)
+        let cached = await service.test_cachedMetadataIndexEntryCount(forAgentSessionsFolder: folder)
+        XCTAssertNil(cached)
+        let current = try await service.fastMetadataRecordsIfAvailable(for: owner)
+        XCTAssertEqual(current?.records.map(\.id), [])
+    }
+
+    func testRebuildDoesNotRollBackNewerSortedRowsDuringCommit() async throws {
+        let fixture = Fixture()
+        let commit = MetadataIndexCoalescingGate()
+        defer {
+            commit.release()
+            fixture.cleanUp()
+        }
+        let service = fixture.service
+        let owner = fixture.workspace
+        let date = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        var session = fixture.session(name: "Old")
+        session.savedAt = date
+        session.lastUserMessageAt = date
+        var other = fixture.session(name: "Other")
+        other.savedAt = date.addingTimeInterval(1)
+        other.lastUserMessageAt = other.savedAt
+        let folder = try await service.saveAgentSession(session, for: owner, preparation: .alreadyCanonicalTranscript).deletingLastPathComponent()
+        _ = try await service.saveAgentSession(other, for: owner, preparation: .alreadyCanonicalTranscript)
+        await service.test_clearMetadataIndexCache(forAgentSessionsFolder: folder)
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("AgentSessionIndex.json"))
+
+        await service.setIndexGates(commit: commit)
+        let rebuild = Task { try await service.sidebarStreamMetadataRecords(for: owner) }
+        guard await commit.waitUntilEntered() else { return }
+        session.savedAt = date.addingTimeInterval(2)
+        session.lastUserMessageAt = session.savedAt
+        session.name = "Edited during rebuild"
+        let edited = session
+        let update = Task { try await service.saveAgentSession(edited, for: owner, preparation: .alreadyCanonicalTranscript) }
+        guard await fixture.gate.waitUntilEntered() else {
+            commit.release()
+            _ = try await update.value
+            _ = try await rebuild.value
+            return
+        }
+        let pending = await service.test_pendingMetadataIndexUpdate(forAgentSessionsFolder: folder)
+        let flush = try XCTUnwrap(pending)
+        commit.release()
+        _ = try await update.value
+        let rows = try await rebuild.value
+        fixture.gate.release()
+        await flush.value
+        let expected = [session.name, other.name]
+        XCTAssertEqual(rows.map(\.name), expected)
+        XCTAssertEqual(try fixture.index(in: folder).entries.map(\.name), expected)
+    }
+
+    func testPruneReportsInvalidationEvenWhenOriginalOwnerReturns() async throws {
+        let fixture = Fixture()
+        let commit = MetadataIndexCoalescingGate()
+        defer {
+            commit.release()
+            fixture.cleanUp()
+        }
+        let service = fixture.service
+        let owner = fixture.workspace
+        let session = fixture.session(name: "Original")
+        let folder = try await service.saveAgentSession(session, for: owner).deletingLastPathComponent()
+        let replacement = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Replacement", customStoragePath: fixture.root)
+        await service.setIndexGates(commit: commit)
+        let prune = Task {
+            try await service.pruneMetadataRecords(matching: { $0.id == session.id }, folder: folder)
+        }
+        guard await commit.waitUntilEntered() else { return }
+        _ = try await service.existingAgentSessionsFolder(for: replacement)
+        _ = try await service.existingAgentSessionsFolder(for: owner)
+        commit.release()
+        do {
+            try await prune.value
+            XCTFail("An invalidated prune did not publish its changes")
+        } catch WorkspaceSessionLocation.Failure.unavailable {}
+        XCTAssertEqual(try fixture.index(in: folder).entries.map(\.id), [session.id])
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertTrue(files.filter { $0.hasPrefix(".AgentSessionIndex-") }.isEmpty)
+    }
+
+    func testInFlightPruneCannotPublishIntoReplacedDirectory() async throws {
+        let fixture = Fixture()
+        let commit = MetadataIndexCoalescingGate()
+        defer {
+            commit.release()
+            fixture.cleanUp()
+        }
+        let service = fixture.service
+        let session = fixture.session(name: "Moving")
+        let folder = try await service.saveAgentSession(session, for: fixture.workspace).deletingLastPathComponent()
+        let other = fixture.session(name: "Also moving")
+        _ = try await service.saveAgentSession(other, for: fixture.workspace)
+        let original = fixture.root.appendingPathComponent("PreviousSessions", isDirectory: true)
+        await service.setIndexGates(commit: commit)
+        let prune = Task {
+            try await service.pruneMetadataRecords(matching: { $0.id == session.id }, folder: folder)
+        }
+        guard await commit.waitUntilEntered() else { return }
+        let matched = XCTestExpectation(description: "Second prune joined the writer")
+        let queued = Task {
+            try await service.pruneMetadataRecords(matching: { row in
+                guard row.id == other.id else { return false }
+                matched.fulfill()
+                return true
+            }, folder: folder)
+        }
+        let result = await XCTWaiter.fulfillment(of: [matched], timeout: 10)
+        XCTAssertEqual(result, .completed)
+        try FileManager.default.moveItem(at: folder, to: original)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let replacement = folder.appendingPathComponent("AgentSessionIndex.json")
+        let sentinel = Data("replacement workspace index".utf8)
+        try sentinel.write(to: replacement)
+        commit.release()
+        for work in [prune, queued] {
+            do {
+                try await work.value
+                XCTFail("Neither the staged nor the pending prune may publish to another directory")
+            } catch WorkspaceSessionLocation.Failure.unavailable {}
+        }
+        XCTAssertEqual(try Data(contentsOf: replacement), sentinel)
+        XCTAssertEqual(try Set(fixture.index(in: original).entries.map(\.id)), [session.id, other.id])
+        let oldFiles = try FileManager.default.contentsOfDirectory(atPath: original.path)
+        XCTAssertFalse(oldFiles.contains { $0.hasPrefix(".AgentSessionIndex-") })
+        let cached = await service.test_cachedMetadataIndexEntryCount(forAgentSessionsFolder: folder)
+        XCTAssertNil(cached)
+    }
+
+    func testDuplicateMembershipIsRepairedBeforeSaveReturns() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session(name: "Only session")
+        let folder = try await fixture.service.saveAgentSession(session, for: fixture.workspace).deletingLastPathComponent()
+        var malformed = try fixture.index(in: folder)
+        let row = try XCTUnwrap(malformed.entries.first)
+        var sameName = row
+        sameName.id = UUID()
+        var sameID = row
+        sameID.filename = "AgentSession-\(UUID().uuidString).json"
+        malformed.entries = [sameName, row, sameID, row]
+        try JSONEncoder().encode(malformed).write(to: folder.appendingPathComponent("AgentSessionIndex.json"), options: .atomic)
+        await fixture.service.test_clearMetadataIndexCache(forAgentSessionsFolder: folder)
+        _ = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let rows = try fixture.index(in: folder).entries
+        XCTAssertEqual(rows.map(\.id), [row.id])
+        XCTAssertEqual(rows.map(\.filename), [row.filename])
+    }
+
     func testDelayedFlushCannotOverwriteReassignedWorkspaceIndex() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
@@ -1168,6 +1370,15 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
             gate.release()
             try? FileManager.default.removeItem(at: root)
         }
+    }
+}
+
+private extension AgentSessionDataService {
+    func setIndexGates(read: MetadataIndexCoalescingGate? = nil, commit: MetadataIndexCoalescingGate? = nil) {
+        testBeforeMetadataIndexRead = nil
+        testBeforeMetadataIndexCommit = nil
+        if let read { testBeforeMetadataIndexRead = { await read.enterAndWait() } }
+        if let commit { testBeforeMetadataIndexCommit = { await commit.enterAndWait() } }
     }
 }
 

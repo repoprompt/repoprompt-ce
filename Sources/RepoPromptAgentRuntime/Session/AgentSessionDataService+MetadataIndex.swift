@@ -90,10 +90,8 @@ package extension AgentSessionDataService {
     func bindMetadataLocation(_ location: WorkspaceSessionLocation, folder: URL) {
         let key = canonicalMetadataFolderKey(folder)
         guard metadataLocationsByFolder[key] != location else { return }
-        if metadataLocationsByFolder[key] != nil || metadataIndexCacheByFolder[key] != nil {
+        if metadataLocationsByFolder[key] != nil || metadataIndexStates[key] != nil {
             invalidateMetadataIndexCache(forFolderKey: key)
-            metadataIndexReconciliationTasksByFolder.removeValue(forKey: key)?.task.cancel()
-            metadataIndexReconciledThisProcess.remove(key)
         }
         metadataLocationsByFolder[key] = location
     }
@@ -104,31 +102,54 @@ package extension AgentSessionDataService {
             try location?.validate(folder: "AgentSessions")
         } catch {
             invalidateMetadataIndexCache(forFolderKey: key)
-            metadataIndexReconciledThisProcess.remove(key)
             throw error
         }
     }
 
     func invalidateMetadataIndexCache(forFolderKey key: URL) {
-        metadataIndexReadEpochByFolder[key, default: 0] &+= 1
-        metadataIndexWriteEpochByFolder[key, default: 0] &+= 1
         metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
-        metadataIndexCacheByFolder.removeValue(forKey: key)
-        metadataIndexSortedFolders.remove(key)
-        metadataIndexDiskReadStatesByFolder.removeValue(forKey: key)
-        metadataIndexLatestWriteTasksByFolder.removeValue(forKey: key)
+        metadataIndexReconciliationTasksByFolder.removeValue(forKey: key)?.task.cancel()
+        metadataIndexReconciledThisProcess.remove(key)
+        metadataIndexStates.removeValue(forKey: key)
     }
 
-    func readMetadataIndexIfAvailable(folder: URL, preferCache: Bool = true) async -> AgentSessionMetadataIndex? {
+    private func metadataDirectory(at key: URL) throws -> stat {
+        var directory = stat()
+        guard lstat(key.path, &directory) == 0, directory.st_mode & S_IFMT == S_IFDIR else {
+            invalidateMetadataIndexCache(forFolderKey: key)
+            throw WorkspaceSessionLocation.Failure.unavailable
+        }
+        return directory
+    }
+
+    /// A moved directory can be replaced without the workspace registration changing.
+    private func metadataIndexState(for key: URL) throws -> MetadataIndexState {
+        let directory = try metadataDirectory(at: key)
+        if let existing = metadataIndexStates[key] {
+            if existing.matches(directory) { return existing }
+            invalidateMetadataIndexCache(forFolderKey: key)
+        }
+        let state = MetadataIndexState(directory: directory)
+        metadataIndexStates[key] = state
+        return state
+    }
+
+    private func requireCurrentIndex(_ state: MetadataIndexState, key: URL) throws {
+        guard metadataIndexStates[key] === state else { throw WorkspaceSessionLocation.Failure.unavailable }
+        guard try state.matches(metadataDirectory(at: key)) else {
+            invalidateMetadataIndexCache(forFolderKey: key)
+            throw WorkspaceSessionLocation.Failure.unavailable
+        }
+        try validateMetadataLocation(metadataLocationsByFolder[key], key: key)
+    }
+
+    private func readMetadataIndexIfAvailable(folder: URL) async throws -> AgentSessionMetadataIndex? {
         #if DEBUG
             let readStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         let key = canonicalMetadataFolderKey(folder)
-        if preferCache, let cached = metadataIndexCacheByFolder[key] {
-            guard cached.schemaVersion == AgentSessionMetadataIndex.currentSchemaVersion else {
-                invalidateMetadataIndexCache(forFolderKey: key)
-                return nil
-            }
+        let state = try metadataIndexState(for: key)
+        if let cached = state.index {
             #if DEBUG
                 if let readStartMS {
                     restorePerfRecorder.log(
@@ -138,28 +159,20 @@ package extension AgentSessionDataService {
             #endif
             return cached
         }
-        #if DEBUG
-            return await readMetadataIndexFromDisk(folder: folder, key: key, readStartMS: readStartMS)
-        #else
-            return await readMetadataIndexFromDisk(folder: folder, key: key)
-        #endif
-    }
 
-    private func readMetadataIndexFromDisk(
-        folder: URL,
-        key: URL,
-        readStartMS: Double? = nil
-    ) async -> AgentSessionMetadataIndex? {
-        let readEpoch = metadataIndexReadEpochByFolder[key, default: 0]
         let readTask: Task<MetadataIndexDiskReadOutcome, Never>
-        if let existing = metadataIndexDiskReadStatesByFolder[key], existing.epoch == readEpoch {
-            readTask = existing.task
+        if let existing = state.read {
+            readTask = existing
         } else {
             let fileURL = metadataIndexFileURL(forAgentSessionsFolder: folder)
-            let created = Task.detached(priority: .userInitiated) { () -> MetadataIndexDiskReadOutcome in
-                guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                    return .missing
-                }
+            #if DEBUG
+                let beforeRead = testBeforeMetadataIndexRead
+            #endif
+            readTask = Task.detached(priority: .userInitiated) {
+                #if DEBUG
+                    await beforeRead?()
+                #endif
+                guard FileManager.default.fileExists(atPath: fileURL.path) else { return .missing }
                 do {
                     let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
                     var index = try JSONDecoder().decode(AgentSessionMetadataIndex.self, from: data)
@@ -172,27 +185,17 @@ package extension AgentSessionDataService {
                     return .failed(String(describing: error))
                 }
             }
-            metadataIndexDiskReadStatesByFolder[key] = MetadataIndexDiskReadState(epoch: readEpoch, task: created)
-            readTask = created
+            state.read = readTask
         }
 
         let outcome = await readTask.value
-        if metadataIndexDiskReadStatesByFolder[key]?.epoch == readEpoch {
-            metadataIndexDiskReadStatesByFolder.removeValue(forKey: key)
-        }
-        // If a cache write, upsert, or invalidation happened while reading from disk, never overwrite newer state.
-        guard metadataIndexReadEpochByFolder[key, default: 0] == readEpoch else {
-            if let cached = metadataIndexCacheByFolder[key],
-               cached.schemaVersion == AgentSessionMetadataIndex.currentSchemaVersion
-            {
-                return cached
-            }
-            return nil
-        }
+        try requireCurrentIndex(state, key: key)
+        // Only the first waiter can install the result. A newer mutation may already own the cache.
+        guard state.read == readTask else { return state.index }
+        state.read = nil
 
         switch outcome {
         case .missing:
-            invalidateMetadataIndexCache(forFolderKey: key)
             #if DEBUG
                 if let readStartMS {
                     restorePerfRecorder.log(
@@ -202,7 +205,6 @@ package extension AgentSessionDataService {
             #endif
             return nil
         case let .schemaMismatch(entryCount):
-            invalidateMetadataIndexCache(forFolderKey: key)
             #if DEBUG
                 if let readStartMS {
                     restorePerfRecorder.log(
@@ -212,8 +214,7 @@ package extension AgentSessionDataService {
             #endif
             return nil
         case let .decoded(index, byteCount):
-            metadataIndexCacheByFolder[key] = index
-            metadataIndexSortedFolders.insert(key)
+            state.index = index
             #if DEBUG
                 if let readStartMS {
                     restorePerfRecorder.log(
@@ -223,7 +224,6 @@ package extension AgentSessionDataService {
             #endif
             return index
         case let .failed(errorDescription):
-            invalidateMetadataIndexCache(forFolderKey: key)
             #if DEBUG
                 if let readStartMS {
                     restorePerfRecorder.log(
@@ -255,134 +255,95 @@ package extension AgentSessionDataService {
         guard metadataIndexUpdateTasksByFolder[folder]?.id == requestID else { return }
         metadataIndexUpdateTasksByFolder.removeValue(forKey: folder)
         guard (try? validateMetadataLocation(location, key: folder)) != nil,
-              let index = metadataIndexCacheByFolder[folder] else { return }
+              let index = metadataIndexStates[folder]?.index else { return }
         // A failed derived-index write never invalidates the durable session file. A later
         // update or first-process reconciliation retries it, without an unbounded retry loop.
         try? await writeMetadataIndex(index, folder: folder)
     }
 
+    /// At most one snapshot per folder is being encoded, with one more waiting for it.
+    /// The pending task samples the latest cache only when it can start. All its callers
+    /// observe the same throwing result, including callers that require a durable prune.
     private func writeMetadataIndex(_ index: AgentSessionMetadataIndex, folder: URL) async throws {
+        let key = canonicalMetadataFolderKey(folder)
+        guard let state = metadataIndexStates[key] else { throw WorkspaceSessionLocation.Failure.unavailable }
+        state.index = index
+        state.read = nil
+        metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
+        if let pending = state.pending {
+            try await pending.value
+            return
+        }
+        let previous = state.writing
+        let pending = Task {
+            // Order the writes. Failure of the previous snapshot belongs to its own callers.
+            _ = await previous?.result
+            try await self.commitMetadataIndex(state, key: key)
+        }
+        state.pending = pending
+        try await pending.value
+    }
+
+    private func commitMetadataIndex(_ state: MetadataIndexState, key: URL) async throws {
+        state.writing = state.pending
+        state.pending = nil
+        defer { state.writing = nil }
+        try requireCurrentIndex(state, key: key)
+        guard let snapshot = state.index else { throw WorkspaceSessionLocation.Failure.unavailable }
+        // Changes made while waiting are included in this snapshot.
+        metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
         #if DEBUG
             let writeStartMS = perfRecorder.timestampMSIfEnabled()
-        #else
-            let writeStartMS: Double? = nil
         #endif
-        let key = canonicalMetadataFolderKey(folder)
-        let location = metadataLocationsByFolder[key]
-        // Membership changes, deletion and reconciliation supersede a pending update.
-        metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
-        var normalized = index
-        normalized.schemaVersion = AgentSessionMetadataIndex.currentSchemaVersion
-        normalized.entries = normalized.entries.sortedForAgentSessionMetadataIndex()
-        let fileURL = metadataIndexFileURL(forAgentSessionsFolder: folder)
-        try AppProfileLocations.current.validateMetadataFile(fileURL)
-        try validateMetadataLocation(location, key: key)
-
-        metadataIndexReadEpochByFolder[key, default: 0] &+= 1
-        let writeEpoch = metadataIndexWriteEpochByFolder[key, default: 0] &+ 1
-        metadataIndexWriteEpochByFolder[key] = writeEpoch
-        metadataIndexCacheByFolder[key] = normalized
-        metadataIndexSortedFolders.insert(key)
-        metadataIndexDiskReadStatesByFolder.removeValue(forKey: key)
-
-        let snapshot = normalized
-        let writeTask = Task<Void, Error> {
-            let data = try await Task.detached(priority: .utility) {
-                try JSONEncoder().encode(snapshot)
-            }.value
-            try await self.commitEncodedMetadataIndex(
-                data: data,
-                entryCount: snapshot.entries.count,
-                quarantinedCount: snapshot.quarantinedFiles.count,
-                fileURL: fileURL,
-                folderKey: key,
-                expectedLocation: location,
-                expectedEpoch: writeEpoch,
-                writeStartMS: writeStartMS
-            )
+        let destination = metadataIndexFileURL(forAgentSessionsFolder: key)
+        try AppProfileLocations.current.validateMetadataFile(destination)
+        // Hold the original directory during the write so a folder move cannot redirect
+        // the publication or the cleanup to a different workspace.
+        let directory = open(key.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        var opened = stat()
+        guard fstat(directory, &opened) == 0, state.matches(opened) else {
+            invalidateMetadataIndexCache(forFolderKey: key)
+            throw WorkspaceSessionLocation.Failure.unavailable
         }
-        let tracked = Task<Void, Never> {
-            _ = try? await writeTask.value
-        }
-        metadataIndexLatestWriteTasksByFolder[key] = (epoch: writeEpoch, task: tracked)
+        let temporary = ".AgentSessionIndex-\(UUID().uuidString).tmp"
+        let descriptor = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var published = false
         defer {
-            if metadataIndexLatestWriteTasksByFolder[key]?.epoch == writeEpoch {
-                metadataIndexLatestWriteTasksByFolder.removeValue(forKey: key)
-            }
+            if !published { unlinkat(directory, temporary, 0) }
         }
-        try await writeTask.value
-    }
-
-    private func commitEncodedMetadataIndex(
-        data: Data,
-        entryCount: Int,
-        quarantinedCount: Int,
-        fileURL: URL,
-        folderKey: URL,
-        expectedLocation: WorkspaceSessionLocation?,
-        expectedEpoch: UInt64,
-        writeStartMS: Double?
-    ) async throws {
-        let previousCommit = metadataIndexDiskCommitTailsByFolder[folderKey]
-        let commitTask = Task<Void, Error> {
-            await previousCommit?.value
-            try await self.performSerializedMetadataIndexDiskCommit(
-                data: data,
-                entryCount: entryCount,
-                quarantinedCount: quarantinedCount,
-                fileURL: fileURL,
-                folderKey: folderKey,
-                expectedLocation: expectedLocation,
-                expectedEpoch: expectedEpoch,
-                writeStartMS: writeStartMS
-            )
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let write = Task.detached(priority: .utility) {
+            let data = try JSONEncoder().encode(snapshot)
+            try handle.write(contentsOf: data)
+            try handle.close()
+            return data.count
         }
-        let tail = Task<Void, Never> {
-            _ = try? await commitTask.value
-        }
-        metadataIndexDiskCommitTailsByFolder[folderKey] = tail
-        defer {
-            if metadataIndexDiskCommitTailsByFolder[folderKey] == tail {
-                metadataIndexDiskCommitTailsByFolder.removeValue(forKey: folderKey)
-            }
-        }
-        try await commitTask.value
-
-        // If a newer write superseded this one while encoding, wait for that superset write to
-        // land before returning so callers still observe durable disk state on completion.
-        if metadataIndexWriteEpochByFolder[folderKey, default: 0] != expectedEpoch,
-           let latest = metadataIndexLatestWriteTasksByFolder[folderKey],
-           latest.epoch != expectedEpoch
-        {
-            await latest.task.value
-        }
-    }
-
-    private func performSerializedMetadataIndexDiskCommit(
-        data: Data,
-        entryCount: Int,
-        quarantinedCount: Int,
-        fileURL: URL,
-        folderKey: URL,
-        expectedLocation: WorkspaceSessionLocation?,
-        expectedEpoch: UInt64,
-        writeStartMS: Double?
-    ) async throws {
-        guard metadataIndexWriteEpochByFolder[folderKey, default: 0] == expectedEpoch else { return }
-        try validateMetadataLocation(expectedLocation, key: folderKey)
-        try await Task.detached(priority: .utility) {
-            try data.write(to: fileURL, options: .atomic)
-        }.value
         #if DEBUG
-            metadataIndexWriteCountsByFolder[folderKey, default: 0] += 1
-            perfRecorder.increment("cleanup.metadata.writeIndex.bytes", by: data.count)
+            let byteCount = try await write.value
+            await testBeforeMetadataIndexCommit?()
+        #else
+            _ = try await write.value
+        #endif
+        // No suspension between verifying the owner and the atomic rename.
+        try requireCurrentIndex(state, key: key)
+        try AppProfileLocations.current.validateMetadataFile(destination)
+        guard renameat(directory, temporary, directory, destination.lastPathComponent) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        published = true
+        #if DEBUG
+            metadataIndexWriteCountsByFolder[key, default: 0] += 1
+            perfRecorder.increment("cleanup.metadata.writeIndex.bytes", by: byteCount)
             perfRecorder.durationEvent(
                 "cleanup.metadata.writeIndex",
                 startMS: writeStartMS,
                 fields: [
-                    "bytes": String(data.count),
-                    "entries": String(entryCount),
-                    "quarantined": String(quarantinedCount)
+                    "bytes": String(byteCount),
+                    "entries": String(snapshot.entries.count),
+                    "quarantined": String(snapshot.quarantinedFiles.count)
                 ]
             )
         #endif
@@ -391,7 +352,7 @@ package extension AgentSessionDataService {
     private enum MetadataUpsertOutcome {
         case unchanged
         case updatedExisting
-        case insertedNew
+        case membershipChanged
     }
 
     private static func sortedInsertionIndex(
@@ -411,83 +372,62 @@ package extension AgentSessionDataService {
         return low
     }
 
+    /// Disk reads and rebuilds sort once. Preserve that invariant for all subsequent mutations.
     private func applyMetadataRecordUpsert(
         _ record: AgentSessionMetadataRecord,
-        to index: inout AgentSessionMetadataIndex,
-        folderKey: URL
+        to index: inout AgentSessionMetadataIndex
     ) -> MetadataUpsertOutcome {
-        var exactIndex: Int?
-        var duplicateIndices: [Int] = []
-        for idx in index.entries.indices {
-            let entry = index.entries[idx]
-            if entry.id == record.id, entry.filename == record.filename {
-                if exactIndex == nil {
-                    exactIndex = idx
-                } else {
-                    duplicateIndices.append(idx)
-                }
-            } else if entry.id == record.id || entry.filename == record.filename {
-                duplicateIndices.append(idx)
-            }
-        }
-
-        if let exactIndex {
-            if duplicateIndices.isEmpty, index.entries[exactIndex].matchesIndexedSessionMetadata(record) {
-                return .unchanged
-            }
-            index.entries[exactIndex] = record
-            if duplicateIndices.isEmpty {
-                if metadataIndexSortedFolders.contains(folderKey) {
-                    let afterPrevious = exactIndex == 0
-                        || ![AgentSessionMetadataRecord].isOrderedBefore(record, index.entries[exactIndex - 1])
-                    let beforeNext = exactIndex + 1 == index.entries.count
-                        || ![AgentSessionMetadataRecord].isOrderedBefore(index.entries[exactIndex + 1], record)
-                    if !(afterPrevious && beforeNext) {
-                        metadataIndexSortedFolders.remove(folderKey)
-                    }
-                }
+        var match: Int?
+        var duplicates: [Int] = []
+        for i in index.entries.indices {
+            let entry = index.entries[i]
+            guard entry.id == record.id || entry.filename == record.filename else { continue }
+            if match == nil {
+                match = i
             } else {
-                for dupIndex in duplicateIndices.reversed() {
-                    index.entries.remove(at: dupIndex)
+                duplicates.append(i)
+            }
+        }
+
+        var outcome = MetadataUpsertOutcome.membershipChanged
+        if let match {
+            let existing = index.entries[match]
+            if duplicates.isEmpty, existing.id == record.id, existing.filename == record.filename {
+                if existing.matchesIndexedSessionMetadata(record) { return .unchanged }
+                outcome = .updatedExisting
+                let afterPrevious = match == 0 || ![AgentSessionMetadataRecord].isOrderedBefore(record, index.entries[match - 1])
+                let beforeNext = match + 1 == index.entries.count || ![AgentSessionMetadataRecord].isOrderedBefore(index.entries[match + 1], record)
+                if afterPrevious, beforeNext {
+                    index.entries[match] = record
+                    return outcome
                 }
-                metadataIndexSortedFolders.remove(folderKey)
             }
-            return .updatedExisting
-        }
-
-        if !duplicateIndices.isEmpty {
-            let targetIndex = duplicateIndices[0]
-            index.entries[targetIndex] = record
-            for dupIndex in duplicateIndices.dropFirst().reversed() {
-                index.entries.remove(at: dupIndex)
+            for offset in duplicates.reversed() {
+                index.entries.remove(at: offset)
             }
-            metadataIndexSortedFolders.remove(folderKey)
-            return .insertedNew
+            index.entries.remove(at: match)
         }
-
-        if metadataIndexSortedFolders.contains(folderKey) {
-            let insertionIndex = Self.sortedInsertionIndex(for: record, in: index.entries)
-            index.entries.insert(record, at: insertionIndex)
-        } else {
-            index.entries.append(record)
-        }
-        return .insertedNew
+        let insertion = Self.sortedInsertionIndex(for: record, in: index.entries)
+        index.entries.insert(record, at: insertion)
+        return outcome
     }
 
-    private func sortedMetadataEntries(
-        from index: AgentSessionMetadataIndex,
-        folderKey: URL
-    ) -> [AgentSessionMetadataRecord] {
-        if metadataIndexSortedFolders.contains(folderKey) {
-            return index.entries
+    private func publishMetadataRecord(
+        _ record: AgentSessionMetadataRecord, in index: AgentSessionMetadataIndex, folder: URL
+    ) async {
+        var updated = index
+        let outcome = applyMetadataRecordUpsert(record, to: &updated)
+        guard outcome != .unchanged else { return }
+        updated.generatedAt = Date()
+        if outcome == .updatedExisting, metadataIndexUpdateDelay != nil {
+            guard let state = metadataIndexStates[canonicalMetadataFolderKey(folder)] else { return }
+            state.index = updated
+            state.read = nil
+            scheduleMetadataIndexUpdate(folder: folder)
+        } else {
+            // The durable session remains authoritative if publishing its derived index fails.
+            try? await writeMetadataIndex(updated, folder: folder)
         }
-        let sorted = index.entries.sortedForAgentSessionMetadataIndex()
-        if var cached = metadataIndexCacheByFolder[folderKey], cached.entries.count == sorted.count {
-            cached.entries = sorted
-            metadataIndexCacheByFolder[folderKey] = cached
-            metadataIndexSortedFolders.insert(folderKey)
-        }
-        return sorted
     }
 
     func upsertMetadataRecord(
@@ -495,27 +435,11 @@ package extension AgentSessionDataService {
         receipt: AgentSessionDiskWriter.Receipt
     ) async {
         do {
-            let key = canonicalMetadataFolderKey(folder)
-            var index: AgentSessionMetadataIndex = if let cached = metadataIndexCacheByFolder[key] {
-                cached
-            } else if let existing = await readMetadataIndexIfAvailable(folder: folder) {
-                existing
-            } else {
-                AgentSessionMetadataIndex()
-            }
+            let index = try await readMetadataIndexIfAvailable(folder: folder) ?? AgentSessionMetadataIndex()
             guard acceptMetadataReceipt(receipt, fileURL: fileURL) else { return }
-            let outcome = applyMetadataRecordUpsert(record, to: &index, folderKey: key)
-            guard outcome != .unchanged else { return }
-            index.generatedAt = Date()
-            metadataIndexReadEpochByFolder[key, default: 0] &+= 1
-            metadataIndexCacheByFolder[key] = index
-            if outcome == .updatedExisting, metadataIndexUpdateDelay != nil {
-                scheduleMetadataIndexUpdate(folder: folder)
-            } else {
-                try await writeMetadataIndex(index, folder: folder)
-            }
+            await publishMetadataRecord(record, in: index, folder: folder)
         } catch {
-            // Session files remain authoritative; a later backfill/reconcile can repair the index.
+            // Invalidation is not a cache miss. Never create an empty index for a replacement owner.
         }
     }
 
@@ -523,24 +447,15 @@ package extension AgentSessionDataService {
         _ session: AgentSession, fileURL: URL, receipt: AgentSessionDiskWriter.Receipt
     ) async {
         let folder = fileURL.deletingLastPathComponent()
-        let key = canonicalMetadataFolderKey(folder)
-        guard var index = await readMetadataIndexIfAvailable(folder: folder) else { return }
-        guard acceptMetadataReceipt(receipt, fileURL: fileURL) else { return }
+        guard let index = try? await readMetadataIndexIfAvailable(folder: folder),
+              acceptMetadataReceipt(receipt, fileURL: fileURL) else { return }
         let record = AgentSessionMetadataRecord.record(
-            from: session, fileURL: fileURL,
+            from: session,
+            fileURL: fileURL,
             observedFileSize: receipt.observedFileSize,
             observedFileModificationDate: receipt.observedFileModificationDate
         )
-        let outcome = applyMetadataRecordUpsert(record, to: &index, folderKey: key)
-        guard outcome != .unchanged else { return }
-        index.generatedAt = Date()
-        metadataIndexReadEpochByFolder[key, default: 0] &+= 1
-        metadataIndexCacheByFolder[key] = index
-        if outcome == .updatedExisting, metadataIndexUpdateDelay != nil {
-            scheduleMetadataIndexUpdate(folder: folder)
-        } else {
-            try? await writeMetadataIndex(index, folder: folder)
-        }
+        await publishMetadataRecord(record, in: index, folder: folder)
     }
 
     func removeMetadataRecords(
@@ -571,7 +486,7 @@ package extension AgentSessionDataService {
                 )
             }
         #endif
-        guard var index = await readMetadataIndexIfAvailable(folder: folder) else { return }
+        guard var index = try await readMetadataIndexIfAvailable(folder: folder) else { return }
         let originalCount = index.entries.count
         #if DEBUG
             debugEntriesBefore = originalCount
@@ -684,7 +599,7 @@ package extension AgentSessionDataService {
 
     private func rebuildMetadataIndex(folder: URL) async throws -> AgentSessionMetadataIndex {
         let key = canonicalMetadataFolderKey(folder)
-        let location = metadataLocationsByFolder[key]
+        let state = try metadataIndexState(for: key)
         #if DEBUG
             let rebuildStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
@@ -738,8 +653,9 @@ package extension AgentSessionDataService {
             entries: records.sortedForAgentSessionMetadataIndex(),
             quarantinedFiles: quarantinedFiles
         )
-        try validateMetadataLocation(location, key: key)
+        try requireCurrentIndex(state, key: key)
         try? await writeMetadataIndex(index, folder: folder)
+        try requireCurrentIndex(state, key: key)
         metadataIndexReconciledThisProcess.insert(key)
         #if DEBUG
             if let rebuildStartMS {
@@ -748,7 +664,8 @@ package extension AgentSessionDataService {
                 )
             }
         #endif
-        return index
+        // Saves may have updated the cache while the rebuilt snapshot was being staged.
+        return state.index ?? index
     }
 
     private func reconcileMetadataIndex(folder: URL) async throws -> AgentSessionMetadataIndex {
@@ -839,9 +756,9 @@ package extension AgentSessionDataService {
         guard let folder = try existingAgentSessionsFolder(for: workspace) else { return nil }
         switch mode {
         case .fast:
-            return await readMetadataIndexIfAvailable(folder: folder)
+            return try await readMetadataIndexIfAvailable(folder: folder)
         case .backfillIfMissing:
-            if let index = await readMetadataIndexIfAvailable(folder: folder) {
+            if let index = try await readMetadataIndexIfAvailable(folder: folder) {
                 scheduleMetadataIndexReconciliationIfNeeded(folder: folder)
                 return index
             }
@@ -854,21 +771,11 @@ package extension AgentSessionDataService {
     func fastMetadataRecordsIfAvailable(for workspace: some AgentSessionWorkspaceTarget) async throws -> FastMetadataRecordsResult? {
         guard let folder = try existingAgentSessionsFolder(for: workspace) else { return nil }
         let key = canonicalMetadataFolderKey(folder)
-        if let cached = metadataIndexCacheByFolder[key] {
-            guard cached.schemaVersion == AgentSessionMetadataIndex.currentSchemaVersion else {
-                invalidateMetadataIndexCache(forFolderKey: key)
-                return nil
-            }
-            return FastMetadataRecordsResult(
-                records: sortedMetadataEntries(from: cached, folderKey: key),
-                source: .memoryIndex
-            )
-        }
-
-        guard let index = await readMetadataIndexFromDisk(folder: folder, key: key) else { return nil }
-        return FastMetadataRecordsResult(
-            records: sortedMetadataEntries(from: index, folderKey: key), source: .diskIndex
-        )
+        let prior = metadataIndexStates[key]
+        let wasCached = prior?.index != nil
+        guard let index = try await readMetadataIndexIfAvailable(folder: folder) else { return nil }
+        let source: FastMetadataRecordsSource = wasCached && prior === metadataIndexStates[key] ? .memoryIndex : .diskIndex
+        return FastMetadataRecordsResult(records: index.entries, source: source)
     }
 
     /// Freezes a read-only candidate set. Index membership does not authorize a mutation;
@@ -944,17 +851,12 @@ package extension AgentSessionDataService {
         verifyInventory: Bool = false
     ) async throws -> [AgentSessionMetadataRecord] {
         var index = try await metadataIndex(for: workspace, mode: .backfillIfMissing)
-        let folder = try existingAgentSessionsFolder(for: workspace)
-        if verifyInventory, let current = index, let folder,
+        if verifyInventory, let current = index, let folder = try existingAgentSessionsFolder(for: workspace),
            try metadataIndexNeedsFilenameReconciliation(current, folder: folder)
         {
             index = try await reconcileMetadataIndex(folder: folder)
         }
-        let records: [AgentSessionMetadataRecord] = if let index, let folder {
-            sortedMetadataEntries(from: index, folderKey: canonicalMetadataFolderKey(folder))
-        } else {
-            index?.entries.sortedForAgentSessionMetadataIndex() ?? []
-        }
+        let records = index?.entries ?? []
         guard let limit else { return records }
         return Array(records.prefix(max(limit, 0)))
     }
@@ -968,18 +870,17 @@ package extension AgentSessionDataService {
 
     func sidebarStreamMetadataRecords(for workspace: some AgentSessionWorkspaceTarget) async throws -> [AgentSessionMetadataRecord] {
         guard let folder = try existingAgentSessionsFolder(for: workspace) else { return [] }
-        let key = canonicalMetadataFolderKey(folder)
-        if let index = await readMetadataIndexIfAvailable(folder: folder) {
+        if let index = try await readMetadataIndexIfAvailable(folder: folder) {
             scheduleMetadataIndexReconciliationIfNeeded(
                 folder: folder,
                 delaySeconds: Self.sidebarStreamMetadataIndexReconciliationDelaySeconds,
                 reason: "sidebarStreamHotIndex",
                 workspaceID: workspace.id
             )
-            return sortedMetadataEntries(from: index, folderKey: key)
+            return index.entries
         }
         let index = try await rebuildMetadataIndex(folder: folder)
-        return sortedMetadataEntries(from: index, folderKey: key)
+        return index.entries
     }
 
     /// Prepares a retired workspace's session copies without changing either storage tree.
