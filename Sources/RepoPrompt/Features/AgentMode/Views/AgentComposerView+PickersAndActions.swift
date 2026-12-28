@@ -916,7 +916,8 @@ extension AgentComposerView {
                         // transfer. Its published canonical draft may already contain newer typing.
                         loadDraftFromSession(for: tabID)
                     }
-                case let .blocked(message): showSteeringUnsupportedNotice(message)
+                case let .blocked(message):
+                    showSteeringUnsupportedNotice(message, durationNanoseconds: 8_000_000_000)
                 }
             }
             return
@@ -964,7 +965,7 @@ extension AgentComposerView {
                     resetTextFieldTrigger.toggle()
                 }
                 if let blockedMessage = effects.blockedMessage {
-                    showSteeringUnsupportedNotice(blockedMessage)
+                    showSteeringUnsupportedNotice(blockedMessage, durationNanoseconds: 8_000_000_000)
                 }
             }
         case let .rejected(rejection):
@@ -976,7 +977,7 @@ extension AgentComposerView {
         }
     }
 
-    func showSteeringUnsupportedNotice(_ message: String) {
+    func showSteeringUnsupportedNotice(_ message: String, durationNanoseconds: UInt64 = 3_000_000_000) {
         guard !message.isEmpty else { return }
         submissionLatch.advanceNoticeRevision()
         let noticeRevision = submissionLatch.noticeRevision
@@ -985,7 +986,7 @@ extension AgentComposerView {
             steeringUnsupportedMessage = message
         }
         steeringUnsupportedDismissTask = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: durationNanoseconds)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard submissionLatch.noticeRevision == noticeRevision,

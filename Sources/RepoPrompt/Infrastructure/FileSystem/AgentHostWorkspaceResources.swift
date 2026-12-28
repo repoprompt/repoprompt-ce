@@ -10,13 +10,25 @@ import RepoPromptWorkspaceCore
 /// proves readable resources, not an Agent writer or permission to mutate a workspace.
 @MainActor
 struct AgentHostWorkspaceResources {
-    enum Failure: LocalizedError {
+    enum Failure: LocalizedError, Equatable {
         case authorityUnavailable, contextUnavailable, rootsChanged, contextChanged
         case workspaceFilesUnavailable
+        case workspaceBusy
+        case workspaceReadOnly(String?)
 
         var errorDescription: String? {
-            if case .workspaceFilesUnavailable = self { return "Reconnect the workspace folders before using project files or a worktree." }
-            return nil
+            switch self {
+            case .workspaceFilesUnavailable:
+                "Reconnect the workspace folders before using project files or a worktree."
+            case .workspaceBusy:
+                "The workspace is busy saving changes. Try sending again in a moment."
+            case .workspaceReadOnly:
+                "The workspace can’t be modified right now. Resolve any workspace conflict or read-only banner and try again."
+            case .contextUnavailable, .contextChanged:
+                "The workspace changed while starting this chat. Try sending again."
+            case .authorityUnavailable, .rootsChanged:
+                nil
+            }
         }
     }
 

@@ -55,6 +55,213 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertThrowsError(try ambiguous.patchingAgentTabName("Wrong", contextID: tabID, sessionID: sessionID, modified: modified))
     }
 
+    func testAgentCarrierPatchBindsTabInsertsDraftPreservesOpaqueFieldsAndCarriesDigests() throws {
+        #if DEBUG
+            let savedLimits = DomainContextCacheDiagnosticsForTesting.limits()
+            DomainContextCacheDiagnosticsForTesting.reset()
+            defer {
+                DomainContextCacheDiagnosticsForTesting.setLimits(savedLimits)
+                DomainContextCacheDiagnosticsForTesting.reset()
+            }
+        #endif
+
+        let workspaceID = UUID()
+        let siblingID = UUID()
+        let targetID = UUID()
+        let draftID = UUID()
+        let stashedID = UUID()
+        let sessionID = UUID()
+        let draftSessionID = UUID()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("carrier-\(workspaceID).json")
+
+        let sibling: [String: Any] = [
+            "id": siblingID.uuidString,
+            "name": "Sibling",
+            "promptText": "keep me",
+            "futureOpaque": ["nested": [1, 2, 3], "flag": true]
+        ]
+        let target: [String: Any] = [
+            "id": targetID.uuidString,
+            "name": "T1",
+            "promptText": "hello",
+            "isForegroundAgentDraft": true,
+            "futureTabField": "preserved"
+        ]
+        let stashedTab: [String: Any] = [
+            "id": stashedID.uuidString,
+            "name": "Archived"
+        ]
+        let raw: [String: Any] = [
+            "id": workspaceID.uuidString,
+            "schemaVersion": 1,
+            "futureWorkspace": ["v": 99],
+            "composeTabs": [sibling, target],
+            "stashedTabs": [["tab": stashedTab]]
+        ]
+        let originalBytes = try JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys])
+        let original = try DomainWorkspaceDocument.decode(documentBytes: originalBytes, fileURL: url)
+
+        // Warm the cached per-tab digest table on the original document.
+        let originalDigests = original.contextDigests()
+        XCTAssertEqual(originalDigests.count, 2)
+        #if DEBUG
+            let extractionsBeforePatch = DomainContextCacheDiagnosticsForTesting.stats().digestTableExtractions
+        #endif
+
+        // 1. Bind an existing unbound tab in place without decoding siblings.
+        let modified = Date(timeIntervalSinceReferenceDate: 5555)
+        let bound = try original.patchingAgentTabCarrier(
+            contextID: targetID,
+            sessionID: sessionID,
+            modified: modified
+        )
+        XCTAssertFalse(bound.insertedDraft)
+        XCTAssertEqual(bound.document.metadata.contexts.map(\.identity.contextID), [siblingID, targetID])
+        XCTAssertEqual(bound.document.metadata.contexts[1].activeAgentSessionID, sessionID)
+
+        let boundJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: bound.document.documentBytes) as? [String: Any])
+        XCTAssertEqual(boundJSON["futureWorkspace"] as? NSDictionary, ["v": 99] as NSDictionary)
+        let boundTabs = try XCTUnwrap(boundJSON["composeTabs"] as? [[String: Any]])
+        XCTAssertEqual(boundTabs[0] as NSDictionary, sibling as NSDictionary)
+        XCTAssertEqual(boundTabs[1]["activeAgentSessionID"] as? String, sessionID.uuidString)
+        XCTAssertEqual(boundTabs[1]["lastModified"] as? Double, modified.timeIntervalSinceReferenceDate)
+        XCTAssertNil(boundTabs[1]["isForegroundAgentDraft"])
+        XCTAssertEqual(boundTabs[1]["futureTabField"] as? String, "preserved")
+
+        // Cached digest carry-forward must match fresh extraction with zero full-document re-hashing.
+        let carriedDigests = bound.document.contextDigests()
+        #if DEBUG
+            XCTAssertEqual(
+                DomainContextCacheDiagnosticsForTesting.stats().digestTableExtractions,
+                extractionsBeforePatch,
+                "Targeted carrier patch must carry forward cached sibling digests without full re-extraction"
+            )
+            DomainContextCacheDiagnosticsForTesting.reset()
+        #endif
+        let freshlyDecodedBound = try DomainWorkspaceDocument.decode(
+            documentBytes: bound.document.documentBytes,
+            fileURL: url
+        )
+        XCTAssertEqual(carriedDigests, freshlyDecodedBound.contextDigests())
+        XCTAssertEqual(carriedDigests[siblingID], originalDigests[siblingID])
+        XCTAssertNotEqual(carriedDigests[targetID], originalDigests[targetID])
+
+        // 2. Binding an already-bound tab must be refused.
+        XCTAssertThrowsError(try bound.document.patchingAgentTabCarrier(
+            contextID: targetID,
+            sessionID: UUID(),
+            modified: modified
+        )) { error in
+            XCTAssertEqual(error as? DomainWorkspaceDocumentError, .invalidContext(targetID))
+        }
+
+        // 3. Inserting a new foreground draft appends cleanly and carries digests forward.
+        let draftPayload: [String: Any] = [
+            "id": draftID.uuidString,
+            "name": "Draft",
+            "promptText": "new prompt",
+            "isForegroundAgentDraft": true
+        ]
+        let draftBytes = try JSONSerialization.data(withJSONObject: draftPayload)
+        _ = bound.document.contextDigests()
+        #if DEBUG
+            let extractionsBeforeInsert = DomainContextCacheDiagnosticsForTesting.stats().digestTableExtractions
+        #endif
+        let inserted = try bound.document.patchingAgentTabCarrier(
+            contextID: draftID,
+            sessionID: draftSessionID,
+            modified: modified,
+            draftCarrierBytes: draftBytes,
+            allowsInsert: true
+        )
+        XCTAssertTrue(inserted.insertedDraft)
+        XCTAssertEqual(inserted.document.metadata.contexts.map(\.identity.contextID), [siblingID, targetID, draftID])
+        XCTAssertEqual(inserted.document.metadata.contexts[2].activeAgentSessionID, draftSessionID)
+        let insertedDigests = inserted.document.contextDigests()
+        #if DEBUG
+            XCTAssertEqual(
+                DomainContextCacheDiagnosticsForTesting.stats().digestTableExtractions,
+                extractionsBeforeInsert,
+                "Draft insertion must append the new tab digest without re-hashing existing tabs"
+            )
+            DomainContextCacheDiagnosticsForTesting.reset()
+        #endif
+        let freshlyDecodedInserted = try DomainWorkspaceDocument.decode(
+            documentBytes: inserted.document.documentBytes,
+            fileURL: url
+        )
+        XCTAssertEqual(insertedDigests, freshlyDecodedInserted.contextDigests())
+
+        // 4. Stashed tab IDs (including composed+stashed collisions) must be refused.
+        XCTAssertThrowsError(try bound.document.patchingAgentTabCarrier(
+            contextID: stashedID,
+            sessionID: UUID(),
+            modified: modified,
+            draftCarrierBytes: try JSONSerialization.data(withJSONObject: ["id": stashedID.uuidString, "name": "Dup"]),
+            allowsInsert: true
+        )) { error in
+            XCTAssertEqual(error as? DomainWorkspaceDocumentError, .invalidContext(stashedID))
+        }
+
+        var overlappingRaw = raw
+        overlappingRaw["stashedTabs"] = [["tab": ["id": targetID.uuidString, "name": "Stashed collision"]]]
+        let overlappingDoc = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONSerialization.data(withJSONObject: overlappingRaw),
+            fileURL: url
+        )
+        XCTAssertThrowsError(try overlappingDoc.patchingAgentTabCarrier(
+            contextID: targetID,
+            sessionID: sessionID,
+            modified: modified
+        )) { error in
+            XCTAssertEqual(error as? DomainWorkspaceDocumentError, .invalidContext(targetID))
+        }
+    }
+
+    func testContendedWorkspaceLockDoesNotBlockUnrelatedWorkspaceViaCatalogLock() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        // Use two independent authorities sharing the same runtime storage (e.g. App + MCP CLI)
+        // so cross-process file lock scoping is exercised directly without in-process serialization.
+        let authorityA = fixture.authority()
+        let authorityB = fixture.authority()
+
+        let docA = try fixture.document(name: "WorkspaceA", currentPromptText: "a1")
+        let docB = try fixture.document(name: "WorkspaceB", currentPromptText: "b1")
+        let createdA = await authorityA.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(docA)))
+        let createdB = await authorityA.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(docB)))
+        XCTAssertEqual(createdA.disposition, .applied)
+        XCTAssertEqual(createdB.disposition, .applied)
+        await authorityB.bootstrap()
+
+        // Hold workspace A's per-workspace lock directly to simulate a multi-second write/fsync.
+        let lockAURL = fixture.root
+            .appendingPathComponent(DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: "catalog-patch-tests"), isDirectory: true)
+            .appendingPathComponent("locks/workspace-\(docA.workspaceID.uuidString).lock")
+        let heldLockA = try DomainPersistenceLock.acquire(at: lockAURL, cancellation: nil)
+        defer { heldLockA.release() }
+
+        // Start a write on workspace A that will contend on workspace-A.lock.
+        let updatedA = try fixture.document(workspaceID: docA.workspaceID, name: "WorkspaceA", currentPromptText: "a2")
+        let pendingWriteA = Task {
+            await authorityA.execute(.init(operationID: UUID(), origin: .standalone, command: .replaceWorkingDocument(updatedA)))
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // While workspace A's lock is held AND authority A is waiting for workspace A,
+        // writing unrelated workspace B via authority B must NOT be blocked behind workspace-catalog.lock.
+        let updatedB = try fixture.document(workspaceID: docB.workspaceID, name: "WorkspaceB", currentPromptText: "b2")
+        let resultB = await authorityB.execute(.init(operationID: UUID(), origin: .standalone, command: .replaceWorkingDocument(updatedB)))
+        XCTAssertEqual(resultB.disposition, .applied)
+        XCTAssertNil(resultB.errorCode)
+
+        // Releasing workspace A's lock lets the waiting writer for workspace A finish cleanly.
+        heldLockA.release()
+        let resultA = await pendingWriteA.value
+        XCTAssertEqual(resultA.disposition, .applied)
+        XCTAssertNil(resultA.errorCode)
+    }
+
     func testLazyContextsRetainUnknownFieldsAndUseTheirOwnCanonicalDigests() throws {
         let workspaceID = UUID()
         let tabIDs = [UUID(), UUID()]

@@ -52,6 +52,8 @@ struct DomainWorkspaceAuthorityClient {
     #if DEBUG
         /// Per-client suspension only: the real envelope and authority execution remain unchanged.
         var commandWillExecuteForTesting: (@Sendable (DomainWorkspaceCommandEnvelope) async -> Void)?
+        /// Optional test hook to inject deterministic command outcomes (returns `nil` for real execution).
+        var commandOutcomeOverrideForTesting: (@Sendable (DomainWorkspaceCommandEnvelope) async -> DomainCommandOutcome?)?
     #endif
 
     func snapshot() async -> DomainWorkspaceCatalogSnapshot {
@@ -543,6 +545,122 @@ struct DomainWorkspaceAuthorityClient {
         ))
     }
 
+    func prepareAgentTabCarrier(
+        in document: DomainWorkspaceDocument,
+        contextID: UUID,
+        sessionID: UUID,
+        modified: Date = Date(),
+        draftCarrierBytes: Data?,
+        allowsInsert: Bool
+    ) async throws -> (document: DomainWorkspaceDocument, insertedDraft: Bool) {
+        do {
+            return try await WorkspaceDocumentPreparation.preparingAgentTabCarrier(
+                in: document,
+                contextID: contextID,
+                sessionID: sessionID,
+                modified: modified,
+                draftCarrierBytes: draftCarrierBytes,
+                allowsInsert: allowsInsert
+            )
+        } catch is DomainWorkspaceDocumentError {
+            throw AgentHostWorkspaceResources.Failure.contextUnavailable
+        }
+    }
+
+    @MainActor
+    func publishAgentTabCarrier(
+        initialSnapshot: DomainWorkspaceSnapshot,
+        initialDocument: DomainWorkspaceDocument,
+        workspaceID: UUID,
+        contextID: UUID,
+        sessionID: UUID,
+        draftCarrierBytes: Data?,
+        allowsInsert initialAllowsInsert: Bool,
+        canRebase: (DomainWorkspaceSnapshot) -> Bool,
+        requireOrigin: () throws -> Void,
+        onAttemptStart: () -> Void,
+        onAttemptRejected: (Int, DomainCommandOutcome) -> Void
+    ) async throws {
+        let maxPublicationAttempts = 5
+        var currentSnapshot = initialSnapshot
+        var currentDocument = initialDocument
+        var allowsInsert = initialAllowsInsert
+        for attempt in 0 ..< maxPublicationAttempts {
+            try requireOrigin()
+            onAttemptStart()
+            let publication = try await replaceWorkingFailClosed(
+                currentDocument,
+                expectedWorkspaceRevision: currentSnapshot.revisions.workingRevision
+            )
+            if publication.errorCode == nil,
+               [.applied, .unchanged, .deduplicated].contains(publication.disposition)
+            {
+                return
+            }
+            onAttemptRejected(attempt + 1, publication)
+            try requireOrigin()
+            switch publication.errorCode {
+            case .lockTimedOut:
+                guard attempt + 1 < maxPublicationAttempts else {
+                    throw AgentHostWorkspaceResources.Failure.workspaceBusy
+                }
+                try await Task.sleep(nanoseconds: UInt64(attempt + 1) * 150_000_000)
+                try requireOrigin()
+                guard let latest = await canonicalWorkspaceSnapshot(workspaceID),
+                      canRebase(latest)
+                else {
+                    throw AgentHostWorkspaceResources.Failure.contextUnavailable
+                }
+                if latest.revisions.workingRevision != currentSnapshot.revisions.workingRevision
+                    || latest.document.contentDigest != currentSnapshot.document.contentDigest
+                {
+                    let repatched = try await prepareAgentTabCarrier(
+                        in: latest.document,
+                        contextID: contextID,
+                        sessionID: sessionID,
+                        draftCarrierBytes: draftCarrierBytes,
+                        allowsInsert: allowsInsert
+                    )
+                    if !repatched.insertedDraft {
+                        allowsInsert = false
+                    }
+                    try requireOrigin()
+                    currentSnapshot = latest
+                    currentDocument = repatched.document
+                }
+            case .stateConflict where publication.disposition == .conflict:
+                guard attempt + 1 < maxPublicationAttempts,
+                      let latest = await canonicalWorkspaceSnapshot(workspaceID),
+                      canRebase(latest)
+                else {
+                    throw AgentHostWorkspaceResources.Failure.contextUnavailable
+                }
+                let repatched = try await prepareAgentTabCarrier(
+                    in: latest.document,
+                    contextID: contextID,
+                    sessionID: sessionID,
+                    draftCarrierBytes: draftCarrierBytes,
+                    allowsInsert: allowsInsert
+                )
+                if !repatched.insertedDraft {
+                    allowsInsert = false
+                }
+                try requireOrigin()
+                currentSnapshot = latest
+                currentDocument = repatched.document
+            case .recoveryBackupRequired:
+                throw WorkspaceRecoveryBackupBlockedError(
+                    reason: publication.diagnostic ?? "recovery_backup_required"
+                )
+            case .workspaceExternalConflict, .workspaceReadOnlyDegraded, .runtimeReadOnlyDegraded:
+                throw AgentHostWorkspaceResources.Failure.workspaceReadOnly(publication.diagnostic)
+            default:
+                throw AgentHostWorkspaceResources.Failure.contextUnavailable
+            }
+        }
+        throw AgentHostWorkspaceResources.Failure.contextUnavailable
+    }
+
     func save(
         _ workspace: WorkspaceModel,
         fileURL: URL,
@@ -700,13 +818,21 @@ struct DomainWorkspaceAuthorityClient {
     ) async -> DomainCommandOutcome {
         #if DEBUG
             await commandWillExecuteForTesting?(envelope)
+            if let override = await commandOutcomeOverrideForTesting?(envelope) {
+                return override
+            }
         #endif
         let first = await store.execute(envelope)
         guard first.disposition == .failed,
               first.errorCode == .lockTimedOut || first.errorCode == .cancelled
         else { return first }
         guard !Task.isCancelled else { return first }
-        await Task.yield()
+        if first.errorCode == .lockTimedOut {
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return first }
+        } else {
+            await Task.yield()
+        }
         return await store.execute(envelope)
     }
 }

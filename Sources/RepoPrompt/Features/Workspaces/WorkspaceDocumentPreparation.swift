@@ -216,6 +216,43 @@ actor WorkspaceDocumentPreparation {
         return try document.patchingAgentTabName(name, contextID: tabID, sessionID: sessionID, modified: Date())
     }
 
+    /// Patch just the single target tab (or append a new foreground draft) on the canonical JSON,
+    /// off the main actor and without queuing behind full-catalog `WorkspaceModel` decodes.
+    nonisolated static func preparingAgentTabCarrier(
+        in document: DomainWorkspaceDocument,
+        contextID: UUID,
+        sessionID: UUID,
+        modified: Date = Date(),
+        draftCarrierBytes: Data?,
+        allowsInsert: Bool
+    ) async throws -> (document: DomainWorkspaceDocument, insertedDraft: Bool) {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let patched = try document.patchingAgentTabCarrier(
+                contextID: contextID,
+                sessionID: sessionID,
+                modified: modified,
+                draftCarrierBytes: draftCarrierBytes,
+                allowsInsert: allowsInsert
+            )
+            // If the source document was already known non-lossy, the single-tab carrier patch
+            // preserves that property without re-decoding every tab on the next replacement guard.
+            if WorkspaceUnreadableDocumentBackup.cachedVerdict(forDigest: document.contentDigest) == false {
+                WorkspaceUnreadableDocumentBackup.recordAppEncodedDocument(
+                    patched.document.documentBytes,
+                    knownDigest: patched.document.contentDigest
+                )
+            }
+            return patched
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     func document(for workspace: WorkspaceModel, fileURL: URL) throws -> DomainWorkspaceDocument {
         try Task.checkCancellation()
         #if DEBUG

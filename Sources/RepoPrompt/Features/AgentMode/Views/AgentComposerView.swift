@@ -535,7 +535,9 @@ struct AgentComposerView: View, Equatable {
                 // The canonical snapshot already includes all rejection fragments and any
                 // newer typing. Never replay a throttled window-global event over that truth.
                 loadDraftFromSession(for: event.tabID)
-                if !event.message.isEmpty { showSteeringUnsupportedNotice(event.message) }
+                if !event.message.isEmpty {
+                    showSteeringUnsupportedNotice(event.message, durationNanoseconds: 8_000_000_000)
+                }
                 return
             }
             isSyncingDraftFromSession = true
@@ -578,7 +580,7 @@ struct AgentComposerView: View, Equatable {
                 isSyncingDraftFromSession = false
             }
             if !event.message.isEmpty {
-                showSteeringUnsupportedNotice(event.message)
+                showSteeringUnsupportedNotice(event.message, durationNanoseconds: 8_000_000_000)
             }
         }
         .onChange(of: props.imageAttachmentNotice, initial: true) { _, notice in
