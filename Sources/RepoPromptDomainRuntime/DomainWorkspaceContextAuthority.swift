@@ -341,6 +341,16 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.canonicalWorkspaceSnapshot(workspaceID)
     }
 
+    /// The editor can be missing both before and after a peer publishes and removes it.
+    /// Consult the authority's removal history in the same turn as the revision read.
+    package func agentCarrierRebaseSnapshot(
+        workspaceID: UUID, contextID: UUID, sinceWorkingRevision: UInt64
+    ) async -> DomainWorkspaceSnapshot? {
+        await authority.agentCarrierRebaseSnapshot(
+            workspaceID: workspaceID, contextID: contextID, sinceWorkingRevision: sinceWorkingRevision
+        )
+    }
+
     /// Read a bounded set of canonical membership carriers in one actor turn.
     package func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) async -> [UUID: DomainWorkspaceSnapshot] {
         await authority.canonicalWorkspaceSnapshots(workspaceIDs)
@@ -740,11 +750,11 @@ actor DomainWorkspaceContextAuthority {
            let previousHealth,
            let previousWorkingRevision,
            let previousExecutionRevision,
-           previousDocument.executionContentDigest == nextDocument.executionContentDigest,
            previousDocument.fileURL == nextDocument.fileURL,
            previousHealth == nextHealth,
            nextWorkingRevision >= previousWorkingRevision,
-           nextWorkingRevision - previousWorkingRevision <= 1
+           nextWorkingRevision - previousWorkingRevision <= 1,
+           previousDocument.hasSameExecutionContent(as: nextDocument)
         {
             // Read registrations can raise the floor without changing the canonical record.
             if preservesCanonicalLineage { return previousExecutionRevision }
@@ -786,6 +796,16 @@ actor DomainWorkspaceContextAuthority {
 
     func canonicalWorkspaceSnapshot(_ workspaceID: UUID) -> DomainWorkspaceSnapshot? {
         records[workspaceID].map(makeSnapshot)
+    }
+
+    func agentCarrierRebaseSnapshot(
+        workspaceID: UUID, contextID: UUID, sinceWorkingRevision: UInt64
+    ) -> DomainWorkspaceSnapshot? {
+        guard let record = records[workspaceID],
+              record.revisions.workingRevision >= sinceWorkingRevision,
+              (record.contextTombstones[contextID] ?? 0) <= sinceWorkingRevision
+        else { return nil }
+        return makeSnapshot(record)
     }
 
     private var canonicalPublication: (UUID, DomainWorkspacePublicationFence)?
@@ -1210,33 +1230,7 @@ actor DomainWorkspaceContextAuthority {
                 diagnostic: "ephemeral_workspace_not_persistable"
             )
         }
-        if let workspaceID, unavailableWorkspaces[workspaceID] != nil {
-            return recordTransientOutcome(
-                envelope: envelope,
-                fingerprint: fingerprint,
-                disposition: .readOnly,
-                errorCode: .runtimeReadOnlyDegraded,
-                diagnostic: "workspace_document_unavailable"
-            )
-        }
-        guard health.acceptsMutations else {
-            return recordTransientOutcome(
-                envelope: envelope,
-                fingerprint: fingerprint,
-                disposition: .readOnly,
-                errorCode: .runtimeReadOnlyDegraded,
-                diagnostic: "runtime_authority_not_writable"
-            )
-        }
-        if let expected = envelope.expectedCatalogRevision, expected != catalogRevision {
-            return recordTransientOutcome(
-                envelope: envelope,
-                fingerprint: fingerprint,
-                disposition: .conflict,
-                errorCode: .stateConflict,
-                diagnostic: "catalog_revision_mismatch"
-            )
-        }
+        if let rejection = catalogRejection(for: envelope, fingerprint: fingerprint) { return rejection }
         if envelope.conflictRecoveryPolicy == .failClosed,
            envelope.expectedWorkspaceRevision == nil
         {
@@ -1260,17 +1254,16 @@ actor DomainWorkspaceContextAuthority {
                 fingerprint: fingerprint
             )
         case let .replaceWorkingDocument(document):
-            await replaceWorkingDocument(
-                document, envelope: envelope, fingerprint: fingerprint,
-                requiresMatchingSavedDocument: requiresMatchingSavedDocument, validatesOrigin: validatesOrigin
-            )
+            await performWorkspaceMutation(document.workspaceID, envelope: envelope, fingerprint: fingerprint) { authority in
+                try await authority.replaceWorkingDocument(
+                    document, envelope: envelope, fingerprint: fingerprint,
+                    requiresMatchingSavedDocument: requiresMatchingSavedDocument, validatesOrigin: validatesOrigin
+                )
+            }
         case let .updateWorkspaceMetadata(workspaceID, patch):
-            await updateWorkspaceMetadata(
-                workspaceID,
-                patch: patch,
-                envelope: envelope,
-                fingerprint: fingerprint
-            )
+            await performWorkspaceMutation(workspaceID, envelope: envelope, fingerprint: fingerprint) { authority in
+                try await authority.updateWorkspaceMetadata(workspaceID, patch: patch, envelope: envelope, fingerprint: fingerprint)
+            }
         case let .saveWorkspaceDocument(workspaceID):
             await saveWorkspace(
                 workspaceID,
@@ -1320,6 +1313,39 @@ actor DomainWorkspaceContextAuthority {
         default:
             break
         }
+    }
+
+    private func catalogRejection(
+        for envelope: DomainWorkspaceCommandEnvelope, fingerprint: String
+    ) -> DomainCommandOutcome? {
+        if let workspaceID = envelope.workspaceID, unavailableWorkspaces[workspaceID] != nil {
+            return recordTransientOutcome(
+                envelope: envelope,
+                fingerprint: fingerprint,
+                disposition: .readOnly,
+                errorCode: .runtimeReadOnlyDegraded,
+                diagnostic: "workspace_document_unavailable"
+            )
+        }
+        guard health.acceptsMutations else {
+            return recordTransientOutcome(
+                envelope: envelope,
+                fingerprint: fingerprint,
+                disposition: .readOnly,
+                errorCode: .runtimeReadOnlyDegraded,
+                diagnostic: "runtime_authority_not_writable"
+            )
+        }
+        if let expected = envelope.expectedCatalogRevision, expected != catalogRevision {
+            return recordTransientOutcome(
+                envelope: envelope,
+                fingerprint: fingerprint,
+                disposition: .conflict,
+                errorCode: .stateConflict,
+                diagnostic: "catalog_revision_mismatch"
+            )
+        }
+        return nil
     }
 
     private func rejectsEphemeralPersistence(_ command: DomainWorkspaceCommand) -> Bool {
@@ -2430,14 +2456,6 @@ actor DomainWorkspaceContextAuthority {
             outcome: provisional,
             resultingWorkspaceID: document.workspaceID
         )
-        if let validatesOrigin {
-            guard await validatesOrigin(), !Task.isCancelled else {
-                return recordTransientOutcome(
-                    envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
-                    errorCode: .stateConflict, diagnostic: "agent_workspace_creation_revoked"
-                )
-            }
-        }
         do {
             let persisted = try await persistence.persistCreated(
                 document: document,
@@ -2445,6 +2463,7 @@ actor DomainWorkspaceContextAuthority {
                 operationID: envelope.operationID,
                 contextRevisions: contextRevisions,
                 operation: recorded,
+                validatesOrigin: validatesOrigin,
                 now: recorded.recordedAt
             )
             catalogRevision = persisted.catalogRevision
@@ -2487,6 +2506,11 @@ actor DomainWorkspaceContextAuthority {
             )
             recordMetric(envelope: envelope, outcome: outcome, byteCount: document.documentBytes.count)
             return outcome
+        } catch is DomainPersistenceCoordinator.OriginRevoked {
+            return recordTransientOutcome(
+                envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
+                errorCode: .stateConflict, diagnostic: "agent_workspace_creation_revoked"
+            )
         } catch let error as DomainPersistenceError {
             if case .stateConflict = error {
                 await refreshAfterCASConflict(
@@ -2622,6 +2646,33 @@ actor DomainWorkspaceContextAuthority {
         }
     }
 
+    /// An autosave can begin even after catalog admission. Only wait for it outside
+    /// this gate. Re-enter from the original envelope, including deduplication and
+    /// revision checks, because the document may have changed while we waited.
+    private func performWorkspaceMutation(
+        _ workspaceID: UUID, envelope: DomainWorkspaceCommandEnvelope, fingerprint: String,
+        _ apply: (isolated DomainWorkspaceContextAuthority) async throws -> DomainCommandOutcome
+    ) async -> DomainCommandOutcome {
+        do {
+            while true {
+                do {
+                    await acquireCatalogMutation()
+                    defer { releaseCatalogMutation() }
+                    #if DEBUG
+                        await testAfterWorkspaceMutationGateAcquired?(workspaceID)
+                    #endif
+                    if let recorded = await recordedOutcome(for: envelope, fingerprint: fingerprint) { return recorded }
+                    if let rejection = catalogRejection(for: envelope, fingerprint: fingerprint) { return rejection }
+                    return try await apply(self)
+                } catch is DomainPersistenceCoordinator.WorkspaceWriteBusy {
+                    try await persistence.waitForPendingWrite(to: workspaceID)
+                }
+            }
+        } catch {
+            return persistenceFailureOutcome(envelope, record: records[workspaceID], error: error)
+        }
+    }
+
     /// Atomically applies top-level workspace metadata edits directly onto the latest canonical
     /// document under the mutation gate and commits both working journal and saved `workspace.json`.
     /// Because compose tabs, stashed tabs, prompts, and selections are preserved byte-for-byte
@@ -2631,17 +2682,7 @@ actor DomainWorkspaceContextAuthority {
         patch: DomainWorkspaceMetadataPatch,
         envelope: DomainWorkspaceCommandEnvelope,
         fingerprint: String
-    ) async -> DomainCommandOutcome {
-        await acquireCatalogMutation()
-        defer { releaseCatalogMutation() }
-
-        #if DEBUG
-            await testAfterWorkspaceMutationGateAcquired?(workspaceID)
-        #endif
-        if let recorded = await recordedOutcome(for: envelope, fingerprint: fingerprint) {
-            return recorded
-        }
-
+    ) async throws -> DomainCommandOutcome {
         for attempt in 0 ..< Self.maximumCASRecoveryAttempts {
             guard var record = records[workspaceID] else {
                 return recordTransientOutcome(
@@ -2737,7 +2778,7 @@ actor DomainWorkspaceContextAuthority {
             if patchedDocument.contentDigest == record.document.contentDigest,
                record.revisions.dirtyRevision == nil
             {
-                return await unchangedOutcome(envelope, fingerprint: fingerprint, record: record)
+                return try await persistUnchangedOutcome(envelope, fingerprint: fingerprint, record: record, waitIfBusy: false)
             }
 
             let before = record.revisions
@@ -2782,6 +2823,7 @@ actor DomainWorkspaceContextAuthority {
                     operation: recorded,
                     contextRevisions: contextUpdate.revisions,
                     contextTombstones: mergedTombstones,
+                    waitIfBusy: false,
                     now: now
                 )
                 catalogRevision = max(catalogRevision, savedCommit.catalogRevision)
@@ -2815,6 +2857,8 @@ actor DomainWorkspaceContextAuthority {
                 )
                 recordMetric(envelope: envelope, outcome: applied, byteCount: patchedDocument.documentBytes.count)
                 return applied
+            } catch let busy as DomainPersistenceCoordinator.WorkspaceWriteBusy {
+                throw busy
             } catch let error as DomainPersistenceError {
                 if case .stateConflict = error {
                     await refreshAfterCASConflict(
@@ -2892,16 +2936,7 @@ actor DomainWorkspaceContextAuthority {
         fingerprint: String,
         requiresMatchingSavedDocument: Bool,
         validatesOrigin: (@Sendable () async -> Bool)?
-    ) async -> DomainCommandOutcome {
-        await acquireCatalogMutation()
-        defer { releaseCatalogMutation() }
-
-        #if DEBUG
-            await testAfterWorkspaceMutationGateAcquired?(document.workspaceID)
-        #endif
-        if let recorded = await recordedOutcome(for: envelope, fingerprint: fingerprint) {
-            return recorded
-        }
+    ) async throws -> DomainCommandOutcome {
         guard document.workspaceID == envelope.workspaceID else {
             return recordTransientOutcome(
                 envelope: envelope,
@@ -2976,7 +3011,7 @@ actor DomainWorkspaceContextAuthority {
                 return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
             }
             guard record.document.contentDigest != document.contentDigest else {
-                return await unchangedOutcome(envelope, fingerprint: fingerprint, record: record)
+                return try await persistUnchangedOutcome(envelope, fingerprint: fingerprint, record: record, waitIfBusy: false)
             }
 
             let changedContextID = changedContextIDs.count == 1 ? changedContextIDs.first : nil
@@ -3010,11 +3045,6 @@ actor DomainWorkspaceContextAuthority {
                 #if DEBUG
                     await testBeforeWorkingPersistence?(document.workspaceID)
                 #endif
-                if let validatesOrigin {
-                    guard await validatesOrigin(), !Task.isCancelled else {
-                        return conflictOutcome(envelope, record: record, diagnostic: "originating_context_revoked")
-                    }
-                }
                 persisted = try await persistence.persistWorking(
                     document: document,
                     expectedRevision: before.workingRevision,
@@ -3024,9 +3054,15 @@ actor DomainWorkspaceContextAuthority {
                     operation: recorded,
                     requiresMatchingConsolidationLifecycle: requiresMatchingSavedDocument || isDurableReplay || requiresDirtyLifecycleFence,
                     requiresMatchingSavedDigest: requiresMatchingSavedDocument || isDurableReplay,
+                    validatesOrigin: validatesOrigin,
+                    waitIfBusy: false,
                     now: recorded.recordedAt
                 )
                 catalogRevision = max(catalogRevision, persisted.catalogRevision)
+            } catch let busy as DomainPersistenceCoordinator.WorkspaceWriteBusy {
+                throw busy
+            } catch is DomainPersistenceCoordinator.OriginRevoked {
+                return conflictOutcome(envelope, record: record, diagnostic: "originating_context_revoked")
             } catch let error as DomainPersistenceError {
                 if case .stateConflict = error {
                     await refreshAfterCASConflict(
@@ -3822,7 +3858,22 @@ actor DomainWorkspaceContextAuthority {
         record original: WorkspaceRecord,
         exactRootResolution: DomainExactRootResolution? = nil
     ) async -> DomainCommandOutcome {
-        let record = original
+        do {
+            return try await persistUnchangedOutcome(
+                envelope, fingerprint: fingerprint, record: original, exactRootResolution: exactRootResolution, waitIfBusy: true
+            )
+        } catch {
+            return persistenceFailureOutcome(envelope, record: original, error: error)
+        }
+    }
+
+    private func persistUnchangedOutcome(
+        _ envelope: DomainWorkspaceCommandEnvelope,
+        fingerprint: String,
+        record: WorkspaceRecord,
+        exactRootResolution: DomainExactRootResolution? = nil,
+        waitIfBusy: Bool
+    ) async throws -> DomainCommandOutcome {
         let outcome = DomainCommandOutcome(
             operationID: envelope.operationID,
             disposition: .unchanged,
@@ -3838,41 +3889,38 @@ actor DomainWorkspaceContextAuthority {
             recordedAt: Date(),
             outcome: outcome
         )
-        do {
-            let persisted = try await persistence.persistUnchanged(
-                document: record.document,
-                expectedRevision: record.revisions.workingRevision,
-                operation: operation,
-                now: operation.recordedAt
-            )
-            #if DEBUG
-                await testAfterUnchangedPersistence?(record.document.workspaceID)
-            #endif
-            catalogRevision = max(catalogRevision, persisted.catalogRevision)
-            // Only publish receipt bookkeeping. Save and external reconciliation can
-            // advance the workspace while persistence is suspended, even with the
-            // catalog gate held. Neither the captured record nor the returned journal
-            // is permission to overwrite the current document, revisions, or health.
-            if var current = records[record.document.workspaceID] {
-                current.mergeReceipts(from: persisted.journal)
-                installRecordPreservingDiagnostics(current)
-            }
-            globalOperations.insert(operation)
-            // Keep the receipt's historical revision fields, as replay does, but
-            // attach the current snapshot so callers cannot re-publish stale state.
-            return DomainCommandOutcome(
-                operationID: outcome.operationID,
-                disposition: outcome.disposition,
-                before: outcome.before,
-                after: outcome.after,
-                catalogRevision: catalogRevision,
-                resultingDigest: outcome.resultingDigest,
-                workspace: records[record.document.workspaceID].map(makeSnapshot),
-                exactRootResolution: exactRootResolution
-            )
-        } catch {
-            return persistenceFailureOutcome(envelope, record: record, error: error)
+        let persisted = try await persistence.persistUnchanged(
+            document: record.document,
+            expectedRevision: record.revisions.workingRevision,
+            operation: operation,
+            waitIfBusy: waitIfBusy,
+            now: operation.recordedAt
+        )
+        #if DEBUG
+            await testAfterUnchangedPersistence?(record.document.workspaceID)
+        #endif
+        catalogRevision = max(catalogRevision, persisted.catalogRevision)
+        // Only publish receipt bookkeeping. Save and external reconciliation can
+        // advance the workspace while persistence is suspended, even with the
+        // catalog gate held. Neither the captured record nor the returned journal
+        // is permission to overwrite the current document, revisions, or health.
+        if var current = records[record.document.workspaceID] {
+            current.mergeReceipts(from: persisted.journal)
+            installRecordPreservingDiagnostics(current)
         }
+        globalOperations.insert(operation)
+        // Keep the receipt's historical revision fields, as replay does, but
+        // attach the current snapshot so callers cannot re-publish stale state.
+        return DomainCommandOutcome(
+            operationID: outcome.operationID,
+            disposition: outcome.disposition,
+            before: outcome.before,
+            after: outcome.after,
+            catalogRevision: catalogRevision,
+            resultingDigest: outcome.resultingDigest,
+            workspace: records[record.document.workspaceID].map(makeSnapshot),
+            exactRootResolution: exactRootResolution
+        )
     }
 
     private func collisionOutcome(

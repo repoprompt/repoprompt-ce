@@ -155,9 +155,6 @@ struct AgentComposerView: View, Equatable {
     @State var showCodexToolsPopover: Bool = false
     @State var showPermissionPopover: Bool = false
     @State var showClaudeToolsPopover: Bool = false
-    @State var steeringUnsupportedMessage: String? = nil
-    @State var steeringUnsupportedDismissTask: Task<Void, Never>?
-    @State var presentedAttachmentNotice: (tabID: UUID, revision: UInt64)?
     @State var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
@@ -331,6 +328,10 @@ struct AgentComposerView: View, Equatable {
         permissionBinding?.externallyManagedReason != nil
     }
 
+    var steeringUnsupportedMessage: String? {
+        submissionLatch.notice(for: currentTabID)?.message
+    }
+
     var hasSteeringUnsupportedNotice: Bool {
         guard let message = steeringUnsupportedMessage else { return false }
         return !message.isEmpty
@@ -450,20 +451,23 @@ struct AgentComposerView: View, Equatable {
                 flushDraftOnDeparture(tabID: tabID)
             }
             pendingInteractionHandoffTask?.cancel()
-            steeringUnsupportedDismissTask?.cancel()
-            steeringUnsupportedDismissTask = nil
+            submissionLatch.retireNotices()
             modelMenuSnapshotReleaseTask?.cancel()
             modelMenuSnapshotReleaseTask = nil
             modelMenuSnapshotByAgent = nil
         }
+        .task(id: submissionLatch.notice(for: currentTabID)?.revision) {
+            guard let notice = submissionLatch.notice(for: currentTabID) else { return }
+            do {
+                try await Task.sleep(for: notice.duration)
+            } catch { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                submissionLatch.dismissNotice(revision: notice.revision)
+            }
+        }
         .onChange(of: currentTabID) { oldTabID, newTabID in
-            if let presentedAttachmentNotice, presentedAttachmentNotice.tabID != newTabID {
-                if presentedAttachmentNotice.revision == submissionLatch.noticeRevision {
-                    steeringUnsupportedDismissTask?.cancel()
-                    steeringUnsupportedDismissTask = nil
-                    steeringUnsupportedMessage = nil
-                }
-                self.presentedAttachmentNotice = nil
+            if submissionLatch.notice(for: newTabID) == nil {
+                submissionLatch.retireNotices()
             }
             composerFocusRestoreRequest = nil
             // Switch drafts when tab changes
@@ -531,13 +535,13 @@ struct AgentComposerView: View, Equatable {
         }
         .onChange(of: props.draftRestorationEvent) { _, event in
             guard let event, event.tabID == currentTabID else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                submissionLatch.presentRestorationNotice(event, for: currentTabID)
+            }
             if !subject.isCurrent || (acknowledgedDraftRestorationSequenceByTab[event.tabID] ?? 0) < props.draftReplacementSequence {
                 // The canonical snapshot already includes all rejection fragments and any
                 // newer typing. Never replay a throttled window-global event over that truth.
                 loadDraftFromSession(for: event.tabID)
-                if !event.message.isEmpty {
-                    showSteeringUnsupportedNotice(event.message, durationNanoseconds: 8_000_000_000)
-                }
                 return
             }
             isSyncingDraftFromSession = true
@@ -579,14 +583,10 @@ struct AgentComposerView: View, Equatable {
             DispatchQueue.main.async {
                 isSyncingDraftFromSession = false
             }
-            if !event.message.isEmpty {
-                showSteeringUnsupportedNotice(event.message, durationNanoseconds: 8_000_000_000)
-            }
         }
         .onChange(of: props.imageAttachmentNotice, initial: true) { _, notice in
             guard let notice, notice.tabID == currentTabID else { return }
             showSteeringUnsupportedNotice(notice.message)
-            presentedAttachmentNotice = (notice.tabID, submissionLatch.noticeRevision)
             actions.acknowledgeAttachmentNotice(notice)
         }
     }

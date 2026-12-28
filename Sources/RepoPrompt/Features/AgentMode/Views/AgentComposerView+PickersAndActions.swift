@@ -903,6 +903,7 @@ extension AgentComposerView {
             setLocalInputText(rawDraftSnapshot)
             draftSubmittedText = rawDraftSnapshot
             draftSubmittedRevision = submissionLatch.inputRevision
+            let noticeRevision = submissionLatch.noticeRevision
             actions.storeDraft(tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
             Task { @MainActor in
                 let result = await submitDraft(rawDraftSnapshot)
@@ -917,7 +918,8 @@ extension AgentComposerView {
                         loadDraftFromSession(for: tabID)
                     }
                 case let .blocked(message):
-                    showSteeringUnsupportedNotice(message, durationNanoseconds: 8_000_000_000)
+                    guard noticeRevision == submissionLatch.noticeRevision else { return }
+                    showSteeringUnsupportedNotice(message, blockedSend: true)
                 }
             }
             return
@@ -965,7 +967,7 @@ extension AgentComposerView {
                     resetTextFieldTrigger.toggle()
                 }
                 if let blockedMessage = effects.blockedMessage {
-                    showSteeringUnsupportedNotice(blockedMessage, durationNanoseconds: 8_000_000_000)
+                    showSteeringUnsupportedNotice(blockedMessage, blockedSend: true)
                 }
             }
         case let .rejected(rejection):
@@ -977,26 +979,9 @@ extension AgentComposerView {
         }
     }
 
-    func showSteeringUnsupportedNotice(_ message: String, durationNanoseconds: UInt64 = 3_000_000_000) {
-        guard !message.isEmpty else { return }
-        submissionLatch.advanceNoticeRevision()
-        let noticeRevision = submissionLatch.noticeRevision
-        steeringUnsupportedDismissTask?.cancel()
+    func showSteeringUnsupportedNotice(_ message: String, blockedSend: Bool = false) {
         withAnimation(.easeInOut(duration: 0.15)) {
-            steeringUnsupportedMessage = message
-        }
-        steeringUnsupportedDismissTask = Task {
-            try? await Task.sleep(nanoseconds: durationNanoseconds)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard submissionLatch.noticeRevision == noticeRevision,
-                      steeringUnsupportedMessage == message
-                else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    steeringUnsupportedMessage = nil
-                }
-                steeringUnsupportedDismissTask = nil
-            }
+            submissionLatch.presentNotice(message, for: currentTabID, blockedSend: blockedSend)
         }
     }
 

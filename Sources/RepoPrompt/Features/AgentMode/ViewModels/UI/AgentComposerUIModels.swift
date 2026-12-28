@@ -82,7 +82,15 @@ struct AgentComposerSubmissionLatch {
 
     private(set) var activeAttemptsByTabID: [UUID: AgentComposerSubmitAttempt] = [:]
     private(set) var inputRevision: UInt64 = 0
+    struct Notice: Equatable {
+        let tabID: UUID?
+        let revision: UInt64
+        let message: String
+        let duration: Duration
+    }
+
     private(set) var noticeRevision: UInt64 = 0
+    private var notice: Notice?
 
     func isLatched(for tabID: UUID?) -> Bool {
         guard let tabID else { return false }
@@ -98,8 +106,32 @@ struct AgentComposerSubmissionLatch {
         inputRevision &+= 1
     }
 
-    mutating func advanceNoticeRevision() {
+    func notice(for tabID: UUID?) -> Notice? {
+        notice?.tabID == tabID ? notice : nil
+    }
+
+    mutating func presentNotice(_ message: String, for tabID: UUID?, blockedSend: Bool = false) {
+        guard !message.isEmpty else { return }
         noticeRevision &+= 1
+        notice = Notice(tabID: tabID, revision: noticeRevision, message: message, duration: blockedSend ? .seconds(8) : .seconds(3))
+    }
+
+    mutating func presentRestorationNotice(_ event: AgentDraftRestorationProps, for tabID: UUID?) {
+        guard event.tabID == tabID else { return }
+        // Give composed restorations time to explain why text returned. Simple
+        // confirmations such as undoing a re-prompt keep their shorter duration.
+        presentNotice(event.message, for: tabID, blockedSend: event.operation != nil)
+    }
+
+    mutating func dismissNotice(revision: UInt64) {
+        guard notice?.revision == revision else { return }
+        notice = nil
+    }
+
+    /// A late completion can still hold the previous view's tab ID.
+    mutating func retireNotices() {
+        noticeRevision &+= 1
+        notice = nil
     }
 
     mutating func begin(

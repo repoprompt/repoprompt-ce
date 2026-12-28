@@ -6,29 +6,57 @@ import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
+/// Keep domain diagnostics (which may contain file paths) out of composer notices.
+enum FirstSendWorkspaceFailure: LocalizedError, Equatable {
+    case busy, readOnly, externalConflict, saveFailed
+
+    static func checkHealth(_ health: DomainAuthorityHealth) throws {
+        switch health {
+        case .externalConflict: throw externalConflict
+        case .degradedReadOnly: throw readOnly
+        case .writable, .removed: break // Opening availability handles a missing document.
+        }
+    }
+
+    static func checkPublication(_ outcome: DomainCommandOutcome) throws {
+        switch outcome.errorCode {
+        case .lockTimedOut: throw busy
+        case .workspaceReadOnlyDegraded, .runtimeReadOnlyDegraded: throw readOnly
+        case .workspaceExternalConflict: throw externalConflict
+        case .persistenceFailure: throw saveFailed
+        case .recoveryBackupRequired:
+            throw WorkspaceRecoveryBackupBlockedError(
+                reason: outcome.diagnostic ?? DomainCommandErrorCode.recoveryBackupRequired.rawValue
+            )
+        default: break // The host owns revision conflicts and cancellation.
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .busy:
+            "The workspace is busy. Your draft was kept. Try sending again in a moment."
+        case .readOnly:
+            "This workspace is read-only. Resolve the workspace warning before sending again."
+        case .externalConflict:
+            "The workspace changed on disk. Resolve the conflicting changes before sending again."
+        case .saveFailed:
+            "Couldn’t save this chat. Check the workspace folder’s permissions and available disk space."
+        }
+    }
+}
+
 /// Retains file roots for execution against the existing domain authority. The lease
 /// proves readable resources, not an Agent writer or permission to mutate a workspace.
 @MainActor
 struct AgentHostWorkspaceResources {
-    enum Failure: LocalizedError, Equatable {
+    enum Failure: LocalizedError {
         case authorityUnavailable, contextUnavailable, rootsChanged, contextChanged
         case workspaceFilesUnavailable
-        case workspaceBusy
-        case workspaceReadOnly(String?)
 
         var errorDescription: String? {
-            switch self {
-            case .workspaceFilesUnavailable:
-                "Reconnect the workspace folders before using project files or a worktree."
-            case .workspaceBusy:
-                "The workspace is busy saving changes. Try sending again in a moment."
-            case .workspaceReadOnly:
-                "The workspace can’t be modified right now. Resolve any workspace conflict or read-only banner and try again."
-            case .contextUnavailable, .contextChanged:
-                "The workspace changed while starting this chat. Try sending again."
-            case .authorityUnavailable, .rootsChanged:
-                nil
-            }
+            if case .workspaceFilesUnavailable = self { return "Reconnect the workspace folders before using project files or a worktree." }
+            return nil
         }
     }
 
