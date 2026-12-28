@@ -98,7 +98,7 @@ struct DomainWorkspaceAuthorityClient {
         fileURL: URL
     ) async throws -> DomainWorkspaceSnapshot {
         let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: workspace, fileURL: fileURL)
-        return try await store.registerReadDocument(document)
+        return await store.registerReadDocument(document)
     }
 
     func create(
