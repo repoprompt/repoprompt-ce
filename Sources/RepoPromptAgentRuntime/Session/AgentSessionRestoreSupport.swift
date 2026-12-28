@@ -307,7 +307,8 @@ package enum AgentSessionRestoreSupport {
         previousPerformanceSnapshot: AgentTranscriptPerformanceSnapshot,
         projectionProtection: AgentTranscriptProjectionProtection,
         isCompressedHistoryRevealed: Bool,
-        isColdLoad: Bool
+        isColdLoad: Bool,
+        degradeCollapsedBlocksOnColdLoad: Bool = true
     ) -> AgentBuiltTranscriptPresentation {
         AgentSessionTranscriptBuilder.buildTranscriptPresentation(
             from: transcript,
@@ -316,7 +317,8 @@ package enum AgentSessionRestoreSupport {
             previousPerformanceSnapshot: previousPerformanceSnapshot,
             projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: isCompressedHistoryRevealed,
-            isColdLoad: isColdLoad
+            isColdLoad: isColdLoad,
+            degradeCollapsedBlocksOnColdLoad: degradeCollapsedBlocksOnColdLoad
         )
     }
 

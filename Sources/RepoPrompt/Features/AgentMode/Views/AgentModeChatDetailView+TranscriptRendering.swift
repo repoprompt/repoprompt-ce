@@ -148,6 +148,9 @@ extension AgentModeChatDetailView {
                     proxy: proxy
                 )
             }
+            .onChange(of: transcriptUI.foldedSummaryRevision) { _, _ in
+                syncScrollOverlayButtons()
+            }
     }
 
     private func observeTranscriptRunState(_ content: some View, proxy: ScrollViewProxy) -> some View {
@@ -1134,9 +1137,7 @@ extension AgentModeChatDetailView {
             expandableTranscriptBlock(block) { isExpanded in
                 clusterSummaryLabel(for: block, isExpanded: isExpanded)
             } expandedContent: {
-                // Ordinary activity groups flow with the transcript. Bound unusually large
-                // groups so expanding one cannot dominate the outer list's layout.
-                expandedTranscriptSurface(scrollHeight: block.rows.count > 20 ? 360 : nil) {
+                expandedTranscriptSurface(scrollHeight: nil) {
                     transcriptBlockContent(block: block, renderContext: renderContext)
                 }
             }
@@ -1152,7 +1153,7 @@ extension AgentModeChatDetailView {
                 groupedHistorySummaryLabel(for: block, showingMessages: showInline || isExpanded)
             } expandedContent: {
                 if block.groupedHistory != nil {
-                    expandedTranscriptSurface(scrollHeight: entry.groupedRowCount > 5 ? 260 : nil) {
+                    expandedTranscriptSurface(scrollHeight: nil) {
                         expandedGroupedContent(entries: entry.groupedChildren, renderContext: renderContext)
                     }
                 }
@@ -1280,14 +1281,16 @@ extension AgentModeChatDetailView {
                 } else {
                     Button {
                         let nextExpanded = !persistedExpansion
+                        let ownerTabID = transcriptPresentation.tabID ?? transcriptSnapshot.currentTabID ?? currentTabID
                         transcriptBlockExpansion[block.id] = nextExpanded
                         transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
                         transcriptUI.setBlockDisclosureChoice(
                             nextExpanded,
                             workspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
-                            tabID: currentTabID,
+                            tabID: ownerTabID,
                             blockID: block.id
                         )
+                        syncScrollOverlayButtons()
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")

@@ -336,18 +336,19 @@ struct AgentModeChatDetailView: View {
         let canHopPrevious = hasMultipleResponses && (currentIndex > 0 || hasLoadableOlderHistory)
         let canHopNext = hasMultipleResponses && (currentIndex < responseIDs.count - 1 || !isNearBottom)
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let areToolsFolded = transcriptUI.activeBulkToolFoldTarget(
-            for: currentTabID,
+        let ownerTabID = transcriptPresentation.tabID ?? transcriptSnapshot.currentTabID ?? currentTabID
+        let hasFoldedContent = transcriptUI.hasFoldedStateForBulkExpand(
+            for: ownerTabID,
             workspaceID: ownerWorkspaceID
-        ) == false
+        ) || hasLoadableOlderHistory
         scrollEngine.scrollOverlayButtonStore.update(
             showScrollToBottom: shouldShowScrollToBottomButton,
             showScrollToTop: shouldShowScrollToTopButton,
             showResponseHopControls: hasMultipleResponses,
             canHopToPreviousResponse: canHopPrevious,
             canHopToNextResponse: canHopNext,
-            hasExpandableToolContent: hasExpandableToolContent,
-            areToolsBulkFolded: areToolsFolded,
+            hasExpandableToolContent: hasExpandableToolContent || hasFoldedContent,
+            areToolsBulkFolded: hasFoldedContent,
             showStressForceDetach: showForceDetach
         )
     }

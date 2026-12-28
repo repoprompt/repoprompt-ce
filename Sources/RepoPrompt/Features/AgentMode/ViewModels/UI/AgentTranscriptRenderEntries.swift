@@ -311,7 +311,6 @@ struct AgentTranscriptRenderEntries {
         func visitBlockReversed(_ block: AgentTranscriptRenderBlock) {
             switch block.kind {
             case .activityCluster:
-                guard block.defaultPresentation == .expanded else { return }
                 for item in block.rows.reversed() {
                     inspect(item)
                     if mostRecentEditID != nil, latestContextBuilderCall != nil, latestContextBuilderResult != nil {
@@ -319,7 +318,7 @@ struct AgentTranscriptRenderEntries {
                     }
                 }
             case .groupedHistory:
-                guard block.defaultPresentation == .expanded, let groupedHistory = block.groupedHistory else { return }
+                guard let groupedHistory = block.groupedHistory else { return }
                 for section in groupedHistory.sections.reversed() {
                     for child in section.childBlocks.reversed() {
                         visitBlockReversed(child)

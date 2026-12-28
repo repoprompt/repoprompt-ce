@@ -451,11 +451,23 @@ extension AgentModeChatDetailView {
 
     func handleToggleFoldAllToolsTap() {
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let nextExpanded = transcriptUI.activeBulkToolFoldTarget(for: currentTabID, workspaceID: ownerWorkspaceID) == false
-        transcriptUI.setAllToolDisclosures(expanded: nextExpanded, workspaceID: ownerWorkspaceID, tabID: currentTabID)
+        let ownerTabID = transcriptPresentation.tabID ?? transcriptSnapshot.currentTabID ?? currentTabID
+        let nextExpanded = transcriptUI.hasFoldedStateForBulkExpand(
+            for: ownerTabID,
+            workspaceID: ownerWorkspaceID
+        ) || hasLoadableOlderHistory
+        transcriptUI.setAllToolDisclosures(expanded: nextExpanded, workspaceID: ownerWorkspaceID, tabID: ownerTabID)
         for block in visibleTranscriptBlocks where block.supportsActivityExpansion {
             transcriptBlockExpansion[block.id] = nextExpanded
             transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
+        }
+        if nextExpanded {
+            if hasCollapsedHistoryRangeBlock {
+                expandTranscriptWindowIfNeeded(preservingTopAnchor: true)
+            }
+            if shouldShowStreamingHistoryIndicator {
+                revealCompressedHistoryIfNeeded(userInitiated: true, preservingTopAnchor: true)
+            }
         }
         syncScrollOverlayButtons()
     }

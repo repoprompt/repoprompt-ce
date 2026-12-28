@@ -941,14 +941,15 @@ extension AgentModeChatDetailView {
     func persistedTranscriptBlockExpansion(for block: AgentTranscriptRenderBlock) -> Bool {
         guard block.supportsActivityExpansion else { return false }
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
+        let ownerTabID = transcriptPresentation.tabID ?? transcriptSnapshot.currentTabID ?? currentTabID
         if let stored = transcriptUI.blockDisclosureChoice(
             workspaceID: ownerWorkspaceID,
-            tabID: currentTabID,
+            tabID: ownerTabID,
             blockID: block.id
         ) {
             return stored
         }
-        return transcriptBlockExpansion[block.id] ?? (block.defaultPresentation == .expanded)
+        return transcriptBlockExpansion[block.id] ?? true
     }
 
     func isDynamicToolSummaryBlock(_ block: AgentTranscriptRenderBlock) -> Bool {
