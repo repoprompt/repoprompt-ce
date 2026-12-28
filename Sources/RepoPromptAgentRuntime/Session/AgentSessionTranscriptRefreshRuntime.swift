@@ -516,6 +516,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             isColdLoad: reason == .coldLoad,
+            degradeCollapsedBlocksOnColdLoad: false,
             trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
             trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
         )

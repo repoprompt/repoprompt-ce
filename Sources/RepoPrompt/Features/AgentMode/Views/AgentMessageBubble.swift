@@ -364,7 +364,6 @@ struct AgentMessageBubble: View {
     private var shouldShowCollapsedAssistantView: Bool {
         guard item.kind == .assistant || item.kind == .assistantInline else { return false }
         guard !item.isStreaming else { return false }
-        guard !recentAssistantItemIDs.contains(item.id) else { return false }
         guard item.attachments.isEmpty, item.taggedFileAttachments.isEmpty, item.workflow == nil else { return false }
         let lineLimit = 10
         #if DEBUG

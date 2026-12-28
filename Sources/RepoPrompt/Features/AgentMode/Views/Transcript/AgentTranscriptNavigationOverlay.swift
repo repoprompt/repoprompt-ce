@@ -462,7 +462,7 @@ struct AgentTranscriptScrollOverlayButtons: View {
                                 ? "rectangle.expand.vertical"
                                 : "rectangle.compress.vertical",
                             tooltip: store.areToolsBulkFolded
-                                ? "Expand all tool calls"
+                                ? "Expand all"
                                 : "Fold all tool calls",
                             identifier: "agentTranscript.toggleFoldAllTools",
                             action: onToggleFoldAllTools

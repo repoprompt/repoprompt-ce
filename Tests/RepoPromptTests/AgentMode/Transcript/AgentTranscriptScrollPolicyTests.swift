@@ -1907,4 +1907,130 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         )
         XCTAssertEqual(redundantChangeCount, 0)
     }
+
+    func testExpandAllExpandsFoldedShowMoreMessagesAndPersistsPreviousFoldedStateAcrossReload() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentTranscriptDisclosurePersist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let storeURL = tempDir.appendingPathComponent("transcript_disclosure_state.json")
+
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let assistantItemID = UUID()
+        let toolItemID = UUID()
+
+        let store = AgentTranscriptUIStore(persistenceURL: storeURL)
+        XCTAssertFalse(store.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
+
+        let assistantScope = AgentTranscriptDisclosureScope(
+            store: store, workspaceID: workspaceID, tabID: tabID, itemID: assistantItemID
+        )
+        let toolScope = AgentTranscriptDisclosureScope(
+            store: store, workspaceID: workspaceID, tabID: tabID, itemID: toolItemID
+        )
+
+        var assistantFallback = true
+        let assistantBinding = assistantScope.binding(
+            for: AgentTranscriptUIStore.assistantMessageDisclosureControl,
+            fallback: Binding(get: { assistantFallback }, set: { assistantFallback = $0 })
+        )
+        var toolFallback = false
+        let toolBinding = toolScope.binding(
+            for: "ReadFileResultCard",
+            fallback: Binding(get: { toolFallback }, set: { toolFallback = $0 })
+        )
+
+        // Default state: assistant messages stay expanded; nothing is flagged as folded.
+        XCTAssertTrue(assistantBinding.wrappedValue)
+
+        // User manually folds an assistant message ("Show less" -> "Show N more lines") and a block.
+        assistantBinding.wrappedValue = false
+        store.setBlockDisclosureChoice(false, workspaceID: workspaceID, tabID: tabID, blockID: "group:1")
+        XCTAssertTrue(store.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
+        store.flushPersistedDisclosuresForTesting()
+
+        // Reloading into a fresh store preserves only what was previously folded.
+        let reloaded = AgentTranscriptUIStore(persistenceURL: storeURL)
+        XCTAssertTrue(reloaded.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
+        XCTAssertEqual(
+            reloaded.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabID, blockID: "group:1"),
+            false
+        )
+        let reloadedAssistantScope = AgentTranscriptDisclosureScope(
+            store: reloaded, workspaceID: workspaceID, tabID: tabID, itemID: assistantItemID
+        )
+        XCTAssertFalse(
+            reloadedAssistantScope.binding(
+                for: AgentTranscriptUIStore.assistantMessageDisclosureControl,
+                fallback: .constant(true)
+            ).wrappedValue
+        )
+
+        // "Expand all" expands tool cards, blocks, AND folded "Show more" assistant messages.
+        reloaded.setAllToolDisclosures(expanded: true, workspaceID: workspaceID, tabID: tabID)
+        XCTAssertFalse(reloaded.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
+        XCTAssertTrue(
+            reloadedAssistantScope.binding(
+                for: AgentTranscriptUIStore.assistantMessageDisclosureControl,
+                fallback: .constant(true)
+            ).wrappedValue
+        )
+        let reloadedToolScope = AgentTranscriptDisclosureScope(
+            store: reloaded, workspaceID: workspaceID, tabID: tabID, itemID: toolItemID
+        )
+        XCTAssertTrue(
+            reloadedToolScope.binding(
+                for: "ReadFileResultCard",
+                fallback: .constant(false)
+            ).wrappedValue
+        )
+
+        // "Fold all tool calls" folds tools & blocks without hiding expanded assistant messages.
+        reloaded.setAllToolDisclosures(expanded: false, workspaceID: workspaceID, tabID: tabID)
+        XCTAssertTrue(reloaded.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
+        XCTAssertFalse(
+            reloadedToolScope.binding(
+                for: "ReadFileResultCard",
+                fallback: .constant(false)
+            ).wrappedValue
+        )
+        XCTAssertTrue(
+            reloadedAssistantScope.binding(
+                for: AgentTranscriptUIStore.assistantMessageDisclosureControl,
+                fallback: .constant(true)
+            ).wrappedValue
+        )
+        _ = toolBinding
+    }
+
+    func testInteractiveColdLoadRetainsExpandableGroupedHistorySections() {
+        var items: [AgentChatItem] = [.user("Investigate", sequenceIndex: 0)]
+        var seq = 1
+        for index in 0 ..< 30 {
+            let invocationID = UUID()
+            items.append(.toolCall(name: "read_file", invocationID: invocationID, argsJSON: #"{"path":"File\#(index).swift"}"#, sequenceIndex: seq))
+            seq += 1
+            items.append(.toolResult(name: "read_file", invocationID: invocationID, resultJSON: #"{"content":"ok"}"#, sequenceIndex: seq))
+            seq += 1
+        }
+        items.append(.assistant("Done investigating.", sequenceIndex: seq))
+
+        let transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+        let interactiveCold = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+            from: transcript,
+            sourceItems: items,
+            selectedAgent: .codexExec,
+            previousPerformanceSnapshot: .empty,
+            isCompressedHistoryRevealed: true,
+            isColdLoad: true,
+            degradeCollapsedBlocksOnColdLoad: false
+        ).projection
+
+        let groupedBlocks = interactiveCold.workingBlocks.filter { $0.kind == .groupedHistory }
+        XCTAssertFalse(groupedBlocks.isEmpty)
+        XCTAssertTrue(
+            groupedBlocks.allSatisfy(\.supportsActivityExpansion),
+            "Interactive cold load must preserve grouped history sections so first load never forces collapsed summary-only blocks"
+        )
+    }
 }

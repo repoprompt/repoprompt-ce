@@ -8,7 +8,7 @@ final class AgentModeUIFacades {
     let runtimeMetrics = AgentRuntimeMetricsUIStore()
     let contextDrawer = AgentContextDrawerUIStore()
     let sessionSidebar = AgentSessionSidebarUIStore()
-    let transcript = AgentTranscriptUIStore()
+    let transcript = AgentTranscriptUIStore(persistenceURL: AgentTranscriptUIStore.defaultPersistenceURL)
     let sharedSession = AgentWindowSessionStore()
     let peerSessionIndex = AgentPeerSessionIndexObserver()
     let runningSessionTranscript = AgentRunningSessionTranscriptStore()

@@ -676,7 +676,8 @@ package extension AgentSessionDataService {
                 previousPerformanceSnapshot: request.initialPerformanceSnapshot,
                 projectionProtection: projectionProtection,
                 isCompressedHistoryRevealed: request.isCompressedHistoryRevealed,
-                isColdLoad: true
+                isColdLoad: true,
+                degradeCollapsedBlocksOnColdLoad: false
             )
             #if DEBUG
                 if let presentationStartMS {
