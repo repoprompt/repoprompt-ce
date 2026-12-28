@@ -841,7 +841,7 @@ extension AgentModeViewModel {
         guard let workspaceID = host.workspaceActivation?.key.owner.workspaceID else {
             return .blocked(message: "This draft’s workspace is unavailable.")
         }
-        if let blocked = preflightInitialUserTurn(text: text, session: session) { return blocked }
+        if let blocked = preflightInitialUserTurn(text: text, session: session, scope: claim.scope) { return blocked }
         func projectSavedBinding() {
             guard session.permitsBoundOperationAndSave, let binding = session.persistentSessionBindingIdentity,
                   binding.workspaceID == workspaceID, claim.cancellation.sourceWriterIdentity?.sessionID == binding.sessionID

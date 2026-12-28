@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import Observation
+import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -1672,7 +1673,101 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertEqual(session.items.last?.text, "background chunk foreground chunk")
     }
 
-    func testTranscriptUIStoreReusesRenderEntriesWhenOnlyAuxiliaryStateChanges() {
+    private func replyBlock(_ id: String, text: String = "reply") -> AgentTranscriptRenderBlock {
+        .init(
+            id: id, kind: .standaloneAssistant, turnID: UUID(), retentionTier: .full,
+            rows: [.assistant(text, sequenceIndex: 1)], isArchived: false
+        )
+    }
+
+    func testLegacyScrollObserverResetsResponseOnlyForItsOwningViewport() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let scroll = NSScrollView()
+        let probe = LegacyTranscriptScrollObserver.Probe(frame: .zero)
+        var state = HistoryPrependAnchorState()
+        state.navigationResponseID = "reply"
+        probe.userMoved = { state.userMoved() }
+        scroll.documentView = probe
+        window.contentView = scroll
+        let name = NSScrollView.willStartLiveScrollNotification
+        NotificationCenter.default.post(name: name, object: NSScrollView())
+        XCTAssertEqual(state.navigationResponseID, "reply")
+        NotificationCenter.default.post(name: name, object: scroll)
+        XCTAssertNil(state.navigationResponseID)
+        scroll.documentView = nil
+        state.navigationResponseID = "another reply"
+        NotificationCenter.default.post(name: name, object: scroll)
+        XCTAssertEqual(state.navigationResponseID, "another reply")
+    }
+
+    func testResponseNavigationFollowsBlockIdentityAcrossPrependAndResetsOnScroll() {
+        let tab = UUID()
+        let first = replyBlock("first"), last = replyBlock("last")
+        var state = HistoryPrependAnchorState()
+        state.navigationTabID = tab
+        state.navigationResponseID = first.id
+        func index(_ entries: AgentTranscriptRenderEntries, for tabID: UUID) -> Int {
+            AgentTranscriptHistoryNavigationPolicy.resolvedNavigationResponseIndex(
+                navigation: entries.navigation, state: state, currentTabID: tabID,
+                isNearBottom: true, isPinnedToLiveBottom: false, visibleMinY: 900
+            )
+        }
+        let initial = AgentTranscriptRenderEntries(blocks: [first, last])
+        XCTAssertEqual(index(initial, for: tab), 0)
+        let older = replyBlock("older")
+        let extended = AgentTranscriptRenderEntries(blocks: [older, first, last], reusing: initial)
+        XCTAssertEqual(index(extended, for: tab), 1)
+        XCTAssertEqual(index(extended, for: UUID()), 2)
+        state.userMoved()
+        XCTAssertEqual(index(extended, for: tab), 2)
+        let replacement = AgentTranscriptRenderEntries(blocks: [older, first, replyBlock("new")], reusing: extended)
+        XCTAssertEqual(replacement.navigation.responseIDs, ["older", "first", "new"])
+        XCTAssertFalse(replacement.navigation.hasExpandableTools)
+    }
+
+    func testPrependIgnoresTailGrowthAndConsumesOnlyOneMatchingCorrection() throws {
+        let tab = UUID()
+        let anchor = replyBlock("anchor"), older = replyBlock("older")
+        let metrics = AgentTranscriptScrollMetrics(visibleMinY: 20, contentHeight: 800, viewportHeight: 300)
+        let changed = AgentTranscriptScrollMetrics(visibleMinY: 20, contentHeight: 1040, viewportHeight: 300)
+        var state = HistoryPrependAnchorState()
+        let pending = try XCTUnwrap(AgentTranscriptHistoryNavigationPolicy.makePendingPrependAnchor(
+            tabID: tab, blocks: [anchor], metrics: metrics, revealsArchivedHistory: true
+        ))
+        typealias Correction = AgentTranscriptHistoryNavigationPolicy.PrependCorrection
+        func settle(
+            _ blocks: [AgentTranscriptRenderBlock], loaded: Bool = true, supportsOffsets: Bool = true
+        ) -> Correction? {
+            AgentTranscriptHistoryNavigationPolicy.settlePendingPrepend(
+                state: &state, currentTabID: tab, metrics: changed,
+                presentation: .init(tabID: tab, visibleBlocks: blocks, isCompressedHistoryRevealed: loaded),
+                supportsOffsets: supportsOffsets
+            )
+        }
+
+        state.pendingAnchor = pending
+        XCTAssertNil(settle([anchor, replyBlock("tail")], loaded: false))
+        XCTAssertEqual(settle([older, anchor]), .offset(260))
+        XCTAssertNil(settle([older, anchor]))
+
+        state.pendingAnchor = pending
+        XCTAssertEqual(settle([older, anchor], supportsOffsets: false), .anchor("anchor"))
+        state.pendingAnchor = pending
+        XCTAssertEqual(settle([older, anchor, replyBlock("tail")]), .anchor("anchor"))
+        state.pendingAnchor = pending
+        XCTAssertNil(settle([anchor, replyBlock("tail")]))
+        XCTAssertNil(state.pendingAnchor)
+        state.pendingAnchor = pending
+        state.userMoved()
+        XCTAssertNil(settle([older, anchor]))
+    }
+
+    func testTranscriptUIStoreReusesRenderEntriesWhenOnlyAuxiliaryStateChanges() throws {
         let store = AgentTranscriptUIStore()
         let tabID = UUID()
         let assistantItem = AgentChatItem.assistant("Streaming response content", sequenceIndex: 1)
@@ -1703,9 +1798,8 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         snapshot.panePresentation = .transcript
 
         store.update(snapshot)
-        let initialEntries = store.snapshot.renderEntries
-        XCTAssertNotNil(initialEntries)
-        XCTAssertTrue(initialEntries?.matches(blocks: [block], recentAssistantItemIDs: [assistantItem.id]) == true)
+        let initialEntries = try XCTUnwrap(store.snapshot.renderEntries)
+        XCTAssertTrue(initialEntries.matches(blocks: [block], recentAssistantItemIDs: [assistantItem.id]))
 
         var auxiliaryUpdate = snapshot
         auxiliaryUpdate.runtimeFooterByItemID = [
@@ -1718,8 +1812,27 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         ]
         auxiliaryUpdate.renderEntries = nil
         store.update(auxiliaryUpdate)
-        XCTAssertEqual(store.snapshot.renderEntries?.entries.map(\.id), initialEntries?.entries.map(\.id))
-        XCTAssertFalse(initialEntries?.matches(blocks: [block], recentAssistantItemIDs: []) == true)
+        let reused = try XCTUnwrap(store.snapshot.renderEntries)
+        XCTAssertFalse(initialEntries.entries.isEmpty)
+        initialEntries.entries.withUnsafeBufferPointer { before in
+            reused.entries.withUnsafeBufferPointer { after in
+                XCTAssertEqual(before.baseAddress, after.baseAddress)
+            }
+        }
+        XCTAssertFalse(initialEntries.matches(blocks: [block], recentAssistantItemIDs: []))
+        var updated = assistantItem
+        updated.text = "changed"
+        let updatedBlock = AgentTranscriptRenderBlock(
+            id: block.id, kind: block.kind, turnID: block.turnID, retentionTier: .full, rows: [updated],
+            isArchived: false, anchorActivityID: updated.id, activityIDs: block.activityIDs
+        )
+        auxiliaryUpdate.presentationRevision += 1
+        auxiliaryUpdate.presentation = .init(
+            tabID: tabID, revision: 2, visibleBlocks: [updatedBlock], workingBlocks: [updatedBlock],
+            visibleRows: [updated], workingRows: [updated], metadata: presentation.metadata
+        )
+        store.update(auxiliaryUpdate)
+        XCTAssertEqual(store.snapshot.renderEntries?.entries.first?.block.rows.first?.text, "changed")
     }
 
     func testBulkToolDisclosureOverridesAndAllowsIndividualToggle() {
@@ -1729,10 +1842,10 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         let tabB = UUID()
         let itemID = UUID()
         let keyA = AgentTranscriptUIStore.DisclosureKey(
-            workspaceID: workspaceID, tabID: tabA, itemID: itemID, control: "BashResultCard"
+            workspaceID: workspaceID, tabID: tabA, itemID: itemID, control: "BashResultCard", isTool: true
         )
         let keyB = AgentTranscriptUIStore.DisclosureKey(
-            workspaceID: workspaceID, tabID: tabB, itemID: itemID, control: "BashResultCard"
+            workspaceID: workspaceID, tabID: tabB, itemID: itemID, control: "BashResultCard", isTool: true
         )
 
         store.setDisclosureChoice(true, for: keyA)
@@ -1759,6 +1872,41 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         store.clearDisclosureChoices(for: tabA)
         XCTAssertNil(store.activeBulkToolFoldTarget(for: tabA, workspaceID: workspaceID))
         XCTAssertNil(store.blockDisclosureChoice(workspaceID: workspaceID, tabID: tabA, blockID: "cluster:1"))
+    }
+
+    func testBulkFoldingOnlyChangesToolCardsWithinTheOriginatingWorkspace() {
+        let store = AgentTranscriptUIStore()
+        let workspace = UUID(), other = UUID(), tab = UUID()
+        func choice(_ workspaceID: UUID, _ control: String, isTool: Bool) -> Binding<Bool> {
+            AgentTranscriptDisclosureScope(
+                store: store, workspaceID: workspaceID, tabID: tab, itemID: UUID(), isTool: isTool
+            ).binding(for: control, fallback: .constant(false))
+        }
+        let tool = choice(workspace, "BashResultCard", isTool: true)
+        let assistant = choice(workspace, "CollapsibleAssistantTranscriptContent", isTool: false)
+        let decision = choice(workspace, "AgentDelegationDecisionDisclosure", isTool: false)
+        let untouched = choice(workspace, "Assistant", isTool: false)
+        let sibling = choice(other, "BashResultCard", isTool: true)
+        for binding in [tool, assistant, sibling] {
+            binding.wrappedValue = true
+        }
+        decision.wrappedValue = false
+        store.setBlockDisclosureChoice(true, workspaceID: other, tabID: tab, blockID: "block")
+
+        store.setAllToolDisclosures(expanded: false, workspaceID: workspace, tabID: tab)
+        XCTAssertFalse(tool.wrappedValue)
+        XCTAssertTrue(assistant.wrappedValue)
+        XCTAssertTrue(sibling.wrappedValue)
+        XCTAssertEqual(store.blockDisclosureChoice(workspaceID: other, tabID: tab, blockID: "block"), true)
+        tool.wrappedValue = true
+        XCTAssertTrue(tool.wrappedValue)
+
+        store.setAllToolDisclosures(expanded: true, workspaceID: workspace, tabID: tab)
+        XCTAssertTrue(tool.wrappedValue)
+        XCTAssertFalse(decision.wrappedValue)
+        XCTAssertFalse(untouched.wrappedValue)
+        tool.wrappedValue = false
+        XCTAssertFalse(tool.wrappedValue)
     }
 
     func testSummaryOnlyToolResultWithArgsOrSummaryRemainsInspectable() {
@@ -1844,7 +1992,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
 
     func testOverlayButtonStoreTracksAllNavigationControlsWithoutRedundantPublishes() {
         let store = AgentTranscriptScrollOverlayButtonStore()
-        var firstChangeCount = 0
+        let firstChangeCount = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = (
                 store.showScrollToBottom,
@@ -1857,7 +2005,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
                 store.showStressForceDetach
             )
         } onChange: {
-            firstChangeCount += 1
+            firstChangeCount.withLock { $0 += 1 }
         }
 
         store.update(
@@ -1870,7 +2018,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             areToolsBulkFolded: false,
             showStressForceDetach: false
         )
-        XCTAssertEqual(firstChangeCount, 1)
+        XCTAssertEqual(firstChangeCount.withLock { $0 }, 1)
         XCTAssertTrue(store.showScrollToTop)
         XCTAssertTrue(store.showScrollToBottom)
         XCTAssertTrue(store.showResponseHopControls)
@@ -1879,7 +2027,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertTrue(store.hasExpandableToolContent)
         XCTAssertFalse(store.areToolsBulkFolded)
 
-        var redundantChangeCount = 0
+        let redundantChangeCount = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = (
                 store.showScrollToBottom,
@@ -1892,7 +2040,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
                 store.showStressForceDetach
             )
         } onChange: {
-            redundantChangeCount += 1
+            redundantChangeCount.withLock { $0 += 1 }
         }
 
         store.update(
@@ -1905,7 +2053,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             areToolsBulkFolded: false,
             showStressForceDetach: false
         )
-        XCTAssertEqual(redundantChangeCount, 0)
+        XCTAssertEqual(redundantChangeCount.withLock { $0 }, 0)
     }
 
     func testExpandAllExpandsFoldedShowMoreMessagesAndPersistsPreviousFoldedStateAcrossReload() {
@@ -1923,10 +2071,10 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertFalse(store.hasFoldedStateForBulkExpand(for: tabID, workspaceID: workspaceID))
 
         let assistantScope = AgentTranscriptDisclosureScope(
-            store: store, workspaceID: workspaceID, tabID: tabID, itemID: assistantItemID
+            store: store, workspaceID: workspaceID, tabID: tabID, itemID: assistantItemID, isTool: false
         )
         let toolScope = AgentTranscriptDisclosureScope(
-            store: store, workspaceID: workspaceID, tabID: tabID, itemID: toolItemID
+            store: store, workspaceID: workspaceID, tabID: tabID, itemID: toolItemID, isTool: true
         )
 
         var assistantFallback = true
@@ -1976,7 +2124,7 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             ).wrappedValue
         )
         let reloadedToolScope = AgentTranscriptDisclosureScope(
-            store: reloaded, workspaceID: workspaceID, tabID: tabID, itemID: toolItemID
+            store: reloaded, workspaceID: workspaceID, tabID: tabID, itemID: toolItemID, isTool: true
         )
         XCTAssertTrue(
             reloadedToolScope.binding(

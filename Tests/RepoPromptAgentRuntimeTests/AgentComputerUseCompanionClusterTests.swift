@@ -4,6 +4,8 @@ import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentComputerUseCompanionClusterTests: XCTestCase {
+    private let toolBudget = AgentTranscriptProjectionBuilder.globalDetailedToolTailLimit
+
     private func pairs(_ name: String, _ id: UUID?, _ seq: inout Int) -> [AgentChatItem] {
         defer { seq += 2 }
         return [
@@ -129,36 +131,37 @@ final class AgentComputerUseCompanionClusterTests: XCTestCase {
     func testCompanionRunsBypassDetailedToolTailBudget() throws {
         var seq = 1
         var items: [AgentChatItem] = [.user("drive", sequenceIndex: 0)]
-        for _ in 0 ..< 10 {
+        let callCount = toolBudget + 2
+        for _ in 0 ..< callCount {
             items += companion("click", &seq)
         }
         let toolBlocks = blocks(for: items).filter {
             $0.kind == .activityCluster || $0.kind == .standaloneTool || $0.kind == .groupedHistory
         }
         XCTAssertEqual(toolBlocks.map(\.kind), [.activityCluster])
-        XCTAssertEqual(try XCTUnwrap(toolBlocks.first).clusterSummary?.toolCount, 10)
+        XCTAssertEqual(try XCTUnwrap(toolBlocks.first).clusterSummary?.toolCount, callCount)
     }
 
     func testClusterCountsAsOneTailLeafWithinBudget() {
         var seq = 1
         var items: [AgentChatItem] = [.user("drive", sequenceIndex: 0)]
         items += companion("click", &seq) + companion("click", &seq)
-        for _ in 0 ..< 7 {
+        let standaloneCount = toolBudget - 1
+        for _ in 0 ..< standaloneCount {
             items += pairs("read_file", UUID(), &seq)
         }
-        // The cluster plus seven tools is exactly the detailed-tail budget: no grouping.
+        // The cluster consumes the one remaining slot in the detailed tail.
         let kinds = blocks(for: items).map(\.kind).filter { $0 != .request }
-        XCTAssertEqual(kinds, [.activityCluster] + Array(repeating: .standaloneTool, count: 7))
+        XCTAssertEqual(kinds, [.activityCluster] + Array(repeating: .standaloneTool, count: standaloneCount))
     }
 
     func testCompanionOnlyGroupedHistoryKeepsGenericLabel() throws {
         var seq = 1
         var items: [AgentChatItem] = [.user("drive", sequenceIndex: 0)]
-        // Nine note-separated singletons exceed the tail budget; the collapsed group is
-        // generic history, not a companion cluster, so it must not claim the label.
-        for index in 0 ..< 9 {
+        // Exceed the tail budget by one note-separated singleton. Its group needs the generic label.
+        for index in 0 ... toolBudget {
             items += companion("click", &seq)
-            if index < 8 {
+            if index < toolBudget {
                 items.append(.assistant("step", sequenceIndex: seq))
                 seq += 1
             }
@@ -173,7 +176,7 @@ final class AgentComputerUseCompanionClusterTests: XCTestCase {
         var seq = 1
         var items: [AgentChatItem] = [.user("drive", sequenceIndex: 0)]
         items += companion("click", &seq) + companion("click", &seq)
-        for _ in 0 ..< 9 {
+        for _ in 0 ... toolBudget {
             items += pairs("read_file", UUID(), &seq)
         }
         // The cluster sits beyond the detailed tail, so it nests inside grouped history;

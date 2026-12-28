@@ -25,7 +25,9 @@
 
         private func cases() -> [Case] {
             var tools = [row(0, kind: .user, text: "Inspect the fixture")]
-            for call in 0 ..< 12 {
+            // Leave a full cycle of tool kinds in grouped history before the detailed tail.
+            let toolCount = AgentTranscriptProjectionBuilder.globalDetailedToolTailLimit + 4
+            for call in 0 ..< toolCount {
                 let name = ["read_file", "file_search", "apply_edits", "bash"][call % 4]
                 // Unnamed calls exercise the legacy tool-name correlation stack.
                 let invocation = call < 2 ? nil : call
@@ -44,13 +46,13 @@
             edited[10].toolArgsJSON = "{\"path\":\"Changed.swift\"}"
             edited[11].toolResultJSON = "{\"path\":\"Changed.swift\",\"content\":\"revised\"}"
             edited[12].text = "Revised middle narration."
-            var prelude = row(100, kind: .assistant, text: "Orphan prelude")
+            var prelude = row(tools.count, kind: .assistant, text: "Orphan prelude")
             prelude.sequenceIndex = -1
             var multiple = [prelude]
             multiple.append(contentsOf: tools)
-            multiple.append(row(101, kind: .user, text: "Next request"))
-            multiple.append(row(102, kind: .thinking, text: "Working"))
-            multiple.append(row(103, kind: .assistant, text: "Next answer"))
+            multiple.append(row(multiple.count, kind: .user, text: "Next request"))
+            multiple.append(row(multiple.count, kind: .thinking, text: "Working"))
+            multiple.append(row(multiple.count, kind: .assistant, text: "Next answer"))
             return [
                 Case(name: "empty", items: [], terminal: .running),
                 Case(name: "request_only", items: [tools[0]], terminal: .completed),
@@ -111,7 +113,7 @@
             edited[edited.count - 1].text = "Updated final answer"
             let next = try XCTUnwrap(AgentTranscriptIO.incrementallyUpdatedTranscriptForFinalTurn(
                 existingTranscript: prior, items: edited, earliestChangedIndex: edited.count - 1,
-                terminalState: .running, nextSequenceIndex: 104
+                terminalState: .running, nextSequenceIndex: edited.count
             ))
             XCTAssertEqual(Array(next.turns.dropLast()), Array(prior.turns.dropLast()))
             for (old, updated) in zip(prior.turns.dropLast(), next.turns.dropLast()) {
@@ -134,7 +136,8 @@
                 in: imported(fixture), onSummaryRebuild: { rebuilds.append($0) }
             )
             let span = try XCTUnwrap(first.turns.first?.responseSpans.first)
-            XCTAssertNotNil(span.fullRenderGroupedHistoryCache)
+            let cache = try XCTUnwrap(span.fullRenderGroupedHistoryCache)
+            XCTAssertEqual(cache.detailedToolTailLimit, AgentTranscriptProjectionBuilder.globalDetailedToolTailLimit)
             XCTAssertEqual(rebuilds, [first.turns[0].id])
             rebuilds = []
             let stable = AgentTranscriptProjectionBuilder.refreshCompletedFullTurnGroupedHistoryCaches(
@@ -145,7 +148,7 @@
             var fresh = imported(fixture)
             XCTAssertNotEqual(fresh.turns[0].responseSpans[0].activityRevision, span.activityRevision)
             // Equal durable content and digest, but a revision from another import is stale.
-            fresh.turns[0].responseSpans[0].fullRenderGroupedHistoryCache = span.fullRenderGroupedHistoryCache
+            fresh.turns[0].responseSpans[0].fullRenderGroupedHistoryCache = cache
             let refreshed = AgentTranscriptProjectionBuilder.refreshCompletedFullTurnGroupedHistoryCaches(
                 in: fresh, reusablePrefixTurnCount: 1, onSummaryRebuild: { rebuilds.append($0) }
             )

@@ -82,19 +82,20 @@ struct AgentTranscriptDisclosureScope {
     let workspaceID: UUID?
     let tabID: UUID?
     let itemID: UUID
+    var isTool = false
 
     @MainActor
     func binding(for control: String, fallback: Binding<Bool>, recordsChoice: Bool = true) -> Binding<Bool> {
-        let key = AgentTranscriptUIStore.DisclosureKey(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control)
+        let key = AgentTranscriptUIStore.DisclosureKey(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)
         return Binding(
             get: {
                 if let choice = store.disclosureChoice(for: key) {
                     return choice
                 }
                 if let bulkTarget = store.activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID) {
-                    // Bulk "Expand all" expands everything (including any folded message "Show more"),
-                    // while bulk "Fold all tool calls" folds tool cards without hiding assistant prose.
-                    if bulkTarget || control != AgentTranscriptUIStore.assistantMessageDisclosureControl {
+                    // Bulk "Expand all" expands tool cards AND any folded "Show more" assistant
+                    // messages in this scope; bulk "Fold all tool calls" only folds tool cards.
+                    if isTool || (bulkTarget && control == AgentTranscriptUIStore.assistantMessageDisclosureControl) {
                         return bulkTarget
                     }
                 }
@@ -113,7 +114,7 @@ struct AgentTranscriptDisclosureScope {
 
     @MainActor
     func hasChoice(for control: String) -> Bool {
-        store.disclosureChoice(for: .init(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control)) != nil
+        store.disclosureChoice(for: .init(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)) != nil
     }
 }
 
@@ -223,6 +224,7 @@ final class AgentTranscriptUIStore {
         let tabID: UUID?
         let itemID: UUID
         let control: String
+        var isTool = false
     }
 
     struct BlockDisclosureKey: Hashable, Codable {
@@ -338,14 +340,16 @@ final class AgentTranscriptUIStore {
     func setAllToolDisclosures(expanded: Bool, workspaceID: UUID?, tabID: UUID?) {
         guard let tabID else { return }
         if expanded {
-            disclosureChoices[tabID] = nil
-        } else if let existing = disclosureChoices[tabID] {
-            let preservedAssistantChoices = existing.filter {
-                $0.key.control == Self.assistantMessageDisclosureControl
+            disclosureChoices[tabID] = disclosureChoices[tabID]?.filter {
+                $0.key.workspaceID != workspaceID
+                    || (!$0.key.isTool && $0.key.control != Self.assistantMessageDisclosureControl)
             }
-            disclosureChoices[tabID] = preservedAssistantChoices.isEmpty ? nil : preservedAssistantChoices
+        } else {
+            disclosureChoices[tabID] = disclosureChoices[tabID]?.filter {
+                !$0.key.isTool || $0.key.workspaceID != workspaceID
+            }
         }
-        blockDisclosureChoices[tabID] = nil
+        blockDisclosureChoices[tabID] = blockDisclosureChoices[tabID]?.filter { $0.key.workspaceID != workspaceID }
         bulkToolFoldTargetByScope[.init(workspaceID: workspaceID, tabID: tabID)] = expanded
         touchPersistedTab(tabID)
         bulkToolDisclosureRevision &+= 1

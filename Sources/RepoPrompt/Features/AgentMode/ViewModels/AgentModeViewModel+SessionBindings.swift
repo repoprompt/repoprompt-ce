@@ -29,7 +29,6 @@ extension AgentModeViewModel {
             return
         }
         ui.sharedSession.detach()
-        dispatchPendingBackgroundRepromptAutoSends(excluding: tabID)
         let activationGeneration = advanceSessionActivationGeneration()
         noteSidebarRestoreSelection(tabID)
         let shouldDeferForWorkspaceSwitch = !allowDuringWorkspaceSwitch && workspaceManager?.isSwitchingWorkspace == true
@@ -69,6 +68,8 @@ extension AgentModeViewModel {
             return
         }
 
+        // Preserve the visible editor's composition fence until a different tab is active.
+        dispatchPendingBackgroundRepromptAutoSends(excluding: tabID)
         if presentSharedSessionIfNeeded(tabID: tabID) {
             workspaceSwitchInFlight = false
             pendingTabIDForLoad = nil

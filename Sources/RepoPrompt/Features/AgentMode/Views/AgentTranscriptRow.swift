@@ -332,7 +332,8 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
         }
         .environment(\.agentTranscriptDisclosureScope, .init(
             store: agentModeVM.ui.transcript, workspaceID: inputs.workspaceID,
-            tabID: inputs.tabID, itemID: inputs.item.id
+            tabID: inputs.tabID, itemID: inputs.item.id,
+            isTool: inputs.item.kind == .toolCall || inputs.item.kind == .toolResult
         ))
     }
 

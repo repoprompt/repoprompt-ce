@@ -268,7 +268,6 @@ struct AgentRunResultCard: View {
             status: status,
             item: item,
             headerTrailingView: agentControlResultHeaderTrailing(item: item, presentation: presentation),
-            isExpandable: agentControlResultHasExpandablePayload(item),
             isExpanded: $isExpanded
         )
     }
@@ -363,7 +362,6 @@ struct AgentExploreResultCard: View {
             status: status,
             item: item,
             headerTrailingView: agentControlResultHeaderTrailing(item: item, presentation: presentation),
-            isExpandable: agentControlResultHasExpandablePayload(item),
             isExpanded: $isExpanded
         )
     }
@@ -445,22 +443,9 @@ struct AgentManageResultCard: View {
             subtitle: subtitle,
             status: status,
             item: item,
-            isExpandable: agentControlResultHasExpandablePayload(item),
             isExpanded: $isExpanded
         )
     }
-}
-
-private func agentControlResultHasExpandablePayload(_ item: AgentChatItem) -> Bool {
-    guard let raw = item.toolResultJSON?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-        return false
-    }
-    if let object = ToolJSON.rawObject(from: item.toolResultJSON),
-       ToolRawJSON.bool(object, key: "summary_only") == true
-    {
-        return false
-    }
-    return true
 }
 
 @MainActor

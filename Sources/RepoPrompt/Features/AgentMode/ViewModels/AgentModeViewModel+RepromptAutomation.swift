@@ -155,7 +155,7 @@ extension AgentModeViewModel {
               backendReady,
               modelRouterSettingsStore.autoEffortConfiguration() == speculation.effortConfiguration,
               executableTarget(for: session) == speculation.target,
-              effectiveWorkflow(session: session, autoWorkflow: autoWorkflow) == speculation.workflow,
+              effectiveWorkflow(session: session, autoWorkflow: autoWorkflow, scope: claim.scope) == speculation.workflow,
               session !== claim.sourceSession || session.userWorkflowSelectionMutationGeneration == speculation.workflowGeneration,
               (modelRouterRuntime?.usageBalancer?.revision ?? 0) == speculation.usageRevision,
               !session.runState.isActive

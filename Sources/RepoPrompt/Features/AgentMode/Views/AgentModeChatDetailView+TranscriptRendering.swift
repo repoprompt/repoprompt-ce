@@ -53,6 +53,7 @@ extension AgentModeChatDetailView {
                 scrollEngine.viewportSize = size
             }
             .onChange(of: bottomRevealScope) { _, scope in
+                scrollEngine.historyPrepend.reset()
                 if let pendingBottomReveal, pendingBottomReveal.request.scope != scope {
                     cancelBottomRevealIfNeeded()
                 }
@@ -205,7 +206,7 @@ extension AgentModeChatDetailView {
                 }
                 clearPinnedIdleTransitionManualDetach()
                 guard !wasActive, isActive else { return }
-                let expandedDynamicBlockCount = expandedDynamicToolSummaryBlockCount(assumeUnlocked: true)
+                let expandedDynamicBlockCount = expandedDynamicToolSummaryBlockCount()
                 guard expandedDynamicBlockCount > 0 else { return }
                 #if DEBUG
                     if isStressHarnessEnabled {
@@ -388,6 +389,7 @@ extension AgentModeChatDetailView {
             && oldSnapshot.visibleRows.last?.text.utf8.count != newSnapshot.visibleRows.last?.text.utf8.count
         let visiblePresentationChanged = tailLengthChanged
             || newSnapshot.hasVisiblePresentationDelta(comparedTo: oldSnapshot)
+        settlePendingHistoryPrependIfNeeded(metrics: scrollMetrics, proxy: proxy)
         guard visiblePresentationChanged else {
             return
         }
@@ -481,6 +483,8 @@ extension AgentModeChatDetailView {
         let tabID: UUID?
         let revision: Int
         let hasTranscript: Bool
+        var sessionIdentity: ObjectIdentifier?
+        var bindingGeneration: UInt64?
     }
 
     struct BottomRevealScope: Equatable {
@@ -524,7 +528,9 @@ extension AgentModeChatDetailView {
             mount: .init(
                 tabID: currentTabID,
                 revision: transcriptScrollResetRevision,
-                hasTranscript: transcriptSnapshot.panePresentation == .transcript
+                hasTranscript: transcriptSnapshot.panePresentation == .transcript,
+                sessionIdentity: transcriptUI.snapshot.paneTarget.scope?.sessionIdentity,
+                bindingGeneration: transcriptUI.snapshot.paneTarget.scope?.bindingTransitionGeneration
             ),
             target: transcriptUI.snapshot.paneTarget
         )
@@ -614,11 +620,6 @@ extension AgentModeChatDetailView {
         // Keep the ScrollView identity stable across pinned/detached transitions.
         return ModernTranscriptScrollContainer(
             holdBottom: holdBottom,
-            mountID: TranscriptScrollMountID(
-                tabID: currentTabID,
-                revision: transcriptScrollResetRevision,
-                hasTranscript: transcriptSnapshot.panePresentation == .transcript
-            ),
             didChatChange: didChatChange,
             offsetCommands: scrollEngine.contentOffsetCommandSubject,
             metricsFromGeometry: { geometry in
@@ -637,6 +638,7 @@ extension AgentModeChatDetailView {
         ) {
             messageListContent(viewportHeight: viewportHeight, proxy: proxy)
         }
+        .id(bottomRevealScope.mount)
     }
 
     /// Single entry point for scroll reports coming back from the transcript scroll
@@ -653,11 +655,11 @@ extension AgentModeChatDetailView {
     func handleScrollMetricsChanged(_ newMetrics: AgentTranscriptScrollMetrics, proxy: ScrollViewProxy) {
         let oldMetrics = applyScrollMetrics(newMetrics)
         settlePendingHistoryPrependIfNeeded(metrics: newMetrics, proxy: proxy)
-        maybeAutoLoadOlderHistoryAtTop(metrics: newMetrics)
         syncScrollOverlayButtons()
         recordRehydrateLayoutSampleIfNeeded(metrics: newMetrics)
         recordPendingBottomScrollOutcomeLayoutMutationIfNeeded(oldMetrics: oldMetrics, newMetrics: newMetrics)
         recordUserScrollProgressIfNeeded(oldMetrics: oldMetrics, newMetrics: newMetrics)
+        maybeAutoLoadOlderHistoryAtTop(metrics: newMetrics)
         recordScrollGeometryTransition(proxy: proxy, oldMetrics: oldMetrics, newMetrics: newMetrics)
         if isRehydrateRestoreActive {
             finishRehydrateRestoreIfSettled()
@@ -716,8 +718,15 @@ extension AgentModeChatDetailView {
     func scrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
         ScrollView {
             messageListContent(viewportHeight: viewportHeight, proxy: proxy)
+                .background {
+                    LegacyTranscriptScrollObserver {
+                        scrollEngine.historyPrepend.userMoved()
+                        syncScrollOverlayButtons()
+                    }
+                    .allowsHitTesting(false)
+                }
         }
-        .id(transcriptScrollResetRevision)
+        .id(bottomRevealScope.mount)
         .coordinateSpace(name: TranscriptBottomRevealFrameKey.coordinateSpace)
         .accessibilityIdentifier("agentTranscript.scrollView")
         .transaction { txn in
@@ -1139,7 +1148,7 @@ extension AgentModeChatDetailView {
             }
             .accessibilityIdentifier("agentTranscript.collapsedHistoryRange")
         case .groupedHistory:
-            let showInline = block.showsInlineAssistantRows(locked: isDynamicSummaryLockTarget(block))
+            let showInline = showsInlineAssistantRows(for: block)
             expandableTranscriptBlock(block) { isExpanded in
                 groupedHistorySummaryLabel(for: block, showingMessages: showInline || isExpanded)
             } expandedContent: {
@@ -1264,11 +1273,10 @@ extension AgentModeChatDetailView {
     ) -> some View {
         let supportsExpansion = block.supportsActivityExpansion
         let persistedExpansion = persistedTranscriptBlockExpansion(for: block)
-        let summaryLockTarget = isDynamicSummaryLockTarget(block)
-        let isExpanded = supportsExpansion && !summaryLockTarget && persistedExpansion
+        let isExpanded = supportsExpansion && persistedExpansion
         return transcriptBlockRow {
             VStack(alignment: .leading, spacing: 8) {
-                if !supportsExpansion || summaryLockTarget {
+                if !supportsExpansion {
                     summary(isExpanded)
                 } else {
                     Button {

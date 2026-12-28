@@ -277,15 +277,16 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
     }
 
     func testLinearCompactionAndConclusionTruncationPreserveExpectedTiersAndText() {
-        let items = makeMultiTurnItems(turnCount: 150, longConclusions: true)
+        let items = makeMultiTurnItems(turnCount: 250, longConclusions: true)
         let imported = AgentTranscriptIO.importLegacyItems(items, terminalState: .completed)
         let compacted = AgentTranscriptCompactor.compact(imported)
 
-        XCTAssertEqual(compacted.turns.count, 150)
+        XCTAssertEqual(compacted.turns.count, 250)
         let archivedCount = compacted.turns.count(where: { $0.retentionTier == .archived })
         let fullCount = compacted.turns.count(where: { $0.retentionTier == .full })
-        XCTAssertGreaterThan(archivedCount, 50)
-        XCTAssertGreaterThanOrEqual(fullCount, 1)
+        XCTAssertGreaterThan(archivedCount, 100)
+        XCTAssertGreaterThanOrEqual(fullCount, 24)
+        XCTAssertTrue(compacted.turns.suffix(24).allSatisfy { $0.retentionTier == .full })
 
         let projection = AgentTranscriptProjectionBuilder.build(from: compacted)
         XCTAssertLessThanOrEqual(projection.workingUnitCount, AgentTranscriptCompactor.softMaxWorkingUnitCount)

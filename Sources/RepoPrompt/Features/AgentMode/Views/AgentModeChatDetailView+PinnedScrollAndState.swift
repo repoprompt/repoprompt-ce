@@ -17,10 +17,11 @@ extension AgentTranscriptRenderBlock {
         }
     }
 
-    /// A deliberate collapse still owns its children. Only an inert header needs
-    /// a separate message surface, outside the disclosure button's hit target.
-    func showsInlineAssistantRows(locked: Bool) -> Bool {
-        kind == .groupedHistory && !rows.isEmpty && (locked || !supportsActivityExpansion)
+    /// A live answer remains readable while its tools are folded. Once expanded,
+    /// the grouped sections own these same rows and must display them only once.
+    func showsInlineAssistantRows(liveTurnID: UUID?, isExpanded: Bool) -> Bool {
+        kind == .groupedHistory && !rows.isEmpty
+            && (!supportsActivityExpansion || (turnID == liveTurnID && !isExpanded))
     }
 }
 
@@ -955,30 +956,18 @@ extension AgentModeChatDetailView {
         block.kind == .activityCluster || block.kind == .groupedHistory
     }
 
-    func isDynamicSummaryLockTarget(_ block: AgentTranscriptRenderBlock) -> Bool {
-        // Never force-lock or auto-fold active tool summary blocks while streaming;
-        // users should be able to inspect or keep them open freely.
-        _ = block
-        return false
+    func isTranscriptBlockExpanded(_ block: AgentTranscriptRenderBlock) -> Bool {
+        persistedTranscriptBlockExpansion(for: block)
     }
 
-    func isTranscriptBlockExpanded(
-        _ block: AgentTranscriptRenderBlock,
-        respectDynamicSummaryLock: Bool = true
-    ) -> Bool {
-        if respectDynamicSummaryLock,
-           isDynamicSummaryLockTarget(block)
-        {
-            return false
-        }
-        guard block.supportsActivityExpansion else { return false }
-        return persistedTranscriptBlockExpansion(for: block)
+    func showsInlineAssistantRows(for block: AgentTranscriptRenderBlock) -> Bool {
+        block.showsInlineAssistantRows(liveTurnID: dynamicSummaryLockTargetTurnID, isExpanded: isTranscriptBlockExpanded(block))
     }
 
-    func expandedDynamicToolSummaryBlockCount(assumeUnlocked: Bool = false) -> Int {
+    func expandedDynamicToolSummaryBlockCount() -> Int {
         visibleTranscriptBlocks.reduce(into: 0) { count, block in
             guard isDynamicToolSummaryBlock(block) else { return }
-            if isTranscriptBlockExpanded(block, respectDynamicSummaryLock: !assumeUnlocked) {
+            if isTranscriptBlockExpanded(block) {
                 count += 1
             }
         }
@@ -989,7 +978,7 @@ extension AgentModeChatDetailView {
         case .activityCluster:
             return isTranscriptBlockExpanded(block) ? block.rows : []
         case .groupedHistory:
-            if block.showsInlineAssistantRows(locked: isDynamicSummaryLockTarget(block)) { return block.rows }
+            if showsInlineAssistantRows(for: block) { return block.rows }
             guard isTranscriptBlockExpanded(block), let groupedHistory = block.groupedHistory else { return [] }
             return groupedHistory.sections.flatMap { section in
                 section.childBlocks.flatMap { renderedRows(for: $0) }
