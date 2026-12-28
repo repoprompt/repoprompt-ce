@@ -300,16 +300,38 @@ enum DebugStateBootstrap {
             for (id, url) in files.sorted(by: { $0.key < $1.key }) {
                 if retainedIdentities != nil { try locations.validateCustomWorkspaceDirectory(url.deletingLastPathComponent()) }
                 let encodedWorking = journals[id]?["workingDocument"] as? String
+                let externalWorkingDigest = journals[id]?["workingDocumentDigest"] as? String
+                var externalWorking: (url: URL, bytes: Data)?
+                if let externalWorkingDigest {
+                    guard let relativePath = DomainPersistenceCoordinator.externalWorkingDocumentRelativePath(
+                        workspaceID: id,
+                        digest: externalWorkingDigest
+                    ) else {
+                        throw DebugStateSnapshot.Failure.unsafeFile
+                    }
+                    let externalURL = runtime.appendingPathComponent(relativePath)
+                    let bytes = try plan.read(externalURL)
+                    guard DomainContentDigest.sha256(bytes) == externalWorkingDigest else {
+                        throw DebugStateSnapshot.Failure.unsafeFile
+                    }
+                    externalWorking = (externalURL, bytes)
+                }
                 // Stale index rows can reference an already-removed workspace;
                 // omit only that unavailable row, not its surviving history files.
                 let saved = fm.fileExists(atPath: url.path) ? try plan.read(url) : nil
-                guard saved != nil || encodedWorking != nil else {
+                guard saved != nil || encodedWorking != nil || externalWorking != nil else {
                     unavailable.append(id)
                     continue
                 }
                 // A working journal supersedes the saved document; the stamp of whichever
                 // carrier supplied the bytes identifies the parsed, decoded and rebased results.
-                let documentURL = encodedWorking == nil ? url : journalURLs[id]
+                let documentURL: URL? = if let externalWorking {
+                    externalWorking.url
+                } else if encodedWorking != nil {
+                    journalURLs[id]
+                } else {
+                    url
+                }
                 guard let uuid = UUID(uuidString: id), let documentURL, let documentStamp = plan.observed[documentURL] else {
                     throw DebugStateSnapshot.Failure.unsafeFile
                 }
@@ -317,7 +339,9 @@ enum DebugStateBootstrap {
                 func document() throws -> Data {
                     if let cached = documentBytes { return cached }
                     let data: Data
-                    if let encodedWorking {
+                    if let externalWorking {
+                        data = externalWorking.bytes
+                    } else if let encodedWorking {
                         guard let decoded = Data(base64Encoded: encodedWorking) else { throw DebugStateSnapshot.Failure.unsafeFile }
                         data = decoded
                     } else if let saved {

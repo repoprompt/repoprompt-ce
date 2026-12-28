@@ -55,6 +55,100 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertThrowsError(try ambiguous.patchingAgentTabName("Wrong", contextID: tabID, sessionID: sessionID, modified: modified))
     }
 
+    func testWorkingJournalExternalizesRawPayloadPrunesSupersededCopiesAndRecoversLegacyInline() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let fm = FileManager.default
+        let runtimeRoot = fixture.root.appendingPathComponent(
+            DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: "catalog-patch-tests"),
+            isDirectory: true
+        )
+        let workingDocsDir = runtimeRoot.appendingPathComponent("working-documents", isDirectory: true)
+        let authority = fixture.authority()
+
+        let base = try fixture.document(name: "Payload", currentPromptText: "saved-v0")
+        let id = base.workspaceID
+        let journalURL = runtimeRoot.appendingPathComponent("working-journals/\(id.uuidString).json")
+        let created = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(base)))
+        XCTAssertEqual(created.disposition, .applied)
+
+        // 1. Dirty write #1 stores raw UTF-8 bytes in working-documents/<id>-<digest>.json
+        //    and leaves the journal JSON free of inline Base64 workingDocument bytes.
+        let edit1 = try fixture.document(workspaceID: id, name: "Payload", currentPromptText: "dirty-v1")
+        let applied1 = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .replaceWorkingDocument(edit1)))
+        XCTAssertEqual(applied1.disposition, .applied)
+        let journal1 = try JSONDecoder().decode(DomainWorkingJournal.self, from: Data(contentsOf: journalURL))
+        XCTAssertNil(journal1.workingDocument, "New dirty journals must not inline Base64 workingDocument bytes")
+        XCTAssertEqual(journal1.workingDocumentDigest, edit1.contentDigest)
+        let ext1URL = workingDocsDir.appendingPathComponent("\(id.uuidString)-\(edit1.contentDigest).json")
+        XCTAssertEqual(try Data(contentsOf: ext1URL), edit1.documentBytes)
+
+        // Fresh restart recovers dirty-v1 from the external payload file.
+        let restarted1 = fixture.authority()
+        await restarted1.bootstrap()
+        let recovered1 = await restarted1.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(recovered1?.document.documentBytes, edit1.documentBytes)
+
+        // 2. Dirty write #2 writes <id>-<digest2>.json and prunes superseded <id>-<digest1>.json.
+        let edit2 = try fixture.document(workspaceID: id, name: "Payload", currentPromptText: "dirty-v2")
+        let applied2 = await restarted1.execute(.init(operationID: UUID(), origin: .standalone, command: .replaceWorkingDocument(edit2)))
+        XCTAssertEqual(applied2.disposition, .applied)
+        let ext2URL = workingDocsDir.appendingPathComponent("\(id.uuidString)-\(edit2.contentDigest).json")
+        XCTAssertEqual(try Data(contentsOf: ext2URL), edit2.documentBytes)
+        XCTAssertFalse(fm.fileExists(atPath: ext1URL.path), "Superseded external working payload must be pruned")
+
+        // 3. Save clears workingDocumentDigest and prunes all external working payloads for this workspace.
+        let saved = await restarted1.execute(.init(operationID: UUID(), origin: .standalone, command: .saveWorkspaceDocument(workspaceID: id)))
+        XCTAssertEqual(saved.disposition, .applied)
+        let cleanJournal = try JSONDecoder().decode(DomainWorkingJournal.self, from: Data(contentsOf: journalURL))
+        XCTAssertNil(cleanJournal.workingDocument)
+        XCTAssertNil(cleanJournal.workingDocumentDigest)
+        XCTAssertFalse(fm.fileExists(atPath: ext2URL.path), "Clean save must prune external working payload")
+
+        // 4. Tampered external payload fails closed on restart (never silently drops dirty edits).
+        let edit3 = try fixture.document(workspaceID: id, name: "Payload", currentPromptText: "dirty-v3")
+        let applied3 = await restarted1.execute(.init(operationID: UUID(), origin: .standalone, command: .replaceWorkingDocument(edit3)))
+        XCTAssertEqual(applied3.disposition, .applied)
+        let ext3URL = workingDocsDir.appendingPathComponent("\(id.uuidString)-\(edit3.contentDigest).json")
+        try Data("{\"corrupted\":true}".utf8).write(to: ext3URL, options: .atomic)
+        let tamperedRestart = fixture.authority()
+        await tamperedRestart.bootstrap()
+        let tamperedSnap = await tamperedRestart.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(tamperedSnap?.health, .degradedReadOnly(reason: "working_document_decode_failed"))
+
+        // 5. Legacy inline Base64 workingDocument journals still load cleanly and migrate on next write.
+        try fm.removeItem(at: ext3URL)
+        let legacyDoc = try fixture.document(workspaceID: id, name: "Payload", currentPromptText: "legacy-inline")
+        let legacyJournal = DomainWorkingJournal(
+            workspaceID: id,
+            fileURL: base.fileURL,
+            revisions: try XCTUnwrap(applied3.after),
+            savedDigest: edit2.contentDigest,
+            workingDocument: legacyDoc.documentBytes,
+            workingDocumentDigest: nil,
+            contextRevisions: [:],
+            contextDigests: legacyDoc.contextDigests(),
+            contextTombstones: [:],
+            operations: [],
+            updatedAt: Date()
+        )
+        try JSONEncoder().encode(legacyJournal).write(to: journalURL, options: .atomic)
+        let legacyRestart = fixture.authority()
+        await legacyRestart.bootstrap()
+        let legacyRecovered = await legacyRestart.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(legacyRecovered?.health, .writable)
+        XCTAssertEqual(legacyRecovered?.document.documentBytes, legacyDoc.documentBytes)
+
+        let migratedDoc = try fixture.document(workspaceID: id, name: "Payload", currentPromptText: "migrated-external")
+        let migrated = await legacyRestart.execute(.init(operationID: UUID(), origin: .standalone, command: .replaceWorkingDocument(migratedDoc)))
+        XCTAssertEqual(migrated.disposition, .applied)
+        let migratedJournal = try JSONDecoder().decode(DomainWorkingJournal.self, from: Data(contentsOf: journalURL))
+        XCTAssertNil(migratedJournal.workingDocument)
+        XCTAssertEqual(migratedJournal.workingDocumentDigest, migratedDoc.contentDigest)
+        let migratedExtURL = workingDocsDir.appendingPathComponent("\(id.uuidString)-\(migratedDoc.contentDigest).json")
+        XCTAssertEqual(try Data(contentsOf: migratedExtURL), migratedDoc.documentBytes)
+    }
+
     func testLazyContextsRetainUnknownFieldsAndUseTheirOwnCanonicalDigests() throws {
         let workspaceID = UUID()
         let tabIDs = [UUID(), UUID()]

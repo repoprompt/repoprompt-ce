@@ -234,6 +234,7 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
         unequal["workingRevision"] = try XCTUnwrap(revisions["savedRevision"] as? Int) + 1
         let changes: [(String, Any)] = [
             ("workingDocument", document.documentBytes.base64EncodedString()),
+            ("workingDocumentDigest", document.contentDigest),
             ("pendingSave", ["operationID": UUID().uuidString, "documentDigest": document.contentDigest]),
             ("revisions", dirty),
             ("revisions", unequal),
