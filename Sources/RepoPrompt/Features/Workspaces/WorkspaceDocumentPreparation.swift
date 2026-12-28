@@ -200,6 +200,32 @@ actor WorkspaceDocumentPreparation {
         return workspace
     }
 
+    /// Patches just the target compose tab (or appends a single foreground draft tab) off the main
+    /// actor without queuing behind unrelated catalog decodes or round-tripping the full `WorkspaceModel`.
+    nonisolated func bindingAgentTab(
+        in document: DomainWorkspaceDocument,
+        tabID: UUID,
+        sessionID: UUID,
+        modified: Date = Date(),
+        insertingDraftJSON: Data? = nil
+    ) async throws -> DomainWorkspaceDocument {
+        try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let patched = try document.patchingAgentTabCreation(
+                contextID: tabID,
+                sessionID: sessionID,
+                modified: modified,
+                insertingDraftJSON: insertingDraftJSON
+            )
+            WorkspaceUnreadableDocumentBackup.propagateLosslessVerdict(
+                fromDigest: document.contentDigest,
+                toDigest: patched.contentDigest
+            )
+            try Task.checkCancellation()
+            return patched
+        }.value
+    }
+
     /// The session may have been named while the provider was preparing a reply.
     /// Check the exact document that will be patched, on the same actor as first send.
     func namingDefaultAgentTab(

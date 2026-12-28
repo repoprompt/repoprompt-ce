@@ -292,6 +292,88 @@ package enum DomainBlockingIO {
     }
 }
 
+/// Coordinates in-process disk persistence per workspace so a background save and a
+/// foreground working-document commit on the same authority wait cooperatively instead
+/// of colliding on the cross-process `flock` timeout while holding a thread.
+private actor WorkspacePersistenceGate {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private struct Slot {
+        var isLocked = false
+        var waiters: [Waiter] = []
+    }
+
+    private var slots: [UUID: Slot] = [:]
+
+    func withLock<T: Sendable>(
+        workspaceID: UUID,
+        _ body: @Sendable () async throws -> T
+    ) async throws -> T {
+        let acquired = await acquire(workspaceID: workspaceID)
+        guard acquired else {
+            throw DomainPersistenceError.cancelled
+        }
+        defer { release(workspaceID: workspaceID) }
+        if Task.isCancelled {
+            throw DomainPersistenceError.cancelled
+        }
+        return try await body()
+    }
+
+    private func acquire(workspaceID: UUID) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        var slot = slots[workspaceID] ?? Slot()
+        if !slot.isLocked {
+            slot.isLocked = true
+            slots[workspaceID] = slot
+            return true
+        }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                var current = slots[workspaceID] ?? Slot()
+                if !current.isLocked {
+                    current.isLocked = true
+                    slots[workspaceID] = current
+                    continuation.resume(returning: true)
+                    return
+                }
+                current.waiters.append(Waiter(id: waiterID, continuation: continuation))
+                slots[workspaceID] = current
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(workspaceID: workspaceID, waiterID: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(workspaceID: UUID, waiterID: UUID) {
+        guard var slot = slots[workspaceID],
+              let index = slot.waiters.firstIndex(where: { $0.id == waiterID })
+        else { return }
+        let waiter = slot.waiters.remove(at: index)
+        slots[workspaceID] = slot
+        waiter.continuation.resume(returning: false)
+    }
+
+    private func release(workspaceID: UUID) {
+        guard var slot = slots[workspaceID] else { return }
+        if !slot.waiters.isEmpty {
+            let next = slot.waiters.removeFirst()
+            slots[workspaceID] = slot
+            next.continuation.resume(returning: true)
+            return
+        }
+        slots.removeValue(forKey: workspaceID)
+    }
+}
+
 package struct DomainPersistenceCoordinator {
     private struct RuntimeWorkspaceCatalog: Codable {
         static let schemaVersion = 1
@@ -409,6 +491,7 @@ package struct DomainPersistenceCoordinator {
     private let identity: DomainRuntimeIdentity
     private let runtimeRoot: URL
     private let cancellation: DomainBlockingCancellation?
+    private let workspaceGates: WorkspacePersistenceGate
 
     package init(
         configuration: DomainRuntimeConfiguration,
@@ -420,18 +503,21 @@ package struct DomainPersistenceCoordinator {
             Self.runtimeDirectoryName(profileIdentifier: configuration.profileIdentifier), isDirectory: true
         )
         cancellation = nil
+        workspaceGates = WorkspacePersistenceGate()
     }
 
     private init(
         configuration: DomainRuntimeConfiguration,
         identity: DomainRuntimeIdentity,
         runtimeRoot: URL,
-        cancellation: DomainBlockingCancellation
+        cancellation: DomainBlockingCancellation,
+        workspaceGates: WorkspacePersistenceGate
     ) {
         self.configuration = configuration
         self.identity = identity
         self.runtimeRoot = runtimeRoot
         self.cancellation = cancellation
+        self.workspaceGates = workspaceGates
     }
 
     private var fileManager: FileManager {
@@ -497,12 +583,24 @@ package struct DomainPersistenceCoordinator {
         return encoder
     }
 
+    /// Internal crash-recovery sidecars are never hashed as raw bytes; skipping `.sortedKeys`
+    /// avoids sorting thousands of context UUID keys on every working/saved journal write.
+    private var journalEncoder: JSONEncoder {
+        JSONEncoder()
+    }
+
     private var decoder: JSONDecoder {
         JSONDecoder()
     }
 
     private func blockingWorker(_ cancellation: DomainBlockingCancellation) -> Self {
-        Self(configuration: configuration, identity: identity, runtimeRoot: runtimeRoot, cancellation: cancellation)
+        Self(
+            configuration: configuration,
+            identity: identity,
+            runtimeRoot: runtimeRoot,
+            cancellation: cancellation,
+            workspaceGates: workspaceGates
+        )
     }
 
     private func withLock<T>(at url: URL, _ body: () throws -> T) throws -> T {
@@ -820,15 +918,17 @@ package struct DomainPersistenceCoordinator {
         operation: DomainRecordedOperation,
         now: Date
     ) async throws -> DomainPersistenceSavedCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistCreatedBlocking(
-                document: document,
-                expectedCatalogRevision: expectedCatalogRevision,
-                operationID: operationID,
-                contextRevisions: contextRevisions,
-                operation: operation,
-                now: now
-            )
+        try await workspaceGates.withLock(workspaceID: document.workspaceID) {
+            try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
+                try blockingWorker(cancellation).persistCreatedBlocking(
+                    document: document,
+                    expectedCatalogRevision: expectedCatalogRevision,
+                    operationID: operationID,
+                    contextRevisions: contextRevisions,
+                    operation: operation,
+                    now: now
+                )
+            }
         }
     }
 
@@ -836,9 +936,11 @@ package struct DomainPersistenceCoordinator {
         document: DomainWorkspaceDocument,
         now: Date
     ) async throws -> UInt64 {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).withExistingWorkspaceLocks(document: document, now: now) { revision in
-                revision
+        try await workspaceGates.withLock(workspaceID: document.workspaceID) {
+            try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
+                try blockingWorker(cancellation).withExistingWorkspaceLocks(document: document, now: now) { revision in
+                    revision
+                }
             }
         }
     }
@@ -849,13 +951,15 @@ package struct DomainPersistenceCoordinator {
         operation: DomainRecordedOperation,
         now: Date
     ) async throws -> DomainPersistenceWorkingCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistUnchangedBlocking(
-                document: document,
-                expectedRevision: expectedRevision,
-                operation: operation,
-                now: now
-            )
+        try await workspaceGates.withLock(workspaceID: document.workspaceID) {
+            try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
+                try blockingWorker(cancellation).persistUnchangedBlocking(
+                    document: document,
+                    expectedRevision: expectedRevision,
+                    operation: operation,
+                    now: now
+                )
+            }
         }
     }
 
@@ -895,18 +999,20 @@ package struct DomainPersistenceCoordinator {
         requiresMatchingSavedDigest: Bool = true,
         now: Date
     ) async throws -> DomainPersistenceWorkingCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistWorkingBlocking(
-                document: document,
-                expectedRevision: expectedRevision,
-                newRevision: newRevision,
-                contextRevisions: contextRevisions,
-                contextTombstones: contextTombstones,
-                operation: operation,
-                requiresMatchingConsolidationLifecycle: requiresMatchingConsolidationLifecycle,
-                requiresMatchingSavedDigest: requiresMatchingSavedDigest,
-                now: now
-            )
+        try await workspaceGates.withLock(workspaceID: document.workspaceID) {
+            try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
+                try blockingWorker(cancellation).persistWorkingBlocking(
+                    document: document,
+                    expectedRevision: expectedRevision,
+                    newRevision: newRevision,
+                    contextRevisions: contextRevisions,
+                    contextTombstones: contextTombstones,
+                    operation: operation,
+                    requiresMatchingConsolidationLifecycle: requiresMatchingConsolidationLifecycle,
+                    requiresMatchingSavedDigest: requiresMatchingSavedDigest,
+                    now: now
+                )
+            }
         }
     }
 
@@ -919,16 +1025,18 @@ package struct DomainPersistenceCoordinator {
         contextTombstones: [UUID: UInt64],
         now: Date
     ) async throws -> DomainPersistenceSavedCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistSavedBlocking(
-                document: document,
-                expectedWorkingRevision: expectedWorkingRevision,
-                metadataBaseDigest: metadataBaseDigest,
-                operation: operation,
-                contextRevisions: contextRevisions,
-                contextTombstones: contextTombstones,
-                now: now
-            )
+        try await workspaceGates.withLock(workspaceID: document.workspaceID) {
+            try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
+                try blockingWorker(cancellation).persistSavedBlocking(
+                    document: document,
+                    expectedWorkingRevision: expectedWorkingRevision,
+                    metadataBaseDigest: metadataBaseDigest,
+                    operation: operation,
+                    contextRevisions: contextRevisions,
+                    contextTombstones: contextTombstones,
+                    now: now
+                )
+            }
         }
     }
 
@@ -941,16 +1049,18 @@ package struct DomainPersistenceCoordinator {
         operations: [DomainRecordedOperation],
         now: Date
     ) async throws -> DomainPersistenceSavedCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistExternalReloadBlocking(
-                document: document,
-                expectedRevision: expectedRevision,
-                newRevision: newRevision,
-                contextRevisions: contextRevisions,
-                contextTombstones: contextTombstones,
-                operations: operations,
-                now: now
-            )
+        try await workspaceGates.withLock(workspaceID: document.workspaceID) {
+            try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
+                try blockingWorker(cancellation).persistExternalReloadBlocking(
+                    document: document,
+                    expectedRevision: expectedRevision,
+                    newRevision: newRevision,
+                    contextRevisions: contextRevisions,
+                    contextTombstones: contextTombstones,
+                    operations: operations,
+                    now: now
+                )
+            }
         }
     }
 
@@ -964,17 +1074,19 @@ package struct DomainPersistenceCoordinator {
         operations: [DomainRecordedOperation],
         now: Date
     ) async throws -> DomainPersistenceWorkingCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistConflictRebaseBlocking(
-                document: document,
-                externalSavedDigest: externalSavedDigest,
-                expectedRevisions: expectedRevisions,
-                newRevisions: newRevisions,
-                contextRevisions: contextRevisions,
-                contextTombstones: contextTombstones,
-                operations: operations,
-                now: now
-            )
+        try await workspaceGates.withLock(workspaceID: document.workspaceID) {
+            try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
+                try blockingWorker(cancellation).persistConflictRebaseBlocking(
+                    document: document,
+                    externalSavedDigest: externalSavedDigest,
+                    expectedRevisions: expectedRevisions,
+                    newRevisions: newRevisions,
+                    contextRevisions: contextRevisions,
+                    contextTombstones: contextTombstones,
+                    operations: operations,
+                    now: now
+                )
+            }
         }
     }
 
@@ -985,14 +1097,16 @@ package struct DomainPersistenceCoordinator {
         operation: DomainRecordedOperation,
         now: Date
     ) async throws -> DomainPersistenceDeleteCommit {
-        try await DomainBlockingIO.run { cancellation in
-            try blockingWorker(cancellation).persistDeletedBlocking(
-                document: document,
-                expectedWorkspaceRevision: expectedWorkspaceRevision,
-                expectedCatalogRevision: expectedCatalogRevision,
-                operation: operation,
-                now: now
-            )
+        try await workspaceGates.withLock(workspaceID: document.workspaceID) {
+            try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
+                try blockingWorker(cancellation).persistDeletedBlocking(
+                    document: document,
+                    expectedWorkspaceRevision: expectedWorkspaceRevision,
+                    expectedCatalogRevision: expectedCatalogRevision,
+                    operation: operation,
+                    now: now
+                )
+            }
         }
     }
 
@@ -1691,6 +1805,14 @@ package struct DomainPersistenceCoordinator {
         let fileMeta = fileMetadata(at: document.fileURL)
         guard fileMeta.exists else { return }
         var entries = loadCatalogCacheEntriesBestEffort()
+        if let existing = entries[document.workspaceID] {
+            if existing.revisions.workingRevision > revisions.workingRevision
+                || (existing.revisions.workingRevision == revisions.workingRevision
+                    && existing.revisions.savedRevision > revisions.savedRevision)
+            {
+                return
+            }
+        }
         entries[document.workspaceID] = makeCatalogCacheEntry(
             document: document,
             revisions: revisions,
@@ -1702,6 +1824,24 @@ package struct DomainPersistenceCoordinator {
             catalogRevision: catalogRevision,
             now: now
         )
+    }
+
+    /// Updates the best-effort catalog cache outside the per-workspace lock so catalog-cache I/O
+    /// never extends per-workspace lock hold time or violates the `catalog -> workspace` lock order.
+    private func upsertCatalogCacheEntryUnderCatalogLockBestEffort(
+        document: DomainWorkspaceDocument,
+        revisions: DomainRevisionState,
+        catalogRevision: UInt64,
+        now: Date
+    ) {
+        try? withLock(at: lockDirectory.appendingPathComponent("workspace-catalog.lock")) {
+            upsertCatalogCacheEntryBestEffort(
+                document: document,
+                revisions: revisions,
+                catalogRevision: catalogRevision,
+                now: now
+            )
+        }
     }
 
     private func removeCatalogCacheEntryBestEffort(
@@ -1880,6 +2020,7 @@ package struct DomainPersistenceCoordinator {
         now: Date
     ) throws -> DomainPersistenceSavedCommit {
         try ensureLazyMigration(now: now)
+        let contextDigests = document.contextDigests()
         return try withLock(at: lockDirectory.appendingPathComponent("workspace-catalog.lock")) {
             let currentCatalog = try loadCurrentCatalog(now: now)
             if let expectedCatalogRevision,
@@ -1923,7 +2064,7 @@ package struct DomainPersistenceCoordinator {
                     savedDigest: DomainContentDigest.sha256(Data()),
                     workingDocument: document.documentBytes,
                     contextRevisions: contextRevisions,
-                    contextDigests: document.contextDigests(),
+                    contextDigests: contextDigests,
                     contextTombstones: [:],
                     operations: [operation],
                     pendingSave: DomainPendingSave(
@@ -1933,7 +2074,7 @@ package struct DomainPersistenceCoordinator {
                     updatedAt: now
                 )
                 try atomicWrite(
-                    encoder.encode(pending),
+                    journalEncoder.encode(pending),
                     to: journalURL(document.workspaceID)
                 )
                 try atomicWrite(document.documentBytes, to: document.fileURL)
@@ -1950,13 +2091,13 @@ package struct DomainPersistenceCoordinator {
                             dirtyRevision: nil
                         )
                     },
-                    contextDigests: document.contextDigests(),
+                    contextDigests: contextDigests,
                     contextTombstones: [:],
                     operations: [operation],
                     updatedAt: now
                 )
                 try atomicWrite(
-                    encoder.encode(committed),
+                    journalEncoder.encode(committed),
                     to: journalURL(document.workspaceID)
                 )
                 try atomicWrite(
@@ -2027,7 +2168,7 @@ package struct DomainPersistenceCoordinator {
         now: Date
     ) throws -> DomainPersistenceWorkingCommit {
         try ensureLazyMigration(now: now)
-        return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+        let commit: DomainPersistenceWorkingCommit = try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
             let durable = try readCurrentJournalOrSeed(document: document)
             try durable.requireNewOperation(operation)
             guard durable.revisions.workingRevision == expectedRevision else {
@@ -2050,15 +2191,16 @@ package struct DomainPersistenceCoordinator {
                 pendingSave: durable.pendingSave?.operationID == operation.operationID ? nil : durable.pendingSave,
                 updatedAt: now
             )
-            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
-            upsertCatalogCacheEntryBestEffort(
-                document: document,
-                revisions: journal.revisions,
-                catalogRevision: catalogRevision,
-                now: now
-            )
+            try atomicWrite(journalEncoder.encode(journal), to: journalURL(document.workspaceID))
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
+        upsertCatalogCacheEntryUnderCatalogLockBestEffort(
+            document: document,
+            revisions: commit.journal.revisions,
+            catalogRevision: commit.catalogRevision,
+            now: now
+        )
+        return commit
     }
 
     private func persistWorkingBlocking(
@@ -2073,7 +2215,8 @@ package struct DomainPersistenceCoordinator {
         now: Date
     ) throws -> DomainPersistenceWorkingCommit {
         try ensureLazyMigration(now: now)
-        return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+        let contextDigests = document.contextDigests()
+        let commit: DomainPersistenceWorkingCommit = try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
             #if DEBUG
                 try DomainPersistenceRecoveryFaultsForTesting.check(.working)
             #endif
@@ -2133,20 +2276,21 @@ package struct DomainPersistenceCoordinator {
                 savedDigest: durable.savedDigest,
                 workingDocument: workingDocument,
                 contextRevisions: effectiveContexts,
-                contextDigests: document.contextDigests(),
+                contextDigests: contextDigests,
                 contextTombstones: contextTombstones,
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
             )
-            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
-            upsertCatalogCacheEntryBestEffort(
-                document: document,
-                revisions: journal.revisions,
-                catalogRevision: catalogRevision,
-                now: now
-            )
+            try atomicWrite(journalEncoder.encode(journal), to: journalURL(document.workspaceID))
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
+        upsertCatalogCacheEntryUnderCatalogLockBestEffort(
+            document: document,
+            revisions: commit.journal.revisions,
+            catalogRevision: commit.catalogRevision,
+            now: now
+        )
+        return commit
     }
 
     private func requireConsolidationLifecycleMatch(
@@ -2189,7 +2333,11 @@ package struct DomainPersistenceCoordinator {
         now: Date
     ) throws -> DomainPersistenceSavedCommit {
         try ensureLazyMigration(now: now)
-        return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+        let contextDigests = document.contextDigests()
+        let commit: DomainPersistenceSavedCommit = try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+            #if DEBUG
+                DomainPersistenceLockHooksForTesting.notifyInsideSavedWorkspaceLock(document.workspaceID)
+            #endif
             let durable = try readCurrentJournalOrSeed(document: document)
             try durable.requireNewOperation(operation)
             guard durable.revisions.workingRevision == expectedWorkingRevision else {
@@ -2268,7 +2416,7 @@ package struct DomainPersistenceCoordinator {
                 savedDigest: durable.savedDigest,
                 workingDocument: document.documentBytes,
                 contextRevisions: contextRevisions,
-                contextDigests: document.contextDigests(),
+                contextDigests: contextDigests,
                 contextTombstones: contextTombstones,
                 operations: operations,
                 pendingSave: DomainPendingSave(
@@ -2278,7 +2426,7 @@ package struct DomainPersistenceCoordinator {
                 updatedAt: now
             )
             try atomicWrite(
-                encoder.encode(pendingJournal),
+                journalEncoder.encode(pendingJournal),
                 to: journalURL(document.workspaceID)
             )
             try atomicWrite(document.documentBytes, to: document.fileURL)
@@ -2302,7 +2450,7 @@ package struct DomainPersistenceCoordinator {
                         dirtyRevision: nil
                     )
                 },
-                contextDigests: document.contextDigests(),
+                contextDigests: contextDigests,
                 contextTombstones: contextTombstones,
                 operations: operations,
                 updatedAt: now
@@ -2311,20 +2459,21 @@ package struct DomainPersistenceCoordinator {
             // the pending journal plus document digest, so a post-document sidecar failure must
             // not report a false failed commit to a retrying caller.
             do {
-                try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+                try atomicWrite(journalEncoder.encode(journal), to: journalURL(document.workspaceID))
                 try atomicWrite(encoder.encode(revision), to: revisionURL(document.workspaceID))
             } catch {
                 // Leave the durable pending journal in place. resolvedPendingSave(_:) presents
                 // and persists the same clean revision on the next load/mutation.
             }
-            upsertCatalogCacheEntryBestEffort(
-                document: document,
-                revisions: journal.revisions,
-                catalogRevision: catalogRevision,
-                now: now
-            )
             return DomainPersistenceSavedCommit(journal: journal, catalogRevision: catalogRevision)
         }
+        upsertCatalogCacheEntryUnderCatalogLockBestEffort(
+            document: document,
+            revisions: commit.journal.revisions,
+            catalogRevision: commit.catalogRevision,
+            now: now
+        )
+        return commit
     }
 
     private func persistExternalReloadBlocking(
@@ -2337,7 +2486,8 @@ package struct DomainPersistenceCoordinator {
         now: Date
     ) throws -> DomainPersistenceSavedCommit {
         try ensureLazyMigration(now: now)
-        return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+        let contextDigests = document.contextDigests()
+        let commit: DomainPersistenceSavedCommit = try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
             #if DEBUG
                 try DomainPersistenceRecoveryFaultsForTesting.check(.externalReload)
             #endif
@@ -2382,24 +2532,25 @@ package struct DomainPersistenceCoordinator {
                         dirtyRevision: nil
                     )
                 },
-                contextDigests: document.contextDigests(),
+                contextDigests: contextDigests,
                 contextTombstones: contextTombstones,
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
             )
-            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            try atomicWrite(journalEncoder.encode(journal), to: journalURL(document.workspaceID))
             try atomicWrite(
                 encoder.encode(revisionRecord),
                 to: revisionURL(document.workspaceID)
             )
-            upsertCatalogCacheEntryBestEffort(
-                document: document,
-                revisions: journal.revisions,
-                catalogRevision: catalogRevision,
-                now: now
-            )
             return DomainPersistenceSavedCommit(journal: journal, catalogRevision: catalogRevision)
         }
+        upsertCatalogCacheEntryUnderCatalogLockBestEffort(
+            document: document,
+            revisions: commit.journal.revisions,
+            catalogRevision: commit.catalogRevision,
+            now: now
+        )
+        return commit
     }
 
     private func persistConflictRebaseBlocking(
@@ -2413,7 +2564,8 @@ package struct DomainPersistenceCoordinator {
         now: Date
     ) throws -> DomainPersistenceWorkingCommit {
         try ensureLazyMigration(now: now)
-        return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+        let contextDigests = document.contextDigests()
+        let commit: DomainPersistenceWorkingCommit = try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
             #if DEBUG
                 try DomainPersistenceRecoveryFaultsForTesting.check(.conflictRebase)
             #endif
@@ -2453,20 +2605,21 @@ package struct DomainPersistenceCoordinator {
                 savedDigest: externalSavedDigest,
                 workingDocument: workingDocument,
                 contextRevisions: contextRevisions,
-                contextDigests: document.contextDigests(),
+                contextDigests: contextDigests,
                 contextTombstones: contextTombstones,
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
             )
-            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
-            upsertCatalogCacheEntryBestEffort(
-                document: document,
-                revisions: journal.revisions,
-                catalogRevision: catalogRevision,
-                now: now
-            )
+            try atomicWrite(journalEncoder.encode(journal), to: journalURL(document.workspaceID))
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
+        upsertCatalogCacheEntryUnderCatalogLockBestEffort(
+            document: document,
+            revisions: commit.journal.revisions,
+            catalogRevision: commit.catalogRevision,
+            now: now
+        )
+        return commit
     }
 
     private func persistDeletedBlocking(
@@ -2836,7 +2989,19 @@ package struct DomainPersistenceCoordinator {
         now: Date,
         _ body: (UInt64) throws -> T
     ) throws -> T {
-        try withLock(at: lockDirectory.appendingPathComponent("workspace-catalog.lock")) {
+        let catalogLockURL = lockDirectory.appendingPathComponent("workspace-catalog.lock")
+        try validateMetadata(catalogLockURL)
+        let workspaceLockURL = lockURL(document.workspaceID)
+        try validateMetadata(workspaceLockURL)
+
+        let catalogLock = try DomainPersistenceLock.acquireLock(
+            at: catalogLockURL,
+            cancellation: cancellation
+        )
+        let workspaceLock: DomainPersistenceLock.AcquiredLock
+        let catalogRevision: UInt64
+        do {
+            defer { catalogLock.unlock() }
             let catalog = try loadCurrentCatalog(now: now)
             let isDeleted = (catalog.deletions ?? []).contains {
                 $0.workspaceID == document.workspaceID
@@ -2847,7 +3012,13 @@ package struct DomainPersistenceCoordinator {
                     actual: catalog.revision &+ 1
                 )
             }
-            return try withLock(at: lockURL(document.workspaceID)) {
+            // Acquire the per-workspace lock before releasing the catalog lock so no concurrent
+            // delete or move can race between catalog validation and workspace mutation.
+            workspaceLock = try DomainPersistenceLock.acquireLock(
+                at: workspaceLockURL,
+                cancellation: cancellation
+            )
+            do {
                 if let entry = catalog.entries.first(where: {
                     $0.workspaceID == document.workspaceID
                 }) {
@@ -2857,40 +3028,47 @@ package struct DomainPersistenceCoordinator {
                             actual: catalog.revision &+ 1
                         )
                     }
-                    return try body(catalog.revision)
-                }
-
-                // A process may die after the create intent/document commit but before catalog
-                // publication. Only that runtime-owned create marker may complete identity here;
-                // an ordinary stale writer can never recreate a deleted/missing catalog entry.
-                let recovered = try readCurrentJournalOrSeed(document: document)
-                guard recovered.fileURL.standardizedFileURL == document.fileURL.standardizedFileURL,
-                      recovered.operations.contains(where: { $0.before == nil })
-                else {
-                    throw DomainPersistenceError.stateConflict(
-                        expected: catalog.revision,
-                        actual: catalog.revision &+ 1
+                    catalogRevision = catalog.revision
+                } else {
+                    // A process may die after the create intent/document commit but before catalog
+                    // publication. Only that runtime-owned create marker may complete identity here;
+                    // an ordinary stale writer can never recreate a deleted/missing catalog entry.
+                    let recovered = try readCurrentJournalOrSeed(document: document)
+                    guard recovered.fileURL.standardizedFileURL == document.fileURL.standardizedFileURL,
+                          recovered.operations.contains(where: { $0.before == nil })
+                    else {
+                        throw DomainPersistenceError.stateConflict(
+                            expected: catalog.revision,
+                            actual: catalog.revision &+ 1
+                        )
+                    }
+                    var entries = catalog.entries
+                    entries.append(.init(
+                        workspaceID: document.workspaceID,
+                        fileURL: document.fileURL
+                    ))
+                    let repairedCatalog = RuntimeWorkspaceCatalog(
+                        version: RuntimeWorkspaceCatalog.schemaVersion,
+                        revision: catalog.revision &+ 1,
+                        entries: entries.sorted { $0.workspaceID.uuidString < $1.workspaceID.uuidString },
+                        deletions: catalog.deletions ?? [],
+                        updatedAt: now
                     )
+                    try atomicWrite(
+                        encoder.encode(repairedCatalog),
+                        to: catalogURL
+                    )
+                    catalogRevision = repairedCatalog.revision
                 }
-                var entries = catalog.entries
-                entries.append(.init(
-                    workspaceID: document.workspaceID,
-                    fileURL: document.fileURL
-                ))
-                let repairedCatalog = RuntimeWorkspaceCatalog(
-                    version: RuntimeWorkspaceCatalog.schemaVersion,
-                    revision: catalog.revision &+ 1,
-                    entries: entries.sorted { $0.workspaceID.uuidString < $1.workspaceID.uuidString },
-                    deletions: catalog.deletions ?? [],
-                    updatedAt: now
-                )
-                try atomicWrite(
-                    encoder.encode(repairedCatalog),
-                    to: catalogURL
-                )
-                return try body(repairedCatalog.revision)
+            } catch {
+                workspaceLock.unlock()
+                throw error
             }
         }
+        // The catalog lock is now released while the per-workspace lock remains held for disk I/O,
+        // so slow saves on one large workspace never block unrelated workspaces.
+        defer { workspaceLock.unlock() }
+        return try body(catalogRevision)
     }
 
     private func loadCurrentCatalog(now: Date) throws -> RuntimeWorkspaceCatalog {
@@ -3001,14 +3179,33 @@ package struct DomainPersistenceCoordinator {
 }
 
 package enum DomainPersistenceLock {
-    private static let waitTimeoutNanoseconds: UInt64 = 2_000_000_000
-    private static let retryDelayMicroseconds: useconds_t = 10000
+    private static let waitTimeoutNanoseconds: UInt64 = 5_000_000_000
+    private static let initialRetryDelayMicroseconds: useconds_t = 2_000
+    private static let maximumRetryDelayMicroseconds: useconds_t = 10_000
 
-    static func withLock<T>(
+    final class AcquiredLock {
+        private var descriptor: Int32
+
+        fileprivate init(descriptor: Int32) {
+            self.descriptor = descriptor
+        }
+
+        func unlock() {
+            guard descriptor >= 0 else { return }
+            _ = flock(descriptor, LOCK_UN)
+            close(descriptor)
+            descriptor = -1
+        }
+
+        deinit {
+            unlock()
+        }
+    }
+
+    static func acquireLock(
         at url: URL,
-        cancellation: DomainBlockingCancellation?,
-        _ body: () throws -> T
-    ) throws -> T {
+        cancellation: DomainBlockingCancellation?
+    ) throws -> AcquiredLock {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -3017,20 +3214,44 @@ package enum DomainPersistenceLock {
         guard descriptor >= 0 else {
             throw DomainPersistenceError.writeFailed("lock_open_failed_\(errno)")
         }
-        defer { close(descriptor) }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ waitTimeoutNanoseconds
+        var retryDelay = initialRetryDelayMicroseconds
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
-            guard errno == EWOULDBLOCK || errno == EAGAIN else {
-                throw DomainPersistenceError.writeFailed("lock_acquire_failed_\(errno)")
+            let code = errno
+            guard code == EWOULDBLOCK || code == EAGAIN else {
+                close(descriptor)
+                throw DomainPersistenceError.writeFailed("lock_acquire_failed_\(code)")
             }
-            try cancellation?.check()
+            do {
+                try cancellation?.check()
+            } catch {
+                close(descriptor)
+                throw error
+            }
             guard DispatchTime.now().uptimeNanoseconds < deadline else {
+                close(descriptor)
                 throw DomainPersistenceError.lockTimedOut
             }
-            usleep(retryDelayMicroseconds)
+            usleep(retryDelay)
+            retryDelay = min(maximumRetryDelayMicroseconds, retryDelay &* 2)
         }
-        defer { flock(descriptor, LOCK_UN) }
-        try cancellation?.check()
+        do {
+            try cancellation?.check()
+        } catch {
+            _ = flock(descriptor, LOCK_UN)
+            close(descriptor)
+            throw error
+        }
+        return AcquiredLock(descriptor: descriptor)
+    }
+
+    static func withLock<T>(
+        at url: URL,
+        cancellation: DomainBlockingCancellation?,
+        _ body: () throws -> T
+    ) throws -> T {
+        let lock = try acquireLock(at: url, cancellation: cancellation)
+        defer { lock.unlock() }
         return try body()
     }
 
@@ -3104,6 +3325,20 @@ package enum DomainPersistenceLock {
                 location: DomainDurableReplacement.Location.workingDocument.rawValue,
                 reason: "injected_\(site.rawValue)"
             )
+        }
+    }
+
+    /// Synchronizes blocking disk-lock tests inside `persistSavedBlocking` without timing sleeps.
+    package enum DomainPersistenceLockHooksForTesting {
+        private static let insideSavedWorkspaceLock = OSAllocatedUnfairLock<(@Sendable (UUID) -> Void)?>(initialState: nil)
+
+        package static func setInsideSavedWorkspaceLock(_ hook: (@Sendable (UUID) -> Void)?) {
+            insideSavedWorkspaceLock.withLock { $0 = hook }
+        }
+
+        static func notifyInsideSavedWorkspaceLock(_ workspaceID: UUID) {
+            let hook = insideSavedWorkspaceLock.withLock { $0 }
+            hook?(workspaceID)
         }
     }
 #endif

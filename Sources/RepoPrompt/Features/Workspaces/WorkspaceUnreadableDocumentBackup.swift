@@ -109,6 +109,15 @@ enum WorkspaceUnreadableDocumentBackup {
         verdicts.withLock { $0.store(false, for: digest) }
     }
 
+    /// Propagates a known-lossless verdict across an incremental single-tab patch without
+    /// re-decoding the entire workspace document. Never marks an unknown or lossy base lossless.
+    static func propagateLosslessVerdict(fromDigest sourceDigest: String, toDigest targetDigest: String) {
+        verdicts.withLock { cache in
+            guard cache.value(for: sourceDigest) == false else { return }
+            cache.store(false, for: targetDigest)
+        }
+    }
+
     #if DEBUG
         static let lossyDecodeCountForTesting = OSAllocatedUnfairLock(initialState: 0)
     #endif

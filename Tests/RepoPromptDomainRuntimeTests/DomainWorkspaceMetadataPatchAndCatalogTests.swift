@@ -868,6 +868,283 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         let recorded = await recorder.events
         XCTAssertEqual(recorded, ["active"])
     }
+
+    func testAgentTabCreationPatchPreservesOpaqueFieldsAndMatchesColdDecodeDigests() throws {
+        let workspaceID = UUID()
+        let existingTabID = UUID()
+        let siblingTabID = UUID()
+        let draftTabID = UUID()
+        let existingSessionID = UUID()
+        let draftSessionID = UUID()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+        let sibling: [String: Any] = [
+            "id": siblingTabID.uuidString,
+            "name": "Sibling",
+            "opaqueSibling": ["nested": [1, 2, 3]] as [String: Any]
+        ]
+        let existingTab: [String: Any] = [
+            "id": existingTabID.uuidString,
+            "name": "T124",
+            "isForegroundAgentDraft": true,
+            "isPinned": true,
+            "opaqueTarget": "keep-me"
+        ]
+        let baseRaw: [String: Any] = [
+            "id": workspaceID.uuidString,
+            "name": "Large Workspace",
+            "futureRoot": ["v": 99],
+            "composeTabs": [sibling, existingTab]
+        ]
+        let baseBytes = try JSONSerialization.data(withJSONObject: baseRaw, options: [.sortedKeys])
+        let base = try DomainWorkspaceDocument.decode(documentBytes: baseBytes, fileURL: url)
+        _ = base.contextDigests() // Warm digest cache for incremental propagation.
+
+        // 1. Binding an existing unbound tab preserves opaque fields and matches cold-decoded digests.
+        let modified = Date(timeIntervalSinceReferenceDate: 820_105_751.167298)
+        let bound = try base.patchingAgentTabCreation(
+            contextID: existingTabID,
+            sessionID: existingSessionID,
+            modified: modified
+        )
+        XCTAssertEqual(bound.metadata.contexts.map(\.identity.contextID), [siblingTabID, existingTabID])
+        XCTAssertEqual(bound.metadata.contexts[1].activeAgentSessionID, existingSessionID)
+        XCTAssertEqual(
+            bound.metadata.agentIdentityClaims.first { $0.tabID == existingTabID }?.activeAgentSessionID,
+            existingSessionID
+        )
+        XCTAssertEqual(
+            bound.metadata.agentIdentityClaims.first { $0.tabID == existingTabID }?.isPinned,
+            true
+        )
+        let boundJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: bound.documentBytes) as? [String: Any])
+        XCTAssertEqual((boundJSON["futureRoot"] as? [String: Int])?["v"], 99)
+        let boundTabs = try XCTUnwrap(boundJSON["composeTabs"] as? [[String: Any]])
+        XCTAssertEqual(boundTabs[1]["opaqueTarget"] as? String, "keep-me")
+        XCTAssertEqual(boundTabs[1]["activeAgentSessionID"] as? String, existingSessionID.uuidString)
+
+        let incrementalBoundDigests = bound.contextDigests()
+        #if DEBUG
+            DomainContextCacheDiagnosticsForTesting.reset()
+        #endif
+        let coldBound = try DomainWorkspaceDocument.decode(documentBytes: bound.documentBytes, fileURL: url)
+        XCTAssertEqual(incrementalBoundDigests, coldBound.contextDigests())
+        XCTAssertEqual(bound.metadata, coldBound.metadata)
+
+        // Already-bound tab and duplicate session ID are rejected.
+        XCTAssertThrowsError(try bound.patchingAgentTabCreation(
+            contextID: existingTabID, sessionID: UUID(), modified: modified
+        ))
+        XCTAssertThrowsError(try bound.patchingAgentTabCreation(
+            contextID: siblingTabID, sessionID: existingSessionID, modified: modified
+        ))
+
+        // 2. Appending a new foreground draft tab works and matches cold decode.
+        _ = bound.contextDigests()
+        let draftPayload: [String: Any] = [
+            "id": draftTabID.uuidString,
+            "name": "T125",
+            "isForegroundAgentDraft": true,
+            "isPinned": false,
+            "promptText": "hello"
+        ]
+        let draftBytes = try JSONSerialization.data(withJSONObject: draftPayload, options: [.sortedKeys])
+        let inserted = try bound.patchingAgentTabCreation(
+            contextID: draftTabID,
+            sessionID: draftSessionID,
+            modified: modified,
+            insertingDraftJSON: draftBytes
+        )
+        XCTAssertEqual(inserted.metadata.contexts.map(\.identity.contextID), [siblingTabID, existingTabID, draftTabID])
+        XCTAssertEqual(inserted.metadata.contexts[2].activeAgentSessionID, draftSessionID)
+        XCTAssertEqual(inserted.metadata.contexts[2].name, "T125")
+        let incrementalInsertedDigests = inserted.contextDigests()
+        #if DEBUG
+            DomainContextCacheDiagnosticsForTesting.reset()
+        #endif
+        let coldInserted = try DomainWorkspaceDocument.decode(documentBytes: inserted.documentBytes, fileURL: url)
+        XCTAssertEqual(incrementalInsertedDigests, coldInserted.contextDigests())
+        XCTAssertEqual(inserted.metadata, coldInserted.metadata)
+
+        // 3. Stashed-tab collision is refused without modifying the document.
+        var collidingRaw = baseRaw
+        collidingRaw["stashedTabs"] = [["tab": existingTab]]
+        let colliding = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONSerialization.data(withJSONObject: collidingRaw),
+            fileURL: url
+        )
+        XCTAssertThrowsError(try colliding.patchingAgentTabCreation(
+            contextID: existingTabID, sessionID: UUID(), modified: modified
+        ))
+    }
+
+    #if DEBUG
+        func testAgentTabCreationAndNamePatchesUpdateDigestCacheIncrementallyWithoutReExtractingAllTabs() async throws {
+            let savedLimits = DomainContextCacheDiagnosticsForTesting.limits()
+            DomainContextCacheDiagnosticsForTesting.reset()
+            defer {
+                DomainContextCacheDiagnosticsForTesting.setLimits(savedLimits)
+                DomainContextCacheDiagnosticsForTesting.reset()
+            }
+            let fixture = try CatalogFixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            let targetTabID = UUID()
+            let sessionID = UUID()
+            var tabs: [[String: Any]] = (0 ..< 64).map { index in
+                ["id": UUID().uuidString, "name": "Tab \(index)", "promptText": "body-\(index)"]
+            }
+            tabs.append(["id": targetTabID.uuidString, "name": "T125", "isForegroundAgentDraft": true])
+            let initial = try fixture.document(name: "Big Workspace", composeTabs: tabs)
+            let created = await authority.execute(.init(
+                operationID: UUID(), origin: .standalone, command: .createWorkspace(initial)
+            ))
+            XCTAssertEqual(created.disposition, .applied)
+
+            // Warm cache established by createWorkspace; incremental patches + working commits
+            // must not trigger any additional full-workspace digest table extractions.
+            let extractionsBefore = DomainContextCacheDiagnosticsForTesting.stats().digestTableExtractions
+            let bound = try initial.patchingAgentTabCreation(
+                contextID: targetTabID, sessionID: sessionID, modified: Date()
+            )
+            let working = await authority.execute(.init(
+                operationID: UUID(),
+                expectedWorkspaceRevision: created.after?.workingRevision,
+                conflictRecoveryPolicy: .failClosed,
+                origin: .appPresentation(windowID: 1),
+                command: .replaceWorkingDocument(bound)
+            ))
+            XCTAssertEqual(working.disposition, .applied)
+            XCTAssertEqual(
+                DomainContextCacheDiagnosticsForTesting.stats().digestTableExtractions,
+                extractionsBefore,
+                "Single-tab creation patch + working commit must reuse incremental digests without re-hashing every tab"
+            )
+
+            let renamed = try bound.patchingAgentTabName(
+                "Named Tab", contextID: targetTabID, sessionID: sessionID, modified: Date()
+            )
+            let workingRename = await authority.execute(.init(
+                operationID: UUID(),
+                expectedWorkspaceRevision: working.after?.workingRevision,
+                conflictRecoveryPolicy: .failClosed,
+                origin: .appPresentation(windowID: 1),
+                command: .replaceWorkingDocument(renamed)
+            ))
+            XCTAssertEqual(workingRename.disposition, .applied)
+            XCTAssertEqual(
+                DomainContextCacheDiagnosticsForTesting.stats().digestTableExtractions,
+                extractionsBefore,
+                "Single-tab title patch + working commit must reuse incremental digests without re-hashing every tab"
+            )
+        }
+
+        func testInProcessSaveAndWorkingCommitDoNotTimeoutAndDoNotBlockUnrelatedWorkspace() async throws {
+            let fixture = try CatalogFixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            let tabAID = UUID()
+            let tabBID = UUID()
+            let docA = try fixture.document(
+                name: "Workspace A",
+                composeTabs: [["id": tabAID.uuidString, "name": "T1"]]
+            )
+            let docB = try fixture.document(
+                name: "Workspace B",
+                composeTabs: [["id": tabBID.uuidString, "name": "T1"]]
+            )
+            let createdA = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(docA)))
+            let createdB = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(docB)))
+            XCTAssertEqual(createdA.disposition, .applied)
+            XCTAssertEqual(createdB.disposition, .applied)
+
+            // Make Workspace A dirty so saveWorkspace performs a real persistSavedBlocking call.
+            let dirtyA = try fixture.document(
+                workspaceID: docA.workspaceID,
+                name: "Workspace A",
+                currentPromptText: "dirty",
+                composeTabs: [["id": tabAID.uuidString, "name": "T1"]]
+            )
+            let dirtyOutcomeA = await authority.execute(.init(
+                operationID: UUID(),
+                expectedWorkspaceRevision: createdA.after?.workingRevision,
+                origin: .appPresentation(windowID: 1),
+                command: .replaceWorkingDocument(dirtyA)
+            ))
+            XCTAssertEqual(dirtyOutcomeA.disposition, .applied)
+            let dirtyRevisionA = try XCTUnwrap(dirtyOutcomeA.after?.workingRevision)
+
+            let enteredSaveLock = DispatchSemaphore(value: 0)
+            let releaseSaveLock = DispatchSemaphore(value: 0)
+            let targetWorkspaceA = docA.workspaceID
+            DomainPersistenceLockHooksForTesting.setInsideSavedWorkspaceLock { workspaceID in
+                guard workspaceID == targetWorkspaceA else { return }
+                enteredSaveLock.signal()
+                releaseSaveLock.wait()
+            }
+            defer {
+                DomainPersistenceLockHooksForTesting.setInsideSavedWorkspaceLock(nil)
+                releaseSaveLock.signal()
+            }
+
+            let saveATask = Task {
+                await authority.execute(.init(
+                    operationID: UUID(),
+                    expectedWorkspaceRevision: dirtyRevisionA,
+                    origin: .appPresentation(windowID: 1),
+                    command: .saveWorkspaceDocument(workspaceID: targetWorkspaceA)
+                ))
+            }
+
+            // Wait until Workspace A's save holds workspace-A.lock (and has released catalog.lock).
+            let entered = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: enteredSaveLock.wait(timeout: .now() + 5) == .success)
+                }
+            }
+            XCTAssertTrue(entered, "Expected Workspace A save to enter its workspace lock")
+
+            // 1. Unrelated Workspace B must commit immediately without blocking on Workspace A's lock.
+            let boundB = try docB.patchingAgentTabCreation(
+                contextID: tabBID, sessionID: UUID(), modified: Date()
+            )
+            let outcomeB = await authority.execute(.init(
+                operationID: UUID(),
+                expectedWorkspaceRevision: createdB.after?.workingRevision,
+                conflictRecoveryPolicy: .failClosed,
+                origin: .appPresentation(windowID: 1),
+                command: .replaceWorkingDocument(boundB)
+            ))
+            XCTAssertEqual(outcomeB.disposition, .applied)
+            XCTAssertNil(outcomeB.errorCode)
+
+            // 2. Same-workspace fail-closed first-send commit on Workspace A starts while saveA holds
+            // workspace-A.lock; it must wait cooperatively and commit cleanly once saveA finishes.
+            let boundA = try dirtyA.patchingAgentTabCreation(
+                contextID: tabAID, sessionID: UUID(), modified: Date()
+            )
+            let workingATask = Task {
+                await authority.execute(.init(
+                    operationID: UUID(),
+                    expectedWorkspaceRevision: dirtyRevisionA,
+                    conflictRecoveryPolicy: .failClosed,
+                    origin: .appPresentation(windowID: 1),
+                    command: .replaceWorkingDocument(boundA)
+                ))
+            }
+
+            // Give workingATask a brief yield to queue behind saveA's persistence gate, then release saveA.
+            await Task.yield()
+            releaseSaveLock.signal()
+
+            let saveAOutcome = await saveATask.value
+            let workingAOutcome = await workingATask.value
+            XCTAssertEqual(saveAOutcome.disposition, .applied)
+            XCTAssertEqual(workingAOutcome.disposition, .applied, "Concurrent in-process commit must not fail with lockTimedOut")
+            XCTAssertNil(workingAOutcome.errorCode)
+            XCTAssertEqual(workingAOutcome.after?.savedRevision, dirtyRevisionA)
+            XCTAssertEqual(workingAOutcome.after?.workingRevision, dirtyRevisionA + 1)
+        }
+    #endif
 }
 
 private struct CatalogFixture {

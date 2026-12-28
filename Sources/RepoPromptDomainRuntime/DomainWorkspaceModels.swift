@@ -249,6 +249,12 @@ private final class DomainWorkspaceContextCache: Sendable {
         }
     }
 
+    func peekDigestTable(for key: DigestTableKey) -> [UUID: String]? {
+        lock.withLock { state in
+            state.digestTables[key]?.digests
+        }
+    }
+
     func digestTable(for key: DigestTableKey) -> [UUID: String]? {
         lock.withLock { state in
             guard let entry = state.digestTables[key] else {
@@ -266,11 +272,17 @@ private final class DomainWorkspaceContextCache: Sendable {
         }
     }
 
-    func storeDigestTable(_ digests: [UUID: String], for key: DigestTableKey) {
+    func storeDigestTable(
+        _ digests: [UUID: String],
+        for key: DigestTableKey,
+        countsAsExtraction: Bool = true
+    ) {
         let estimatedBytes = max(64, digests.count * 128)
         lock.withLock { state in
             #if DEBUG
-                state.digestTableExtractions += 1
+                if countsAsExtraction {
+                    state.digestTableExtractions += 1
+                }
             #endif
             guard state.maxDigestTableEntries > 0,
                   estimatedBytes <= state.maxDigestTableEstimatedBytes
@@ -898,7 +910,7 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
     package func patchingAgentTabName(
         _ name: String, contextID: UUID, sessionID: UUID, modified: Date
     ) throws -> DomainWorkspaceDocument {
-        let bytes = try autoreleasepool {
+        let (bytes, patchedTabDigest, tabIndex) = try autoreleasepool { () -> (Data, String, Int) in
             guard var object = try JSONSerialization.jsonObject(with: documentBytes) as? [String: Any],
                   var tabs = object["composeTabs"] as? [Any],
                   let index = metadata.contexts.firstIndex(where: { $0.identity.contextID == contextID }),
@@ -916,13 +928,239 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
             }
             tab["name"] = name
             tab["lastModified"] = modified.timeIntervalSinceReferenceDate
+            let tabBytes = try JSONSerialization.data(withJSONObject: tab, options: [.sortedKeys])
+            let tabDigest = DomainContentDigest.sha256(tabBytes)
             tabs[index] = tab
             object["composeTabs"] = tabs
             try Task.checkCancellation()
-            return try JSONSerialization.data(withJSONObject: object)
+            let serialized = try JSONSerialization.data(withJSONObject: object)
+            return (serialized, tabDigest, index)
         }
         try Task.checkCancellation()
-        return try Self.decode(documentBytes: bytes, fileURL: fileURL)
+        return makeIncrementallyPatchedDocument(
+            bytes: bytes,
+            updatedContextID: contextID,
+            updatedContextDigest: patchedTabDigest,
+            preservesExecutionIdentity: true
+        ) { deferredIndex in
+            let contexts = metadata.contexts.enumerated().map { index, existing in
+                DomainContextMetadata(
+                    identity: existing.identity,
+                    name: index == tabIndex ? name : existing.name,
+                    activeAgentSessionID: existing.activeAgentSessionID,
+                    activeChatSessionID: existing.activeChatSessionID,
+                    deferredIndex: deferredIndex
+                )
+            }
+            return (contexts, metadata.agentIdentityClaims)
+        }
+    }
+
+    /// Bind an existing unbound tab (or append a new foreground draft tab) to a fresh agent
+    /// session directly in the canonical JSON. Avoids full `WorkspaceModel` round-trips,
+    /// preserves unrecognized/future fields on all tabs, and updates cached context digests
+    /// incrementally in O(1) instead of re-hashing every tab in the workspace.
+    package func patchingAgentTabCreation(
+        contextID: UUID,
+        sessionID: UUID,
+        modified: Date,
+        insertingDraftJSON: Data? = nil
+    ) throws -> DomainWorkspaceDocument {
+        guard !metadata.agentIdentityClaims.contains(where: { $0.activeAgentSessionID == sessionID }) else {
+            throw DomainWorkspaceDocumentError.invalidContext(contextID)
+        }
+        enum PatchResult {
+            case updated(index: Int, tabDigest: String, bytes: Data)
+            case inserted(name: String, activeChatSessionID: UUID?, isPinned: Bool, tabDigest: String, bytes: Data)
+        }
+        let patchResult = try autoreleasepool { () -> PatchResult in
+            guard var object = try JSONSerialization.jsonObject(with: documentBytes) as? [String: Any] else {
+                throw DomainWorkspaceDocumentError.invalidTopLevel
+            }
+            var tabs: [Any]
+            if let existingTabs = object["composeTabs"] as? [Any] {
+                tabs = existingTabs
+            } else if object["composeTabs"] == nil, insertingDraftJSON != nil {
+                tabs = []
+            } else {
+                throw DomainWorkspaceDocumentError.invalidContext(contextID)
+            }
+            // Reject any collision with stashed tabs rather than picking a winner.
+            for stash in (object["stashedTabs"] as? [Any]) ?? [] {
+                let archived = (stash as? [String: Any])?["tab"] as? [String: Any]
+                if (archived?["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+            }
+            var matchingIndices: [Int] = []
+            for (index, raw) in tabs.enumerated() {
+                if let tab = raw as? [String: Any],
+                   (tab["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID
+                {
+                    matchingIndices.append(index)
+                }
+            }
+            if let index = matchingIndices.first {
+                guard matchingIndices.count == 1,
+                      var tab = tabs[index] as? [String: Any],
+                      tab["activeAgentSessionID"] == nil || tab["activeAgentSessionID"] is NSNull
+                else {
+                    throw DomainWorkspaceDocumentError.invalidContext(contextID)
+                }
+                tab["activeAgentSessionID"] = sessionID.uuidString
+                tab["lastModified"] = modified.timeIntervalSinceReferenceDate
+                let tabBytes = try JSONSerialization.data(withJSONObject: tab, options: [.sortedKeys])
+                let tabDigest = DomainContentDigest.sha256(tabBytes)
+                tabs[index] = tab
+                object["composeTabs"] = tabs
+                try Task.checkCancellation()
+                let serialized = try JSONSerialization.data(withJSONObject: object)
+                return .updated(index: index, tabDigest: tabDigest, bytes: serialized)
+            }
+            guard let insertingDraftJSON,
+                  var draft = try JSONSerialization.jsonObject(with: insertingDraftJSON) as? [String: Any],
+                  (draft["id"] as? String).flatMap(UUID.init(uuidString:)) == contextID,
+                  draft["activeAgentSessionID"] == nil || draft["activeAgentSessionID"] is NSNull
+            else {
+                throw DomainWorkspaceDocumentError.invalidContext(contextID)
+            }
+            draft["activeAgentSessionID"] = sessionID.uuidString
+            draft["lastModified"] = modified.timeIntervalSinceReferenceDate
+            let tabBytes = try JSONSerialization.data(withJSONObject: draft, options: [.sortedKeys])
+            let tabDigest = DomainContentDigest.sha256(tabBytes)
+            let tabName = draft["name"] as? String ?? "Untitled"
+            let activeChatSessionID = (draft["activeChatSessionID"] as? String).flatMap(UUID.init(uuidString:))
+            let isPinned = draft["isPinned"] as? Bool ?? false
+            tabs.append(draft)
+            object["composeTabs"] = tabs
+            try Task.checkCancellation()
+            let serialized = try JSONSerialization.data(withJSONObject: object)
+            return .inserted(
+                name: tabName,
+                activeChatSessionID: activeChatSessionID,
+                isPinned: isPinned,
+                tabDigest: tabDigest,
+                bytes: serialized
+            )
+        }
+        try Task.checkCancellation()
+        switch patchResult {
+        case let .updated(tabIndex, tabDigest, bytes):
+            return makeIncrementallyPatchedDocument(
+                bytes: bytes,
+                updatedContextID: contextID,
+                updatedContextDigest: tabDigest,
+                preservesExecutionIdentity: false
+            ) { deferredIndex in
+                let contexts = metadata.contexts.enumerated().map { index, existing in
+                    DomainContextMetadata(
+                        identity: existing.identity,
+                        name: existing.name,
+                        activeAgentSessionID: index == tabIndex ? sessionID : existing.activeAgentSessionID,
+                        activeChatSessionID: existing.activeChatSessionID,
+                        deferredIndex: deferredIndex
+                    )
+                }
+                let claims = metadata.agentIdentityClaims.map { claim -> DomainProtectedAgentIdentity in
+                    guard claim.tabID == contextID, claim.location == .composed else { return claim }
+                    return DomainProtectedAgentIdentity(
+                        tabID: claim.tabID,
+                        location: claim.location,
+                        activeAgentSessionID: sessionID,
+                        isPinned: claim.isPinned
+                    )
+                }
+                return (contexts, claims)
+            }
+        case let .inserted(name, activeChatSessionID, isPinned, tabDigest, bytes):
+            return makeIncrementallyPatchedDocument(
+                bytes: bytes,
+                updatedContextID: contextID,
+                updatedContextDigest: tabDigest,
+                preservesExecutionIdentity: false
+            ) { deferredIndex in
+                var contexts = metadata.contexts.map { existing in
+                    DomainContextMetadata(
+                        identity: existing.identity,
+                        name: existing.name,
+                        activeAgentSessionID: existing.activeAgentSessionID,
+                        activeChatSessionID: existing.activeChatSessionID,
+                        deferredIndex: deferredIndex
+                    )
+                }
+                contexts.append(DomainContextMetadata(
+                    identity: DomainContextIdentity(workspaceID: workspaceID, contextID: contextID),
+                    name: name,
+                    activeAgentSessionID: sessionID,
+                    activeChatSessionID: activeChatSessionID,
+                    deferredIndex: deferredIndex
+                ))
+                var claims = metadata.agentIdentityClaims
+                claims.append(DomainProtectedAgentIdentity(
+                    tabID: contextID,
+                    location: .composed,
+                    activeAgentSessionID: sessionID,
+                    isPinned: isPinned
+                ))
+                return (contexts, claims)
+            }
+        }
+    }
+
+    private func makeIncrementallyPatchedDocument(
+        bytes: Data,
+        updatedContextID: UUID,
+        updatedContextDigest: String,
+        preservesExecutionIdentity: Bool,
+        updatingContexts: (LazyWorkspaceContextsIndex) -> ([DomainContextMetadata], [DomainProtectedAgentIdentity])
+    ) -> DomainWorkspaceDocument {
+        let rawDigest = DomainContentDigest.sha256(bytes)
+        let deferredIndex = LazyWorkspaceContextsIndex(workspaceBytes: bytes, workspaceDigest: rawDigest)
+        let (contexts, claims) = updatingContexts(deferredIndex)
+        let updatedMetadata = DomainWorkspaceMetadata(
+            workspaceID: metadata.workspaceID,
+            schemaVersion: metadata.schemaVersion,
+            dateModified: metadata.dateModified,
+            lastUsed: metadata.lastUsed,
+            name: metadata.name,
+            repoPaths: metadata.repoPaths,
+            color: metadata.color,
+            customStoragePath: metadata.customStoragePath,
+            isSystemWorkspace: metadata.isSystemWorkspace,
+            isHiddenInMenus: metadata.isHiddenInMenus,
+            consolidatedIntoWorkspaceID: metadata.consolidatedIntoWorkspaceID,
+            isEphemeral: metadata.isEphemeral,
+            isSavedWorkspace: metadata.isSavedWorkspace,
+            activeContextID: metadata.activeContextID,
+            contexts: contexts,
+            agentIdentityClaims: claims
+        )
+        let priorKey = DomainWorkspaceContextCache.DigestTableKey(
+            workspaceDigest: contentDigest,
+            workspaceByteCount: documentBytes.count
+        )
+        if var priorDigests = DomainWorkspaceContextCache.shared.peekDigestTable(for: priorKey) {
+            priorDigests[updatedContextID] = updatedContextDigest
+            let nextKey = DomainWorkspaceContextCache.DigestTableKey(
+                workspaceDigest: rawDigest,
+                workspaceByteCount: bytes.count
+            )
+            DomainWorkspaceContextCache.shared.storeDigestTable(
+                priorDigests,
+                for: nextKey,
+                countsAsExtraction: false
+            )
+        }
+        return DomainWorkspaceDocument(
+            workspaceID: workspaceID,
+            fileURL: fileURL,
+            documentBytes: bytes,
+            contentDigest: rawDigest,
+            executionDigestBox: preservesExecutionIdentity
+                ? executionDigestBox
+                : LazyExecutionDigestBox(documentBytes: bytes, fallbackDigest: rawDigest),
+            metadata: updatedMetadata
+        )
     }
 
     /// Patches only top-level workspace metadata keys in the JSON payload, leaving compose tabs,

@@ -187,6 +187,43 @@ import XCTest
             }
         }
 
+        func testBindingAgentTabRunsOffMainPreservesOpaqueFieldsAndPropagatesLosslessVerdict() async throws {
+            let tabID = UUID()
+            let sessionID = UUID()
+            var workspace = WorkspaceModel(name: "First send fast patch", repoPaths: [])
+            var draft = ComposeTabState(id: tabID, name: "T1")
+            draft.isForegroundAgentDraft = true
+            workspace.composeTabs = [draft]
+            workspace.activeComposeTabID = tabID
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspace.id).json")
+            let preparation = WorkspaceFileDecodeCache.shared.documentPreparation
+            let original = try DomainWorkspaceAuthorityClient.document(for: workspace, fileURL: url)
+
+            // App-encoded original is known lossless; bindingAgentTab should propagate that verdict
+            // to the patched digest without triggering a lossy-decode scan.
+            let lossyScansBefore = WorkspaceUnreadableDocumentBackup.lossyDecodeCountForTesting.withLock { $0 }
+            let bound = try await preparation.bindingAgentTab(in: original, tabID: tabID, sessionID: sessionID)
+            XCTAssertEqual(bound.metadata.contexts.first?.activeAgentSessionID, sessionID)
+            XCTAssertFalse(WorkspaceUnreadableDocumentBackup.documentRequiresPreservation(bound.documentBytes))
+            let lossyScansAfter = WorkspaceUnreadableDocumentBackup.lossyDecodeCountForTesting.withLock { $0 }
+            XCTAssertEqual(lossyScansAfter, lossyScansBefore)
+
+            // A document whose base is NOT known lossless must not be blindly marked lossless.
+            let unknownBytes = try JSONSerialization.data(withJSONObject: [
+                "id": workspace.id.uuidString,
+                "name": "External",
+                "composeTabs": [
+                    ["id": tabID.uuidString, "name": "T1", "future": ["k": "v"] as [String: Any]],
+                    ["id": UUID().uuidString, "name": 12345] as [String: Any]
+                ]
+            ])
+            let unknownBase = try DomainWorkspaceDocument.decode(documentBytes: unknownBytes, fileURL: url)
+            let patchedUnknown = try await preparation.bindingAgentTab(
+                in: unknownBase, tabID: tabID, sessionID: UUID()
+            )
+            XCTAssertTrue(WorkspaceUnreadableDocumentBackup.documentRequiresPreservation(patchedUnknown.documentBytes))
+        }
+
         func testTitlePreparationReusesTheCapturedWorkspaceAndRejectsStaleBindings() async throws {
             let sessionID = UUID()
             let tab = ComposeTabState(id: UUID(), name: "T7", activeAgentSessionID: sessionID)

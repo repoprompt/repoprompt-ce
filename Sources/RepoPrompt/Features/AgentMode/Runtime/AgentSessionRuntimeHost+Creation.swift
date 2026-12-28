@@ -5,6 +5,74 @@ import RepoPromptDomainRuntime
 
 private let firstSendLog = Logger(subsystem: "com.repoprompt.agents", category: "FirstSend")
 
+private struct FreshCreationCarrierPatcher {
+    private let tabID: UUID
+    private let sessionID: UUID
+    private let preparation: WorkspaceDocumentPreparation
+    private let draftCarrierJSON: Data?
+    private var draftMayBeInserted: Bool
+
+    init(
+        snapshot: DomainWorkspaceSnapshot,
+        tabID: UUID,
+        sessionID: UUID,
+        isUnsentForegroundComposer: Bool,
+        draftCarrier: ComposeTabState?,
+        preparation: WorkspaceDocumentPreparation
+    ) throws {
+        self.tabID = tabID
+        self.sessionID = sessionID
+        self.preparation = preparation
+        let existsInSnapshot = snapshot.document.metadata.contexts.contains { $0.identity.contextID == tabID }
+        draftMayBeInserted = !existsInSnapshot
+        if existsInSnapshot {
+            guard let existing = snapshot.document.metadata.contexts.first(where: { $0.identity.contextID == tabID }),
+                  existing.activeAgentSessionID == nil
+            else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
+            draftCarrierJSON = nil
+        } else {
+            guard isUnsentForegroundComposer, let draftCarrier, draftCarrier.id == tabID,
+                  draftCarrier.activeAgentSessionID == nil
+            else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
+            draftCarrierJSON = try JSONEncoder().encode(draftCarrier)
+        }
+    }
+
+    mutating func patch(in targetDocument: DomainWorkspaceDocument) async throws -> DomainWorkspaceDocument {
+        if targetDocument.metadata.contexts.contains(where: { $0.identity.contextID == tabID }) {
+            draftMayBeInserted = false
+        }
+        do {
+            return try await preparation.bindingAgentTab(
+                in: targetDocument,
+                tabID: tabID,
+                sessionID: sessionID,
+                modified: Date(),
+                insertingDraftJSON: draftMayBeInserted ? draftCarrierJSON : nil
+            )
+        } catch let error as DomainWorkspaceDocumentError {
+            if case .invalidContext = error {
+                throw AgentHostWorkspaceResources.Failure.contextUnavailable
+            }
+            throw error
+        }
+    }
+
+    static func canRebase(
+        from snapshot: DomainWorkspaceSnapshot,
+        to latest: DomainWorkspaceSnapshot,
+        hasDraftCarrier: Bool
+    ) -> Bool {
+        guard hasDraftCarrier else { return latest.isInSameExecutionLineage(as: snapshot) }
+        let before = snapshot.document.metadata
+        let after = latest.document.metadata
+        return latest.health.acceptsMutations && latest.document.fileURL == snapshot.document.fileURL
+            && after.workspaceID == before.workspaceID && after.repoPaths == before.repoPaths
+            && after.customStoragePath == before.customStoragePath && after.isSystemWorkspace == before.isSystemWorkspace
+            && after.isEphemeral == before.isEphemeral && after.consolidatedIntoWorkspaceID == before.consolidatedIntoWorkspaceID
+    }
+}
+
 extension AgentSessionRuntimeHost {
     /// Complete a creation claim through canonical carrier publication, initial worktree effects and
     /// the persistence owner's configured first save. The caller installs its pending-start
@@ -54,10 +122,6 @@ extension AgentSessionRuntimeHost {
             throw WorkspaceOpeningAvailability.documentUnavailable
         }
         try await WorkspaceOpeningAvailability.requireAvailable(snapshot)
-        // Decode the captured revision off the main actor. Recheck the unbound editor
-        // after preparation, before allocating a session or changing its binding.
-        let preparation = authority.documentPreparation
-        let baselineWorkspace = try await preparation.workspaceForAgentCreation(from: snapshot.document)
         guard !Task.isCancelled, !route.isClosing,
               workspaceOwnerIsCurrent(),
               membership.permitsBindingPreparation, scope.submissions.isCurrent(submission),
@@ -65,43 +129,29 @@ extension AgentSessionRuntimeHost {
               session.runID == nil, session.activeRunOwnership == nil, !session.runState.isActive,
               snapshot.document.workspaceID == workspaceID
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        var draftMayBeInserted = !baselineWorkspace.composeTabs.contains { $0.id == session.tabID }
-        func insertingDraftIfNeeded(in workspace: WorkspaceModel) throws -> (WorkspaceModel, Int) {
-            let matches = workspace.composeTabs.indices.filter { workspace.composeTabs[$0].id == session.tabID }
-            guard workspace.id == workspaceID, !workspace.stashedTabs.contains(where: { $0.tab.id == session.tabID }) else {
-                throw AgentHostWorkspaceResources.Failure.contextUnavailable
-            }
-            if let index = matches.first {
-                guard matches.count == 1, workspace.composeTabs[index].activeAgentSessionID == nil else {
-                    throw AgentHostWorkspaceResources.Failure.contextUnavailable
-                }
-                draftMayBeInserted = false
-                return (workspace, index)
-            }
-            guard draftMayBeInserted, session.isUnsentForegroundComposer, let draftCarrier, draftCarrier.id == session.tabID,
-                  draftCarrier.activeAgentSessionID == nil else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
-            var workspace = workspace
-            let nextIndex = workspace.composeTabs.endIndex
-            workspace.composeTabs.append(draftCarrier)
-            return (workspace, nextIndex)
-        }
-        let (workspaceWithDraft, draftIndex) = try insertingDraftIfNeeded(in: baselineWorkspace)
 
-        /// The originating unbound editor can survive another tab's canonical publication.
-        /// Only its exact ID is patched into the new document, after verifying placement.
-        func canRebase(on latest: DomainWorkspaceSnapshot) -> Bool {
-            guard draftCarrier != nil else { return latest.isInSameExecutionLineage(as: snapshot) }
-            let before = snapshot.document.metadata
-            let after = latest.document.metadata
-            return latest.health.acceptsMutations && latest.document.fileURL == snapshot.document.fileURL
-                && after.workspaceID == before.workspaceID && after.repoPaths == before.repoPaths
-                && after.customStoragePath == before.customStoragePath && after.isSystemWorkspace == before.isSystemWorkspace
-                && after.isEphemeral == before.isEphemeral && after.consolidatedIntoWorkspaceID == before.consolidatedIntoWorkspaceID
-        }
+        // Validate and patch only the single target tab directly on the canonical JSON, avoiding
+        // full-workspace model decodes/re-encodes that stall on multi-thousand-tab workspaces.
+        let allocation = AgentSessionCreationClaim(workspaceID: workspaceID)
+        var carrierPatcher = try FreshCreationCarrierPatcher(
+            snapshot: snapshot,
+            tabID: session.tabID,
+            sessionID: allocation.sessionID,
+            isUnsentForegroundComposer: session.isUnsentForegroundComposer,
+            draftCarrier: draftCarrier,
+            preparation: authority.documentPreparation
+        )
+        var currentDocument = try await carrierPatcher.patch(in: snapshot.document)
+        guard !Task.isCancelled, !route.isClosing,
+              workspaceOwnerIsCurrent(),
+              membership.permitsBindingPreparation, scope.submissions.isCurrent(submission),
+              unboundStop.permitsStart(of: session), session.activeAgentSessionID == nil,
+              session.runID == nil, session.activeRunOwnership == nil, !session.runState.isActive,
+              snapshot.document.workspaceID == workspaceID
+        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
 
         // No suspension between allocation, binding installation, and creation admission. The
         // existing submission cancellation is already installed and follows this first binding.
-        let allocation = AgentSessionCreationClaim(workspaceID: workspaceID)
         session.beginPersistentBindingTransition()
         session.installPersistentSessionBinding(.init(
             tabID: session.tabID, sessionID: allocation.sessionID, workspaceID: workspaceID
@@ -123,20 +173,12 @@ extension AgentSessionRuntimeHost {
         do {
             let maxPublicationAttempts = 4
             var currentSnapshot = snapshot
-            var currentWorkspace = workspaceWithDraft
-            var currentIndex = draftIndex
             var published = false
             for attempt in 0 ..< maxPublicationAttempts {
-                var candidate = currentWorkspace
-                candidate.composeTabs[currentIndex].activeAgentSessionID = allocation.sessionID
-                candidate.composeTabs[currentIndex].lastModified = Date()
-                let document = try await preparation.document(
-                    for: candidate, fileURL: currentSnapshot.document.fileURL
-                )
                 try requireOrigin()
                 publicationMayHaveCommitted = true
                 let publication = try await authority.replaceWorkingFailClosed(
-                    document, expectedWorkspaceRevision: currentSnapshot.revisions.workingRevision
+                    currentDocument, expectedWorkspaceRevision: currentSnapshot.revisions.workingRevision
                 )
                 if publication.errorCode == nil,
                    [.applied, .unchanged, .deduplicated].contains(publication.disposition)
@@ -146,18 +188,25 @@ extension AgentSessionRuntimeHost {
                 }
                 publicationMayHaveCommitted = false
                 try requireOrigin()
-                guard publication.disposition == .conflict,
-                      publication.errorCode == .stateConflict,
+                let isRetryableConflict = publication.disposition == .conflict
+                    && publication.errorCode == .stateConflict
+                let isRetryableLockTimeout = publication.disposition == .failed
+                    && publication.errorCode == .lockTimedOut
+                guard isRetryableConflict || isRetryableLockTimeout,
                       attempt + 1 < maxPublicationAttempts,
                       let latest = await authority.canonicalWorkspaceSnapshot(workspaceID),
-                      canRebase(on: latest),
-                      let latestWorkspace = try? await preparation.workspaceForAgentCreation(from: latest.document)
+                      FreshCreationCarrierPatcher.canRebase(
+                          from: snapshot, to: latest, hasDraftCarrier: draftCarrier != nil
+                      )
                 else {
+                    firstSendLog.error(
+                        "Carrier publication rejected attempt=\(attempt + 1, privacy: .public) disposition=\(publication.disposition.rawValue, privacy: .public) error=\(publication.errorCode?.rawValue ?? "none", privacy: .public) diagnostic=\(publication.diagnostic ?? "none", privacy: .public)"
+                    )
                     throw AgentHostWorkspaceResources.Failure.contextUnavailable
                 }
                 try requireOrigin()
                 currentSnapshot = latest
-                (currentWorkspace, currentIndex) = try insertingDraftIfNeeded(in: latestWorkspace)
+                currentDocument = try await carrierPatcher.patch(in: latest.document)
             }
             guard published else {
                 throw AgentHostWorkspaceResources.Failure.contextUnavailable
