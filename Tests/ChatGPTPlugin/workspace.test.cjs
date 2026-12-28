@@ -1268,6 +1268,31 @@ test("an inline host can size to a long diff without losing Back or Home",async 
   await wait("landing","Review changes");
 });
 
+test("visible project and connection names are announced and source can receive keyboard focus",async t => {
+  const {el,frame,get,click,wait} = await fixture(t,{width:320,height:568,dark:true});
+  await wait("projectTitle","Atlas");
+  assert.equal(await frame.getByRole("heading",{level:1,name:/Atlas/}).count(),1);
+  const named = name => frame.getByRole("button",{name}).count();
+  assert.equal(await named(/Atlas.*Switch project/),1);
+  assert.ok(await el("projectTitle").evaluate(box => box.scrollWidth <= box.clientWidth),
+    "A short project name should fit even on a narrow panel");
+  assert.equal(await named(/Connected.*Connection details/),1);
+  assert.equal(await named(/API migration.*Change CE tab/),1);
+  await el("quickQuery").fill("Parser");
+  await click("quickSearch");
+  await el("results").getByText("Inspect").click();
+  assert.equal(await named(/Atlas.*Switch project or tab/),1);
+  await get(() => { fixture.body = "let result = client.longRunningRequest()\n".repeat(80); });
+  await click("read");
+  await wait("source","longRunningRequest");
+  await el("structure").press("Tab");
+  assert.equal(await el("source").evaluate(box =>
+    box === document.activeElement && box.scrollHeight > box.clientHeight),true);
+  await el("source").press("Escape");
+  await wait("results","Parser.swift");
+  assert.equal(await frame.locator("body").evaluate(b => b.scrollWidth <= b.clientWidth),true);
+});
+
 test("word navigation stays in the draft and keyboard Back returns to the project",async t => {
   const {el,wait,choose} = await fixture(t);
   await choose();

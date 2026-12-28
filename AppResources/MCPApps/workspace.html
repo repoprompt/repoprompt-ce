@@ -19,6 +19,7 @@
 }
 * {box-sizing:border-box;min-width:0}
 [hidden] {display:none!important}
+.sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 body,h1,h2,p,pre {margin:0}
 body {overflow-wrap:anywhere}
 main {padding:0 clamp(12px,3.6vw,46px) 26px;max-width:1180px;margin:auto}
@@ -87,7 +88,8 @@ header {position:sticky;top:0;z-index:5;background:var(--bg);padding-bottom:1px}
 #landing {padding:clamp(10px,4vw,48px) 0 16px}
 .intro {margin-bottom:24px}
 .intro .between {flex-wrap:nowrap}
-button.projectTitle {font-size:clamp(24px,4vw,34px);font-weight:650;letter-spacing:-.045em;flex:0 1 auto;padding:1px 5px;margin-left:-6px;gap:11px}
+.intro h1 {flex:1}
+button.projectTitle {font-size:clamp(24px,4vw,34px);font-weight:650;letter-spacing:-.045em;padding:1px 5px;margin-left:-6px;gap:11px}
 button.projectTitle [data-i] {color:var(--muted);width:21px;height:21px}
 #switchTab {border:1px solid var(--line);max-width:38%;font-size:13px;border-radius:20px;color:var(--muted);padding:6px 11px}
 #switchTab [data-i] {width:15px;height:15px}
@@ -268,12 +270,12 @@ pre.code {white-space:pre;tab-size:4}
     </svg>
         <strong>RepoPrompt CE</strong>
       </div>
-      <button id="project" class="quiet" data-local hidden aria-label="Switch project or tab">
-        <i data-i="folder"></i><span id="projectName" class="ellipsis"></span><i data-i="down"></i>
+      <button id="project" class="quiet" data-local hidden>
+        <i data-i="folder"></i><span id="projectName" class="ellipsis"></span><span class="sr">Switch project or tab</span><i data-i="down"></i>
       </button>
       <span class="spacer"></span>
-      <button id="statusButton" class="quiet" data-local aria-expanded="false" aria-controls="connectionInfo" aria-label="Connection details">
-        <span id="connection">Connecting…</span>
+      <button id="statusButton" class="quiet" data-local aria-expanded="false" aria-controls="connectionInfo">
+        <span id="connection">Connecting…</span><span class="sr">Connection details</span>
       </button>
       <button class="quiet icon" id="refresh" title="Refresh projects and this view" aria-label="Refresh projects and this view" disabled><i data-i="refresh"></i></button>
       <button class="quiet icon" id="expand" title="Toggle full screen" aria-label="Toggle full screen" hidden><i data-i="expand"></i></button>
@@ -297,10 +299,10 @@ pre.code {white-space:pre;tab-size:4}
       <div id="resumeBox" class="between box" hidden><p>Reconnect to use this project.</p><button class="primary" id="resume" data-local>Reconnect</button></div>
       <div class="intro">
         <div class="between">
-          <button class="projectTitle" id="changeProject" aria-label="Switch project" data-local>
-            <span id="projectTitle" class="ellipsis"></span><i data-i="down"></i>
-          </button>
-          <button id="switchTab" data-local><i data-i="tabs"></i><span id="tabLabel" class="ellipsis"></span><i data-i="down"></i></button>
+          <h1><button class="projectTitle" id="changeProject" data-local>
+            <span id="projectTitle" class="ellipsis"></span><span class="sr">Switch project</span><i data-i="down"></i>
+          </button></h1>
+          <button id="switchTab" data-local><i data-i="tabs"></i><span id="tabLabel" class="ellipsis"></span><span class="sr">Change CE tab</span><i data-i="down"></i></button>
         </div>
         <div class="row path"><i data-i="folder"></i><span class="ellipsis" id="roots"></span></div>
       </div>
@@ -367,8 +369,8 @@ pre.code {white-space:pre;tab-size:4}
             <button id="moreFiles" class="link" hidden>Show more files</button>
             <p id="filterNote" class="hint" hidden></p>
             <div class="empty" id="emptySelection" hidden><strong>No files selected</strong>Find a file above or select it in CE and refresh.</div>
-            <details id="maps" hidden><summary id="mapsTitle">Selected CodeMaps</summary><div id="pendingMaps" class="files list"></div><pre id="mapsBody"></pre></details>
-            <details id="original" hidden><summary>Current CE prompt</summary><pre id="promptBody"></pre></details>
+            <details id="maps" hidden><summary id="mapsTitle">Selected CodeMaps</summary><div id="pendingMaps" class="files list"></div><pre id="mapsBody" tabindex="0"></pre></details>
+            <details id="original" hidden><summary>Current CE prompt</summary><pre id="promptBody" tabindex="0"></pre></details>
             <p class="hint">Changes here update the selection in this CE tab.</p>
           </section>
           <aside class="box stack" id="composer">
@@ -401,7 +403,7 @@ pre.code {white-space:pre;tab-size:4}
         <p id="searchNote" class="hint" hidden></p>
         <div id="results" class="files list"></div>
         <button id="moreResults" class="link" hidden>Show more results</button>
-        <pre class="code" id="tree" hidden></pre>
+        <pre class="code" id="tree" tabindex="0" role="region" aria-label="File tree" hidden></pre>
       </section>
       <section class="stack" id="inspector" hidden>
         <h1>Inspect file</h1>
@@ -413,7 +415,7 @@ pre.code {white-space:pre;tab-size:4}
         </div>
         <p class="hint">Read up to 200 lines. Reading may select the file in CE.</p>
         <p id="readHint" class="hint" hidden></p>
-        <pre id="source" class="code" hidden></pre>
+        <pre id="source" class="code" tabindex="0" role="region" aria-label="File contents" hidden></pre>
         <div class="between" id="sourceTools" hidden>
           <div class="tools"><button class="small" id="prevLines"><i data-i="back"></i>Previous</button><button class="small" id="nextLines">Next<i data-i="next"></i></button></div>
           <button class="primary" id="askSource">Ask about this code<i data-i="arrow"></i></button>
@@ -1912,6 +1914,7 @@ function renderDiff(offset = 0) {
     }
     if (patches && !partial && file.hunks?.length) {
       const block = node("pre","code");
+      block.tabIndex = 0;
       for (const line of patchBody(file).split("\n")) {
         block.append(node("span",line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : line.startsWith("@@") ? "meta" : "",line || " "));
       }
