@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @testable import RepoPromptDomainRuntime
 import XCTest
@@ -323,6 +324,146 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
     }
 
     #if DEBUG
+        func testFirstSendRepairsOnlyAWorkspaceWithADurableCreateMarker() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let (authority, persistence) = fixture.authorityWithPersistence(guardPolicy: nil)
+            let created = try await authority.execute(fixture.command(.createWorkspace(fixture.document("saved"))))
+            XCTAssertEqual(created.disposition, .applied)
+
+            // Simulate termination after the document and journal were written
+            // but before the catalog registration was published.
+            let catalog = fixture.runtimeRoot.appendingPathComponent("workspace-catalog.json")
+            _ = try rewriteJSON(at: catalog) { $0["entries"] = [] }
+            let sessionID = UUID()
+            let candidate = try fixture.document("saved", addingAgentSession: sessionID)
+            let result = await authority.execute(fixture.command(.replaceWorkingDocument(candidate)))
+            XCTAssertEqual(result.disposition, .applied)
+            XCTAssertEqual(result.catalogRevision, created.catalogRevision + 1)
+            let repaired = try Data(contentsOf: catalog)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: repaired) as? [String: Any])
+            let entries = try XCTUnwrap(json["entries"] as? [[String: Any]])
+            XCTAssertEqual(entries.compactMap { $0["workspaceID"] as? String }, [fixture.workspaceID.uuidString])
+
+            let missing = try Fixture(root: fixture.root).document("missing")
+            do {
+                _ = try await persistence.repairRecoveredCreate(document: missing, now: Date())
+                XCTFail("Missing workspace without a creation receipt must stay missing")
+            } catch DomainPersistenceError.stateConflict {}
+            XCTAssertEqual(try Data(contentsOf: catalog), repaired)
+        }
+
+        func testFirstSendInAnotherWorkspaceCompletesWhileAutosaveIsWriting() async throws {
+            let saving = expectation(description: "first workspace is saving")
+            let release = DispatchSemaphore(value: 0)
+            let first = try Fixture()
+            defer { first.remove() }
+            defer { release.signal() }
+            let other = Fixture(root: first.root)
+            let (authority, _) = first.authorityWithPersistence(guardPolicy: .init { replacement in
+                guard replacement.location == .savedDocument, replacement.workspaceID == first.workspaceID else { return }
+                saving.fulfill()
+                guard release.wait(timeout: .now() + 30) == .success else { throw CocoaError(.fileWriteUnknown) }
+            })
+            _ = try await first.makeDirty(authority)
+            let created = try await authority.execute(other.command(.createWorkspace(other.document("other"))))
+            XCTAssertEqual(created.disposition, .applied)
+            let save = Task { await authority.execute(first.command(.saveWorkspaceDocument(workspaceID: first.workspaceID))) }
+            await fulfillment(of: [saving], timeout: 5)
+
+            // Catalog membership must remain protected for the whole save.
+            let lock = first.runtimeRoot.appendingPathComponent("locks/workspace-catalog.lock")
+            let descriptor = Darwin.open(lock.path, O_RDWR)
+            guard descriptor >= 0 else { return XCTFail("Missing workspace catalog lock") }
+            let exclusive = flock(descriptor, LOCK_EX | LOCK_NB)
+            let lockError = errno
+            Darwin.close(descriptor)
+            XCTAssertEqual(exclusive, -1)
+            XCTAssertEqual(lockError, EWOULDBLOCK)
+
+            let sessionID = UUID()
+            let draft = try other.document("other", addingAgentSession: sessionID)
+            let sent = expectation(description: "unrelated first send committed before releasing the save")
+            let send = Task {
+                let result = await authority.execute(other.command(.replaceWorkingDocument(draft)))
+                sent.fulfill()
+                return result
+            }
+            await fulfillment(of: [sent], timeout: 5)
+            release.signal()
+            let bound = await send.value
+            let saved = await save.value
+            XCTAssertEqual(bound.disposition, .applied)
+            XCTAssertEqual(saved.disposition, .applied)
+            let reopened = await first.authority().readySnapshot()
+            let firstRecord = try XCTUnwrap(reopened.workspaces.first { $0.document.workspaceID == first.workspaceID })
+            let otherRecord = try XCTUnwrap(reopened.workspaces.first { $0.document.workspaceID == other.workspaceID })
+            XCTAssertNil(firstRecord.revisions.dirtyRevision)
+            XCTAssertEqual(otherRecord.document.metadata.contexts.last?.activeAgentSessionID, sessionID)
+            XCTAssertEqual(otherRecord.revisions.dirtyRevision, 2)
+        }
+
+        func testFirstSendQueuesBehindPhysicalSaveAndCanWithdrawBeforeWriting() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let saving = expectation(description: "autosave holds the catalog and workspace locks")
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            let (authority, persistence) = fixture.authorityWithPersistence(guardPolicy: .init { replacement in
+                guard replacement.location == .savedDocument else { return }
+                saving.fulfill()
+                guard release.wait(timeout: .now() + 30) == .success else { throw CocoaError(.fileWriteUnknown) }
+            })
+            let dirty = try await fixture.makeDirty(authority)
+            let savingDocument = try fixture.document("working-secret")
+            let save = fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))
+            let autosave = Task { await authority.execute(save) }
+            await fulfillment(of: [saving], timeout: 5)
+
+            // Observe admission while the real save is parked. No lock timeout or retry
+            // is needed to prove that the editor is waiting outside the file locks.
+            func submit(_ sessionID: UUID) async throws -> Task<DomainCommandOutcome, Never> {
+                let document = try fixture.document("working-secret", addingAgentSession: sessionID)
+                let edit = DomainWorkspaceCommandEnvelope(
+                    operationID: UUID(), expectedWorkspaceRevision: dirty.workingRevision,
+                    conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+                    command: .replaceWorkingDocument(document)
+                )
+                let task = Task {
+                    await authority.executeContextMutation(edit) {
+                        // The source check must see the completed save, even if
+                        // an older revision was on disk when this command queued.
+                        (try? Data(contentsOf: savingDocument.fileURL)) == savingDocument.documentBytes
+                    }
+                }
+                let deadline = ContinuousClock.now + .seconds(5)
+                while persistence.queuedWorkspaceWritesForTesting(fixture.workspaceID) == 0, ContinuousClock.now < deadline {
+                    await Task.yield()
+                }
+                XCTAssertEqual(persistence.queuedWorkspaceWritesForTesting(fixture.workspaceID), 1)
+                return task
+            }
+
+            let withdrawn = try await submit(UUID())
+            withdrawn.cancel()
+            let cancelled = await withdrawn.value
+            XCTAssertEqual(cancelled.errorCode, .cancelled)
+            XCTAssertEqual(persistence.queuedWorkspaceWritesForTesting(fixture.workspaceID), 0)
+
+            let sessionID = UUID()
+            let pending = try await submit(sessionID)
+            release.signal()
+            let saved = await autosave.value
+            let bound = await pending.value
+            XCTAssertEqual(saved.disposition, .applied)
+            XCTAssertEqual(bound.disposition, .applied)
+            let reopened = await fixture.authority().readySnapshot()
+            let record = try XCTUnwrap(reopened.workspaces.first)
+            XCTAssertEqual(record.document.metadata.contexts.count, 2)
+            XCTAssertEqual(record.document.metadata.contexts.last?.activeAgentSessionID, sessionID)
+            XCTAssertEqual(record.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
+        }
+
         func testConcurrentWorkingCommitAfterSavedCommitNeverRegressesSavedRevision() async throws {
             let fixture = try Fixture()
             defer { fixture.remove() }
@@ -646,7 +787,21 @@ private struct Fixture {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     }
 
+    init(root: URL) {
+        self.root = root
+    }
+
+    var runtimeRoot: URL {
+        root.appendingPathComponent(DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: "admission-diagnostics"))
+    }
+
     func authority() -> DomainWorkspaceContextAuthority {
+        authorityWithPersistence(guardPolicy: nil).0
+    }
+
+    func authorityWithPersistence(
+        guardPolicy: DomainDurableReplacementGuard?
+    ) -> (DomainWorkspaceContextAuthority, DomainPersistenceCoordinator) {
         let configuration = DomainRuntimeConfiguration(
             mode: .app,
             profileIdentifier: "admission-diagnostics",
@@ -654,10 +809,12 @@ private struct Fixture {
             workspaceStorageDirectory: root.appendingPathComponent("Workspaces"),
             eventDirectory: root.appendingPathComponent("Events"),
             temporaryDirectory: root.appendingPathComponent("tmp"),
-            externalReloadInterval: nil
+            externalReloadInterval: nil,
+            durableReplacementGuard: guardPolicy
         )
         let identity = DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 0, mode: .app, createdAt: Date())
-        return .init(identity: identity, persistence: .init(configuration: configuration, identity: identity), metrics: .disabled)
+        let persistence = DomainPersistenceCoordinator(configuration: configuration, identity: identity)
+        return (.init(identity: identity, persistence: persistence, metrics: .disabled), persistence)
     }
 
     func command(_ command: DomainWorkspaceCommand) -> DomainWorkspaceCommandEnvelope {
@@ -696,8 +853,7 @@ private struct Fixture {
         defer { XCTAssertEqual(chmod(directory, 0o700), 0) }
         let failed = await authority.execute(save)
         XCTAssertEqual(failed.errorCode, .persistenceFailure, failed.diagnostic ?? "")
-        let runtime = DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: "admission-diagnostics")
-        let url = root.appendingPathComponent(runtime).appendingPathComponent("working-journals/\(workspaceID.uuidString).json")
+        let url = runtimeRoot.appendingPathComponent("working-journals/\(workspaceID.uuidString).json")
         let journal = try JSONDecoder().decode(DomainWorkingJournal.self, from: Data(contentsOf: url))
         XCTAssertEqual(journal.pendingSave?.operationID, save.operationID)
     }

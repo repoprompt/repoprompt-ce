@@ -189,8 +189,8 @@ actor WorkspaceDocumentPreparation {
         return workspace
     }
 
-    /// First send writes the full model, including when rebasing on another editor's
-    /// changes. Never publish a projection that normalized an existing tab away.
+    /// First send must not adopt a projection that normalized an existing tab away,
+    /// including when rebasing on another editor's changes.
     func workspaceForAgentCreation(from document: DomainWorkspaceDocument) throws -> WorkspaceModel {
         try Task.checkCancellation()
         let workspace = try sessionWorkspace(from: document)
@@ -198,6 +198,24 @@ actor WorkspaceDocumentPreparation {
             throw CocoaError(.fileReadCorruptFile)
         }
         return workspace
+    }
+
+    struct DraftInsertion {
+        let draft: ComposeTabState
+        let legacyTab: ComposeTabState?
+    }
+
+    /// Encode only newly materialized tabs. Keep every existing tab in its
+    /// canonical form, including newer fields unknown to the app model.
+    func bindingAgentSession(
+        _ sessionID: UUID, to tabID: UUID, in document: DomainWorkspaceDocument, inserting insertion: DraftInsertion?
+    ) throws -> DomainWorkspaceDocument {
+        try Task.checkCancellation()
+        let encoder = JSONEncoder()
+        return try document.bindingAgentSession(
+            sessionID, to: tabID, insertingDraft: insertion.map { try encoder.encode($0.draft) },
+            legacyTab: (insertion?.legacyTab).map { try encoder.encode($0) }, modified: Date()
+        )
     }
 
     /// The session may have been named while the provider was preparing a reply.

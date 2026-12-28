@@ -36,6 +36,7 @@ package final class MCPDomainToolResourceAdmissionController: @unchecked Sendabl
     package enum Resource: Hashable, Sendable {
         case appWide
         case window(Int)
+        case workspace(UUID)
         case repository(String)
     }
 

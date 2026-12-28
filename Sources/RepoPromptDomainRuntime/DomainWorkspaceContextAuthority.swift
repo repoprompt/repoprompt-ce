@@ -740,11 +740,11 @@ actor DomainWorkspaceContextAuthority {
            let previousHealth,
            let previousWorkingRevision,
            let previousExecutionRevision,
-           previousDocument.executionContentDigest == nextDocument.executionContentDigest,
            previousDocument.fileURL == nextDocument.fileURL,
            previousHealth == nextHealth,
            nextWorkingRevision >= previousWorkingRevision,
-           nextWorkingRevision - previousWorkingRevision <= 1
+           nextWorkingRevision - previousWorkingRevision <= 1,
+           previousDocument.hasSameExecutionContent(as: nextDocument)
         {
             // Read registrations can raise the floor without changing the canonical record.
             if preservesCanonicalLineage { return previousExecutionRevision }
@@ -2430,14 +2430,6 @@ actor DomainWorkspaceContextAuthority {
             outcome: provisional,
             resultingWorkspaceID: document.workspaceID
         )
-        if let validatesOrigin {
-            guard await validatesOrigin(), !Task.isCancelled else {
-                return recordTransientOutcome(
-                    envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
-                    errorCode: .stateConflict, diagnostic: "agent_workspace_creation_revoked"
-                )
-            }
-        }
         do {
             let persisted = try await persistence.persistCreated(
                 document: document,
@@ -2445,6 +2437,7 @@ actor DomainWorkspaceContextAuthority {
                 operationID: envelope.operationID,
                 contextRevisions: contextRevisions,
                 operation: recorded,
+                validatesOrigin: validatesOrigin,
                 now: recorded.recordedAt
             )
             catalogRevision = persisted.catalogRevision
@@ -2487,6 +2480,11 @@ actor DomainWorkspaceContextAuthority {
             )
             recordMetric(envelope: envelope, outcome: outcome, byteCount: document.documentBytes.count)
             return outcome
+        } catch is DomainPersistenceCoordinator.OriginRevoked {
+            return recordTransientOutcome(
+                envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
+                errorCode: .stateConflict, diagnostic: "agent_workspace_creation_revoked"
+            )
         } catch let error as DomainPersistenceError {
             if case .stateConflict = error {
                 await refreshAfterCASConflict(
@@ -3010,11 +3008,6 @@ actor DomainWorkspaceContextAuthority {
                 #if DEBUG
                     await testBeforeWorkingPersistence?(document.workspaceID)
                 #endif
-                if let validatesOrigin {
-                    guard await validatesOrigin(), !Task.isCancelled else {
-                        return conflictOutcome(envelope, record: record, diagnostic: "originating_context_revoked")
-                    }
-                }
                 persisted = try await persistence.persistWorking(
                     document: document,
                     expectedRevision: before.workingRevision,
@@ -3024,9 +3017,12 @@ actor DomainWorkspaceContextAuthority {
                     operation: recorded,
                     requiresMatchingConsolidationLifecycle: requiresMatchingSavedDocument || isDurableReplay || requiresDirtyLifecycleFence,
                     requiresMatchingSavedDigest: requiresMatchingSavedDocument || isDurableReplay,
+                    validatesOrigin: validatesOrigin,
                     now: recorded.recordedAt
                 )
                 catalogRevision = max(catalogRevision, persisted.catalogRevision)
+            } catch is DomainPersistenceCoordinator.OriginRevoked {
+                return conflictOutcome(envelope, record: record, diagnostic: "originating_context_revoked")
             } catch let error as DomainPersistenceError {
                 if case .stateConflict = error {
                     await refreshAfterCASConflict(

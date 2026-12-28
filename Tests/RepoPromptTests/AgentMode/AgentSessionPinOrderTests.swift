@@ -646,6 +646,96 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         XCTAssertEqual(persistedTab.pinnedOrder, 0)
     }
 
+    func testForegroundFirstSendRebasesOntoAutosavedDraftAndPreservesOpaqueTabData() async throws {
+        let gate = PinRaceGate()
+        let harness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            commandWillExecute: { envelope in
+                if case .replaceWorkingDocument = envelope.command {
+                    await gate.pauseOnce()
+                }
+            }
+        )
+        let original = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let model = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(original).document.documentBytes)
+        var draft = try XCTUnwrap(model.composeTabs.first { $0.id == harness.tabID })
+        draft.isForegroundAgentDraft = true
+        try await mutateCanonicalWorkspace(in: harness) { workspace in
+            workspace.composeTabs.removeAll { $0.id == harness.tabID }
+        }
+        harness.session.initializeUnboundConversation(isForegroundDraft: true)
+        let submission = try claimFreshSubmission(in: harness)
+        defer { _ = harness.host.scope.submissions.release(submission) }
+        let pending = Task {
+            try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: draft)
+        }
+        await gate.waitUntilEntered()
+        let allocated = try XCTUnwrap(harness.session.activeAgentSessionID)
+
+        // Autosave publishes the same foreground tab before the initial working write.
+        // The latest canonical fields must win over the original presentation draft.
+        let peer = DomainWorkspaceAuthorityClient(store: harness.domain.workspaceStore, windowID: harness.host.routeID + 1)
+        let captured = await peer.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let snapshot = try XCTUnwrap(captured)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot.document.documentBytes) as? [String: Any])
+        var tabs = try XCTUnwrap(json["composeTabs"] as? [[String: Any]])
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(draft)) as? [String: Any])
+        saved["promptText"] = "newer prompt"
+        saved["future"] = ["keep": true]
+        tabs.append(saved)
+        json["composeTabs"] = tabs
+        let document = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONSerialization.data(withJSONObject: json), fileURL: snapshot.document.fileURL
+        )
+        let autosave = try await peer.replaceWorkingFailClosed(document, expectedWorkspaceRevision: snapshot.revisions.workingRevision)
+        await gate.open()
+        XCTAssertEqual(autosave.disposition, .applied)
+        let prepared = try await pending.value
+        XCTAssertTrue(prepared.command.isCurrent)
+        XCTAssertEqual(prepared.command.writer.identity.sessionID, allocated)
+        let latest = await peer.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let result = try XCTUnwrap(latest)
+        let updated = try XCTUnwrap(JSONSerialization.jsonObject(with: result.document.documentBytes) as? [String: Any])
+        let actual = try XCTUnwrap(updated["composeTabs"] as? [[String: Any]])
+        XCTAssertEqual(actual.count, tabs.count)
+        let bound = try XCTUnwrap(actual.first { ($0["id"] as? String) == harness.tabID.uuidString })
+        XCTAssertEqual(bound["activeAgentSessionID"] as? String, allocated.uuidString)
+        XCTAssertNil(bound["isForegroundAgentDraft"])
+        XCTAssertEqual(bound["promptText"] as? String, "newer prompt")
+        XCTAssertEqual(bound["future"] as? [String: Bool], ["keep": true])
+    }
+
+    func testLocalDraftFirstSendKeepsTheLegacyWorkspacePrompt() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: false)
+        let captured = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let snapshot = try XCTUnwrap(captured)
+        var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot.document.documentBytes) as? [String: Any])
+        raw.removeValue(forKey: "composeTabs")
+        raw.removeValue(forKey: "activeComposeTabID")
+        raw["currentPromptText"] = "unsaved legacy prompt"
+        raw["future"] = "keep"
+        let legacy = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONSerialization.data(withJSONObject: raw), fileURL: snapshot.document.fileURL
+        )
+        let written = try await harness.authority.replaceWorkingFailClosed(legacy, expectedWorkspaceRevision: snapshot.revisions.workingRevision)
+        XCTAssertEqual(written.disposition, .applied)
+        var draft = ComposeTabState(id: harness.tabID, name: "T2", promptText: "new chat")
+        draft.isForegroundAgentDraft = true
+        harness.session.initializeUnboundConversation(isForegroundDraft: true)
+        let submission = try claimFreshSubmission(in: harness)
+        defer { _ = harness.host.scope.submissions.release(submission) }
+        let prepared = try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: draft)
+        let latest = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let bytes = try XCTUnwrap(latest?.document.documentBytes)
+        let updated = try JSONDecoder().decode(WorkspaceModel.self, from: bytes)
+        XCTAssertEqual(updated.composeTabs.map(\.promptText), ["unsaved legacy prompt", "new chat"])
+        XCTAssertEqual(updated.activeComposeTabID, updated.composeTabs.first?.id)
+        XCTAssertNil(updated.composeTabs.first?.activeAgentSessionID)
+        XCTAssertEqual(updated.composeTabs.last?.activeAgentSessionID, prepared.command.writer.identity.sessionID)
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        XCTAssertEqual(result["future"] as? String, "keep")
+    }
+
     func testPinDuringRunStartDoesNotAbortFirstMessage() async throws {
         let harness = try await makeHarness(boundCanonicalCarrier: true)
         let command = try harness.host.scope.admit(session: harness.session)
