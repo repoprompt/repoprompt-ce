@@ -2,6 +2,7 @@ import AppKit
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import SwiftUI
 import XCTest
 
 /// Regression coverage for the crash-relaunch session clobber:
@@ -1151,6 +1152,33 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             XCTAssertEqual(window.tabbingMode, .automatic)
             XCTAssertFalse(window.isVisible)
         }
+    }
+
+    /// The launch window is a SwiftUI scene whose sidebar runs up behind the toolbar. Workspaces
+    /// restored into AppKit-built windows must look the same.
+    func testRestoredWindowRunsItsSidebarUnderTheToolbarLikeTheLaunchWindow() throws {
+        let controller = NSHostingController(rootView: NavigationSplitView {
+            Text("Sidebar")
+                .toolbar { ToolbarItem(placement: .primaryAction) { Button("New") {} } }
+        } detail: {
+            Text("Detail")
+        })
+        controller.sceneBridgingOptions = .all
+        let window = RestoredWorkspaceWindow.hosting(controller)
+        defer { window.contentViewController = nil }
+        for _ in 0 ..< 100 where window.toolbar == nil {
+            window.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        window.layoutIfNeeded()
+
+        XCTAssertNotNil(window.toolbar, "Sanity: the split view must bridge its toolbar into the window")
+        let content = try XCTUnwrap(window.contentView)
+        XCTAssertGreaterThan(
+            content.convert(content.bounds, to: nil).maxY, window.contentLayoutRect.maxY,
+            "Content must extend behind the toolbar, as it does in the launch window"
+        )
+        XCTAssertFalse(window.isVisible)
     }
 
     func testInterruptedQuitKeepsLiveOrderOfCompletedGroup() {
