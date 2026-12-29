@@ -111,11 +111,15 @@ extension AgentModeViewModel {
         let selectedAgent = session.selectedAgent
         let selectedModel = session.selectedModelRaw
         let selectedEffort = session.selectedReasoningEffortRaw
+        let selectedClaudeEffort = session.selectedAgent.usesClaudeTooling
+            ? claudeCoordinator.currentClaudeEffortLevel(for: session).rawValue
+            : session.selectedClaudeEffortRaw
         let modelParameters = session.acpModelParameterSelections
         let autoEdit = session.autoEditEnabled
         let includesInterview = interviewFirst
         let routerConfiguration = modelRouterSettingsStore.modelRouterConfiguration()
         let autoEffort = modelRouterSettingsStore.autoEffortConfiguration()
+        let autoWorkflow = modelRouterSettingsStore.autoWorkflowConfiguration()
         let history = repromptIncludesRecentChat ? AgentRepromptHistory.make(
             items: session.items, compactedAt: session.contextCompactedAt, hasActiveTurn: session.runState.isActive,
             completedUserItemIDs: AgentRepromptHistory.closedRequestIDs(in: session.transcript)
@@ -155,11 +159,13 @@ extension AgentModeViewModel {
                     && session.selectedAgent == selectedAgent
                     && session.selectedModelRaw == selectedModel
                     && session.selectedReasoningEffortRaw == selectedEffort
+                    && session.selectedClaudeEffortRaw == selectedClaudeEffort
                     && session.acpModelParameterSelections == modelParameters
                     && session.autoEditEnabled == autoEdit
                     && interviewFirst == includesInterview
                     && modelRouterSettingsStore.modelRouterConfiguration() == routerConfiguration
                     && modelRouterSettingsStore.autoEffortConfiguration() == autoEffort
+                    && modelRouterSettingsStore.autoWorkflowConfiguration() == autoWorkflow
             },
             // Which session is visible is deliberately not part of this: a rewrite outlives a switch.
             isCurrent: { [weak self, weak session] in

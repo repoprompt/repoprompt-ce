@@ -90,11 +90,12 @@ extension AgentModeViewModel {
         if session.hasDraftIntake {
             return .refused(message: "Wait for the attachment to finish importing before queueing this message.")
         }
+        // Must precede canQueueComposerMessage, which folds a busy rewrite into .notEligible.
+        if session.runState.isActive, repromptOperations[tabID]?.phase.isBusy == true {
+            return .refused(message: "Wait for Re-prompt to finish before queueing this draft.")
+        }
         guard canQueueComposerMessage(for: session) else {
             return onlyForFollowUp ? .refused(message: "Cannot queue this message right now. Your draft is unchanged.") : .notEligible
-        }
-        if repromptOperations[tabID]?.phase.isBusy == true {
-            return .refused(message: "Wait for Re-prompt to finish before queueing this draft.")
         }
         if let reason = composerSubmitDisabledReason(tabID: tabID, session: session) {
             return .refused(message: reason)

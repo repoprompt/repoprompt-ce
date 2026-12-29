@@ -1558,9 +1558,53 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         }
     }
 
-    private func checkExecutionChangeDuringAutomaticReprompt(_ change: (AgentRepromptTestFixture) -> Void) async throws {
+    func testChangingAutoWorkflowDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        try await checkExecutionChangeDuringAutomaticReprompt { fixture in
+            let enabled = fixture.store.autoWorkflowConfiguration().enabled
+            fixture.store.setAutoWorkflowEnabled(!enabled)
+        }
+    }
+
+    func testChangingClaudeEffortDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        try await checkExecutionChangeDuringAutomaticReprompt(
+            configureSession: { fixture in
+                fixture.session.selectedAgent = .claudeCode
+                fixture.session.selectedModelRaw = "claude-opus-5-5"
+                fixture.viewModel.applySessionToBindings(fixture.session)
+                fixture.viewModel.setClaudeEffortLevel(.medium)
+            },
+            change: { fixture in
+                fixture.viewModel.setClaudeEffortLevel(.high)
+            }
+        )
+    }
+
+    func testIdleSessionWithBusyRewriteReturnsNotEligibleWhenQueueing() async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
+        let session = fixture.session
+        let vm = fixture.viewModel
+        fixture.enableReprompt()
+        let gate = AgentRepromptStartGate()
+        defer { Task { await gate.release() } }
+        vm.repromptService = .init(transport: { _, _, publish in
+            try await publish("Partial")
+            _ = await gate.wait()
+            try await publish(" rewrite")
+        })
+        XCTAssertTrue(try fixture.begin(text: "First draft"))
+        try await AsyncTestWait.waitUntil("partial rewrite", timeout: 5) { session.draftText == "Partial" }
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID), .notEligible)
+        await gate.release()
+    }
+
+    private func checkExecutionChangeDuringAutomaticReprompt(
+        configureSession: (AgentRepromptTestFixture) -> Void = { _ in },
+        change: (AgentRepromptTestFixture) -> Void
+    ) async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        configureSession(fixture)
         fixture.enableReprompt()
         fixture.viewModel.setRepromptMode(.sendAutomatically)
         let vm = fixture.viewModel
