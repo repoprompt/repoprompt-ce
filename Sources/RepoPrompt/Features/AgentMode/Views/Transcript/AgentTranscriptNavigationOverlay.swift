@@ -369,12 +369,21 @@ struct ModernTranscriptScrollContainer<Content: View>: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Resolve at the rail so approval updates do not invalidate the routed workspace.
+    @Entry var transcriptNavigationBlocked: @MainActor () -> Bool = { false }
+}
+
 /// Observes only `AgentTranscriptScrollOverlayButtonStore` so toggling the floating
 /// navigation controls during scrolling never re-evaluates the transcript `ScrollView`
 /// or `LazyVStack`.
 @MainActor
 struct AgentTranscriptScrollOverlayButtons: View {
+    @Environment(\.agentWindowIsFocused) private var windowIsFocused
+    @Environment(\.transcriptNavigationBlocked) private var navigationBlocked
+
     let store: AgentTranscriptScrollOverlayButtonStore
+    let showsNavigationRail: Bool
     let composerBottomInset: CGFloat
     let onForceDetach: () -> Void
     let onScrollToTop: () -> Void
@@ -399,7 +408,7 @@ struct AgentTranscriptScrollOverlayButtons: View {
                 }
             #endif
 
-            if store.showsNavigationRail {
+            if showsNavigationRail {
                 VStack(spacing: 2) {
                     navRailButton(
                         systemImage: "arrow.up.to.line",
@@ -500,7 +509,7 @@ struct AgentTranscriptScrollOverlayButtons: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .localKeyboardShortcut(shortcut)
+        .localKeyboardShortcut(shortcut, isActive: !isDisabled && windowIsFocused && !navigationBlocked())
         .localShortcutTooltip(tooltip, for: shortcut)
         .accessibilityIdentifier(identifier)
     }

@@ -2401,7 +2401,9 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         let send = try XCTUnwrap(LocalKeyboardShortcut.swiftUIShortcut(for: .repromptSendOriginal))
         XCTAssertEqual(send.key, KeyEquivalent("o"))
         XCTAssertEqual(send.modifiers, [.command, .shift])
+    }
 
+    func testTranscriptShortcutsRespectActiveScopeRemapsAndRemoval() throws {
         let transcriptNames: [(KeyboardShortcuts.Name, KeyEquivalent, SwiftUI.EventModifiers)] = [
             (.transcriptScrollToTop, .upArrow, [.command, .option]),
             (.transcriptScrollToBottom, .downArrow, [.command, .option]),
@@ -2416,6 +2418,15 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
             let converted = try XCTUnwrap(LocalKeyboardShortcut.swiftUIShortcut(for: name), "\(name.rawValue) should convert to SwiftUI shortcut")
             XCTAssertEqual(converted.key, expectedKey, "\(name.rawValue) must map special arrow keys to SwiftUI KeyEquivalent")
             XCTAssertEqual(converted.modifiers, expectedModifiers)
+            XCTAssertNil(LocalKeyboardShortcut.swiftUIShortcut(for: name, isActive: false))
+
+            let remap = KeyboardShortcuts.Shortcut(carbonKeyCode: kVK_PageDown, carbonModifiers: cmdKey | optionKey)
+            KeyboardShortcuts.setShortcut(remap, for: name)
+            let current = try XCTUnwrap(LocalKeyboardShortcut.swiftUIShortcut(for: name))
+            XCTAssertEqual(current.key, .pageDown)
+            XCTAssertEqual(current.modifiers, [.command, .option])
+            KeyboardShortcuts.setShortcut(nil, for: name)
+            XCTAssertNil(LocalKeyboardShortcut.swiftUIShortcut(for: name))
         }
     }
 

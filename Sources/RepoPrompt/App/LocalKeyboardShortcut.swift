@@ -50,8 +50,8 @@ enum LocalKeyboardShortcut {
 
     /// SwiftUI equivalent of the current, enabled assignment, for `.keyboardShortcut(_:)` on local buttons.
     @MainActor
-    static func swiftUIShortcut(for name: KeyboardShortcuts.Name) -> SwiftUI.KeyboardShortcut? {
-        guard isEnabled, let shortcut = KeyboardShortcuts.getShortcut(for: name),
+    static func swiftUIShortcut(for name: KeyboardShortcuts.Name, isActive: Bool = true) -> SwiftUI.KeyboardShortcut? {
+        guard isActive, isEnabled, let shortcut = KeyboardShortcuts.getShortcut(for: name),
               let keyEquivalent = swiftUIKeyEquivalent(for: shortcut)
         else { return nil }
         var modifiers: SwiftUI.EventModifiers = []
@@ -118,15 +118,12 @@ private struct LocalShortcutTooltip: ViewModifier {
 /// live without invalidating the parent view.
 private struct LocalKeyboardShortcutModifier: ViewModifier {
     let name: KeyboardShortcuts.Name
+    let isActive: Bool
     private let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     func body(content: Content) -> some View {
         let _ = display.localLabel(for: name)
-        if let shortcut = LocalKeyboardShortcut.swiftUIShortcut(for: name) {
-            content.keyboardShortcut(shortcut)
-        } else {
-            content
-        }
+        content.keyboardShortcut(LocalKeyboardShortcut.swiftUIShortcut(for: name, isActive: isActive))
     }
 }
 
@@ -136,7 +133,7 @@ extension View {
     }
 
     /// Applies the current assignment of a local binding; no shortcut when cleared.
-    func localKeyboardShortcut(_ name: KeyboardShortcuts.Name) -> some View {
-        modifier(LocalKeyboardShortcutModifier(name: name))
+    func localKeyboardShortcut(_ name: KeyboardShortcuts.Name, isActive: Bool = true) -> some View {
+        modifier(LocalKeyboardShortcutModifier(name: name, isActive: isActive))
     }
 }

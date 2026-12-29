@@ -2006,7 +2006,6 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             _ = (
                 store.showScrollToBottom,
                 store.showScrollToTop,
-                store.showResponseHopControls,
                 store.canHopToPreviousResponse,
                 store.canHopToNextResponse,
                 store.hasExpandableToolContent,
@@ -2020,7 +2019,6 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         store.update(
             showScrollToBottom: true,
             showScrollToTop: true,
-            showResponseHopControls: true,
             canHopToPreviousResponse: true,
             canHopToNextResponse: false,
             hasExpandableToolContent: true,
@@ -2030,7 +2028,6 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertEqual(firstChangeCount.withLock { $0 }, 1)
         XCTAssertTrue(store.showScrollToTop)
         XCTAssertTrue(store.showScrollToBottom)
-        XCTAssertTrue(store.showResponseHopControls)
         XCTAssertTrue(store.canHopToPreviousResponse)
         XCTAssertFalse(store.canHopToNextResponse)
         XCTAssertTrue(store.hasExpandableToolContent)
@@ -2041,7 +2038,6 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             _ = (
                 store.showScrollToBottom,
                 store.showScrollToTop,
-                store.showResponseHopControls,
                 store.canHopToPreviousResponse,
                 store.canHopToNextResponse,
                 store.hasExpandableToolContent,
@@ -2055,7 +2051,6 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         store.update(
             showScrollToBottom: true,
             showScrollToTop: true,
-            showResponseHopControls: true,
             canHopToPreviousResponse: true,
             canHopToNextResponse: false,
             hasExpandableToolContent: true,
@@ -2063,24 +2058,33 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             showStressForceDetach: false
         )
         XCTAssertEqual(redundantChangeCount.withLock { $0 }, 0)
+    }
 
-        store.update(
-            showsNavigationRail: true,
-            showScrollToBottom: false,
-            showScrollToTop: false,
-            showResponseHopControls: false,
-            canHopToPreviousResponse: false,
-            canHopToNextResponse: false,
-            hasExpandableToolContent: false,
-            areToolsBulkFolded: false,
-            showStressForceDetach: false
-        )
-        XCTAssertTrue(store.showsNavigationRail, "Rail stays visible and stable when buttons are grayed out")
-        XCTAssertFalse(store.showScrollToTop)
-        XCTAssertFalse(store.showScrollToBottom)
-        XCTAssertFalse(store.canHopToPreviousResponse)
-        XCTAssertFalse(store.canHopToNextResponse)
-        XCTAssertFalse(store.hasExpandableToolContent)
+    func testTranscriptRailRemainsAvailableForArchivedOnlyContentAndTracksThePane() {
+        var snapshot = AgentTranscriptUISnapshot.empty
+        XCTAssertFalse(snapshot.showsNavigationRail)
+        snapshot.archivedBlocks = [
+            .init(
+                id: "archived", kind: .standaloneAssistant, turnID: UUID(), retentionTier: .archived,
+                rows: [.assistant("Saved answer", sequenceIndex: 1)], isArchived: true
+            )
+        ]
+        snapshot.panePresentation = .transcript
+        XCTAssertTrue(snapshot.presentation.visibleBlocks.isEmpty)
+        XCTAssertTrue(snapshot.showsNavigationRail)
+
+        let controls = AgentTranscriptScrollOverlayButtonStore()
+        controls.update(showScrollToBottom: false, hasExpandableToolContent: true, areToolsBulkFolded: true, showStressForceDetach: false)
+        XCTAssertTrue(controls.areToolsBulkFolded)
+        XCTAssertTrue(controls.hasExpandableToolContent)
+        controls.update(showScrollToBottom: false, showStressForceDetach: false)
+        XCTAssertFalse(controls.hasExpandableToolContent)
+        XCTAssertTrue(snapshot.showsNavigationRail)
+
+        snapshot.panePresentation = .restoring
+        XCTAssertFalse(snapshot.showsNavigationRail)
+        snapshot.panePresentation = .welcome
+        XCTAssertFalse(snapshot.showsNavigationRail)
     }
 
     func testExpandAllThenFoldToolsKeepsTheSameMountedAssistantOpen() {

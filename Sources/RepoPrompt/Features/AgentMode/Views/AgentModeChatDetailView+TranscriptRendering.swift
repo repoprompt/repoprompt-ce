@@ -32,6 +32,7 @@ extension AgentModeChatDetailView {
 
             AgentTranscriptScrollOverlayButtons(
                 store: scrollEngine.scrollOverlayButtonStore,
+                showsNavigationRail: transcriptSnapshot.showsNavigationRail,
                 composerBottomInset: composerBottomInset,
                 onForceDetach: {
                     #if DEBUG

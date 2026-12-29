@@ -336,12 +336,9 @@ struct AgentModeChatDetailView: View {
         let canHopPrevious = hasMultipleResponses && (currentIndex > 0 || hasLoadableOlderHistory)
         let canHopNext = hasMultipleResponses && (currentIndex < responseIDs.count - 1 || !isNearBottom)
         let hasFoldedContent = hasFoldedTranscriptContent
-        let showsRail = transcriptSnapshot.panePresentation == .transcript && !visibleTranscriptBlocks.isEmpty
         scrollEngine.scrollOverlayButtonStore.update(
-            showsNavigationRail: showsRail,
             showScrollToBottom: shouldShowScrollToBottomButton,
             showScrollToTop: shouldShowScrollToTopButton,
-            showResponseHopControls: hasMultipleResponses,
             canHopToPreviousResponse: canHopPrevious,
             canHopToNextResponse: canHopNext,
             hasExpandableToolContent: hasExpandableToolContent || hasFoldedContent,
