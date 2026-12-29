@@ -138,20 +138,20 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                 if let liveSession = context.agentMode.sessions.values.first(where: {
                     $0.activeAgentSessionID == sessionID && matchesWorkspaceScope($0)
                 }) {
-                    let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: liveSession)
+                    let liveState = AgentSessionRuntimeStore.readLiveTranscriptState(for: liveSession)
                     transcript = liveState.transcript
                     liveMutationRevision = liveState.mutationRevision
-                    liveOwnerID = ObjectIdentifier(liveSession)
-                    liveToolResults = liveSession.ephemeralToolResultPayloadByItemID
+                    liveOwnerID = liveState.ownerIdentity
+                    liveToolResults = liveState.ephemeralToolResultPayloads
                     if includesChatConfiguration {
                         let capabilities = context.agentMode.mcpSessionSelectionCapabilities(
-                            tabID: liveSession.tabID, sessionID: sessionID,
+                            tabID: liveState.tabID, sessionID: sessionID,
                             discoveryAgents: context.agentMode.remoteDiscoveryAgents()
                         )
                         chatConfiguration = Self.chatConfiguration(
-                            agent: liveSession.selectedAgent.rawValue,
-                            model: liveSession.selectedModelRaw,
-                            reasoningEffort: liveSession.selectedReasoningEffortRaw,
+                            agent: liveState.selectedAgent.rawValue,
+                            model: liveState.selectedModelRaw,
+                            reasoningEffort: liveState.selectedReasoningEffortRaw,
                             capabilities: capabilities
                         )
                     }
@@ -159,32 +159,32 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                 }
             }
         case let .found(detached):
-            let liveSession = detached.session
-            let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: liveSession)
-            transcript = liveState.transcript
-            liveMutationRevision = liveState.mutationRevision
-            liveOwnerID = ObjectIdentifier(liveSession)
-            liveToolResults = liveSession.ephemeralToolResultPayloadByItemID
-            if includesChatConfiguration {
-                let availability = detached.host.workspaceActivation?.modelAvailability ?? .current
-                let discoveryAgents = AgentModeViewModel.remoteDiscoveryAgents(
-                    availability: availability,
-                    codexCoordinator: detached.host.codexCoordinator
-                )
-                let capabilities = AgentModeViewModel.remoteSessionSelectionCapabilities(
-                    for: liveSession,
-                    availability: availability,
-                    discoveryAgents: discoveryAgents
-                )
-                let rawEffort = liveSession.selectedAgent.usesClaudeNativeRuntime
-                    ? liveSession.selectedClaudeEffortRaw
-                    : liveSession.selectedReasoningEffortRaw
-                chatConfiguration = Self.chatConfiguration(
-                    agent: liveSession.selectedAgent.rawValue,
-                    model: liveSession.selectedModelRaw,
-                    reasoningEffort: rawEffort,
-                    capabilities: capabilities
-                )
+            if let liveState = detached.writer.readLiveTranscriptState() {
+                transcript = liveState.transcript
+                liveMutationRevision = liveState.mutationRevision
+                liveOwnerID = liveState.ownerIdentity
+                liveToolResults = liveState.ephemeralToolResultPayloads
+                if includesChatConfiguration {
+                    let availability = detached.host.workspaceActivation?.modelAvailability ?? .current
+                    let discoveryAgents = AgentModeViewModel.remoteDiscoveryAgents(
+                        availability: availability,
+                        codexCoordinator: detached.host.codexCoordinator
+                    )
+                    let capabilities = AgentModeViewModel.remoteSessionSelectionCapabilities(
+                        for: detached.session,
+                        availability: availability,
+                        discoveryAgents: discoveryAgents
+                    )
+                    let rawEffort = liveState.selectedAgent.usesClaudeNativeRuntime
+                        ? liveState.selectedClaudeEffortRaw
+                        : liveState.selectedReasoningEffortRaw
+                    chatConfiguration = Self.chatConfiguration(
+                        agent: liveState.selectedAgent.rawValue,
+                        model: liveState.selectedModelRaw,
+                        reasoningEffort: rawEffort,
+                        capabilities: capabilities
+                    )
+                }
             }
         }
 
@@ -589,14 +589,14 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         let detachedLiveEntries: [RemoteHistoryEntry] = detachedWriters.compactMap { detached in
             if let workspaceScope, detached.workspaceID != workspaceScope { return nil }
             if let workspaceID, detached.workspaceID != workspaceID { return nil }
-            let session = detached.session
+            guard let summary = detached.writer.readConversationTailSnapshot() else { return nil }
             return RemoteHistoryEntry(
                 id: detached.sessionID,
                 workspaceID: detached.workspaceID.uuidString,
                 sessionName: RemoteDetachedCanonicalHostResolver.displayName(for: detached),
-                lastActivityAt: max(session.lastActivityAt, session.activeAgentRunStartedAt ?? .distantPast),
-                turnCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-                runState: AgentModeRemoteSessionQueryService.mapRunState(session.runState)
+                lastActivityAt: max(summary.lastActivityAt, summary.activeAgentRunStartedAt ?? .distantPast),
+                turnCount: summary.canonicalVisibleRowCount,
+                runState: AgentModeRemoteSessionQueryService.mapRunState(summary.runState)
             )
         }
         if let workspaceID, !visited.contains(workspaceID),

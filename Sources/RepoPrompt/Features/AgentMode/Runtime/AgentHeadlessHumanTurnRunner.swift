@@ -3,66 +3,30 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-/// The local composer and a shared reader must identify the same run before Stop is admitted.
-struct AgentRunCancelTarget: Equatable {
-    let tabID: UUID
-    let expectedRunID: UUID?
-    let expectedActiveAgentSessionID: UUID?
-    let expectedRunAttemptID: UUID?
-    let expectedPendingUserInputReceipt: CodexServerRequestReceipt?
-    var expectedPendingComposerAttemptID: UUID?
-    var expectedPendingComposerSession: ObjectIdentifier?
-
+extension AgentRunCancelTarget {
     @MainActor
     static func capture(
         tabID: UUID,
         session: AgentTabSession,
         expectedPendingUserInputReceipt: CodexServerRequestReceipt? = nil
     ) -> Self {
-        AgentRunCancelTarget(
+        AgentSessionRuntimeStore.captureCancelTarget(
             tabID: tabID,
-            expectedRunID: session.runID,
-            expectedActiveAgentSessionID: session.activeAgentSessionID,
-            expectedRunAttemptID: session.activeRunAttemptID,
-            expectedPendingUserInputReceipt: expectedPendingUserInputReceipt,
-            expectedPendingComposerAttemptID: session.composerStartCancellation?.canWithdraw(on: session) == true
-                ? session.composerStartCancellation?.attemptID : nil,
-            expectedPendingComposerSession: session.composerStartCancellation?.canWithdraw(on: session) == true
-                ? ObjectIdentifier(session) : nil
+            session: session,
+            expectedPendingUserInputReceipt: expectedPendingUserInputReceipt
         )
     }
 }
 
-/// Captured with the displayed transcript, before a button schedules any asynchronous work.
-struct AgentSharedTurnTarget: Equatable {
-    let cancellation: AgentRunCancelTarget
-    let fence: AgentRunStartStopFence
-    let provider: AgentProviderKind
-    let model: String
-    let state: AgentSessionRunState
-
+extension AgentSharedTurnTarget {
     @MainActor
     init(_ session: AgentTabSession) {
-        cancellation = .capture(
-            tabID: session.tabID, session: session,
-            expectedPendingUserInputReceipt: session.pendingUserInputRequest?.receipt
-        )
-        fence = AgentRunStartStopFence(session: session)
-        provider = session.selectedAgent
-        model = session.selectedModelRaw
-        state = session.runState
+        self = AgentSessionRuntimeStore.captureSharedTurnTarget(for: session)
     }
 
     @MainActor
     func permitsSubmission(to session: AgentTabSession) -> Bool {
-        // The new claim may install its own pending start. Its identity is checked by submissions.
-        fence.permitsStart(of: session) && fence == AgentRunStartStopFence(session: session)
-            && provider == session.selectedAgent && model == session.selectedModelRaw
-            && cancellation.expectedRunID == session.runID
-            && cancellation.expectedRunAttemptID == session.activeRunAttemptID
-            && cancellation.expectedActiveAgentSessionID == session.activeAgentSessionID
-            && cancellation.expectedPendingUserInputReceipt == session.pendingUserInputRequest?.receipt
-            && state == session.runState && !session.terminalCommitInProgress
+        AgentSessionRuntimeStore.permitsSubmission(self, to: session)
     }
 }
 

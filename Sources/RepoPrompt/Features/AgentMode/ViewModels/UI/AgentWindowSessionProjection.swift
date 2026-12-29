@@ -175,14 +175,16 @@ final class AgentWindowSessionProjection: Identifiable {
     }
 
     func send(_ text: String, expected: AgentSharedTurnTarget? = nil) async -> AgentModeViewModel.UserTurnSubmissionResult {
-        guard !Task.isCancelled, let writer = currentWriter, writer.session.hasLoadedPersistedState,
-              !writer.session.terminalCommitInProgress,
-              expected == nil || expected == AgentSharedTurnTarget(writer.session),
+        guard !Task.isCancelled, let writer = currentWriter,
+              let readSnapshot = writer.readPeerTranscriptSnapshot(),
+              readSnapshot.hasLoadedPersistedState,
+              !readSnapshot.terminalCommitInProgress,
+              expected == nil || expected == readSnapshot.turnTarget,
               let actions = resolvedActions
         else {
             return .blocked(message: "Session changed. Check the current chat before sending.")
         }
-        let input = PeerInput(reader: self, text: text, turn: AgentSharedTurnTarget(writer.session))
+        let input = PeerInput(reader: self, text: text, turn: readSnapshot.turnTarget)
         let result = await actions.submit(text, peerInput: input)
         if result == .submitted { input.accepted() }
         return result
@@ -238,7 +240,7 @@ final class AgentWindowSessionProjection: Identifiable {
     @discardableResult
     func stop(_ target: AgentRunCancelTarget) async -> Bool {
         guard !Task.isCancelled, let writer = currentWriter,
-              AgentSharedTurnTarget(writer.session).cancellation == target,
+              writer.readSharedTurnTarget()?.cancellation == target,
               let actions = resolvedActions
         else { return false }
         return await actions.stop(target)
@@ -326,11 +328,7 @@ final class AgentWindowSessionProjection: Identifiable {
     }
 
     func latestAnswer(interactionID: UUID, questionID: String) -> AgentAskUserDraft? {
-        guard let pending = currentWriter?.session.pendingAskUser,
-              pending.interaction.id == interactionID,
-              pending.interaction.questions.contains(where: { $0.id == questionID })
-        else { return nil }
-        return pending.draftsByQuestionID[questionID] ?? AgentAskUserDraft()
+        currentWriter?.readAskUserDraft(interactionID: interactionID, questionID: questionID)
     }
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
@@ -341,7 +339,7 @@ final class AgentWindowSessionProjection: Identifiable {
             questionID: questionID,
             draft: draft
         ) {
-            transcript.publishAnswers(context.command.writer.session.pendingAskUser)
+            transcript.publishAnswers(context.command.writer.readPendingAskUser())
         }
     }
 
@@ -352,7 +350,7 @@ final class AgentWindowSessionProjection: Identifiable {
             interactionID: interactionID,
             index: index
         ) {
-            transcript.publishAnswers(context.command.writer.session.pendingAskUser)
+            transcript.publishAnswers(context.command.writer.readPendingAskUser())
         }
     }
 

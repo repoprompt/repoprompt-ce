@@ -389,23 +389,8 @@ enum RemoteDetachedCanonicalHostResolver {
     static func currentLiveTranscriptState(
         for session: AgentTabSession
     ) -> (transcript: AgentTranscript, mutationRevision: UInt64) {
-        let combinedRevision = session.remoteTranscriptMutationRevision
-            &+ UInt64(bitPattern: Int64(session.sourceItemsRevision))
-        if session.derivedTranscriptSyncState?.sourceItemsRevision == session.sourceItemsRevision
-            || session.items.isEmpty
-        {
-            return (session.transcript, combinedRevision)
-        }
-        let derived = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-            existingTranscript: session.transcript,
-            workingItems: session.items,
-            terminalState: session.runState,
-            nextSequenceIndex: session.nextSequenceIndex,
-            protection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(
-                for: session, transcript: session.transcript
-            )
-        )
-        return (derived, combinedRevision)
+        let state = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        return (state.transcript, state.mutationRevision)
     }
 }
 
