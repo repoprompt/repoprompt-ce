@@ -149,23 +149,23 @@ final class AgentRunningSessionTranscript: Identifiable {
 
     @discardableResult
     private func update(_ writer: AgentSessionRuntimeStore.Writer) -> Task<Void, Never>? {
-        let session = writer.session
         let detached = writer.hasDetachedCanonicalHost
         if isDetached != detached { isDetached = detached }
-        guard hasCarrier, writer.scope.store.deletionStatus(sessionID) == .live,
-              !isRetainedSession || writer.isRetainedTranscriptSource
+        guard hasCarrier,
+              !isRetainedSession || writer.isRetainedTranscriptSource,
+              let state = writer.readPeerReadiness()
         else {
             // Keep observing until the writer actually releases its claim.
             snapshot = nil
             isLoading = false
             return nil
         }
-        if session.terminalCommitInProgress {
+        if state.terminalCommitInProgress {
             if snapshot == nil { isLoading = true }
             return nil
         }
-        let readiness = session.qualifiedRestorationReadiness
-        guard session.hasLoadedPersistedState, !isRetainedSession || readiness.isAuthoritative else {
+        let readiness = state.restorationReadiness
+        guard state.hasLoadedPersistedState, !isRetainedSession || readiness.isAuthoritative else {
             snapshot = nil
             if case .failedBeforeConfiguration = readiness.creationState?.phase {
                 isLoading = false
@@ -175,14 +175,21 @@ final class AgentRunningSessionTranscript: Identifiable {
             return nil
         }
         if writer.scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
-            for: session,
+            for: writer.session,
             reason: .liveMutation
         ) {
             if snapshot == nil { isLoading = true }
-            return session.derivedTranscriptRefreshTask
+            return writer.session.derivedTranscriptRefreshTask
+        }
+        // With coalescing off, catch-up can replace the rows synchronously without
+        // publishing another observation. Read the completed projection here.
+        guard let readSnapshot = writer.readPeerTranscriptSnapshot() else {
+            snapshot = nil
+            isLoading = false
+            return nil
         }
         if isLoading { isLoading = false }
-        let updated = Self.makeSnapshot(writer)
+        let updated = Self.makeSnapshot(writer: writer, readSnapshot: readSnapshot)
         if snapshot != updated { snapshot = updated }
         // The preparation gate can open without changing any displayed values.
         onSnapshotUpdated?(updated)
@@ -196,57 +203,60 @@ final class AgentRunningSessionTranscript: Identifiable {
         snapshot?.pendingInteraction = .askUser(pending)
     }
 
-    private static func makeSnapshot(_ writer: AgentSessionRuntimeStore.Writer) -> Snapshot {
-        let session = writer.session
-        let working = session.workingTranscriptProjection
-        let archive = session.archivedTranscriptSnapshot
+    private static func makeSnapshot(
+        writer: AgentSessionRuntimeStore.Writer,
+        readSnapshot: AgentSessionRuntimeStore.LivePeerTranscriptReadSnapshot
+    ) -> Snapshot {
         let host = writer.currentCanonicalHost
         let activation = host?.workspaceActivation
         let availability = activation?.modelAvailability ?? .current
         let modelDisplayName = AgentModelCatalog.displayName(
-            for: session.selectedModelRaw,
-            agentKind: session.selectedAgent,
+            for: readSnapshot.selectedModelRaw,
+            agentKind: readSnapshot.selectedAgent,
             availability: availability,
             includeEffortSuffix: false
         )
-        let effortDisplayName = effortLabel(for: session)
+        let effortDisplayName = effortLabel(for: readSnapshot)
         let isRetained = activation?.retainedCarrierSessionID == writer.identity.sessionID
         let canHandOff: Bool = if isRetained {
             host != nil
                 && host?.retainedControlRegistration == nil
-                && session.mcpControlContext == nil
-                && writer.scope.settlement(for: session).canJoinHostDrain
+                && !readSnapshot.isMCPControlled
+                && writer.scope.settlement(for: writer.session).canJoinHostDrain
         } else {
             writer.hasDetachedCanonicalHost
         }
-        let runningStatus = session.runningStatusText?.trimmingCharacters(in: .whitespacesAndNewlines)
         return Snapshot(
-            archivedRows: archive.rows,
-            workingRows: working.workingRows,
-            runState: session.runState,
-            runningStatusText: runningStatus?.isEmpty == false ? runningStatus : nil,
-            selectedAgent: session.selectedAgent,
-            providerDisplayName: session.selectedAgent.displayName,
+            archivedRows: readSnapshot.archivedRows,
+            workingRows: readSnapshot.workingRows,
+            runState: readSnapshot.runState,
+            runningStatusText: readSnapshot.runningStatusText,
+            selectedAgent: readSnapshot.selectedAgent,
+            providerDisplayName: readSnapshot.selectedAgent.displayName,
             modelDisplayName: modelDisplayName,
             effortDisplayName: effortDisplayName,
-            turn: AgentSharedTurnTarget(session),
-            isStopping: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
-            isMCPControlled: session.mcpControlContext != nil || host?.retainedControlRegistration != nil,
+            turn: readSnapshot.turnTarget,
+            isStopping: readSnapshot.isStopping,
+            isMCPControlled: readSnapshot.isMCPControlled || host?.retainedControlRegistration != nil,
             canHandOffToLocalTab: canHandOff,
-            pendingInteraction: pendingInteraction(for: session, interactions: writer.scope.installedInteractions)
+            pendingInteraction: pendingInteraction(
+                from: readSnapshot.pendingInteraction,
+                writer: writer,
+                interactions: writer.scope.installedInteractions
+            )
         )
     }
 
-    private static func effortLabel(for session: AgentTabSession) -> String? {
-        if session.selectedAgent.usesClaudeTooling {
-            let raw = session.selectedClaudeEffortRaw ?? session.selectedReasoningEffortRaw
+    private static func effortLabel(for readSnapshot: AgentSessionRuntimeStore.LivePeerTranscriptReadSnapshot) -> String? {
+        if readSnapshot.selectedAgent.usesClaudeTooling {
+            let raw = readSnapshot.selectedClaudeEffortRaw ?? readSnapshot.selectedReasoningEffortRaw
             if let parsed = ClaudeCodeEffortLevel.parse(raw) {
                 return parsed.displayName
             }
             let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed?.isEmpty == false ? trimmed?.capitalized : nil
         }
-        let raw = session.selectedReasoningEffortRaw
+        let raw = readSnapshot.selectedReasoningEffortRaw
         if let parsed = CodexReasoningEffort.parse(raw) {
             return parsed.displayName
         }
@@ -255,48 +265,42 @@ final class AgentRunningSessionTranscript: Identifiable {
     }
 
     private static func pendingInteraction(
-        for session: AgentTabSession,
+        from interaction: AgentSessionRuntimeStore.LivePendingInteractionSnapshot?,
+        writer: AgentSessionRuntimeStore.Writer,
         interactions: AgentSessionInteractionRuntime?
     ) -> PendingInteraction? {
-        if let request = session.pendingCodexHookReview {
-            let strict = interactions?.isCodexHookApprovalStrictModeEnabled(for: session) ?? true
+        guard let interaction else { return nil }
+        switch interaction {
+        case let .codexHookReview(request):
+            let strict = interactions?.isCodexHookApprovalStrictModeEnabled(for: writer.session) ?? true
             return .codexHookReview(request, isStrictModeEnabled: strict)
-        }
-        if let review = session.pendingApplyEditsReview {
+        case let .applyEditsReview(review):
             return .applyEditsReview(review)
-        }
-        if let mergeReview = session.pendingWorktreeMergeReview {
+        case let .worktreeMergeReview(mergeReview):
             return .worktreeMergeReview(mergeReview)
-        }
-        if let approval = session.pendingApproval {
-            let allowsRemembered: Bool = if session.permissionProfile != .mcpSafeDefaults,
+        case let .approval(approval):
+            let allowsRemembered: Bool = if writer.session.permissionProfile != .mcpSafeDefaults,
                                             let decision = approval.rememberedDecision
             {
                 AgentSessionInteractionRuntime.allowsApprovalDecision(
                     decision,
                     request: approval,
-                    session: session,
+                    session: writer.session,
                     rememberExplicitSessionApproval: true
                 )
             } else {
                 false
             }
             return .approval(approval, allowsRememberedDecision: allowsRemembered)
-        }
-        if let request = session.pendingPermissionsRequest {
+        case let .permissions(request):
             return .permissions(request)
-        }
-        if let request = session.pendingMCPElicitationRequest {
+        case let .mcpElicitation(request):
             return .mcpElicitation(request)
-        }
-        if let request = session.pendingUserInputRequest {
-            let allowsRemembered = session.codexControllerFeatureState?.computerUseEnabled != true
-            return .userInput(request, allowsRememberedDecision: allowsRemembered)
-        }
-        if let pendingAskUser = session.pendingAskUser {
+        case let .userInput(request, allowsRememberedDecision):
+            return .userInput(request, allowsRememberedDecision: allowsRememberedDecision)
+        case let .askUser(pendingAskUser):
             return .askUser(pendingAskUser)
         }
-        return nil
     }
 }
 
@@ -307,9 +311,12 @@ extension AgentSessionRuntimeStore.Scope {
         workspaceID: UUID, tabID: UUID, sessionID: UUID, title: String?
     ) -> AgentRunningSessionTranscript? {
         guard case let .unique(writer) = resolveWriter(workspaceID: workspaceID, sessionID: sessionID),
-              writer.scope !== self, writer.session.tabID == tabID, writer.session.runState.isActive,
-              writer.session.hasLoadedPersistedState, !writer.session.terminalCommitInProgress,
-              writer.scope.store.deletionStatus(sessionID) == .live
+              writer.scope !== self,
+              let state = writer.readPeerReadiness(),
+              state.tabID == tabID,
+              state.runState.isActive,
+              state.hasLoadedPersistedState,
+              !state.terminalCommitInProgress
         else { return nil }
         let displayName = title ?? writer.scope.persistence.composition?.displayName(tabID) ?? "Agent Session"
         return AgentRunningSessionTranscript(writer: writer, title: displayName)

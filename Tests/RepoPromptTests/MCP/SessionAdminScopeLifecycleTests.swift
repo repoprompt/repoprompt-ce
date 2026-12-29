@@ -10142,7 +10142,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 )
             }
             childSession.pendingUserInputRequest = pendingQuestion(generation: 1)
-            let obsoleteQuestion = AgentSharedTurnTarget(childSession).cancellation
+            let obsoleteQuestion = AgentSessionRuntimeStore.captureSharedTurnTarget(for: childSession).cancellation
             childSession.pendingUserInputRequest = pendingQuestion(generation: 2)
             let stoppedReplacement = await reopened.stop(obsoleteQuestion)
             XCTAssertFalse(stoppedReplacement)
@@ -10236,7 +10236,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
 
             try await AsyncTestWait.waitUntil("first turn is live and visible") {
                 childSession.runState.isActive && !childSession.claudeExpectedTurnIDs.isEmpty
-                    && reopened.transcript.snapshot?.turn == AgentSharedTurnTarget(childSession)
+                    && reopened.transcript.snapshot?.turn == AgentSessionRuntimeStore.captureSharedTurnTarget(for: childSession)
             }
             let active = try XCTUnwrap(reopened.transcript.snapshot?.turn)
             let activeRunID = try XCTUnwrap(active.cancellation.expectedRunID)
@@ -10257,7 +10257,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertFalse(childSession.items.contains { $0.text.contains("discard this late steer") })
             XCTAssertEqual(childSession.runID, activeRunID)
             try await AsyncTestWait.waitUntil("reader receives the new Stop generation") {
-                reopened.transcript.snapshot?.turn == AgentSharedTurnTarget(childSession)
+                reopened.transcript.snapshot?.turn == AgentSessionRuntimeStore.captureSharedTurnTarget(for: childSession)
             }
             let steer = await reopened.send("steer live subagent", expected: reopened.transcript.snapshot?.turn)
             XCTAssertEqual(steer, .submitted)

@@ -292,7 +292,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         rebuildLiveTranscript(transcript: transcript, items: items, state: state)
     }
 
-    private nonisolated static func rebuildLiveTranscript(
+    nonisolated static func rebuildLiveTranscript(
         transcript: AgentTranscript, items: [AgentChatItem], state: AgentDerivedTranscriptSyncState
     ) -> AgentTranscript {
         AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(

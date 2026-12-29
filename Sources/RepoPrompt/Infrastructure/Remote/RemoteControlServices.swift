@@ -335,13 +335,15 @@ enum RemoteDetachedCanonicalHostResolver {
         expectedWorkspaceID: UUID? = nil,
         windows: [WindowState]? = nil
     ) -> LookupResult {
+        guard AgentSessionRuntimeStore.shared.deletionStatus(sessionID) == .live else { return .conflicting }
         switch AgentSessionRuntimeStore.shared.resolveWriter(
             sessionID: sessionID,
             expectedWorkspaceID: expectedWorkspaceID
         ) {
-        case .conflicting:
+        case .conflicting, .unavailable(.bindingTransition):
+            // An outgoing binding may still be installed in the window until the transition commits.
             return .conflicting
-        case .unavailable:
+        case .unavailable(.absent), .unavailable(.unscopedBinding):
             return .absent
         case let .unique(writer):
             guard AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
@@ -382,30 +384,6 @@ enum RemoteDetachedCanonicalHostResolver {
             return fallback
         }
         return candidate
-    }
-
-    /// Includes raw mutations while the canonical transcript refresh is pending.
-    /// The source items cover only the working suffix of a compacted transcript.
-    static func currentLiveTranscriptState(
-        for session: AgentTabSession
-    ) -> (transcript: AgentTranscript, mutationRevision: UInt64) {
-        let combinedRevision = session.remoteTranscriptMutationRevision
-            &+ UInt64(bitPattern: Int64(session.sourceItemsRevision))
-        if session.derivedTranscriptSyncState?.sourceItemsRevision == session.sourceItemsRevision
-            || session.items.isEmpty
-        {
-            return (session.transcript, combinedRevision)
-        }
-        let derived = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-            existingTranscript: session.transcript,
-            workingItems: session.items,
-            terminalState: session.runState,
-            nextSequenceIndex: session.nextSequenceIndex,
-            protection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(
-                for: session, transcript: session.transcript
-            )
-        )
-        return (derived, combinedRevision)
     }
 }
 
@@ -601,15 +579,10 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 )
                 let runState = Self.indexedRunState(for: entry, live: live)
                 let transcriptRevision: UInt64? = if let live {
-                    {
-                        let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: live)
-                        return revisionTracker?.observeLive(
-                            sessionID: entry.id,
-                            transcript: liveState.transcript,
-                            mutationRevision: liveState.mutationRevision,
-                            ownerID: ObjectIdentifier(live)
-                        )
-                    }()
+                    revisionTracker?.observeLive(
+                        sessionID: entry.id,
+                        live: AgentSessionRuntimeStore.readLiveTranscriptState(for: live)
+                    )
                 } else if let cached = revisionTracker?.cachedPersistedRevision(sessionID: entry.id, savedAt: entry.savedAt) {
                     cached
                 } else if bootstrapIDs == nil, revisionTracker?.revision(for: entry.id) != nil,
@@ -696,13 +669,8 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 availability: availability,
                 discoveryAgents: discoveryAgents
             )
-            let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: session)
-            let transcriptRevision = revisionTracker?.observeLive(
-                sessionID: sessionID,
-                transcript: liveState.transcript,
-                mutationRevision: liveState.mutationRevision,
-                ownerID: ObjectIdentifier(session)
-            )
+            guard let liveState = detached.writer.readLiveTranscriptState() else { continue }
+            let transcriptRevision = revisionTracker?.observeLive(sessionID: sessionID, live: liveState)
             let activity: String? = switch runState {
             case .opening, .working: session.runningStatusText
             case .waitingForInput: session.waitingPrompt
@@ -756,9 +724,9 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
         tabID: UUID,
         liveByTabID: [UUID: AgentModeViewModel.TabSession]
     ) -> AgentModeViewModel.TabSession? {
-        guard let live = liveByTabID[tabID], live.activeAgentSessionID == entryID else {
-            return nil
-        }
+        guard let live = liveByTabID[tabID], live.activeAgentSessionID == entryID,
+              !live.bindingTransitionInProgress, AgentSessionRuntimeStore.shared.deletionStatus(entryID) == .live
+        else { return nil }
         return live
     }
 
