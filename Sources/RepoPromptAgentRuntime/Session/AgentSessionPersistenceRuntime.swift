@@ -551,6 +551,7 @@ package final class AgentSessionPersistenceRuntime {
             name: sessionName, snapshot: persistableSnapshot
         )
         guard let saveToken = makeSaveCommitToken(for: session, workspace: workspace),
+              saveToken.sourceItemsRevision == preparation.sourceItemsRevision,
               isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
         else {
             if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {

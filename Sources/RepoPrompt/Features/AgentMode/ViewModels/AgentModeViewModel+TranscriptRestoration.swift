@@ -283,7 +283,15 @@ extension AgentModeViewModel {
               retainsCancelledLocalDrift(session),
               canPresentDerivedTranscript(for: session, requiringLoadedPersistedState: false)
         else { return false }
-        guard retainsCancelledLocalDrift(session) else { return false }
+        // This cancelled load intentionally stays unhydrated. Canonical work continued
+        // while hidden, so materialize the retained local rows before presenting them.
+        let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)
+        if !AgentSessionTranscriptRefreshRuntime.canReuseDisplayProjection(for: session, projectionProtection: protection) {
+            refreshDerivedTranscriptState(for: session, reason: .liveMutation, publishActivePresentation: false)
+        }
+        guard session.tabID == currentTabID, retainsCancelledLocalDrift(session),
+              canPresentDerivedTranscript(for: session, requiringLoadedPersistedState: false)
+        else { return false }
         _ = publishTranscriptPresentation(from: session)
         return true
     }

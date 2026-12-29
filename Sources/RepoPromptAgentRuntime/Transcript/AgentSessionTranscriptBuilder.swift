@@ -350,7 +350,7 @@ package enum AgentSessionTranscriptBuilder {
             trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
             trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
         )
-        let projectionCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: core.sanitizedTranscript)
+        let projectionCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: core.sanitizedTranscript, replyPresentation: true)
         let canonicalVisibleRowCount = projectionCounts.canonicalVisibleRowCount
         #if DEBUG || EDIT_FLOW_PERF
             core.performanceSnapshot.lastPayloadCaptureDurationMS = core.payloadCaptureDurationMS

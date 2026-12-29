@@ -1616,6 +1616,28 @@ extension AgentTranscriptRestorationLifecycleTests {
             XCTAssertTrue(presentedIDs.contains(laterItem.id), "later local send is presented; got \(presentedIDs)")
             XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .transcript)
             XCTAssertFalse(session.hasLoadedPersistedState, "no completion latch")
+
+            // A hidden cancelled load can update canonical state without rendering any rows.
+            let vm = fixture.viewModel
+            vm.test_setAllowsScheduledDerivedTranscriptRefreshWithoutPromptManager(true)
+            let other = UUID()
+            vm.test_setCurrentTabIDOverride(other)
+            vm.test_publishLoadingTranscriptPresentation(tabID: other)
+            let hidden = AgentChatItem.user("Written while hidden", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(hidden)
+            await vm.test_drainScheduledDerivedTranscriptRefresh(tabID: fixture.tabID)
+            XCTAssertEqual(session.transcript.turns.last?.request?.id, hidden.id)
+            XCTAssertFalse(session.workingTranscriptProjection.workingRows.contains { $0.id == hidden.id })
+
+            vm.test_setCurrentTabIDOverride(fixture.tabID)
+            vm.onTabChanged(fixture.tabID)
+            let reopened = vm.ui.transcript.snapshot
+            XCTAssertEqual(reopened.presentation.workingRows.last?.id, hidden.id)
+            XCTAssertFalse(reopened.isHydrated)
+            XCTAssertFalse(session.hasLoadedPersistedState)
+            XCTAssertNil(session.persistedLoadTask)
+            let entries = await fixture.gate.entries
+            XCTAssertEqual(entries, 1)
         }
     }
 }

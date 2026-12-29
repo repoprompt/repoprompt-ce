@@ -350,6 +350,15 @@ package extension AgentTabSession {
         case .persistedSessionHydration, .routeActivation, .clearedChat, .stressHarnessReset, .testOverride:
             .invalidate
         }
+        // Retire superseded work before notifying observers. A finishing off-main refresh
+        // already cleared its own task and must still publish the compacted result.
+        pendingSourceItemsMutationSummary = nil
+        pendingDerivedTranscriptRefreshReason = nil
+        if reason != .retentionCompaction || derivedTranscriptRefreshTask != nil {
+            derivedTranscriptRefreshGeneration &+= 1
+        }
+        derivedTranscriptRefreshTask?.cancel()
+        derivedTranscriptRefreshTask = nil
         commitSourceItems(
             items,
             dispatch: .silent,
@@ -357,11 +366,6 @@ package extension AgentTabSession {
             localInputIdentity: localInputIdentity,
             diagnosticContext: "setItemsSilently reason=\(reason.rawValue)"
         )
-        pendingSourceItemsMutationSummary = nil
-        pendingDerivedTranscriptRefreshReason = nil
-        derivedTranscriptRefreshGeneration &+= 1
-        derivedTranscriptRefreshTask?.cancel()
-        derivedTranscriptRefreshTask = nil
     }
 
     @discardableResult
@@ -513,14 +517,14 @@ package extension AgentTabSession {
     /// A late acceptance can arrive after a marker moves from the live suffix into history.
     /// Let the transcript retire its identity with the last retained anchor.
     func containsHostMarkerID(_ id: UUID) -> Bool {
-        if liveItemIDs.contains(id) || fullTranscriptProjection.rowAnchorIndex[id] != nil {
-            return true
-        }
-        guard displayProjectionTranscriptRevision != remoteTranscriptMutationRevision else {
-            return false
+        if liveItemIDs.contains(id) { return true }
+        if displayProjectionMatchesTranscript {
+            return fullTranscriptProjection.rowAnchorIndex[id] != nil
         }
         return transcript.turns.contains { turn in
-            turn.request?.id == id || turn.allActivities.contains { $0.id == id }
+            turn.request?.id == id || turn.responseSpans.contains { span in
+                span.activities.contains { $0.id == id }
+            }
         }
     }
 

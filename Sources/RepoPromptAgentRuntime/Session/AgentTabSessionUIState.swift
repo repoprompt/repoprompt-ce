@@ -31,13 +31,13 @@ package struct AgentTabSessionUIState {
     package var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
     package var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
     package var pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
-    package var derivedTranscriptRefreshBuildsDisplayProjection = false
+    package var derivedTranscriptRefreshReaders: AgentSessionPresentationRuntime.DisplayReaderSnapshot?
     package var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity?
     package var derivedTranscriptRefreshTask: Task<Void, Never>? {
         didSet {
             if derivedTranscriptRefreshTask == nil {
                 pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
-                derivedTranscriptRefreshBuildsDisplayProjection = false
+                derivedTranscriptRefreshReaders = nil
                 derivedTranscriptRefreshMembership = nil
             }
         }
@@ -200,9 +200,9 @@ package extension AgentTabSession {
         set { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = newValue }
     }
 
-    var derivedTranscriptRefreshBuildsDisplayProjection: Bool {
-        get { uiState.derivedTranscriptRefreshBuildsDisplayProjection }
-        set { uiState.derivedTranscriptRefreshBuildsDisplayProjection = newValue }
+    var derivedTranscriptRefreshReaders: AgentSessionPresentationRuntime.DisplayReaderSnapshot? {
+        get { uiState.derivedTranscriptRefreshReaders }
+        set { uiState.derivedTranscriptRefreshReaders = newValue }
     }
 
     var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity? {
@@ -228,6 +228,11 @@ package extension AgentTabSession {
     var displayProjectionSyncState: AgentDerivedTranscriptSyncState? {
         get { uiState.displayProjectionSyncState }
         set { uiState.displayProjectionSyncState = newValue }
+    }
+
+    /// The display can lag the canonical transcript even if the source revision did not move.
+    var displayProjectionMatchesTranscript: Bool {
+        displayProjectionTranscriptRevision == remoteTranscriptMutationRevision
     }
 
     var displayProjectionTranscriptRevision: UInt64? {

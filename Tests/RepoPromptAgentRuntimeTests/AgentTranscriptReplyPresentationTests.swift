@@ -210,6 +210,10 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             }
             XCTAssertEqual(count, renderedCount)
             XCTAssertEqual(
+                AgentTranscriptProjectionBuilder.projectionCounts(for: transcript, replyPresentation: true),
+                AgentTranscriptProjectionBuilder.projectionCounts(for: projection)
+            )
+            XCTAssertEqual(
                 AgentTranscriptProjectionBuilder.groupedHistoryWouldCollapse(in: turn, detailedToolTailLimit: toolBudget, replyPresentation: true),
                 projection.workingBlocks.contains { $0.kind == .groupedHistory }
             )
@@ -865,6 +869,10 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             transcript.turns[0].conclusionActivityID = nil
             let before = AgentTranscriptProjectionBuilder.build(from: transcript)
             let presentation = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], replyPresentation: true).projection
+            XCTAssertEqual(
+                AgentTranscriptProjectionBuilder.projectionCounts(for: transcript, replyPresentation: true),
+                AgentTranscriptProjectionBuilder.projectionCounts(for: presentation)
+            )
             let blocks = tier == .archived ? presentation.archivedBlocks : presentation.workingBlocks
             let answerBlock = try XCTUnwrap(blocks.first { $0.kind == .standaloneAssistant && $0.activityIDs.contains(answer.id) }, "tier=\(tier)")
             let groups = blocks.filter { $0.kind == .groupedHistory }

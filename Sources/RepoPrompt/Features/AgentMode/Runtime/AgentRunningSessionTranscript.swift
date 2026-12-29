@@ -51,7 +51,9 @@ final class AgentRunningSessionTranscript: Identifiable {
     private(set) var snapshot: Snapshot?
     private(set) var interactiveRouteRevision: UInt64 = 0
     @ObservationIgnored private var observation: AnyCancellable?
-    @ObservationIgnored private var runtimeObservations: [AgentRuntimeSubscription] = []
+    private let trigger = PassthroughSubject<Void, Never>()
+    @ObservationIgnored private var writerObservation: AgentRuntimeSubscription?
+    @ObservationIgnored private var transcriptObservation: AgentRuntimeSubscription?
     @ObservationIgnored private var deletion: AnyCancellable?
     @ObservationIgnored var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
     @ObservationIgnored var onWriterReleased: (@MainActor () -> Void)?
@@ -73,7 +75,6 @@ final class AgentRunningSessionTranscript: Identifiable {
             guard store?.deletionStatus(identity.sessionID) == .deleted else { return }
             self?.invalidate()
         }
-        let trigger = PassthroughSubject<Void, Never>()
         // The projection installs its callbacks after initialization. Resolve them at delivery time.
         observation = trigger
             .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
@@ -97,16 +98,18 @@ final class AgentRunningSessionTranscript: Identifiable {
                     isLoading = false
                 }
             }
-        runtimeObservations = [
-            writer.scope.store.observeWriterRunStateChanges { ids in
-                guard ids.contains(identity.sessionID) else { return }
-                trigger.send(())
-            },
-            writer.scope.presentation.observeTranscriptChanges(for: writer.session) {
-                trigger.send(())
-            }
-        ]
+        writerObservation = writer.scope.store.observeWriterRunStateChanges { [trigger] ids in
+            guard ids.contains(identity.sessionID) else { return }
+            trigger.send(())
+        }
+        observeTranscript(of: writer)
         update(writer)
+    }
+
+    private func observeTranscript(of writer: AgentSessionRuntimeStore.Writer) {
+        transcriptObservation = writer.scope.presentation.observeTranscriptChanges(for: writer.session) { [trigger] in
+            trigger.send(())
+        }
     }
 
     @ObservationIgnored private var hasCarrier = true
@@ -115,11 +118,13 @@ final class AgentRunningSessionTranscript: Identifiable {
         guard available != hasCarrier else { return }
         hasCarrier = available
         guard available else {
+            transcriptObservation = nil
             snapshot = nil
             isLoading = false
             return
         }
         if let writer, writer.identity == writerIdentity, observation != nil {
+            observeTranscript(of: writer)
             update(writer)
         } else {
             onWriterReleased?()
@@ -128,7 +133,8 @@ final class AgentRunningSessionTranscript: Identifiable {
 
     private func invalidate() {
         observation = nil
-        runtimeObservations.removeAll()
+        writerObservation = nil
+        transcriptObservation = nil
         deletion = nil
         isLoading = false
         snapshot = nil
