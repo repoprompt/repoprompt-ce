@@ -664,6 +664,17 @@ package extension AgentTabSession {
         return true
     }
 
+    /// A rebuilt working transcript preserves unmatched full turns. Only discard an exact
+    /// request that still has the empty response created during optimistic import.
+    func hasUnansweredTail(matching item: AgentChatItem) -> Bool {
+        guard item.kind == .user, let tail = transcript.turns.last, tail.retentionTier == .full,
+              tail.conclusionActivityID == nil, tail.request == AgentTranscriptRequestAnchor(from: item)
+        else { return false }
+        guard let span = tail.responseSpans.first else { return true }
+        return tail.responseSpans.count == 1 && span.activities.isEmpty && span.providerTurnID == nil
+            && span.collapsedSummary == nil
+    }
+
     @discardableResult
     func removeItem(at index: Int) -> AgentChatItem? {
         guard items.indices.contains(index) else { return nil }
@@ -683,6 +694,13 @@ package extension AgentTabSession {
         // A rolled-back optimistic user turn never became a retained local submission.
         // Keep provider-accepted evidence if a later UI cleanup removes its bubble.
         automationTurnAudit.removeAll { $0.turnID == removed.id && !$0.providerTurnAccepted }
+        if index == items.count, removed.kind == .user, removed.userInputOrigin == nil, !removed.hasNonLocalProvenance,
+           !automationTurnAudit.contains(where: { $0.turnID == removed.id && $0.providerTurnAccepted }),
+           transcript.turns.last?.recordedRequestReply != true, transcript.turns.last?.terminalState != .completed,
+           transcript.turns.last?.responseSpans.first?.runID == nil, hasUnansweredTail(matching: removed)
+        {
+            transcript.turns.removeLast()
+        }
         reconcileIncrementalEphemeralPayload(previousItem: removed, updatedItem: nil)
         rebuildToolCorrelationIndexes()
         finishIncrementalSourceItemsMutation(.remove(index: index, itemKind: removed.kind))

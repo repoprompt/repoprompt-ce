@@ -2804,7 +2804,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 )
                 agent.releaseComposerSubmitClaim(claim)
                 guard result == .submitted else { return XCTFail("Expected dispatch during transcript reconciliation: \(result)") }
+                // An active turn keeps live input until the exact writer reconciles the save.
+                try await host.scope.persistence.flushSaveRequired(writer: command.writer).get()
                 XCTAssertFalse(session.items.contains { $0.id == hidden.id })
+                XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == prompt })
             case .remoteFollowUp:
                 let service = WindowRemoteAgentControlService(windowStatesManager: .shared)
                 remoteSubmission = Task {

@@ -1213,6 +1213,10 @@ import XCTest
             try await verifySharedSessionHandoff(childSelectedOnEntry: true, lateCleanup: true)
         }
 
+        func testSharedQuestionDoesNotRevealAfterChangingTabsDuringProjection() async throws {
+            try await verifySharedSessionHandoff(childSelectedOnEntry: false, lateCleanup: false, switchDuringLoad: true)
+        }
+
         /// Deliver the real release notification while the visit is suspended, then simulate
         /// a cleanup deadline. The writer and the handoff still use the production registry.
         private final class LateCleanupVisit: PreparedAgentSessionRuntimeRegistry {
@@ -1273,7 +1277,7 @@ import XCTest
             }
         }
 
-        private func verifySharedSessionHandoff(childSelectedOnEntry: Bool, lateCleanup: Bool) async throws {
+        private func verifySharedSessionHandoff(childSelectedOnEntry: Bool, lateCleanup: Bool, switchDuringLoad: Bool = false) async throws {
             let foreground = ComposeTabState(name: "Foreground")
             let sessionID = UUID()
             let lane = ComposeTabState(name: "Child", activeAgentSessionID: sessionID)
@@ -1331,6 +1335,41 @@ import XCTest
                     let route = AgentSessionDeepLinkRoute(
                         workspaceID: workspace.id, tabID: lane.id, sessionID: sessionID, interactionID: approval.id
                     )
+                    if switchDuringLoad {
+                        let model = first.agentModeViewModel
+                        model.setAgentModeActive(true)
+                        let gate = fixture.makeGate()
+                        let entered = OSAllocatedUnfairLock(initialState: false)
+                        writer.session.displayProjectionTranscriptRevision = nil
+                        AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: lane.id) { _ in
+                            entered.withLock { $0 = true }
+                            await gate.wait()
+                        }
+                        defer {
+                            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: lane.id, nil)
+                            gate.release()
+                        }
+                        let reveals = model.notificationAttention.revealRequests.sink { tabID in
+                            XCTAssertNotEqual(tabID, lane.id, "A superseded route must not reveal the pending approval")
+                        }
+                        defer { reveals.cancel() }
+                        let pending = Task { await first.routeToAgentSession(route, validatedWorkspace: active) }
+                        defer { pending.cancel() }
+                        try await AsyncTestWait.waitUntil("the selected reader is building its first snapshot") {
+                            entered.withLock { $0 } && model.ui.sharedSession.current?.transcript.isLoading == true
+                        }
+                        fixture.ownAgentHostForCleanup(model.runtimeHost)
+                        XCTAssertNil(model.ui.sharedSession.current?.transcript.snapshot)
+                        await first.promptManager.switchComposeTab(foreground.id)
+                        gate.release()
+                        let result = await pending.value
+                        XCTAssertEqual(result, .tabUnavailable)
+                        XCTAssertEqual(first.promptManager.activeComposeTabID, foreground.id)
+                        XCTAssertNil(model.ui.sharedSession.current)
+                        XCTAssertEqual(writer.session.pendingApproval?.id, approval.id)
+                        XCTAssertTrue(writer.isCurrent)
+                        return
+                    }
                     for window in [first, second] {
                         let model = window.agentModeViewModel
                         model.setAgentModeActive(true)
@@ -1436,6 +1475,11 @@ import XCTest
                     let runningRoute = AgentSessionDeepLinkRoute(workspaceID: workspace.id, tabID: carrier.id, sessionID: runningID)
                     let running = await window.routeToAgentSession(runningRoute, validatedWorkspace: active, canReadRunningTranscript: true)
                     XCTAssertEqual(running, .routed)
+                    let reader = try XCTUnwrap(viewModel.ui.runningSessionTranscript.transcript)
+                    try await AsyncTestWait.waitUntil("the running history reader publishes its initial snapshot") {
+                        reader.snapshot != nil
+                    }
+                    XCTAssertTrue(viewModel.ui.runningSessionTranscript.transcript === reader)
                     XCTAssertEqual(viewModel.ui.runningSessionTranscript.transcript?.snapshot?.workingRows.first?.text, "Running history")
                     XCTAssertTrue(viewModel.sessions[carrier.id] === idleSession)
                     XCTAssertEqual(idleSession.activeAgentSessionID, idleID)
@@ -1693,6 +1737,10 @@ import XCTest
                         writer.session.runState = state
                         await window.promptManager.switchComposeTab(child.id)
                         let reader = try XCTUnwrap(vm.ui.sharedSession.current?.transcript)
+                        try await AsyncTestWait.waitUntil("the retained child reader publishes its initial snapshot") {
+                            reader.snapshot != nil
+                        }
+                        XCTAssertTrue(vm.ui.sharedSession.current?.transcript === reader)
                         XCTAssertEqual(reader.snapshot?.workingRows.first?.text, message.text)
                         XCTAssertEqual(reader.snapshot?.runState, state)
                         XCTAssertEqual(vm.ui.sharedSession.current?.hasInteractiveRoute, false)

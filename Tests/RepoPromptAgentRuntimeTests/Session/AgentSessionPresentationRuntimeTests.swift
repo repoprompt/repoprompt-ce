@@ -614,6 +614,39 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertTrue(session.fullTranscriptProjection.rowAnchorIndex.isEmpty)
     }
 
+    func testRemovingRetainedUserBubbleKeepsItsCanonicalRequest() async throws {
+        let (scope, session) = makeLoadedWriter()
+        var request = AgentChatItem.user("Retained", sequenceIndex: 0)
+        request.userInputOrigin = .localComposer
+        session.appendItem(request)
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertEqual(session.transcript.turns.last?.request?.id, request.id)
+        XCTAssertEqual(session.removeItem(at: 0)?.id, request.id)
+        await session.derivedTranscriptRefreshTask?.value
+        let retained = try XCTUnwrap(session.transcript.turns.last?.request)
+        XCTAssertEqual(retained.id, request.id)
+        XCTAssertEqual(retained.userInputOrigin, .localComposer)
+        XCTAssertTrue(scope.sessions[session.tabID] === session)
+    }
+
+    func testRemovingUserBubblePreservesAnEmptyResponseWithRunIdentity() async throws {
+        let (scope, session) = makeLoadedWriter()
+        let request = AgentChatItem.user("Started", sequenceIndex: 0)
+        session.appendItem(request)
+        await session.derivedTranscriptRefreshTask?.value
+        let runID = UUID()
+        var turn = try XCTUnwrap(session.transcript.turns.first)
+        var span = try XCTUnwrap(turn.responseSpans.first)
+        span.runID = runID
+        turn.responseSpans = [span]
+        session.transcript.turns = [turn]
+        XCTAssertEqual(session.removeItem(at: 0)?.id, request.id)
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertEqual(session.transcript.turns.first?.request?.id, request.id)
+        XCTAssertEqual(session.transcript.turns.first?.responseSpans.first?.runID, runID)
+        XCTAssertTrue(scope.sessions[session.tabID] === session)
+    }
+
     func testHiddenToolReconciliationPublishesTheOnlyVisibleRequestOnce() async throws {
         let (scope, session) = makeLoadedWriter()
         var deliveries: [[String]] = []

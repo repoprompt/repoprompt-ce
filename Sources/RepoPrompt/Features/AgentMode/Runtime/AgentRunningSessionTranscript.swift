@@ -140,7 +140,15 @@ final class AgentRunningSessionTranscript: Identifiable {
         snapshot = nil
     }
 
-    private func update(_ writer: AgentSessionRuntimeStore.Writer) {
+    /// A route can join this exact display build. Unconfigured, retired and terminal
+    /// writers have no display work for the route to wait on.
+    func refreshForRoute(_ writer: AgentSessionRuntimeStore.Writer) -> Task<Void, Never>? {
+        guard observation != nil, writer.identity == writerIdentity, writer.isCurrent else { return nil }
+        return update(writer)
+    }
+
+    @discardableResult
+    private func update(_ writer: AgentSessionRuntimeStore.Writer) -> Task<Void, Never>? {
         let session = writer.session
         let detached = writer.hasDetachedCanonicalHost
         if isDetached != detached { isDetached = detached }
@@ -150,11 +158,11 @@ final class AgentRunningSessionTranscript: Identifiable {
             // Keep observing until the writer actually releases its claim.
             snapshot = nil
             isLoading = false
-            return
+            return nil
         }
         if session.terminalCommitInProgress {
             if snapshot == nil { isLoading = true }
-            return
+            return nil
         }
         let readiness = session.qualifiedRestorationReadiness
         guard session.hasLoadedPersistedState, !isRetainedSession || readiness.isAuthoritative else {
@@ -164,20 +172,21 @@ final class AgentRunningSessionTranscript: Identifiable {
             } else {
                 isLoading = !readiness.isInterrupted && readiness.terminalFailure == nil
             }
-            return
+            return nil
         }
         if writer.scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
             for: session,
             reason: .liveMutation
         ) {
             if snapshot == nil { isLoading = true }
-            return
+            return session.derivedTranscriptRefreshTask
         }
         if isLoading { isLoading = false }
         let updated = Self.makeSnapshot(writer)
         if snapshot != updated { snapshot = updated }
         // The preparation gate can open without changing any displayed values.
         onSnapshotUpdated?(updated)
+        return nil
     }
 
     /// Keep input feedback independent of the throttled transcript rows.

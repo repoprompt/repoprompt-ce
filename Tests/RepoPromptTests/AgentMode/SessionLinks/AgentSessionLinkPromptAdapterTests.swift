@@ -4033,7 +4033,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         let target = try await makeFixture(agent: .codexExec, codexController: codex)
         target.session.oversight.autoWakeOnUpdates = false
         // A real long transcript, not a large independent retained-input index. Hydration is over
-        // before the grant baseline; validated composer refresh prunes the suffix during ingress.
+        // before the grant baseline. Completion lets retention release the preceding turn.
         let history = (0 ..< 500).flatMap { turn in
             [
                 AgentChatItem.user("Historical request \(turn)", sequenceIndex: turn * 2),
@@ -4135,8 +4135,16 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         let after = try XCTUnwrap(target.viewModel.agentSessionLinkLocalInputSnapshot(for: targetEndpoint, includeRecords: true))
         let record = try XCTUnwrap(after.records.first { $0.itemID == row.id })
         XCTAssertEqual(record.ordinal, 1)
-        // The source and the retained-input index settle synchronously. The canonical
-        // transcript follows on its scheduled worker, which may still be compacting history.
+        // The preceding full turn is protected during an active continuation. Finish the
+        // actual target turn before checking compaction, independent of observer status.
+        let coordinator = target.viewModel.test_codexCoordinator
+        await coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: target.session, sourceController: codex
+        )
+        await coordinator.test_handleCodexNativeEvent(
+            .turnCompleted(turnID: "turn-1", status: .completed), session: target.session, sourceController: codex
+        )
+        XCTAssertEqual(target.session.runState, .completed)
         await target.session.derivedTranscriptRefreshTask?.value
         let projected = try XCTUnwrap(target.viewModel.agentSessionLinkLocalInputSnapshot(for: targetEndpoint, includeRecords: true))
         XCTAssertEqual(projected.epoch, after.epoch)

@@ -3335,6 +3335,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             XCTAssertEqual(errors.count, 1, "The real banner entry must not silently drop the existing save failure")
                             if let error = errors.last {
                                 XCTAssertEqual(error.text, phase == "prewrite" ? "Handoff is still preparing this chat's worktree execution location." : String(describing: Fault.write))
+                                try await AsyncTestWait.waitUntil("the captured session publishes the Discard error") {
+                                    vm.transcriptItems.contains { $0.id == error.id }
+                                }
                                 XCTAssertTrue(vm.transcriptItems.contains { $0.id == error.id }, "The existing captured-session error row must be visibly published")
                             }
                         } else {
