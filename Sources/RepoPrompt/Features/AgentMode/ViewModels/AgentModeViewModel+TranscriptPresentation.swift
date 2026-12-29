@@ -487,12 +487,22 @@ extension AgentModeViewModel {
             if session.selectedAgent != .codexExec, !session.pendingAssistantDelta.isEmpty {
                 streamRuntime.flushPendingAssistantDelta(session)
             }
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(
+            let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
                 for: session,
                 reason: .liveMutation,
                 validateProjectionIntegrity: true
             )
-            publishTranscriptPresentation(from: session, forceRevision: false)
+            if displayCatchUpInFlight {
+                // Keep the editor/composer immediately usable while preparing the latest tail off-main.
+                // Never leave another tab's rows visible under this tab's identity.
+                if activeTranscriptPresentation.tabID != session.tabID
+                    || !activeTranscriptPresentation.bindingsHydrated
+                {
+                    publishLoadingTranscriptPresentation(tabID: session.tabID)
+                }
+            } else {
+                publishTranscriptPresentation(from: session, forceRevision: false)
+            }
 
             let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID
             if activeBashLiveExecutionByItemID != nextLiveBashExecutionByItemID {
@@ -905,9 +915,10 @@ extension AgentModeViewModel {
             return
         }
 
-        let didRefreshDerivedTranscript = runtimeSessionStore.presentation.withActiveUISyncSuppressed {
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-        }
+        let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+            for: session,
+            reason: .liveMutation
+        )
         guard canAdmitAssistantPresentationRequest(request, session: session) else {
             #if DEBUG
                 perfRecorder.increment("ui.assistantPresentation.rejectedAfterCatchUp", tabID: session.tabID)
@@ -915,7 +926,7 @@ extension AgentModeViewModel {
             return
         }
 
-        if !didRefreshDerivedTranscript {
+        if !displayCatchUpInFlight {
             runtimeSessionStore.presentation.withActiveUISyncSuppressed {
                 _ = publishTranscriptPresentation(from: session)
             }
@@ -948,9 +959,15 @@ extension AgentModeViewModel {
         if scopes.contains(.transcriptRuntime) {
             // Deferred owner-side catch-up, never on the ledger/mask callback stack.
             // In particular an occurrence can release staged rows without adding text.
-            if !session.terminalCommitInProgress {
-                _ = runtimeSessionStore.presentation.withActiveUISyncSuppressed {
-                    catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
+            if !session.terminalCommitInProgress, canBuildOrPublishActiveTranscriptBindings(for: session) {
+                let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                    for: session,
+                    reason: .liveMutation
+                )
+                if !displayCatchUpInFlight, canBuildOrPublishActiveTranscriptBindings(for: session) {
+                    runtimeSessionStore.presentation.withActiveUISyncSuppressed {
+                        _ = publishTranscriptPresentation(from: session)
+                    }
                 }
             }
             #if DEBUG
@@ -1046,8 +1063,13 @@ extension AgentModeViewModel {
             isRestoringState = true
             defer { isRestoringState = false }
 
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-            publishTranscriptPresentation(from: session)
+            let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                for: session,
+                reason: .liveMutation
+            )
+            if !displayCatchUpInFlight {
+                publishTranscriptPresentation(from: session)
+            }
             if activeTranscriptPresentation != previousTranscriptPresentation {
                 invalidation.formUnion([.transcript, .runtimeMetrics, .runInteraction])
             }

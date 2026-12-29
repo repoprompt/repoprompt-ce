@@ -495,7 +495,9 @@ package final class AgentSessionPersistenceRuntime {
             return .failed(.init(operation: .save, tabID: tabID, message: "Active workspace is unavailable."))
         }
         let preparation = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
-            for: session, isActiveOwnedForSave: { [self] in presentation?.isActivelyPresenting(session) == true },
+            for: session,
+            isActiveOwnedForSave: { [self] in presentation?.isActivelyPresenting(session) == true },
+            hasDisplayReadersForBackgroundSave: { [self] in scope?.presentation.hasTranscriptDisplayReaders(for: session) == true },
             perfRecorder: perfRecorder, diagnosticPresentationID: { [self] in perfRecorder.shortID(presentation?.currentTabID()) },
             admissionIsCurrent: { membership.isCurrent && admissionFailure() == nil },
             didRefreshDerivedState: { [self] session in
@@ -549,6 +551,7 @@ package final class AgentSessionPersistenceRuntime {
             name: sessionName, snapshot: persistableSnapshot
         )
         guard let saveToken = makeSaveCommitToken(for: session, workspace: workspace),
+              saveToken.sourceItemsRevision == preparation.sourceItemsRevision,
               isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
         else {
             if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {

@@ -265,10 +265,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertNil(session.mcpControlContext)
         XCTAssertFalse(session.isMCPOriginated)
         XCTAssertNil(value.objectValue?["overseer"], "rich state is poll-only")
-        session.appendItem(AgentChatItem.assistant("visible fake-provider reply", sequenceIndex: session.nextSequenceIndex))
-        let logs = makeManageService(window: window)
-        let log = try await logs.execute(args: ["op": .string("get_log"), "session_id": .string(sessionID.uuidString)])
-        XCTAssertTrue(log.objectValue?["transcript_xml"]?.stringValue?.contains("visible fake-provider reply") == true)
+        try await assertExportsIncludePendingReply(in: window, session: session, sessionID: sessionID)
         let polled = try await service.execute(args: ["op": .string("poll"), "session_id": .string(sessionID.uuidString)])
         XCTAssertEqual(polled.objectValue?["overseer"]?.objectValue?["lane_count"], .int(1))
         await bridge.test_auditObserverEligibility()
@@ -278,6 +275,54 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertNil(session.mcpControlContext)
         let registered = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
         XCTAssertFalse(registered)
+    }
+
+    private func assertExportsIncludePendingReply(in window: WindowState, session: AgentTabSession, sessionID: UUID) async throws {
+        let persistence = window.agentModeViewModel.runtimeSessionStore.persistence
+        let debounce = persistence.debounce
+        let save = TestReleaseFence(name: "hold the autosave during export")
+        persistence.debounce = {
+            await save.enterAndWait()
+            try Task.checkCancellation()
+        }
+        defer {
+            persistence.debounce = debounce
+            save.release()
+        }
+        await session.derivedTranscriptRefreshTask?.value
+        let gate = TestReleaseFence(name: "live reply refresh")
+        AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+            await gate.enterAndWait()
+        }
+        defer {
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+            gate.release()
+        }
+        let reply = "visible fake-provider reply"
+        session.appendItem(AgentChatItem.assistant(reply, sequenceIndex: session.nextSequenceIndex))
+        guard await gate.waitUntilEntered(timeout: 3) else { return }
+        let refresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+        let revision = session.sourceItemsRevision
+        XCTAssertNotEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, revision)
+        let logs = makeManageService(window: window)
+        var finished = false
+        let exports = Task { @MainActor in
+            defer { finished = true }
+            for (op, field) in [("get_log", "transcript_xml"), ("extract_handoff", "handoff_xml")] {
+                let result = try await logs.execute(args: ["op": .string(op), "session_id": .string(sessionID.uuidString)])
+                let xml = try XCTUnwrap(result.objectValue?[field]?.stringValue)
+                XCTAssertTrue(xml.contains(reply), op)
+                XCTAssertEqual(session.sourceItemsRevision, revision)
+                XCTAssertNotEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, revision)
+                XCTAssertFalse(refresh.isCancelled)
+            }
+        }
+        defer { exports.cancel() }
+        try await AsyncTestWait.waitUntil("read live exports without waiting on display or save") { finished }
+        try await exports.value
+        gate.release()
+        await refresh.value
+        XCTAssertEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, revision)
     }
 
     func testDirectSendRequiresMatchingChannelAndRejectsUnregisteredConnections() async {

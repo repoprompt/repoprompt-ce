@@ -144,6 +144,18 @@ final class AgentWindowSessionProjection: Identifiable {
         return writer
     }
 
+    /// An approval must have a visible destination before the window reveals it.
+    /// Refresh after the worker finishes instead of racing the throttled observation.
+    func prepareForRoute() async -> Bool {
+        guard let original = currentWriter else { return false }
+        while transcript.snapshot == nil {
+            guard !Task.isCancelled, let writer = currentWriter, writer.session === original.session else { return false }
+            guard let refresh = transcript.refreshForRoute(writer) else { break }
+            await refresh.value
+        }
+        return !Task.isCancelled && currentWriter?.session === original.session && transcript.snapshot != nil
+    }
+
     var hasInteractiveRoute: Bool {
         _ = transcript.interactiveRouteRevision
         return currentWriter != nil && destination?.ui.sharedSession.resolveActions?(identity, tabID) != nil

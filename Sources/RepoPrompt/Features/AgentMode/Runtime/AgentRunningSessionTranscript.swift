@@ -51,7 +51,9 @@ final class AgentRunningSessionTranscript: Identifiable {
     private(set) var snapshot: Snapshot?
     private(set) var interactiveRouteRevision: UInt64 = 0
     @ObservationIgnored private var observation: AnyCancellable?
-    @ObservationIgnored private var runtimeObservations: [AgentRuntimeSubscription] = []
+    private let trigger = PassthroughSubject<Void, Never>()
+    @ObservationIgnored private var writerObservation: AgentRuntimeSubscription?
+    @ObservationIgnored private var transcriptObservation: AgentRuntimeSubscription?
     @ObservationIgnored private var deletion: AnyCancellable?
     @ObservationIgnored var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
     @ObservationIgnored var onWriterReleased: (@MainActor () -> Void)?
@@ -68,13 +70,11 @@ final class AgentRunningSessionTranscript: Identifiable {
         isRetainedSession = retained
         isSubagent = retained && activation?.savedCarrierSessionID == nil
         isDetached = writer.hasDetachedCanonicalHost
-        update(writer)
         let identity = writer.identity
         deletion = AgentSessionDeletionRegistry.shared.observeDeletion(of: identity.sessionID) { [weak self, weak store = writer.scope.store] in
             guard store?.deletionStatus(identity.sessionID) == .deleted else { return }
             self?.invalidate()
         }
-        let trigger = PassthroughSubject<Void, Never>()
         // The projection installs its callbacks after initialization. Resolve them at delivery time.
         observation = trigger
             .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
@@ -98,15 +98,18 @@ final class AgentRunningSessionTranscript: Identifiable {
                     isLoading = false
                 }
             }
-        runtimeObservations = [
-            writer.scope.store.observeWriterRunStateChanges { ids in
-                guard ids.contains(identity.sessionID) else { return }
-                trigger.send(())
-            },
-            writer.scope.presentation.observeTranscriptChanges(for: writer.session) {
-                trigger.send(())
-            }
-        ]
+        writerObservation = writer.scope.store.observeWriterRunStateChanges { [trigger] ids in
+            guard ids.contains(identity.sessionID) else { return }
+            trigger.send(())
+        }
+        observeTranscript(of: writer)
+        update(writer)
+    }
+
+    private func observeTranscript(of writer: AgentSessionRuntimeStore.Writer) {
+        transcriptObservation = writer.scope.presentation.observeTranscriptChanges(for: writer.session) { [trigger] in
+            trigger.send(())
+        }
     }
 
     @ObservationIgnored private var hasCarrier = true
@@ -115,11 +118,13 @@ final class AgentRunningSessionTranscript: Identifiable {
         guard available != hasCarrier else { return }
         hasCarrier = available
         guard available else {
+            transcriptObservation = nil
             snapshot = nil
             isLoading = false
             return
         }
         if let writer, writer.identity == writerIdentity, observation != nil {
+            observeTranscript(of: writer)
             update(writer)
         } else {
             onWriterReleased?()
@@ -128,13 +133,22 @@ final class AgentRunningSessionTranscript: Identifiable {
 
     private func invalidate() {
         observation = nil
-        runtimeObservations.removeAll()
+        writerObservation = nil
+        transcriptObservation = nil
         deletion = nil
         isLoading = false
         snapshot = nil
     }
 
-    private func update(_ writer: AgentSessionRuntimeStore.Writer) {
+    /// A route can join this exact display build. Unconfigured, retired and terminal
+    /// writers have no display work for the route to wait on.
+    func refreshForRoute(_ writer: AgentSessionRuntimeStore.Writer) -> Task<Void, Never>? {
+        guard observation != nil, writer.identity == writerIdentity, writer.isCurrent else { return nil }
+        return update(writer)
+    }
+
+    @discardableResult
+    private func update(_ writer: AgentSessionRuntimeStore.Writer) -> Task<Void, Never>? {
         let session = writer.session
         let detached = writer.hasDetachedCanonicalHost
         if isDetached != detached { isDetached = detached }
@@ -144,11 +158,11 @@ final class AgentRunningSessionTranscript: Identifiable {
             // Keep observing until the writer actually releases its claim.
             snapshot = nil
             isLoading = false
-            return
+            return nil
         }
         if session.terminalCommitInProgress {
             if snapshot == nil { isLoading = true }
-            return
+            return nil
         }
         let readiness = session.qualifiedRestorationReadiness
         guard session.hasLoadedPersistedState, !isRetainedSession || readiness.isAuthoritative else {
@@ -158,13 +172,21 @@ final class AgentRunningSessionTranscript: Identifiable {
             } else {
                 isLoading = !readiness.isInterrupted && readiness.terminalFailure == nil
             }
-            return
+            return nil
+        }
+        if writer.scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+            for: session,
+            reason: .liveMutation
+        ) {
+            if snapshot == nil { isLoading = true }
+            return session.derivedTranscriptRefreshTask
         }
         if isLoading { isLoading = false }
         let updated = Self.makeSnapshot(writer)
         if snapshot != updated { snapshot = updated }
         // The preparation gate can open without changing any displayed values.
         onSnapshotUpdated?(updated)
+        return nil
     }
 
     /// Keep input feedback independent of the throttled transcript rows.

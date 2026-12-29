@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 
 /// In-memory projection scope; no persisted or reflected type identity is changed.
@@ -152,18 +153,72 @@ package final class AgentSessionPresentationRuntime {
         }
     }
 
+    /// The existing presenter attachment owns interactive demand. Peer subscription IDs
+    /// distinguish a new reader of the same writer from a pending build's original reader.
+    package struct DisplayReaderSnapshot {
+        fileprivate let attachment: Attachment?
+        fileprivate let peerIDs: Set<UUID>
+    }
+
+    private struct PeerReader {
+        weak var session: AgentTabSession?
+    }
+
     package var detachedSink: DetachedSink?
     private let transcriptChanges = AgentRuntimeEventBroadcaster<ObjectIdentifier?>()
+    /// Subscription teardown can run off-main. Retire the ID synchronously on cancellation.
+    private let peerReaders = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: [UUID: PeerReader]]())
 
-    /// A transcript reader observes values without becoming an interactive presenter.
+    package func hasTranscriptDisplayReaders(for session: AgentTabSession) -> Bool {
+        if isActivelyPresenting(session) { return true }
+        let peers = peerReaders.withLock { $0[ObjectIdentifier(session)] }
+        return peers?.values.contains { $0.session === session } == true
+    }
+
+    package func captureDisplayReaderSnapshot(for session: AgentTabSession) -> DisplayReaderSnapshot? {
+        let attachment = isActivelyPresenting(session) ? currentAttachment(for: session) : nil
+        let peers = peerReaders.withLock { $0[ObjectIdentifier(session)] }
+        let ids = Set(peers?.compactMap { $0.value.session === session ? $0.key : nil } ?? [])
+        guard attachment != nil || !ids.isEmpty else { return nil }
+        return DisplayReaderSnapshot(attachment: attachment, peerIDs: ids)
+    }
+
+    package func isDisplayReaderSnapshotStillRelevant(
+        _ snapshot: DisplayReaderSnapshot,
+        for session: AgentTabSession
+    ) -> Bool {
+        if let attachment = snapshot.attachment, currentAttachment(for: session) == attachment,
+           isActivelyPresenting(session)
+        {
+            return true
+        }
+        guard !snapshot.peerIDs.isEmpty else { return false }
+        let peers = peerReaders.withLock { $0[ObjectIdentifier(session)] }
+        return snapshot.peerIDs.contains { peers?[$0]?.session === session }
+    }
+
+    /// A peer observes values without becoming an interactive presenter or retaining the writer.
     package func observeTranscriptChanges(
         for session: AgentTabSession,
         _ receive: @escaping () -> Void
     ) -> AgentRuntimeSubscription {
         let identity = ObjectIdentifier(session)
-        return transcriptChanges.observe { changedIdentity in
-            guard changedIdentity == nil || changedIdentity == identity else { return }
+        let id = UUID()
+        let peers = peerReaders
+        peers.withLock { $0[identity, default: [:]][id] = PeerReader(session: session) }
+        let observer = transcriptChanges.observe { [weak session] changedIdentity in
+            guard changedIdentity == nil || changedIdentity == identity,
+                  session != nil, peers.withLock({ $0[identity]?[id] != nil }) else { return }
             receive()
+        }
+        return AgentRuntimeSubscription {
+            peers.withLock { readers in
+                readers[identity]?.removeValue(forKey: id)
+                if readers[identity]?.isEmpty == true {
+                    readers.removeValue(forKey: identity)
+                }
+            }
+            observer.cancel()
         }
     }
 

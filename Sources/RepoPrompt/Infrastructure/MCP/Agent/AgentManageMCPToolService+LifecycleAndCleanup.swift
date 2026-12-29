@@ -1162,21 +1162,35 @@ extension AgentManageMCPToolService {
             guard session.permitsBoundOperationAndSave else {
                 throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The session transcript is unavailable.")
             }
+            let parentSessionID = session.parentSessionID
+            let agent = session.selectedAgent
+            let modelName = agentModeVM.modelDisplayName(rawModel: session.selectedModelRaw, agentKind: agent)
+            let host = agentModeVM.runtimeHost
+            // A clear or rehydration resets the sequence on the same writer. New streaming
+            // tokens in the captured conversation can safely arrive during an export.
+            let generation = session.hostMarkerSequenceGeneration
+            let transcript = await AgentSessionTranscriptRefreshRuntime.transcriptForExport(for: session)
+            try Task.checkCancellation()
+            guard !agentModeVM.hasPreparedForWindowClose, !agentModeVM.hasDetachedClosingPresentation,
+                  !agentModeVM.isAwaitingWorkspaceAdoption, agentModeVM.runtimeHost === host,
+                  session.hostMarkerSequenceGeneration == generation,
+                  try currentWriter()?.identity == writer.identity,
+                  case .success = writer.admitCommand()
+            else {
+                throw MCPError.invalidParams("The session changed while preparing its transcript.")
+            }
             return HandoffSessionInfo(
                 sessionID: referenceUUID,
-                parentSessionID: session.parentSessionID,
+                parentSessionID: parentSessionID,
                 name: liveName,
-                transcript: session.transcript,
+                transcript: transcript,
                 sourceTabID: isLocal ? session.tabID : nil,
                 sourceWorkspaceID: writer.identity.workspaceID,
                 sourceProviderID: sourceProviderID,
                 sourceModelRaw: sourceModelRaw,
                 sourceTabName: liveName,
-                sourceAgentName: session.selectedAgent.displayName,
-                sourceModelName: agentModeVM.modelDisplayName(
-                    rawModel: session.selectedModelRaw,
-                    agentKind: session.selectedAgent
-                ),
+                sourceAgentName: agent.displayName,
+                sourceModelName: modelName,
                 isLive: true
             )
         }

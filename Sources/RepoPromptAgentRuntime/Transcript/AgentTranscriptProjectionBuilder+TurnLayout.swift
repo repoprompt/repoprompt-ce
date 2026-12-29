@@ -235,11 +235,17 @@ extension AgentTranscriptProjectionBuilder {
         }
     }
 
-    static func compactedVisibleRowCount(for turn: AgentTranscriptTurn) -> Int {
-        compactedRows(for: turn).count
+    static func compactedVisibleRowCount(for turn: AgentTranscriptTurn, replyPresentation: Bool = false) -> Int {
+        let count = compactedRows(for: turn).count
+        guard replyPresentation, turn.responseSpans.contains(where: { !$0.activities.isEmpty }) else { return count }
+        let info = replyPresentationInfo(in: turn, detailedToolTailLimit: 0)
+        return info.ids.values.reduce(count) { total, replies in
+            total + replies.count(where: { $0 != turn.conclusionActivityID })
+        }
     }
 
-    static func compactTierCount(for turn: AgentTranscriptTurn, countingRows: Bool) -> Int {
+    static func compactTierCount(for turn: AgentTranscriptTurn, countingRows: Bool, replyPresentation: Bool = false) -> Int {
+        let info = replyPresentation ? replyPresentationInfo(in: turn, detailedToolTailLimit: 0) : nil
         var count = turn.request == nil ? 0 : 1
         count += recoveryDiagnosticBlocks(for: turn, archived: false).count
         var emittedConclusionActivityIDs = Set<UUID>()
@@ -253,9 +259,38 @@ extension AgentTranscriptProjectionBuilder {
             let leafDescriptors = fullSpanLeafDescriptors(
                 for: span,
                 in: turn,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
+                emittedConclusionActivityIDs: &emittedConclusionActivityIDs,
+                replyIDs: info?.ids[span.id] ?? [],
+                replyBuckets: info?.buckets ?? [:],
+                toolSlots: info?.toolSlots ?? [:],
+                preorderedActivities: info?.orderedBySpan[span.id]
             )
-            if leafDescriptors.contains(where: { $0.kind != .conclusion }) {
+            if let info {
+                var cuts: [Int] = []
+                var content: [CollapsibleLeafDescriptor] = []
+                for leaf in leafDescriptors {
+                    if leaf.kind == .conclusion {
+                        cuts.append(content.count)
+                    } else {
+                        content.append(leaf)
+                    }
+                }
+                if let split = AgentTranscriptReplySplitPlan(
+                    compactLeafCount: content.count,
+                    replyIndices: content.indices.filter { content[$0].isReply },
+                    buckets: info.buckets.isEmpty ? [] : content.map(\.replyBucket),
+                    conclusionCuts: cuts
+                ) {
+                    // Each group and standalone reply contributes one row. An otherwise
+                    // empty group can still carry the span's retained summary.
+                    count += split.segments.count
+                    if span.collapsedSummary != nil, content.allSatisfy(\.isReply) {
+                        count += 1
+                    }
+                } else if !content.isEmpty || span.collapsedSummary != nil {
+                    count += 1
+                }
+            } else if leafDescriptors.contains(where: { $0.kind != .conclusion }) {
                 count += 1
             }
             count += leafDescriptors

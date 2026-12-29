@@ -565,12 +565,22 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             lastRunState: AgentSessionRunState.running.rawValue
         )
         let service = AgentSessionDataService.shared
+        // Finish the workspace's first index build before inserting the interrupted
+        // session. Otherwise sidebar startup can publish its own write during export.
+        _ = try await service.ensureAgentSessionsFolder(for: workspace)
+        let existingFolder = try await service.existingAgentSessionsFolder(for: workspace)
+        let folder = try XCTUnwrap(existingFolder)
+        _ = try await service.indexedAgentSessionMetadataRecords(for: workspace)
+        await service.test_waitForMetadataIndexReconciliation(forAgentSessionsFolder: folder)
+        let setupWrites = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
         let file = try await service.saveAgentSession(saved, for: workspace)
         let bytes = try Data(contentsOf: file)
         let raw = try JSONDecoder().decode(AgentSession.self, from: bytes)
         XCTAssertEqual(raw.transcript?.turns.last?.terminalState, .running)
-        let folder = file.deletingLastPathComponent()
+        let index = await service.metadataIndexFileURL(forAgentSessionsFolder: folder)
+        let indexBytes = try Data(contentsOf: index)
         let writes = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
+        XCTAssertGreaterThan(writes, setupWrites)
         let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
         let info = try await admin.resolveTranscript(
             reference: id.uuidString, workspace: workspace, targetWindow: window, agentModeVM: window.agentModeViewModel
@@ -588,6 +598,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             XCTAssertTrue(reply.objectValue?[field]?.stringValue?.contains("Saved-only transcript") == true)
         }
         XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(try Data(contentsOf: index), indexBytes)
+        let pending = await service.test_pendingMetadataIndexUpdate(forAgentSessionsFolder: folder)
+        XCTAssertNil(pending)
         let writesAfter = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
         XCTAssertEqual(writesAfter, writes)
         guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id) else {
