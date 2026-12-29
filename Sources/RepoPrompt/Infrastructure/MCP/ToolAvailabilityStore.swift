@@ -4,6 +4,7 @@ import MCP // For ServerNetworkManager.broadcastToolListChanged()
 import Observation
 import os
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -285,6 +286,6 @@ final class ToolAvailabilityStore {
     }
 
     private static func isAdvertisedToolName(_ name: String) -> Bool {
-        !MCPPolicyGatedTools.names.contains(name)
+        !MCPClientToolPolicyCatalog.policyGatedToolNames.contains(name)
     }
 }

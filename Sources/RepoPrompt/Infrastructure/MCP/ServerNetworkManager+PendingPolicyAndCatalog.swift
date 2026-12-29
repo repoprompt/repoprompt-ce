@@ -1614,7 +1614,7 @@ extension ServerNetworkManager {
                 isParented: isParented,
                 allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
             ),
-            disabledTools: disabled.union(policy.restricted).union(MCPPolicyGatedTools.names.subtracting(policy.additional)),
+            disabledTools: disabled.union(policy.restricted).union(MCPClientToolPolicyCatalog.policyGatedToolNames.subtracting(policy.additional)),
             mcpEnabled: isEnabledState
         )
     }

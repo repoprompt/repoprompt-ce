@@ -395,17 +395,12 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                     }
                     let translated = lookupContext.translateInputPaths(rawPaths.compactMap(\.stringValue))
                     requestedPaths = translated
-                    for path in translated {
-                        try Task.checkCancellation()
-                        if let issue = await authority.store
-                            .exactPathResolutionIssue(
-                                for: path,
-                                kind: .either,
-                                rootScope: lookupContext.rootScope
-                            )
-                        {
-                            throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
-                        }
+                    if let issue = try await authority.store.firstExactPathResolutionIssue(
+                        for: translated,
+                        kind: .either,
+                        rootScope: lookupContext.rootScope
+                    ) {
+                        throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
                     }
                     files = try await authority.resolveExplicit(
                         translated,
