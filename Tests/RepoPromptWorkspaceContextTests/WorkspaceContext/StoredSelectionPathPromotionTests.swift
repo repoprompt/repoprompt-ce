@@ -79,4 +79,40 @@ final class StoredSelectionPathPromotionTests: XCTestCase {
         )
         XCTAssertEqual(resolved, [StandardizedPath.absolute(spacedFile.path), StandardizedPath.absolute(plainFile.path)])
     }
+
+    func testFirstExactPathResolutionIssueValidatesBatchInInputOrder() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ExactPathResolutionBatchTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("Sources", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("let x = 1\n".utf8).write(to: root.appendingPathComponent("Sources/App.swift"))
+
+        let store = WorkspaceFileContextStore()
+        _ = try await store.loadRoot(path: root.path)
+
+        let cleanIssue = await store.firstExactPathResolutionIssue(
+            for: ["Sources/App.swift"],
+            kind: .either
+        )
+        XCTAssertNil(cleanIssue)
+
+        let emptyIssue = await store.firstExactPathResolutionIssue(
+            for: ["Sources/App.swift", "   ", "bad\0path"],
+            kind: .either
+        )
+        XCTAssertEqual(emptyIssue, .emptyInput)
+
+        let nulIssue = await store.firstExactPathResolutionIssue(
+            for: ["Sources/App.swift", "bad\0path"],
+            kind: .either
+        )
+        if case .invalidPathCharacters = nulIssue {
+            // Expected first invalid-character issue.
+        } else {
+            XCTFail("Expected invalidPathCharacters issue, got \(String(describing: nulIssue))")
+        }
+    }
 }

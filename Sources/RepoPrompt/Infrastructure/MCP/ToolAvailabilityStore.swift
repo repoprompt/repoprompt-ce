@@ -4,6 +4,7 @@ import MCP // For ServerNetworkManager.broadcastToolListChanged()
 import Observation
 import os
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import SwiftUI
 
