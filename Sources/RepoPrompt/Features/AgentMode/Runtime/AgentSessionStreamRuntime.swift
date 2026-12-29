@@ -71,7 +71,6 @@ final class AgentSessionStreamRuntime {
     }
 
     private static let claudeReasoningStatusBufferCharacterLimit = 4000
-    private static let claudeReasoningStatusPreviewCharacterLimit = 128
     private static let claudeReasoningStatusUpdateIntervalNanos: UInt64 = 120_000_000
 
     #if DEBUG
@@ -86,77 +85,11 @@ final class AgentSessionStreamRuntime {
     #endif
 
     static func claudeReasoningDebugSnippet(_ text: String, limit: Int = 160) -> String {
-        text
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .prefix(limit)
-            .description
+        AgentClaudeReasoningPreviewFormatter.debugSnippet(text, limit: limit)
     }
 
     static func claudeReasoningStatusPreview(from rawBuffer: String) -> String? {
-        let trimmed = rawBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let normalized = ReasoningTextFormatter.normalize(trimmed)
-        let candidateLine = normalized
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .last(where: { !$0.isEmpty })
-            ?? normalized
-        let collapsed = candidateLine
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
-        let cleaned = stripClaudeReasoningPreviewDecoration(collapsed)
-        guard !cleaned.isEmpty else { return nil }
-        return tailTruncatedOneLine(cleaned, limit: claudeReasoningStatusPreviewCharacterLimit)
-    }
-
-    private static func stripClaudeReasoningPreviewDecoration(_ text: String) -> String {
-        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        while value.hasPrefix("#") {
-            value.removeFirst()
-            value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        for marker in ["- ", "* ", "• "] where value.hasPrefix(marker) {
-            value.removeFirst(marker.count)
-            value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if value.hasPrefix("**"), value.hasSuffix("**"), value.count > 4 {
-            value.removeFirst(2)
-            value.removeLast(2)
-            value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return value
-    }
-
-    private static func tailTruncatedOneLine(_ text: String, limit: Int) -> String {
-        guard text.count > limit else { return text }
-        let suffixLimit = max(1, limit - 1)
-        var suffix = String(text.suffix(suffixLimit))
-        if let firstWhitespace = suffix.firstIndex(where: { $0.isWhitespace }),
-           firstWhitespace != suffix.startIndex
-        {
-            suffix = String(suffix[suffix.index(after: firstWhitespace)...])
-        }
-        if suffix.count > suffixLimit {
-            suffix = String(suffix.suffix(suffixLimit))
-        }
-        return "…" + suffix
-    }
-
-    private static func claudeDisplayableStatusText(_ raw: String?) -> String? {
-        var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !text.isEmpty else { return nil }
-        if let range = text.range(of: "Permission mode:", options: [.caseInsensitive]) {
-            text = String(text[..<range.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            while text.hasSuffix("—") || text.hasSuffix("-") {
-                text.removeLast()
-                text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        guard !text.isEmpty else { return nil }
-        return text
+        AgentClaudeReasoningPreviewFormatter.preview(from: rawBuffer, normalize: ReasoningTextFormatter.normalize)
     }
 
     @discardableResult
@@ -165,13 +98,7 @@ final class AgentSessionStreamRuntime {
         session: AgentTabSession,
         allowOverrideReasoning: Bool = false
     ) -> Bool {
-        if session.runningStatusSource == .reasoning, !allowOverrideReasoning {
-            return false
-        }
-        if allowOverrideReasoning {
-            session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        }
-        return session.setRunningStatus(text, source: .transport)
+        session.setTransportRunningStatus(text, allowOverrideReasoning: allowOverrideReasoning)
     }
 
     @discardableResult
@@ -319,42 +246,9 @@ final class AgentSessionStreamRuntime {
             shouldUpdateBindings = clearClaudeReasoningStatus(session) || shouldUpdateBindings
             // Materialize any pending content delta first so we preserve ordering.
             flushPendingAssistantDelta(session)
-            guard AgentDisplayableText.hasDisplayableBody(content) else { break }
-
-            // Search backward for a trailing assistant bubble. It may not be the
-            // very last item if system events (e.g. rate-limit telemetry) were
-            // interleaved, which can prematurely finalize the streaming segment.
-            // Walk past system items but stop at tool calls, user messages, etc.
-            let outputStart = outputStartKey()
-            let tailAssistantIndex: Int? = {
-                if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session),
-                   session.items[streamingAssistantIndex].sequenceIndex >= outputStart
-                {
-                    return streamingAssistantIndex
-                }
-                for i in session.items.indices.reversed() {
-                    switch session.items[i].kind {
-                    case .assistant:
-                        return session.items[i].sequenceIndex >= outputStart ? i : nil
-                    case .system:
-                        continue
-                    default:
-                        return nil
-                    }
-                }
-                return nil
-            }()
-
-            if let index = tailAssistantIndex {
-                var updated = session.items[index]
-                updated.text = content
-                updated.isStreaming = false
-                session.replaceItem(at: index, with: updated)
-            } else {
-                let assistantItem = AgentChatItem.assistant(content, sequenceIndex: session.nextSequenceIndex)
-                session.appendItem(assistantItem)
+            if session.applyFinalAssistantContent(content, outputStart: outputStartKey()) {
+                shouldUpdateBindings = true
             }
-            shouldUpdateBindings = true
 
         case "reasoning":
             guard claudeReasoningExtractionEnabled else { break }
@@ -411,35 +305,14 @@ final class AgentSessionStreamRuntime {
             if consumedProviderToolEvent(toolName) { break }
             usage.addToolOutputTokens(outputJSON, for: session)
             guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
-            let invocationID = result.toolInvocationID
-            if let index = toolResultIndex(
-                in: session, name: toolName, invocationID: invocationID, outputStart: outputStartKey()
-            ) {
-                var updated = session.items[index]
-                updated.kind = .toolResult
-                updated.toolInvocationID = invocationID ?? updated.toolInvocationID
-                updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
-                if let payload = AgentToolResultPayloadRetention.resolvedPayload(
-                    existing: updated.toolResultJSON,
-                    incoming: outputJSON,
-                    incomingIsError: result.toolIsError
-                ) {
-                    updated.toolResultJSON = payload
-                    updated.toolIsError = result.toolIsError
-                    updated.text = payload
-                }
-                session.replaceItem(at: index, with: updated)
-            } else {
-                let toolResultItem = AgentChatItem.toolResult(
-                    name: toolName,
-                    invocationID: invocationID,
-                    argsJSON: argsJSON,
-                    resultJSON: outputJSON,
-                    isError: result.toolIsError,
-                    sequenceIndex: session.nextSequenceIndex
-                )
-                session.appendItem(toolResultItem)
-            }
+            session.applyToolResultPayload(
+                name: toolName,
+                invocationID: result.toolInvocationID,
+                argsJSON: argsJSON,
+                outputJSON: outputJSON,
+                isError: result.toolIsError,
+                outputStart: outputStartKey()
+            )
             codexCoordinator?.reconcileCodexCommandExecutionRunningUpdate(
                 toolName: toolName,
                 argsJSON: argsJSON,
@@ -473,7 +346,7 @@ final class AgentSessionStreamRuntime {
         case "status":
             usage.nonCodexContextUsageEstimator(for: session.selectedAgent)?.ingestStatusSignal(result.text, session: session)
             let statusText = session.selectedAgent.usesClaudeNativeRuntime
-                ? Self.claudeDisplayableStatusText(result.text)
+                ? AgentClaudeReasoningPreviewFormatter.displayableStatusText(result.text)
                 : result.text?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let statusText, !statusText.isEmpty {
                 shouldUpdateBindings = setTransportRunningStatus(statusText, session: session) || shouldUpdateBindings
@@ -607,36 +480,8 @@ final class AgentSessionStreamRuntime {
         }
     }
 
-    private func toolResultIndex(
-        in session: AgentTabSession, name: String, invocationID: UUID?, outputStart: Int
-    ) -> Int? {
-        guard let invocationID else {
-            // Some providers omit the result ID even when the call had one.
-            return session.activeTurnToolItemIndices { item in
-                item.sequenceIndex >= outputStart && item.kind == .toolCall && item.toolName == name
-            }.lastIndex
-        }
-        if let exact = session.indexedToolItemIndices(invocationID: invocationID).last(where: {
-            session.items[$0].sequenceIndex >= outputStart
-        }) {
-            return exact
-        }
-        // An ID arriving for the first time can complete a call that had no ID,
-        // never a sibling with its own ID or a row from the prior attempt.
-        let normalizedName = AgentTabSession.normalizedToolCorrelationName(name)
-        return session.indexedNilInvocationToolItemIndices(normalizedToolName: normalizedName).last { index in
-            let item = session.items[index]
-            return item.sequenceIndex >= outputStart && item.kind == .toolCall && item.toolName == name
-        }
-    }
-
     func finalizeStreamingItems(in session: AgentTabSession) {
-        guard session.items.contains(where: \.isStreaming) else { return }
-        session.mutateItemsBatch(touchActivity: false) { items in
-            for index in items.indices where items[index].isStreaming {
-                items[index].isStreaming = false
-            }
-        }
+        session.finalizeStreamingItems()
     }
 
     @discardableResult
@@ -660,18 +505,24 @@ final class AgentSessionStreamRuntime {
         includeExplicitRepoPromptToolCalls: Bool = false,
         maxSequenceIndexExclusive: Int?
     ) -> Int {
-        var finalizedCount = 0
-        session.mutateItemsBatch(touchActivity: false) { items in
-            finalizedCount = Self.finalizePendingToolCallsInItems(
-                &items,
+        let finalizedCount: Int
+        if let scope {
+            finalizedCount = scope.finalizePendingToolCalls(
+                in: session,
                 terminalState: terminalState,
                 includeExplicitRepoPromptToolCalls: includeExplicitRepoPromptToolCalls,
                 maxSequenceIndexExclusive: maxSequenceIndexExclusive
             )
-        }
-        if finalizedCount > 0 {
-            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .manualRefresh)
-            presentation.derivedTranscriptChanged(session)
+        } else {
+            finalizedCount = session.finalizePendingToolCalls(
+                terminalState: terminalState,
+                includeExplicitRepoPromptToolCalls: includeExplicitRepoPromptToolCalls,
+                maxSequenceIndexExclusive: maxSequenceIndexExclusive
+            )
+            if finalizedCount > 0 {
+                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .manualRefresh)
+                presentation.derivedTranscriptChanged(session)
+            }
         }
         #if DEBUG
             if includeExplicitRepoPromptToolCalls || finalizedCount > 0 {
@@ -692,144 +543,61 @@ final class AgentSessionStreamRuntime {
         includeExplicitRepoPromptToolCalls: Bool = false,
         maxSequenceIndexExclusive: Int?
     ) -> Int {
-        AgentTranscriptIO.finalizePendingToolCalls(
-            in: &items,
+        AgentTabSession.finalizePendingToolCallsInItems(
+            &items,
             terminalState: terminalState,
             includeExplicitRepoPromptToolCalls: includeExplicitRepoPromptToolCalls,
-            maxSequenceIndexExclusive: maxSequenceIndexExclusive,
-            nonToolBoundary: AgentSessionTranscriptRefreshRuntime.pendingToolFinalizationNonToolBoundary
+            maxSequenceIndexExclusive: maxSequenceIndexExclusive
         )
     }
 
     func enqueueAssistantDelta(_ delta: String, session: AgentTabSession) {
-        session.pendingAssistantDelta += delta
-        if session.assistantDeltaFlushTask == nil {
-            session.assistantDeltaTaskGeneration &+= 1
-            let taskGeneration = session.assistantDeltaTaskGeneration
-            let binding = session.persistentSessionBindingIdentity
-            let capturedScope = scope
-            let delay = presentation.isActivelyPresenting(session)
-                ? assistantFlushDelay
-                : backgroundAssistantFlushDelay
-            session.assistantDeltaFlushTask = Task { [self, session, capturedScope] in
-                do {
-                    try await delay()
-                } catch {
-                    return
-                }
-                await MainActor.run {
-                    guard !Task.isCancelled, session.assistantDeltaTaskGeneration == taskGeneration else { return }
-                    guard capturedScope?.sessions[session.tabID] === session,
-                          session.persistentSessionBindingIdentity == binding
-                    else {
-                        clearPendingAssistantDelta(session)
-                        return
-                    }
-                    self.flushPendingAssistantDelta(session)
-                }
-            }
+        let delay = presentation.isActivelyPresenting(session)
+            ? assistantFlushDelay
+            : backgroundAssistantFlushDelay
+        if let scope {
+            scope.enqueueAssistantDelta(delta, for: session, delay: delay)
+        } else {
+            session.pendingAssistantDelta += delta
         }
     }
 
     func clearPendingAssistantDelta(_ session: AgentTabSession) {
-        session.pendingAssistantDelta = ""
-        session.assistantDeltaTaskGeneration &+= 1
-        session.assistantDeltaFlushTask?.cancel()
-        session.assistantDeltaFlushTask = nil
+        session.clearPendingAssistantDelta()
     }
 
     func flushPendingAssistantDelta(_ session: AgentTabSession) {
-        guard !session.pendingAssistantDelta.isEmpty else { return }
-        let delta = session.pendingAssistantDelta
-        clearPendingAssistantDelta(session)
-        if applyAssistantDelta(delta, session: session) {
-            session.assistantDeltaFlushGeneration &+= 1
-            presentation.assistantDeltaApplied(
-                session,
-                sourceItemsRevision: session.sourceItemsRevision,
-                flushGeneration: session.assistantDeltaFlushGeneration
-            )
-        }
-    }
-
-    private func resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in session: AgentTabSession) -> Int? {
-        for index in session.items.indices.reversed() {
-            let item = session.items[index]
-            if item.kind == .assistant, item.isStreaming {
-                return index
-            }
-            guard item.kind == .user else {
-                return nil
+        if let scope {
+            scope.flushPendingAssistantDelta(for: session)
+        } else {
+            guard !session.pendingAssistantDelta.isEmpty else { return }
+            let delta = session.pendingAssistantDelta
+            session.clearPendingAssistantDelta()
+            if session.applyAssistantDelta(delta) {
+                session.assistantDeltaFlushGeneration &+= 1
+                presentation.assistantDeltaApplied(
+                    session,
+                    sourceItemsRevision: session.sourceItemsRevision,
+                    flushGeneration: session.assistantDeltaFlushGeneration
+                )
             }
         }
-        return nil
     }
 
     @discardableResult
     func applyAssistantDelta(_ delta: String, session: AgentTabSession) -> Bool {
-        if let streamingAssistantIndex = resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session) {
-            return session.appendAssistantText(delta, at: streamingAssistantIndex)
-        }
-
-        guard AgentDisplayableText.hasDisplayableBody(delta) else {
-            return false
-        }
-        var assistantItem = AgentChatItem.assistant(delta, sequenceIndex: session.nextSequenceIndex)
-        assistantItem.isStreaming = true
-        session.appendItem(assistantItem)
-        return true
+        session.applyAssistantDelta(delta)
     }
 
     func endActiveAssistantSegment(_ session: AgentTabSession) {
-        guard session.items.contains(where: { $0.kind == .assistant && $0.isStreaming }) else { return }
-        session.mutateItemsBatch(touchActivity: false) { items in
-            for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
-                items[index].isStreaming = false
-            }
-        }
+        session.endActiveAssistantSegment()
     }
 
     func applyReasoningDelta(_ delta: String, groupID: String?, session: AgentTabSession) {
-        if let groupID, let localID = session.reasoningItemIDsByGroupID[groupID],
-           let index = session.items.firstIndex(where: { $0.id == localID })
-        {
-            session.mutateItem(at: index) { item in
-                item.text += delta
-            }
-            session.activeReasoningItemID = localID
-        } else if let activeID = session.activeReasoningItemID,
-                  groupID == nil,
-                  let index = session.items.firstIndex(where: { $0.id == activeID })
-        {
-            session.mutateItem(at: index) { item in
-                item.text += delta
-            }
-        } else {
-            var thinkingItem = AgentChatItem.thinking(delta, sequenceIndex: session.nextSequenceIndex)
-            thinkingItem.isStreaming = true
-            session.appendItem(thinkingItem)
-            session.activeReasoningItemID = thinkingItem.id
-            if let groupID {
-                session.reasoningItemIDsByGroupID[groupID] = thinkingItem.id
-            }
-        }
+        session.applyReasoningDelta(delta, groupID: groupID)
     }
 
     func endActiveReasoningSegment(_ session: AgentTabSession) {
-        let activeIDs = Set(session.reasoningItemIDsByGroupID.values)
-        let allIDs = session.activeReasoningItemID.map { activeIDs.union([$0]) } ?? activeIDs
-        guard !allIDs.isEmpty else { return }
-        session.mutateItemsBatch(touchActivity: false) { items in
-            for itemID in allIDs {
-                if let index = items.firstIndex(where: { $0.id == itemID }),
-                   items[index].kind == .thinking,
-                   items[index].isStreaming
-                {
-                    items[index].isStreaming = false
-                }
-            }
-        }
-        session.activeReasoningItemID = nil
-        session.reasoningItemIDsByGroupID.removeAll()
+        session.endActiveReasoningSegment()
     }
 }
