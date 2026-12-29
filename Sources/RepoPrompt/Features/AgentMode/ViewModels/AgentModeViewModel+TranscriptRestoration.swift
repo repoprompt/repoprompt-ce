@@ -32,6 +32,20 @@ extension AgentModeViewModel {
         {
             linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
         }
+
+        // An approval refresh can publish a loading frame while the binding is reserved.
+        // Restore the selected writer's current rows and controls together on refusal.
+        guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
+              currentTabID == session.tabID,
+              let owner = currentPaneOwner, transcriptPaneTargetOwner() == .owner(owner),
+              persistentBindingTransitionIsCurrent(expectedTransition),
+              session.qualifiedRestorationReadiness.isAuthoritative, session.permitsBoundOperationAndSave,
+              canBuildOrPublishActiveTranscriptBindings(for: session)
+        else { return }
+        _ = runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(
+            for: session, reason: .liveMutation, publishPresentation: false
+        )
+        updateBindingsFromSession(session)
     }
 
     @MainActor
@@ -1332,6 +1346,7 @@ extension AgentModeViewModel {
         }
 
         let session = session(for: tabID)
+        let previousMembership = runtimeSessionStore.membership(of: session)
         let previousReadiness = session.permitsBoundOperationAndSave ? session.qualifiedRestorationReadiness : nil
         let transitionGeneration = session.beginPersistentBindingTransition()
         let transitionToken = session.persistentBindingTransitionToken()
@@ -1341,6 +1356,7 @@ extension AgentModeViewModel {
             // only while this exact transition still owns the unchanged runtime and carrier.
             // The new endpoint remains a new incarnation; overseer activation is never restored.
             if let previousReadiness, previousReadiness.isAuthoritative,
+               runtimeHost === routeHost, previousMembership?.isCurrent == true,
                persistentBindingTransitionIsCurrent(transitionToken),
                session.restorationReadiness == .unbound,
                workspaceManager?.activeWorkspaceID == workspace.id,

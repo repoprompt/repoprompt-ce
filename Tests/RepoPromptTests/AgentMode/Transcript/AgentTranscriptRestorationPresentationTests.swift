@@ -3851,9 +3851,15 @@ extension AgentTranscriptRestorationLifecycleTests {
             // PrepareGate.open is sticky, including when this expectation resumes before
             // the actor registers hold(); do not reintroduce an unbounded entry wait here.
             await fulfillment(of: [prepared], timeout: 3)
+            XCTAssertTrue(session.bindingTransitionInProgress)
             session.enqueuePendingApproval(approval)
-            vm.syncTranscriptUIState()
-            session.runState = .waitingForApproval
+            // Deliver the approval observer's urgent refresh while the target is reserved.
+            let permissions = vm.interactionRuntime
+            permissions.applyApprovalSnapshot(
+                .init(scope: permissions.approvalScope(for: session), autoEditEnabled: session.autoEditEnabled, pendingReview: nil),
+                to: session
+            )
+            XCTAssertEqual(session.runState, .waitingForApproval)
             await rebindGate.open()
             let result = await routed.value
             XCTAssertEqual(result, .blockedByActiveDifferentSession)
@@ -3861,9 +3867,12 @@ extension AgentTranscriptRestorationLifecycleTests {
             XCTAssertEqual(session.persistentSessionBindingIdentity, binding)
             XCTAssertFalse(session.bindingTransitionInProgress)
             XCTAssertEqual(session.pendingApproval?.id, approval.id)
+            XCTAssertEqual(vm.pendingApproval?.id, approval.id)
             let after = vm.makeTranscriptUISnapshot()
             XCTAssertEqual(after.panePresentation, .transcript)
             XCTAssertEqual(after.presentation.workingRows.map(\.id), before.presentation.workingRows.map(\.id))
+            XCTAssertEqual(vm.ui.transcript.snapshot.presentation.workingRows.map(\.id), before.presentation.workingRows.map(\.id))
+            XCTAssertTrue(after.isHydrated)
             XCTAssertEqual(session.items.map(\.text), ["Keep this transcript"])
             session.clearPendingApprovals()
             session.runState = .idle
