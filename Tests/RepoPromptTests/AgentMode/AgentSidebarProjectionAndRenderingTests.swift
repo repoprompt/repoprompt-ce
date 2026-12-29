@@ -1012,6 +1012,66 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertFalse(original === restored)
     }
 
+    func testSidebarFingerprintTracksOnlyCurrentStoreContentsAndRealDateChanges() {
+        let model = makeViewModel()
+        let other = makeViewModel()
+        let workspace = WorkspaceModel(id: id(501), name: "Sidebar", repoPaths: [])
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+        let tabs = [ComposeTabState(id: id(2), name: "T1", activeAgentSessionID: id(500))]
+        let first = entry(agentModelRaw: nil, parentSessionID: nil)
+        var renamed = first
+        renamed.name = "Different name"
+        model.test_installSessionIndexSnapshot([first.id: first], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+        other.test_installSessionIndexSnapshot([renamed.id: renamed], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+
+        let initial = model.makeSessionSidebarContentFingerprint(for: tabs)
+        let independent = other.makeSessionSidebarContentFingerprint(for: tabs)
+        XCTAssertEqual(initial.sessionIndexRevision, independent.sessionIndexRevision)
+        XCTAssertNotEqual(initial, independent)
+        model.sessionIndexStore.applyLocalUpsert(first)
+        let same = model.makeSessionSidebarContentFingerprint(for: tabs)
+        XCTAssertTrue(initial.tabMetadataSignaturesBox === same.tabMetadataSignaturesBox)
+        XCTAssertEqual(same, initial)
+
+        model.sessionIndexStore.applyLocalUpsert(renamed)
+        let afterRename = model.makeSessionSidebarContentFingerprint(for: tabs)
+        XCTAssertNotEqual(afterRename, initial)
+        XCTAssertEqual(afterRename.sessionListSortDatesRevision, initial.sessionListSortDatesRevision)
+        model.sessionIndexStore.setSortDate(Date(timeIntervalSince1970: 123), forTabID: first.tabID)
+        let afterDate = model.makeSessionSidebarContentFingerprint(for: tabs)
+        XCTAssertNotEqual(afterDate, afterRename)
+        XCTAssertEqual(afterDate.sessionIndexRevision, afterRename.sessionIndexRevision)
+    }
+
+    func testClearingAssistantOnlyChatRefreshesSidebarWithoutInventingASortDate() throws {
+        let model = makeViewModel()
+        model.test_setSuppressesAgentSessionPersistence(true)
+        let tabID = id(2)
+        let sessionID = id(600)
+        let tabs = [ComposeTabState(id: tabID, name: "T1", activeAgentSessionID: sessionID)]
+        let session = AgentModeViewModel.TabSession(tabID: tabID)
+        session.hasLoadedPersistedState = true
+        XCTAssertNotNil(model.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
+        session.setItemsSilently([.assistant("Reply", sequenceIndex: 0)], reason: .testOverride)
+        model.test_installLiveSession(session)
+        model.syncSidebarUIState(refresh: true, reason: .metadataUpdated, sidebarTabs: tabs)
+        let initial = model.ui.sessionSidebar.snapshot
+        let before = try XCTUnwrap(projection(model, tabs: tabs, snapshot: initial).filteredSessions.first)
+        XCTAssertTrue(before.canStash)
+        XCTAssertEqual(before.title, "T1")
+        XCTAssertNil(model.sessionIndexStore.sessionListSortDates[tabID])
+
+        model.clearChat(tabID: tabID)
+
+        let snapshot = model.ui.sessionSidebar.snapshot
+        XCTAssertGreaterThan(snapshot.rowContentRevision, initial.rowContentRevision)
+        let after = try XCTUnwrap(projection(model, tabs: tabs, snapshot: snapshot).filteredSessions.first)
+        XCTAssertFalse(after.canStash)
+        XCTAssertEqual(after.title, "New Chat")
+        XCTAssertNil(model.sessionIndexStore.sessionListSortDates[tabID])
+        XCTAssertEqual(model.sessionIndexStore.ownerValidatedSessionListSortDatesRevision, 0)
+    }
+
     func testSidebarTabSignatureMemoizationSkipsRecomputeOnUnchangedArraysAndUpdatesOnMutation() {
         let now = Date()
         let viewModel = makeViewModel()

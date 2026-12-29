@@ -422,13 +422,18 @@ extension AgentModeViewModel {
         let sessionListCacheReady: Bool
         let tabsWithActiveAgentRun: Set<UUID>
         let mcpControlledTabIDs: Set<UUID>
-        let tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
-        let sessionSignatures: [AgentSessionSidebarTabSignature]
-        let sessionIndex: [UUID: AgentSessionIndexEntry]
-        let sessionListSortDates: [UUID: Date]
+        let tabMetadataSignaturesBox: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
+        let sessionSignatures: [UUID: AgentSessionSidebarTabSignature]
+        let revisionScope: UUID?
+        let sessionIndexRevision: UInt64
+        let sessionListSortDatesRevision: UInt64
         /// Baseline revision (nil once released) and owner-pending state; a baseline-only change must
         /// invalidate consumers even when index and transcript inputs are unchanged.
         let sidebarRestorePresentation: SidebarRestorePresentationKey
+
+        var tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature] {
+            tabMetadataSignaturesBox.elements
+        }
     }
 
     /// Positional restoration state that row caches, the list projection and fingerprints key on.
