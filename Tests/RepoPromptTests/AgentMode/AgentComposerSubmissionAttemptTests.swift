@@ -334,6 +334,7 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertEqual(routedProps.automaticRouterServiceName, "Jev")
         XCTAssertNil(routedProps.autoEffortServiceName)
         XCTAssertNil(routedProps.manualEffortControl, "Router still owns the initial model and effort")
+        XCTAssertNil(viewModel.makeStatusPillsSnapshot().usagePill, "Usage pill must stay hidden while Model Router owns a fresh task")
         XCTAssertEqual(session.selectedAgent, .claudeCode)
         XCTAssertEqual(session.selectedModelRaw, AgentModel.claudeHaiku.rawValue)
 
@@ -360,6 +361,331 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertFalse(manualProps.areModelControlsDisabled)
         XCTAssertNil(manualProps.automaticRouterServiceName)
         XCTAssertEqual(session.selectedModelRaw, AgentModel.claudeHaiku.rawValue)
+        XCTAssertEqual(
+            viewModel.makeStatusPillsSnapshot().usagePill,
+            AgentUsagePillInput(target: .claude, antigravityGroup: nil),
+            "Usage pill reappears once Model Router is disabled and the manual selection applies"
+        )
+    }
+
+    func testAntigravityUsagePillUsesOnlyUnambiguousNativeGroups() {
+        func projectedGroup(_ raw: String) -> AntigravityUsageGroup? {
+            AgentUsagePillInput.resolve(
+                hasLoadedSession: true,
+                hasAvailableAgentProviders: true,
+                isGlobalModelRouterControllingFreshTask: false,
+                selectedAgent: .antigravity,
+                isSelectedAgentAvailable: true,
+                selectedModelRaw: raw
+            )?.antigravityGroup
+        }
+        XCTAssertEqual(projectedGroup("gemini-4-neon-high"), .gemini)
+        XCTAssertEqual(projectedGroup("  GEMINI-PRO-ORCHESTRATOR "), .gemini)
+        XCTAssertEqual(projectedGroup("claude-opus-5-5-high"), .thirdParty)
+        XCTAssertEqual(projectedGroup("gpt-oss-120b"), .thirdParty)
+        XCTAssertNil(projectedGroup("gemini-4-argon-high"), "Argon stays neutral")
+        XCTAssertNil(projectedGroup("gemini-argon-wtu"))
+        XCTAssertNil(projectedGroup(""))
+        XCTAssertNil(projectedGroup("   "))
+        XCTAssertNil(projectedGroup("default"))
+        XCTAssertNil(projectedGroup("unknown-model"))
+    }
+
+    func testUsagePillRequiresLoadedSessionAvailableProviderAndSelectedModel() {
+        XCTAssertNil(AgentStatusPillsSnapshot.empty.usagePill, "Empty snapshot must not default to a provider pill")
+        XCTAssertNil(AgentUsagePillInput.resolve(
+            hasLoadedSession: true,
+            hasAvailableAgentProviders: false,
+            isGlobalModelRouterControllingFreshTask: false,
+            selectedAgent: .claudeCode,
+            isSelectedAgentAvailable: true,
+            selectedModelRaw: AgentModel.defaultModel.rawValue
+        ), "No available providers hides the usage pill")
+        XCTAssertNil(AgentUsagePillInput.resolve(
+            hasLoadedSession: true,
+            hasAvailableAgentProviders: true,
+            isGlobalModelRouterControllingFreshTask: false,
+            selectedAgent: .claudeCode,
+            isSelectedAgentAvailable: false,
+            selectedModelRaw: AgentModel.defaultModel.rawValue
+        ), "Unavailable selected agent hides the usage pill")
+        XCTAssertNil(AgentUsagePillInput.resolve(
+            hasLoadedSession: true,
+            hasAvailableAgentProviders: true,
+            isGlobalModelRouterControllingFreshTask: false,
+            selectedAgent: .antigravity,
+            isSelectedAgentAvailable: true,
+            selectedModelRaw: ""
+        ), "Empty model raw hides the usage pill")
+        XCTAssertNil(AgentUsagePillInput.resolve(
+            hasLoadedSession: false,
+            hasAvailableAgentProviders: true,
+            isGlobalModelRouterControllingFreshTask: false,
+            selectedAgent: .claudeCode,
+            isSelectedAgentAvailable: true,
+            selectedModelRaw: AgentModel.defaultModel.rawValue
+        ), "Unloaded session hides the usage pill")
+
+        XCTAssertEqual(
+            AgentUsagePillInput.resolve(
+                hasLoadedSession: true,
+                hasAvailableAgentProviders: true,
+                isGlobalModelRouterControllingFreshTask: false,
+                selectedAgent: .claudeCode,
+                isSelectedAgentAvailable: true,
+                selectedModelRaw: AgentModel.defaultModel.rawValue
+            ),
+            AgentUsagePillInput(target: .claude, antigravityGroup: nil)
+        )
+        XCTAssertEqual(
+            AgentUsagePillInput.resolve(
+                hasLoadedSession: true,
+                hasAvailableAgentProviders: true,
+                isGlobalModelRouterControllingFreshTask: false,
+                selectedAgent: .antigravity,
+                isSelectedAgentAvailable: true,
+                selectedModelRaw: "gemini-4-neon-high"
+            ),
+            AgentUsagePillInput(target: .antigravity, antigravityGroup: .gemini)
+        )
+        XCTAssertEqual(
+            AgentUsagePillInput.resolve(
+                hasLoadedSession: true,
+                hasAvailableAgentProviders: true,
+                isGlobalModelRouterControllingFreshTask: false,
+                selectedAgent: .antigravity,
+                isSelectedAgentAvailable: true,
+                selectedModelRaw: "claude-opus-5-5-high"
+            ),
+            AgentUsagePillInput(target: .antigravity, antigravityGroup: .thirdParty)
+        )
+        XCTAssertEqual(
+            AgentUsagePillInput.resolve(
+                hasLoadedSession: true,
+                hasAvailableAgentProviders: true,
+                isGlobalModelRouterControllingFreshTask: false,
+                selectedAgent: .antigravity,
+                isSelectedAgentAvailable: true,
+                selectedModelRaw: "gemini-4-argon-high"
+            ),
+            AgentUsagePillInput(target: .antigravity, antigravityGroup: nil)
+        )
+
+        let vm = AgentModeViewModel(
+            testWorkspacePath: nil,
+            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Projection must not launch a provider") },
+            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "projection only") }
+        )
+        vm.test_setSuppressesAgentSessionPersistence(true)
+        let (prompt, api) = makeDeterministicUsagePillPromptManager(claudeConnected: true, antigravityInstalled: false)
+        vm.promptManager = prompt
+        vm.refreshAvailableAgents()
+        withExtendedLifetime((prompt, api)) {
+            let tabID = UUID()
+            vm.test_setCurrentTabIDOverride(tabID)
+            let session = vm.session(for: tabID)
+            defer {
+                session.saveDebounceTask?.cancel()
+                session.persistedLoadTask?.cancel()
+            }
+            session.selectedAgent = .claudeCode
+            session.selectedModelRaw = AgentModel.defaultModel.rawValue
+            session.hasLoadedPersistedState = true
+            vm.syncAllActiveUIState()
+            XCTAssertEqual(
+                vm.ui.statusPills.snapshot.usagePill,
+                AgentUsagePillInput(target: .claude, antigravityGroup: nil),
+                "Loaded session with an available provider must publish its usage pill"
+            )
+
+            session.hasLoadedPersistedState = false
+            vm.syncComposerUIState()
+            XCTAssertNil(
+                vm.ui.statusPills.snapshot.usagePill,
+                "Persisted tab that has not finished loading must hide the usage pill"
+            )
+
+            session.hasLoadedPersistedState = true
+            vm.syncComposerUIState()
+            XCTAssertNotNil(vm.ui.statusPills.snapshot.usagePill)
+            vm.activeSessionLoadInProgressTabID = tabID
+            XCTAssertNil(
+                vm.ui.statusPills.snapshot.usagePill,
+                "Active loading tab must hide the usage pill"
+            )
+
+            vm.activeSessionLoadInProgressTabID = nil
+            XCTAssertEqual(
+                vm.ui.statusPills.snapshot.usagePill,
+                AgentUsagePillInput(target: .claude, antigravityGroup: nil),
+                "Published status pills must restore the usage pill once tab loading finishes"
+            )
+
+            let nextTabID = UUID()
+            vm.syncUsagePillIfChanged(for: nextTabID)
+            XCTAssertNotNil(vm.ui.statusPills.snapshot.usagePill, "Background changes do not hide the current reading")
+            vm.test_setCurrentTabIDOverride(nextTabID)
+            vm.activeSessionLoadInProgressTabID = nextTabID
+            vm.syncComposerUIState(tabID: nextTabID)
+            XCTAssertEqual(vm.ui.statusPills.snapshot.currentTabID, tabID)
+            XCTAssertNil(vm.ui.statusPills.snapshot.usagePill, "Do not retain the old quota while the next tab loads")
+            vm.test_setCurrentTabIDOverride(tabID)
+            vm.activeSessionLoadInProgressTabID = nil
+            XCTAssertNotNil(vm.ui.statusPills.snapshot.usagePill, "Returning before the rebind restores the original reading")
+        }
+    }
+
+    func testCommandCenterDraftRouterNeedsAReadyDestinationAndNoAttachments() async throws {
+        let backend = ComposerRoutingBackend(outcome: .selectLast, id: .jev, displayName: "Jev")
+        let (vm, store) = try await makeRoutingViewModel(backend: backend)
+        var draft = AgentComposerDraftState()
+        func routed(destination: Bool) -> Bool {
+            AgentComposerProjection.props(
+                vm: vm, subject: .draft(draft.id), draft: draft, hasWorkspaceDestination: destination
+            ).isGlobalModelRouterControllingFreshTask
+        }
+        store.setModelRouterEnabled(true)
+        XCTAssertFalse(routed(destination: false))
+        XCTAssertTrue(routed(destination: true))
+        draft.attachments = [.init(source: .localFile(path: "/tmp/draft.txt"), title: "draft.txt", fileName: "draft.txt")]
+        XCTAssertFalse(routed(destination: true))
+        draft.attachments = []
+        store.setModelRouterEnabled(false)
+        XCTAssertFalse(routed(destination: true))
+    }
+
+    func testUsagePillPublishesUpdatesAcrossModelDiscoveryBindingsAndRouterAttachments() async throws {
+        let backend = ComposerRoutingBackend(outcome: .selectLast, id: .jev, displayName: "Jev")
+        let (vm, store) = try await makeRoutingViewModel(backend: backend)
+        let (prompt, api) = makeDeterministicUsagePillPromptManager(claudeConnected: true, antigravityInstalled: true)
+        vm.promptManager = prompt
+        vm.refreshAvailableAgents()
+        defer { withExtendedLifetime((prompt, api)) {} }
+        let tabID = UUID()
+        vm.test_setCurrentTabIDOverride(tabID)
+        let session = vm.session(for: tabID)
+        defer {
+            session.saveDebounceTask?.cancel()
+            session.persistedLoadTask?.cancel()
+        }
+
+        // 1. Model discovery: empty Antigravity model -> discovered Gemini model updates published pill.
+        store.setModelRouterEnabled(false)
+        session.selectedAgent = .antigravity
+        session.selectedModelRaw = ""
+        vm.syncAllActiveUIState()
+        XCTAssertNil(vm.ui.statusPills.snapshot.usagePill)
+
+        session.selectedModelRaw = "gemini-4-neon-high"
+        vm.syncComposerUIState()
+        XCTAssertEqual(
+            vm.ui.statusPills.snapshot.usagePill,
+            AgentUsagePillInput(target: .antigravity, antigravityGroup: .gemini)
+        )
+
+        // 2. Same-provider model switch via updateBindingsFromSession updates published Antigravity group.
+        session.selectedModelRaw = "claude-opus-5-5-high"
+        vm.updateBindingsFromSession(session)
+        XCTAssertEqual(
+            vm.ui.statusPills.snapshot.usagePill,
+            AgentUsagePillInput(target: .antigravity, antigravityGroup: .thirdParty)
+        )
+
+        // Direct overseer model projection updates just the group on the existing snapshot.
+        #if DEBUG
+            let builds = vm.test_statusPillsSnapshotBuildCount
+        #endif
+        session.selectedModelRaw = "gemini-4-neon-high"
+        vm.publishSessionLinkModelConfiguration(
+            session,
+            selection: .init(
+                id: .init(agentRaw: AgentProviderKind.antigravity.rawValue, modelRaw: "gemini-4-neon-high"),
+                agent: .antigravity,
+                option: AgentModelOption(rawValue: "gemini-4-neon-high", displayName: "Gemini Neon (High)", description: "", isDefault: false),
+                reasoningEffortRaw: nil
+            )
+        )
+        XCTAssertEqual(
+            vm.ui.statusPills.snapshot.usagePill,
+            AgentUsagePillInput(target: .antigravity, antigravityGroup: .gemini)
+        )
+        session.selectedModelRaw = "claude-opus-5-5-high"
+        vm.publishSessionLinkModelConfiguration(
+            session,
+            selection: .init(
+                id: .init(agentRaw: AgentProviderKind.antigravity.rawValue, modelRaw: "claude-opus-5-5-high"),
+                agent: .antigravity,
+                option: AgentModelOption(rawValue: "claude-opus-5-5-high", displayName: "Claude Opus 5.5 (High)", description: "", isDefault: false),
+                reasoningEffortRaw: nil
+            )
+        )
+        XCTAssertEqual(
+            vm.ui.statusPills.snapshot.usagePill,
+            AgentUsagePillInput(target: .antigravity, antigravityGroup: .thirdParty)
+        )
+
+        #if DEBUG
+            XCTAssertEqual(vm.test_statusPillsSnapshotBuildCount, builds)
+            vm.refreshAvailableAgents()
+            XCTAssertEqual(vm.test_statusPillsSnapshotBuildCount, builds + 1)
+        #endif
+
+        // 3. Adding and removing attachments while Model Router is on toggles pill visibility on published state.
+        session.selectedAgent = .claudeCode
+        session.selectedModelRaw = AgentModel.claudeHaiku.rawValue
+        store.setModelRouterEnabled(true)
+        await vm.modelRouterRuntime?.reconcileDemand()
+        try await AsyncTestWait.waitUntil("router ready after re-enable", timeout: 5) {
+            vm.modelRouterRuntime?.isBackendReady(backend.id) == true
+        }
+        vm.syncAllActiveUIState()
+        XCTAssertTrue(vm.makeComposerProps(tabID: tabID).isGlobalModelRouterControllingFreshTask)
+        XCTAssertNil(vm.ui.statusPills.snapshot.usagePill)
+
+        session.pendingFileAttachments = [
+            .init(source: .localFile(path: "/tmp/attachment.txt"), title: "attachment.txt", fileName: "attachment.txt")
+        ]
+        vm.updateBindingsFromSession(session)
+        XCTAssertFalse(vm.makeComposerProps(tabID: tabID).isGlobalModelRouterControllingFreshTask)
+        XCTAssertEqual(
+            vm.ui.statusPills.snapshot.usagePill,
+            AgentUsagePillInput(target: .claude, antigravityGroup: nil)
+        )
+
+        session.pendingFileAttachments = []
+        vm.updateBindingsFromSession(session)
+        XCTAssertTrue(vm.makeComposerProps(tabID: tabID).isGlobalModelRouterControllingFreshTask)
+        XCTAssertNil(vm.ui.statusPills.snapshot.usagePill)
+    }
+
+    private func makeDeterministicUsagePillPromptManager(
+        claudeConnected: Bool,
+        antigravityInstalled: Bool
+    ) -> (PromptViewModel, APISettingsViewModel) {
+        let workspaceFiles = WorkspaceFilesViewModel()
+        let keyManager = KeyManager(
+            secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
+        )
+        let api = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keyManager),
+            keyManager: keyManager,
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { antigravityInstalled },
+            antigravityCLIInstalledProvider: { antigravityInstalled },
+            devinRuntimeInstalledProvider: { false }
+        )
+        api.isClaudeCodeConnected = claudeConnected
+        api.setContextBuilderProviderVerified(.claudeCode, verified: claudeConnected)
+        api.refreshDirectConnectedCLIProviders()
+        api.refreshAgentAvailability()
+        let prompt = PromptViewModel(
+            fileManager: workspaceFiles,
+            apiSettingsViewModel: api,
+            windowID: -1,
+            settingsManager: WindowSettingsManager(windowID: -1),
+            refreshAvailableModelsOnInit: false
+        )
+        return (prompt, api)
     }
 
     func testGlobalRouterOwnsFreshTaskWithSelectedPromptWorkflow() async throws {
@@ -3723,7 +4049,8 @@ private extension AgentModeViewModel {
             activeRunID: activeSession?.runID,
             monitor: currentMonitorPillProps(),
             reprompt: repromptPillProps(),
-            usageBalancing: usageBalancingPillProps(tabID: currentTabID)
+            usageBalancing: usageBalancingPillProps(tabID: currentTabID),
+            usagePill: usagePillInput(for: activeSession, currentTabID: currentTabID, isCurrentSubject: true)
         )
     }
 }

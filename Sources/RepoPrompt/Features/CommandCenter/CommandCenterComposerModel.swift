@@ -376,7 +376,7 @@ final class CommandCenterComposerModel {
             }
             if let draft = drafts[id] {
                 let state = draftState(draft)
-                props = AgentComposerProjection.props(vm: vm, subject: .draft(id), draft: state, allowsWorkspaceScopedDiscovery: window != nil)
+                props = AgentComposerProjection.props(vm: vm, subject: .draft(id), draft: state, hasWorkspaceDestination: window != nil)
                 statusPillsUI.update(.init(
                     currentTabID: id,
                     selectedWorkflow: state.workflow,
@@ -395,6 +395,14 @@ final class CommandCenterComposerModel {
                     usageBalancing: vm?.usageBalancingPillProps(tabID: id) ?? .init(
                         isOn: GlobalSettingsStore.shared.usageBalancingConfiguration().enabled,
                         strategyTitle: GlobalSettingsStore.shared.usageBalancingConfiguration().preset.title
+                    ),
+                    usagePill: AgentUsagePillInput.resolve(
+                        hasLoadedSession: true,
+                        hasAvailableAgentProviders: props.hasAvailableAgentProviders && !props.availableAgents.isEmpty,
+                        isGlobalModelRouterControllingFreshTask: props.isGlobalModelRouterControllingFreshTask,
+                        selectedAgent: props.selectedAgent,
+                        isSelectedAgentAvailable: props.unavailableSelectedAgentMessage == nil,
+                        selectedModelRaw: props.selectedModelRaw
                     )
                 ))
                 composerUI.update(props)

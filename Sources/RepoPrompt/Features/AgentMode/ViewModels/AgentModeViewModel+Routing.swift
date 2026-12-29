@@ -211,11 +211,13 @@ extension AgentModeViewModel {
         await runtime.coordinator.cancel(requestID: owned.cancellationRequestID ?? owned.requestID)
     }
 
-    func isGlobalModelRouterControllingFreshTask(_ session: TabSession) -> Bool {
+    var isGlobalModelRouterReadyForFreshTask: Bool {
         let configuration = modelRouterSettingsStore.modelRouterConfiguration()
-        return configuration.enabled
-            && modelRouterCanRoutePrimarySession(configuration)
-            && freshTaskRoutingEligibility(session: session, text: nil)
+        return configuration.enabled && modelRouterCanRoutePrimarySession(configuration)
+    }
+
+    func isGlobalModelRouterControllingFreshTask(_ session: TabSession) -> Bool {
+        freshTaskRoutingEligibility(session: session, text: nil) && isGlobalModelRouterReadyForFreshTask
     }
 
     /// Scheduled attachment admission must remain joined to the composer claim, just like

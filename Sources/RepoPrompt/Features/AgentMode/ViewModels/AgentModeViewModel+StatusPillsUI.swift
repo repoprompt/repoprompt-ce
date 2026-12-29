@@ -30,7 +30,28 @@ extension AgentModeViewModel {
             codexWindow: current && selectedAgent == .codexExec ? session.flatMap { AgentCodexWindowProps($0) } : nil,
             keepAlive: keepAlivePillProps(session: session, endpoint: monitor.endpoint),
             reprompt: current ? repromptPillProps() : .init(unavailableReason: "Open this session in its workspace to configure reprompt."),
-            usageBalancing: usageBalancingPillProps(tabID: currentTabID)
+            usageBalancing: usageBalancingPillProps(tabID: currentTabID),
+            usagePill: usagePillInput(for: session, currentTabID: currentTabID, isCurrentSubject: current)
+        )
+    }
+
+    func usagePillInput(
+        for session: AgentTabSession?,
+        currentTabID: UUID?,
+        isCurrentSubject: Bool = true
+    ) -> AgentUsagePillInput? {
+        guard let session,
+              session.hasLoadedPersistedState,
+              !isCurrentSubject || activeSessionLoadInProgressTabID != currentTabID
+        else { return nil }
+        let agent = session.selectedAgent
+        return AgentUsagePillInput.resolve(
+            hasLoadedSession: true,
+            hasAvailableAgentProviders: hasAvailableAgentProviders,
+            isGlobalModelRouterControllingFreshTask: isGlobalModelRouterControllingFreshTask(session),
+            selectedAgent: agent,
+            isSelectedAgentAvailable: AgentModelCatalog.isAgentAvailable(agent, availability: agentAvailabilityContext),
+            selectedModelRaw: session.selectedModelRaw
         )
     }
 

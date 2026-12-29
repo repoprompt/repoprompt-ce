@@ -114,7 +114,7 @@ final class ProviderQuotaRuntime {
             service: antigravity,
             settingsProvider: { settingsStore.antigravityUsageQuotaEnabled() },
             presentationProvider: { settingsStore.usageLimitsDisplayEnabled() },
-            showsDetailsOnlyIndicator: true
+            detailBucketIDs: AntigravityUsageGroup.allCases.map(\.bucketID)
         )
         antigravityIndicator = ProviderQuotaIndicatorStore(store: antigravityUI)
         consentObservation = settingsStore.observeChanges { [weak self] _ in

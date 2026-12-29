@@ -112,4 +112,27 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
         XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(#"{"description":"Contact your administrator"}"#)))
         XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(group) + Data(repeating: 32, count: 65536)))
     }
+
+    func testUsageGroupMappingMatchesSnapshotBucketsAndPreservesBalanceSafety() throws {
+        let data = payload("""
+        {"buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.824},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.99},
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1.0},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1.0}
+        ]}
+        """)
+        let snapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: now))
+        XCTAssertEqual(snapshot.buckets.map(\.bucketID), [
+            AntigravityUsageGroup.gemini.bucketID,
+            AntigravityUsageGroup.thirdParty.bucketID
+        ])
+        XCTAssertEqual(snapshot.buckets.map(\.scope), [.quotaGroup("gemini"), .quotaGroup("3p")])
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(snapshot, now: now, quotaGroup: "gemini").known)
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(snapshot, now: now, quotaGroup: "3p").known)
+        XCTAssertFalse(
+            ProviderUsageBalancePolicy.reading(snapshot, now: now).known,
+            "A group reading must not be treated as account-wide quota"
+        )
+    }
 }
