@@ -3,6 +3,7 @@ import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 #if DEBUG
@@ -416,6 +417,56 @@ import XCTest
                 XCTAssertEqual(manager.workspaces.count(where: { $0.id == id }), 1)
                 XCTAssertEqual(resolution?.workspace.id, id)
                 XCTAssertEqual(resolution?.creationCommitted, true)
+            }
+        }
+
+        func testHiddenWorkspaceCreatedDuringResolutionReportsPartialSuccess() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                fixture.bridge.stop()
+                let initialID = manager.activeWorkspaceID
+                let folder = URL(fileURLWithPath: fixture.rootPaths[1], isDirectory: true)
+                let root = WorkspaceRootSetKey(paths: [folder.path])
+                var acceptedID: UUID?
+                fixture.commandWillExecute = { envelope in
+                    guard case .resolveOrCreateWorkspaceForExactRoot = envelope.command else { return }
+                    // Hide the committed row before the client gets its deduplicated receipt.
+                    let receipt = await fixture.runtime.workspaceStore.execute(envelope)
+                    XCTAssertEqual(receipt.disposition, .applied)
+                    XCTAssertEqual(receipt.exactRootResolution, .created)
+                    do {
+                        let document = try XCTUnwrap(receipt.workspace?.document)
+                        acceptedID = document.workspaceID
+                        var row = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(document)
+                        row.isHiddenInMenus = true
+                        manager.workspaces.append(row)
+                    } catch {
+                        XCTFail("Could not publish the committed workspace: \(error)")
+                    }
+                }
+                var results: [AppCommandExecutionResult] = []
+                let lifetime = AppCommandLifetime(
+                    command: AppCommand(
+                        workspaceName: nil, fileList: [], promptText: nil, folderPath: folder.path,
+                        newPrompt: nil, focus: nil, ephemeral: nil, persist: nil
+                    ),
+                    folderRoute: .unresolved(expectedRoot: root),
+                    windowID: 1,
+                    completion: { results.append($0) }
+                )
+                XCTAssertTrue(lifetime.beginExecution(in: 1))
+                do {
+                    _ = try await lifetime.resolvePersistentFolder(expectedRoot: root) {
+                        try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+                    }
+                    XCTFail("The newly hidden workspace must not be activated")
+                } catch PersistentFolderOpenError.authorityConflictUnresolved {
+                    lifetime.finish(.failed(lifetime.unresolvedFolderConflictFailure), in: 1)
+                }
+                let id = try XCTUnwrap(acceptedID)
+                XCTAssertEqual(results, [.partialSuccess(workspaceID: id, reason: .failed(.workspaceUnavailable))])
+                XCTAssertTrue(try XCTUnwrap(manager.workspace(withID: id)).isHiddenInMenus)
+                XCTAssertEqual(manager.activeWorkspaceID, initialID)
             }
         }
 

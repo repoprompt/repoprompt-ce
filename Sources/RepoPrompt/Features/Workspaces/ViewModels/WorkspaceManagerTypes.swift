@@ -238,6 +238,7 @@ enum PersistentFolderOpenError: LocalizedError {
     case invalidFolder
     case authoritySnapshotUnavailable
     case authorityConflictUnresolved
+    case committedCreationConflict(workspaceID: UUID, operationID: UUID)
 
     var errorDescription: String? {
         switch self {
@@ -245,7 +246,7 @@ enum PersistentFolderOpenError: LocalizedError {
             "The selected folder is unavailable."
         case .authoritySnapshotUnavailable:
             "The workspace authority snapshot could not be decoded."
-        case .authorityConflictUnresolved:
+        case .authorityConflictUnresolved, .committedCreationConflict:
             "The workspace catalog changed before the folder could be opened."
         }
     }

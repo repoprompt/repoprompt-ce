@@ -66,6 +66,10 @@ final class AppCommandLifetime {
         finish(.failed(.windowClosed), in: windowID)
     }
 
+    var unresolvedFolderConflictFailure: AppCommandExecutionFailure {
+        hasRetried ? .routeChangedAfterRetry : .workspaceUnavailable
+    }
+
     /// Returns whether the same lifetime should be scheduled for another attempt.
     /// Rejection settles here, after the scheduler has detached the entry.
     func retry(
@@ -110,19 +114,29 @@ final class AppCommandLifetime {
         expectedRoot: WorkspaceRootSetKey,
         using resolve: () async throws -> PersistentFolderOpenResolutionDetails
     ) async throws -> PersistentFolderOpenResolutionDetails {
-        let resolution = try await resolve()
-        recordProvenance(resolution.provenance)
-        if durableCreationCommit == nil,
-           resolution.provenance == .created,
-           resolution.creationCommitted
-        {
-            durableCreationCommit = DurableCreationCommit(
-                workspaceID: resolution.workspace.id,
-                expectedRoot: expectedRoot,
-                operationID: resolution.operationID
-            )
+        let resolution: PersistentFolderOpenResolutionDetails
+        do {
+            resolution = try await resolve()
+        } catch let PersistentFolderOpenError.committedCreationConflict(workspaceID, operationID) {
+            recordCreation(workspaceID: workspaceID, expectedRoot: expectedRoot, operationID: operationID)
+            throw PersistentFolderOpenError.authorityConflictUnresolved
+        }
+        if resolution.provenance == .created, resolution.creationCommitted {
+            recordCreation(workspaceID: resolution.workspace.id, expectedRoot: expectedRoot, operationID: resolution.operationID)
+        } else {
+            recordProvenance(resolution.provenance)
         }
         return resolution
+    }
+
+    private func recordCreation(workspaceID: UUID, expectedRoot: WorkspaceRootSetKey, operationID: UUID) {
+        recordProvenance(.created)
+        guard durableCreationCommit == nil else { return }
+        durableCreationCommit = DurableCreationCommit(
+            workspaceID: workspaceID,
+            expectedRoot: expectedRoot,
+            operationID: operationID
+        )
     }
 
     func recordPendingPublicationReuse() {

@@ -1000,6 +1000,10 @@ extension WindowState {
             ))
         } catch is CancellationError {
             return .terminal(.cancelled)
+        } catch PersistentFolderOpenError.authorityConflictUnresolved {
+            // A newer local edit made the row ineligible. Retrying the same
+            // authority snapshot could restore a workspace the user removed.
+            return .terminal(commandInterruptionResult() ?? .failed(queuedCommand.unresolvedFolderConflictFailure))
         } catch let error as DomainWorkspaceAuthorityOperationError
             where error.outcome.diagnostic == "exact_root_selection_changed"
         {

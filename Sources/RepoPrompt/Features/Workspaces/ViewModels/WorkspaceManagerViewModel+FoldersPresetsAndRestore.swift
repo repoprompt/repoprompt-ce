@@ -724,7 +724,14 @@ extension WorkspaceManagerViewModel {
             // Never activate a retained row that no longer matches the requested folder.
             guard let local,
                   WorkspaceFolderOpenResolver.bestEligibleMatch(forFolderPath: folderURL.path, in: [local]) != nil
-            else { throw PersistentFolderOpenError.authorityConflictUnresolved }
+            else {
+                // A newer publication can hide the workspace before its creation receipt returns.
+                // Reject activation but keep the durable result for command completion.
+                if provenance == .created {
+                    throw PersistentFolderOpenError.committedCreationConflict(workspaceID: id, operationID: operationID)
+                }
+                throw PersistentFolderOpenError.authorityConflictUnresolved
+            }
             projected = local
         }
         if !superseded {
