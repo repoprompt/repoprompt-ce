@@ -5,23 +5,28 @@ import XCTest
 final class AntigravityCLIUsageRecordTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-    func testGroupsKeepIndependentWeeklyAndFiveHourWindows() throws {
-        let data = Data("""
-        {"product":"antigravity","email":"private@example.invalid","cwd":"/private/workspace","quota":{
-            "gemini-weekly":{"remaining_fraction":0.25,"reset_time":"2027-02-01T12:30:00.125Z","reset_in_seconds":7},
-            "gemini-5h":{"remaining_fraction":0,"reset_in_seconds":42},
-            "3p-weekly":{"remaining_fraction":0.75,"reset_in_seconds":15000},
-            "3p-5h":{"remaining_fraction":1,"disabled":true},
-            "gemini-argon-wtu-weekly":{"remaining_fraction":0.5},
-            "unrecognized-weekly":{"remaining_fraction":0.99}
-        }}
+    private func payload(_ groups: String, status: String = "SUCCESS", name: String = "usage") -> Data {
+        Data("""
+        {"status":"\(status)","response":"private","command":{"name":"\(name)","data":{"groups":[\(groups)]}}}
         """.utf8)
-        let record = try XCTUnwrap(AntigravityCLIUsageRecord.extract(data, at: now))
-        let encoded = try JSONEncoder().encode(record)
-        let serialized = String(decoding: encoded, as: UTF8.self)
-        XCTAssertFalse(serialized.contains("private"))
-        XCTAssertFalse(serialized.contains("unrecognized"))
-        let snapshot = try XCTUnwrap(JSONDecoder().decode(AntigravityCLIUsageRecord.self, from: encoded).snapshot())
+    }
+
+    func testGroupsKeepIndependentWeeklyAndFiveHourWindows() throws {
+        let data = payload("""
+        {"name":"Gemini","buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2027-02-01T12:30:00.125Z"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0,"reset_time":"2027-01-15T08:00:42Z"}
+        ]},
+        {"name":"Claude and GPT","buckets":[
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":0.75},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1,"disabled":true}
+        ]},
+        {"buckets":[
+            {"id":"gemini-argon-wtu-weekly","window":"weekly","remaining_fraction":0.5},
+            {"id":"unrecognized-weekly","window":"weekly","remaining_fraction":0.99}
+        ]}
+        """)
+        let snapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: now))
         XCTAssertEqual(snapshot.coverage, .reportedBucketsOnly)
         XCTAssertEqual(snapshot.source, .providerRead(.antigravity))
         XCTAssertNil(snapshot.accountKey.opaqueAccountID)
@@ -48,13 +53,31 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
     }
 
     func testSparseOrMalformedPayloadDoesNotInventPercentages() throws {
-        let data = Data(#"{"product":"antigravity","email":"fixture","quota":{"gemini-weekly":{"remaining_fraction":7,"reset_in_seconds":90},"gemini-5h":"bad","3p-weekly":{"remaining_amount":3},"3p-5h":{"remaining_fraction":1,"disabled":"bad"}}}"#.utf8)
-        let snapshot = try XCTUnwrap(AntigravityCLIUsageRecord.extract(data, at: now)?.snapshot())
+        let data = payload("""
+        {"buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":7,"reset_time":"2027-01-15T08:01:30Z"},
+            "bad",
+            {"id":"gemini-5h","window":"weekly","remaining_fraction":0.9},
+            {"id":"3p-weekly","window":"weekly","remaining_amount":3},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1,"disabled":"bad"}
+        ]}
+        """)
+        let snapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: now))
         let windows = snapshot.buckets.flatMap(\.windows)
         XCTAssertEqual(windows.map(\.nativeRole), ["gemini-weekly"])
         XCTAssertNil(windows.first?.percent)
         XCTAssertEqual(windows.first?.resetsAt, now.addingTimeInterval(90))
-        XCTAssertNil(AntigravityCLIUsageRecord.extract(Data(#"{"product":"antigravity","quota":{"gemini-weekly":{"remaining_fraction":1}}}"#.utf8)))
-        XCTAssertNil(AntigravityCLIUsageRecord.extract(Data(#"{"product":"other","email":"fixture","quota":{"gemini-weekly":{"remaining_fraction":1}}}"#.utf8)))
+    }
+
+    func testRequiresSuccessfulUsageEnvelopeAndUnambiguousReadings() throws {
+        let group = #"{"buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}"#
+        let snapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: payload(group)))
+        XCTAssertEqual(snapshot.buckets.first?.windows.first?.percent?.rawValue, 100)
+        XCTAssertNil(snapshot.buckets.first?.windows.first?.resetsAt)
+        XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(group, status: "ERROR")))
+        XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(group, name: "models")))
+        XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload("\(group),\(group)")))
+        XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(#"{"description":"Contact your administrator"}"#)))
+        XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(group) + Data(repeating: 32, count: 65536)))
     }
 }

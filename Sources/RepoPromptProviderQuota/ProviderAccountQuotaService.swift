@@ -12,6 +12,7 @@ package enum ProviderQuotaReadError: Error, Equatable {
     case cliUnavailable
     case antigravityCLIUnavailable
     case antigravityCLILaunchFailed(reason: String)
+    case antigravityUsageUnsupported
     case antigravityUsageNotReported
 
     package var message: String {
@@ -23,7 +24,8 @@ package enum ProviderQuotaReadError: Error, Equatable {
         case .invalidResponse: "The provider did not report readable usage limits."
         case .accountInvalidated: "Usage is not available for the current account. Refresh to try again."
         case .transport: "Usage limits are not available right now."
-        case .antigravityUsageNotReported: "agy did not report usage limits. Check its sign-in and /usage in Terminal, then refresh."
+        case .antigravityUsageUnsupported: "Update the Antigravity CLI to 1.5.22 or newer to use agy usage."
+        case .antigravityUsageNotReported: "No readable limits. Check agy usage in Terminal. Some accounts do not report quota percentages."
         case let .antigravityCLILaunchFailed(reason): reason
         case .antigravityCLIUnavailable: "Install the Antigravity CLI (agy) and sign in there, then refresh. The managed ACP runtime does not report plan limits."
         case .cliUnavailable: "Claude Code is not ready to read usage. Check installation, sign-in, and helper-folder trust, then refresh."
@@ -312,7 +314,7 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
         }
         switch error {
         case .signInRequired, .insufficientScope, .needsConsent, .accountInvalidated,
-             .antigravityCLIUnavailable, .antigravityCLILaunchFailed, .antigravityUsageNotReported:
+             .antigravityCLIUnavailable, .antigravityCLILaunchFailed, .antigravityUsageUnsupported, .antigravityUsageNotReported:
             snapshot = nil
         default: break
         }

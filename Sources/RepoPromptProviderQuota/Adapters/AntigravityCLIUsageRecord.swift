@@ -1,120 +1,89 @@
 import Foundation
 
-/// Projection of Google's documented CLI status-line JSON. No account identity, paths,
-/// transcript data, or raw payload survives this boundary.
-package struct AntigravityCLIUsageRecord: Codable {
-    private struct Reading: Codable {
-        let id: String
-        let remainingFraction: Double?
-        let resetsAt: Date?
-    }
+/// Projects only recognized account limits from `agy usage --json`. The command
+/// does not identify the account. Never retain its free-form response or session fields.
+package enum AntigravityCLIUsageRecord {
+    package static let maximumBytes = 65536
 
     private struct Payload: Decodable {
-        struct Bucket: Decodable {
-            let fraction: Double?
-            let reset: String?
-            let resetIn: Double?
-            let disabled: Bool
+        let status: String
+        let command: Command
 
-            enum CodingKeys: String, CodingKey {
-                case fraction = "remaining_fraction"
-                case reset = "reset_time"
-                case resetIn = "reset_in_seconds"
-                case disabled
-            }
-
-            init(from decoder: Decoder) throws {
-                let fields = try decoder.container(keyedBy: CodingKeys.self)
-                fraction = try? fields.decode(Double.self, forKey: .fraction)
-                reset = try? fields.decode(String.self, forKey: .reset)
-                resetIn = try? fields.decode(Double.self, forKey: .resetIn)
-                disabled = try fields.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
-            }
+        struct Command: Decodable {
+            let name: String
+            let data: Usage
         }
 
-        let product: String
-        let email: String?
-        let quota: [String: Bucket]?
+        struct Usage: Decodable {
+            let groups: [Group]
+        }
 
-        enum CodingKeys: CodingKey { case product, email, quota }
+        struct Group: Decodable {
+            let buckets: [Bucket]?
+        }
+    }
 
+    private struct Bucket: Decodable {
+        let id: String?
+        let window: String?
+        let fraction: Double?
+        let reset: String?
+        let disabled: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case id, window, disabled
+            case fraction = "remaining_fraction"
+            case reset = "reset_time"
+        }
+
+        /// One malformed or newly introduced bucket must not hide other groups.
         init(from decoder: Decoder) throws {
-            let fields = try decoder.container(keyedBy: CodingKeys.self)
-            product = try fields.decode(String.self, forKey: .product)
-            email = try? fields.decode(String.self, forKey: .email)
-            guard let quotaFields = try? fields.nestedContainer(keyedBy: BucketKey.self, forKey: .quota) else {
-                quota = nil
-                return
-            }
-            quota = Dictionary(uniqueKeysWithValues: AntigravityCLIUsageRecord.groups.flatMap(\.ids).compactMap { id in
-                guard let bucket = try? quotaFields.decode(Bucket.self, forKey: BucketKey(stringValue: id)) else { return nil }
-                return (id, bucket)
-            })
-        }
-
-        private struct BucketKey: CodingKey {
-            let stringValue: String
-            var intValue: Int? {
-                nil
-            }
-
-            init(stringValue: String) {
-                self.stringValue = stringValue
-            }
-
-            init?(intValue: Int) {
-                nil
+            let fields = try? decoder.container(keyedBy: CodingKeys.self)
+            id = try? fields?.decode(String.self, forKey: .id)
+            window = try? fields?.decode(String.self, forKey: .window)
+            fraction = try? fields?.decode(Double.self, forKey: .fraction)
+            reset = try? fields?.decode(String.self, forKey: .reset)
+            if let fields, fields.contains(.disabled) {
+                disabled = (try? fields.decode(Bool.self, forKey: .disabled)) ?? true
+            } else {
+                disabled = false
             }
         }
     }
 
-    /// Status-line quota is a JSON object (no order). Group only observed native IDs, never
-    /// infer either the group or the window length from the remaining time until reset.
+    /// Native IDs define both the group and the order, independent of localized labels.
     private static let groups: [(id: String, label: String, ids: [String])] = [
         ("gemini", "Gemini", ["gemini-5h", "gemini-weekly"]),
         ("3p", "Third-party models", ["3p-5h", "3p-weekly"]),
         ("gemini-argon-wtu", "Gemini Argon (WTU)", ["gemini-argon-wtu-weekly"])
     ]
 
-    private let readings: [Reading]
-    package let observedAt: Date
-
-    package static func extract(_ data: Data, at now: Date = Date()) -> Self? {
-        guard data.count <= 65536,
+    package static func snapshot(from data: Data, at now: Date = Date()) -> ProviderQuotaSnapshot? {
+        guard data.count <= maximumBytes,
               let payload = try? JSONDecoder().decode(Payload.self, from: data),
-              payload.product == "antigravity", payload.email?.isEmpty == false,
-              let quota = payload.quota else { return nil }
+              payload.status == "SUCCESS", payload.command.name == "usage" else { return nil }
+        let reported = payload.command.data.groups.flatMap { $0.buckets ?? [] }
         let iso = ISO8601DateFormatter()
         let fractionalISO = ISO8601DateFormatter()
         fractionalISO.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let readings: [Reading] = groups.flatMap(\.ids).compactMap { id in
-            guard let bucket = quota[id], !bucket.disabled else { return nil }
-            let fraction = bucket.fraction.flatMap { (0 ... 1).contains($0) ? $0 : nil }
-            let absolute = bucket.reset.flatMap { fractionalISO.date(from: $0) ?? iso.date(from: $0) }
-            let reset = absolute ?? bucket.resetIn.flatMap { seconds in
-                seconds.isFinite && seconds > 0 ? now.addingTimeInterval(seconds) : nil
-            }
-            guard fraction != nil || reset != nil else { return nil }
-            return Reading(id: id, remainingFraction: fraction, resetsAt: reset)
-        }
-        guard !readings.isEmpty else { return nil }
-        return Self(readings: readings, observedAt: now)
-    }
-
-    package func snapshot() -> ProviderQuotaSnapshot? {
-        let buckets: [ProviderQuotaBucket] = Self.groups.compactMap { group in
+        let buckets: [ProviderQuotaBucket] = groups.compactMap { group in
             let bucketID = ProviderQuotaBucketID(rawValue: "agy.group.\(group.id)", isSynthesized: true)
             let windows = group.ids.compactMap { id -> ProviderQuotaWindow? in
-                guard let reading = readings.first(where: { $0.id == id }) else { return nil }
+                let matches = reported.filter { $0.id == id }
+                let fiveHour = id.hasSuffix("-5h")
+                guard matches.count == 1, let reading = matches.first, !reading.disabled,
+                      reading.window == (fiveHour ? "5h" : "weekly") else { return nil }
+                let fraction = reading.fraction.flatMap { (0 ... 1).contains($0) ? $0 : nil }
+                let reset = reading.reset.flatMap { fractionalISO.date(from: $0) ?? iso.date(from: $0) }
+                // An untouched window may have a Unix epoch sentinel.
+                let resetsAt = reset.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+                guard fraction != nil || resetsAt != nil else { return nil }
                 return ProviderQuotaWindow(
                     key: ProviderQuotaWindowKey(bucketID: bucketID, nativeRole: id),
-                    percent: reading.remainingFraction.flatMap {
-                        guard (0 ... 1).contains($0) else { return nil }
-                        return ProviderQuotaPercent(rawValue: $0 * 100, sense: .remaining, declaredUpperBound: 100)
-                    },
-                    windowDuration: id.hasSuffix("-5h") ? 5 * 3600 : 7 * 24 * 3600,
-                    resetsAt: reading.resetsAt,
-                    observedAt: observedAt
+                    percent: fraction.map { ProviderQuotaPercent(rawValue: $0 * 100, sense: .remaining, declaredUpperBound: 100) },
+                    windowDuration: fiveHour ? 5 * 3600 : 7 * 24 * 3600,
+                    resetsAt: resetsAt,
+                    observedAt: now
                 )
             }
             guard !windows.isEmpty else { return nil }
@@ -138,7 +107,7 @@ package struct AntigravityCLIUsageRecord: Codable {
             facets: .empty,
             source: .providerRead(.antigravity),
             coverage: .reportedBucketsOnly,
-            observedAt: observedAt
+            observedAt: now
         )
     }
 }

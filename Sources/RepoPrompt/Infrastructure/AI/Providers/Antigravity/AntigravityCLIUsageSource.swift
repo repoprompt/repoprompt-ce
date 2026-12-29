@@ -1,103 +1,87 @@
-import Darwin
 import Foundation
 import RepoPromptProcess
 import RepoPromptProviderQuota
 
-/// Starts a short-lived, input-free TUI only on an explicit refresh. The managed ACP
-/// runtime does not expose this hook; do not substitute model prompts or private APIs.
+/// Only the installed CLI owns this sign-in. Managed ACP profiles may use another account.
 enum AntigravityCLIUsageSource {
     static func read(_ context: ProviderQuotaReadContext) async throws -> ProviderQuotaSnapshot {
         guard context.userInitiated else { throw ProviderQuotaReadError.needsConsent }
         try ProviderProcessLaunchPolicy.check()
         try Task.checkCancellation()
-        var environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)
-        guard let command = AntigravityCLILocator.installedCommand(environment: environment),
-              let helper = Bundle.main.executableURL else { throw ProviderQuotaReadError.antigravityCLIUnavailable }
-        environment["TERM"] = "xterm-256color"
+        let environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)
+        guard let command = AntigravityCLILocator.installedCommand(environment: environment) else {
+            throw ProviderQuotaReadError.antigravityCLIUnavailable
+        }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("RPCE-AgyUsage-\(UUID().uuidString)", isDirectory: true)
         try CLIUsagePrivateFiles.createDirectory(root)
         defer { try? FileManager.default.removeItem(at: root) }
-        let latest = root.appendingPathComponent("latest.json")
-        let settings = try collectionSettings(helper: helper, runDirectory: root)
-        try Task.checkCancellation()
-        let child: SpawnedPTYProcess
         do {
             let identity = try ExecutableFileIdentity.captureForTrustedPathLaunch(atPath: command)
-            child = try ProcessLauncher.spawnPTY(
-                command: identity.canonicalPath,
-                arguments: ["--settings", settings, "--log-file", "/dev/null"],
-                environment: environment,
-                workingDirectory: root.path
-            )
+            let runner = CLIProcessRunner(config: CLIProcessConfiguration(
+                command: identity.canonicalPath, workingDirectory: root.path,
+                shellLookupMode: .disabled, captureStderrTailBytes: 0
+            ))
+            return try await read(using: runner, identity: identity)
+        } catch CLIProcessRunnerError.commandNotFound {
+            throw ProviderQuotaReadError.antigravityCLIUnavailable
+        } catch let CLIProcessRunnerError.spawnFailed(message) {
+            throw ProviderQuotaReadError.antigravityCLILaunchFailed(reason: message)
+        } catch CLIProcessRunnerError.waitFailed {
+            throw ProviderQuotaReadError.antigravityUsageNotReported
+        } catch let error as ProviderQuotaReadError {
+            throw error
         } catch {
+            try Task.checkCancellation()
             throw launchFailure(for: error)
         }
-
-        let result: Result<ProviderQuotaSnapshot, any Error>
-        do {
-            result = try await .success(receive(from: child, latest: latest))
-        } catch { result = .failure(error) }
-        await Task.detached(priority: .utility) {
-            close(child.master)
-            _ = await ProcessTermination.terminateAndReap(pid: child.pid, processGroupID: child.processGroupID, sigtermGrace: 1, sigkillGrace: 1)
-        }.value
-        try Task.checkCancellation()
-        return try result.get()
     }
 
     static func launchFailure(for error: any Error) -> ProviderQuotaReadError {
         .antigravityCLILaunchFailed(reason: AntigravityLaunchDiagnostic.message(for: error) ?? "Could not start Antigravity.")
     }
 
-    static func collectionSettings(helper: URL, runDirectory: URL) throws -> String {
-        func quote(_ value: String) -> String {
-            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        }
-        let command = "\(quote(helper.path)) \(AntigravityCLIUsageCollector.flag) \(quote(runDirectory.path))"
-        let data = try JSONSerialization.data(withJSONObject: ["statusLine": ["type": "command", "command": command, "enabled": true]])
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    private static func receive(from child: SpawnedPTYProcess, latest: URL) async throws -> ProviderQuotaSnapshot {
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(20)
-        var buffer = [UInt8](repeating: 0, count: 16384)
-        while clock.now < deadline {
-            try Task.checkCancellation()
-            var terminalClosed = false
-            // spawnPTY sets O_NONBLOCK before returning the master. Discard terminal bytes.
-            for _ in 0 ..< 16 {
-                let count = Darwin.read(child.master, &buffer, buffer.count)
-                if count <= 0 {
-                    terminalClosed = count == 0 || errno == EIO
-                    break
-                }
+    static func read(using runner: CLIProcessRunner, identity: ExecutableFileIdentity) async throws -> ProviderQuotaSnapshot {
+        // Check the command list before passing a positional argument to an older CLI.
+        // agy writes help to stderr on some versions.
+        let help = try await run(runner, args: ["--help"], timeout: 5)
+        guard [help.stdout, help.stderr].contains(where: { data in
+            String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).contains {
+                $0.split(whereSeparator: \.isWhitespace).first == "usage"
             }
-            if let data = CLIUsagePrivateFiles.read(latest),
-               let record = try? JSONDecoder().decode(AntigravityCLIUsageRecord.self, from: data),
-               let snapshot = record.snapshot() { return snapshot }
-            if terminalClosed { break }
-            try await Task.sleep(for: .milliseconds(100))
+        }) else { throw ProviderQuotaReadError.antigravityUsageUnsupported }
+        try identity.validateForTrustedPathLaunch(atPath: identity.canonicalPath)
+        let result = try await run(runner, args: ["--log-file", "/dev/null", "usage", "--json"], timeout: 30)
+        guard let snapshot = AntigravityCLIUsageRecord.snapshot(from: result.stdout) else {
+            throw ProviderQuotaReadError.antigravityUsageNotReported
         }
-        throw ProviderQuotaReadError.antigravityUsageNotReported
+        return snapshot
     }
-}
 
-/// Child entry invoked by agy's status line. Never writes the raw stdin or prints it.
-enum AntigravityCLIUsageCollector {
-    static let flag = "--rpce-antigravity-usage-collector"
-
-    static func runIfInvoked(arguments: [String]) -> Int32? {
-        guard arguments.contains(flag) else { return nil }
-        guard arguments.count == 3, arguments[1] == flag, arguments[2].hasPrefix("/") else { return 1 }
-        let root = URL(fileURLWithPath: arguments[2], isDirectory: true)
-        guard CLIUsagePrivateFiles.isPrivateDirectory(root), let data = CLIUsagePrivateFiles.readStatusLineInput() else { return 1 }
-        // Early startup and signed-out payloads do not necessarily contain a quota map.
-        guard let record = AntigravityCLIUsageRecord.extract(data) else { return 0 }
-        guard let output = try? JSONEncoder().encode(record) else { return 1 }
-        do {
-            try CLIUsagePrivateFiles.write(output, to: root.appendingPathComponent("latest.json"))
-            return 0
-        } catch { return 1 }
+    private static func run(_ runner: CLIProcessRunner, args: [String], timeout: TimeInterval) async throws -> (stdout: Data, stderr: Data) {
+        try Task.checkCancellation()
+        let events = try await runner.runStreaming(args: args, stdin: nil, outputMode: .none, timeout: timeout)
+        var stdout = Data()
+        var stderr = Data()
+        for try await event in events {
+            try Task.checkCancellation()
+            switch event {
+            case let .stdout(chunk): stdout.append(chunk)
+            case let .stderr(chunk): stderr.append(chunk)
+            case let .terminated(status, timedOut):
+                guard !timedOut else { throw ProviderQuotaReadError.antigravityUsageNotReported }
+                guard status == 0 else {
+                    if String(decoding: stderr, as: UTF8.self).localizedCaseInsensitiveContains("please sign in") {
+                        throw ProviderQuotaReadError.signInRequired
+                    }
+                    throw ProviderQuotaReadError.antigravityUsageNotReported
+                }
+                return (stdout, stderr)
+            }
+            guard stdout.count + stderr.count <= AntigravityCLIUsageRecord.maximumBytes else {
+                throw ProviderQuotaReadError.antigravityUsageNotReported
+            }
+        }
+        try Task.checkCancellation()
+        throw ProviderQuotaReadError.antigravityUsageNotReported
     }
 }
