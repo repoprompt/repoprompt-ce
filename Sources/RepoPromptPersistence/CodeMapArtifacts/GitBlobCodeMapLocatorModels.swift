@@ -125,6 +125,46 @@ package struct GitBlobCodeMapLocatorIdentity: Hashable {
         self.pipelineIdentity = pipelineIdentity
     }
 
+    package init(
+        canonicalBytes: Data,
+        expectedPipelineIdentity: CodeMapPipelineIdentity,
+        expectedPipelineBytes: Data
+    ) throws {
+        guard canonicalBytes.count <= Self.maximumCanonicalByteCount else {
+            throw GitBlobCodeMapLocatorModelError.inputTooLarge
+        }
+        var reader = GitBlobLocatorCanonicalReader(data: canonicalBytes)
+        try reader.readDomain(Self.domain)
+        let namespaceBytes = try reader.readData(count: GitBlobRepositoryNamespace.encodedByteCount)
+        let namespace = try GitBlobRepositoryNamespace(rawValue: namespaceBytes.lowercaseHex)
+        let format: GitObjectFormat
+        switch try reader.readByte() {
+        case 1: format = .sha1
+        case 2: format = .sha256
+        default:
+            throw GitBlobCodeMapLocatorModelError.unsupportedObjectFormat
+        }
+        let objectID = try reader.readData(count: format.locatorObjectIDByteCount).lowercaseHex
+        let pipelineByteCount = try reader.readUInt32()
+        guard pipelineByteCount <= UInt32(Self.maximumCanonicalByteCount) else {
+            throw GitBlobCodeMapLocatorModelError.inputTooLarge
+        }
+        guard Int(pipelineByteCount) == expectedPipelineBytes.count,
+              try reader.consumeIfEqual(to: expectedPipelineBytes)
+        else {
+            throw GitBlobCodeMapLocatorModelError.invalidEncoding
+        }
+        guard reader.isAtEnd else {
+            throw GitBlobCodeMapLocatorModelError.invalidEncoding
+        }
+        try self.init(
+            repositoryNamespace: namespace,
+            objectFormat: format,
+            blobOID: objectID,
+            pipelineIdentity: expectedPipelineIdentity
+        )
+    }
+
     package init(canonicalBytes: Data) throws {
         guard canonicalBytes.count <= Self.maximumCanonicalByteCount else {
             throw GitBlobCodeMapLocatorModelError.inputTooLarge
@@ -384,9 +424,31 @@ private struct GitBlobLocatorCanonicalReader {
     }
 
     mutating func readDomain(_ domain: String) throws {
-        guard try readData(count: domain.utf8.count) == Data(domain.utf8) else {
+        let utf8 = domain.utf8
+        let count = utf8.count
+        guard count <= data.count - offset else {
             throw GitBlobCodeMapLocatorModelError.invalidEncoding
         }
+        let start = data.startIndex + offset
+        let end = start + count
+        guard data[start ..< end].elementsEqual(utf8) else {
+            throw GitBlobCodeMapLocatorModelError.invalidEncoding
+        }
+        offset += count
+    }
+
+    mutating func consumeIfEqual(to expected: Data) throws -> Bool {
+        let count = expected.count
+        guard count <= data.count - offset else {
+            throw GitBlobCodeMapLocatorModelError.invalidEncoding
+        }
+        let start = data.startIndex + offset
+        let end = start + count
+        guard data[start ..< end] == expected else {
+            return false
+        }
+        offset += count
+        return true
     }
 
     mutating func readByte() throws -> UInt8 {

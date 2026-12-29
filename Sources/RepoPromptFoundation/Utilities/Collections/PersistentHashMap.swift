@@ -34,6 +34,24 @@ package struct PersistentHashMap<Key: Hashable, Value> {
         func copy() -> Node {
             Node(bitmap: bitmap, entries: entries, isCollision: isCollision)
         }
+
+        func copyWithInserted(_ entry: Entry, at position: Int, bitmapBit: UInt32) -> Node {
+            var next = ContiguousArray<Entry>()
+            next.reserveCapacity(entries.count + 1)
+            next.append(contentsOf: entries[..<position])
+            next.append(entry)
+            next.append(contentsOf: entries[position...])
+            return Node(bitmap: bitmap | bitmapBit, entries: next, isCollision: isCollision)
+        }
+
+        func copyReplacing(at position: Int, with entry: Entry) -> Node {
+            var next = ContiguousArray<Entry>()
+            next.reserveCapacity(entries.count)
+            next.append(contentsOf: entries[..<position])
+            next.append(entry)
+            next.append(contentsOf: entries[(position + 1)...])
+            return Node(bitmap: bitmap, entries: next, isCollision: isCollision)
+        }
     }
 
     private static var bitsPerLevel: Int {
@@ -145,8 +163,12 @@ package struct PersistentHashMap<Key: Hashable, Value> {
         shift: Int,
         copies: inout Int
     ) -> Value? {
-        ensureUnique(&node, copies: &copies)
+        let isUnique = isKnownUniquelyReferenced(&node)
         if node.isCollision {
+            if !isUnique {
+                node = node.copy()
+                copies += node.entries.count
+            }
             for index in node.entries.indices {
                 guard case let .pair(existingKey, existingValue, _) = node.entries[index],
                       existingKey == key
@@ -162,30 +184,54 @@ package struct PersistentHashMap<Key: Hashable, Value> {
         let bit = UInt32(1) << slot(hash, shift)
         let position = (node.bitmap & (bit &- 1)).nonzeroBitCount
         guard node.bitmap & bit != 0 else {
-            node.entries.insert(.pair(key: key, value: value, hash: hash), at: position)
-            node.bitmap |= bit
-            copies += node.entries.count - position
+            let entry = Entry.pair(key: key, value: value, hash: hash)
+            if isUnique {
+                node.entries.insert(entry, at: position)
+                node.bitmap |= bit
+                copies += node.entries.count - position
+            } else {
+                let priorCount = node.entries.count
+                node = node.copyWithInserted(entry, at: position, bitmapBit: bit)
+                copies += priorCount + (node.entries.count - position)
+            }
             return nil
         }
         switch node.entries[position] {
         case let .pair(existingKey, existingValue, existingHash):
+            let replacement: Entry
+            let previous: Value?
+            let entryCopies: Int
             if existingHash == hash, existingKey == key {
-                node.entries[position] = .pair(key: key, value: value, hash: hash)
-                copies += 1
-                return existingValue
+                replacement = .pair(key: key, value: value, hash: hash)
+                previous = existingValue
+                entryCopies = 1
+            } else {
+                replacement = .child(makeNode(
+                    .pair(key: existingKey, value: existingValue, hash: existingHash),
+                    hash: existingHash,
+                    .pair(key: key, value: value, hash: hash),
+                    hash: hash,
+                    shift: shift + bitsPerLevel
+                ))
+                previous = nil
+                entryCopies = 2
             }
-            node.entries[position] = .child(makeNode(
-                .pair(key: existingKey, value: existingValue, hash: existingHash),
-                hash: existingHash,
-                .pair(key: key, value: value, hash: hash),
-                hash: hash,
-                shift: shift + bitsPerLevel
-            ))
-            copies += 2
-            return nil
+            if isUnique {
+                node.entries[position] = replacement
+                copies += entryCopies
+            } else {
+                copies += node.entries.count + entryCopies
+                node = node.copyReplacing(at: position, with: replacement)
+            }
+            return previous
         case var .child(child):
             // Detach so the child is uniquely referenced unless another version shares it.
-            node.entries[position] = .vacant
+            if isUnique {
+                node.entries[position] = .vacant
+            } else {
+                copies += node.entries.count
+                node = node.copyReplacing(at: position, with: .vacant)
+            }
             let previous = insert(into: &child, key: key, value: value, hash: hash, shift: shift + bitsPerLevel, copies: &copies)
             node.entries[position] = .child(child)
             return previous

@@ -876,6 +876,25 @@ final class WorkspaceCodemapGraphIncrementalIndexOwningTests: XCTestCase {
         let tieWinner = tieCheckpoint.slots.first { $0.standardizedRelativePath == "Sources/Tie.swift" }
         XCTAssertEqual(tieWinner?.fileID, tieHigh)
 
+        // A path change outside graph-index publication must also respect the reference mode.
+        let priorIncremental = try await incremental.ledger()
+        let priorFull = try await full.ledger()
+        for harness in [incremental, full] {
+            let invalidated = await harness.overlay.invalidatePaths(
+                rootEpoch: harness.rootEpoch,
+                standardizedRelativePaths: [files[3].path],
+                reason: .modified
+            )
+            XCTAssertEqual(invalidated, 1)
+            _ = await harness.pull()
+        }
+        try await assertParity(incremental, full, step: "modified", expectCheckpoint: true)
+        let afterIncremental = try await incremental.ledger()
+        let afterFull = try await full.ledger()
+        XCTAssertGreaterThan(afterIncremental.incrementalReconcileCount, priorIncremental.incrementalReconcileCount)
+        XCTAssertGreaterThan(afterFull.fullReconcileCount, priorFull.fullReconcileCount)
+        XCTAssertEqual(afterFull.incrementalReconcileCount, 0)
+
         // A watcher-gap reconciliation pass drops files missing from the authoritative pass.
         for harness in [incremental, full] {
             let began = await harness.overlay.beginGraphReconciliation(rootEpoch: harness.rootEpoch)

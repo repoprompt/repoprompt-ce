@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-package enum CodeMapCanonicalIdentityError: Error, Equatable, Sendable {
+package enum CodeMapCanonicalIdentityError: Error, Equatable {
     case inputTooLarge
     case truncated(field: String)
     case invalidDomain
@@ -19,7 +19,7 @@ package enum CodeMapCanonicalIdentityError: Error, Equatable, Sendable {
     case nonCanonicalEncoding
 }
 
-package struct CodeMapSHA256Digest: Hashable, Sendable {
+package struct CodeMapSHA256Digest: Hashable {
     package static let byteCount = 32
 
     package let bytes: Data
@@ -36,7 +36,7 @@ package struct CodeMapSHA256Digest: Hashable, Sendable {
     }
 }
 
-package struct CodeMapSemanticVersion: Hashable, Sendable {
+package struct CodeMapSemanticVersion: Hashable {
     package let major: UInt32
     package let minor: UInt32
     package let patch: UInt32
@@ -48,7 +48,7 @@ package struct CodeMapSemanticVersion: Hashable, Sendable {
     }
 }
 
-package enum CodeMapPipelineLanguageID: String, CaseIterable, Hashable, Sendable {
+package enum CodeMapPipelineLanguageID: String, CaseIterable, Hashable {
     case swift
     case javascript
     case cSharp = "c-sharp"
@@ -64,7 +64,7 @@ package enum CodeMapPipelineLanguageID: String, CaseIterable, Hashable, Sendable
     case ruby
 }
 
-package struct CodeMapPipelineNamedLimit: Hashable, Sendable {
+package struct CodeMapPipelineNamedLimit: Hashable {
     package let name: String
     package let value: UInt64
 
@@ -74,7 +74,7 @@ package struct CodeMapPipelineNamedLimit: Hashable, Sendable {
     }
 }
 
-package struct CodeMapPipelineNamedFlag: Hashable, Sendable {
+package struct CodeMapPipelineNamedFlag: Hashable {
     package let name: String
     package let enabled: Bool
 
@@ -84,7 +84,7 @@ package struct CodeMapPipelineNamedFlag: Hashable, Sendable {
     }
 }
 
-package struct CodeMapPipelineIdentity: Hashable, Sendable {
+package struct CodeMapPipelineIdentity: Hashable {
     package static let domain = "codemap-pipeline-identity-v1"
 
     package static let requiredLimitNames = [
@@ -254,7 +254,7 @@ package struct CodeMapPipelineIdentity: Hashable, Sendable {
     private static func validatedLimits(
         _ values: [CodeMapPipelineNamedLimit]
     ) throws -> [CodeMapPipelineNamedLimit] {
-        let sorted = values.sorted { Data($0.name.utf8).lexicographicallyPrecedes(Data($1.name.utf8)) }
+        let sorted = values.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
         try validateNames(sorted.map(\.name), requiredNames: requiredLimitNames, field: "limits")
         return sorted
     }
@@ -262,7 +262,7 @@ package struct CodeMapPipelineIdentity: Hashable, Sendable {
     private static func validatedFlags(
         _ values: [CodeMapPipelineNamedFlag]
     ) throws -> [CodeMapPipelineNamedFlag] {
-        let sorted = values.sorted { Data($0.name.utf8).lexicographicallyPrecedes(Data($1.name.utf8)) }
+        let sorted = values.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
         try validateNames(sorted.map(\.name), requiredNames: requiredFlagNames, field: "flags")
         return sorted
     }
@@ -292,7 +292,7 @@ package struct CodeMapPipelineIdentity: Hashable, Sendable {
     }
 }
 
-package struct CodeMapArtifactKey: Hashable, Sendable {
+package struct CodeMapArtifactKey: Hashable {
     package static let domain = "codemap-artifact-key-v1"
 
     private static let maximumCanonicalByteCount = 32 * 1024
@@ -326,6 +326,40 @@ package struct CodeMapArtifactKey: Hashable, Sendable {
         self.rawSHA256 = rawSHA256
         self.rawByteCount = rawByteCount
         self.pipelineIdentity = pipelineIdentity
+    }
+
+    package init(
+        canonicalBytes: Data,
+        expectedPipelineIdentity: CodeMapPipelineIdentity,
+        expectedPipelineBytes: Data
+    ) throws {
+        guard canonicalBytes.count <= Self.maximumCanonicalByteCount else {
+            throw CodeMapCanonicalIdentityError.inputTooLarge
+        }
+
+        var reader = CodeMapCanonicalReader(data: canonicalBytes)
+        try reader.readDomain(Self.domain)
+        let rawSHA256 = try CodeMapRawSourceDigest(
+            bytes: reader.readData(count: CodeMapSHA256Digest.byteCount, field: "raw-sha256")
+        )
+        let rawByteCount = try reader.readUInt64(field: "raw-byte-count")
+        let pipelineByteCount = try reader.readUInt32(field: "pipeline-byte-count")
+        guard pipelineByteCount <= CodeMapPipelineIdentity.maximumEncodedByteCount else {
+            throw CodeMapCanonicalIdentityError.inputTooLarge
+        }
+        guard Int(pipelineByteCount) == expectedPipelineBytes.count,
+              try reader.consumeIfEqual(to: expectedPipelineBytes, field: "pipeline")
+        else {
+            throw CodeMapCanonicalIdentityError.invalidValue(field: "pipeline-mismatch")
+        }
+        guard reader.isAtEnd else {
+            throw CodeMapCanonicalIdentityError.trailingBytes
+        }
+        self.init(
+            rawSHA256: rawSHA256,
+            rawByteCount: rawByteCount,
+            pipelineIdentity: expectedPipelineIdentity
+        )
     }
 
     package init(canonicalBytes: Data) throws {
@@ -423,10 +457,10 @@ private struct CodeMapCanonicalWriter {
     }
 
     mutating func appendString(_ value: String) {
-        let bytes = Data(value.utf8)
-        precondition(bytes.count <= Int(UInt32.max))
-        append(UInt32(bytes.count))
-        append(bytes)
+        let utf8 = value.utf8
+        precondition(utf8.count <= Int(UInt32.max))
+        append(UInt32(utf8.count))
+        data.append(contentsOf: utf8)
     }
 
     mutating func append(_ value: CodeMapSemanticVersion) {
@@ -471,11 +505,31 @@ private struct CodeMapCanonicalReader {
     }
 
     mutating func readDomain(_ expected: String) throws {
-        let expectedBytes = Data(expected.utf8)
-        let actual = try readData(count: expectedBytes.count, field: "domain")
-        guard actual == expectedBytes else {
+        let expectedUTF8 = expected.utf8
+        let count = expectedUTF8.count
+        guard count <= data.count - offset else {
+            throw CodeMapCanonicalIdentityError.truncated(field: "domain")
+        }
+        let start = data.startIndex + offset
+        let end = start + count
+        guard data[start ..< end].elementsEqual(expectedUTF8) else {
             throw CodeMapCanonicalIdentityError.invalidDomain
         }
+        offset += count
+    }
+
+    mutating func consumeIfEqual(to expected: Data, field: String) throws -> Bool {
+        let count = expected.count
+        guard count <= data.count - offset else {
+            throw CodeMapCanonicalIdentityError.truncated(field: field)
+        }
+        let start = data.startIndex + offset
+        let end = start + count
+        guard data[start ..< end] == expected else {
+            return false
+        }
+        offset += count
+        return true
     }
 
     mutating func readStableIdentifier(field: String, maximumByteCount: Int) throws -> String {
@@ -520,10 +574,10 @@ private struct CodeMapCanonicalReader {
         }
         var result: [CodeMapPipelineNamedLimit] = []
         result.reserveCapacity(Int(count))
-        var previousNameBytes: Data?
+        var previousName: String?
         for _ in 0 ..< count {
             let name = try readStableIdentifier(field: "limit-name", maximumByteCount: maximumNameByteCount)
-            try validateCanonicalNameOrder(name, previousNameBytes: &previousNameBytes, field: "limits")
+            try validateCanonicalNameOrder(name, previousName: &previousName, field: "limits")
             try result.append(CodeMapPipelineNamedLimit(name: name, value: readUInt64(field: name)))
         }
         return result
@@ -539,17 +593,21 @@ private struct CodeMapCanonicalReader {
         }
         var result: [CodeMapPipelineNamedFlag] = []
         result.reserveCapacity(Int(count))
-        var previousNameBytes: Data?
+        var previousName: String?
         for _ in 0 ..< count {
             let name = try readStableIdentifier(field: "flag-name", maximumByteCount: maximumNameByteCount)
-            try validateCanonicalNameOrder(name, previousNameBytes: &previousNameBytes, field: "flags")
+            try validateCanonicalNameOrder(name, previousName: &previousName, field: "flags")
             try result.append(CodeMapPipelineNamedFlag(name: name, enabled: readBool(field: name)))
         }
         return result
     }
 
     mutating func readBool(field: String) throws -> Bool {
-        let byte = try readData(count: 1, field: field)[0]
+        guard data.count - offset >= 1 else {
+            throw CodeMapCanonicalIdentityError.truncated(field: field)
+        }
+        let byte = data[data.startIndex + offset]
+        offset += 1
         return switch byte {
         case 0: false
         case 1: true
@@ -558,42 +616,53 @@ private struct CodeMapCanonicalReader {
     }
 
     mutating func readUInt32(field: String) throws -> UInt32 {
-        let bytes = try readData(count: 4, field: field)
-        return bytes.reduce(into: UInt32(0)) { result, byte in
-            result = (result << 8) | UInt32(byte)
+        guard data.count - offset >= 4 else {
+            throw CodeMapCanonicalIdentityError.truncated(field: field)
         }
+        let base = data.startIndex + offset
+        offset += 4
+        return (UInt32(data[base]) << 24) |
+            (UInt32(data[base + 1]) << 16) |
+            (UInt32(data[base + 2]) << 8) |
+            UInt32(data[base + 3])
     }
 
     mutating func readUInt64(field: String) throws -> UInt64 {
-        let bytes = try readData(count: 8, field: field)
-        return bytes.reduce(into: UInt64(0)) { result, byte in
-            result = (result << 8) | UInt64(byte)
+        guard data.count - offset >= 8 else {
+            throw CodeMapCanonicalIdentityError.truncated(field: field)
         }
+        let base = data.startIndex + offset
+        offset += 8
+        var result: UInt64 = 0
+        for index in 0 ..< 8 {
+            result = (result << 8) | UInt64(data[base + index])
+        }
+        return result
     }
 
     mutating func readData(count: Int, field: String) throws -> Data {
         guard count >= 0, count <= data.count - offset else {
             throw CodeMapCanonicalIdentityError.truncated(field: field)
         }
-        let end = offset + count
-        defer { offset = end }
-        return data.subdata(in: offset ..< end)
+        let start = data.startIndex + offset
+        let end = start + count
+        offset += count
+        return data.subdata(in: start ..< end)
     }
 
     private func validateCanonicalNameOrder(
         _ name: String,
-        previousNameBytes: inout Data?,
+        previousName: inout String?,
         field: String
     ) throws {
-        let bytes = Data(name.utf8)
-        if let previousNameBytes {
-            if bytes == previousNameBytes {
+        if let previousName {
+            if name == previousName {
                 throw CodeMapCanonicalIdentityError.duplicateName(field: field)
             }
-            guard previousNameBytes.lexicographicallyPrecedes(bytes) else {
+            guard previousName.utf8.lexicographicallyPrecedes(name.utf8) else {
                 throw CodeMapCanonicalIdentityError.nonCanonicalOrdering(field: field)
             }
         }
-        previousNameBytes = bytes
+        previousName = name
     }
 }

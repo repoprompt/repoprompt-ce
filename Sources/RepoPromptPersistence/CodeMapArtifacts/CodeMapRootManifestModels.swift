@@ -168,17 +168,37 @@ package struct CodeMapRootManifestNamespace: Hashable {
     }
 
     fileprivate static func isRepositoryRelativePath(_ value: String, allowEmpty: Bool) -> Bool {
-        guard value.utf8.count <= 4 * 1024,
-              !value.contains("\0"),
-              !value.hasPrefix("/"),
-              !value.hasSuffix("/")
-        else { return false }
-        if value.isEmpty {
+        let utf8 = value.utf8
+        guard utf8.count <= 4 * 1024 else { return false }
+        if utf8.isEmpty {
             return allowEmpty
         }
-        return value.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
-            !$0.isEmpty && $0 != "." && $0 != ".."
+        let slash = UInt8(ascii: "/")
+        let dot = UInt8(ascii: ".")
+        var segmentStart = utf8.startIndex
+        var segmentLength = 0
+        var dotCount = 0
+        for index in utf8.indices {
+            let byte = utf8[index]
+            if byte == 0 {
+                return false
+            }
+            if byte == slash {
+                if segmentLength == 0 || (segmentLength <= 2 && dotCount == segmentLength) {
+                    return false
+                }
+                segmentStart = utf8.index(after: index)
+                segmentLength = 0
+                dotCount = 0
+            } else {
+                if byte == dot {
+                    dotCount += 1
+                }
+                segmentLength += 1
+            }
         }
+        _ = segmentStart
+        return segmentLength > 0 && !(segmentLength <= 2 && dotCount == segmentLength)
     }
 
     fileprivate static func isBoundedAuthorityString(_ value: String) -> Bool {
@@ -354,6 +374,7 @@ package struct CodeMapRootManifestContributionEnvelope: Hashable {
     fileprivate init(
         identity: CodeMapRootManifestContributionIdentity,
         artifactKey: CodeMapArtifactKey,
+        artifactKeyCanonicalBytes: Data? = nil,
         definitions: [String],
         references: [String]
     ) throws {
@@ -364,12 +385,13 @@ package struct CodeMapRootManifestContributionEnvelope: Hashable {
         else { throw CodeMapRootManifestModelError.invalidContribution }
         let contribution = CodeMapSelectionGraphContribution(
             artifactKey: artifactKey,
+            artifactKeyCanonicalBytes: artifactKeyCanonicalBytes,
             definitions: definitions,
             references: references
         )
         guard identity == CodeMapRootManifestContributionIdentity(contribution),
-              definitions == contribution.sortedUniqueDefinitions,
-              references == contribution.sortedUniqueReferences
+              definitions.elementsEqual(contribution.sortedUniqueDefinitions, by: { $0.utf8.elementsEqual($1.utf8) }),
+              references.elementsEqual(contribution.sortedUniqueReferences, by: { $0.utf8.elementsEqual($1.utf8) })
         else { throw CodeMapRootManifestModelError.invalidContribution }
         self.identity = identity
         sortedUniqueDefinitions = definitions
@@ -384,25 +406,98 @@ package struct CodeMapRootManifestRecord: Hashable {
         case decodedCanonical
     }
 
-    package let repositoryRelativePath: String
-    package let locatorIdentity: GitBlobCodeMapLocatorIdentity
-    package let artifactKey: CodeMapArtifactKey
-    package let gitMode: CodeMapRootManifestGitMode
-    package let outcome: CodeMapRootManifestOutcome
-    package let contributionEnvelope: CodeMapRootManifestContributionEnvelope?
-    package let legacyContributionIdentity: CodeMapRootManifestContributionIdentity?
-    package let bindingGeneration: UInt64
+    private final class Storage: Sendable {
+        let repositoryRelativePath: String
+        let locatorIdentity: GitBlobCodeMapLocatorIdentity
+        let artifactKey: CodeMapArtifactKey
+        let gitMode: CodeMapRootManifestGitMode
+        let outcome: CodeMapRootManifestOutcome
+        let contributionEnvelope: CodeMapRootManifestContributionEnvelope?
+        let legacyContributionIdentity: CodeMapRootManifestContributionIdentity?
+        let bindingGeneration: UInt64
+        let sourceAuthorityGeneration: UInt64
+        let sourceAuthorityDigest: CodeMapSHA256Digest
+        let construction: Construction
 
-    package var contribution: CodeMapRootManifestContributionIdentity? {
-        contributionEnvelope?.identity ?? legacyContributionIdentity
+        init(
+            repositoryRelativePath: String,
+            locatorIdentity: GitBlobCodeMapLocatorIdentity,
+            artifactKey: CodeMapArtifactKey,
+            gitMode: CodeMapRootManifestGitMode,
+            outcome: CodeMapRootManifestOutcome,
+            contributionEnvelope: CodeMapRootManifestContributionEnvelope?,
+            legacyContributionIdentity: CodeMapRootManifestContributionIdentity?,
+            bindingGeneration: UInt64,
+            sourceAuthorityGeneration: UInt64,
+            sourceAuthorityDigest: CodeMapSHA256Digest,
+            construction: Construction
+        ) {
+            self.repositoryRelativePath = repositoryRelativePath
+            self.locatorIdentity = locatorIdentity
+            self.artifactKey = artifactKey
+            self.gitMode = gitMode
+            self.outcome = outcome
+            self.contributionEnvelope = contributionEnvelope
+            self.legacyContributionIdentity = legacyContributionIdentity
+            self.bindingGeneration = bindingGeneration
+            self.sourceAuthorityGeneration = sourceAuthorityGeneration
+            self.sourceAuthorityDigest = sourceAuthorityDigest
+            self.construction = construction
+        }
     }
 
-    package let sourceAuthorityGeneration: UInt64
-    package let sourceAuthorityDigest: CodeMapSHA256Digest
-    private let construction: Construction
+    private let storage: Storage
+
+    package var repositoryRelativePath: String {
+        storage.repositoryRelativePath
+    }
+
+    package var locatorIdentity: GitBlobCodeMapLocatorIdentity {
+        storage.locatorIdentity
+    }
+
+    package var artifactKey: CodeMapArtifactKey {
+        storage.artifactKey
+    }
+
+    package var gitMode: CodeMapRootManifestGitMode {
+        storage.gitMode
+    }
+
+    package var outcome: CodeMapRootManifestOutcome {
+        storage.outcome
+    }
+
+    package var contributionEnvelope: CodeMapRootManifestContributionEnvelope? {
+        storage.contributionEnvelope
+    }
+
+    package var legacyContributionIdentity: CodeMapRootManifestContributionIdentity? {
+        storage.legacyContributionIdentity
+    }
+
+    package var bindingGeneration: UInt64 {
+        storage.bindingGeneration
+    }
+
+    package var contribution: CodeMapRootManifestContributionIdentity? {
+        storage.contributionEnvelope?.identity ?? storage.legacyContributionIdentity
+    }
+
+    package var sourceAuthorityGeneration: UInt64 {
+        storage.sourceAuthorityGeneration
+    }
+
+    package var sourceAuthorityDigest: CodeMapSHA256Digest {
+        storage.sourceAuthorityDigest
+    }
+
+    private var construction: Construction {
+        storage.construction
+    }
 
     package var isVerifiedForPublication: Bool {
-        construction == .verifiedAssociation
+        storage.construction == .verifiedAssociation
     }
 
     package static func verifiedClean(
@@ -508,17 +603,19 @@ package struct CodeMapRootManifestRecord: Hashable {
         case .terminalOversize, .terminalDecodeFailure, .terminalParseFailure:
             guard contributionIdentity == nil else { throw CodeMapRootManifestModelError.invalidContribution }
         }
-        self.repositoryRelativePath = repositoryRelativePath
-        self.locatorIdentity = locatorIdentity
-        self.artifactKey = artifactKey
-        self.gitMode = gitMode
-        self.outcome = outcome
-        self.contributionEnvelope = contributionEnvelope
-        self.legacyContributionIdentity = legacyContributionIdentity
-        self.bindingGeneration = bindingGeneration
-        sourceAuthorityGeneration = authority.authorityGeneration
-        sourceAuthorityDigest = authority.digest
-        self.construction = construction
+        storage = Storage(
+            repositoryRelativePath: repositoryRelativePath,
+            locatorIdentity: locatorIdentity,
+            artifactKey: artifactKey,
+            gitMode: gitMode,
+            outcome: outcome,
+            contributionEnvelope: contributionEnvelope,
+            legacyContributionIdentity: legacyContributionIdentity,
+            bindingGeneration: bindingGeneration,
+            sourceAuthorityGeneration: authority.authorityGeneration,
+            sourceAuthorityDigest: authority.digest,
+            construction: construction
+        )
     }
 
     package func restampedVerifiedAuthority(
@@ -547,6 +644,7 @@ package struct CodeMapRootManifestRecord: Hashable {
         from reader: inout CodeMapRootManifestReader,
         namespace: CodeMapRootManifestNamespace,
         authority: CodeMapRootManifestAuthority,
+        expectedPipelineBytes: Data,
         codecVersion: UInt32
     ) throws -> Self {
         let path = try reader.readString(maximumByteCount: 4 * 1024)
@@ -555,8 +653,16 @@ package struct CodeMapRootManifestRecord: Hashable {
         let locator: GitBlobCodeMapLocatorIdentity
         let key: CodeMapArtifactKey
         do {
-            locator = try GitBlobCodeMapLocatorIdentity(canonicalBytes: locatorBytes)
-            key = try CodeMapArtifactKey(canonicalBytes: keyBytes)
+            locator = try GitBlobCodeMapLocatorIdentity(
+                canonicalBytes: locatorBytes,
+                expectedPipelineIdentity: namespace.pipelineIdentity,
+                expectedPipelineBytes: expectedPipelineBytes
+            )
+            key = try CodeMapArtifactKey(
+                canonicalBytes: keyBytes,
+                expectedPipelineIdentity: namespace.pipelineIdentity,
+                expectedPipelineBytes: expectedPipelineBytes
+            )
         } catch {
             throw CodeMapRootManifestModelError.corruptRecord
         }
@@ -607,6 +713,7 @@ package struct CodeMapRootManifestRecord: Hashable {
             contributionEnvelope = try CodeMapRootManifestContributionEnvelope(
                 identity: contributionIdentity,
                 artifactKey: key,
+                artifactKeyCanonicalBytes: keyBytes,
                 definitions: definitions,
                 references: references
             )
@@ -640,29 +747,30 @@ package struct CodeMapRootManifestRecord: Hashable {
     }
 
     package static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.repositoryRelativePath == rhs.repositoryRelativePath &&
-            lhs.locatorIdentity == rhs.locatorIdentity &&
-            lhs.artifactKey == rhs.artifactKey &&
-            lhs.gitMode == rhs.gitMode &&
-            lhs.outcome == rhs.outcome &&
-            lhs.contributionEnvelope == rhs.contributionEnvelope &&
-            lhs.legacyContributionIdentity == rhs.legacyContributionIdentity &&
-            lhs.bindingGeneration == rhs.bindingGeneration &&
-            lhs.sourceAuthorityGeneration == rhs.sourceAuthorityGeneration &&
-            lhs.sourceAuthorityDigest == rhs.sourceAuthorityDigest
+        if lhs.storage === rhs.storage { return true }
+        return lhs.storage.repositoryRelativePath == rhs.storage.repositoryRelativePath &&
+            lhs.storage.locatorIdentity == rhs.storage.locatorIdentity &&
+            lhs.storage.artifactKey == rhs.storage.artifactKey &&
+            lhs.storage.gitMode == rhs.storage.gitMode &&
+            lhs.storage.outcome == rhs.storage.outcome &&
+            lhs.storage.contributionEnvelope == rhs.storage.contributionEnvelope &&
+            lhs.storage.legacyContributionIdentity == rhs.storage.legacyContributionIdentity &&
+            lhs.storage.bindingGeneration == rhs.storage.bindingGeneration &&
+            lhs.storage.sourceAuthorityGeneration == rhs.storage.sourceAuthorityGeneration &&
+            lhs.storage.sourceAuthorityDigest == rhs.storage.sourceAuthorityDigest
     }
 
     package func hash(into hasher: inout Hasher) {
-        hasher.combine(repositoryRelativePath)
-        hasher.combine(locatorIdentity)
-        hasher.combine(artifactKey)
-        hasher.combine(gitMode)
-        hasher.combine(outcome)
-        hasher.combine(contributionEnvelope)
-        hasher.combine(legacyContributionIdentity)
-        hasher.combine(bindingGeneration)
-        hasher.combine(sourceAuthorityGeneration)
-        hasher.combine(sourceAuthorityDigest)
+        hasher.combine(storage.repositoryRelativePath)
+        hasher.combine(storage.locatorIdentity)
+        hasher.combine(storage.artifactKey)
+        hasher.combine(storage.gitMode)
+        hasher.combine(storage.outcome)
+        hasher.combine(storage.contributionEnvelope)
+        hasher.combine(storage.legacyContributionIdentity)
+        hasher.combine(storage.bindingGeneration)
+        hasher.combine(storage.sourceAuthorityGeneration)
+        hasher.combine(storage.sourceAuthorityDigest)
     }
 }
 
@@ -687,13 +795,18 @@ package struct CodeMapRootManifestSnapshot: Hashable {
         else {
             throw CodeMapRootManifestModelError.invalidAuthority
         }
-        let sorted = records.sorted { lhs, rhs in
-            lhs.repositoryRelativePath.utf8.lexicographicallyPrecedes(rhs.repositoryRelativePath.utf8)
-        }
-        guard sorted == records,
-              Set(records.map(\.repositoryRelativePath)).count == records.count
-        else {
-            throw CodeMapRootManifestModelError.invalidOrdering
+        if records.count > 1 {
+            // Byte order alone cannot exclude canonically equivalent String keys.
+            // They can be separated by other paths in the stored UTF-8 order.
+            var paths = Set<String>(minimumCapacity: records.count)
+            for (index, record) in records.enumerated() {
+                let path = record.repositoryRelativePath
+                guard paths.insert(path).inserted,
+                      index == 0 || records[index - 1].repositoryRelativePath.utf8.lexicographicallyPrecedes(path.utf8)
+                else {
+                    throw CodeMapRootManifestModelError.invalidOrdering
+                }
+            }
         }
         guard records.allSatisfy({
             $0.sourceAuthorityGeneration == authority.authorityGeneration &&
@@ -791,7 +904,8 @@ package enum CodeMapRootManifestCodec {
 
     package static func decodeStored(
         _ data: Data,
-        filenameDigest: String
+        filenameDigest: String,
+        prevalidatedChecksum: Bool = false
     ) throws -> CodeMapRootManifestSnapshot {
         guard data.count <= maximumEncodedByteCount,
               data.count >= magic.count + 4 + checksumByteCount,
@@ -800,7 +914,9 @@ package enum CodeMapRootManifestCodec {
             throw CodeMapRootManifestDecodeFailure.invalidEnvelope
         }
         let payloadEnd = data.count - checksumByteCount
-        _ = try validatedContentChecksum(data)
+        if !prevalidatedChecksum {
+            _ = try validatedContentChecksum(data)
+        }
         var reader = CodeMapRootManifestReader(data: data.prefix(payloadEnd))
         let storedMagic: Data
         do {
@@ -856,6 +972,7 @@ package enum CodeMapRootManifestCodec {
         guard namespace.storageDigestHex == filenameDigest else {
             throw CodeMapRootManifestDecodeFailure.namespaceDigestMismatch
         }
+        let expectedPipelineBytes = namespace.pipelineIdentity.canonicalBytes
         var records: [CodeMapRootManifestRecord] = []
         records.reserveCapacity(Int(recordCount))
         do {
@@ -865,10 +982,13 @@ package enum CodeMapRootManifestCodec {
                         from: &reader,
                         namespace: namespace,
                         authority: authority,
+                        expectedPipelineBytes: expectedPipelineBytes,
                         codecVersion: codecVersion
                     )
                 )
             }
+        } catch let failure as CodeMapRootManifestDecodeFailure {
+            throw failure
         } catch CodeMapRootManifestModelError.invalidContribution {
             throw CodeMapRootManifestDecodeFailure.contributionValidation
         } catch CodeMapRootManifestModelError.invalidAuthority {
@@ -898,11 +1018,6 @@ package enum CodeMapRootManifestCodec {
             throw CodeMapRootManifestDecodeFailure.authorityValidation
         } catch {
             throw CodeMapRootManifestDecodeFailure.recordValidation
-        }
-        if codecVersion == version {
-            guard (try? encode(snapshot: snapshot)) == data else {
-                throw CodeMapRootManifestDecodeFailure.nonCanonicalEncoding
-            }
         }
         return snapshot
     }
@@ -962,7 +1077,10 @@ private struct CodeMapRootManifestWriter {
     }
 
     mutating func appendString(_ value: String) {
-        appendLengthPrefixed(Data(value.utf8))
+        let utf8 = value.utf8
+        precondition(utf8.count <= Int(UInt32.max))
+        append(UInt32(utf8.count))
+        data.append(contentsOf: utf8)
     }
 }
 

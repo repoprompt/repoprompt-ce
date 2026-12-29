@@ -25,6 +25,7 @@ package struct CodeMapSelectionGraphContribution: Hashable {
 
     package init(
         artifactKey: CodeMapArtifactKey,
+        artifactKeyCanonicalBytes: Data? = nil,
         definitions: some Sequence<String>,
         references: some Sequence<String>
     ) {
@@ -37,7 +38,7 @@ package struct CodeMapSelectionGraphContribution: Hashable {
         sortedUniqueDefinitions = definitions
         sortedUniqueReferences = references
         contributionDigest = Self.digest(
-            artifactKey: artifactKey,
+            artifactKeyCanonicalBytes: artifactKeyCanonicalBytes ?? artifactKey.canonicalBytes,
             definitions: definitions,
             references: references
         )
@@ -46,29 +47,37 @@ package struct CodeMapSelectionGraphContribution: Hashable {
     /// Graph names preserve case, normalize to NFC, deduplicate after normalization, and
     /// sort by the normalized UTF-8 bytes. This policy is independent of locale and input order.
     private static func canonicalNames(_ names: some Sequence<String>) -> [String] {
-        Set(names.lazy.map(\.precomposedStringWithCanonicalMapping)).sorted { lhs, rhs in
+        var unique = Set<String>()
+        for name in names {
+            // Pure-ASCII strings are already in NFC; avoid CFString bridging on the common path.
+            let normalized = name.utf8.allSatisfy { $0 < 0x80 }
+                ? name
+                : name.precomposedStringWithCanonicalMapping
+            unique.insert(normalized)
+        }
+        return unique.sorted { lhs, rhs in
             lhs.utf8.lexicographicallyPrecedes(rhs.utf8)
         }
     }
 
     private static func digest(
-        artifactKey: CodeMapArtifactKey,
+        artifactKeyCanonicalBytes: Data,
         definitions: [String],
         references: [String]
     ) -> CodeMapSHA256Digest {
-        var writer = CodeMapSelectionGraphContributionCanonicalWriter()
-        writer.appendString(digestDomain)
-        writer.append(currentSchemaVersion)
-        writer.append(currentPolicyVersion)
-        writer.appendData(artifactKey.canonicalBytes)
-        writer.appendStrings(definitions)
-        writer.appendStrings(references)
-        return try! CodeMapSHA256Digest(bytes: Data(SHA256.hash(data: writer.data)))
+        var hasher = CodeMapSelectionGraphContributionCanonicalHasher()
+        hasher.appendString(digestDomain)
+        hasher.append(currentSchemaVersion)
+        hasher.append(currentPolicyVersion)
+        hasher.appendData(artifactKeyCanonicalBytes)
+        hasher.appendStrings(definitions)
+        hasher.appendStrings(references)
+        return try! CodeMapSHA256Digest(bytes: hasher.finalize())
     }
 }
 
-private struct CodeMapSelectionGraphContributionCanonicalWriter {
-    private(set) var data = Data()
+private struct CodeMapSelectionGraphContributionCanonicalHasher {
+    private var hasher = SHA256()
 
     mutating func appendStrings(_ values: [String]) {
         precondition(values.count <= Int(UInt32.max))
@@ -79,19 +88,28 @@ private struct CodeMapSelectionGraphContributionCanonicalWriter {
     }
 
     mutating func appendString(_ value: String) {
-        appendData(Data(value.utf8))
+        var copy = value
+        copy.withUTF8 { buffer in
+            precondition(buffer.count <= Int(UInt32.max))
+            append(UInt32(buffer.count))
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+        }
     }
 
     mutating func appendData(_ value: Data) {
         precondition(value.count <= Int(UInt32.max))
         append(UInt32(value.count))
-        data.append(value)
+        hasher.update(data: value)
     }
 
     mutating func append(_ value: UInt32) {
-        data.append(UInt8((value >> 24) & 0xFF))
-        data.append(UInt8((value >> 16) & 0xFF))
-        data.append(UInt8((value >> 8) & 0xFF))
-        data.append(UInt8(value & 0xFF))
+        var bigEndian = value.bigEndian
+        withUnsafeBytes(of: &bigEndian) { buffer in
+            hasher.update(bufferPointer: buffer)
+        }
+    }
+
+    func finalize() -> Data {
+        Data(hasher.finalize())
     }
 }

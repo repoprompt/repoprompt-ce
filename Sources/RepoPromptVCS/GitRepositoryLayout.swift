@@ -1,4 +1,26 @@
+#if canImport(Darwin)
+    import Darwin
+#else
+    import Glibc
+#endif
 import Foundation
+
+package struct GitFilesystemIdentity: Hashable {
+    package let device: dev_t
+    package let inode: ino_t
+    package let uid: uid_t
+
+    package static func lstat(atPath path: String) -> Self? {
+        #if canImport(Darwin)
+            var info = Darwin.stat()
+            guard path.withCString({ Darwin.lstat($0, &info) }) == 0 else { return nil }
+        #else
+            var info = Glibc.stat()
+            guard path.withCString({ Glibc.lstat($0, &info) }) == 0 else { return nil }
+        #endif
+        return Self(device: info.st_dev, inode: info.st_ino, uid: info.st_uid)
+    }
+}
 
 package enum GitRepositoryKind: Equatable {
     case nonGit
@@ -84,8 +106,8 @@ public struct GitRepositoryLayout: Sendable, Equatable {
 package struct GitReadRepositoryBinding {
     package let layout: GitRepositoryLayout
     private let canonicalPaths: [String]
-    private let metadataIdentities: [String]
-    private let gitDirectoryIdentity: String
+    private let metadataIdentities: [GitFilesystemIdentity]
+    private let gitDirectoryIdentity: GitFilesystemIdentity
     private let metadataContents: [Data?]
     private let discoveryCeiling: String
 
@@ -174,16 +196,15 @@ package struct GitReadRepositoryBinding {
         url.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
-    private static func identities(_ layout: GitRepositoryLayout) throws -> [String] {
+    private static func identities(_ layout: GitRepositoryLayout) throws -> [GitFilesystemIdentity] {
         try [layout.workTreeRoot, layout.dotGitPath, layout.gitDir, layout.commonDir].map(identity)
     }
 
-    private static func identity(_ url: URL) throws -> String {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard let device = attributes[.systemNumber] as? NSNumber,
-              let inode = attributes[.systemFileNumber] as? NSNumber
-        else { throw BindingError.changedMetadata }
-        return "\(device):\(inode)"
+    private static func identity(_ url: URL) throws -> GitFilesystemIdentity {
+        guard let identity = GitFilesystemIdentity.lstat(atPath: url.path) else {
+            throw BindingError.changedMetadata
+        }
+        return identity
     }
 
     private static func contents(_ layout: GitRepositoryLayout, capturedPaths: [String]) throws -> [Data?] {
@@ -335,15 +356,10 @@ public enum GitRepositoryLayoutResolver {
     }
 
     private static func sameFilesystemEntry(_ lhs: URL, _ rhs: URL) -> Bool {
-        let fm = FileManager.default
-        guard let left = try? fm.attributesOfItem(atPath: lhs.resolvingSymlinksInPath().path),
-              let right = try? fm.attributesOfItem(atPath: rhs.resolvingSymlinksInPath().path),
-              let leftDevice = left[.systemNumber] as? NSNumber,
-              let rightDevice = right[.systemNumber] as? NSNumber,
-              let leftInode = left[.systemFileNumber] as? NSNumber,
-              let rightInode = right[.systemFileNumber] as? NSNumber
+        guard let left = GitFilesystemIdentity.lstat(atPath: lhs.resolvingSymlinksInPath().path),
+              let right = GitFilesystemIdentity.lstat(atPath: rhs.resolvingSymlinksInPath().path)
         else { return false }
-        return leftDevice == rightDevice && leftInode == rightInode
+        return left.device == right.device && left.inode == right.inode
     }
 
     /// These are literal filesystem metadata paths, not user selectors. Never trim

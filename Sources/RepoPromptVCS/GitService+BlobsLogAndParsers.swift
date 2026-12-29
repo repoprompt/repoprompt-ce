@@ -150,45 +150,29 @@ package extension GitService {
     }
 
     func gitBlobCheckoutConfiguration(at repositoryRoot: URL) async throws -> GitBlobCheckoutConfiguration {
-        async let autoCRLFResult = runGit(
-            ["config", "--get", "core.autocrlf"],
+        let result = try await runGitData(
+            [
+                "config",
+                "--null",
+                "--get-regexp",
+                "^(core\\.(autocrlf|eol)|filter\\..*\\.(clean|smudge|process|required))$"
+            ],
             at: repositoryRoot,
             admissionPriority: .codemapDemand,
             commandFamily: .codemapAuthority
         )
-        async let eolResult = runGit(
-            ["config", "--get", "core.eol"],
-            at: repositoryRoot,
-            admissionPriority: .codemapDemand,
-            commandFamily: .codemapAuthority
-        )
-        async let filtersResult = runGit(
-            ["config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"],
-            at: repositoryRoot,
-            admissionPriority: .codemapDemand,
-            commandFamily: .codemapAuthority
-        )
-        let (autoCRLF, eol, filters) = try await (autoCRLFResult, eolResult, filtersResult)
-        func optionalValue(_ result: (String, String, Int32), name: String) throws -> String? {
-            if result.2 == 1 { return nil }
-            guard result.2 == 0 else {
-                throw GitError(message: "git config --get \(name) failed: \(result.1)")
-            }
-            let value = result.0.trimmingCharacters(in: .whitespacesAndNewlines)
-            return value.isEmpty ? nil : value.lowercased()
+        if result.2 == 1 {
+            return GitBlobCheckoutConfiguration(
+                coreAutoCRLF: nil,
+                coreEOL: nil,
+                filterDriverConfiguration: [:]
+            )
         }
-        var drivers: [String: String] = [:]
-        if filters.2 != 1 {
-            guard filters.2 == 0 else {
-                throw GitError(message: "git config filter query failed: \(filters.1)")
-            }
-            drivers = try GitOutputParsers.parseGitBlobFilterDrivers(filters.0)
+        guard result.2 == 0 else {
+            let detail = String(decoding: result.1, as: UTF8.self)
+            throw GitError(message: "git config checkout configuration query failed: \(detail)")
         }
-        return try GitBlobCheckoutConfiguration(
-            coreAutoCRLF: optionalValue(autoCRLF, name: "core.autocrlf"),
-            coreEOL: optionalValue(eol, name: "core.eol"),
-            filterDriverConfiguration: drivers
-        )
+        return try GitOutputParsers.parseGitBlobCheckoutConfiguration(result.0)
     }
 
     func gitCodemapAuthorityConfiguration(at repositoryRoot: URL) async throws
