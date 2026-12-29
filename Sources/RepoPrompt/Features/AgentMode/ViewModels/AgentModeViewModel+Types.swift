@@ -208,10 +208,49 @@ extension AgentModeViewModel {
         case restoreProjection
     }
 
+    /// The common case reuses the box. Distinct boxes can come from different windows.
+    final class SidebarSignatureBox<Element: Equatable>: Equatable {
+        let elements: [Element]
+
+        init(elements: [Element]) {
+            self.elements = elements
+        }
+
+        static func == (lhs: SidebarSignatureBox<Element>, rhs: SidebarSignatureBox<Element>) -> Bool {
+            lhs === rhs || lhs.elements == rhs.elements
+        }
+    }
+
+    struct SidebarComposeTabSignaturesMemo {
+        /// Retention keeps the array immutable under copy-on-write while it is cached.
+        let retainedTabs: [ComposeTabState]
+        let boundSessionIDs: Set<UUID>
+        let foreignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]
+        let box: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
+        /// Subset of tabs with `activeAgentSessionID == nil` so foreground-draft checks
+        /// scan only unbound tabs instead of the full workspace tab list.
+        let unboundDraftCandidates: [(id: UUID, isForegroundAgentDraft: Bool)]
+
+        var signatures: [AgentSessionSidebarTabMetadataSignature] {
+            box.elements
+        }
+    }
+
+    struct SidebarStashedTabSignaturesMemo {
+        let retainedStashedTabs: [StashedTab]
+        let boundSessionIDs: Set<UUID>
+        let foreignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]
+        let box: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>
+
+        var signatures: [AgentSessionSidebarStashedTabSignature] {
+            box.elements
+        }
+    }
+
     struct SidebarSessionRowsCacheKey: Equatable {
         let workspaceID: UUID?
         let rowContentRevision: Int
-        let tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
+        let tabMetadataSignatures: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
         let restorePresentation: SidebarRestorePresentationKey
         var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
@@ -222,7 +261,7 @@ extension AgentModeViewModel {
         let searchText: String
         let sortConfig: AgentSidebarSortConfiguration
         let isAllTab: Bool
-        let stashedTabSignatures: [AgentSessionSidebarStashedTabSignature]
+        let stashedTabSignatures: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>
         let archivedSessionsExpanded: Bool
         let restorePresentation: SidebarRestorePresentationKey
         let dateSectionDayBoundaries: AgentSidebarDateSectionBucket.DayBoundaries
@@ -239,8 +278,8 @@ extension AgentModeViewModel {
     struct SidebarListProjectionCacheKey: Equatable {
         let workspaceID: UUID?
         let sidebarSnapshot: AgentSessionSidebarSnapshot
-        let composeTabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
-        let stashedTabSignatures: [AgentSessionSidebarStashedTabSignature]
+        let composeTabMetadataSignatures: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
+        let stashedTabSignatures: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>
         let archivedSessionsExpanded: Bool
         let showComposeTabsWithoutAgentSessions: Bool
         let restorePresentation: SidebarRestorePresentationKey

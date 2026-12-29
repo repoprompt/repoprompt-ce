@@ -24,10 +24,7 @@ extension WorkspaceManagerViewModel {
         let records = snapshot.workspaces.compactMap { authoritative -> WorkspaceLeakCleanupRecord? in
             let metadata = authoritative.document.metadata
             guard let fixtureIdentity = Self.leakedTestFixtureIdentity(metadata) else { return nil }
-            guard let workspace = try? Self.decodeDomainWorkspaceProjection(
-                documentBytes: authoritative.document.documentBytes,
-                fileURL: authoritative.document.fileURL
-            ) else { return nil }
+            guard let workspace = try? Self.decodeDomainWorkspaceProjection(authoritative.document) else { return nil }
 
             let blockReason: String? = if metadata.isSystemWorkspace {
                 "System workspaces cannot be deleted."

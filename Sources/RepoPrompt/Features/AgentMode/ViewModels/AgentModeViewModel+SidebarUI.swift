@@ -608,15 +608,33 @@ extension AgentModeViewModel {
         _ = ui.sessionSidebar.clearRunStateAttention(for: tabIDs)
     }
 
+    /// Compare storage only for the lifetime of both scoped buffer views.
+    static func sharesSidebarStorage<Element>(_ lhs: [Element], _ rhs: [Element]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return lhs.withUnsafeBufferPointer { left in
+            rhs.withUnsafeBufferPointer { right in
+                left.baseAddress == right.baseAddress
+            }
+        }
+    }
+
     /// Captures the compact compose-tab metadata that can affect sidebar rows.
     /// This is the shared authority for refresh fingerprints and projection caches.
     func makeSessionSidebarTabMetadataSignature(
         for tab: ComposeTabState,
-        order: Int
+        order: Int,
+        foreignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]
     ) -> AgentSessionSidebarTabMetadataSignature {
-        AgentSessionSidebarTabMetadataSignature(
+        let foreignWriter: AgentSidebarWriterObserver.Status? = if !foreignWriters.isEmpty,
+                                                                   let sessionID = tab.activeAgentSessionID
+        {
+            foreignWriters[AgentSidebarWriterObserver.ForeignWriterKey(tabID: tab.id, sessionID: sessionID)]
+        } else {
+            nil
+        }
+        return AgentSessionSidebarTabMetadataSignature(
             tabID: tab.id,
-            foreignWriter: tab.activeAgentSessionID.flatMap { sidebarWriters.resolve(in: self, tabID: tab.id, sessionID: $0) },
+            foreignWriter: foreignWriter,
             order: order,
             normalizedName: AgentSessionRestoreSupport.normalizedSessionTitle(tab.name),
             activeAgentSessionID: tab.activeAgentSessionID,
@@ -630,12 +648,69 @@ extension AgentModeViewModel {
         )
     }
 
+    private static let emptyComposeTabSignaturesBox =
+        SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>(elements: [])
+
+    func memoizedComposeTabMetadataSignatures(
+        for tabs: [ComposeTabState]
+    ) -> SidebarComposeTabSignaturesMemo {
+        // Empty input never evicts the retained non-empty workspace tab memo.
+        if tabs.isEmpty {
+            return SidebarComposeTabSignaturesMemo(
+                retainedTabs: [],
+                boundSessionIDs: [],
+                foreignWriters: [:],
+                box: Self.emptyComposeTabSignaturesBox,
+                unboundDraftCandidates: []
+            )
+        }
+        let cached = sidebarComposeTabSignaturesMemo.flatMap { memo in
+            Self.sharesSidebarStorage(memo.retainedTabs, tabs) ? memo : nil
+        }
+        let boundSessionIDs = cached?.boundSessionIDs ?? Set(tabs.lazy.compactMap(\.activeAgentSessionID))
+        let foreignWriters = sidebarWriters.resolvedForeignWriters(in: self, matching: boundSessionIDs)
+        if let cached, cached.foreignWriters == foreignWriters { return cached }
+
+        var signatures: [AgentSessionSidebarTabMetadataSignature] = []
+        signatures.reserveCapacity(tabs.count)
+        var unboundDraftCandidates: [(id: UUID, isForegroundAgentDraft: Bool)] = []
+        for (index, tab) in tabs.enumerated() {
+            signatures.append(
+                makeSessionSidebarTabMetadataSignature(
+                    for: tab,
+                    order: index,
+                    foreignWriters: foreignWriters
+                )
+            )
+            if tab.activeAgentSessionID == nil {
+                unboundDraftCandidates.append((id: tab.id, isForegroundAgentDraft: tab.isForegroundAgentDraft))
+            }
+        }
+        #if DEBUG
+            test_sidebarComposeTabSignatureRecomputeCount &+= 1
+        #endif
+        let box: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature> = if let cached = sidebarComposeTabSignaturesMemo,
+                                                                                   cached.signatures == signatures
+        {
+            cached.box
+        } else {
+            SidebarSignatureBox(elements: signatures)
+        }
+        let memo = SidebarComposeTabSignaturesMemo(
+            retainedTabs: tabs,
+            boundSessionIDs: boundSessionIDs,
+            foreignWriters: foreignWriters,
+            box: box,
+            unboundDraftCandidates: unboundDraftCandidates
+        )
+        sidebarComposeTabSignaturesMemo = memo
+        return memo
+    }
+
     func makeSessionSidebarTabMetadataSignatures(
         for tabs: [ComposeTabState]
     ) -> [AgentSessionSidebarTabMetadataSignature] {
-        tabs.enumerated().map { index, tab in
-            makeSessionSidebarTabMetadataSignature(for: tab, order: index)
-        }
+        memoizedComposeTabMetadataSignatures(for: tabs).signatures
     }
 
     /// Captures the current VM-level sidebar inputs (compose tab titles/metadata,

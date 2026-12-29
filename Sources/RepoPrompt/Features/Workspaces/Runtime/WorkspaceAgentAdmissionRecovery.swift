@@ -8,7 +8,7 @@ import RepoPromptDomainRuntime
 @MainActor
 enum WorkspaceAgentAdmissionRecovery {
     struct ProjectionWrite {
-        var register: (WorkspaceModel, UUID) -> () -> Void = { _, _ in {} }
+        var register: (WorkspaceModel, UUID, String) -> () -> Void = { _, _, _ in {} }
         var didReadCanonical: (DomainWorkspaceSnapshot, UUID) -> Void = { _, _ in }
     }
 
@@ -118,6 +118,7 @@ enum WorkspaceAgentAdmissionRecovery {
                     }
                     removal = applied
                     await projection.drainWrites()
+                    guard projection.canContinue() else { return .ownershipChanged }
                 }
                 if preserveWorkingJournal || snapshot.revisions.dirtyRevision == nil {
                     projection.reconcile(removal, snapshot)
@@ -192,10 +193,11 @@ enum WorkspaceAgentAdmissionRecovery {
                         replacementDocument = try await carrierRecovery.prepareReplacement(snapshot.document, recovered)
                         guard projection.canContinue() else { return .ownershipChanged }
                     } else {
-                        replacementDocument = try WorkspaceAgentAdmissionDocument.encode(
-                            recovered,
+                        replacementDocument = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(
+                            for: recovered,
                             fileURL: snapshot.document.fileURL
                         )
+                        guard projection.canContinue() else { return .ownershipChanged }
                     }
                 } catch {
                     return .failed(.persistenceFailure)
@@ -206,6 +208,7 @@ enum WorkspaceAgentAdmissionRecovery {
                     }
                     removal = applied
                     await projection.drainWrites()
+                    guard projection.canContinue() else { return .ownershipChanged }
                 }
                 let anticipated = AgentAdmissionRecoveryWorkingCommit(
                     revision: snapshot.revisions.workingRevision &+ 1,
@@ -219,7 +222,7 @@ enum WorkspaceAgentAdmissionRecovery {
                 }
                 workingCommit.record(anticipated)
                 let replacementOperationID = UUID()
-                let cleanup = projectionWrite.register(recovered, replacementOperationID)
+                let cleanup = projectionWrite.register(recovered, replacementOperationID, replacementDocument.contentDigest)
                 defer { cleanup() }
                 #if DEBUG
                     let injectedReplacementOutcome = await hooks.interceptReplacement?(snapshot.revisions.workingRevision)

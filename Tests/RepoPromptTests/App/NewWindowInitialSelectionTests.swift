@@ -1016,17 +1016,34 @@ import XCTest
                     viewModel.setAgentModeActive(true)
                     let store = viewModel.ui.runningSessionTranscript
                     let sidebarUI = viewModel.ui.sessionSidebar
-                    @MainActor func projection() -> AgentModeViewModel.SidebarListProjection {
+                    @MainActor func projection(_ snapshot: AgentSessionSidebarSnapshot? = nil) -> AgentModeViewModel.SidebarListProjection {
                         viewModel.sidebarListProjection(
                             workspaceID: active.id, composeTabs: active.composeTabs, stashedTabs: active.stashedTabs,
-                            currentTabID: foreground.id, sidebarSnapshot: sidebarUI.snapshot,
+                            currentTabID: foreground.id, sidebarSnapshot: snapshot ?? sidebarUI.snapshot,
                             archivedSessionsExpanded: false, showComposeTabsWithoutAgentSessions: true
                         )
                     }
                     viewModel.syncSidebarUIState(refresh: true)
                     sidebarUI.setSidebarTab(.active)
-                    XCTAssertFalse(projection().filteredSessions.contains { $0.tabID == lane.id })
-                    let beforeRun = sidebarUI.snapshot.rowContentRevision
+                    // An unrelated live writer must not become an observation dependency of
+                    // a sidebar showing only drafts or a different bound session.
+                    let runtime = viewModel.runtimeSessionStore.store
+                    let unrelatedChanges = OSAllocatedUnfairLock(initialState: 0)
+                    var visits = 0
+                    runtime.test_onWriterScopeVisit = { visits += 1 }
+                    withObservationTracking {
+                        _ = viewModel.memoizedComposeTabMetadataSignatures(for: [foreground])
+                        _ = viewModel.memoizedComposeTabMetadataSignatures(for: [
+                            ComposeTabState(name: "Other", activeAgentSessionID: UUID())
+                        ])
+                    } onChange: {
+                        unrelatedChanges.withLock { $0 += 1 }
+                    }
+                    runtime.test_onWriterScopeVisit = nil
+                    XCTAssertEqual(visits, 0)
+                    let frozen = sidebarUI.snapshot
+                    XCTAssertFalse(projection(frozen).filteredSessions.contains { $0.tabID == lane.id })
+                    let beforeRun = frozen.rowContentRevision
                     writer.session.isPreparingInitialWorktree = true
                     XCTAssertFalse(viewModel.presentRunningSessionTranscript(tabID: lane.id, expectedSessionID: sessionID, in: active))
                     writer.session.isPreparingInitialWorktree = false
@@ -1034,6 +1051,12 @@ import XCTest
                     let runID = UUID()
                     writer.session.installRunID(runID)
                     writer.session.runState = .running
+                    XCTAssertEqual(unrelatedChanges.withLock { $0 }, 0)
+                    // The same buffers and snapshot must reflect a writer transition even before
+                    // the asynchronous sidebar invalidation runs.
+                    let immediate = projection(frozen)
+                    let laneRow = immediate.filteredSessions.first { $0.tabID == lane.id }
+                    XCTAssertEqual(laneRow?.searchFieldSource.runState, .running)
                     writer.session.selectedAgent = .claudeCode
                     writer.session.selectedModelRaw = "claude-opus-4-6"
                     writer.session.selectedClaudeEffortRaw = "high"

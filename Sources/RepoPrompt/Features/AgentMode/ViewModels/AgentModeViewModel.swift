@@ -1079,11 +1079,24 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var agentChatsSidebarRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
     @ObservationIgnored var archivedSidebarProjectionCache: (key: ArchivedSidebarProjectionCacheKey, projection: ArchivedSidebarProjection)?
     @ObservationIgnored var sidebarListProjectionCache: SidebarListProjectionCacheEntry?
+    @ObservationIgnored var sidebarComposeTabSignaturesMemo: SidebarComposeTabSignaturesMemo?
+    @ObservationIgnored var sidebarStashedTabSignaturesMemo: SidebarStashedTabSignaturesMemo?
+    #if DEBUG
+        @ObservationIgnored var test_sidebarComposeTabSignatureRecomputeCount = 0
+        @ObservationIgnored var test_sidebarStashedTabSignatureRecomputeCount = 0
+    #endif
     /// Memoized normalized search fields, keyed by sidebar row id. Populated only
     /// while a sidebar search query is active and replaced by the current row set
     /// on each call, so it stays bounded by the visible sidebar.
     @ObservationIgnored var sidebarSearchFieldsMemo: [UUID: (source: AgentSessionSearchFieldSource, fields: AgentSessionSearchFields)] = [:]
-    @ObservationIgnored var lastKnownWorkspaceSnapshot: WorkspaceModel?
+    @ObservationIgnored var lastKnownWorkspaceSnapshot: WorkspaceModel? {
+        willSet {
+            guard lastKnownWorkspaceSnapshot?.id != newValue?.id else { return }
+            sidebarComposeTabSignaturesMemo = nil
+            sidebarStashedTabSignaturesMemo = nil
+        }
+    }
+
     var sidebarRuntimeWorkspaceID: UUID? {
         lastKnownWorkspaceSnapshot?.id
     }

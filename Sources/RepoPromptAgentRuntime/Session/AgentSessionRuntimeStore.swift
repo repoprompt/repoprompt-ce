@@ -439,12 +439,41 @@ package final class AgentSessionRuntimeStore {
     }
 
     package func writerRunState(workspaceID: UUID, tabID: UUID, sessionID: UUID) -> WriterRunState? {
+        writerRunState(workspaceID: workspaceID, sessionID: sessionID, includingTab: { $0 == tabID })?.status
+    }
+
+    private func writerRunState(
+        workspaceID: UUID, sessionID: UUID, includingTab: (UUID) -> Bool
+    ) -> (tabID: UUID, status: WriterRunState)? {
         guard let writer = indexedWriter(workspaceID: workspaceID, sessionID: sessionID),
-              writer.session.tabID == tabID, writer.binding.tabID == tabID,
+              writer.session.tabID == writer.binding.tabID, includingTab(writer.session.tabID),
               !writer.scope.isRetiring, !writer.scope.isAwaitingWorkspaceAdoption,
               writer.scope.sessionRemovalDrains[ObjectIdentifier(writer.session)] == nil,
               laneArchiveTargets[sessionID] == nil else { return nil }
-        return WriterRunState(identity: writer.identity, state: writer.session.runState, parentSessionID: retainedParent(of: writer))
+        let status = WriterRunState(identity: writer.identity, state: writer.session.runState, parentSessionID: retainedParent(of: writer))
+        return (writer.session.tabID, status)
+    }
+
+    /// Intersect before resolving any writer. Resolving a session reads observable binding state,
+    /// including when its writer turns out to belong to another workspace.
+    package func writerRunStatesBySessionID(
+        workspaceID: UUID, matching sessionIDs: Set<UUID>, includingTab: (UUID) -> Bool
+    ) -> [UUID: (tabID: UUID, status: WriterRunState)] {
+        guard !sessionIDs.isEmpty, !scopeIDsBySessionID.isEmpty else { return [:] }
+        var result: [UUID: (tabID: UUID, status: WriterRunState)] = [:]
+        func collect(_ id: UUID) {
+            result[id] = writerRunState(workspaceID: workspaceID, sessionID: id, includingTab: includingTab)
+        }
+        if sessionIDs.count < scopeIDsBySessionID.count {
+            for id in sessionIDs where scopeIDsBySessionID[id] != nil {
+                collect(id)
+            }
+        } else {
+            for id in scopeIDsBySessionID.keys where sessionIDs.contains(id) {
+                collect(id)
+            }
+        }
+        return result
     }
 
     /// Retain the executable owner, not merely the weak writer census, through recovery.

@@ -43,9 +43,7 @@ extension WorkspaceManagerViewModel {
               let refresh = domainCatalogRefreshAwaiter,
               let before = await client.canonicalWorkspaceSnapshot(identity.workspaceID),
               ownsActivation(), before.health.acceptsMutations, before.revisions.dirtyRevision == nil,
-              let canonicalBefore = try? Self.decodeDomainWorkspaceProjection(
-                  documentBytes: before.document.documentBytes, fileURL: before.document.fileURL
-              ),
+              let canonicalBefore = try? Self.decodeDomainWorkspaceProjection(before.document),
               case .absent = WorkspaceAgentAdmissionDocument.recoveryProjection(in: canonicalBefore, identity: identity)
         else { return receipt }
         timing?.begin(.catalogRefresh)
@@ -54,9 +52,7 @@ extension WorkspaceManagerViewModel {
         guard didRefresh, ownsActivation(),
               let after = await client.canonicalWorkspaceSnapshot(identity.workspaceID),
               ownsActivation(), after.health.acceptsMutations,
-              let canonicalAfter = try? Self.decodeDomainWorkspaceProjection(
-                  documentBytes: after.document.documentBytes, fileURL: after.document.fileURL
-              )
+              let canonicalAfter = try? Self.decodeDomainWorkspaceProjection(after.document)
         else { return receipt }
 
         // An own save may have settled while projection was awaited. Exact canonical evidence
@@ -116,10 +112,7 @@ extension WorkspaceManagerViewModel {
 
         if let domainWorkspaceAuthorityClient,
            let snapshot = await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(identity.workspaceID),
-           let canonical = try? Self.decodeDomainWorkspaceProjection(
-               documentBytes: snapshot.document.documentBytes,
-               fileURL: snapshot.document.fileURL
-           ),
+           let canonical = try? Self.decodeDomainWorkspaceProjection(snapshot.document),
            WorkspaceAgentAdmissionDocument.recoveryProjection(in: canonical, identity: identity).containsIdentity
         {
             let evidence: AgentAdmissionPersistenceCommitEvidence = if snapshot.revisions.dirtyRevision == nil {
@@ -173,7 +166,6 @@ extension WorkspaceManagerViewModel {
         _ identity: AgentProvisionalAdmissionIdentity,
         mutation: AgentAdmissionRecoveryMutation
     ) async -> AgentAdmissionRecoveryOutcome {
-        agentAdmissionRecoveryOwners.insert(identity)
         let key = AgentAdmissionRecoveryKey(identity: identity, mutation: mutation)
         if let existing = agentAdmissionRecoveryTasks[key] {
             #if DEBUG
@@ -181,6 +173,8 @@ extension WorkspaceManagerViewModel {
             #endif
             return await existing.task.value
         }
+        // Joining a recovery must not restore an identity that was released while it was suspended.
+        agentAdmissionRecoveryOwners.insert(identity)
         let token = UUID()
         let task = Task<AgentAdmissionRecoveryOutcome, Never> { @MainActor [weak self] in
             guard let self else {
@@ -403,7 +397,7 @@ extension WorkspaceManagerViewModel {
             identity: identity, mutation: mutation,
             store: domainWorkspaceAuthorityClient.store,
             origin: .appPresentation(windowID: domainWorkspaceAuthorityClient.windowID),
-            decode: { try Self.decodeDomainWorkspaceProjection(documentBytes: $0.documentBytes, fileURL: $0.fileURL) },
+            decode: { try Self.decodeDomainWorkspaceProjection($0) },
             workingCommit: .init(
                 read: { self.agentAdmissionRecoveryWorkingCommits[key] },
                 record: { self.retainAgentAdmissionRecoveryWorkingCommit($0, for: key) },
@@ -421,7 +415,8 @@ extension WorkspaceManagerViewModel {
                     self.terminalRecoveryOutcomeForCanonicalConflict(
                         identity, mutation: mutation, removal: $0, canonical: $1, snapshot: $2
                     )
-                }
+                },
+                canContinue: { self.agentAdmissionRecoveryOwners.contains(identity) }
             ),
             hooks: hooks
         )
@@ -437,12 +432,13 @@ extension WorkspaceManagerViewModel {
                 && baseline.fileURL == snapshot.document.fileURL ? baseline : nil
         }
         return .init(
-            register: { recovered, operationID in
+            register: { recovered, operationID, preparedDigest in
                 if let baseline, self.fullDocumentWriteBaseline(workspaceID: workspaceID) == baseline {
                     // Only carry forward an adopted ancestor, not unrelated unprojected bytes.
                     try? self.registerPendingFullDocumentWrite(
                         recovered, baseline: baseline,
-                        operationIDs: [operationID], permitsLocalDescendants: true
+                        operationIDs: [operationID], permitsLocalDescendants: true,
+                        preparedDigest: preparedDigest
                     )
                 }
                 return { self.pendingFullDocumentWrites.removeValue(forKey: operationID) }
@@ -481,10 +477,7 @@ extension WorkspaceManagerViewModel {
            let index = removal?.workspaceIndex,
            workspaces.indices.contains(index),
            workspaces[index].id == identity.workspaceID,
-           let canonical = try? Self.decodeDomainWorkspaceProjection(
-               documentBytes: snapshot.document.documentBytes,
-               fileURL: snapshot.document.fileURL
-           ),
+           let canonical = try? Self.decodeDomainWorkspaceProjection(snapshot.document),
            case .absent = WorkspaceAgentAdmissionDocument.recoveryProjection(
                in: canonical,
                identity: identity,
@@ -897,10 +890,7 @@ extension WorkspaceManagerViewModel {
                 throw AgentAdmissionCanonicalRefreshError.duplicateTabID(tabID)
             }
         }
-        let canonical = try Self.decodeDomainWorkspaceProjection(
-            documentBytes: snapshot.document.documentBytes,
-            fileURL: snapshot.document.fileURL
-        )
+        let canonical = try Self.decodeDomainWorkspaceProjection(snapshot.document)
         guard canonical.id == workspaceID else {
             throw NSError(
                 domain: "RepoPrompt.AgentAdmission",

@@ -680,6 +680,11 @@ extension WorkspaceManagerViewModel {
             )
         }
 
+        // The authority chooses the ID. Retain a copy-on-write view until it returns so
+        // an unrelated publication never forces a reload or discards this row's draft.
+        let openingRows = workspaces
+        let openingSerial = workspacePublicationSerial
+        let healthGeneration = domainAuthorityHealthGeneration
         let resolved: DomainWorkspaceAuthorityClient.FolderWorkspaceResolution
         do {
             resolved = try await domainWorkspaceAuthorityClient.openMatchingOrCreateFolderWorkspace(
@@ -706,16 +711,57 @@ extension WorkspaceManagerViewModel {
         let outcomeWorkspace = resolved.snapshot
         let canonical = resolved.workspace
         let provenance = resolved.provenance
-        applyDomainAuthorityOutcome(outcome, workspaceID: canonical.id)
-        domainWorkspaceFileURLsByID[canonical.id] = outcomeWorkspace.document.fileURL
+        let id = canonical.id
+        let current = workspace(withID: id)
+        let rowChanged = openingSerial != workspacePublicationSerial
+            && openingRows.first(where: { $0.id == id }) != current
+        let superseded = rowChanged || isOlderDomainRevision(outcomeWorkspace.revisions, workspaceID: id)
+            || hasNewerConflictingDomainHealth(workspaceID: id, health: outcomeWorkspace.health, since: healthGeneration)
+        let local = superseded ? current : qualifiedDomainWorkspaceDescendant(outcomeWorkspace)
         var projected = canonical
-        projected.activeComposeTabID = projectedComposeTabSelection(in: canonical)
-        if let index = workspaceIndex(for: canonical.id) {
-            workspaces[index] = projected
-        } else {
-            workspaces.append(projected)
+        if superseded || local != nil {
+            // A draft or pending root edit can predate the request or arrive during it.
+            // Never activate a retained row that no longer matches the requested folder.
+            guard let local,
+                  WorkspaceFolderOpenResolver.bestEligibleMatch(forFolderPath: folderURL.path, in: [local]) != nil
+            else {
+                // A newer publication can hide the workspace before its creation receipt returns.
+                // Reject activation but keep the durable result for command completion.
+                if provenance == .created {
+                    throw PersistentFolderOpenError.committedCreationConflict(workspaceID: id, operationID: operationID)
+                }
+                throw PersistentFolderOpenError.authorityConflictUnresolved
+            }
+            projected = local
         }
-        recordRepoPathBaseline(for: canonical)
+        if !superseded {
+            applyDomainAuthorityOutcome(outcome, workspaceID: id)
+            domainWorkspaceFileURLsByID[id] = outcomeWorkspace.document.fileURL
+            projected.activeComposeTabID = projectedComposeTabSelection(in: projected)
+            let replacingRow = current != projected
+            if replacingRow, local == nil {
+                invalidateFullDocumentAdoption(workspaceID: id)
+            }
+            let generation = fullDocumentAdoptionGenerations[id, default: 0]
+            if replacingRow || local == nil {
+                if let index = workspaceIndex(for: id) {
+                    workspaces[index] = projected
+                } else {
+                    workspaces.append(projected)
+                }
+            }
+            // Only the canonical model we actually installed can establish ancestry
+            // for a subsequent edit. A synchronous subscriber can replace the row.
+            if workspace(withID: id) == projected, generation == fullDocumentAdoptionGenerations[id, default: 0] {
+                if local == nil {
+                    adoptFullDocumentBaseline(
+                        workspaceID: id, revisions: outcomeWorkspace.revisions,
+                        digest: outcomeWorkspace.document.contentDigest, fileURL: outcomeWorkspace.document.fileURL
+                    )
+                }
+                recordRepoPathBaseline(for: canonical)
+            }
+        }
 
         if provenance == .created {
             NotificationCenter.default.post(
