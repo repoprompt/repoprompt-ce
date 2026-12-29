@@ -3017,7 +3017,8 @@ async function loadShelf() {
       shelf.offset = Math.max(0,Math.floor((n-1)/limit)*limit);
       return loadShelf();
     }
-    if (shelf.page === data && list.childElementCount === data.sessions.length && !list.querySelector("[hidden]")) {
+    // An empty list shows progress while loading. Restore its explanation even on a cache hit.
+    if (n > 0 && shelf.page === data && list.childElementCount === data.sessions.length && !list.querySelector("[hidden]")) {
       nav.hidden = n <= limit;
       return;
     }

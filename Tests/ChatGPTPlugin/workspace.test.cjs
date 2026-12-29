@@ -2229,3 +2229,31 @@ test("library revalidates stale visible rows on return without fetching a transc
   await settled();
   assert.deepEqual(await calls(),["list_sessions","list_sessions","get_log","list_sessions"]);
 });
+
+test("library restores empty cached results after Enter, Back and returning to the panel",async t => {
+  const {el,frame,wait,click,get} = await fixture(t,{...library,fixedCacheClock:true});
+  await wait("homeList","PR 485 review");
+  const query = "no-such-session-3094";
+  const status = el("homeResults");
+  const verifyEmpty = async () => {
+    await frame.locator("#homeList:not([aria-busy])").waitFor({state:"attached"});
+    assert.match(await status.textContent(),/^No matching sessions/);
+    assert.equal(await el("homeList").locator("button").count(),0);
+    assert.equal(await get(() => fixture.calls.filter(c => c.name === "agent_manage" && c.arguments.query).length),1);
+  };
+  await el("homeFilter").fill(query);
+  await el("homeFilter").press("Enter");
+  await wait("homeResults","No matching sessions");
+  await el("homeFilter").press("Enter");
+  await verifyEmpty();
+  await click("startSessions");
+  await wait("activity","PR 485 review");
+  await click("back");
+  assert.equal(await el("homeFilter").inputValue(),query);
+  await verifyEmpty();
+  await status.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await verifyEmpty();
+  await el("homeFilter").fill("");
+  await wait("homeList","PR 485 review");
+  assert.equal(await status.textContent(),"");
+});
