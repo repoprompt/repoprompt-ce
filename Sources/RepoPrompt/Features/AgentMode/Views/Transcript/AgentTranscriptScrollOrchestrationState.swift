@@ -16,6 +16,7 @@ struct AgentTranscriptScrollViewState {
 @MainActor
 @Observable
 final class AgentTranscriptScrollOverlayButtonStore {
+    private(set) var showsNavigationRail = false
     private(set) var showScrollToBottom = false
     private(set) var showScrollToTop = false
     private(set) var showResponseHopControls = false
@@ -26,6 +27,7 @@ final class AgentTranscriptScrollOverlayButtonStore {
     private(set) var showStressForceDetach = false
 
     func update(
+        showsNavigationRail: Bool? = nil,
         showScrollToBottom: Bool,
         showScrollToTop: Bool = false,
         showResponseHopControls: Bool = false,
@@ -35,6 +37,11 @@ final class AgentTranscriptScrollOverlayButtonStore {
         areToolsBulkFolded: Bool = false,
         showStressForceDetach: Bool
     ) {
+        let resolvedShowsRail = showsNavigationRail
+            ?? (showScrollToTop || showResponseHopControls || hasExpandableToolContent || showScrollToBottom)
+        if self.showsNavigationRail != resolvedShowsRail {
+            self.showsNavigationRail = resolvedShowsRail
+        }
         if self.showScrollToBottom != showScrollToBottom {
             self.showScrollToBottom = showScrollToBottom
         }

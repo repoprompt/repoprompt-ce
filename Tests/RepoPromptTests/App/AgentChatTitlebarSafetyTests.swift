@@ -2401,6 +2401,22 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         let send = try XCTUnwrap(LocalKeyboardShortcut.swiftUIShortcut(for: .repromptSendOriginal))
         XCTAssertEqual(send.key, KeyEquivalent("o"))
         XCTAssertEqual(send.modifiers, [.command, .shift])
+
+        let transcriptNames: [(KeyboardShortcuts.Name, KeyEquivalent, SwiftUI.EventModifiers)] = [
+            (.transcriptScrollToTop, .upArrow, [.command, .option]),
+            (.transcriptScrollToBottom, .downArrow, [.command, .option]),
+            (.transcriptPreviousResponse, .upArrow, [.command, .control]),
+            (.transcriptNextResponse, .downArrow, [.command, .control]),
+            (.transcriptToggleFoldAllTools, KeyEquivalent("f"), [.command, .option])
+        ]
+        for (name, expectedKey, expectedModifiers) in transcriptNames {
+            let saved = KeyboardShortcuts.getShortcut(for: name)
+            defer { KeyboardShortcuts.setShortcut(saved, for: name) }
+            KeyboardShortcuts.reset(name)
+            let converted = try XCTUnwrap(LocalKeyboardShortcut.swiftUIShortcut(for: name), "\(name.rawValue) should convert to SwiftUI shortcut")
+            XCTAssertEqual(converted.key, expectedKey, "\(name.rawValue) must map special arrow keys to SwiftUI KeyEquivalent")
+            XCTAssertEqual(converted.modifiers, expectedModifiers)
+        }
     }
 
     func testNextAttentionSessionWrapsInSidebarOrderAndSkipsTheActiveSession() {

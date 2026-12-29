@@ -2063,6 +2063,24 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             showStressForceDetach: false
         )
         XCTAssertEqual(redundantChangeCount.withLock { $0 }, 0)
+
+        store.update(
+            showsNavigationRail: true,
+            showScrollToBottom: false,
+            showScrollToTop: false,
+            showResponseHopControls: false,
+            canHopToPreviousResponse: false,
+            canHopToNextResponse: false,
+            hasExpandableToolContent: false,
+            areToolsBulkFolded: false,
+            showStressForceDetach: false
+        )
+        XCTAssertTrue(store.showsNavigationRail, "Rail stays visible and stable when buttons are grayed out")
+        XCTAssertFalse(store.showScrollToTop)
+        XCTAssertFalse(store.showScrollToBottom)
+        XCTAssertFalse(store.canHopToPreviousResponse)
+        XCTAssertFalse(store.canHopToNextResponse)
+        XCTAssertFalse(store.hasExpandableToolContent)
     }
 
     func testExpandAllThenFoldToolsKeepsTheSameMountedAssistantOpen() {

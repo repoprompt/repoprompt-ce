@@ -50,6 +50,34 @@ extension KeyboardShortcuts.Name {
     /// Queue the composer draft while a run is active instead of interrupting (default ⌥↩).
     static let queueMessage = sessionAction("queueMessage", default: .init(.return, modifiers: [.option]))
 
+    // MARK: - Transcript navigation (local to the active transcript view)
+
+    /// Scroll the active transcript to the top (⌥⌘↑).
+    static let transcriptScrollToTop = sessionAction(
+        "transcriptScrollToTop",
+        default: .init(.upArrow, modifiers: [.command, .option])
+    )
+    /// Scroll the active transcript to the bottom (⌥⌘↓).
+    static let transcriptScrollToBottom = sessionAction(
+        "transcriptScrollToBottom",
+        default: .init(.downArrow, modifiers: [.command, .option])
+    )
+    /// Jump to the previous agent response in the active transcript (⌃⌘↑).
+    static let transcriptPreviousResponse = sessionAction(
+        "transcriptPreviousResponse",
+        default: .init(.upArrow, modifiers: [.command, .control])
+    )
+    /// Jump to the next agent response in the active transcript (⌃⌘↓).
+    static let transcriptNextResponse = sessionAction(
+        "transcriptNextResponse",
+        default: .init(.downArrow, modifiers: [.command, .control])
+    )
+    /// Fold all tool calls or expand all folded content in the active transcript (⌥⌘F).
+    static let transcriptToggleFoldAllTools = sessionAction(
+        "transcriptToggleFoldAllTools",
+        default: .init(.f, modifiers: [.command, .option])
+    )
+
     /// New defaults yield to upgrade-time custom assignments; explicitly cleared new actions stay cleared.
     /// The pinned library has no public name/existence enumeration API. Its documented-in-source
     /// UserDefaults prefix is used only for discovery; decoding and writes stay in the library.
