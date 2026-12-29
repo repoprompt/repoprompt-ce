@@ -283,12 +283,19 @@ runner.execute_logged({[sys.executable, '-u', '-c', source]!r}, None,
                             pass
 
     def test_parallel_cancellation_cannot_reenter_child_cleanup(self):
+        for local in (False, True):
+            with self.subTest(local=local):
+                self._assert_parallel_cancellation(local=local)
+
+    def _assert_parallel_cancellation(self, *, local):
         suites = {'Core.Alpha': ('Core.Alpha/testOne',), 'Core.Beta': ('Core.Beta/testOne',)}
         stopping = []
         active = None
 
         def register(*args, active_processes, active_lock, **kwargs):
             nonlocal active
+            self.assertFalse(kwargs["cancel_event"].is_set())
+            self.assertEqual(kwargs["stream_output"], local)
             with active_lock:
                 active = active_processes
                 active.add(object())
@@ -318,7 +325,7 @@ runner.execute_logged({[sys.executable, '-u', '-c', source]!r}, None,
                 runner.run_selected_suites(
                     tuple(suites), swift_binary='swift', cwd=root, sandbox_root=root / 'sandbox',
                     bundle_selection=runner.BundleSelection(root / 'Tests.xctest', {}, ('xctest',)),
-                    suite_methods=suites, receipt_path=receipt, jobs=2,
+                    suite_methods=None if local else suites, receipt_path=None if local else receipt, jobs=2,
                 )
             self.assertEqual(cancelled.exception.code, 143)
             self.assertEqual(len(stopping), 2)
@@ -834,6 +841,62 @@ class ModuleExecutionTests(unittest.TestCase):
                                        "/b/RepoPromptMCPCoreTests.xctest"))
         self.assertIn("rpce-module-tests-", calls[1][1])
 
+    def test_single_module_suite_and_method_keep_isolated_runtime_with_four_workers(self) -> None:
+        suite = "RepoPromptMCPCoreTests.CLIModeParsingTests"
+        for pattern in ("CLIMode", "CLIModeParsingTests/testA"):
+            with self.subTest(pattern=pattern), mock.patch.dict(os.environ, {
+                "PATH": "/usr/bin", "HOME": "/real", "CFFIXED_USER_HOME": "/real", "TMPDIR": "/outside",
+                "REPOPROMPT_FAST_DEV_BUILD": "0", "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "native",
+            }, clear=True):
+                calls = []
+
+                def execute(command, cwd, env):
+                    calls.append((command, env))
+                    return 0
+
+                result = runner.run_module_tests(
+                    swift_binary="swift", cwd=self.root, module="RepoPromptMCPCoreTests",
+                    test_filter=pattern, jobs=4, executor=execute,
+                    bundle_locator=lambda *_: Path("/b/RepoPromptMCPCoreTests.xctest"),
+                    lister=lambda *_: [suite + "/testA", suite + "/testB"],
+                    xctest_binary=lambda: ("/x/xctest",),
+                )
+                self.assertEqual(result, 0)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][1]["HOME"], "/real")
+                command, env = calls[1]
+                self.assertEqual(command[2], suite if pattern == "CLIMode" else suite + "/testA")
+                root = Path(env["REPOPROMPT_TEST_SANDBOX_ROOT"])
+                self.assertIn("rpce-module-tests-", str(root))
+                for key in ("HOME", "CFFIXED_USER_HOME", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME"):
+                    self.assertEqual(Path(env[key]).parent, root)
+                self.assertEqual(env["SWIFT_TESTING_ENABLED"], "0")
+
+    def test_module_only_loads_frameworks_from_its_selected_scratch(self) -> None:
+        root = self.root.resolve()
+        custom = root / "adhoc"
+        candidates = [root / ".build", root / ".build/swiftbuild", custom]
+        relative = Path("artifacts/Sentry-Dynamic.xcframework/macos-arm64/Sentry.framework")
+        for directory in candidates:
+            (directory / relative).mkdir(parents=True)
+        for configured, actual in zip((".build", ".build/swiftbuild", str(custom)), candidates):
+            with self.subTest(scratch=configured), mock.patch.dict(os.environ, {
+                "REPOPROMPT_MODULE_SCRATCH_PATH": configured, "PATH": "/usr/bin",
+            }, clear=True):
+                product = actual / "out/Products/Debug/XTests.xctest"
+                product.mkdir(parents=True)
+                executor = mock.Mock(return_value=0)
+                lister = mock.Mock(return_value=["XTests.Suite/testA"])
+                result = runner.run_module_tests(
+                    swift_binary="swift", cwd=root, module="XTests", executor=executor,
+                    lister=lister, xctest_binary=lambda: ("/x/xctest",),
+                )
+                self.assertEqual(result, 0)
+                self.assertEqual(lister.call_args.args[0], product)
+                for env in (lister.call_args.args[1], executor.call_args.args[2]):
+                    for key in ("DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH"):
+                        self.assertEqual(env[key].split(":"), [str(product.parent), str((actual / relative).parent)])
+
     def test_module_runtime_environment_exposes_swiftbuild_and_xcframework_dirs(self) -> None:
         products = self.root / ".build/swiftbuild/out/Products/Debug"
         pkg_frameworks = products / "PackageFrameworks"
@@ -850,7 +913,9 @@ class ModuleExecutionTests(unittest.TestCase):
         bundle = products / "RepoPromptSentryTests.xctest"
         bundle.mkdir()
 
-        env = runner.module_runtime_environment(bundle, {"DYLD_FRAMEWORK_PATH": "/existing"}, self.root)
+        env = runner.module_runtime_environment(
+            bundle, {"DYLD_FRAMEWORK_PATH": "/existing"}, self.root, Path(".build/swiftbuild")
+        )
         fw_paths = env["DYLD_FRAMEWORK_PATH"].split(":")
         self.assertEqual(fw_paths[:4], [str(products), str(pkg_frameworks), str(sparkle.parent), str(sentry.parent)])
         self.assertEqual(fw_paths[-1], "/existing")

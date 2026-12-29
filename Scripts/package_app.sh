@@ -293,14 +293,8 @@ else
     run "$RUN_WITHOUT_GITHUB_TOKENS" swift build "${SWIFT_BUILD_ARGS[@]}" --product repoprompt-mcp
 
     phase "Resolving build artifact paths"
-    BUILD_DIR=""
-    if [[ -f "$CONTROL_PLANE_SCRIPTS_DIR/build_speed_flags.py" ]]; then
-        BUILD_DIR="$(python3 "$CONTROL_PLANE_SCRIPTS_DIR/build_speed_flags.py" bin-path --cwd "$ROOT_DIR" --config "$CONF" 2>/dev/null || true)"
-    fi
-    if [[ -z "$BUILD_DIR" || ! -x "$BUILD_DIR/$APP_NAME" || ! -x "$BUILD_DIR/repoprompt-mcp" ]]; then
-        echo_cmd "$RUN_WITHOUT_GITHUB_TOKENS" swift build -c "$CONF" --show-bin-path
-        BUILD_DIR="$("$RUN_WITHOUT_GITHUB_TOKENS" swift build -c "$CONF" --show-bin-path)"
-    fi
+    echo_cmd "$RUN_WITHOUT_GITHUB_TOKENS" swift build -c "$CONF" --show-bin-path
+    BUILD_DIR="$("$RUN_WITHOUT_GITHUB_TOKENS" swift build -c "$CONF" --show-bin-path)"
 fi
 if (( PUBLIC_UNIVERSAL_RELEASE )); then
     APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"

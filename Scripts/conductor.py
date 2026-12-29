@@ -43,6 +43,7 @@ from build_speed_flags import (
     FAST_DEV_ENV_KEYS,
     fast_debug_build_args,
     fast_dev_build_enabled,
+    recommended_swift_build_jobs,
 )
 from debug_app_process import ProcessIdentityError, matching_processes, terminate_matching_processes
 
@@ -1662,42 +1663,42 @@ class BuildCacheManager:
 
     @staticmethod
     def _pre_clone_retained_usage_bytes(build_dir: Path) -> Optional[int]:
-        """Fast pre-clone lower-bound disk usage excluding pruned subdirs and path-bound caches."""
+        """Bound the work and count only regular files retained by _sanitize_seed."""
         excluded_top = {"xcode", "xcode-custom", "measure", "swiftbuild", ".conductor-cache-provenance.json"}
-        kept = [
-            child
-            for child in build_dir.iterdir()
-            if child.name not in excluded_top and not child.is_symlink()
-        ]
-        if not kept:
-            return 0
+        pruned = {"ModuleCache", "ModuleCache.noindex", "SDKStatCaches.noindex"}
+        deadline = time.monotonic() + BUILD_CACHE_CLONE_MIN_SECONDS
+        pending = [build_dir]
+        hardlinks = set()
+        total = 0
         try:
-            completed = subprocess.run(
-                ["/usr/bin/du", "-sk", *(str(path) for path in kept)],
-                stdin=subprocess.DEVNULL,
-                text=True,
-                capture_output=True,
-                timeout=30.0,
-            )
-            if completed.returncode != 0:
-                return None
-            total_kib = sum(int(line.split()[0]) for line in completed.stdout.splitlines() if line.strip())
-            # Subtract path-bound Swift Build caches that _sanitize_seed removes.
-            for cache_rel in ("out/ModuleCache.noindex", "out/SDKStatCaches.noindex"):
-                cache_path = build_dir / cache_rel
-                if cache_path.is_dir() and not cache_path.is_symlink():
-                    sub = subprocess.run(
-                        ["/usr/bin/du", "-sk", str(cache_path)],
-                        stdin=subprocess.DEVNULL,
-                        text=True,
-                        capture_output=True,
-                        timeout=15.0,
-                    )
-                    if sub.returncode == 0 and sub.stdout.strip():
-                        total_kib = max(0, total_kib - int(sub.stdout.split()[0]))
-            return total_kib * 1024
-        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            while pending:
+                path = pending.pop()
+                if path.is_symlink() or time.monotonic() >= deadline:
+                    return None
+                with os.scandir(path) as children:
+                    for index, entry in enumerate(children):
+                        if index % 256 == 0 and time.monotonic() >= deadline:
+                            return None
+                        if path == build_dir and entry.name in excluded_top:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name not in pruned:
+                                pending.append(Path(entry.path))
+                            continue
+                        if entry.name.endswith(".log") or not entry.is_file(follow_symlinks=False):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        if info.st_nlink > 1:
+                            identity = (info.st_dev, info.st_ino)
+                            if identity in hardlinks:
+                                continue
+                            hardlinks.add(identity)
+                        total += info.st_blocks * 512
+        except OSError:
             return None
+        return total
 
     def publish(self, context: BuildCacheContext) -> Dict[str, Any]:
         if not context.snapshot.payload:
@@ -2103,7 +2104,7 @@ def configured_global_heavy_slots(env: Optional[Dict[str, str]] = None) -> int:
 
 
 def heavy_job_class(operation: str, args: Dict[str, Any]) -> str:
-    if operation == "test" and args.get("module"):
+    if operation == "test" and args.get("module") and args["module"] != "RepoPromptTests":
         return f"module:{args['module']}"
     if operation == "provider-test":
         return "module:provider"
@@ -4079,6 +4080,8 @@ class OperationRegistry:
         "BUNDLE_ID",
     ]
     DEBUG_ENV_KEYS = [
+        "REPOPROMPT_DOCTOR_NO_CACHE",
+        "REPOPROMPT_DOCTOR_CACHE_DIR",
         "REPOPROMPT_DEBUG_APP_ROOT",
         "REPOPROMPT_DEBUG_APP_BUNDLE",
         "REPOPROMPT_DEBUG_CLI_INSTALL_PATH",
@@ -4111,6 +4114,7 @@ class OperationRegistry:
         *FAST_DEV_ENV_KEYS,
     ]
     STYLE_ENV_KEYS = [
+        "SWIFTFORMAT_NO_CACHE",
         "GITHUB_ACTIONS",
         "CI",
         "HOMEBREW_NO_AUTO_UPDATE",
@@ -4265,13 +4269,17 @@ class OperationRegistry:
                 argv.extend(f"--build-arg={value}" for value in measurement[2:])
             if args.get("module"):
                 argv.extend(["--module", str(args["module"])])
+                if heavy_job_class(operation, args).startswith("module:") and fast_dev_build_enabled(env=env):
+                    slots = configured_global_heavy_slots(env)
+                    env["REPOPROMPT_SWIFT_BUILD_JOBS"] = str(
+                        recommended_swift_build_jobs(env, concurrent_heavy_slots=slots)
+                    )
             if args.get("testProduct"):
                 argv.extend(["--test-product", str(args["testProduct"])])
             if args.get("filter"):
                 argv.extend(["--filter", str(args["filter"])])
-            jobs = int(args.get("jobs", 1))
-            if jobs > 1:
-                argv.extend(["--jobs", str(jobs)])
+            if "jobs" in args:
+                argv.extend(["--jobs", str(args["jobs"])])
             return argv, ["build"], cwd, env, effective_timeout
         if operation == "provider-test":
             argv = ["swift", "test"]
@@ -9529,7 +9537,6 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
             parser.add_argument(
                 "--jobs",
                 type=int,
-                default=1,
                 help="concurrent isolated suite workers for local multi-suite runs",
             )
         parser.add_argument("--xctest-stall-seconds", type=float)
@@ -9557,7 +9564,7 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
             if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*Tests", ns.module):
                 raise ConductorError("--module must name a test target, for example RepoPromptMCPCoreTests")
             args["module"] = ns.module
-        if getattr(ns, "jobs", 1) != 1:
+        if getattr(ns, "jobs", None) is not None:
             if ns.jobs < 1:
                 raise ConductorError("--jobs must be >= 1")
             args["jobs"] = ns.jobs

@@ -96,11 +96,19 @@ log "If codesign cannot access an identity, unlock the keychain first. For CI/si
 log "Note: keychain partition-list setup helps codesign access signing keys; it does not bypass runtime Keychain item consent."
 phase "Compiling SwiftUI Liquid Glass & macro plugin probes"
 ARCH="$(uname -m)"
-SWIFT_VERSION_SIG="$(swift --version 2>/dev/null | head -n 1 || true)"
-DOCTOR_PROBE_KEY="$(printf '%s|%s|%s|%s' "$SWIFT_VERSION_SIG" "$SDK_PATH" "$SDK_VERSION" "$ARCH" | shasum -a 256 | awk '{print $1}')"
+SWIFT_VERSION_SIG="$(xcrun swiftc --version 2>/dev/null || true)"
+COMPILER_PATH="$(xcrun --find swiftc 2>/dev/null || true)"
+DOCTOR_PROBE_KEY="$(printf '%s\n' "$SWIFT_VERSION_SIG" "$COMPILER_PATH" "$SDK_PATH" "$SDK_VERSION" "$ARCH" \
+    "$(shasum -a 256 "$0")" | shasum -a 256 | awk '{print $1}')"
 DOCTOR_CACHE_DIR="${REPOPROMPT_DOCTOR_CACHE_DIR:-$HOME/Library/Caches/RepoPromptCE/doctor-probes}"
 DOCTOR_PROBE_STAMP="$DOCTOR_CACHE_DIR/$DOCTOR_PROBE_KEY.ok"
-if [[ "${REPOPROMPT_DOCTOR_NO_CACHE:-0}" != "1" && -f "$DOCTOR_PROBE_STAMP" ]]; then
+allow_probe_cache=0
+if [[ -n "$SWIFT_VERSION_SIG" && -x "$COMPILER_PATH" && -n "$SDK_VERSION" && -n "$DOCTOR_PROBE_KEY" \
+      && "${REPOPROMPT_DOCTOR_NO_CACHE:-0}" != "1" && "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" ]]; then
+    allow_probe_cache=1
+fi
+if (( allow_probe_cache )) && [[ -f "$DOCTOR_PROBE_STAMP" && ! -L "$DOCTOR_PROBE_STAMP" \
+        && "$(cat "$DOCTOR_PROBE_STAMP" 2>/dev/null || true)" == "$SWIFT_VERSION_SIG" ]]; then
     log "OK: cached toolchain SwiftUI Liquid Glass and macro plugin probes match ($SWIFT_VERSION_SIG)."
 else
     TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -133,8 +141,11 @@ SWIFT
         fail "Swift macro plugins unavailable (SwiftUIMacros / PreviewsMacros). RepoPrompt CE uses the @Entry and #Preview macros, whose plugins ship only with full Xcode.app — Command Line Tools alone cannot build it. Install Xcode 26 and select it: sudo xcode-select -s /Applications/Xcode.app"
     fi
     log "OK: toolchain provides Swift macro plugins (@Entry, #Preview)."
-    if mkdir -p "$DOCTOR_CACHE_DIR" 2>/dev/null; then
-        printf '%s\n' "$SWIFT_VERSION_SIG" > "$DOCTOR_PROBE_STAMP" 2>/dev/null || true
+    if (( allow_probe_cache )) && mkdir -p "$DOCTOR_CACHE_DIR" 2>/dev/null \
+        && stamp="$(mktemp "$DOCTOR_CACHE_DIR/.probe.XXXXXXXX" 2>/dev/null)"; then
+        if ! { printf '%s\n' "$SWIFT_VERSION_SIG" > "$stamp" && mv -f "$stamp" "$DOCTOR_PROBE_STAMP"; }; then
+            rm -f "$stamp"
+        fi
     fi
 fi
 if (( install_debug_cli )); then

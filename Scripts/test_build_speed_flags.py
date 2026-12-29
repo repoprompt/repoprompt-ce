@@ -33,6 +33,11 @@ class BuildSpeedFlagsTests(unittest.TestCase):
             [],
         )
 
+        for key in ("CI", "GITHUB_ACTIONS", "REPOPROMPT_ENABLE_SENTRY"):
+            with self.subTest(key=key):
+                env = {key: "true", "REPOPROMPT_FAST_DEV_BUILD": "1"}
+                self.assertEqual(speed.fast_debug_build_args(env=env), [])
+
     def test_fast_debug_args_default_and_overrides(self) -> None:
         args = speed.fast_debug_build_args(
             config="debug",
@@ -41,6 +46,7 @@ class BuildSpeedFlagsTests(unittest.TestCase):
         self.assertIn("--disable-index-store", args)
         self.assertIn("-gline-tables-only", args)
         self.assertIn("--disable-dead-strip", args)
+        self.assertNotIn("-no_deduplicate", args)
         self.assertEqual(args[-2:], ["-j", "5"])
 
         with_idx = speed.fast_debug_build_args(
@@ -62,8 +68,7 @@ class BuildSpeedFlagsTests(unittest.TestCase):
             sentry_enabled=True,
             env={"REPOPROMPT_SWIFT_BUILD_JOBS": "4"},
         )
-        self.assertNotIn("-gline-tables-only", sentry)
-        self.assertNotIn("-debug-info-format", sentry)
+        self.assertEqual(sentry, [])
 
     def test_recommended_jobs_prevents_swap_oversubscription(self) -> None:
         mac_24g_8c = (8, 4, 24 * 1024**3)
@@ -80,6 +85,49 @@ class BuildSpeedFlagsTests(unittest.TestCase):
             speed.recommended_swift_build_jobs({}, concurrent_heavy_slots=1, hardware=mac_64g_16c),
             14,
         )
+
+    def test_compiler_budget_reaches_the_app_free_module_build(self) -> None:
+        registry = conductor.OperationRegistry(Path.cwd())
+        args = {"module": "RepoPromptFoundationTests"}
+        env = {"REPOPROMPT_DEV_HEAVY_SLOTS": "2", "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "swiftbuild"}
+        with mock.patch.object(speed, "host_hardware_profile", return_value=(8, 4, 24 * 1024**3)):
+            request = {"operation": "test", "args": args, "env": env}
+            job_env = registry.prepare(request)[3]
+            self.assertNotIn("REPOPROMPT_SWIFT_BUILD_JOBS", env)
+            command = runner.module_build_command("swift", args["module"], env=job_env)
+            self.assertEqual(command[-2:], ("-j", "3"))
+            override = dict(env, REPOPROMPT_SWIFT_BUILD_JOBS="1")
+            job_env = registry.prepare(dict(request, env=override))[3]
+            self.assertEqual(job_env["REPOPROMPT_SWIFT_BUILD_JOBS"], "1")
+            for key in ("CI", "REPOPROMPT_ENABLE_SENTRY"):
+                self.assertNotIn("REPOPROMPT_SWIFT_BUILD_JOBS", registry.prepare(dict(request, env={key: "1"}))[3])
+            self.assertEqual(conductor.heavy_job_class("test", {"module": "RepoPromptTests"}), "app-or-aggregate")
+            self.assertNotIn("REPOPROMPT_SWIFT_BUILD_JOBS",
+                             registry.prepare(dict(request, args={"module": "RepoPromptTests"}))[3])
+        self.assertEqual(speed.recommended_swift_build_jobs(
+            {}, concurrent_heavy_slots=2, hardware=(4, 2, 8 * 1024**3)), 1)
+
+    def test_preclone_estimate_excludes_all_sanitized_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".build"
+            retained = root / "out/objects/main.o"
+            retained.parent.mkdir(parents=True)
+            retained.write_bytes(os.urandom(8192))
+            os.link(retained, root / "hardlink")
+            outside = Path(tmp) / "external"
+            outside.mkdir()
+            (outside / "external.dat").write_bytes(os.urandom(8192))
+            (root / "symlink").symlink_to(outside)
+            for rel in ("swiftbuild", "xcode", "out/ModuleCache", "other/ModuleCache.noindex",
+                        "out/scratch/SDKStatCaches.noindex", "measure", "xcode-custom"):
+                path = root / rel
+                path.mkdir(parents=True)
+                (path / "discarded").write_bytes(os.urandom(8192))
+            (retained.parent / "build.log").write_bytes(os.urandom(8192))
+            estimate = conductor.BuildCacheManager._pre_clone_retained_usage_bytes
+            self.assertEqual(estimate(root), retained.stat().st_blocks * 512)
+            with mock.patch.object(conductor.os, "scandir", side_effect=PermissionError):
+                self.assertIsNone(estimate(root))
 
     def test_module_scratch_path_unifies_on_swiftbuild_and_isolates_on_native(self) -> None:
         self.assertIsNone(
@@ -105,6 +153,13 @@ class BuildSpeedFlagsTests(unittest.TestCase):
             self.assertIsNone(speed.fast_bin_path(root, swiftbuild=True))
             (products / "CoreTests.xctest").mkdir()
             self.assertEqual(speed.fast_bin_path(root, swiftbuild=True), products.resolve())
+            with mock.patch.object(speed.platform, "machine", return_value="arm64"):
+                native = root / ".build/arm64-apple-macosx/debug"
+                native.mkdir(parents=True)
+                (native / "CoreTests.xctest").mkdir()
+                self.assertIsNone(speed.fast_bin_path(root))
+                self.assertEqual(speed.fast_bin_path(root, swiftbuild=True), products.resolve())
+                self.assertEqual(speed.fast_bin_path(root, swiftbuild=False), native.resolve())
 
 
 class RoutingAndDirectMultiBundleTests(unittest.TestCase):
@@ -153,6 +208,10 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
                 target.resolve(root, "FeatureTests|AlphaAppTests", include_app_tests=True)
             )
 
+            (root / "Tests/CoreTests/DomainAlphaAppTests.swift").write_text("final class DomainAlphaAppTests {}\n")
+            self.assertIsNone(target.resolve(root, "AlphaAppTests", include_app_tests=True))
+            self.assertIsNone(target.resolve(root, "AlphaAppTests|BetaAppTests", include_app_tests=True))
+
     def test_direct_xctest_supports_swiftbuild_per_target_bundles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -173,7 +232,7 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
             cmd = runner.direct_xctest_command(
                 swift_binary="swift",
                 cwd=root,
-                test_filter="RepoPromptTests.AppTests",
+                test_filter=r"^RepoPromptTests\.AppTests",
                 environment={"HOME": "/sandbox"},
                 lister=lister,
                 bundle_discovery=lambda _s, _c: discovered,
@@ -197,6 +256,18 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
             self.assertIsNotNone(invocations)
             self.assertEqual(len(invocations), 2)
 
+            for pattern in ("FeatureTests.*", "FeatureTests.*|RepoPromptTests.AppTests"):
+                with self.subTest(pattern=pattern):
+                    inspected.clear()
+                    selected = runner.direct_xctest_bundle_invocations(
+                        swift_binary="swift", cwd=root, test_filter=pattern, environment={"HOME": "/sandbox"},
+                        lister=lister, bundle_discovery=lambda _s, _c: discovered,
+                        xctest_binary=lambda: ("/x/xctest",),
+                    )
+                    self.assertEqual(set(inspected), set(discovered.values()))
+                    self.assertEqual(len(selected), 2 if "|" in pattern else 1)
+                    self.assertEqual(selected[0][1], ["CoreTests.FeatureTests"])
+
     def test_job_builds_app_index_respects_disabled_index_store(self) -> None:
         self.assertFalse(conductor.job_builds_app_index("build", {}, env={}))
         self.assertTrue(
@@ -215,7 +286,9 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
             self.assertIn("--module", cmd)
             self.assertIn("--jobs", cmd)
             seq = dev_test.command("RepoPromptFoundationTests", None, None, jobs=1)
-            self.assertNotIn("--jobs", seq)
+            self.assertEqual(seq[-2:], ["--jobs", "1"])
+            with self.assertRaises(ValueError):
+                dev_test.command("RepoPromptFoundationTests", None, None, jobs=0)
             with mock.patch.dict(os.environ, {"REPOPROMPT_LOCAL_TEST_JOBS": "1"}):
                 env_seq = dev_test.command("RepoPromptFoundationTests", None, None)
                 self.assertNotIn("--jobs", env_seq)

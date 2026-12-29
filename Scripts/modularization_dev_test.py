@@ -20,10 +20,9 @@ def default_local_test_jobs() -> int:
         return 1
     raw = (os.environ.get('REPOPROMPT_LOCAL_TEST_JOBS') or '').strip()
     if raw:
-        try:
-            return max(1, int(raw))
-        except ValueError:
-            return 1
+        if not raw.isdecimal() or int(raw) < 1:
+            raise ValueError("REPOPROMPT_LOCAL_TEST_JOBS must be a positive integer")
+        return int(raw)
     return min(4, max(2, (os.cpu_count() or 4) // 2))
 
 
@@ -49,7 +48,9 @@ def command(
         result += ['--filter', filter_value]
     if test_product:
         result += ['--test-product', test_product]
-    if effective_jobs > 1:
+    if effective_jobs < 1:
+        raise ValueError("--jobs must be >= 1")
+    if jobs is not None or effective_jobs > 1:
         result += ['--jobs', str(effective_jobs)]
     return result
 

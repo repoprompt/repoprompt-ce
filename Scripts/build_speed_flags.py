@@ -5,8 +5,8 @@ Keeps `make dev-build`, `make dev-swift-build`, and `make dev-test` on one
 consistent debug compiler/linker flag set so alternating between app builds and
 tests reuses `.build` intermediates instead of invalidating them.
 
-Release builds and hosted CI (`CI=true`) are never modified unless explicitly
-opted in with `REPOPROMPT_FAST_DEV_BUILD=1`.
+These shortcuts only apply to ordinary local debug builds. Preserve compiler
+and linker settings for releases, Sentry, hosted CI and measurements.
 """
 
 from __future__ import annotations
@@ -157,10 +157,10 @@ def recommended_swift_build_jobs(
         # On 8-core (4P+4E) Apple Silicon Macs, 6 workers saturates all P-cores
         # plus light E-core overlap without triggering kernel swap thrashing.
         cpu_cap = min(cpu_cap, max(pcores, min(ncpu - 2, pcores + 2)))
-    total_budget = max(2, min(ncpu, cpu_cap, mem_cap))
+    total_budget = max(1, min(ncpu, cpu_cap, mem_cap))
     slots = max(1, concurrent_heavy_slots or 1)
     if slots > 1:
-        return max(2, total_budget // slots)
+        return max(1, total_budget // slots)
     return total_budget
 
 
@@ -173,13 +173,9 @@ def fast_dev_build_enabled(
     if measurement_build or config != "debug":
         return False
     effective = env if env is not None else os.environ
-    explicit = effective.get("REPOPROMPT_FAST_DEV_BUILD")
-    if explicit is not None and explicit.strip() != "":
-        return not _falsy(explicit)
-    # Never implicitly mutate hosted CI build flags.
-    if _truthy(effective.get("CI")):
+    if any(_truthy(effective.get(key)) for key in ("CI", "GITHUB_ACTIONS", "REPOPROMPT_ENABLE_SENTRY")):
         return False
-    return True
+    return not _falsy(effective.get("REPOPROMPT_FAST_DEV_BUILD"))
 
 
 def fast_debug_build_args(
@@ -193,7 +189,7 @@ def fast_debug_build_args(
 ) -> list[str]:
     """Return consistent fast local debug SwiftPM build flags."""
     effective = env if env is not None else os.environ
-    if not fast_dev_build_enabled(config=config, env=effective, measurement_build=measurement_build):
+    if sentry_enabled or not fast_dev_build_enabled(config=config, env=effective, measurement_build=measurement_build):
         return []
     args: list[str] = []
     if not _truthy(effective.get("REPOPROMPT_ENABLE_INDEX_STORE")):
@@ -201,9 +197,7 @@ def fast_debug_build_args(
 
     debug_mode = (effective.get("REPOPROMPT_DEBUG_INFO_MODE") or "").strip().lower()
     full_debug = (
-        sentry_enabled
-        or _truthy(effective.get("REPOPROMPT_ENABLE_SENTRY"))
-        or _truthy(effective.get("REPOPROMPT_FULL_DEBUG_INFO"))
+        _truthy(effective.get("REPOPROMPT_FULL_DEBUG_INFO"))
         or debug_mode in {"full", "dwarf"}
     )
     if not full_debug:
@@ -214,10 +208,8 @@ def fast_debug_build_args(
             # while stripping variable/type DWARF DIEs that bloat .o and link time.
             args.extend(["-Xswiftc", "-gline-tables-only"])
 
-    # Skip dead-code graph traversal and ICF deduplication in debug links.
+    # Keep the toolchain's deduplication policy (see the build modularization ledger).
     args.append("--disable-dead-strip")
-    if sys.platform == "darwin":
-        args.extend(["-Xlinker", "-no_deduplicate"])
 
     if include_jobs:
         jobs = recommended_swift_build_jobs(effective, concurrent_heavy_slots=concurrent_heavy_slots)
@@ -275,8 +267,7 @@ def fast_bin_path(
         return swiftbuild_dir
     if nat_ok and not sb_ok:
         return native_dir
-    if sb_ok and nat_ok:
-        return swiftbuild_dir if swiftbuild_dir.stat().st_mtime >= native_dir.stat().st_mtime else native_dir
+    # Timestamps cannot identify the active build engine. Ask SwiftPM if both exist.
     return None
 
 

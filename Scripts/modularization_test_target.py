@@ -35,26 +35,33 @@ def _resolve_single_selector(root: Path, catalog: dict, selector: str, *, includ
         return None
     explicit_target = match.group('target')
     suite = match.group('suite')
-    if explicit_target:
-        return explicit_target if _is_routable_target(catalog, explicit_target, include_app_tests=include_app_tests) else None
-    owners = []
+    if explicit_target and not _is_routable_target(catalog, explicit_target, include_app_tests=include_app_tests):
+        return None
+    owners = set()
+    possible = set()
     for name, entry in catalog['modules'].items():
         if not entry['source_root'].startswith('Tests/') or name == 'RepoPromptTestSupport':
             continue
+        # SwiftPM searches the entire test name. An exact suite declaration in
+        # one target does not rule out a longer suite or method in another.
+        if suite in name:
+            possible.add(name)
         directory = root / entry['source_root']
         for path in directory.rglob('*.swift') if directory.is_dir() else ():
-            if path.stem != suite and not re.search(
-                SUITE_DECLARATION.format(name=re.escape(suite)),
-                path.read_text(encoding='utf-8', errors='replace'),
-            ):
+            text = path.read_text(encoding='utf-8', errors='replace')
+            if suite not in text:
                 continue
-            owners.append(name)
-            break
-    if len(owners) > 1:
+            possible.add(name)
+            if re.search(SUITE_DECLARATION.format(name=re.escape(suite)), text):
+                owners.add(name)
+                break
+    if len(owners) > 1 and not include_app_tests and not explicit_target:
         raise ValueError(f'{suite} is declared in multiple test targets: {sorted(owners)}; specify MODULE=')
-    if not owners:
+    if len(owners) != 1 or owners != possible:
         return None
-    owner = owners[0]
+    owner = next(iter(owners))
+    if explicit_target and owner != explicit_target:
+        return None
     return owner if _is_routable_target(catalog, owner, include_app_tests=include_app_tests) else None
 
 

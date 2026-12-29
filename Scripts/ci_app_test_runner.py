@@ -33,6 +33,7 @@ import ci_process_session as process_session
 from build_speed_flags import (
     fast_bin_path,
     fast_debug_build_args,
+    fast_dev_build_enabled,
     module_scratch_path,
 )
 
@@ -219,7 +220,8 @@ def discover_test_bundles(
     if prebuilt_bin_path is not None:
         bin_path = prebuilt_bin_path
     else:
-        fast_dir = fast_bin_path(cwd, scratch_path=scratch_path) if cwd is not None else None
+        # Measurement and CI artifacts must follow SwiftPM's own product resolution.
+        fast_dir = fast_bin_path(cwd) if cwd is not None and scratch_path is None and fast_dev_build_enabled() else None
         if fast_dir is not None and any(fast_dir.glob(XCTEST_BUNDLE_GLOB)):
             bin_path = fast_dir
         else:
@@ -751,6 +753,7 @@ def module_runtime_environment(
     bundle: Path,
     base: Mapping[str, str],
     root: Path | None = None,
+    scratch_path: Path | None = None,
 ) -> dict[str, str]:
     """Expose swiftbuild-emitted and vendored/artifact dynamic frameworks to xctest tools."""
     search_dirs: list[Path] = []
@@ -762,7 +765,10 @@ def module_runtime_environment(
     add_dir(bundle.parent)
     add_dir(bundle.parent / "PackageFrameworks")
     if root is not None:
-        for base_dir in (root / "Vendor", root / ".build" / "artifacts", root / MODULE_SCRATCH_PATH / "artifacts"):
+        # The same framework may exist in multiple engines or measurement builds.
+        # Only load artifacts from the scratch path used to compile this bundle.
+        scratch_root = root / (scratch_path or Path(".build"))
+        for base_dir in (root / "Vendor", scratch_root / "artifacts"):
             if not base_dir.is_dir():
                 continue
             for framework in sorted(base_dir.rglob("*.framework")):
@@ -772,8 +778,9 @@ def module_runtime_environment(
                 binary = framework / framework.stem
                 if binary.is_file():
                     try:
-                        if binary.read_bytes()[:8] == b"!<arch>\n":
-                            continue
+                        with binary.open("rb") as stream:
+                            if stream.read(8) == b"!<arch>\n":
+                                continue
                     except OSError:
                         continue
                 add_dir(framework.parent)
@@ -865,18 +872,15 @@ def _candidate_target_bundles(
     items = sorted(discovered.items())
     if not test_filter:
         return items
-    # If every alternation branch begins with `<TargetName>.`, only inspect those targets.
-    branches = test_filter.split("|")
-    explicit_targets: set[str] = set()
-    for branch in branches:
-        match = re.match(r"^\^?([A-Za-z_][A-Za-z_0-9]*Tests)\.", branch)
-        if not match:
-            explicit_targets.clear()
-            break
-        explicit_targets.add(match.group(1))
-    if explicit_targets:
-        return [(name, path) for name, path in items if name in explicit_targets]
-    return items
+    # A SwiftPM filter is an unanchored regex. Only a literal target qualifier at
+    # the start of every alternative proves that other bundles cannot match.
+    targets = set()
+    for branch in test_filter.split("|"):
+        match = re.match(r"^\^([A-Za-z_][A-Za-z_0-9]*Tests)\\\.(?![?*{])", branch)
+        if not match or match.group(1) not in discovered:
+            return items
+        targets.add(match.group(1))
+    return [(name, path) for name, path in items if name in targets]
 
 
 def direct_xctest_bundle_invocations(
@@ -927,9 +931,11 @@ def direct_xctest_bundle_invocations(
         return [(package_bundle, selectors, (*binary, "-XCTest", ",".join(selectors), str(package_bundle)))]
 
     invocations: list[tuple[Path, list[str], tuple[str, ...]]] = []
+    product_environments: dict[Path, dict[str, str]] = {}
     for _name, bundle in _candidate_target_bundles(discovered, test_filter):
-        bundle_env = module_runtime_environment(bundle, environment, root)
-        specifiers = lister(bundle, bundle_env)
+        if bundle.parent not in product_environments:
+            product_environments[bundle.parent] = module_runtime_environment(bundle, environment, root, scratch_path)
+        specifiers = lister(bundle, product_environments[bundle.parent])
         if specifiers is None:
             return None
         selectors = select_xctest_specifiers(specifiers, test_filter)
@@ -1066,7 +1072,7 @@ def run_local_tests(
                             command = ()
                         elif len(multi_invocations) == 1:
                             command = multi_invocations[0][2]
-                            run_env = module_runtime_environment(multi_invocations[0][0], run_env, root)
+                            run_env = module_runtime_environment(multi_invocations[0][0], run_env, root, scratch_path)
                 else:
                     command = direct_command(
                         swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=run_env,
@@ -1087,9 +1093,10 @@ def run_local_tests(
                 all_suites = [sel for _bundle, selectors, _argv in multi_invocations for sel in selectors]
                 target_bundles = {bundle.stem: bundle for bundle, _sels, _argv in multi_invocations}
                 if all(sel != "All" for sel in all_suites) and len(all_suites) > 1:
-                    merged_env = dict(environment)
-                    for bundle, _sels, _argv in multi_invocations:
-                        merged_env = module_runtime_environment(bundle, merged_env, root)
+                    merged_env = dict(run_env)
+                    product_bundles = {bundle.parent: bundle for bundle, _, _ in multi_invocations}
+                    for bundle in product_bundles.values():
+                        merged_env = module_runtime_environment(bundle, merged_env, root, scratch_path)
                     merged_env["SWIFT_TESTING_ENABLED"] = "0"
                     return run_selected_suites(
                         all_suites,
@@ -1106,9 +1113,13 @@ def run_local_tests(
                         base_environment=merged_env,
                     )
             first_failure = 0
+            sequential_environments: dict[Path, dict[str, str]] = {}
             for bundle, _selectors, argv in multi_invocations:
-                bundle_env = {**module_runtime_environment(bundle, run_env, root), "SWIFT_TESTING_ENABLED": "0"}
-                rc = executor(argv, cwd, bundle_env)
+                if bundle.parent not in sequential_environments:
+                    sequential_environments[bundle.parent] = {
+                        **module_runtime_environment(bundle, run_env, root, scratch_path), "SWIFT_TESTING_ENABLED": "0"
+                    }
+                rc = executor(argv, cwd, sequential_environments[bundle.parent])
                 if rc != 0 and first_failure == 0:
                     first_failure = rc
             return first_failure
@@ -1145,7 +1156,6 @@ def run_local_tests(
 
 
 MODULE_TEST_TARGET_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*Tests$")
-MODULE_SCRATCH_PATH = Path(".build/swiftbuild")
 
 
 def module_build_command(
@@ -1183,7 +1193,10 @@ def module_bundle_path(
         if scratch_path is ...
         else scratch_path
     )
-    fast_dir = fast_bin_path(cwd, scratch_path=resolved_scratch, swiftbuild=True)
+    fast_dir = (
+        fast_bin_path(cwd, scratch_path=resolved_scratch, swiftbuild=True)
+        if fast_dev_build_enabled(env=effective_env) else None
+    )
     if fast_dir is not None:
         candidate = fast_dir / f"{module}.xctest"
         if candidate.is_dir():
@@ -1255,7 +1268,10 @@ def run_module_tests(
     )
     if status != 0:
         return status
-    bundle = bundle_locator(swift_binary, cwd, module)
+    bundle = (
+        module_bundle_path(swift_binary, cwd, module, env=environment, scratch_path=resolved_scratch)
+        if bundle_locator is module_bundle_path else bundle_locator(swift_binary, cwd, module)
+    )
     if bundle is None:
         scratch_label = resolved_scratch if resolved_scratch is not None else Path(".build")
         print(f"::error::built bundle for {module} was not found under {scratch_label}")
@@ -1263,7 +1279,7 @@ def run_module_tests(
     with tempfile.TemporaryDirectory(prefix="rpce-module-tests-") as directory:
         sandbox_root = Path(directory)
         run_env = isolated_suite_environment(sandbox_root, module, environment)
-        run_env = module_runtime_environment(bundle, run_env, cwd or Path.cwd())
+        run_env = module_runtime_environment(bundle, run_env, cwd or Path.cwd(), resolved_scratch)
         if lister is None:
             helper = xctest_helper_path(swift_binary)
             if helper is None:
@@ -1299,14 +1315,13 @@ def run_module_tests(
                     return xctest_status or 1
                 print(f'Module coverage: {module} assigned={len(expected)}, executed={len(expected)}', flush=True)
             elif jobs > 1:
-                runtime_base = module_runtime_environment(bundle, environment, cwd or Path.cwd())
                 xctest_status = _run_local_bundle_selectors(
                     bundle=bundle,
                     selectors=selectors,
                     specifiers=specifiers,
                     swift_binary=swift_binary,
                     cwd=cwd,
-                    base_environment=runtime_base,
+                    base_environment=run_env,
                     sandbox_root=sandbox_root,
                     binary=binary,
                     executor=executor,
@@ -1618,8 +1633,10 @@ def run_selected_suites(
                 userdefaults_suite=suite_domain,
             )
             sandbox_dir = environment['REPOPROMPT_TEST_SANDBOX_ROOT']
-            if suite_methods is None:
+            if suite_methods is None and executor is not execute_command:
                 try:
+                    if cancel_event.is_set():
+                        return suite, sandbox_dir, 128 + signal.SIGTERM, None, None
                     return_code = executor(command, cwd, environment)
                 finally:
                     cleanup_userdefaults_suite(suite_domain)
@@ -1630,14 +1647,14 @@ def run_selected_suites(
             try:
                 return_code, transcript = execute_logged(
                     command, cwd, environment, per_suite_log,
-                    stream_output=False, install_sigterm=False,
+                    stream_output=suite_methods is None, install_sigterm=False,
                     cancel_event=cancel_event,
                     active_processes=active_processes, active_lock=active_lock,
                 )
             finally:
-                if return_code != 0:
+                if return_code != 0 or suite_methods is None:
                     cleanup_userdefaults_suite(suite_domain)
-            return suite, sandbox_dir, return_code, transcript, per_suite_log
+            return suite, sandbox_dir, return_code, transcript if suite_methods is not None else None, per_suite_log
 
         if in_main_thread:
             signal.signal(signal.SIGTERM, handle_sigterm)
@@ -1724,13 +1741,18 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--cwd", type=Path, default=None)
     parser.add_argument("--shard-count", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=1)
-    parser.add_argument("--jobs", type=int, default=1, help="Concurrent isolated suite workers per shard")
+    parser.add_argument("--jobs", type=int, help="Concurrent isolated suite workers per shard")
     parser.add_argument("--scratch-path", type=Path, help="Measurement builds: SwiftPM scratch path for --local")
     parser.add_argument(
         "--build-arg", dest="build_args", action="append", default=[],
         help="Measurement builds: extra SwiftPM build argument (use --build-arg=VALUE); requires --scratch-path",
     )
     args = parser.parse_args(argv)
+    if args.jobs is None:
+        raw_jobs = os.environ.get("REPOPROMPT_LOCAL_TEST_JOBS", "").strip() if args.local else ""
+        if raw_jobs and not raw_jobs.isdecimal():
+            parser.error("REPOPROMPT_LOCAL_TEST_JOBS must be a positive integer")
+        args.jobs = int(raw_jobs or "1")
     if args.jobs < 1:
         parser.error("--jobs must be >= 1")
     if args.local and args.skip_build:
@@ -1750,23 +1772,18 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
-    local_jobs = args.jobs
-    if args.local and local_jobs == 1:
-        raw_jobs = (os.environ.get("REPOPROMPT_LOCAL_TEST_JOBS") or "").strip()
-        if raw_jobs.isdigit() and int(raw_jobs) >= 1:
-            local_jobs = int(raw_jobs)
     if args.local and args.module:
         return run_module_tests(
             swift_binary=args.swift_binary, cwd=args.cwd,
             module=args.module, test_filter=args.test_filter,
-            jobs=local_jobs,
+            jobs=args.jobs,
         )
     if args.local:
         return run_local_tests(
             swift_binary=args.swift_binary, cwd=args.cwd,
             test_filter=args.test_filter, test_product=args.test_product,
             scratch_path=args.scratch_path, build_args=tuple(args.build_args),
-            jobs=local_jobs,
+            jobs=args.jobs,
         )
     prebuilt_bin_path = None
     if args.skip_build:
