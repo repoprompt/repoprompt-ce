@@ -2784,6 +2784,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             return
         }
         var remoteSubmission: Task<RemoteCommandResponse, Error>?
+        var hiddenRowID: UUID?
         defer { remoteSubmission?.cancel() }
         if linkedSend == nil {
             switch submission {
@@ -2804,10 +2805,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 )
                 agent.releaseComposerSubmitClaim(claim)
                 guard result == .submitted else { return XCTFail("Expected dispatch during transcript reconciliation: \(result)") }
-                // An active turn keeps live input until the exact writer reconciles the save.
-                try await host.scope.persistence.flushSaveRequired(writer: command.writer).get()
-                XCTAssertFalse(session.items.contains { $0.id == hidden.id })
-                XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == prompt })
+                hiddenRowID = hidden.id
             case .remoteFollowUp:
                 let service = WindowRemoteAgentControlService(windowStatesManager: .shared)
                 remoteSubmission = Task {
@@ -2836,6 +2834,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let routingReceipt = try await routeScriptedHostProvider(session)
         try await gate.waitUntilEntered()
+        if submission == .composerWithHiddenRow {
+            // Startup mutates the save token. Reconcile the exact writer with the provider
+            // holding the accepted message, before it can produce its first reply.
+            let hiddenID = try XCTUnwrap(hiddenRowID)
+            try await host.scope.persistence.flushSaveRequired(writer: command.writer).get()
+            XCTAssertFalse(session.items.contains { $0.id == hiddenID })
+            XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == prompt })
+        }
         if submission != .composer {
             if let remoteSubmission {
                 let response = try await remoteSubmission.value
@@ -3034,13 +3040,22 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 installed[sibling.tabID] = sibling
                 host.scope.replaceSessions(installed)
                 let siblingWriter = try host.scope.admit(session: sibling).identity
-                let deletion = Task { try await AgentSessionDataService.shared.deleteAgentSession(id: sessionID, for: workspace) }
-                try await AsyncTestWait.waitUntil("commit deletion and capture the detached drain") {
-                    host.scope.sessionRemovalDrains[ObjectIdentifier(session)] != nil
+                // A completed drain removes itself from the registry. Capture this writer's
+                // drain after provider cancellation and before its terminal commit.
+                let execution = try XCTUnwrap(host.scope.execution)
+                let previous = execution.testBeforeCancellationCommit
+                var capturedDrain: AgentSessionHostDrainRuntime?
+                execution.testBeforeCancellationCommit = { current in
+                    if current === session {
+                        capturedDrain = host.scope.sessionRemovalDrains[ObjectIdentifier(current)]
+                        gate.release()
+                    }
+                    await previous?(current)
                 }
-                let drain = try XCTUnwrap(host.scope.sessionRemovalDrains[ObjectIdentifier(session)])
-                gate.release()
-                try await deletion.value
+                defer { execution.testBeforeCancellationCommit = previous }
+                try await AgentSessionDataService.shared.deleteAgentSession(id: sessionID, for: workspace)
+                let drain = try XCTUnwrap(capturedDrain)
+                XCTAssertEqual(drain.sessionRemoval, .deletion)
                 let acknowledgement = await drain.wait(until: ContinuousClock.now.advanced(by: .seconds(2)))
                 XCTAssertEqual(acknowledgement, .released)
                 XCTAssertEqual(session.runState, .cancelled)

@@ -275,21 +275,45 @@ package enum AgentSessionTranscriptRefreshRuntime {
         )
     }
 
+    /// Capture the live working suffix at the read boundary. A pending display refresh
+    /// still owns its own publication and must not be joined or cancelled by an export.
+    package static func transcriptForExport(for session: AgentTabSession) async -> AgentTranscript {
+        let state = AgentSessionTranscriptRuntime.syncState(
+            for: session, projectionProtection: transcriptProjectionProtection(for: session)
+        )
+        guard session.derivedTranscriptSyncState != state else { return session.transcript }
+        return await buildExportOffMain(transcript: session.transcript, items: session.items, state: state)
+    }
+
+    @concurrent
+    private nonisolated static func buildExportOffMain(
+        transcript: AgentTranscript, items: [AgentChatItem], state: AgentDerivedTranscriptSyncState
+    ) async -> AgentTranscript {
+        rebuildLiveTranscript(transcript: transcript, items: items, state: state)
+    }
+
+    private nonisolated static func rebuildLiveTranscript(
+        transcript: AgentTranscript, items: [AgentChatItem], state: AgentDerivedTranscriptSyncState
+    ) -> AgentTranscript {
+        AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+            existingTranscript: transcript, workingItems: items, terminalState: state.runState,
+            nextSequenceIndex: state.nextSequenceIndex,
+            policy: .liveSession(hidePendingQuestionToolCall: state.hidePendingQuestionToolCall),
+            protection: state.projectionProtection
+        )
+    }
+
     @concurrent
     private nonisolated static func buildSaveResultOffMain(_ input: SaveInput) async -> SaveResult {
         buildSaveResult(input)
     }
 
     private nonisolated static func buildSaveResult(_ input: SaveInput) -> SaveResult {
-        let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: input.state.hidePendingQuestionToolCall)
         let presentation: AgentBuiltTranscriptPresentation
         if input.cached, let previous = input.previous {
             presentation = previous
         } else {
-            let transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-                existingTranscript: input.transcript, workingItems: input.items, terminalState: input.state.runState,
-                nextSequenceIndex: input.state.nextSequenceIndex, policy: policy, protection: input.state.projectionProtection
-            )
+            let transcript = rebuildLiveTranscript(transcript: input.transcript, items: input.items, state: input.state)
             guard let previous = input.previous else {
                 let snapshot = persistableSnapshot(
                     from: transcript, previousSanitizedTranscript: input.transcript, workingItems: input.items
@@ -321,6 +345,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             lastUserMessageAt: AgentTranscriptIO.lastUserInteractionDate(in: presentation.transcript)
                 ?? AgentTranscriptIO.lastUserInteractionDate(in: input.items)
         )
+        let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: input.state.hidePendingQuestionToolCall)
         let shouldReconcile = input.active && (
             AgentTranscriptIO.containsExcludedLegacyItems(input.items, policy: policy)
                 || AgentTranscriptIO.fullDetailTurnEnvelopeChanged(from: input.transcript, to: presentation.transcript)
