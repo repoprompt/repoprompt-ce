@@ -604,10 +604,12 @@ extension WorkspaceFileContextStore {
         for userPaths: [String],
         kind: WorkspaceExactPathLookupKind,
         rootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) -> PathResolutionIssue? {
+    ) throws -> PathResolutionIssue? {
+        try Task.checkCancellation()
         guard !userPaths.isEmpty else { return nil }
         let roots = rootRefs(scope: rootScope)
         for userPath in userPaths {
+            try Task.checkCancellation()
             if let issue = exactPathResolutionIssue(for: userPath, kind: kind, rootRefs: roots) {
                 return issue
             }

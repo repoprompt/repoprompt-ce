@@ -286,6 +286,6 @@ final class ToolAvailabilityStore {
     }
 
     private static func isAdvertisedToolName(_ name: String) -> Bool {
-        !MCPPolicyGatedTools.names.contains(name)
+        !MCPClientToolPolicyCatalog.policyGatedToolNames.contains(name)
     }
 }

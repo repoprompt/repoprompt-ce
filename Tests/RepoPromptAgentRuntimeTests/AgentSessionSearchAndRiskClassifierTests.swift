@@ -19,7 +19,7 @@ final class AgentSessionSearchAndRiskClassifierTests: XCTestCase {
         XCTAssertEqual(unquotedGroup.normalizedTokens, ["fix"])
     }
 
-    func testSearchMatcherScoresTitlePrefixHigherThanSecondaryAndEnforcesFacets() {
+    func testSearchMatcherScoresTitlePrefixHigherThanSecondaryAndEnforcesFacets() throws {
         let titleHit = AgentSessionSearchFields(title: "Café Auth Flow", secondary: ["notes"])
             .withFacets(isPinned: true, group: "Core Runtime")
         let secondaryHit = AgentSessionSearchFields(title: "Billing", secondary: ["cafe auth flow"])
@@ -28,13 +28,11 @@ final class AgentSessionSearchAndRiskClassifierTests: XCTestCase {
             .withFacets(isPinned: false, group: "Core Runtime")
 
         let query = AgentSessionSearchQuery.parse(#"is:pinned group:"Core Runtime" cafe auth"#)
-        let titleScore = AgentSessionSearchMatcher.score(query: query, fields: titleHit)
-        let secondaryScore = AgentSessionSearchMatcher.score(query: query, fields: secondaryHit)
-        XCTAssertNotNil(titleScore)
-        XCTAssertNotNil(secondaryScore)
-        if let titleScore, let secondaryScore {
-            XCTAssertGreaterThan(titleScore, secondaryScore)
-        }
+        let titleScore = try XCTUnwrap(AgentSessionSearchMatcher.score(query: query, fields: titleHit))
+        let secondaryScore = try XCTUnwrap(AgentSessionSearchMatcher.score(query: query, fields: secondaryHit))
+        XCTAssertGreaterThan(titleScore, secondaryScore)
+        let otherGroup = titleHit.withFacets(isPinned: true, group: "Other")
+        XCTAssertNil(AgentSessionSearchMatcher.score(query: query, fields: otherGroup))
         XCTAssertNil(AgentSessionSearchMatcher.score(query: query, fields: unpinned))
         XCTAssertEqual(AgentSessionRunState.waitingForApproval.searchLabel, "Approval")
     }

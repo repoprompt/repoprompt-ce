@@ -12,23 +12,9 @@ package struct AgentSessionSearchQuery: Equatable {
     package let tokens: [String]
     package let normalizedTokens: [String]
     /// `is:pinned`: only pinned sessions match.
-    package var requiresPinned = false
+    package let requiresPinned: Bool
     /// `group:<name>` (quote names with spaces: `group:"My lanes"`), normalized.
-    package var groupFacets: [String] = []
-
-    package init(
-        rawValue: String,
-        tokens: [String],
-        normalizedTokens: [String],
-        requiresPinned: Bool = false,
-        groupFacets: [String] = []
-    ) {
-        self.rawValue = rawValue
-        self.tokens = tokens
-        self.normalizedTokens = normalizedTokens
-        self.requiresPinned = requiresPinned
-        self.groupFacets = groupFacets
-    }
+    package let groupFacets: [String]
 
     package var isEmpty: Bool {
         normalizedTokens.isEmpty && !hasFacets
@@ -69,7 +55,7 @@ package struct AgentSessionSearchQuery: Equatable {
         )
     }
 
-    package static func tokenize(_ query: String) -> [String] {
+    private static func tokenize(_ query: String) -> [String] {
         var tokens: [String] = []
         var current = ""
         var inQuote = false
@@ -108,7 +94,7 @@ package enum AgentSessionSearchFieldKind: Int, Equatable {
     case path
     case identifier
 
-    package var baseScore: Int {
+    var baseScore: Int {
         switch self {
         case .title: 1000
         case .primary: 850
@@ -127,14 +113,14 @@ package struct AgentSessionSearchField: Equatable {
     package let normalizedText: String
     package let kind: AgentSessionSearchFieldKind
 
-    package init(_ text: String?, kind: AgentSessionSearchFieldKind) {
+    init(_ text: String?, kind: AgentSessionSearchFieldKind) {
         let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.text = trimmed
         normalizedText = AgentSessionSearchNormalizer.normalize(trimmed)
         self.kind = kind
     }
 
-    package var isEmpty: Bool {
+    var isEmpty: Bool {
         normalizedText.isEmpty
     }
 }
@@ -184,10 +170,6 @@ package struct AgentSessionSearchFields: Equatable {
 
 package struct AgentSessionSearchScore: Comparable, Equatable {
     package let value: Int
-
-    package init(value: Int) {
-        self.value = value
-    }
 
     package static func < (lhs: AgentSessionSearchScore, rhs: AgentSessionSearchScore) -> Bool {
         lhs.value < rhs.value
@@ -271,8 +253,8 @@ package enum AgentSessionSearchMatcher {
     }
 }
 
-package enum AgentSessionSearchNormalizer {
-    package static func normalize(_ value: String) -> String {
+private enum AgentSessionSearchNormalizer {
+    static func normalize(_ value: String) -> String {
         value
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
             .lowercased()

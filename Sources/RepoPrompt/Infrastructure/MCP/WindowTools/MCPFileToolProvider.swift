@@ -395,8 +395,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                     }
                     let translated = lookupContext.translateInputPaths(rawPaths.compactMap(\.stringValue))
                     requestedPaths = translated
-                    try Task.checkCancellation()
-                    if let issue = await authority.store.firstExactPathResolutionIssue(
+                    if let issue = try await authority.store.firstExactPathResolutionIssue(
                         for: translated,
                         kind: .either,
                         rootScope: lookupContext.rootScope

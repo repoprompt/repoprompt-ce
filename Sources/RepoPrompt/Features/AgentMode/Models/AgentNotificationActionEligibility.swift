@@ -221,7 +221,7 @@ enum AgentNotificationActionEligibility {
         if let toolName = descriptor.toolName?.lowercased(), !shellToolNames.contains(toolName) {
             return false
         }
-        guard isDisplayableVerbatim(command, maximumLength: maximumApprovalCommandLength) else { return false }
+        guard AgentNotificationCommandRiskClassifier.isDisplayableVerbatim(command, maximumLength: maximumApprovalCommandLength) else { return false }
         return !AgentNotificationCommandRiskClassifier.isHighRisk(command)
     }
 
@@ -230,7 +230,7 @@ enum AgentNotificationActionEligibility {
         var seen = Set<String>()
         var actions: [AgentNotificationAction] = []
         for (index, label) in labels.enumerated() {
-            guard isDisplayableVerbatim(label, maximumLength: maximumChoiceLabelLength),
+            guard AgentNotificationCommandRiskClassifier.isDisplayableVerbatim(label, maximumLength: maximumChoiceLabelLength),
                   seen.insert(label).inserted
             else {
                 return nil
@@ -238,10 +238,5 @@ enum AgentNotificationActionEligibility {
             actions.append(.choice(index: index, label: label))
         }
         return actions
-    }
-
-    /// Single line, non-blank, no control characters, not padded, and within `maximumLength`.
-    static func isDisplayableVerbatim(_ text: String, maximumLength: Int) -> Bool {
-        AgentNotificationCommandRiskClassifier.isDisplayableVerbatim(text, maximumLength: maximumLength)
     }
 }
