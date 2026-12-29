@@ -251,10 +251,15 @@ final class AgentSessionHostWorkspaceActivation {
     func validateExecutionInput(
         lease: AgentHostWorkspaceResources.Lease, command: AgentSessionRuntimeStore.Command
     ) async -> Bool {
-        // The lease's execution lineage survives pinning and focus changes but rejects an
-        // execution-relevant edit even when the old bytes were subsequently restored.
-        guard isCurrent, command.isCurrent, await lease.isCurrent(requiresExactSnapshot: savedTarget != nil)
-        else { return false }
+        // The lease's execution lineage survives pinning, focus changes, and unrelated
+        // tab mutations, while rejecting any workspace placement change or execution-relevant
+        // edit to this tab even when the old bytes were subsequently restored.
+        let valid: Bool = if savedTarget != nil {
+            await lease.isCurrent(requiresExactSnapshot: true)
+        } else {
+            await lease.isCurrent(forContext: command.writer.session.tabID)
+        }
+        guard isCurrent, command.isCurrent, valid else { return false }
         return isCurrent && command.isCurrent && lease.rootsAreCurrent && !Task.isCancelled
     }
 
@@ -326,7 +331,9 @@ final class AgentSessionHostWorkspaceActivation {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let lease = try await resources.acquire(
-            workspaceID: workspaceID, rootIDs: rootIDs, authority: .canonical, admits: admitsWorkspace
+            workspaceID: workspaceID, rootIDs: rootIDs, authority: .canonical,
+            lineageScope: savedTarget == nil ? .workspacePlacement : .workspace,
+            admits: admitsWorkspace
         )
         return try await installWorkspaceLease(lease) { self.isCurrent }
     }
@@ -341,9 +348,17 @@ final class AgentSessionHostWorkspaceActivation {
         _ lease: AgentHostWorkspaceResources.Lease, isCurrent: () -> Bool
     ) async throws -> AgentHostWorkspaceResources.Lease {
         let workspaceID = lease.snapshot.document.workspaceID
-        guard let current = await authority.canonicalWorkspaceSnapshot(workspaceID),
+        let current = await authority.canonicalWorkspaceSnapshot(workspaceID)
+        let lineageMatches: Bool = if let current {
+            savedTarget == nil
+                ? current.isInSameWorkspacePlacementLineage(as: lease.snapshot)
+                : current.isInSameExecutionLineage(as: lease.snapshot)
+        } else {
+            false
+        }
+        guard let current,
               current.health != .removed,
-              current.isInSameExecutionLineage(as: lease.snapshot),
+              lineageMatches,
               admitsWorkspace(current), isCurrent(), lease.rootsAreCurrent, !Task.isCancelled, workspaceLease == nil
         else {
             await lease.release()
@@ -647,7 +662,9 @@ final class AgentSessionHostWorkspaceActivation {
             self.executionInputMatches($0, $1, command: command)
         }
         let lease = try await base.capture(
-            workspaceID: workspaceID, authority: .canonical, matchesSnapshot: matchesSnapshot, admits: admits
+            workspaceID: workspaceID, authority: .canonical,
+            lineageScope: savedTarget == nil ? .context(command.writer.session.tabID) : .workspace,
+            matchesSnapshot: matchesSnapshot, admits: admits
         )
         do {
             try await WorkspaceOpeningAvailability.requireAvailable(lease.snapshot)

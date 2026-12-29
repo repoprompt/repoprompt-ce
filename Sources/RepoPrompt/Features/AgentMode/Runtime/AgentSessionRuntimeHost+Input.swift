@@ -14,7 +14,8 @@ extension AgentSessionRuntimeHost {
         else { throw WorkspaceOpeningAvailability.documentUnavailable }
         try await WorkspaceOpeningAvailability.requireAvailable(snapshot)
         guard let current = await activation.authority.canonicalWorkspaceSnapshot(workspaceID),
-              current.isInSameExecutionLineage(as: snapshot), current.health.acceptsMutations,
+              current.isInSameTabOrPlacementLineage(as: snapshot, contextID: claim.sourceSession.tabID),
+              current.health.acceptsMutations,
               activation.isCurrent, workspaceActivation === activation, scope.submissions.isCurrent(claim)
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
     }

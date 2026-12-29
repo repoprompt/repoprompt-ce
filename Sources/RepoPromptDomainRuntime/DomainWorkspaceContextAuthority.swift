@@ -34,7 +34,7 @@ package final class DomainWorkspacePublicationFence: @unchecked Sendable {
     #endif
 }
 
-package struct DomainWorkspaceStore: Sendable {
+package struct DomainWorkspaceStore {
     private let authority: DomainWorkspaceContextAuthority
 
     init(authority: DomainWorkspaceContextAuthority) {
@@ -491,7 +491,9 @@ actor DomainWorkspaceContextAuthority {
         var savedDigest: String
         var revisions: DomainRevisionState
         var executionRevision: UInt64 = 0
+        var workspacePlacementRevision: UInt64 = 0
         var contextRevisions: [UUID: DomainRevisionState]
+        var contextExecutionRevisions: [UUID: UInt64] = [:]
         var contextTombstones: [UUID: UInt64]
         var operations: [DomainRecordedOperation]
         var operationIndex: BoundedDomainOperationIndex
@@ -514,6 +516,8 @@ actor DomainWorkspaceContextAuthority {
     private let metrics: DomainRuntimeMetricsSink
     private var records: [UUID: WorkspaceRecord] = [:]
     private var workspaceExecutionRevisionFloor: [UUID: UInt64] = [:]
+    private var workspacePlacementRevisionFloor: [UUID: UInt64] = [:]
+    private var contextExecutionRevisionFloor: [DomainContextIdentity: UInt64] = [:]
     private var workspaceIDsByReadName: [String: Set<UUID>] = [:]
     private var workspaceLocationGenerations: [UUID: UInt64] = [:]
     private var unreadableLocationIDs: Set<UUID> = []
@@ -588,12 +592,31 @@ actor DomainWorkspaceContextAuthority {
                 workspace.revisions.workingRevision
             )
             workspaceExecutionRevisionFloor[workspaceID] = executionRevision
+            let placementRevision = max(
+                workspacePlacementRevisionFloor[workspaceID, default: 0] &+ 1,
+                workspace.revisions.workingRevision
+            )
+            workspacePlacementRevisionFloor[workspaceID] = placementRevision
+            var contextExecutionRevisions: [UUID: UInt64] = [:]
+            contextExecutionRevisions.reserveCapacity(workspace.document.metadata.contexts.count)
+            for context in workspace.document.metadata.contexts {
+                let contextID = context.identity.contextID
+                let contextWorking = workspace.contextRevisions[contextID]?.workingRevision ?? workspace.revisions.workingRevision
+                let resolved = max(
+                    contextExecutionRevisionFloor[context.identity, default: 0] &+ 1,
+                    contextWorking
+                )
+                contextExecutionRevisionFloor[context.identity] = resolved
+                contextExecutionRevisions[contextID] = resolved
+            }
             let record = WorkspaceRecord(
                 document: workspace.document,
                 savedDigest: workspace.savedDigest,
                 revisions: workspace.revisions,
                 executionRevision: executionRevision,
+                workspacePlacementRevision: placementRevision,
                 contextRevisions: workspace.contextRevisions,
+                contextExecutionRevisions: contextExecutionRevisions,
                 contextTombstones: workspace.contextTombstones,
                 operations: workspace.operations,
                 operationIndex: BoundedDomainOperationIndex(
@@ -724,6 +747,19 @@ actor DomainWorkspaceContextAuthority {
             workspaceExecutionRevisionFloor[id, default: 0],
             previous.executionRevision
         ) &+ 1
+        workspacePlacementRevisionFloor[id] = max(
+            workspacePlacementRevisionFloor[id, default: 0],
+            previous.workspacePlacementRevision
+        ) &+ 1
+        for context in previous.document.metadata.contexts {
+            let previousContextRev = previous.contextExecutionRevisions[context.identity.contextID]
+                ?? previous.contextRevisions[context.identity.contextID]?.workingRevision
+                ?? previous.revisions.workingRevision
+            contextExecutionRevisionFloor[context.identity] = max(
+                contextExecutionRevisionFloor[context.identity, default: 0],
+                previousContextRev
+            ) &+ 1
+        }
         removeReadName(Self.readNameKey(previous.document.metadata.name), workspaceID: id)
         workspaceLocationGenerations.removeValue(forKey: id)
         unreadableLocationIDs.remove(id)
@@ -770,19 +806,199 @@ actor DomainWorkspaceContextAuthority {
         return advanced
     }
 
+    /// Monotonic workspace-placement revision per workspace ID. Preserved on contiguous
+    /// transitions whose workspace placement (`fileURL`, roots, storage, system/ephemeral,
+    /// consolidation) and health are unchanged, regardless of compose tab edits. Any placement
+    /// change, health change, gap, or delete/recreate advances the revision permanently.
+    private func resolvedWorkspacePlacementRevision(
+        workspaceID: UUID,
+        previousDocument: DomainWorkspaceDocument?,
+        previousHealth: DomainAuthorityHealth?,
+        previousWorkingRevision: UInt64?,
+        previousPlacementRevision: UInt64?,
+        nextDocument: DomainWorkspaceDocument,
+        nextHealth: DomainAuthorityHealth,
+        nextWorkingRevision: UInt64,
+        preservesCanonicalLineage: Bool
+    ) -> UInt64 {
+        let floor = workspacePlacementRevisionFloor[workspaceID, default: 0]
+        if let previousDocument,
+           let previousHealth,
+           let previousWorkingRevision,
+           let previousPlacementRevision,
+           previousHealth == nextHealth,
+           nextWorkingRevision >= previousWorkingRevision,
+           nextWorkingRevision - previousWorkingRevision <= 1,
+           nextDocument.hasSamePlacement(as: previousDocument)
+        {
+            if preservesCanonicalLineage { return previousPlacementRevision }
+            let kept = max(previousPlacementRevision, floor)
+            workspacePlacementRevisionFloor[workspaceID] = kept
+            return kept
+        }
+        let advanced = max(
+            max(previousPlacementRevision ?? 0, floor) &+ 1,
+            nextWorkingRevision
+        )
+        workspacePlacementRevisionFloor[workspaceID] = advanced
+        return advanced
+    }
+
+    /// Monotonic per-context execution-lineage revisions. Untouched tabs and tabs with only
+    /// presentation-only changes preserve their revision across contiguous same-health workspace
+    /// transitions. Any execution-relevant edit to a tab, tab removal/recreation, health change,
+    /// or revision gap advances that tab's revision permanently (preventing ABA).
+    private func resolvedContextExecutionRevisions(
+        workspaceID: UUID,
+        previousDocument: DomainWorkspaceDocument?,
+        previousHealth: DomainAuthorityHealth?,
+        previousWorkingRevision: UInt64?,
+        previousContextExecutionRevisions: [UUID: UInt64],
+        nextDocument: DomainWorkspaceDocument,
+        nextHealth: DomainAuthorityHealth,
+        nextWorkingRevision: UInt64,
+        nextContextRevisions: [UUID: DomainRevisionState],
+        preservesCanonicalLineage: Bool
+    ) -> [UUID: UInt64] {
+        let contiguousSameHealth: Bool = if let previousDocument,
+                                            let previousHealth,
+                                            let previousWorkingRevision
+        {
+            previousDocument.fileURL == nextDocument.fileURL
+                && previousHealth == nextHealth
+                && nextWorkingRevision >= previousWorkingRevision
+                && nextWorkingRevision - previousWorkingRevision <= 1
+        } else {
+            false
+        }
+
+        // Fast path: identical document or workspace-wide presentation-only transition.
+        // Preserves every existing context revision without extracting per-tab digests.
+        if contiguousSameHealth, let previousDocument,
+           (
+               previousDocument.contentDigest == nextDocument.contentDigest
+                   && previousDocument.documentBytes == nextDocument.documentBytes
+           )
+           || previousDocument.hasSameExecutionContent(as: nextDocument)
+        {
+            var result: [UUID: UInt64] = [:]
+            result.reserveCapacity(nextDocument.metadata.contexts.count)
+            for context in nextDocument.metadata.contexts {
+                let contextID = context.identity.contextID
+                let floor = contextExecutionRevisionFloor[context.identity, default: 0]
+                let nextRev = nextContextRevisions[contextID]?.workingRevision ?? nextWorkingRevision
+                if let existing = previousContextExecutionRevisions[contextID] {
+                    if preservesCanonicalLineage {
+                        result[contextID] = existing
+                    } else {
+                        let kept = max(existing, floor)
+                        contextExecutionRevisionFloor[context.identity] = kept
+                        result[contextID] = kept
+                    }
+                } else {
+                    let advanced = max(floor &+ 1, nextRev)
+                    contextExecutionRevisionFloor[context.identity] = advanced
+                    result[contextID] = advanced
+                }
+            }
+            return result
+        }
+
+        let nextContextIDs = Set(nextDocument.metadata.contexts.map(\.identity.contextID))
+        if let previousDocument {
+            for previousContext in previousDocument.metadata.contexts {
+                let contextID = previousContext.identity.contextID
+                guard !nextContextIDs.contains(contextID) else { continue }
+                let floor = contextExecutionRevisionFloor[previousContext.identity, default: 0]
+                let previousRev = previousContextExecutionRevisions[contextID] ?? 0
+                contextExecutionRevisionFloor[previousContext.identity] = max(floor, previousRev) &+ 1
+            }
+        }
+
+        var result: [UUID: UInt64] = [:]
+        result.reserveCapacity(nextDocument.metadata.contexts.count)
+        if contiguousSameHealth, let previousDocument {
+            let oldDigests = previousDocument.contextDigests()
+            let newDigests = nextDocument.contextDigests()
+            for context in nextDocument.metadata.contexts {
+                let contextID = context.identity.contextID
+                let floor = contextExecutionRevisionFloor[context.identity, default: 0]
+                let nextRev = nextContextRevisions[contextID]?.workingRevision ?? nextWorkingRevision
+                if let existing = previousContextExecutionRevisions[contextID],
+                   let oldDigest = oldDigests[contextID],
+                   let newDigest = newDigests[contextID],
+                   oldDigest == newDigest
+                   || previousDocument.hasSameContextExecutionContent(as: nextDocument, contextID: contextID)
+                {
+                    if preservesCanonicalLineage {
+                        result[contextID] = existing
+                    } else {
+                        let kept = max(existing, floor)
+                        contextExecutionRevisionFloor[context.identity] = kept
+                        result[contextID] = kept
+                    }
+                } else {
+                    let advanced = max(
+                        max(previousContextExecutionRevisions[contextID] ?? 0, floor) &+ 1,
+                        nextRev
+                    )
+                    contextExecutionRevisionFloor[context.identity] = advanced
+                    result[contextID] = advanced
+                }
+            }
+            return result
+        }
+
+        for context in nextDocument.metadata.contexts {
+            let contextID = context.identity.contextID
+            let floor = contextExecutionRevisionFloor[context.identity, default: 0]
+            let nextRev = nextContextRevisions[contextID]?.workingRevision ?? nextWorkingRevision
+            let advanced = max(
+                max(previousContextExecutionRevisions[contextID] ?? 0, floor) &+ 1,
+                nextRev
+            )
+            contextExecutionRevisionFloor[context.identity] = advanced
+            result[contextID] = advanced
+        }
+        return result
+    }
+
     func workspaceSnapshot(_ workspaceID: UUID) -> DomainWorkspaceSnapshot? {
         if let registration = readRegistrations[workspaceID] { return registration }
         guard let canonical = canonicalWorkspaceSnapshot(workspaceID) else { return nil }
         // Returning to a canonical fallback must not revalidate a routing receipt that
         // predates a discarded, execution-relevant read registration.
-        let executionRevision = workspaceExecutionRevisionFloor[workspaceID, default: 0]
-        guard executionRevision > canonical.executionRevision else { return canonical }
+        let executionRevision = max(
+            canonical.executionRevision,
+            workspaceExecutionRevisionFloor[workspaceID, default: 0]
+        )
+        let placementRevision = max(
+            canonical.workspacePlacementRevision,
+            workspacePlacementRevisionFloor[workspaceID, default: 0]
+        )
+        var contextsChanged = false
+        let contexts = canonical.contexts.map { context -> DomainContextSnapshot in
+            let floor = contextExecutionRevisionFloor[context.metadata.identity, default: 0]
+            guard floor > context.executionRevision else { return context }
+            contextsChanged = true
+            return DomainContextSnapshot(
+                metadata: context.metadata,
+                revisions: context.revisions,
+                executionRevision: floor,
+                health: context.health
+            )
+        }
+        guard executionRevision > canonical.executionRevision
+            || placementRevision > canonical.workspacePlacementRevision
+            || contextsChanged
+        else { return canonical }
         return DomainWorkspaceSnapshot(
             document: canonical.document,
             revisions: canonical.revisions,
             executionRevision: executionRevision,
+            workspacePlacementRevision: placementRevision,
             health: canonical.health,
-            contexts: canonical.contexts
+            contexts: contexts
         )
     }
 
@@ -790,7 +1006,9 @@ actor DomainWorkspaceContextAuthority {
     /// overlay is routing-only and must never leak into recovery health or revision baselines.
     func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) -> [UUID: DomainWorkspaceSnapshot] {
         var snapshots: [UUID: DomainWorkspaceSnapshot] = [:]
-        for id in workspaceIDs { snapshots[id] = canonicalWorkspaceSnapshot(id) }
+        for id in workspaceIDs {
+            snapshots[id] = canonicalWorkspaceSnapshot(id)
+        }
         return snapshots
     }
 
@@ -879,6 +1097,29 @@ actor DomainWorkspaceContextAuthority {
             nextDocument: replacement.document,
             nextHealth: replacement.health,
             nextWorkingRevision: replacement.revisions.workingRevision,
+            preservesCanonicalLineage: true
+        )
+        replacement.workspacePlacementRevision = resolvedWorkspacePlacementRevision(
+            workspaceID: workspaceID,
+            previousDocument: current?.document,
+            previousHealth: current?.health,
+            previousWorkingRevision: current?.revisions.workingRevision,
+            previousPlacementRevision: current?.workspacePlacementRevision,
+            nextDocument: replacement.document,
+            nextHealth: replacement.health,
+            nextWorkingRevision: replacement.revisions.workingRevision,
+            preservesCanonicalLineage: true
+        )
+        replacement.contextExecutionRevisions = resolvedContextExecutionRevisions(
+            workspaceID: workspaceID,
+            previousDocument: current?.document,
+            previousHealth: current?.health,
+            previousWorkingRevision: current?.revisions.workingRevision,
+            previousContextExecutionRevisions: current?.contextExecutionRevisions ?? [:],
+            nextDocument: replacement.document,
+            nextHealth: replacement.health,
+            nextWorkingRevision: replacement.revisions.workingRevision,
+            nextContextRevisions: replacement.contextRevisions,
             preservesCanonicalLineage: true
         )
         // A new saved baseline ends the old dirty lineage. Keep its origin only for a
@@ -1014,15 +1255,46 @@ actor DomainWorkspaceContextAuthority {
             nextWorkingRevision: nextWorking,
             preservesCanonicalLineage: false
         )
+        let placementRevision = resolvedWorkspacePlacementRevision(
+            workspaceID: document.workspaceID,
+            previousDocument: previous?.document,
+            previousHealth: previous?.health,
+            previousWorkingRevision: previous?.revisions.workingRevision,
+            previousPlacementRevision: previous?.workspacePlacementRevision,
+            nextDocument: document,
+            nextHealth: .writable,
+            nextWorkingRevision: nextWorking,
+            preservesCanonicalLineage: false
+        )
+        let previousContextExecutionRevisions = previous.map {
+            Dictionary(uniqueKeysWithValues: $0.contexts.map {
+                ($0.metadata.identity.contextID, $0.executionRevision)
+            })
+        } ?? [:]
+        let contextExecutionRevisions = resolvedContextExecutionRevisions(
+            workspaceID: document.workspaceID,
+            previousDocument: previous?.document,
+            previousHealth: previous?.health,
+            previousWorkingRevision: previous?.revisions.workingRevision,
+            previousContextExecutionRevisions: previousContextExecutionRevisions,
+            nextDocument: document,
+            nextHealth: .writable,
+            nextWorkingRevision: nextWorking,
+            nextContextRevisions: contextRevisions,
+            preservesCanonicalLineage: false
+        )
         let registration = DomainWorkspaceSnapshot(
             document: document,
             revisions: revisions,
             executionRevision: executionRevision,
+            workspacePlacementRevision: placementRevision,
             health: .writable,
             contexts: document.metadata.contexts.map { metadata in
-                DomainContextSnapshot(
+                let contextRev = contextRevisions[metadata.identity.contextID] ?? revisions
+                return DomainContextSnapshot(
                     metadata: metadata,
-                    revisions: contextRevisions[metadata.identity.contextID] ?? revisions,
+                    revisions: contextRev,
+                    executionRevision: contextExecutionRevisions[metadata.identity.contextID] ?? contextRev.workingRevision,
                     health: .writable
                 )
             }
@@ -3594,16 +3866,23 @@ actor DomainWorkspaceContextAuthority {
     }
 
     private func makeSnapshot(_ record: WorkspaceRecord) -> DomainWorkspaceSnapshot {
-        let executionRevision = records[record.document.workspaceID]?.executionRevision ?? record.executionRevision
+        let liveRecord = records[record.document.workspaceID]
+        let executionRevision = liveRecord?.executionRevision ?? record.executionRevision
+        let placementRevision = liveRecord?.workspacePlacementRevision ?? record.workspacePlacementRevision
+        let contextExecutionRevisions = liveRecord?.contextExecutionRevisions ?? record.contextExecutionRevisions
         return DomainWorkspaceSnapshot(
             document: record.document,
             revisions: record.revisions,
             executionRevision: executionRevision,
+            workspacePlacementRevision: placementRevision,
             health: record.health,
             contexts: record.document.metadata.contexts.map { metadata in
-                DomainContextSnapshot(
+                let contextID = metadata.identity.contextID
+                let contextRev = record.contextRevisions[contextID] ?? record.revisions
+                return DomainContextSnapshot(
                     metadata: metadata,
-                    revisions: record.contextRevisions[metadata.identity.contextID] ?? record.revisions,
+                    revisions: contextRev,
+                    executionRevision: contextExecutionRevisions[contextID] ?? contextRev.workingRevision,
                     health: record.health
                 )
             }
@@ -3955,7 +4234,7 @@ actor DomainWorkspaceContextAuthority {
         let code: DomainCommandErrorCode = switch error {
         case DomainPersistenceError.lockTimedOut: .lockTimedOut
         case DomainPersistenceError.cancelled: .cancelled
-        case DomainPersistenceError.recoveryBackupRequired(_, _): .recoveryBackupRequired
+        case DomainPersistenceError.recoveryBackupRequired: .recoveryBackupRequired
         default: .persistenceFailure
         }
         var location: DomainDurableReplacement.Location?

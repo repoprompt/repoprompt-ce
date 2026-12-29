@@ -2100,6 +2100,152 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             modelString: "grok-4.7"
         ), "grok-4.7")
     }
+
+    @MainActor
+    func testACPPreWriteStartupRefusalRecoversDraftClearsEmptySessionIDAndPreservesAttachments() async throws {
+        // Case 1: User hasn't typed a new draft -> rolls back optimistic row, clears newly-minted
+        // empty Antigravity providerSessionID, preserves attachment files, and restores draft + attachments.
+        // Case 2: User already typed a new draft before refusal -> preserves user's new draft and
+        // posts an explicit notDispatched recovery diagnostic instead of silently dropping the turn.
+        for userTypedNewDraft in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPPreWriteRecovery-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path)
+            let request = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: directory.path,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil
+            )
+            let controller = try ACPAgentSessionController(
+                provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true
+            )
+            addTeardownBlock { await controller.shutdown() }
+            let harness = AgentSessionLinkRunnerHarness(
+                headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                workspacePath: directory.path
+            )
+            let session = try harness.makeBoundSession(agent: .antigravity)
+            let origin = try harness.startCommand(for: session)
+            let scope = origin.writer.scope
+
+            let imageURL = directory.appendingPathComponent("screenshot.png")
+            try Data([0x89, 0x50, 0x4E, 0x47]).write(to: imageURL)
+            let attachment = AgentFileAttachment(source: .localFile(path: imageURL.path))
+            session.pendingFileAttachments = [attachment]
+
+            let target = try XCTUnwrap(scope.submissions.programmaticTarget(origin))
+            guard case let .claimed(claim) = scope.submissions.claim(
+                AgentComposerSubmitAttempt(
+                    id: UUID(), target: target, inputRevision: 0, noticeRevision: 0,
+                    rawDraftSnapshot: "Initial Antigravity prompt"
+                ),
+                command: origin,
+                publishesPresentation: false
+            ) else {
+                return XCTFail("Expected submission claim")
+            }
+            defer { scope.submissions.release(claim) }
+
+            let stopFence = AgentRunStartStopFence(session: session)
+            var capturedReceipt: AgentSessionMessageDelivery.Receipt?
+            var rejectedNotice: String?
+            let row = AgentChatItem.user("Initial Antigravity prompt", attachments: [attachment], sequenceIndex: 0)
+            let admission = scope.submissions.acceptCanonicalInputCore(
+                row: row,
+                claim: claim,
+                stopFence: stopFence,
+                registersLocalComposerOrigin: true,
+                consumesPreparedAttachments: true,
+                restorationDraftText: "Initial Antigravity prompt",
+                workflowMutationGeneration: nil,
+                hostIsCurrent: { true },
+                makePayload: { published, _ in published.publication.item.id },
+                rejectedPresentation: { rejectedNotice = $0 },
+                enqueue: { _, _, _, _, receipt in
+                    capturedReceipt = receipt
+                    return nil
+                }
+            )
+            XCTAssertEqual(admission, AgentSessionMessageDelivery.Admission.queued)
+            XCTAssertEqual(session.items.count, 1)
+            XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+
+            var resourcesCurrent = true
+            let launch = try AgentProviderLaunchInput(
+                origin: origin, workspace: harness.workspace, bindings: [],
+                resourcesAreCurrent: { resourcesCurrent },
+                validateResources: { resourcesCurrent }
+            )
+            let startOutcome = AgentRunStartOutcomeRecorder()
+            let deliveryReceipt = try XCTUnwrap(capturedReceipt)
+            deliveryReceipt.armPreWriteDelivery(stopFence: stopFence)
+            startOutcome.preWriteDelivery = deliveryReceipt
+
+            let runner = ACPIntegratedAgentModeRunner(
+                hooks: harness.hooks, terminalCommitBarrier: AgentRunTerminalCommitBarrier(), toolTrackingHooks: .noOp
+            )
+            runner.testAtStartupBoundary = { boundary in
+                // Trigger resource invalidation AFTER bootstrap() installed a fresh providerSessionID,
+                // right before prompt dispatch.
+                if boundary == .routingReleased {
+                    if userTypedNewDraft {
+                        session.draftText = "User already typing something new"
+                    }
+                    resourcesCurrent = false
+                }
+            }
+
+            let prepared = await runner.prepareRun(
+                tabID: session.tabID, session: session, origin: origin, providerLaunchInput: launch,
+                workspace: harness.workspace, initialUserMessage: "Initial Antigravity prompt",
+                initialMessageForRun: "Initial Antigravity prompt", attachments: [attachment],
+                runRequest: request, startOutcome: startOutcome,
+                makeLease: { harness.makeLease(runID: $0, tabID: session.tabID) },
+                stopFence: stopFence, initialUserItemID: row.id
+            )
+            let resources = AgentRunProviderComposition(
+                headless: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                acp: { _, _ in provider }, controller: { _, _ in controller }
+            )
+            await resources.fulfill(prepared)
+            XCTAssertTrue(startOutcome.hasTransferredPreWriteDelivery)
+            await session.agentTask?.value
+
+            XCTAssertTrue(provider.promptedMessages.isEmpty, "userTypedNewDraft=\(userTypedNewDraft)")
+            XCTAssertNil(
+                session.providerSessionID,
+                "Empty fresh Antigravity session ID must be cleared on pre-write refusal (userTypedNewDraft=\(userTypedNewDraft))"
+            )
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: imageURL.path),
+                "Attachment file must be preserved on pre-write refusal (userTypedNewDraft=\(userTypedNewDraft))"
+            )
+            if userTypedNewDraft {
+                XCTAssertEqual(session.items.first?.id, row.id)
+                XCTAssertEqual(
+                    session.items.last?.recoveryDiagnostic?.outcome,
+                    AgentSessionMessageDelivery.DiagnosticKind.notDispatched.rawValue
+                )
+                XCTAssertTrue(session.draftText.contains("User already typing something new"))
+                XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
+            } else {
+                XCTAssertTrue(session.items.isEmpty, "Optimistic unsent user row must be rolled back")
+                XCTAssertTrue(session.transcript.turns.isEmpty, "Orphaned cancelled turn must be removed")
+                XCTAssertEqual(session.runState, .idle)
+                XCTAssertFalse(session.hasSentFirstMessage)
+                XCTAssertEqual(session.draftText, "Initial Antigravity prompt")
+                XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
+                XCTAssertEqual(
+                    rejectedNotice,
+                    AgentSessionMessageDelivery.Receipt.workspaceContextChangedMessage(
+                        providerDisplayName: AgentProviderKind.antigravity.displayName
+                    )
+                )
+            }
+            await controller.shutdown()
+        }
+    }
 }
 
 final class AgentToolResultPayloadRetentionTests: XCTestCase {

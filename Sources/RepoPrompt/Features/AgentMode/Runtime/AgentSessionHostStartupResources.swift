@@ -113,7 +113,7 @@ final class AgentSessionHostStartupResources {
         let resourcesAreCurrent: Bool = if let hostActivation {
             await hostActivation.validateExecutionInput(lease: lease, command: origin)
         } else {
-            await lease.isCurrent()
+            await lease.isCurrent(forContext: context.contextID)
         }
         return resourcesAreCurrent && isCurrent
     }

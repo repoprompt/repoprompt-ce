@@ -107,7 +107,7 @@ extension AgentSessionRuntimeHost {
         /// The originating unbound editor can survive another tab's canonical publication.
         /// Only its exact ID is patched into the new document, after verifying placement.
         func canRebase(on latest: DomainWorkspaceSnapshot) -> Bool {
-            guard draftCarrier != nil else { return latest.isInSameExecutionLineage(as: snapshot) }
+            guard draftCarrier != nil else { return latest.isInSameContextExecutionLineage(as: snapshot, contextID: session.tabID) }
             return latest.health.acceptsMutations && latest.hasSamePlacement(as: snapshot)
         }
 

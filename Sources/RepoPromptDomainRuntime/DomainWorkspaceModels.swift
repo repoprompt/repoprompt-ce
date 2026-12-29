@@ -98,7 +98,7 @@ package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Senda
 }
 
 #if DEBUG
-    package struct DomainContextCacheStatsForTesting: Equatable, Sendable {
+    package struct DomainContextCacheStatsForTesting: Equatable {
         package let payloadEntries: Int
         package let payloadBytes: Int
         package let payloadHits: Int
@@ -111,7 +111,7 @@ package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Senda
         package let digestTableExtractions: Int
     }
 
-    package struct DomainContextCacheLimitsForTesting: Equatable, Sendable {
+    package struct DomainContextCacheLimitsForTesting: Equatable {
         package let maxPayloadEntries: Int
         package let maxPayloadBytes: Int
         package let maxDigestTableEntries: Int
@@ -511,8 +511,8 @@ private final class LazyExecutionDigestBox: @unchecked Sendable {
     }
 }
 
-package struct DomainContextMetadata: Codable, Equatable, Sendable {
-    private enum ContextPayload: Sendable {
+package struct DomainContextMetadata: Codable, Equatable {
+    private enum ContextPayload {
         case materialized(bytes: Data, digest: String)
         case deferred(index: LazyWorkspaceContextsIndex, contextID: UUID)
 
@@ -645,7 +645,7 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
     }
 }
 
-package struct DomainWorkspaceMetadata: Codable, Equatable, Sendable {
+package struct DomainWorkspaceMetadata: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case workspaceID
         case schemaVersion
@@ -784,7 +784,7 @@ package struct DomainWorkspaceMetadata: Codable, Equatable, Sendable {
     }
 }
 
-package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
+package struct DomainWorkspaceDocument: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case workspaceID
         case fileURL
@@ -805,6 +805,15 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
         executionDigestBox.resolve()
     }
 
+    package func hasSamePlacement(as baseline: DomainWorkspaceDocument) -> Bool {
+        let before = baseline.metadata
+        let after = metadata
+        return fileURL == baseline.fileURL
+            && after.workspaceID == before.workspaceID && after.repoPaths == before.repoPaths
+            && after.customStoragePath == before.customStoragePath && after.isSystemWorkspace == before.isSystemWorkspace
+            && after.isEphemeral == before.isEphemeral && after.consolidatedIntoWorkspaceID == before.consolidatedIntoWorkspaceID
+    }
+
     package func hasSameExecutionContent(as other: DomainWorkspaceDocument) -> Bool {
         // A first send either adds a tab or binds an existing one. Both fields
         // survive execution normalization, so either difference proves a change
@@ -814,6 +823,20 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
             $0.identity == $1.identity && $0.activeAgentSessionID == $1.activeAgentSessionID
         }) else { return false }
         return executionDigestBox.isEqual(to: other.executionDigestBox)
+    }
+
+    package func contextExecutionDigest(for contextID: UUID) -> String? {
+        DomainWorkspaceDocumentDecoder.contextExecutionDigest(from: documentBytes, contextID: contextID)
+    }
+
+    package func hasSameContextExecutionContent(as other: DomainWorkspaceDocument, contextID: UUID) -> Bool {
+        if contentDigest == other.contentDigest, documentBytes == other.documentBytes {
+            return true
+        }
+        guard let lhsDigest = contextExecutionDigest(for: contextID),
+              let rhsDigest = other.contextExecutionDigest(for: contextID)
+        else { return false }
+        return lhsDigest == rhsDigest
     }
 
     /// Returns canonical SHA-256 digests for all compose contexts without materializing
@@ -964,7 +987,7 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
                     object["activeComposeTabID"] = id
                 }
                 index = tabs.endIndex
-                tabs.append(try JSONSerialization.jsonObject(with: insertingDraft))
+                try tabs.append(JSONSerialization.jsonObject(with: insertingDraft))
             } else {
                 guard let existing = metadata.contexts.firstIndex(where: { $0.identity.contextID == contextID }) else {
                     throw DomainWorkspaceDocumentError.invalidContext(contextID)
@@ -1070,37 +1093,115 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
 package struct DomainContextSnapshot: Codable, Equatable {
     package let metadata: DomainContextMetadata
     package let revisions: DomainRevisionState
+    package let executionRevision: UInt64
     package let health: DomainAuthorityHealth
+
+    package init(
+        metadata: DomainContextMetadata,
+        revisions: DomainRevisionState,
+        executionRevision: UInt64? = nil,
+        health: DomainAuthorityHealth
+    ) {
+        self.metadata = metadata
+        self.revisions = revisions
+        self.executionRevision = executionRevision ?? revisions.workingRevision
+        self.health = health
+    }
+
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        metadata = try container.decode(DomainContextMetadata.self, forKey: .metadata)
+        revisions = try container.decode(DomainRevisionState.self, forKey: .revisions)
+        executionRevision = try container.decodeIfPresent(UInt64.self, forKey: .executionRevision)
+            ?? revisions.workingRevision
+        health = try container.decode(DomainAuthorityHealth.self, forKey: .health)
+    }
 }
 
 package struct DomainWorkspaceSnapshot: Codable, Equatable {
     package let document: DomainWorkspaceDocument
     package let revisions: DomainRevisionState
     package let executionRevision: UInt64
+    package let workspacePlacementRevision: UInt64
     package let health: DomainAuthorityHealth
     package let contexts: [DomainContextSnapshot]
 
     /// Identity and storage facts borrowed by a workspace operation. Revisions, compose
     /// contents and display choices can advance independently of the placement.
     package func hasSamePlacement(as baseline: DomainWorkspaceSnapshot) -> Bool {
-        let before = baseline.document.metadata
-        let after = document.metadata
-        return document.fileURL == baseline.document.fileURL
-            && after.workspaceID == before.workspaceID && after.repoPaths == before.repoPaths
-            && after.customStoragePath == before.customStoragePath && after.isSystemWorkspace == before.isSystemWorkspace
-            && after.isEphemeral == before.isEphemeral && after.consolidatedIntoWorkspaceID == before.consolidatedIntoWorkspaceID
+        document.hasSamePlacement(as: baseline.document)
+    }
+
+    /// Returns true when `self` belongs to the same unbroken workspace placement lineage as
+    /// `baseline`: same workspace identity/file/roots/storage/health, monotonic working revision,
+    /// and identical store-maintained `workspacePlacementRevision`. Unrelated tab additions,
+    /// removals, bindings, and compose edits preserve placement lineage; any workspace placement
+    /// or health change—even one later reverted—advances `workspacePlacementRevision` permanently.
+    package func isInSameWorkspacePlacementLineage(as baseline: DomainWorkspaceSnapshot) -> Bool {
+        health != .removed && baseline.health != .removed && health == baseline.health
+            && hasSamePlacement(as: baseline)
+            && revisions.workingRevision >= baseline.revisions.workingRevision
+            && workspacePlacementRevision == baseline.workspacePlacementRevision
+    }
+
+    /// Returns true when `self` belongs to the same unbroken execution lineage as `baseline` for
+    /// `contextID`: unbroken workspace placement lineage, the exact context remains uniquely
+    /// present and non-removed with matching health, monotonic per-context working revision,
+    /// identical store-maintained per-context `executionRevision`, matching `activeAgentSessionID`,
+    /// and matching execution-relevant context content. Unrelated tabs may be added, removed,
+    /// bound, or edited without invalidating this context's lineage.
+    package func isInSameContextExecutionLineage(
+        as baseline: DomainWorkspaceSnapshot,
+        contextID: UUID
+    ) -> Bool {
+        guard isInSameWorkspacePlacementLineage(as: baseline) else { return false }
+        let lhsMatches = contexts.filter { $0.metadata.identity.contextID == contextID }
+        let rhsMatches = baseline.contexts.filter { $0.metadata.identity.contextID == contextID }
+        guard lhsMatches.count == 1, rhsMatches.count == 1,
+              let lhs = lhsMatches.first, let rhs = rhsMatches.first,
+              lhs.health != .removed, rhs.health != .removed, lhs.health == rhs.health,
+              lhs.metadata.identity == rhs.metadata.identity,
+              lhs.metadata.activeAgentSessionID == rhs.metadata.activeAgentSessionID,
+              lhs.revisions.workingRevision >= rhs.revisions.workingRevision,
+              lhs.executionRevision == rhs.executionRevision
+        else { return false }
+        if document.contentDigest == baseline.document.contentDigest,
+           document.documentBytes == baseline.document.documentBytes
+        {
+            return true
+        }
+        if document.hasSameExecutionContent(as: baseline.document) {
+            return true
+        }
+        if lhs.metadata.contentDigest == rhs.metadata.contentDigest {
+            return true
+        }
+        return document.hasSameContextExecutionContent(as: baseline.document, contextID: contextID)
+    }
+
+    package func isInSameTabOrPlacementLineage(
+        as baseline: DomainWorkspaceSnapshot,
+        contextID: UUID
+    ) -> Bool {
+        if baseline.contexts.contains(where: { $0.metadata.identity.contextID == contextID && $0.health != .removed }) {
+            return isInSameContextExecutionLineage(as: baseline, contextID: contextID)
+        }
+        return isInSameWorkspacePlacementLineage(as: baseline)
     }
 
     package init(
         document: DomainWorkspaceDocument,
         revisions: DomainRevisionState,
         executionRevision: UInt64? = nil,
+        workspacePlacementRevision: UInt64? = nil,
         health: DomainAuthorityHealth,
         contexts: [DomainContextSnapshot]
     ) {
         self.document = document
         self.revisions = revisions
-        self.executionRevision = executionRevision ?? revisions.workingRevision
+        let resolvedExecutionRevision = executionRevision ?? revisions.workingRevision
+        self.executionRevision = resolvedExecutionRevision
+        self.workspacePlacementRevision = workspacePlacementRevision ?? resolvedExecutionRevision
         self.health = health
         self.contexts = contexts
     }
@@ -1109,8 +1210,11 @@ package struct DomainWorkspaceSnapshot: Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         document = try container.decode(DomainWorkspaceDocument.self, forKey: .document)
         revisions = try container.decode(DomainRevisionState.self, forKey: .revisions)
-        executionRevision = try container.decodeIfPresent(UInt64.self, forKey: .executionRevision)
+        let decodedExecutionRevision = try container.decodeIfPresent(UInt64.self, forKey: .executionRevision)
             ?? revisions.workingRevision
+        executionRevision = decodedExecutionRevision
+        workspacePlacementRevision = try container.decodeIfPresent(UInt64.self, forKey: .workspacePlacementRevision)
+            ?? decodedExecutionRevision
         health = try container.decode(DomainAuthorityHealth.self, forKey: .health)
         contexts = try container.decode([DomainContextSnapshot].self, forKey: .contexts)
     }
@@ -1215,7 +1319,7 @@ package struct DomainWorkspaceEvent: Codable, Equatable {
 }
 
 /// Lightweight workspace catalog record decoupled from tab/prompt/selection documents.
-package struct DomainWorkspaceCatalogEntry: Codable, Equatable, Sendable, Identifiable {
+package struct DomainWorkspaceCatalogEntry: Codable, Equatable, Identifiable {
     package let workspaceID: UUID
     package let name: String
     package let repoPaths: [String]
@@ -1233,7 +1337,9 @@ package struct DomainWorkspaceCatalogEntry: Codable, Equatable, Sendable, Identi
     package let revisions: DomainRevisionState
     package let health: DomainAuthorityHealth
 
-    package var id: UUID { workspaceID }
+    package var id: UUID {
+        workspaceID
+    }
 
     package var lifecycleKind: WorkspaceLifecycleKind {
         WorkspaceLifecycleKind.classify(
@@ -1310,7 +1416,7 @@ package struct DomainWorkspaceCatalogEntry: Codable, Equatable, Sendable, Identi
     }
 }
 
-package struct DomainWorkspaceCatalogSummarySnapshot: Equatable, Sendable {
+package struct DomainWorkspaceCatalogSummarySnapshot: Equatable {
     package let runtimeIdentity: DomainRuntimeIdentity
     package let isBootstrapped: Bool
     package let publicationSequence: UInt64
@@ -1338,7 +1444,7 @@ package struct DomainWorkspaceCatalogSummarySnapshot: Equatable, Sendable {
     }
 }
 
-package struct DomainWorkspaceCatalogSummarySubscription: Sendable {
+package struct DomainWorkspaceCatalogSummarySubscription {
     package let snapshot: DomainWorkspaceCatalogSummarySnapshot
     package let events: AsyncStream<DomainWorkspaceEvent>
 }
@@ -1444,6 +1550,36 @@ private enum DomainWorkspaceDocumentDecoder {
             return fallbackDigest
         }
         return DomainContentDigest.sha256(normalizedBytes)
+    }
+
+    /// Hashes one compose tab's JSON without presentation-only keys (`isPinned`, sidebar
+    /// ordering, color, etc.) so per-context execution lineage survives presentation edits
+    /// on this tab as well as any edits to unrelated tabs.
+    static func contextExecutionDigest(from data: Data, contextID targetID: UUID) -> String? {
+        autoreleasepool {
+            guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let rawTabs = object["composeTabs"] as? [Any]
+            else { return nil }
+            var matchedContext: [String: Any]?
+            for raw in rawTabs {
+                guard let context = raw as? [String: Any],
+                      let idString = context["id"] as? String,
+                      let contextID = UUID(uuidString: idString)
+                else { return nil }
+                if contextID == targetID {
+                    guard matchedContext == nil else { return nil }
+                    matchedContext = context
+                }
+            }
+            guard var tab = matchedContext else { return nil }
+            for key in composeTabPresentationOnlyKeys {
+                tab.removeValue(forKey: key)
+            }
+            guard let bytes = try? JSONSerialization.data(withJSONObject: tab, options: [.sortedKeys]) else {
+                return nil
+            }
+            return DomainContentDigest.sha256(bytes)
+        }
     }
 
     static func extractContextPayload(from data: Data, contextID targetID: UUID) throws -> (bytes: Data, digest: String) {

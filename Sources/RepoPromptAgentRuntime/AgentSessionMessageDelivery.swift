@@ -11,7 +11,7 @@ package final class AgentSessionMessageDelivery {
 
     package enum ProviderOutcome {
         case accepted
-        case notDispatched(String)
+        case notDispatched(String, unwrittenRunID: UUID? = nil)
         case deliveryUncertain(String)
     }
 
@@ -25,12 +25,79 @@ package final class AgentSessionMessageDelivery {
     @MainActor
     package final class Receipt {
         private var isSettled = false
-        private let restore: (String) -> Bool
+        private let restore: (String, UUID?) -> Bool
         private let record: (DiagnosticKind, String) -> Void
+        private var preWriteStopFence: AgentRunStartStopFence?
+        private var preWriteCleanup: (() -> Void)?
+        package private(set) var didAttemptProviderWrite = false
 
-        fileprivate init(restore: @escaping (String) -> Bool, record: @escaping (DiagnosticKind, String) -> Void) {
+        fileprivate init(restore: @escaping (String, UUID?) -> Bool, record: @escaping (DiagnosticKind, String) -> Void) {
             self.restore = restore
             self.record = record
+        }
+
+        package static func workspaceContextChangedMessage(providerDisplayName: String) -> String {
+            "\(providerDisplayName) did not send this message because the workspace context changed during startup."
+        }
+
+        package func armPreWriteDelivery(stopFence: AgentRunStartStopFence) {
+            preWriteStopFence = stopFence
+        }
+
+        package func setPreWriteCleanup(_ cleanup: (() -> Void)?) {
+            preWriteCleanup = cleanup
+        }
+
+        package func canRecoverPreWrite(for session: AgentTabSession) -> Bool {
+            guard !isSettled, !didAttemptProviderWrite, !Task.isCancelled,
+                  let stopFence = preWriteStopFence
+            else { return false }
+            return stopFence.permitsStart(of: session)
+        }
+
+        package func preparePreWriteRecovery(for session: AgentTabSession, eligible: Bool) -> Bool {
+            guard eligible, canRecoverPreWrite(for: session) else { return false }
+            preWriteCleanup?()
+            return true
+        }
+
+        package func confirmWriteAttempted() {
+            didAttemptProviderWrite = true
+            settle(.accepted)
+        }
+
+        @discardableResult
+        package func recoverNotDispatched(
+            for session: AgentTabSession,
+            message: String,
+            unwrittenRunID: UUID?
+        ) -> Bool {
+            guard canRecoverPreWrite(for: session) else {
+                settle(.accepted)
+                return false
+            }
+            return settle(.notDispatched(message, unwrittenRunID: unwrittenRunID))
+        }
+
+        package func finishAfterFinalize(
+            for session: AgentTabSession,
+            shouldRecover: Bool,
+            providerDisplayName: String,
+            unwrittenRunID: UUID
+        ) {
+            if shouldRecover {
+                recoverNotDispatched(
+                    for: session,
+                    message: Self.workspaceContextChangedMessage(providerDisplayName: providerDisplayName),
+                    unwrittenRunID: unwrittenRunID
+                )
+            } else {
+                settle(.accepted)
+            }
+        }
+
+        package func abandonPreWrite() {
+            settle(.accepted)
         }
 
         @discardableResult
@@ -40,8 +107,8 @@ package final class AgentSessionMessageDelivery {
             switch outcome {
             case .accepted:
                 return false
-            case let .notDispatched(message):
-                if restore(message) {
+            case let .notDispatched(message, unwrittenRunID):
+                if restore(message, unwrittenRunID) {
                     return true
                 }
                 record(.notDispatched, message)
@@ -62,9 +129,27 @@ package final class AgentSessionMessageDelivery {
         enqueue: (Input, Receipt) -> String?,
         didEnqueue: (Input) -> Void
     ) -> Admission {
+        submit(
+            publicationFailure: publicationFailure,
+            publish: publish,
+            restoreWithRunID: { input, message, _ in restore(input, message) },
+            record: record,
+            enqueue: enqueue,
+            didEnqueue: didEnqueue
+        )
+    }
+
+    package func submit<Input>(
+        publicationFailure: String,
+        publish: () -> Input?,
+        restoreWithRunID restore: @escaping (Input, String, UUID?) -> Bool,
+        record: @escaping (Input, DiagnosticKind, String) -> Void,
+        enqueue: (Input, Receipt) -> String?,
+        didEnqueue: (Input) -> Void
+    ) -> Admission {
         guard let input = publish() else { return .refused(publicationFailure) }
         let receipt = Receipt(
-            restore: { restore(input, $0) },
+            restore: { restore(input, $0, $1) },
             record: { record(input, $0, $1) }
         )
         if let rejection = enqueue(input, receipt) {
