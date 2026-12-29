@@ -247,6 +247,11 @@ run_swiftformat(){
     swiftformat_bin="$("$ROOT_DIR/Scripts/install_format_tools.sh" resolve-swiftformat)" || exit
 
     local args=(--config "$ROOT_DIR/.swiftformat")
+    if [[ "${SWIFTFORMAT_NO_CACHE:-0}" != "1" && "${GITHUB_ACTIONS:-}" != "true" ]]; then
+        local cache_path="$ROOT_DIR/.build/format-tools/swiftformat.cache"
+        mkdir -p "$(dirname "$cache_path")" 2>/dev/null || true
+        args+=(--cache "$cache_path")
+    fi
     if [[ "$mode" == "check" ]]; then
         args+=(--lint)
     fi

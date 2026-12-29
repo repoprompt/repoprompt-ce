@@ -221,7 +221,6 @@
     "RepoPromptFoundation": {
       "source_root": "Sources/RepoPromptFoundation",
       "allowed_dependencies": [
-        "RepoPromptCodeMapCore",
         "RepoPromptWorkspaceCore"
       ],
       "test_target": "RepoPromptFoundationTests",
@@ -261,7 +260,6 @@
       "source_root": "Sources/RepoPromptMCPCore",
       "allowed_dependencies": [
         "RepoPromptC",
-        "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
         "RepoPromptProcess",
         "RepoPromptShared",
@@ -902,7 +900,7 @@
       ]
     },
     "FoundationSyntaxParsing": {
-      "owner": "RepoPromptFoundation",
+      "owner": "RepoPromptCodeMapCore",
       "former_app_roots": [
         "Sources/RepoPrompt/Infrastructure/SyntaxParsing"
       ]

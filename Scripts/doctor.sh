@@ -94,18 +94,25 @@ else
 fi
 log "If codesign cannot access an identity, unlock the keychain first. For CI/signing reliability, configure the key partition list with apple-tool:,apple:,codesign:."
 log "Note: keychain partition-list setup helps codesign access signing keys; it does not bypass runtime Keychain item consent."
-phase "Compiling SwiftUI Liquid Glass probe"
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-cat > "$TMP/GlassProbe.swift" <<'SWIFT'
+phase "Compiling SwiftUI Liquid Glass & macro plugin probes"
+ARCH="$(uname -m)"
+SWIFT_VERSION_SIG="$(swift --version 2>/dev/null | head -n 1 || true)"
+DOCTOR_PROBE_KEY="$(printf '%s|%s|%s|%s' "$SWIFT_VERSION_SIG" "$SDK_PATH" "$SDK_VERSION" "$ARCH" | shasum -a 256 | awk '{print $1}')"
+DOCTOR_CACHE_DIR="${REPOPROMPT_DOCTOR_CACHE_DIR:-$HOME/Library/Caches/RepoPromptCE/doctor-probes}"
+DOCTOR_PROBE_STAMP="$DOCTOR_CACHE_DIR/$DOCTOR_PROBE_KEY.ok"
+if [[ "${REPOPROMPT_DOCTOR_NO_CACHE:-0}" != "1" && -f "$DOCTOR_PROBE_STAMP" ]]; then
+    log "OK: cached toolchain SwiftUI Liquid Glass and macro plugin probes match ($SWIFT_VERSION_SIG)."
+else
+    TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+    cat > "$TMP/GlassProbe.swift" <<'SWIFT'
 import SwiftUI
 @available(macOS 26.0, *)
 private struct GlassProbe: View { var body: some View { Text("OK").glassEffect() } }
 SWIFT
-ARCH="$(uname -m)"
-run xcrun swiftc -typecheck -parse-as-library -target "${ARCH}-apple-macos14.0" "$TMP/GlassProbe.swift"
-log "OK: toolchain can compile SwiftUI Liquid Glass symbols."
-phase "Compiling Swift macro plugin probe"
-cat > "$TMP/MacroProbe.swift" <<'SWIFT'
+    run xcrun swiftc -typecheck -parse-as-library -target "${ARCH}-apple-macos14.0" "$TMP/GlassProbe.swift"
+    log "OK: toolchain can compile SwiftUI Liquid Glass symbols."
+    phase "Compiling Swift macro plugin probe"
+    cat > "$TMP/MacroProbe.swift" <<'SWIFT'
 import SwiftUI
 
 // Mirrors real RepoPrompt CE usage: `@Entry` (SwiftUIMacros) in an
@@ -121,11 +128,15 @@ extension EnvironmentValues {
     Text("OK")
 }
 SWIFT
-if ! xcrun swiftc -typecheck -parse-as-library -target "${ARCH}-apple-macos14.0" "$TMP/MacroProbe.swift" 2>"$TMP/MacroProbe.err"; then
-    (( quiet )) || cat "$TMP/MacroProbe.err" >&2
-    fail "Swift macro plugins unavailable (SwiftUIMacros / PreviewsMacros). RepoPrompt CE uses the @Entry and #Preview macros, whose plugins ship only with full Xcode.app — Command Line Tools alone cannot build it. Install Xcode 26 and select it: sudo xcode-select -s /Applications/Xcode.app"
+    if ! xcrun swiftc -typecheck -parse-as-library -target "${ARCH}-apple-macos14.0" "$TMP/MacroProbe.swift" 2>"$TMP/MacroProbe.err"; then
+        (( quiet )) || cat "$TMP/MacroProbe.err" >&2
+        fail "Swift macro plugins unavailable (SwiftUIMacros / PreviewsMacros). RepoPrompt CE uses the @Entry and #Preview macros, whose plugins ship only with full Xcode.app — Command Line Tools alone cannot build it. Install Xcode 26 and select it: sudo xcode-select -s /Applications/Xcode.app"
+    fi
+    log "OK: toolchain provides Swift macro plugins (@Entry, #Preview)."
+    if mkdir -p "$DOCTOR_CACHE_DIR" 2>/dev/null; then
+        printf '%s\n' "$SWIFT_VERSION_SIG" > "$DOCTOR_PROBE_STAMP" 2>/dev/null || true
+    fi
 fi
-log "OK: toolchain provides Swift macro plugins (@Entry, #Preview)."
 if (( install_debug_cli )); then
     phase "Installing debug CLI"
     run "$ROOT_DIR/Scripts/install_debug_cli.sh" install --build

@@ -563,7 +563,7 @@ class LocalExecutionTests(unittest.TestCase):
             calls.append(tuple(command))
             self.assertEqual(cwd, SCRIPT_DIR.parent)
             if len(calls) == 1:
-                self.assertEqual(dict(environment), {"PATH": "/usr/bin"})
+                self.assertEqual(dict(environment), {"PATH": "/usr/bin", "REPOPROMPT_FAST_DEV_BUILD": "0"})
                 return 0
             sandbox = Path(environment["REPOPROMPT_TEST_SANDBOX_ROOT"])
             self.assertTrue((sandbox / runner.SANDBOX_MARKER_NAME).is_file())
@@ -573,7 +573,7 @@ class LocalExecutionTests(unittest.TestCase):
             self.assertEqual(environment["PATH"], "/usr/bin")
             return 17
 
-        with mock.patch.dict(runner.os.environ, {"PATH": "/usr/bin"}, clear=True):
+        with mock.patch.dict(runner.os.environ, {"PATH": "/usr/bin", "REPOPROMPT_FAST_DEV_BUILD": "0"}, clear=True):
             result = runner.run_local_tests(
                 swift_binary="swift", cwd=SCRIPT_DIR.parent,
                 test_filter="Suite/testMethod", test_product="RepoPromptPackageTests",
@@ -718,7 +718,11 @@ class DirectXCTestExecutionTests(unittest.TestCase):
             self.assertIn("rpce-local-tests-", kwargs["environment"]["HOME"])
             return ("/x/xctest", "-XCTest", "S", "/b.xctest")
 
-        with mock.patch.dict(runner.os.environ, {"PATH": "/usr/bin", "HOME": "/real"}, clear=True):
+        with mock.patch.dict(
+            runner.os.environ,
+            {"PATH": "/usr/bin", "HOME": "/real", "REPOPROMPT_FAST_DEV_BUILD": "0"},
+            clear=True,
+        ):
             self.assertEqual(runner.run_local_tests(
                 swift_binary="swift", cwd=None, test_filter="S", executor=execute, direct_command=direct,
             ), 0)
@@ -804,7 +808,16 @@ class ModuleExecutionTests(unittest.TestCase):
             calls.append((tuple(command), environment.get("HOME")))
             return 0
 
-        with mock.patch.dict(runner.os.environ, {"PATH": "/usr/bin", "HOME": "/real"}, clear=True):
+        with mock.patch.dict(
+            runner.os.environ,
+            {
+                "PATH": "/usr/bin",
+                "HOME": "/real",
+                "REPOPROMPT_FAST_DEV_BUILD": "0",
+                "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "native",
+            },
+            clear=True,
+        ):
             result = runner.run_module_tests(
                 swift_binary="swift", cwd=self.root, module="RepoPromptMCPCoreTests", test_filter="CLIMode",
                 executor=execute,
@@ -970,8 +983,21 @@ class ModuleExecutionTests(unittest.TestCase):
         self.assertEqual(argv[2:], [
             "--local", "--scratch-path", scratch, "--build-arg=-Xlinker", "--build-arg=-no_deduplicate", "--filter", "X",
         ])
-        plain, _, _, _, _ = registry.prepare({"operation": "swift-build", "args": {"product": "RepoPrompt"}})
+        plain, _, _, _, _ = registry.prepare({
+            "operation": "swift-build",
+            "args": {"product": "RepoPrompt"},
+            "env": {"REPOPROMPT_FAST_DEV_BUILD": "0"},
+        })
         self.assertEqual(plain, ["swift", "build", "--product", "RepoPrompt"])
+        fast_plain, _, _, _, _ = registry.prepare({
+            "operation": "swift-build",
+            "args": {"product": "RepoPrompt"},
+            "env": {"REPOPROMPT_SWIFT_BUILD_JOBS": "4"},
+        })
+        self.assertEqual(fast_plain[:4], ["swift", "build", "--product", "RepoPrompt"])
+        self.assertIn("--disable-index-store", fast_plain)
+        self.assertIn("-gline-tables-only", fast_plain)
+        self.assertEqual(fast_plain[-2:], ["-j", "4"])
         self.assertFalse(conductor.BuildCacheManager.eligible("swift-build", {"product": "RepoPrompt", "scratch": "p05"}))
         self.assertFalse(conductor.BuildCacheManager.eligible("test", {"scratch": "p05"}))
 
@@ -1395,8 +1421,9 @@ class TestExecutionTests(unittest.TestCase):
             self.assertEqual(runner.parse_args(["--skip-build", "--jobs", "3"]).jobs, 3)
             with self.assertRaises(SystemExit):
                 runner.parse_args(["--skip-build", "--jobs", "0"])
+            self.assertEqual(runner.parse_args(["--local", "--jobs", "2"]).jobs, 2)
             with self.assertRaises(SystemExit):
-                runner.parse_args(["--local", "--jobs", "2"])
+                runner.parse_args(["--local", "--shard-count", "2"])
 
     def test_parallel_shard_prints_failing_suite_transcript_inline(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

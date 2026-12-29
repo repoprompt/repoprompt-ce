@@ -30,6 +30,11 @@ from swift_imports import sources_import_module
 from ci_test_coverage import listed_tests, listing_digest, verify_execution
 from ci_admission import build_identity
 import ci_process_session as process_session
+from build_speed_flags import (
+    fast_bin_path,
+    fast_debug_build_args,
+    module_scratch_path,
+)
 
 XCTEST_BUNDLE_GLOB = "*.xctest"
 SANDBOX_MARKER_NAME = ".issue944-test-sandbox"
@@ -214,17 +219,21 @@ def discover_test_bundles(
     if prebuilt_bin_path is not None:
         bin_path = prebuilt_bin_path
     else:
-        try:
-            result = subprocess.run(
-                [swift_binary, "build", *scratch_path_args(scratch_path), "--show-bin-path"],
-                check=True,
-                capture_output=True,
-                cwd=cwd,
-                text=True,
-            )
-        except (OSError, subprocess.CalledProcessError):
-            return {}
-        bin_path = Path(result.stdout.strip())
+        fast_dir = fast_bin_path(cwd, scratch_path=scratch_path) if cwd is not None else None
+        if fast_dir is not None and any(fast_dir.glob(XCTEST_BUNDLE_GLOB)):
+            bin_path = fast_dir
+        else:
+            try:
+                result = subprocess.run(
+                    [swift_binary, "build", *scratch_path_args(scratch_path), "--show-bin-path"],
+                    check=True,
+                    capture_output=True,
+                    cwd=cwd,
+                    text=True,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                return {}
+            bin_path = Path(result.stdout.strip())
     if not bin_path.is_dir():
         return {}
     return {
@@ -753,7 +762,7 @@ def module_runtime_environment(
     add_dir(bundle.parent)
     add_dir(bundle.parent / "PackageFrameworks")
     if root is not None:
-        for base_dir in (root / "Vendor", root / MODULE_SCRATCH_PATH / "artifacts"):
+        for base_dir in (root / "Vendor", root / ".build" / "artifacts", root / MODULE_SCRATCH_PATH / "artifacts"):
             if not base_dir.is_dir():
                 continue
             for framework in sorted(base_dir.rglob("*.framework")):
@@ -848,6 +857,89 @@ def select_xctest_specifiers(specifiers: Sequence[str], test_filter: str | None)
     return selectors
 
 
+def _candidate_target_bundles(
+    discovered: Mapping[str, Path],
+    test_filter: str | None,
+) -> list[tuple[str, Path]]:
+    """Narrow per-target `.xctest` bundles when the filter names explicit target(s)."""
+    items = sorted(discovered.items())
+    if not test_filter:
+        return items
+    # If every alternation branch begins with `<TargetName>.`, only inspect those targets.
+    branches = test_filter.split("|")
+    explicit_targets: set[str] = set()
+    for branch in branches:
+        match = re.match(r"^\^?([A-Za-z_][A-Za-z_0-9]*Tests)\.", branch)
+        if not match:
+            explicit_targets.clear()
+            break
+        explicit_targets.add(match.group(1))
+    if explicit_targets:
+        return [(name, path) for name, path in items if name in explicit_targets]
+    return items
+
+
+def direct_xctest_bundle_invocations(
+    *,
+    swift_binary: str,
+    cwd: Path | None,
+    test_filter: str | None,
+    environment: Mapping[str, str],
+    lister: BundleTestLister | None = None,
+    bundle_discovery: Optional[Callable[[str, Path | None], Mapping[str, Path]]] = None,
+    xctest_binary: Optional[Callable[[], tuple[str, ...]]] = None,
+    scratch_path: Path | None = None,
+) -> list[tuple[Path, list[str], tuple[str, ...]]] | None:
+    """Resolve one or more direct `(bundle, selectors, argv)` invocations, or None to fall back.
+
+    Supports both legacy native aggregate bundles (`*PackageTests.xctest`) and Swift 6.4+
+    Swift Build per-target bundles (`<Target>Tests.xctest`) so local runs never fall back to
+    `swift test --skip-build` (which re-evaluates all package manifests under the sandboxed HOME).
+    """
+    root = cwd or Path.cwd()
+    if package_uses_swift_testing(root):
+        return None
+    if test_filter and not is_portable_filter(test_filter):
+        return None
+    if bundle_discovery is None:
+        discovered = discover_test_bundles(swift_binary, cwd, scratch_path)
+    else:
+        discovered = bundle_discovery(swift_binary, cwd)
+    if not discovered:
+        return None
+    if lister is None:
+        helper = xctest_helper_path(swift_binary)
+        if helper is None:
+            return None
+        lister = helper_bundle_lister(helper)
+    binary = (xctest_binary or xctest_binary_path)()
+
+    package_bundle = package_test_bundle(discovered)
+    if package_bundle is not None:
+        specifiers = lister(package_bundle, environment)
+        if specifiers is None:
+            return None
+        selectors = select_xctest_specifiers(specifiers, test_filter)
+        if selectors is None:
+            return None
+        if not selectors:
+            return []
+        return [(package_bundle, selectors, (*binary, "-XCTest", ",".join(selectors), str(package_bundle)))]
+
+    invocations: list[tuple[Path, list[str], tuple[str, ...]]] = []
+    for _name, bundle in _candidate_target_bundles(discovered, test_filter):
+        bundle_env = module_runtime_environment(bundle, environment, root)
+        specifiers = lister(bundle, bundle_env)
+        if specifiers is None:
+            return None
+        selectors = select_xctest_specifiers(specifiers, test_filter)
+        if selectors is None:
+            return None
+        if selectors:
+            invocations.append((bundle, selectors, (*binary, "-XCTest", ",".join(selectors), str(bundle))))
+    return invocations
+
+
 def direct_xctest_command(
     *,
     swift_binary: str,
@@ -859,37 +951,60 @@ def direct_xctest_command(
     xctest_binary: Optional[Callable[[], tuple[str, ...]]] = None,
     scratch_path: Path | None = None,
 ) -> tuple[str, ...] | None:
-    """Build the direct xctest invocation, or None when SwiftPM must run the tests.
-
-    Running the built bundle directly avoids re-evaluating every package manifest under the
-    sandboxed environment (the manifest cache is environment keyed) and the build re-plan that
-    alternating `swift build` / `swift test` otherwise forces on the next job.
-    """
-    root = cwd or Path.cwd()
-    if package_uses_swift_testing(root):
+    """Build a single direct xctest invocation, or None when SwiftPM or multi-bundle execution is needed."""
+    invocations = direct_xctest_bundle_invocations(
+        swift_binary=swift_binary,
+        cwd=cwd,
+        test_filter=test_filter,
+        environment=environment,
+        lister=lister,
+        bundle_discovery=bundle_discovery,
+        xctest_binary=xctest_binary,
+        scratch_path=scratch_path,
+    )
+    if invocations is None:
         return None
-    if bundle_discovery is None:
-        discovered = discover_test_bundles(swift_binary, cwd, scratch_path)
-    else:
-        discovered = bundle_discovery(swift_binary, cwd)
-    bundle = package_test_bundle(discovered) if discovered else None
-    if bundle is None:
-        return None
-    if lister is None:
-        helper = xctest_helper_path(swift_binary)
-        if helper is None:
-            return None
-        lister = helper_bundle_lister(helper)
-    specifiers = lister(bundle, environment)
-    if specifiers is None:
-        return None
-    selectors = select_xctest_specifiers(specifiers, test_filter)
-    if selectors is None:
-        return None
-    if not selectors:
+    if not invocations:
         return ()
-    binary = (xctest_binary or xctest_binary_path)()
-    return (*binary, "-XCTest", ",".join(selectors), str(bundle))
+    if len(invocations) == 1:
+        return invocations[0][2]
+    return None
+
+
+def _expand_parallel_suites(specifiers: Sequence[str], selectors: Sequence[str]) -> list[str]:
+    if list(selectors) == ["All"]:
+        return sorted({specifier.split("/", 1)[0] for specifier in specifiers})
+    return list(selectors)
+
+
+def _run_local_bundle_selectors(
+    *,
+    bundle: Path,
+    selectors: Sequence[str],
+    specifiers: Sequence[str],
+    swift_binary: str,
+    cwd: Path | None,
+    base_environment: Mapping[str, str],
+    sandbox_root: Path,
+    binary: tuple[str, ...],
+    executor: CommandExecutor,
+    jobs: int,
+) -> int:
+    xctest_env = {**base_environment, "SWIFT_TESTING_ENABLED": "0"}
+    expanded = _expand_parallel_suites(specifiers, selectors)
+    if jobs > 1 and len(expanded) > 1:
+        return run_selected_suites(
+            expanded,
+            swift_binary=swift_binary,
+            cwd=cwd,
+            bundle_selection=BundleSelection(package_bundle=bundle, target_bundles={}, xctest_binary=binary),
+            sandbox_root=sandbox_root,
+            executor=executor,
+            jobs=jobs,
+            base_environment=xctest_env,
+        )
+    command = (*binary, "-XCTest", ",".join(selectors), str(bundle))
+    return executor(command, cwd, xctest_env)
 
 
 def run_local_tests(
@@ -902,6 +1017,7 @@ def run_local_tests(
     direct_command: Callable[..., tuple[str, ...] | None] = direct_xctest_command,
     scratch_path: Path | None = None,
     build_args: Sequence[str] = (),
+    jobs: int = 1,
 ) -> int:
     """Build the package tests, then run the selection in a sandbox.
 
@@ -911,13 +1027,18 @@ def run_local_tests(
     if build_args and scratch_path is None:
         print("::error::extra build arguments require a separate scratch path")
         return 2
-    swiftpm_args = (*scratch_path_args(scratch_path), *build_args)
     # Consume conductor's private receipt before any SwiftPM subprocess: manifest
     # caching keys on the environment, so a unique attempt path must not reach it.
     receipt = os.environ.pop("REPOPROMPT_CONDUCTOR_TEST_BUILD_RECEIPT", None)
     # Keep compilation and its caches outside the disposable runtime home.
     environment = dict(os.environ)
-    status = executor((swift_binary, "build", "--build-tests", *swiftpm_args), cwd, environment)
+    fast_args = (
+        tuple(fast_debug_build_args(config="debug", env=environment, measurement_build=scratch_path is not None))
+        if scratch_path is None and not build_args
+        else ()
+    )
+    swiftpm_args = (*scratch_path_args(scratch_path), *build_args)
+    status = executor((swift_binary, "build", "--build-tests", *swiftpm_args, *fast_args), cwd, environment)
     if status != 0:
         return status
     # Conductor must not interpret assertion/runtime failures as a corrupt seed.
@@ -927,21 +1048,70 @@ def run_local_tests(
         # behavior, but must not replace the actual test result with an I/O error.
         with contextlib.suppress(OSError):
             Path(receipt).touch()
+    root = cwd or Path.cwd()
     with tempfile.TemporaryDirectory(prefix="rpce-local-tests-") as directory:
-        environment = isolated_suite_environment(Path(directory), "local", environment)
+        sandbox_root = Path(directory)
+        run_env = isolated_suite_environment(sandbox_root, "local", environment)
         command: tuple[str, ...] | None = None
+        multi_invocations: list[tuple[Path, list[str], tuple[str, ...]]] | None = None
         if test_product is None:
             try:
-                command = direct_command(
-                    swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=environment,
-                    scratch_path=scratch_path,
-                )
+                if direct_command is direct_xctest_command:
+                    multi_invocations = direct_xctest_bundle_invocations(
+                        swift_binary=swift_binary, cwd=cwd, test_filter=test_filter,
+                        environment=run_env, scratch_path=scratch_path,
+                    )
+                    if multi_invocations is not None:
+                        if not multi_invocations:
+                            command = ()
+                        elif len(multi_invocations) == 1:
+                            command = multi_invocations[0][2]
+                            run_env = module_runtime_environment(multi_invocations[0][0], run_env, root)
+                else:
+                    command = direct_command(
+                        swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=run_env,
+                        scratch_path=scratch_path,
+                    )
             except PreflightRefused as error:
                 print(f'::error::Test discovery refused: {error}', file=sys.stderr)
                 return PREFLIGHT_REFUSED
         if command == ():
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' and executor is execute_command else 0
+        if (
+            multi_invocations is not None
+            and len(multi_invocations) > 1
+            and os.environ.get('CI') != 'true'
+        ):
+            if jobs > 1:
+                all_suites = [sel for _bundle, selectors, _argv in multi_invocations for sel in selectors]
+                target_bundles = {bundle.stem: bundle for bundle, _sels, _argv in multi_invocations}
+                if all(sel != "All" for sel in all_suites) and len(all_suites) > 1:
+                    merged_env = dict(environment)
+                    for bundle, _sels, _argv in multi_invocations:
+                        merged_env = module_runtime_environment(bundle, merged_env, root)
+                    merged_env["SWIFT_TESTING_ENABLED"] = "0"
+                    return run_selected_suites(
+                        all_suites,
+                        swift_binary=swift_binary,
+                        cwd=cwd,
+                        bundle_selection=BundleSelection(
+                            package_bundle=None,
+                            target_bundles=target_bundles,
+                            xctest_binary=xctest_binary_path(),
+                        ),
+                        sandbox_root=sandbox_root,
+                        executor=executor,
+                        jobs=jobs,
+                        base_environment=merged_env,
+                    )
+            first_failure = 0
+            for bundle, _selectors, argv in multi_invocations:
+                bundle_env = {**module_runtime_environment(bundle, run_env, root), "SWIFT_TESTING_ENABLED": "0"}
+                rc = executor(argv, cwd, bundle_env)
+                if rc != 0 and first_failure == 0:
+                    first_failure = rc
+            return first_failure
         if command is None:
             command = (swift_binary, "test", "--skip-build", *swiftpm_args)
             if test_product:
@@ -963,7 +1133,7 @@ def run_local_tests(
                     expected = [method for method in expected if re.search(test_filter, method)]
                 if not expected:
                     raise ValueError('CI filter selected zero tests')
-                status, transcript = execute_logged(command, cwd, environment,
+                status, transcript = execute_logged(command, cwd, run_env,
                                                     (cwd or Path.cwd()) / '.build/ci-test-results/local.log')
                 verify_execution(expected, transcript, status)
                 print(f'Filtered coverage: assigned={len(expected)}, executed={len(expected)}', flush=True)
@@ -971,25 +1141,60 @@ def run_local_tests(
             except (ValueError, subprocess.CalledProcessError) as error:
                 print(f'::error::CI local test execution: {error}')
                 return 1
-        return executor(command, cwd, environment)
+        return executor(command, cwd, run_env)
 
 
 MODULE_TEST_TARGET_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*Tests$")
 MODULE_SCRATCH_PATH = Path(".build/swiftbuild")
 
 
-def module_build_command(swift_binary: str, module: str) -> tuple[str, ...]:
-    return (
-        swift_binary, "build", "--build-system", "swiftbuild",
-        "--scratch-path", str(MODULE_SCRATCH_PATH), "--product", module,
+def module_build_command(
+    swift_binary: str,
+    module: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    scratch_path: Path | None | object = ...,
+) -> tuple[str, ...]:
+    effective_env = env if env is not None else os.environ
+    resolved_scratch = (
+        module_scratch_path(swift_binary, effective_env)
+        if scratch_path is ...
+        else scratch_path
     )
+    fast_args = tuple(fast_debug_build_args(config="debug", env=effective_env))
+    args: list[str] = [swift_binary, "build", "--build-system", "swiftbuild"]
+    if resolved_scratch is not None:
+        args.extend(["--scratch-path", str(resolved_scratch)])
+    args.extend(["--product", module, *fast_args])
+    return tuple(args)
 
 
-def module_bundle_path(swift_binary: str, cwd: Path | None, module: str) -> Path | None:
+def module_bundle_path(
+    swift_binary: str,
+    cwd: Path | None,
+    module: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    scratch_path: Path | None | object = ...,
+) -> Path | None:
+    effective_env = env if env is not None else os.environ
+    resolved_scratch = (
+        module_scratch_path(swift_binary, effective_env)
+        if scratch_path is ...
+        else scratch_path
+    )
+    fast_dir = fast_bin_path(cwd, scratch_path=resolved_scratch, swiftbuild=True)
+    if fast_dir is not None:
+        candidate = fast_dir / f"{module}.xctest"
+        if candidate.is_dir():
+            return candidate
+    cmd = [swift_binary, "build", "--build-system", "swiftbuild"]
+    if resolved_scratch is not None:
+        cmd.extend(["--scratch-path", str(resolved_scratch)])
+    cmd.append("--show-bin-path")
     try:
         result = subprocess.run(
-            [swift_binary, "build", "--build-system", "swiftbuild",
-             "--scratch-path", str(MODULE_SCRATCH_PATH), "--show-bin-path"],
+            cmd,
             check=True, capture_output=True, cwd=cwd, text=True,
         )
     except (OSError, subprocess.CalledProcessError):
@@ -1012,6 +1217,7 @@ def run_module_tests(
     xctest_binary: Optional[Callable[[], tuple[str, ...]]] = None,
     testing_helper: Optional[Callable[[str], Path | None]] = None,
     testing_environment: Optional[Callable[[Mapping[str, str]], dict[str, str] | None]] = None,
+    jobs: int = 1,
 ) -> int:
     """Build only one test target's dependency closure and run its bundle directly.
 
@@ -1041,16 +1247,23 @@ def run_module_tests(
               "from SwiftPM's; use a plain name or alternation, or run without --module")
         return 2
     environment = dict(os.environ)
-    status = executor(module_build_command(swift_binary, module), cwd, environment)
+    resolved_scratch = module_scratch_path(swift_binary, environment)
+    status = executor(
+        module_build_command(swift_binary, module, env=environment, scratch_path=resolved_scratch),
+        cwd,
+        environment,
+    )
     if status != 0:
         return status
     bundle = bundle_locator(swift_binary, cwd, module)
     if bundle is None:
-        print(f"::error::built bundle for {module} was not found under {MODULE_SCRATCH_PATH}")
+        scratch_label = resolved_scratch if resolved_scratch is not None else Path(".build")
+        print(f"::error::built bundle for {module} was not found under {scratch_label}")
         return 2
     with tempfile.TemporaryDirectory(prefix="rpce-module-tests-") as directory:
-        environment = isolated_suite_environment(Path(directory), module, environment)
-        environment = module_runtime_environment(bundle, environment, cwd or Path.cwd())
+        sandbox_root = Path(directory)
+        run_env = isolated_suite_environment(sandbox_root, module, environment)
+        run_env = module_runtime_environment(bundle, run_env, cwd or Path.cwd())
         if lister is None:
             helper = xctest_helper_path(swift_binary)
             if helper is None:
@@ -1058,7 +1271,7 @@ def run_module_tests(
                 return 2
             lister = helper_bundle_lister(helper)
         try:
-            specifiers = lister(bundle, environment)
+            specifiers = lister(bundle, run_env)
         except PreflightRefused as error:
             print(f'::error::Test discovery refused: {error}', file=sys.stderr)
             return PREFLIGHT_REFUSED
@@ -1073,7 +1286,7 @@ def run_module_tests(
         if selectors:
             binary = (xctest_binary or xctest_binary_path)()
             # As `swift test` does: otherwise xctest also hosts the Swift Testing tests, running them twice.
-            xctest_environment = {**environment, "SWIFT_TESTING_ENABLED": "0"}
+            xctest_environment = {**run_env, "SWIFT_TESTING_ENABLED": "0"}
             command = (*binary, "-XCTest", ",".join(selectors), str(bundle))
             if os.environ.get('CI') == 'true' and executor is execute_command:
                 expected = [s for s in specifiers if not test_filter or re.search(test_filter, s)]
@@ -1085,6 +1298,20 @@ def run_module_tests(
                     print(f'::error::{module}: {error}')
                     return xctest_status or 1
                 print(f'Module coverage: {module} assigned={len(expected)}, executed={len(expected)}', flush=True)
+            elif jobs > 1:
+                runtime_base = module_runtime_environment(bundle, environment, cwd or Path.cwd())
+                xctest_status = _run_local_bundle_selectors(
+                    bundle=bundle,
+                    selectors=selectors,
+                    specifiers=specifiers,
+                    swift_binary=swift_binary,
+                    cwd=cwd,
+                    base_environment=runtime_base,
+                    sandbox_root=sandbox_root,
+                    binary=binary,
+                    executor=executor,
+                    jobs=jobs,
+                )
             else:
                 xctest_status = executor(command, cwd, xctest_environment)
         elif testing_helper_binary is None:
@@ -1092,7 +1319,7 @@ def run_module_tests(
             return 1 if os.environ.get('CI') == 'true' else 0
         if xctest_status == PREFLIGHT_REFUSED or testing_helper_binary is None:
             return xctest_status
-        testing_env = (testing_environment or developer_library_environment)(environment)
+        testing_env = (testing_environment or developer_library_environment)(run_env)
         if testing_env is None:
             print("::error::could not resolve the platform Developer frameworks for Swift Testing")
             return 2
@@ -1261,6 +1488,7 @@ def run_selected_suites(
     shard_count: int = 1,
     shard_index: int = 1,
     jobs: int = 1,
+    base_environment: Mapping[str, str] | None = None,
 ) -> int:
     if jobs < 1:
         print('::error::--jobs must be >= 1', file=output)
@@ -1313,7 +1541,7 @@ def run_selected_suites(
                 swift_binary=swift_binary,
                 bundle_selection=bundle_selection,
             )
-            environment = isolated_suite_environment(sandbox_root, suite)
+            environment = isolated_suite_environment(sandbox_root, suite, base_environment=base_environment)
             if suite_methods is None:
                 print(f"::group::{suite}", file=output, flush=True)
                 print(f"sandbox={environment['REPOPROMPT_TEST_SANDBOX_ROOT']}", file=output)
@@ -1385,6 +1613,7 @@ def run_selected_suites(
             environment = isolated_suite_environment(
                 sandbox_root,
                 suite,
+                base_environment=base_environment,
                 userdefaults_dylib=inject_dylib,
                 userdefaults_suite=suite_domain,
             )
@@ -1506,8 +1735,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         parser.error("--jobs must be >= 1")
     if args.local and args.skip_build:
         parser.error("--local cannot be combined with --skip-build")
-    if args.local and (args.shard_count != 1 or args.shard_index != 1 or args.jobs != 1):
-        parser.error("--local cannot be combined with sharding or --jobs")
+    if args.local and (args.shard_count != 1 or args.shard_index != 1):
+        parser.error("--local cannot be combined with sharding")
     if not args.local and (args.test_filter or args.test_product or args.module):
         parser.error("--filter, --test-product, and --module require --local")
     if args.module and args.test_product:
@@ -1521,16 +1750,23 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
+    local_jobs = args.jobs
+    if args.local and local_jobs == 1:
+        raw_jobs = (os.environ.get("REPOPROMPT_LOCAL_TEST_JOBS") or "").strip()
+        if raw_jobs.isdigit() and int(raw_jobs) >= 1:
+            local_jobs = int(raw_jobs)
     if args.local and args.module:
         return run_module_tests(
             swift_binary=args.swift_binary, cwd=args.cwd,
             module=args.module, test_filter=args.test_filter,
+            jobs=local_jobs,
         )
     if args.local:
         return run_local_tests(
             swift_binary=args.swift_binary, cwd=args.cwd,
             test_filter=args.test_filter, test_product=args.test_product,
             scratch_path=args.scratch_path, build_args=tuple(args.build_args),
+            jobs=local_jobs,
         )
     prebuilt_bin_path = None
     if args.skip_build:

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptCodeMapCore
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 

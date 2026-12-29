@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext

@@ -11,14 +11,32 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SUITE_DECLARATION = r'\b(?:class|struct|actor|enum)\s+{name}\b'
+EXACT_SELECTOR = re.compile(
+    r'^(?:(?P<target>[A-Za-z_][A-Za-z_0-9]*Tests)\.)?(?P<suite>[A-Za-z_][A-Za-z_0-9]*)(?:/[A-Za-z_][A-Za-z_0-9]*)?$'
+)
 
 
-def resolve(root: Path, filter_value: str) -> str | None:
-    # Regex and method-only filters retain SwiftPM's aggregate semantics.
-    if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*(?:/[A-Za-z_][A-Za-z_0-9]*)?', filter_value):
+def _is_routable_target(catalog: dict, owner: str, *, include_app_tests: bool) -> bool:
+    modules = catalog['modules']
+    entry = modules.get(owner)
+    if not entry or not entry['source_root'].startswith('Tests/') or owner == 'RepoPromptTestSupport':
+        return False
+    if include_app_tests:
+        return True
+    production = next(
+        (item for item in modules.values() if item.get('test_target') == owner), None
+    )
+    return bool(production and production.get('app_free_tests'))
+
+
+def _resolve_single_selector(root: Path, catalog: dict, selector: str, *, include_app_tests: bool) -> str | None:
+    match = EXACT_SELECTOR.fullmatch(selector)
+    if not match:
         return None
-    suite = filter_value.split('/', 1)[0]
-    catalog = json.loads((root / 'Scripts/modularization/modules.json').read_text(encoding='utf-8'))
+    explicit_target = match.group('target')
+    suite = match.group('suite')
+    if explicit_target:
+        return explicit_target if _is_routable_target(catalog, explicit_target, include_app_tests=include_app_tests) else None
     owners = []
     for name, entry in catalog['modules'].items():
         if not entry['source_root'].startswith('Tests/') or name == 'RepoPromptTestSupport':
@@ -37,10 +55,31 @@ def resolve(root: Path, filter_value: str) -> str | None:
     if not owners:
         return None
     owner = owners[0]
-    production = next(
-        (entry for entry in catalog['modules'].values() if entry.get('test_target') == owner), None
-    )
-    return owner if production and production.get('app_free_tests') else None
+    return owner if _is_routable_target(catalog, owner, include_app_tests=include_app_tests) else None
+
+
+def resolve(root: Path, filter_value: str, *, include_app_tests: bool = False) -> str | None:
+    """Resolve an exact suite or alternation filter to a single owning test target.
+
+    When `include_app_tests` is False (legacy native-engine default), only
+    app-free owning test targets are returned. When True (Swift Build engine
+    unified in `.build`), any single owning test target — including
+    `RepoPromptTests` — is returned so focused runs build only that `.xctest`
+    product instead of all test bundles in the package.
+    """
+    catalog = json.loads((root / 'Scripts/modularization/modules.json').read_text(encoding='utf-8'))
+    if '|' in filter_value and include_app_tests:
+        branches = filter_value.split('|')
+        if not branches or any(not b for b in branches):
+            return None
+        resolved = set()
+        for branch in branches:
+            owner = _resolve_single_selector(root, catalog, branch, include_app_tests=True)
+            if owner is None:
+                return None
+            resolved.add(owner)
+        return next(iter(resolved)) if len(resolved) == 1 else None
+    return _resolve_single_selector(root, catalog, filter_value, include_app_tests=include_app_tests)
 
 
 def main() -> int:
