@@ -2715,7 +2715,13 @@ function messageRow(item,log) {
   }
   return row;
 }
-function presentLog(log) {
+function presentLog(log,rows = state.railRows) {
+  // A cache hit returns the exact same parsed entries. Preserve the expanded
+  // prompt and activity only for that read. Fresh reads always replace them.
+  if (state.log?.entries === log.entries && $("log").childElementCount) {
+    drawNeighbors(rows);
+    return;
+  }
   state.log = logExcerpt(log);
   text("logTitle",log.title);
   text("logNote",[log.saved?.name,log.info?.model,log.summary].filter(Boolean).join(" · "));
@@ -2744,7 +2750,7 @@ function presentLog(log) {
   if (!log.body || groups.at(-1).every(row => row.activity)) for (const item of work) item.open = true;
   if (!state.log.body) $("askLog").dataset.unavailable = "";
   else delete $("askLog").dataset.unavailable;
-  drawNeighbors();
+  drawNeighbors(rows);
   show("log",true);
   controls();
 }
@@ -2917,31 +2923,40 @@ function drawRows(list,rows,dates = false) {
   }
   list.replaceChildren(fragment);
 }
-function drawNeighbors() {
-  const rows = state.railRows, list = $("relatedSessions"), log = state.log;
+function drawNeighbors(rows = state.railRows) {
+  const list = $("relatedSessions"), log = state.log;
   show("sessionRail",rows.length > 1);
   $("transcript").querySelector(".reader").classList.toggle("single",rows.length < 2);
-  if (rows.length < 2) return list.replaceChildren();
-  const scroll = list.scrollTop;
-  list.replaceChildren();
-  let selected;
-  for (const info of rows) {
-    const pick = localButton("",() => openSession(info,rows));
-    const label = node("span");
-    label.append(node("strong","ellipsis",info.title),
-      node("small","ellipsis",[info.model,info.hit != null ? "Turn "+(info.hit+1) : info.date.short].filter(Boolean).join(" · ")));
-    pick.append(icon(info.pinned ? "pin" : "bubble"),label);
-    pick.title = info.title;
-    if (log.id === info.id && log.info?.hit === info.hit) {
-      pick.setAttribute("aria-current","true");
-      selected = pick;
+  // Keep the same buttons, focus and scroll when moving through a page.
+  if (state.railRows !== rows) {
+    state.railRows = rows;
+    const fragment = document.createDocumentFragment();
+    if (rows.length > 1) for (const info of rows) {
+      const pick = localButton("",() => openSession(info,rows));
+      const label = node("span");
+      label.append(node("strong","ellipsis",info.title),
+        node("small","ellipsis",[info.model,info.hit != null ? "Turn "+(info.hit+1) : info.date.short].filter(Boolean).join(" · ")));
+      pick.append(icon(info.pinned ? "pin" : "bubble"),label);
+      pick.title = info.title;
+      fragment.append(pick);
     }
-    list.append(pick);
+    list.replaceChildren(fragment);
   }
-  list.scrollTop = scroll;
-  if (selected && (selected.offsetTop < list.scrollTop || selected.offsetTop + selected.offsetHeight > list.scrollTop + list.clientHeight)) {
-    list.scrollTop = Math.max(0,selected.offsetTop - list.clientHeight / 3);
+  if (rows.length < 2) return;
+  const index = rows.findIndex(info => log.id === info.id && log.info?.hit === info.hit);
+  const selected = list.children[index];
+  const previous = list.querySelector("[aria-current=true]");
+  if (previous !== selected) {
+    previous?.removeAttribute("aria-current");
+    selected?.setAttribute("aria-current","true");
   }
+  // The reader may still be hidden. Measure once, after navigation and layout.
+  if (selected) requestAnimationFrame(() => {
+    if (state.screen !== "transcript" || state.log !== log || !selected.isConnected || !list.clientHeight) return;
+    if (selected.offsetTop < list.scrollTop || selected.offsetTop + selected.offsetHeight > list.scrollTop + list.clientHeight) {
+      list.scrollTop = Math.max(0,selected.offsetTop - list.clientHeight / 3);
+    }
+  });
 }
 function openSession(info,rows) {
   return run("Opening conversation",async () => {
@@ -2949,10 +2964,11 @@ function openSession(info,rows) {
     const size = history ? 1 : 5;
     const offset = info.hit ?? Math.max(0,(info.turns || 0) - size);
     const log = await readPage(info,{offset,size,latest:info.hit == null});
-    state.railRows = rows;
-    move("transcript");
-    presentLog(log);
-    window.scrollTo(0,0);
+    // Set the conversation owner and heading before revealing and focusing
+    // the reader. A saved project must never inherit the open project's label.
+    presentLog(log,rows);
+    if (state.screen === "transcript") window.scrollTo(0,0);
+    else move("transcript");
   });
 }
 function readPage(info,range) {
