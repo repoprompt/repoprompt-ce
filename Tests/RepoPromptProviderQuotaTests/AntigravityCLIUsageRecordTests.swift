@@ -53,7 +53,7 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
         XCTAssertEqual(snapshot.coverage, .reportedBucketsOnly)
         XCTAssertEqual(snapshot.source, .providerRead(.antigravity))
         XCTAssertNil(snapshot.accountKey.opaqueAccountID)
-        XCTAssertEqual(snapshot.buckets.map(\.scope), [.unattributed, .unattributed, .unattributed])
+        XCTAssertEqual(snapshot.buckets.map(\.scope), [.quotaGroup("gemini"), .quotaGroup("3p"), .quotaGroup("gemini-argon-wtu")])
         let gemini = try XCTUnwrap(snapshot.buckets.first)
         let fiveHours = try XCTUnwrap(gemini.window(role: "gemini-5h"))
         let weekly = try XCTUnwrap(gemini.window(role: "gemini-weekly"))

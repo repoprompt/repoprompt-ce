@@ -291,6 +291,9 @@ package struct ProviderQuotaSpendControl: Equatable {
 package enum ProviderQuotaBucketScope: Equatable {
     /// Applies to the whole account regardless of model.
     case accountWide
+    /// Applies to a provider-defined quota pool / model group (such as Antigravity `gemini` or `3p`).
+    /// Kept distinct from `.accountWide` so single-number account indicators never collapse independent pools.
+    case quotaGroup(String)
     /// Applies to the models the provider associated with this bucket.
     case nativeModelAlias(String)
     /// Provider gave a bucket RPCE cannot attribute. Never used to exclude anything.

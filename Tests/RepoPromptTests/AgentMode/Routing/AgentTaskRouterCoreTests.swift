@@ -1,7 +1,9 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptProviderQuota
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
@@ -1741,4 +1743,278 @@ final class RoutingModelProfileSnapshotTests: XCTestCase {
 
         XCTAssertNotEqual(first.identity, second.identity)
     }
+}
+
+@MainActor
+final class AgentUsageBalancingRedesignTests: XCTestCase {
+    private func codexOption(_ raw: String, efforts: [CodexReasoningEffort] = [.low, .medium, .high, .xhigh, .max, .ultra]) -> AgentModelOption {
+        AgentModelOption(
+            rawValue: raw,
+            displayName: raw,
+            description: nil,
+            isPlaceholderDefault: false,
+            isProviderDefault: false,
+            supportedReasoningEfforts: efforts,
+            defaultReasoningEffort: .high
+        )
+    }
+
+    private func claudeOptions(base: String, efforts: [ClaudeCodeEffortLevel] = [.low, .medium, .high, .xhigh, .max]) -> [AgentModelOption] {
+        [
+            AgentModelOption(
+                rawValue: base,
+                displayName: base,
+                description: nil,
+                isPlaceholderDefault: false,
+                isProviderDefault: false,
+                supportedReasoningEffortRawValues: efforts.map(\.rawValue)
+            )
+        ] + efforts.map { level in
+            AgentModelOption(
+                rawValue: "\(base):\(level.rawValue)",
+                displayName: "\(base) \(level.displayName)",
+                description: nil,
+                isPlaceholderDefault: false,
+                isProviderDefault: false,
+                effortVariant: .init(baseModelRaw: base, reasoningEffort: CodexReasoningEffort(rawValue: level.rawValue) ?? .high)
+            )
+        }
+    }
+
+    private func agyOptions() -> [AgentModelOption] {
+        [
+            "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+            "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
+            "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high",
+            "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
+            "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+            "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+            "gemini-pro-orchestrator-neon"
+        ].map { raw in
+            AgentModelOption(rawValue: raw, displayName: raw, description: nil, isPlaceholderDefault: false, isProviderDefault: false)
+        }
+    }
+
+    private func makeBuilder() -> AgentTaskRoutingCandidateBuilder {
+        let codex = [
+            codexOption("gpt-6.3-astra"),
+            codexOption("gpt-6.2-sol"),
+            codexOption("gpt-6.1-terra"),
+            codexOption("gpt-6-luna", efforts: [.low, .medium, .high])
+        ]
+        let claude = claudeOptions(base: "claude-opus-5-5")
+            + claudeOptions(base: "claude-fable-5-2")
+            + claudeOptions(base: "claude-sonnet-5-5", efforts: [.low, .medium, .high])
+            + claudeOptions(base: "claude-haiku-4-5", efforts: [.low, .medium, .high])
+        let agy = agyOptions()
+        return AgentTaskRoutingCandidateBuilder { provider, _ in
+            switch provider {
+            case .codexExec: codex
+            case .claudeCode: claude
+            case .antigravity: agy
+            default: []
+            }
+        }
+    }
+
+    private var allThreeAvailability: AgentModelCatalog.AvailabilityContext {
+        AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: true,
+            codexAvailable: true,
+            openCodeAvailable: false,
+            antigravityAvailable: true,
+            antigravityCLIAvailable: true
+        )
+    }
+
+    func testModernCodexClaudeAndAntigravityModelsClassifyAndClampEfforts() throws {
+        let builder = makeBuilder()
+        let allowed: Set<AgentProviderKind> = [.codexExec, .claudeCode, .antigravity]
+
+        let astraUltra = AgentRoutingExecutableTarget(agentRaw: "codexExec", modelRaw: "gpt-6.3-astra", reasoningEffortRaw: "ultra", modelParameters: [])
+        let astraInput = try XCTUnwrap(builder.usageCandidates(basedOn: astraUltra, allowedProviders: allowed, availability: allThreeAvailability, surface: .general))
+        XCTAssertEqual(astraInput.selected.usagePeerClass, "frontier")
+        let claudeFrontier = try XCTUnwrap(astraInput.candidates.first { $0.target.agentRaw == "claudeCode" })
+        XCTAssertEqual(claudeFrontier.target.modelRaw, "claude-fable-5-2:max", "Ultra effort clamps cleanly to Claude max")
+        let agyFrontier = try XCTUnwrap(astraInput.candidates.first { $0.target.agentRaw == "antigravity" })
+        XCTAssertEqual(agyFrontier.target.modelRaw, "gemini-4-carbon-high", "Ultra effort clamps cleanly to Antigravity Carbon high")
+        XCTAssertNil(agyFrontier.target.reasoningEffortRaw)
+        XCTAssertEqual(agyFrontier.quotaPoolID, "antigravity:gemini")
+        XCTAssertEqual(agyFrontier.quotaGroup, "gemini")
+
+        let opus1m = AgentRoutingExecutableTarget(agentRaw: "claudeCode", modelRaw: "opus[1m]", reasoningEffortRaw: "high", modelParameters: [])
+        let opusInput = try XCTUnwrap(builder.usageCandidates(basedOn: opus1m, allowedProviders: allowed, availability: allThreeAvailability, surface: .general))
+        XCTAssertEqual(opusInput.selected.usagePeerClass, "strong")
+        let peerPools = Set(opusInput.candidates.dropFirst().map(\.quotaPoolID))
+        XCTAssertEqual(peerPools, ["codexExec", "antigravity:gemini", "antigravity:3p"])
+        XCTAssertEqual(opusInput.candidates.first { $0.quotaPoolID == "antigravity:gemini" }?.target.modelRaw, "gemini-4-neon-high")
+        XCTAssertEqual(opusInput.candidates.first { $0.quotaPoolID == "antigravity:3p" }?.target.modelRaw, "claude-opus-5-5-high")
+
+        let terra = AgentRoutingExecutableTarget(agentRaw: "codexExec", modelRaw: "gpt-6.1-terra", reasoningEffortRaw: "xhigh", modelParameters: [])
+        let terraInput = try XCTUnwrap(builder.usageCandidates(basedOn: terra, allowedProviders: allowed, availability: allThreeAvailability, surface: .general))
+        XCTAssertEqual(terraInput.selected.usagePeerClass, "balanced")
+        XCTAssertEqual(terraInput.candidates.first { $0.target.agentRaw == "claudeCode" }?.target.modelRaw, "claude-sonnet-5-5:high", "xhigh clamps to high when Sonnet omits xhigh")
+        XCTAssertEqual(terraInput.candidates.first { $0.quotaPoolID == "antigravity:gemini" }?.target.modelRaw, "gemini-helium-high")
+        XCTAssertEqual(terraInput.candidates.first { $0.quotaPoolID == "antigravity:3p" }?.target.modelRaw, "claude-sonnet-5-5-high")
+    }
+
+    func testAntigravityMetadataGroupsEffortsIntoExactAdvertisedTargets() throws {
+        let builder = makeBuilder()
+        let snapshot = builder.capture(allowedProviders: [.antigravity], availability: allThreeAvailability, surface: .general)
+        let candidates = try builder.build(snapshot: snapshot)
+        let neon = try XCTUnwrap(candidates.first { $0.utilityTier == "antigravity-neon" })
+        XCTAssertEqual(neon.target.modelRaw, "gemini-4-neon-high", "Base target must be an exact advertised ID")
+        XCTAssertTrue(snapshot.contains(neon.target))
+        let efforts = try builder.buildEfforts(for: neon, snapshot: snapshot)
+        let effortModels = Set(efforts.map(\.target.modelRaw))
+        XCTAssertEqual(effortModels, ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh"])
+        XCTAssertTrue(efforts.allSatisfy { $0.target.reasoningEffortRaw == nil })
+        XCTAssertTrue(efforts.allSatisfy { snapshot.contains($0.target) })
+    }
+
+    func testAntigravityExcludedOnHeadlessSurfaceAndIncludedOnGeneralSurface() {
+        let general = AgentTaskRoutingCandidateBuilder.availableProviders(
+            availability: allThreeAvailability,
+            surface: .general
+        ) { provider, _ in
+            provider == .antigravity ? self.agyOptions() : [self.codexOption("gpt-6.2-sol")]
+        }
+        let headless = AgentTaskRoutingCandidateBuilder.availableProviders(
+            availability: allThreeAvailability,
+            surface: .headless
+        ) { provider, _ in
+            provider == .antigravity ? self.agyOptions() : [self.codexOption("gpt-6.2-sol")]
+        }
+        XCTAssertTrue(general.contains(.antigravity))
+        XCTAssertFalse(headless.contains(.antigravity), "Headless explore surface must continue excluding Antigravity")
+    }
+
+    func testUsageBalancingRevisionDoesNotInvalidateModelRouterRevision() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("UsageBalancingRevision-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json")))
+
+        let routerRevBefore = store.modelRouterSettingsRevision
+        let balancingRevBefore = store.usageBalancingSettingsRevision
+        store.setUsageBalancingEnabled(true)
+        store.setUsageBalancingPreset(.expiringQuota)
+        store.setUsageBalancingOverride(true)
+        XCTAssertEqual(store.modelRouterSettingsRevision, routerRevBefore, "Changing Usage Balancing settings must never cancel or invalidate Model Router requests")
+        XCTAssertGreaterThan(store.usageBalancingSettingsRevision, balancingRevBefore)
+        XCTAssertEqual(store.usageBalancingConfiguration().revision, store.usageBalancingSettingsRevision)
+
+        XCTAssertFalse(store.antigravityBalancingRefreshEnabled())
+        store.setAntigravityBalancingRefreshEnabled(true)
+        XCTAssertTrue(store.antigravityBalancingRefreshEnabled())
+        let reloaded = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json")))
+        XCTAssertTrue(reloaded.antigravityBalancingRefreshEnabled())
+    }
+
+    func testCodexStartupAttributionAcceptsMissingAccountIDAndAntigravityEnforcesRuntimeParity() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("UsageObservation-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json")))
+        store.setUsageBalancingEnabled(true)
+        store.setCodexUsageQuotaEnabled(true)
+        store.setAntigravityUsageQuotaEnabled(true)
+
+        let now = Date()
+        let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(18000))
+        let agyData = Data("""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"buckets":[
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.85,"reset_time":"\(reset)"},
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.90,"reset_time":"\(ISO8601DateFormatter().string(from: now.addingTimeInterval(5 * 86400)))"}
+            ]}
+        ]}}}
+        """.utf8)
+        let agySnap = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: agyData, at: now))
+
+        let codexService = CodexProviderQuotaService(
+            clientFactory: { StubCodexQuotaClient(now: now) },
+            accountIDProvider: { nil }
+        )
+        await codexService.setEnabled(true)
+        let claudeService = ProviderAccountQuotaService(periodicReads: false, read: { _ in throw ProviderQuotaReadError.needsConsent })
+        let agyService = ProviderAccountQuotaService(manualOnly: true, allowsAdvisoryReads: true, read: { _ in agySnap })
+        await agyService.setEnabled(true)
+
+        let advisorParity = AgentUsageBalancer()
+        let obsParity = ProviderUsageRoutingObservation(
+            settings: store,
+            codex: codexService,
+            claude: claudeService,
+            antigravity: agyService,
+            advisor: advisorParity,
+            accountID: { nil },
+            sharesAntigravityRuntime: { true },
+            isAppActive: { true },
+            budgetURL: directory.appendingPathComponent("claude-budget.json"),
+            antigravityBudgetURL: directory.appendingPathComponent("agy-budget.json")
+        )
+        // Retry manual refresh once observer registration completes (subscribe runs inside an async Task).
+        try await AsyncTestWait.waitUntil("Codex (nil accountID) and Antigravity snapshots propagated to balancer", timeout: 5) {
+            let diags = advisorParity.poolDiagnostics(strategy: .evenPace, now: now)
+            let codexKnown = diags.first(where: { $0.quotaPoolID == "codexExec" })?.reading.known == true
+            let agyKnown = diags.first(where: { $0.quotaPoolID == "antigravity:gemini" })?.reading.known == true
+            if !agyKnown {
+                Task { await agyService.refreshNow() }
+            }
+            return codexKnown && agyKnown
+        }
+        XCTAssertTrue(obsParity.hasObserverDemand)
+
+        let advisorManaged = AgentUsageBalancer()
+        let obsManaged = ProviderUsageRoutingObservation(
+            settings: store,
+            codex: codexService,
+            claude: claudeService,
+            antigravity: agyService,
+            advisor: advisorManaged,
+            accountID: { nil },
+            sharesAntigravityRuntime: { false },
+            isAppActive: { true },
+            budgetURL: directory.appendingPathComponent("claude-budget-2.json"),
+            antigravityBudgetURL: directory.appendingPathComponent("agy-budget-2.json")
+        )
+        XCTAssertFalse(advisorManaged.poolDiagnostics(strategy: .evenPace, now: now).first(where: { $0.quotaPoolID == "antigravity:gemini" })?.reading.known == true)
+        withExtendedLifetime((obsParity, obsManaged)) {}
+        await agyService.shutdown()
+        await claudeService.shutdown()
+        await codexService.shutdown()
+    }
+}
+
+private final class StubCodexQuotaClient: CodexQuotaAppServerClient, @unchecked Sendable {
+    private let now: Date
+
+    init(now: Date) {
+        self.now = now
+    }
+
+    func startIfNeeded() async throws {}
+
+    func subscribeNotifications() async -> AsyncStream<CodexQuotaNotification> {
+        AsyncStream { _ in }
+    }
+
+    func request(
+        method _: String,
+        params _: [String: CodexJSONValue]?,
+        timeout _: TimeInterval?
+    ) async throws -> [String: CodexJSONValue] {
+        [
+            "rateLimits": .object([
+                "primary": .object([
+                    "usedPercent": .number(20),
+                    "windowDurationMins": .number(300),
+                    "resetsAt": .number(now.addingTimeInterval(14400).timeIntervalSince1970)
+                ])
+            ])
+        ]
+    }
+
+    func stop() async {}
 }

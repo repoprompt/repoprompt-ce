@@ -172,7 +172,10 @@ enum AgentMCPSelectionResolver {
                     "Agent '\(resolution.effective.agent.rawValue)' selected for role '\(role.rawValue)' is available only in interactive Agent Mode and cannot run headlessly. Choose a headless-capable model for this role in Agent Models settings or use interactive Agent Mode."
                 )
             }
-            return (resolution.effective, resolution.modelParameters, !resolution.hasStoredOverride)
+            let balanceableProviders: Set<AgentProviderKind> = [.codexExec, .claudeCode, .antigravity]
+            let eligible = resolution.modelParameters.isEmpty
+                && (!resolution.hasStoredOverride || (!resolution.overrideUnavailable && balanceableProviders.contains(resolution.effective.agent)))
+            return (resolution.effective, resolution.modelParameters, eligible)
         }
         if let stored = MCPAgentRoleDefaultsService.executableStoredSelection(
             for: role,

@@ -34,6 +34,7 @@ struct RouterSettingsView: View {
     }
 
     @State private var showClaudeRefreshConsent = false
+    @State private var showAntigravityRefreshConsent = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -46,6 +47,7 @@ struct RouterSettingsView: View {
                     autoEffortSection
                         .id(SettingsWindowCoordinator.AgentDecisionsSection.autoEffort)
                     usageBalancingCard
+                        .id(SettingsWindowCoordinator.AgentDecisionsSection.usageBalancing)
                     routingServicesSection
                 }
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 13))
@@ -91,6 +93,12 @@ struct RouterSettingsView: View {
         } message: {
             Text("While RepoPrompt is active and usage balancing is on, routing activity can refresh plan usage through Claude Code’s /usage command and status line. No model prompt is sent. Claude may retain normal session bookkeeping. Background checks are limited to once per 30 minutes and 12 per rolling day for this profile; there is no idle polling. Connected usage also retains its one-time startup check and manual Refresh. This CLI integration is not an official third-party usage API. You can turn it off at any time.")
         }
+        .alert("Refresh Antigravity usage in the background?", isPresented: $showAntigravityRefreshConsent) {
+            Button("Enable") { viewModel.setAntigravityBackgroundRefreshEnabled(true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("While RepoPrompt is active and usage balancing is on, routing activity can run agy usage --json in an isolated temporary folder to refresh Gemini and third-party quota pools. No model prompt is sent and no CLI settings are edited. Background checks are limited to once per 30 minutes and 12 per rolling day with no idle polling. You can turn it off at any time.")
+        }
         .onDisappear {
             viewState.clearAllSecretDrafts()
         }
@@ -127,11 +135,46 @@ struct RouterSettingsView: View {
                 Text(viewModel.configuration.usageBalancing.preset.explanation).foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Override Model Router when usage is critical", isOn: Binding(get: { viewModel.configuration.usageBalancing.overrideRouter }, set: viewModel.setUsageBalancingOverride))
+                Toggle("Prioritize quota pool before Model Router chooses", isOn: Binding(get: { viewModel.configuration.usageBalancing.overrideRouter }, set: viewModel.setUsageBalancingOverride))
                     .disabled(!viewModel.configuration.usageBalancing.enabled)
-                Text("Critical means one plan has at least 25% of its weekly allowance resetting within 48 hours, has 1.75× the other plan’s unused allowance for its remaining time, or the other plan is 90% used. New tasks then go only to that provider; Model Router picks the model and effort within it, and is skipped when only one model qualifies. Otherwise Model Router and the strategy above are mixed.")
+                Text("Excludes near-limit or exhausted pools before Model Router runs (and for Even pace / Expiring quota, narrows to a critically expiring or lopsided pool). Respects your selected strategy and keeps primary sessions on strong/frontier tiers.")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if let legacyPins = viewModel.legacyPinnedProvidersDescription {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("A saved provider restriction (\(legacyPins)) limits cross-provider balancing.")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                        Button("Allow all providers") { viewModel.clearLegacyProviderPins() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Connected quota pools")
+                    .font(.headline)
+                ForEach(viewModel.usageBalancingPoolRows) { row in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Circle()
+                            .fill(row.isHealthy ? Color.green : (row.isKnown ? Color.orange : Color.secondary.opacity(0.4)))
+                            .frame(width: 7, height: 7)
+                        Text(row.label)
+                            .fontWeight(.medium)
+                        Spacer(minLength: 8)
+                        Text(row.statusText)
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                Text(viewModel.usageBalancingPreviewSummary)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
             }
             Button("Manage plan usage…") { onNavigate?(.cliProviders) }.buttonStyle(.bordered)
             Divider()
@@ -143,14 +186,18 @@ struct RouterSettingsView: View {
             }
             settingsDisclosure("How Usage Balancing Works", id: "usage-balancing:details") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Compares each plan’s own allowance and reset time—not token capacities. Only comparable models are substituted. Explicit MCP model pins and existing sessions are unchanged.")
+                    Text("Compares each quota pool’s own 5-hour and weekly allowance—not token capacities. Comparable tiers are balanced across Codex, Claude, Antigravity Gemini, and Antigravity third-party pools, clamping effort to the closest supported level. Explicit compound model pins and existing sessions are unchanged.")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                         .foregroundStyle(.secondary)
                     Toggle("Refresh Claude usage in the background", isOn: Binding(get: { viewModel.claudeBackgroundRefreshEnabled }, set: { enabled in
                         if enabled { showClaudeRefreshConsent = true } else { viewModel.setClaudeBackgroundRefreshEnabled(false) }
                     }))
                     .disabled(!viewModel.claudeUsageConnected)
-                    Text("After task activity while the app is active: Claude at most once per 30 minutes and 12 times per day; Codex at most once per 10 minutes. No idle polling or waiting for a refresh.")
+                    Toggle("Refresh Antigravity usage in the background", isOn: Binding(get: { viewModel.antigravityBackgroundRefreshEnabled }, set: { enabled in
+                        if enabled { showAntigravityRefreshConsent = true } else { viewModel.setAntigravityBackgroundRefreshEnabled(false) }
+                    }))
+                    .disabled(!viewModel.antigravityUsageConnected || !viewModel.antigravitySharesCLIRuntime)
+                    Text("After task activity while the app is active: Claude and Antigravity at most once per 30 minutes and 12 times per day; Codex at most once per 10 minutes. No idle polling or waiting for a refresh.")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 11)).foregroundStyle(.secondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)

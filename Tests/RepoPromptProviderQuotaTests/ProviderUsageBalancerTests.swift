@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptProviderQuota
 import XCTest
 
@@ -155,7 +156,7 @@ final class ProviderUsageBalancerTests: XCTestCase {
         let balancer = ProviderUsageBalancer()
         let claude = option("claude"), codex = option("codex")
         for used in [10.0, 95.0] {
-            try balancer.update(snapshot(used, age: 901), provider: claude.provider)
+            try balancer.update(snapshot(used, age: 2701), provider: claude.provider)
             try balancer.update(snapshot(10), provider: codex.provider)
             XCTAssertEqual(choose(balancer, claude, [claude, codex]), claude)
         }
@@ -181,5 +182,71 @@ final class ProviderUsageBalancerTests: XCTestCase {
         let bucket = ProviderQuotaBucket(bucketID: id, displayLabel: nil, nativeModelAlias: "codex", scope: .nativeModelAlias("codex"), reachedType: nil, isReached: nil, planType: nil, credits: nil, spendControl: nil, windows: [window])
         balancer.update(.init(accountKey: base.accountKey, buckets: base.buckets + [bucket], facets: .empty, source: base.source, coverage: .accountWide, observedAt: instant), provider: codex.provider)
         XCTAssertEqual(choose(balancer, claude, [claude, codex]), claude)
+    }
+
+    func testThreePoolsPickBestHealthyPeerAndExcludeExhaustedWithoutSingleWinnerDominance() throws {
+        let balancer = ProviderUsageBalancer()
+        let codex = option("codex")
+        let claude = option("claude")
+        let agyGemini = ProviderUsageModelOption(provider: "antigravity", peerClass: "strong", modelAliases: ["gemini-4-neon"], isPaidFast: false, quotaPoolID: "antigravity:gemini", quotaGroup: "gemini")
+        let agy3p = ProviderUsageModelOption(provider: "antigravity", peerClass: "strong", modelAliases: ["claude-opus-5-5"], isPaidFast: false, quotaPoolID: "antigravity:3p", quotaGroup: "3p")
+
+        let agyData = Data("""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"buckets":[
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.90,"reset_time":"\(ISO8601DateFormatter().string(from: instant.addingTimeInterval(18000)))"},
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.90,"reset_time":"\(ISO8601DateFormatter().string(from: instant.addingTimeInterval(5 * 86400)))"}
+            ]},
+            {"buckets":[
+                {"id":"3p-5h","window":"5h","remaining_fraction":0.05,"reset_time":"\(ISO8601DateFormatter().string(from: instant.addingTimeInterval(18000)))"},
+                {"id":"3p-weekly","window":"weekly","remaining_fraction":0.05,"reset_time":"\(ISO8601DateFormatter().string(from: instant.addingTimeInterval(5 * 86400)))"}
+            ]}
+        ]}}}
+        """.utf8)
+        let agySnapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: agyData, at: instant))
+        try balancer.update(snapshot(95), provider: "codex")
+        try balancer.update(snapshot(93), provider: "claude")
+        balancer.update(agySnapshot, provider: "antigravity")
+
+        // Previously `firstIndex` stopped at Claude (93%) and refused to check Antigravity Gemini (10%).
+        XCTAssertEqual(choose(balancer, codex, [codex, claude, agyGemini, agy3p]), agyGemini)
+        // Cross-pool intra-Antigravity: 3P (95% used) shifts to Gemini (10% used) on the same provider!
+        XCTAssertEqual(choose(balancer, agy3p, [agy3p, agyGemini]), agyGemini)
+
+        // When Codex is 100% blocked, Claude is unknown, and Antigravity Gemini is 10% used, known healthy wins over unknown.
+        try balancer.update(snapshot(100), provider: "codex")
+        balancer.update(nil, provider: "claude")
+        XCTAssertEqual(choose(balancer, codex, [codex, claude, agyGemini]), agyGemini)
+
+        // 3-pool override excludes exhausted Codex while keeping BOTH healthy Claude and Antigravity Gemini.
+        try balancer.update(weeklySnapshot(95, resetIn: 120 * 3600), provider: "codex")
+        try balancer.update(weeklySnapshot(30, resetIn: 120 * 3600), provider: "claude")
+        let excluded = try XCTUnwrap(balancer.usageOverride(options: [codex, claude, agyGemini], strategy: .evenPace, now: instant))
+        XCTAssertEqual(excluded.reason, .limit)
+        XCTAssertEqual(excluded.indices, [1, 2], "Both healthy pools remain available to Model Router")
+
+        // Strategy .nearLimits never overrides on expiring/lopsided quota when all pools are below 90%.
+        try balancer.update(weeklySnapshot(30, resetIn: 24 * 3600), provider: "claude")
+        try balancer.update(weeklySnapshot(30, resetIn: 120 * 3600), provider: "codex")
+        XCTAssertNil(balancer.usageOverride(options: [codex, claude], strategy: .nearLimits, now: instant))
+    }
+
+    func testManualOnlyServiceWithAdvisoryOptInPermitsOnlyApprovedAdvisoryReads() async throws {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let expected = try snapshot(25)
+        let service = ProviderAccountQuotaService(manualOnly: true, allowsAdvisoryReads: true, read: { _ in
+            reads.withLock { $0 += 1 }
+            return expected
+        })
+        await service.setEnabled(true)
+        let stream = await service.subscribe()
+        await service.refreshOnForeground()
+        XCTAssertEqual(reads.withLock { $0 }, 0, "Manual-only display contract keeps startup and foreground reads at zero")
+        await service.refreshForAdvisory { false }
+        XCTAssertEqual(reads.withLock { $0 }, 0)
+        await service.refreshForAdvisory { true }
+        XCTAssertEqual(reads.withLock { $0 }, 1, "Explicitly admitted advisory refresh runs")
+        await service.shutdown()
+        withExtendedLifetime(stream) {}
     }
 }

@@ -94,20 +94,21 @@ struct AgentRunHostAdmission {
             message: message,
             workspaceID: workspaceID,
             availability: { activation.modelAvailability ?? initialAvailability },
-            usageBalancingEnabled: { host.modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled }
+            usageBalancingEnabled: { host.modelRouterSettingsStore.usageBalancingConfiguration().enabled }
         ) { task, baseline, allowUsageBalance in
             #if DEBUG
                 Self.test_didRequestStartRouting?()
             #endif
-            return try await routeSubagentTargetIfEnabled(task: task, baseline: baseline, allowUsageBalance: allowUsageBalance)
+            return try await routeSubagentDecisionIfEnabled(task: task, baseline: baseline, allowUsageBalance: allowUsageBalance)
+                .map { ($0.target, $0.routedByModelRouter) }
         }
         try await requireCurrent()
         return selection
     }
 
-    private func routeSubagentTargetIfEnabled(
+    private func routeSubagentDecisionIfEnabled(
         task: String, baseline: AgentRoutingExecutableTarget?, allowUsageBalance: Bool
-    ) async throws -> AgentRoutingExecutableTarget? {
+    ) async throws -> AgentTaskRoutingPolicy.SubagentRoutingDecision? {
         try await requireCurrent()
         guard let initialAvailability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
         let policy = AgentTaskRoutingPolicy(
@@ -116,7 +117,7 @@ struct AgentRunHostAdmission {
             availability: { activation.modelAvailability ?? initialAvailability },
             workspaceID: { workspaceID }
         )
-        let selection = try await policy.routeSubagentTargetIfEnabled(
+        let selection = try await policy.routeSubagentDecisionIfEnabled(
             task: task, surface: .general, baseline: baseline, allowUsageBalance: allowUsageBalance
         )
         try await requireCurrent()

@@ -167,6 +167,16 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         }
     }
 
+    /// Independent revision for Usage Balancing settings so toggling balancing or changing
+    /// strategy never invalidates or cancels in-flight Model Router requests.
+    package private(set) var usageBalancingSettingsRevision: UInt64 = 0 {
+        didSet {
+            if usageBalancingSettingsRevision != oldValue {
+                notifySettingsDidChange()
+            }
+        }
+    }
+
     package private(set) var autoEffortSettingsRevision: UInt64 = 0 {
         didSet {
             if autoEffortSettingsRevision != oldValue {
@@ -1520,6 +1530,15 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         updateAgentModeScalar(commit: true) { $0.antigravityUsageQuotaEnabled = enabled }
     }
 
+    /// UI-only, separately disclosed opt-in for budgeted background Antigravity usage refreshes.
+    package func antigravityBalancingRefreshEnabled() -> Bool {
+        scalarPreferences.agentMode?.antigravityBalancingRefreshEnabled ?? false
+    }
+
+    package func setAntigravityBalancingRefreshEnabled(_ enabled: Bool, commit: Bool = true) {
+        updateAgentModeScalar(commit: commit) { $0.antigravityBalancingRefreshEnabled = enabled ? true : nil }
+    }
+
     package func claudeUsageQuotaEnabled() -> Bool {
         scalarPreferences.agentMode?.claudeUsageQuotaEnabled ?? false
     }
@@ -1933,6 +1952,24 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             var settings = preferences.agentMode ?? GlobalScalarPreferences.AgentModeSettings()
             mutation(&settings)
             preferences.agentMode = settings
+        }
+    }
+
+    package func updateUsageBalancingScalar(
+        commit: Bool,
+        _ mutation: (inout GlobalScalarPreferences.ModelRouterSettings) -> Void
+    ) {
+        let before = scalarPreferences.modelRouter
+        updateScalarPreferences(commit: false) { preferences in
+            var settings = preferences.modelRouter ?? GlobalScalarPreferences.ModelRouterSettings()
+            mutation(&settings)
+            preferences.modelRouter = settings
+        }
+        if before != scalarPreferences.modelRouter {
+            usageBalancingSettingsRevision &+= 1
+        }
+        if commit {
+            save()
         }
     }
 
@@ -2481,7 +2518,10 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             {
                 autoWorkflowSettingsRevision &+= 1
             }
-            if oldRouterSettings != scalarPreferences.modelRouter { modelRouterSettingsRevision &+= 1 }
+            if oldRouterSettings != scalarPreferences.modelRouter {
+                modelRouterSettingsRevision &+= 1
+                usageBalancingSettingsRevision &+= 1
+            }
             if oldEnabled != autoEffortEnabled() || oldBackend != scalarPreferences.agentMode?.autoEffortBackendRawValue {
                 autoEffortSettingsRevision &+= 1
             }
@@ -2634,7 +2674,10 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
                 {
                     autoWorkflowSettingsRevision &+= 1
                 }
-                if oldRouterSettings != scalarPreferences.modelRouter { modelRouterSettingsRevision &+= 1 }
+                if oldRouterSettings != scalarPreferences.modelRouter {
+                    modelRouterSettingsRevision &+= 1
+                    usageBalancingSettingsRevision &+= 1
+                }
                 if oldEnabled != autoEffortEnabled() || oldBackend != scalarPreferences.agentMode?.autoEffortBackendRawValue {
                     autoEffortSettingsRevision &+= 1
                 }

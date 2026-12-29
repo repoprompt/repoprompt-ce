@@ -18,7 +18,8 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
         XCTAssertFalse(project(reading(89)).nearLimit)
         XCTAssertTrue(project(reading(90)).nearLimit)
         for used in [5.0, 95.0] {
-            XCTAssertFalse(project(reading(used, age: 901)).known)
+            XCTAssertTrue(project(reading(used, age: 1800)).known, "30-minute old 5h readings stay valid across Claude/Antigravity refresh gaps")
+            XCTAssertFalse(project(reading(used, age: 2701)).known)
             XCTAssertFalse(project(reading(used, resetIn: -1)).known)
         }
         XCTAssertTrue(project(reading(5, reached: true)).blocked)
@@ -95,6 +96,61 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
         XCTAssertTrue(ProviderUsageBalancePolicy.reading(combined, now: instant, modelAliases: ["native-model"]).blocked)
         XCTAssertFalse(ProviderUsageBalancePolicy.reading(combined, now: instant, modelAliases: ["other-model"]).nearLimit)
         XCTAssertTrue(ProviderUsageBalancePolicy.reading(reading(100, duration: 604_800, resetIn: 60), now: instant).blocked)
+    }
+
+    func testExpiringQuotaPreferenceIsTransitiveAndHandlesFiveHourPressureAndMissingReset() throws {
+        let week: TimeInterval = 604_800
+        // Regression: previously A (75% used, 10h) and B (10% used, 20h) mutually preferred each other.
+        let a = ProviderUsageBalancePolicy.reading(reading(75, duration: week, resetIn: 10 * 3600), now: instant)
+        let b = ProviderUsageBalancePolicy.reading(reading(10, duration: week, resetIn: 20 * 3600), now: instant)
+        let aToB = ProviderUsageBalancePolicy.preferPeer(base: a, peer: b, strategy: .expiringQuota)
+        let bToA = ProviderUsageBalancePolicy.preferPeer(base: b, peer: a, strategy: .expiringQuota)
+        XCTAssertFalse(aToB && bToA, "Preference must be transitive — never mutually prefer both directions")
+        XCTAssertTrue(aToB, "10% used resetting in 20h has far more expiring spare headroom than 75% used in 10h")
+
+        // Five-hour pressure (85% vs 5%) shifts smoothly under evenPace before hitting the 90% wall.
+        let hotFiveHour = ProviderUsageBalancePolicy.reading(reading(85, duration: 18000, resetIn: 9000), now: instant)
+        let coolFiveHour = ProviderUsageBalancePolicy.reading(reading(5, duration: 18000, resetIn: 9000), now: instant)
+        XCTAssertTrue(ProviderUsageBalancePolicy.preferPeer(base: hotFiveHour, peer: coolFiveHour, strategy: .evenPace))
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: coolFiveHour, peer: hotFiveHour, strategy: .evenPace))
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: hotFiveHour, peer: coolFiveHour, strategy: .nearLimits))
+
+        // Untouched Antigravity bucket with Unix-epoch reset sentinel (resetsAt == nil) still scores as healthy headroom.
+        let untouchedAgyData = Data("""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"}
+            ]}
+        ]}}}
+        """.utf8)
+        let agySnapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: untouchedAgyData, at: instant))
+        let agyReading = ProviderUsageBalancePolicy.reading(agySnapshot, now: instant, quotaGroup: "gemini")
+        let heavilyUsed = ProviderUsageBalancePolicy.reading(reading(80, duration: week, resetIn: week * 0.5), now: instant)
+        XCTAssertTrue(agyReading.known)
+        XCTAssertEqual(agyReading.weeklySparePace, 1.0)
+        XCTAssertTrue(ProviderUsageBalancePolicy.preferPeer(base: heavilyUsed, peer: agyReading, strategy: .evenPace))
+
+        // Bucket-level exhaustion without windows and ordinaryUsageAllowed == false both block.
+        let reachedBucketOnly = ProviderQuotaSnapshot(
+            accountKey: .codex(accountID: "test"),
+            buckets: [.init(bucketID: .synthesizedDefault, displayLabel: nil, nativeModelAlias: nil, scope: .accountWide, reachedType: "rate_limit_reached", isReached: true, planType: nil, credits: nil, spendControl: nil, windows: [])],
+            facets: .empty,
+            source: .codexAppServerRead,
+            coverage: .accountWide,
+            observedAt: instant
+        )
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(reachedBucketOnly, now: instant).blocked)
+
+        let disallowed = ProviderQuotaSnapshot(
+            accountKey: .codex(accountID: "test"),
+            buckets: [],
+            facets: .init(ordinaryUsageAllowed: false),
+            source: .codexAppServerRead,
+            coverage: .accountWide,
+            observedAt: instant
+        )
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(disallowed, now: instant).blocked)
     }
 
     func testBudgetSurvivesRestartGapDailyCapAndCorruption() async throws {

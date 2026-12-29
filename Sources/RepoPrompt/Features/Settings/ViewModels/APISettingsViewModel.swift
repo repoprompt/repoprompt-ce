@@ -411,13 +411,17 @@ public final class APISettingsViewModel {
         verifiedAgentAvailability(antigravityCLIAvailable: isAntigravityCLIInstalled)
     }
 
-    func verifiedAgentAvailability(antigravityCLIAvailable: Bool) -> AgentModelCatalog.AvailabilityContext {
+    func verifiedAgentAvailability(
+        antigravityAvailable: Bool = false,
+        antigravityCLIAvailable: Bool
+    ) -> AgentModelCatalog.AvailabilityContext {
         AgentModelCatalog.AvailabilityContext(
             claudeCodeAvailable: isVerifiedContextBuilderProvider(.claudeCode) && isClaudeCodeConnected,
             codexAvailable: isVerifiedContextBuilderProvider(.codexExec) && isCodexConnected,
             openCodeAvailable: isVerifiedContextBuilderProvider(.openCode) && isOpenCodeConnected,
             cursorAvailable: isVerifiedContextBuilderProvider(.cursor) && isCursorConnected,
             grokBuildAvailable: isVerifiedContextBuilderProvider(.grokBuild) && isGrokBuildConnected,
+            antigravityAvailable: antigravityAvailable,
             antigravityCLIAvailable: antigravityCLIAvailable,
             devinAvailable: isDevinRuntimeInstalled,
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
@@ -429,7 +433,10 @@ public final class APISettingsViewModel {
     /// Provider availability safe for automatic routing. Persisted connection flags are only
     /// configuration hints; Router may choose a provider only after this process has verified it.
     var modelRouterAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        verifiedAgentAvailability(antigravityCLIAvailable: false)
+        verifiedAgentAvailability(
+            antigravityAvailable: isAntigravityConnected && isAntigravityCLIInstalled,
+            antigravityCLIAvailable: false
+        )
     }
 
     var recommendationProviderStatusSnapshot: ProviderStatusSnapshot {

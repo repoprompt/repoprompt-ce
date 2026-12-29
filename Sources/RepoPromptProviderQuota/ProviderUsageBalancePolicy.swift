@@ -6,6 +6,14 @@ package enum ProviderUsageBalancePolicy {
         case nearLimits, evenPace, expiringQuota
     }
 
+    /// Maximum age for short-window (e.g. 5h) routing evidence. Aligned above Claude's and
+    /// Antigravity's 30-minute advisory refresh budgets so there is no freshness dead zone.
+    package static let shortWindowMaximumAge: TimeInterval = 45 * 60
+    /// Maximum age for weekly routing evidence. Weekly allowance and reset time move slowly.
+    package static let weeklyWindowMaximumAge: TimeInterval = 6 * 3600
+    /// Minimum normalized score improvement required before switching away from the starting peer.
+    package static let switchScoreHysteresis: Double = 0.04
+
     package struct Reading: Equatable {
         package var known = false
         package var blocked = false
@@ -16,58 +24,181 @@ package enum ProviderUsageBalancePolicy {
         package var weeklySparePace: Double?
         package var weeklyResetIn: TimeInterval?
         package var weeklyHeadroom: Double?
+        /// Tightest applicable short-window (e.g. 5h) remaining share in `0...1`.
+        package var shortRemaining: Double?
+        package var shortResetIn: TimeInterval?
+        package var shortSparePace: Double?
+        /// Highest used percent across applicable fresh windows (`0...100`).
+        package var worstUsedPercent: Double?
+        /// Newest applicable fresh observation timestamp.
+        package var observedAt: Date?
     }
 
-    package static func reading(_ snapshot: ProviderQuotaSnapshot?, now: Date, modelAliases: Set<String> = []) -> Reading {
+    package static func reading(
+        _ snapshot: ProviderQuotaSnapshot?,
+        now: Date,
+        modelAliases: Set<String> = [],
+        quotaGroup: String? = nil
+    ) -> Reading {
         guard let snapshot, snapshot.source != .claudeSDKEvent else { return Reading() }
         var value = Reading()
+        let snapshotAge = now.timeIntervalSince(snapshot.observedAt)
+        let snapshotShortFresh = snapshotAge >= 0 && snapshotAge <= shortWindowMaximumAge
+        if snapshot.facets.ordinaryUsageAllowed == false, snapshotShortFresh {
+            value.known = true
+            value.blocked = true
+            value.nearLimit = true
+            value.observedAt = snapshot.observedAt
+        }
         for bucket in snapshot.buckets {
+            let isPrimaryPoolScope: Bool
             switch bucket.scope {
-            case .accountWide: break
-            case let .nativeModelAlias(alias): guard modelAliases.contains(alias) else { continue }
-            case .unattributed: continue
+            case .accountWide:
+                isPrimaryPoolScope = true
+            case let .quotaGroup(group):
+                guard let quotaGroup, quotaGroup == group else { continue }
+                isPrimaryPoolScope = true
+            case let .nativeModelAlias(alias):
+                guard modelAliases.contains(alias) else { continue }
+                isPrimaryPoolScope = false
+            case .unattributed:
+                continue
+            }
+            if bucket.isReached == true, snapshotShortFresh {
+                value.known = true
+                value.blocked = true
+                value.nearLimit = true
+                value.observedAt = maxDate(value.observedAt, snapshot.observedAt)
+            }
+            if let spendControl = bucket.spendControl,
+               spendControl.isReached == true,
+               ProviderQuotaSnapshot.availability(for: spendControl, now: now).isFresh
+            {
+                let spendAge = now.timeIntervalSince(spendControl.observedAt)
+                if spendAge >= 0, spendAge <= shortWindowMaximumAge {
+                    value.known = true
+                    value.blocked = true
+                    value.nearLimit = true
+                    value.observedAt = maxDate(value.observedAt, spendControl.observedAt)
+                }
             }
             for window in bucket.windows {
-                let duration = window.windowDuration ?? (window.nativeRole == "five_hour" ? 18000 : window.nativeRole == "seven_day" ? 604_800 : nil)
+                let duration = window.windowDuration
+                    ?? (window.nativeRole == "five_hour" ? 18000 : window.nativeRole == "seven_day" ? 604_800 : nil)
                 let weekly = (duration ?? 0) >= 6 * 86400
                 let age = now.timeIntervalSince(window.observedAt)
-                // Weekly allowance and its reset time move slowly; a few hours' age still describes it.
-                guard age >= 0, age <= (weekly ? 6 * 3600 : 900), ProviderQuotaSnapshot.availability(for: window, now: now).isFresh else { continue }
+                let maxAge = weekly ? weeklyWindowMaximumAge : shortWindowMaximumAge
+                guard age >= 0, age <= maxAge,
+                      ProviderQuotaSnapshot.availability(for: window, now: now).isFresh else { continue }
+                value.observedAt = maxDate(value.observedAt, window.observedAt)
                 if window.isReached == true || bucket.isReached == true {
                     value.known = true
                     value.blocked = true
                     value.nearLimit = true
                 }
                 guard window.percent?.declaredUpperBound == 100,
-                      let used = window.percent?.usedPercentIfDerivable, used.isFinite, (0 ... 100).contains(used) else { continue }
+                      let used = window.percent?.usedPercentIfDerivable,
+                      used.isFinite, (0 ... 100).contains(used) else { continue }
                 value.known = true
                 value.blocked = value.blocked || used == 100
                 value.nearLimit = value.nearLimit || used >= 90
-                guard weekly, let duration, let reset = window.resetsAt else { continue }
-                let resetIn = reset.timeIntervalSince(now)
-                let remaining = resetIn / duration
-                guard remaining >= 0, remaining <= 1 else { continue }
-                // Forward-looking: a plan that just reset is not behind, while spare allowance that
-                // expires soon is. The floor bounds urgency in the final hours of a window.
-                let sparePace = (1 - used / 100) / max(remaining, 0.10)
-                value.weeklySparePace = min(value.weeklySparePace ?? .infinity, sparePace)
-                // Expiry preference uses only the account-wide allowance, not a model restriction.
-                if bucket.scope == .accountWide, resetIn < (value.weeklyResetIn ?? .infinity) {
-                    value.weeklyResetIn = resetIn
-                    value.weeklyHeadroom = 100 - used
+                value.worstUsedPercent = max(value.worstUsedPercent ?? 0, used)
+                let remainingShare = 1 - used / 100
+
+                if weekly {
+                    if let duration, let reset = window.resetsAt {
+                        let resetIn = reset.timeIntervalSince(now)
+                        let remainingTime = resetIn / duration
+                        guard remainingTime >= 0, remainingTime <= 1 else { continue }
+                        // Forward-looking: a plan that just reset is not behind, while spare allowance that
+                        // expires soon is. The floor bounds urgency in the final hours of a window.
+                        let sparePace = remainingShare / max(remainingTime, 0.10)
+                        value.weeklySparePace = min(value.weeklySparePace ?? .infinity, sparePace)
+                        // Expiry preference uses the primary pool allowance (account-wide or matched quota group),
+                        // never a narrow per-model restriction.
+                        if isPrimaryPoolScope, resetIn < (value.weeklyResetIn ?? .infinity) {
+                            value.weeklyResetIn = resetIn
+                            value.weeklyHeadroom = 100 - used
+                        }
+                    } else {
+                        // Untouched buckets (e.g. Antigravity epoch reset sentinels) report valid headroom
+                        // without a reset time. Score them at neutral full-window pace (remainingTime = 1.0)
+                        // without inventing expiry urgency.
+                        value.weeklySparePace = min(value.weeklySparePace ?? .infinity, remainingShare)
+                        if isPrimaryPoolScope, value.weeklyResetIn == nil {
+                            value.weeklyHeadroom = min(value.weeklyHeadroom ?? .infinity, 100 - used)
+                        }
+                    }
+                } else {
+                    value.shortRemaining = min(value.shortRemaining ?? .infinity, remainingShare)
+                    if let duration, let reset = window.resetsAt {
+                        let resetIn = reset.timeIntervalSince(now)
+                        let remainingTime = resetIn / duration
+                        if remainingTime >= 0, remainingTime <= 1 {
+                            let shortPace = remainingShare / max(remainingTime, 0.10)
+                            value.shortSparePace = min(value.shortSparePace ?? .infinity, shortPace)
+                            value.shortResetIn = min(value.shortResetIn ?? .infinity, resetIn)
+                        }
+                    }
                 }
             }
         }
         return value
     }
 
-    /// Why one plan is critical enough to bypass mixed routing.
+    /// Bounded, transitive desirability score in `[0, 1]` for comparing healthy quota pools.
+    /// Higher values indicate more available headroom / stronger reason to absorb work.
+    ///
+    /// Both weekly spare pace and short-window (5h) pressure map onto the same `q / (1 + q)` scale
+    /// where `0.5` represents exact on-pace consumption, `< 0.5` is tight/behind, and `> 0.5` is spare.
+    package static func score(_ reading: Reading, strategy: Strategy) -> Double? {
+        guard reading.known, !reading.blocked else { return nil }
+        let weeklyScore: Double? = reading.weeklySparePace.map { pace in
+            max(0, pace) / (1 + max(0, pace))
+        }
+        let shortScore: Double? = reading.shortRemaining.map { remaining in
+            let paceComponent = reading.shortSparePace.map { max(0, $0) / (1 + max(0, $0)) }
+                ?? (max(0, remaining) / (1 + max(0, remaining)))
+            // Smooth reserve penalty once short-window remaining drops below 30% (>70% used),
+            // so a provider at 85% 5h usage yields before hitting the 90% hard cliff.
+            let reserveComponent = min(1.0, max(0, remaining) / 0.30)
+            return min(paceComponent, reserveComponent)
+        }
+
+        let baseScore: Double
+        switch (weeklyScore, shortScore) {
+        case let (w?, s?):
+            baseScore = 0.65 * w + 0.35 * s
+        case let (w?, nil):
+            baseScore = w
+        case let (nil, s?):
+            baseScore = s
+        case (nil, nil):
+            return nil
+        }
+
+        guard strategy == .expiringQuota,
+              !reading.nearLimit,
+              let resetIn = reading.weeklyResetIn,
+              resetIn < 48 * 3600,
+              let headroom = reading.weeklyHeadroom,
+              headroom >= 20,
+              (reading.shortRemaining ?? 1.0) >= 0.25
+        else { return baseScore }
+
+        let urgency = max(0, min(1, 1 - resetIn / (48 * 3600)))
+        let expiryBonus = (headroom / 100) * urgency
+        // Strictly additive, bounded lift so entering the expiring guard can never reduce score.
+        return baseScore + (1 - baseScore) * 0.20 * expiryBonus
+    }
+
+    /// Why one pool is critical enough to narrow mixed routing.
     package enum OverrideReason: String {
-        /// The other plan is exhausted or at least 90% used.
+        /// Another pool is exhausted or at least 90% used.
         case limit
         /// Significant unused weekly allowance resets soon.
         case expiring
-        /// Unused allowance per remaining time is far higher than the other plan's.
+        /// Unused allowance per remaining time is far higher than the other pool's.
         case lopsided
     }
 
@@ -80,6 +211,17 @@ package enum ProviderUsageBalancePolicy {
         package static let standard = Self()
     }
 
+    /// Whether `candidate` has significant unused weekly allowance resetting soon while remaining healthy.
+    package static func isExpiringSoon(
+        _ candidate: Reading,
+        thresholds: OverrideThresholds = .standard
+    ) -> Bool {
+        candidate.known && !candidate.blocked && !candidate.nearLimit
+            && (candidate.shortRemaining ?? 1.0) >= 0.25
+            && (candidate.weeklyResetIn ?? .infinity) <= thresholds.expiringWithin
+            && (candidate.weeklyHeadroom ?? 0) >= thresholds.expiringMinimumUnused
+    }
+
     /// Whether `candidate` should receive all work instead of `other`. The candidate's own reading must
     /// be known. Significant allowance about to expire wins even when the other plan's usage is unknown:
     /// unknown usage is never a reason to let known allowance expire unused.
@@ -90,8 +232,7 @@ package enum ProviderUsageBalancePolicy {
     ) -> OverrideReason? {
         guard candidate.known, !candidate.blocked, !candidate.nearLimit else { return nil }
         if other.blocked || (other.known && other.nearLimit) { return .limit }
-        let expiringSoon = (candidate.weeklyResetIn ?? .infinity) <= thresholds.expiringWithin
-            && (candidate.weeklyHeadroom ?? 0) >= thresholds.expiringMinimumUnused
+        let expiringSoon = isExpiringSoon(candidate, thresholds: thresholds)
         guard other.known, let spare = candidate.weeklySparePace, let otherSpare = other.weeklySparePace else {
             return expiringSoon ? .expiring : nil
         }
@@ -100,21 +241,30 @@ package enum ProviderUsageBalancePolicy {
         return nil
     }
 
-    /// Identical inputs always yield the same decision. Unknown/stale readings do not attract work.
+    /// Identical inputs always yield the same decision. Unknown/stale readings do not attract work,
+    /// and scoring is transitive so A and B can never mutually prefer one another.
     package static func preferPeer(base: Reading, peer: Reading, strategy: Strategy) -> Bool {
         guard !peer.nearLimit, !peer.blocked else { return false }
         if base.blocked { return true }
-        guard base.known, peer.known else { return false }
-        if base.nearLimit { return true }
+        if base.nearLimit { return peer.known }
         switch strategy {
-        case .nearLimits: return false
+        case .nearLimits:
+            return false
         case .expiringQuota:
-            if let reset = peer.weeklyResetIn, reset <= 86400,
-               (peer.weeklyHeadroom ?? 0) >= 20, reset < (base.weeklyResetIn ?? .infinity) { return true }
+            // Known expiring weekly allowance should not expire unused just because the starting
+            // provider's usage is currently unknown or stale.
+            if !base.known, isExpiringSoon(peer) { return true }
             fallthrough
         case .evenPace:
-            guard let origin = base.weeklySparePace, let destination = peer.weeklySparePace else { return false }
-            return destination - origin >= 0.15
+            guard base.known, peer.known,
+                  let origin = score(base, strategy: strategy),
+                  let destination = score(peer, strategy: strategy) else { return false }
+            return destination - origin >= switchScoreHysteresis
         }
+    }
+
+    private static func maxDate(_ lhs: Date?, _ rhs: Date) -> Date {
+        guard let lhs else { return rhs }
+        return max(lhs, rhs)
     }
 }

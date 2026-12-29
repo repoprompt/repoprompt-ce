@@ -4,8 +4,20 @@ import RepoPromptProviderQuota
 
 /// Only the installed CLI owns this sign-in. Managed ACP profiles may use another account.
 enum AntigravityCLIUsageSource {
-    static func read(_ context: ProviderQuotaReadContext) async throws -> ProviderQuotaSnapshot {
-        guard context.userInitiated else { throw ProviderQuotaReadError.needsConsent }
+    /// True when Agent Mode launches the same installed `agy` binary and global CLI sign-in
+    /// that `agy usage --json` reads (i.e. no legacy managed ACP server bundle overrides it).
+    static func sharesRuntimeWithAgentMode(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        AntigravityRuntimeManager.installedRuntimeSync() == nil
+            && AntigravityCLILocator.installedCommand(environment: environment) != nil
+    }
+
+    static func read(
+        _ context: ProviderQuotaReadContext,
+        allowAdvisoryRead: Bool = false
+    ) async throws -> ProviderQuotaSnapshot {
+        guard context.userInitiated || allowAdvisoryRead else { throw ProviderQuotaReadError.needsConsent }
         try ProviderProcessLaunchPolicy.check()
         try Task.checkCancellation()
         let environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)

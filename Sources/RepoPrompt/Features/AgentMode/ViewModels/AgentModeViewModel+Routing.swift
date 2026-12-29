@@ -2,12 +2,14 @@ import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptProviderQuota
 
 extension AgentModeViewModel {
     typealias GlobalModelRoutingError = AgentTaskRoutingPolicy.GlobalModelRoutingError
 
     private struct RoutedSelectionRollback {
         let target: AgentRoutingExecutableTarget
+        var claudeEffortRaw: String?
     }
 
     func modelRouterPillProps(tabID: UUID? = nil) -> AgentModelRouterPillProps {
@@ -53,6 +55,68 @@ extension AgentModeViewModel {
             routedModelDisplayName: routedModelDisplayName,
             usageBalancing: configuration.usageBalancing.enabled
         )
+    }
+
+    func usageBalancingPillProps(tabID: UUID? = nil) -> AgentUsageBalancingPillProps {
+        let currentTabID = tabID ?? currentTabID
+        let activeSession = currentTabID.flatMap { sessions[$0] }
+        let config = modelRouterSettingsStore.usageBalancingConfiguration()
+        let movedAudit = activeSession?.automationTurnAudit.last(where: { $0.router.usageBalancingReason != nil })
+        let movedModelDisplayName: String? = if let session = activeSession,
+                                                let audit = movedAudit,
+                                                let modelRaw = audit.router.chosenModelRaw,
+                                                modelRaw == session.selectedModelRaw,
+                                                (audit.router.usageBalancingProviderRaw ?? audit.acceptedProviderRaw) == session.selectedAgent.rawValue
+        {
+            routedModelDisplayName(
+                rawModel: modelRaw,
+                reasoningEffortRaw: session.selectedAgent.usesClaudeTooling
+                    ? session.selectedClaudeEffortRaw
+                    : session.selectedReasoningEffortRaw,
+                agentKind: session.selectedAgent,
+                showsEffort: !modelRouterSettingsStore.autoEffortEnabled()
+            )
+        } else {
+            nil
+        }
+        let lastReasonSummary: String? = if let reason = movedAudit?.router.usageBalancingReason {
+            AgentUsageBalancer.humanReadableReason(reason)
+        } else if let decision = modelRouterRuntime?.usageBalancer?.lastDecision, decision.moved {
+            AgentUsageBalancer.humanReadableReason(decision.reason)
+        } else {
+            nil
+        }
+        let poolStatusSummary: String? = if config.enabled, let balancer = modelRouterRuntime?.usageBalancer {
+            Self.compactPoolStatusSummary(diagnostics: balancer.poolDiagnostics(strategy: config.preset.strategy))
+        } else {
+            nil
+        }
+        return AgentUsageBalancingPillProps(
+            isOn: config.enabled,
+            strategyTitle: config.preset.title,
+            movedModelDisplayName: movedModelDisplayName,
+            lastReasonSummary: lastReasonSummary,
+            poolStatusSummary: poolStatusSummary
+        )
+    }
+
+    private static func compactPoolStatusSummary(diagnostics: [ProviderUsagePoolDiagnostic]) -> String? {
+        let known = diagnostics.compactMap { diag -> String? in
+            guard diag.reading.known else { return nil }
+            let label = AgentUsageBalancer.diagnosticPools.first(where: { $0.quotaPoolID == diag.quotaPoolID })?.label ?? diag.quotaPoolID
+            if diag.reading.blocked { return "\(label): limit" }
+            if let used = diag.reading.worstUsedPercent {
+                return "\(label): \(Int(used.rounded()))% used"
+            }
+            return "\(label): ok"
+        }
+        return known.isEmpty ? nil : known.joined(separator: " · ")
+    }
+
+    func toggleUsageBalancing() {
+        let current = modelRouterSettingsStore.usageBalancingConfiguration().enabled
+        modelRouterSettingsStore.setUsageBalancingEnabled(!current)
+        ui.statusPills.update(makeStatusPillsSnapshot())
     }
 
     private func routedModelDisplayName(
@@ -293,7 +357,7 @@ extension AgentModeViewModel {
                     routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
                 )
             }
-            let baseline = RoutedSelectionRollback(target: executableTarget(for: session))
+            let baseline = RoutedSelectionRollback(target: executableTarget(for: session), claudeEffortRaw: session.selectedClaudeEffortRaw)
             guard applyRoutingTarget(selected, to: session, policy: routing) else {
                 return await submitUserTurnAfterAutoEffort(
                     text: text, claim: claim, session: session, destinationTabID: destinationTabID,
@@ -302,6 +366,9 @@ extension AgentModeViewModel {
             }
             routedAudit.chosenModelRaw = selected.target.modelRaw
             routedAudit.chosenEffortRaw = selected.target.reasoningEffortRaw
+            if routedAudit.usageBalancingReason != nil {
+                routedAudit.usageBalancingProviderRaw = selected.target.agentRaw
+            }
             guard claim.ownsInput(to: session),
                   modelRouterSettingsStore.modelRouterConfiguration().revision == configuration.revision,
                   freshTaskRoutingEligibility(session: session, text: text)
@@ -393,10 +460,16 @@ extension AgentModeViewModel {
         guard claim.ownsInput(to: session)
         else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
         if let routerAudit, routerAudit.usageBalancingReason != nil {
-            guard modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled,
+            let expectedEffortMatches: Bool = if session.selectedAgent.usesClaudeTooling {
+                routerAudit.chosenEffortRaw == session.selectedReasoningEffortRaw
+                    || routerAudit.chosenEffortRaw == session.selectedClaudeEffortRaw
+            } else {
+                routerAudit.chosenEffortRaw == session.selectedReasoningEffortRaw
+            }
+            guard modelRouterSettingsStore.usageBalancingConfiguration().enabled,
                   routerAudit.chosenModelRaw == session.selectedModelRaw,
                   routerAudit.usageBalancingProviderRaw == session.selectedAgent.rawValue,
-                  routerAudit.chosenEffortRaw == session.selectedReasoningEffortRaw
+                  expectedEffortMatches
             else {
                 return .blocked(message: "The usage-balanced selection changed before submission. Send again with the current selection.")
             }
@@ -467,6 +540,17 @@ extension AgentModeViewModel {
             modelRouterSettingsStore: modelRouterSettingsStore, modelRouterRuntime: modelRouterRuntime,
             availability: { self.modelRouterAvailabilityContext },
             workspaceID: { self.workspaceManager?.activeWorkspaceID }
+        )
+    }
+
+    func routeSubagentDecisionIfEnabled(
+        task: String,
+        surface: AgentModelCatalog.AgentSelectionSurface,
+        baseline: AgentRoutingExecutableTarget? = nil,
+        allowUsageBalance: Bool = true
+    ) async throws -> AgentTaskRoutingPolicy.SubagentRoutingDecision? {
+        try await taskRoutingPolicy.routeSubagentDecisionIfEnabled(
+            task: task, surface: surface, baseline: baseline, allowUsageBalance: allowUsageBalance
         )
     }
 
@@ -571,14 +655,21 @@ extension AgentModeViewModel {
     }
 
     private func restoreRoutingSelection(_ rollback: RoutedSelectionRollback, on session: TabSession) {
-        restoreUsageStartingTarget(rollback.target, on: session)
+        restoreUsageStartingTarget(rollback.target, claudeEffortRaw: .some(rollback.claudeEffortRaw), on: session)
     }
 
-    func restoreUsageStartingTarget(_ target: AgentRoutingExecutableTarget, on session: TabSession) {
+    func restoreUsageStartingTarget(
+        _ target: AgentRoutingExecutableTarget,
+        claudeEffortRaw: String?? = nil,
+        on session: TabSession
+    ) {
         guard let agent = AgentProviderKind(rawValue: target.agentRaw) else { return }
         session.selectedAgent = agent
         session.selectedModelRaw = target.modelRaw
         session.selectedReasoningEffortRaw = target.reasoningEffortRaw
+        if agent.usesClaudeTooling, let claudeEffortRaw {
+            session.selectedClaudeEffortRaw = claudeEffortRaw
+        }
         session.acpModelParameterSelections = target.modelParameters
         if session.tabID == currentTabID {
             applySessionToBindings(session)

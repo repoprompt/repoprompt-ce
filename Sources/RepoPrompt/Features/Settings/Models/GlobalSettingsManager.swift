@@ -295,25 +295,31 @@ extension GlobalSettingsStore {
             customInstructions: customInstructions,
             validity: validity,
             revision: modelRouterSettingsRevision,
-            usageBalancing: AgentUsageBalancingConfiguration(
-                enabled: stored?.usageBalancingEnabled == true && AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) != nil,
-                preset: AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) ?? .evenPace,
-                overrideRouter: stored?.usageBalancingOverride == true
-            ),
+            usageBalancing: usageBalancingConfiguration(),
             allowPaidFastRouting: stored?.allowPaidFastRouting == true
         )
     }
 
+    func usageBalancingConfiguration() -> AgentUsageBalancingConfiguration {
+        let stored = scalarPreferences.modelRouter
+        return AgentUsageBalancingConfiguration(
+            enabled: stored?.usageBalancingEnabled == true && AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) != nil,
+            preset: AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) ?? .evenPace,
+            overrideRouter: stored?.usageBalancingOverride == true,
+            revision: usageBalancingSettingsRevision
+        )
+    }
+
     func setUsageBalancingEnabled(_ enabled: Bool) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingEnabled = enabled }
+        updateUsageBalancingScalar(commit: true) { $0.usageBalancingEnabled = enabled }
     }
 
     func setUsageBalancingPreset(_ preset: AgentUsageBalancingPreset) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingPreset = preset.rawValue }
+        updateUsageBalancingScalar(commit: true) { $0.usageBalancingPreset = preset.rawValue }
     }
 
     func setUsageBalancingOverride(_ enabled: Bool) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingOverride = enabled }
+        updateUsageBalancingScalar(commit: true) { $0.usageBalancingOverride = enabled }
     }
 
     func setAllowPaidFastRouting(_ enabled: Bool) {
