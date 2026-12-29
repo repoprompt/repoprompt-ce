@@ -1090,7 +1090,8 @@ extension AgentManageMCPToolService {
         reference: String,
         workspace: WorkspaceModel,
         targetWindow: WindowState,
-        agentModeVM: AgentModeViewModel
+        agentModeVM: AgentModeViewModel,
+        expectedWorkspace: Value? = nil
     ) async throws -> HandoffSessionInfo {
         let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let referenceUUID = UUID(uuidString: normalizedReference) else {
@@ -1119,6 +1120,10 @@ extension AgentManageMCPToolService {
             case .otherWindowPresented, .conflicting, .unavailable:
                 throw MCPError.invalidParams("The session has no available writer in this window.")
             }
+
+            try AgentMCPCanonicalSessionResolver.checkWorkspace(
+                expectedWorkspace, active: workspace.id, owner: writer?.identity.workspaceID ?? workspace.id
+            )
 
             // The local binding census collapses equal IDs. Count physical claims as well,
             // including duplicate copies of the same tab/session pair and stashed tabs.
@@ -1152,6 +1157,8 @@ extension AgentManageMCPToolService {
             } else {
                 liveName = AgentMCPCanonicalSessionResolver.displayName(for: writer)
             }
+            let sourceProviderID = session.selectedAgent.rawValue
+            let sourceModelRaw = session.selectedModelRaw
             guard session.permitsBoundOperationAndSave else {
                 throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The session transcript is unavailable.")
             }
@@ -1161,6 +1168,9 @@ extension AgentManageMCPToolService {
                 name: liveName,
                 transcript: session.transcript,
                 sourceTabID: isLocal ? session.tabID : nil,
+                sourceWorkspaceID: writer.identity.workspaceID,
+                sourceProviderID: sourceProviderID,
+                sourceModelRaw: sourceModelRaw,
                 sourceTabName: liveName,
                 sourceAgentName: session.selectedAgent.displayName,
                 sourceModelName: agentModeVM.modelDisplayName(
@@ -1198,6 +1208,9 @@ extension AgentManageMCPToolService {
             name: persisted.name,
             transcript: persisted.transcript ?? .empty,
             sourceTabID: nil,
+            sourceWorkspaceID: workspace.id,
+            sourceProviderID: persisted.agentKind,
+            sourceModelRaw: persisted.agentModel,
             sourceTabName: sourceTabName,
             sourceAgentName: agentName,
             sourceModelName: modelName,

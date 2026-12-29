@@ -2655,6 +2655,7 @@ package enum CLIMode {
     case interactive(InteractiveOptions)
     case exec(ExecOptions)
     case policyAdministration([String])
+    case exportChatGPTPlugin([String])
     case agentsMapSend(validArguments: Bool)
     case externalClientSend(validArguments: Bool)
 }
@@ -2685,6 +2686,9 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
     }
     if args.first == "policy" {
         return .policyAdministration(Array(args.dropFirst()))
+    }
+    if args.first == "--export-chatgpt-plugin" {
+        return .exportChatGPTPlugin(Array(args.dropFirst()))
     }
     var hasNonBackendUserArgs = false
     var interactiveOptions = InteractiveOptions()
@@ -3088,6 +3092,7 @@ func printUsage() {
 
     QUICK START:
         __RPCE_CLI__ --launch-app                       Launch RepoPrompt app
+        __RPCE_CLI__ --export-chatgpt-plugin <dir>      Save a local ChatGPT marketplace in a new directory
         __RPCE_CLI__ -e 'windows'                       List open windows (get ID)
         __RPCE_CLI__ -w 1 -e 'select set src/'          Select files for context
         __RPCE_CLI__ -w 1 -e 'chat "Explain this code" --new'   Start new chat

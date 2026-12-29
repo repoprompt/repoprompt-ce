@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "rpce_chatgpt": {
+      "type": "stdio",
+      "command": "/Applications/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp",
+      "args": ["--backend", "app"],
+      "startup_timeout_sec": 60,
+      "tool_timeout_sec": 10000
+    }
+  }
+}

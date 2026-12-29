@@ -1,0 +1,12 @@
+{
+  "name": "repoprompt-ce-desktop",
+  "interface": { "displayName": "RepoPrompt CE" },
+  "plugins": [
+    {
+      "name": "repoprompt-ce",
+      "source": { "source": "local", "path": "./plugins/repoprompt-ce" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

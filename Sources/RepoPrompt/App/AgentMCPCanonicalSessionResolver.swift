@@ -18,6 +18,16 @@ enum AgentMCPCanonicalSessionResolver {
         case unavailable(AgentSessionRuntimeStore.Unavailable)
     }
 
+    /// An explicit panel destination can only narrow the caller's existing
+    /// authority. Unscoped MCP clients can still reach a retained host after
+    /// switching windows, even when the owner is in a different workspace.
+    static func checkWorkspace(_ expected: Value?, active: UUID?, owner: UUID?) throws {
+        guard let expected else { return }
+        guard let value = expected.stringValue, let id = UUID(uuidString: value), id == active, id == owner else {
+            throw MCPError.invalidParams("Cannot verify the session in the expected workspace.")
+        }
+    }
+
     static func resolveLiveTarget(
         sessionID: UUID,
         agentModeVM: AgentModeViewModel
@@ -422,7 +432,8 @@ extension AgentRunMCPToolService {
                 workflow: workflow,
                 delivery: delivery,
                 warning: args["timeout_seconds"] != nil
-                    ? "Ignoring timeout_seconds because wait=false; the steering instruction was accepted without waiting." : nil
+                    ? "Ignoring timeout_seconds because wait=false; the steering instruction was accepted without waiting." : nil,
+                isDispatchReceipt: true
             )
         }
 
@@ -453,7 +464,7 @@ extension AgentRunMCPToolService {
             installed = context
         }
 
-        let read = capturedCanonicalRunReadAccess(writer: writer)
+        let originalControl = session.mcpControlContext
         let delivery: AgentMCPInstructionDispatch
         do {
             if session.runState.isActive || session.instructionContinuation != nil {
@@ -497,6 +508,7 @@ extension AgentRunMCPToolService {
             throw error
         }
         await Task.yield()
+        let read = steerReceiptAccess(runtime: writer.scope.mcp, session: session, original: originalControl)
         let snapshot = await read.snapshot(sessionID)
         return try await completeSteer(
             args,
@@ -506,6 +518,22 @@ extension AgentRunMCPToolService {
             delivery: delivery,
             read: read
         )
+    }
+
+    /// A resumed turn can renew an expired registration on its existing
+    /// activation. Capture that registration for the receipt and wait, but
+    /// never follow a replacement writer or activation with the same UUID.
+    func steerReceiptAccess(
+        runtime: AgentSessionMCPRuntime, session: AgentTabSession, original: AgentMCPControlContext?,
+        agentModeVM: AgentModeViewModel? = nil
+    ) -> RunReadAccess {
+        guard let original, let current = session.mcpControlContext,
+              current.activationID == original.activationID, current.writerIdentity == original.writerIdentity,
+              runtime.controlRead(sessionID: original.sessionID, registration: current.registration).session === session
+        else {
+            return capturedRunReadAccess([:])
+        }
+        return capturedRunReadAccess([original.sessionID: runtime], agentModeVM: agentModeVM)
     }
 
     func capturedCanonicalRunReadAccess(writer: AgentSessionRuntimeStore.Writer) -> RunReadAccess {

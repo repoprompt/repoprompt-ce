@@ -115,6 +115,7 @@ extension MCPDomainCanonicalToolDefinitions {
                 "model_parameters": modelParametersProp(operations: "start"),
                 "op": stringProp("Operation.", enum: ["start", "poll", "wait", "cancel", "steer", "respond"]),
                 "response": stringProp("[respond] Canonical top-level scalar string. For approvals, pass one advertised response option, for example response=\"accept\"; decision and nested response objects are unsupported. For instructions and questions, pass response text. For MCP elicitation, pass accept, decline, or cancel; a non-action string is sent as content.response."),
+                "expected_workspace_id": stringProp("[poll, steer] Optional workspace UUID for a single session. Reject a different active workspace or live owner."),
                 "session_id": stringProp("[poll, wait, cancel, steer, respond] Session UUID returned by a prior start/steer response. Do not fabricate it. Not accepted by start — use steer to continue an existing session."),
                 "session_ids": arrayProp("[wait, poll] Array of session UUIDs. For wait: returns when the first session reaches an interesting state, alongside current snapshots for all requested sessions. For poll: returns all current snapshots. Mutually exclusive with session_id.", items: stringProp()),
                 "session_name": stringProp("[start] Display name for a new session."),
@@ -143,15 +144,19 @@ extension MCPDomainCanonicalToolDefinitions {
         var properties: [String: Value] = [
             "include_file_contents": boolProp("[extract_handoff] Include file contents only when the source session is live and its tab is active. Default false."),
             "inline": boolProp("[extract_handoff] Include handoff_xml in the response. Default true without output_path, false with output_path."),
-            "limit": intProp("[list_sessions, get_log] Max results."),
+            "library": stringProp("[list_sessions, app desktop] Page through recent, pinned or active sessions with sidebar metadata. Requires an administrative connection.", enum: ["recent", "pinned", "active"]),
+            "limit": intProp("[list_sessions, get_log] Max results. Library pages default to 30 and accept 1 through 100."),
+            "query": stringProp("[list_sessions, library only] Search all matching session names, groups, model IDs and states before paging. Max 512 UTF-8 bytes."),
             "max_tool_args_characters": intProp("[extract_handoff] Tool argument character budget; clamped to 0...20000. Default 2000."),
             "max_transcript_items": intProp("[extract_handoff] Transcript item budget; clamped to 1...1000. Default 200."),
             "model_id": stringProp("[create_session, resume_session] Role label from list_agents task_labels (explore, engineer, pair, design — resolved via effective workspace or global role defaults), or an explicit compound model_id from list_agents agents[].models[].model_id. On create_session, a compound model_id assigns no task role. On resume_session, a matching MCP control context keeps its task role even if model_id is supplied; otherwise an omitted or compound model_id installs none. See the tool description."),
             "model_parameters": modelParametersProp(operations: "create_session, resume_session"),
-            "offset": intProp("[get_log] Turn offset."),
+            "tail": boolProp("[get_log] Read the newest limit turns. Do not supply offset with tail=true."),
+            "offset": intProp("[get_log] Turn offset. [list_sessions, library only] Zero-based result offset."),
             "output_path": stringProp("[extract_handoff] Absolute output path (or ~/...) for the handoff XML. When set, inline XML is omitted unless inline=true."),
             "overwrite": boolProp("[extract_handoff] Whether output_path may replace an existing file. Default true."),
             "roles_only": boolProp("[list_agents] When true, return only the authoritative role-label mapping (task_labels) and omit the explicit per-agent target catalog. Default false."),
+            "expected_workspace_id": stringProp("[get_log] Optional workspace UUID. Reject a different active workspace or live owner."),
             "session_id": stringProp("[get_log, extract_handoff, resume_session, stop_session] Session UUID."),
             "session_ids": arrayProp("[cleanup_sessions] Array of 1...256 unique valid session UUID strings. Any non-string, invalid UUID, or duplicate rejects the entire request before lookup or mutation.", items: stringProp()),
             "session_name": stringProp("[create_session] Display name for a new session."),
@@ -174,7 +179,7 @@ extension MCPDomainCanonicalToolDefinitions {
 
             - `list_agents`: Returns top-level `task_labels` as the authoritative role-label→model mapping (explore, engineer, pair, design), plus `agents[].models[]` with explicit compound `model_id` targets for callers that want to pin a specific agent/model/effort. Use `task_labels` entries for role-based routing; use `agents[].models[].model_id` for exact selections. Pass `roles_only=true` to return only `task_labels` and omit the explicit per-agent target catalog.
             - `list_sessions`: Browse sessions. Returns `session_id` for each session. Filter by MCP-facing `state` (e.g. `running`, `waiting_for_input`, `completed`, `failed`). When called from agent mode, automatically scopes to sessions spawned by the current agent session.
-            - `get_log`: Read faithful transcript XML for a session, preserving visible assistant/tool order without handoff compaction or narration pruning. Use `offset`/`limit` to page by turns.
+            - `get_log`: Read faithful transcript XML for a session, preserving visible assistant/tool order without handoff compaction or narration pruning. Use `offset`/`limit` to page by turns or `tail=true` and `limit` for the newest page.
             - `extract_handoff` (`handoff` alias): Export the full `<forked_session ...>` handoff XML for a live or persisted session. Persisted sessions export transcript-only payloads; `include_file_contents` is accepted only for a live source tab that is currently active so file selection can be snapshotted reliably. Use `output_path` to write to a file; inline XML is returned by default only when no output path is provided.
             - `create_session` / `resume_session`: Create or resume a session with a specific `model_id`.
             - `stop_session`: Stop a live session.
@@ -188,7 +193,7 @@ extension MCPDomainCanonicalToolDefinitions {
             **Deletion**: `cleanup_sessions` is administrative/human control only. Agent Mode sessions may retire or archive targets under user-approved scopes; \(includeOwnedSubagentCleanup ? "they cannot delete persisted sessions with `cleanup_sessions`." : "they cannot delete persisted sessions, including their own children.")
             """,
             inputSchema: objectSchema(
-                description: "Provide `op` plus operation-specific fields.\n\n**list_agents**: roles_only?\n**list_workflows**: no additional fields\n**list_sessions**: agent?, state?, limit?\n**get_log**: session_id (required), offset?, limit?\n**extract_handoff / handoff**: session_id (required), up_to_item_id?, include_file_contents?, output_path?, overwrite?, inline?, max_transcript_items?, max_tool_args_characters?\n**create_session**: model_id?, session_name?\n**resume_session**: session_id (required), model_id?\n**stop_session**: session_id (required)\n**cleanup_sessions**: session_ids (required, array of 1...256 session UUIDs)\n\nDefault extraction behavior: `extract_handoff` (or alias `handoff`) returns `handoff_xml` inline when `output_path` is omitted. When `output_path` is provided, XML is written to disk and omitted from the response unless `inline=true`. `output_path` must be absolute (or `~/...`); CLI shorthand resolves relative paths before calling MCP.",
+                description: "Provide `op` plus operation-specific fields.\n\n**list_agents**: roles_only?\n**list_workflows**: no additional fields\n**list_sessions**: agent?, state?, limit?, library?, query?, offset?\n**get_log**: session_id (required), offset?, limit?\n**extract_handoff / handoff**: session_id (required), up_to_item_id?, include_file_contents?, output_path?, overwrite?, inline?, max_transcript_items?, max_tool_args_characters?\n**create_session**: model_id?, session_name?\n**resume_session**: session_id (required), model_id?\n**stop_session**: session_id (required)\n**cleanup_sessions**: session_ids (required, array of 1...256 session UUIDs)\n\nDefault extraction behavior: `extract_handoff` (or alias `handoff`) returns `handoff_xml` inline when `output_path` is omitted. When `output_path` is provided, XML is written to disk and omitted from the response unless `inline=true`. `output_path` must be absolute (or `~/...`); CLI shorthand resolves relative paths before calling MCP.",
                 properties: properties,
                 required: ["op"]
             ),
@@ -443,7 +448,7 @@ extension MCPDomainCanonicalToolDefinitions {
         **Caching**: Registered workspace selections bypass the ~90-second cross-workspace inventory cache and validate that workspace index signature on each read. Unfiltered and legacy partial-name discovery retain that cache, so recent sessions may not appear there until it expires. `get_session` first resolves the exact session filename without a full inventory scan, then retains one cache-bypassed fresh-scan fallback for just-saved sessions; transcript content is signature-checked and cache-invalidated when the session file changes.
         """,
         inputSchema: objectSchema(
-            description: "Provide `op` plus operation-specific fields.\n\n**list_sessions**: workspace?, agent_kind?, model?, touched_file?, date_from?, date_to?, sort?, limit?, idle_threshold_minutes?, max_sessions_scanned?\n**search**: query (required), workspace?, session_id?, source?, date_from?, date_to?, limit?, max_sessions_scanned?, include_turn_request_text?\n**get_session**: session_id (required), around_turn? + context_turns?, or turn_start? + turn_end?, roles?, max_chars?\n**time**: group_by (required), workspace?, session_id?, date_from?, date_to?, limit?, include_details?, idle_threshold_minutes?, max_sessions_scanned?",
+            description: "Provide `op` plus operation-specific fields.\n\n**list_sessions**: workspace?, agent_kind?, model?, touched_file?, date_from?, date_to?, sort?, limit?, idle_threshold_minutes?, max_sessions_scanned?\n**search**: query (required), workspace?, session_id?, source?, date_from?, date_to?, limit?, max_sessions_scanned?, include_turn_request_text?\n**get_session**: session_id (required), workspace?, around_turn? + context_turns?, or turn_start? + turn_end?, roles?, max_chars?\n**time**: group_by (required), workspace?, session_id?, date_from?, date_to?, limit?, include_details?, idle_threshold_minutes?, max_sessions_scanned?",
             properties: [
                 "agent_kind": stringProp("[list_sessions] Agent kind filter (e.g. claudeCodeGLM, codexExec, acp)."),
                 "around_turn": intProp("[get_session] Turn index to inspect, usually copied from a search result. Returns a small window around this turn."),
@@ -467,7 +472,7 @@ extension MCPDomainCanonicalToolDefinitions {
                 "touched_file": stringProp("[list_sessions] Filter sessions that edited or read this file path."),
                 "turn_end": intProp("[get_session] Inclusive end turn for a bounded range. Max returned span is 20 turns."),
                 "turn_start": intProp("[get_session] Inclusive start turn for a bounded range. Requires no around_turn. Max returned span is 20 turns."),
-                "workspace": stringProp("Registered workspace UUID or unique exact current name (case-insensitive, trimmed); otherwise bounded legacy partial-name or Workspace-* directory discovery. Ambiguous/unavailable selections are incomplete.")
+                "workspace": stringProp("Registered workspace UUID or unique exact current name. With get_session a supplied workspace must resolve exactly and contain the session. Other operations also support bounded legacy partial-name discovery.")
             ],
             required: ["op"]
         ),

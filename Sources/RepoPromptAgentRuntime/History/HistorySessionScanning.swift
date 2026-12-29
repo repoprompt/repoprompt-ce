@@ -24,6 +24,12 @@ package protocol HistorySessionScanning: Sendable {
         requestBudget: HistoryRequestBudget
     ) async throws -> HistoryInventoryScan
 
+    /// Resolve exactly one registered workspace. A scanner without a registry returns nil.
+    /// Never fall back to the full inventory for a scoped transcript read.
+    func scanRegisteredWorkspace(
+        matching workspace: String?, requestBudget: HistoryRequestBudget
+    ) async throws -> HistoryInventoryScan?
+
     /// Cache-bypassed budget-aware inventory used by the just-saved session fallback.
     func scanWorkspacesRefreshing(matching workspace: String?) async throws -> HistoryInventoryScan
     func scanWorkspacesRefreshing(
@@ -102,6 +108,12 @@ package protocol HistorySessionScanning: Sendable {
 }
 
 package extension HistorySessionScanning {
+    func scanRegisteredWorkspace(
+        matching _: String?, requestBudget _: HistoryRequestBudget
+    ) async throws -> HistoryInventoryScan? {
+        nil
+    }
+
     func scanWorkspaces(matching _: String?) async throws -> HistoryInventoryScan {
         try await HistoryInventoryScan(workspaces: scanAllWorkspaces())
     }

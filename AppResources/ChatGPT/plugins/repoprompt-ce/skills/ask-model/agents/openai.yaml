@@ -1,0 +1,6 @@
+interface:
+  display_name: "Ask Model"
+  short_description: "Send work to a model available in RepoPrompt CE"
+  default_prompt: "Use $ask-model to show which models are available for this project."
+policy:
+  allow_implicit_invocation: false

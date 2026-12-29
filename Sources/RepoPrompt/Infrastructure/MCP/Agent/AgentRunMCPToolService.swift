@@ -259,6 +259,9 @@ struct AgentRunMCPToolService {
         guard let operation = Operation(rawValue: raw) else {
             throw MCPError.invalidParams("Unsupported agent_run op '\(raw)'. Use start, poll, wait, cancel, steer, or respond.")
         }
+        if args["expected_workspace_id"] != nil, (operation != .poll && operation != .steer) || args["session_ids"] != nil {
+            throw MCPError.invalidParams("expected_workspace_id requires a single agent_run poll or steer.")
+        }
         return operation
     }
 

@@ -277,13 +277,42 @@ package enum HistoryMCPToolService {
             return nil
         }
 
-        // Resolve the exact session filename first. A cache hit performs no filesystem
-        // inventory scan; a cold hit stats workspace session paths without decoding
-        // indexes. Only a miss uses the just-saved cache-bypassed inventory fallback.
-        let directLookup = try await scanner.locateSession(
-            sessionID: sessionID,
-            requestBudget: requestBudget
-        )
+        let directLookup: HistoryDirectSessionLookup
+        var registeredLocation: HistoryWorkspaceLocation?
+        if let argument = args["workspace"] {
+            // A session UUID can exist in more than one workspace. A scoped read
+            // must use the selected index and retain its authority through a cache
+            // hit. Never widen a miss to the global filename lookup.
+            guard let selector = argument.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !selector.isEmpty
+            else {
+                return .error(HistoryErrorReply(error: "Specify a workspace UUID or exact registered name."))
+            }
+            guard let scan = try await scanner.scanRegisteredWorkspace(matching: selector, requestBudget: requestBudget) else {
+                return .error(HistoryErrorReply(error: "Cannot verify the requested workspace. Select a registered workspace."))
+            }
+            guard scan.workspaces.count == 1, let scope = scan.workspaces.first,
+                  let owner = scope.registeredLocation, owner.workspaceID == scope.workspaceID,
+                  UUID(uuidString: selector).map({ $0 == owner.workspaceID }) ?? (owner.name.caseInsensitiveCompare(selector) == .orderedSame),
+                  let record = scope.records.first(where: { $0.id == sessionID }),
+                  record.workspaceID == nil || record.workspaceID == owner.workspaceID
+            else {
+                return .error(HistoryErrorReply(
+                    error: "No verified session in this workspace. Refresh its history before opening the session.",
+                    retryable: scan.diagnostics.contains { $0.makesInventoryIncomplete && $0.retryable },
+                    scanTruncated: scan.isTruncated,
+                    scanDiagnostics: scan.diagnostics.isEmpty ? nil : scan.diagnostics
+                ))
+            }
+            registeredLocation = owner
+            directLookup = HistoryDirectSessionLookup(
+                location: .init(record: record, workspaceName: owner.name, workspaceDir: scope.workspaceDir),
+                diagnostics: scan.diagnostics, isComplete: !scan.isTruncated
+            )
+        } else {
+            // Unscoped lookups retain the fast filename lookup and just-saved fallback.
+            directLookup = try await scanner.locateSession(sessionID: sessionID, requestBudget: requestBudget)
+        }
         var lookupDiagnostics = directLookup.diagnostics
         var record = directLookup.location?.record
         var workspaceName = directLookup.location?.workspaceName
@@ -347,7 +376,8 @@ package enum HistoryMCPToolService {
             loaded = try await scanner.loadSessionForHistory(
                 sessionID: sessionID,
                 workspaceDir: workspaceDir,
-                requestBudget: requestBudget
+                requestBudget: requestBudget,
+                workspaceLocation: registeredLocation
             )
         } catch let error as HistorySessionScannerError {
             if let diagnostic = error.scanDiagnostic {

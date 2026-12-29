@@ -1,0 +1,6 @@
+interface:
+  display_name: "Opus"
+  short_description: "Ask Claude Opus through RepoPrompt CE"
+  default_prompt: "Use $opus to review my proposed fix and tell me what I missed."
+policy:
+  allow_implicit_invocation: false

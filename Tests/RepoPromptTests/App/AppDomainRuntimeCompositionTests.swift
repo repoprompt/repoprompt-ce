@@ -2328,6 +2328,20 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             }
         )
         let pollArgs: [String: MCP.Value] = ["session_id": .string(sessionID.uuidString)]
+        // A panel scoped to B cannot poll or send to A's detached writer,
+        // even when a saved row in B names exactly the same session.
+        for op in ["poll", "steer"] {
+            var scoped = pollArgs
+            scoped["op"] = .string(op)
+            scoped["expected_workspace_id"] = .string(workspaceB.id.uuidString)
+            if op == "steer" { scoped["message"] = .string("Must not reach the detached writer") }
+            do {
+                _ = try await runService.execute(args: scoped)
+                XCTFail("Scoped operation reached another workspace")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertTrue(message?.contains("expected workspace") == true)
+            }
+        }
         let pollValue = try await runService.executeWait(args: pollArgs, forcePoll: true)
         XCTAssertEqual(pollValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.waitingForInput.rawValue)
         XCTAssertEqual(pollValue.objectValue?["session_id"]?.stringValue, sessionID.uuidString)
@@ -2445,6 +2459,14 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             resolveSpawnParentSessionID: { _, _ in nil },
             bindCurrentRequestToTab: { _, _ in }
         )
+        do {
+            _ = try await manageService.executeGetLog(args: [
+                "session_id": .string(sessionID.uuidString), "expected_workspace_id": .string(workspaceB.id.uuidString)
+            ])
+            XCTFail("Scoped get_log returned another workspace's transcript")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertTrue(message?.contains("expected workspace") == true)
+        }
         let sessionRefArgs: [String: MCP.Value] = ["session_id": .string(sessionID.uuidString)]
         let logValue = try await manageService.executeGetLog(args: sessionRefArgs)
         XCTAssertTrue(logValue.objectValue?["transcript_xml"]?.stringValue?.contains("detached live reply") == true)

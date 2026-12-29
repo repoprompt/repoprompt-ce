@@ -17,7 +17,8 @@ extension AgentRunMCPToolService {
         delivery: AgentModeViewModel.MCPInstructionDispatch? = nil,
         wakeReason: AgentRunSessionStore.WakeReason? = nil,
         warning: String? = nil,
-        steeringMessage: String? = nil
+        steeringMessage: String? = nil,
+        isDispatchReceipt: Bool = false
     ) -> Value {
         var object = snapshot.asObject()
         if let warning = warning?.trimmingCharacters(in: .whitespacesAndNewlines), !warning.isEmpty {
@@ -29,6 +30,13 @@ extension AgentRunMCPToolService {
         }
         if let meta = metadataObject(for: snapshot, delivery: delivery, wakeReason: wakeReason) {
             object["_meta"] = .object(meta)
+        } else if isDispatchReceipt, snapshot.status.isTerminal, let delivery,
+                  [.queuedFollowUp, .queuedClaudeInterrupt, .queuedACPInterrupt].contains(delivery)
+        {
+            // The predecessor can finish between accepting an instruction and
+            // taking the immediate snapshot. Its answer is not the queued reply.
+            object["_meta"] = .object(["delivery": .string(delivery.rawValue)])
+            AgentRunMCPSnapshot.removeAssistantText(from: &object)
         }
         // After a steer dispatch into an active run, the assistant_text is from the
         // *previous* turn and would confuse the caller into thinking the steer produced
