@@ -117,7 +117,6 @@ enum AgentHeadlessHumanTurnRunner {
         guard case let .claimed(claim) = scope.submissions.claim(
             attempt,
             command: command,
-            foregroundDraftCarrier: nil,
             awaitsExecutor: true
         ) else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)

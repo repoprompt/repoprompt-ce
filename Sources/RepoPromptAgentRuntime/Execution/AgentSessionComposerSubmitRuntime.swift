@@ -9,17 +9,41 @@ package protocol AgentPeerComposerInput: AnyObject {
     func restore()
 }
 
+/// Immutable value receipt describing an admitted composer submission attempt.
+package struct AgentComposerSubmitReceipt: Equatable {
+    package let attemptID: UUID
+    package let sourceTabID: UUID
+    package let sourceTabSessionIdentity: ObjectIdentifier
+    package let draftMutationGeneration: UInt64
+    package let route: AgentComposerSubmitTarget.Route
+    package let draftOrigin: AgentComposerSubmitAttempt.DraftOrigin
+    package let expectedWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
+
+    package init(
+        attempt: AgentComposerSubmitAttempt,
+        draftMutationGeneration: UInt64
+    ) {
+        attemptID = attempt.id
+        sourceTabID = attempt.sourceTabID
+        sourceTabSessionIdentity = attempt.sourceTabSessionIdentity
+        self.draftMutationGeneration = draftMutationGeneration
+        route = attempt.target.route
+        draftOrigin = attempt.draftOrigin
+        expectedWriterIdentity = attempt.target.expectedWriterIdentity
+    }
+}
+
 /// A transient claim retains the source of the draft. Execution uses the existing source writer
 /// or the one exact destination writer installed by the first-send handoff.
 @MainActor
 package struct AgentSessionComposerSubmitClaim {
     package let attempt: AgentComposerSubmitAttempt
+    package let receipt: AgentComposerSubmitReceipt
     package let sourceSession: AgentTabSession
     package let draftMutationGeneration: UInt64
     package let scope: AgentSessionRuntimeStore.Scope
     package let command: AgentSessionRuntimeStore.Command?
     package let cancellation: AgentComposerStartCancellation
-    package let foregroundDraftCarrierStorage: Any?
 
     package init(
         attempt: AgentComposerSubmitAttempt,
@@ -27,16 +51,15 @@ package struct AgentSessionComposerSubmitClaim {
         draftMutationGeneration: UInt64,
         scope: AgentSessionRuntimeStore.Scope,
         command: AgentSessionRuntimeStore.Command?,
-        cancellation: AgentComposerStartCancellation,
-        foregroundDraftCarrierStorage: Any? = nil
+        cancellation: AgentComposerStartCancellation
     ) {
         self.attempt = attempt
+        receipt = AgentComposerSubmitReceipt(attempt: attempt, draftMutationGeneration: draftMutationGeneration)
         self.sourceSession = sourceSession
         self.draftMutationGeneration = draftMutationGeneration
         self.scope = scope
         self.command = command
         self.cancellation = cancellation
-        self.foregroundDraftCarrierStorage = foregroundDraftCarrierStorage
     }
 
     package func ownsInput(to session: AgentTabSession) -> Bool {
@@ -105,7 +128,6 @@ package final class AgentSessionComposerSubmitRuntime {
         _ attempt: AgentComposerSubmitAttempt,
         command suppliedCommand: AgentSessionRuntimeStore.Command? = nil,
         presentationRejection: String? = nil,
-        foregroundDraftCarrierStorage: Any? = nil,
         publishesPresentation: Bool = true,
         awaitsExecutor: Bool = false,
         allowsPendingStartWithdrawal: Bool = true
@@ -160,7 +182,7 @@ package final class AgentSessionComposerSubmitRuntime {
         session.composerSubmissionToken = UUID()
         let claim = AgentSessionComposerSubmitClaim(
             attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration,
-            scope: scope, command: command, cancellation: cancellation, foregroundDraftCarrierStorage: foregroundDraftCarrierStorage
+            scope: scope, command: command, cancellation: cancellation
         )
         if publishesPresentation { scope.presentation.composerClaimChanged(session) }
         return .claimed(claim)
@@ -374,7 +396,7 @@ package final class AgentSessionComposerSubmitRuntime {
               ObjectIdentifier(session) == attempt.sourceTabSessionIdentity,
               session.activeComposerSubmitAttempt?.id == attempt.id,
               let cancellation = session.composerStartCancellation, cancellation.attemptID == attempt.id else { return nil }
-        return .init(attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration, scope: scope, command: nil, cancellation: cancellation, foregroundDraftCarrierStorage: nil)
+        return .init(attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration, scope: scope, command: nil, cancellation: cancellation)
     }
 }
 

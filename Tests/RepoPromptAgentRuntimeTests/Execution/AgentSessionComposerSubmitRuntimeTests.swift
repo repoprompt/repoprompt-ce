@@ -484,4 +484,332 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         XCTAssertThrowsError(try scope.admit(session: session), "Ordinary input still requires the first configured save")
         XCTAssertTrue(scope.submissions.release(claim))
     }
+
+    func testClaimPopulatesImmutableValueReceipt() throws {
+        let (scope, session, command) = boundFixture()
+        session.draftText = "queued message"
+        let generation = session.draftMutationGeneration
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        let submission = AgentComposerSubmitAttempt(
+            id: UUID(), target: target, inputRevision: 2, noticeRevision: 1,
+            rawDraftSnapshot: "queued message", draftOrigin: .session
+        )
+        guard case let .claimed(claim) = scope.submissions.claim(submission, command: command) else {
+            return XCTFail("Expected claim")
+        }
+        defer { scope.submissions.release(claim) }
+        XCTAssertEqual(claim.receipt, AgentComposerSubmitReceipt(attempt: submission, draftMutationGeneration: generation))
+        XCTAssertEqual(claim.receipt.attemptID, submission.id)
+        XCTAssertEqual(claim.receipt.sourceTabID, session.tabID)
+        XCTAssertEqual(claim.receipt.sourceTabSessionIdentity, ObjectIdentifier(session))
+        XCTAssertEqual(claim.receipt.draftMutationGeneration, generation)
+        XCTAssertEqual(claim.receipt.route, .existingAgentSession)
+        XCTAssertEqual(claim.receipt.draftOrigin, .session)
+        XCTAssertEqual(claim.receipt.expectedWriterIdentity, command.identity)
+    }
+
+    func testAcceptCanonicalInputCorePublishesConsumesAttachmentsAndAccepts() throws {
+        let (scope, session, command) = boundFixture()
+        let attachment = AgentFileAttachment(
+            id: UUID(), fileName: "shot.png", mimeType: "image/png",
+            data: Data([0x89, 0x50, 0x4E, 0x47]), sizeBytes: 4
+        )
+        let taggedFile = AgentTaggedFileAttachment(
+            id: UUID(), path: "/tmp/file.swift", displayName: "file.swift",
+            tokenCount: 10, isDirectory: false, fileCount: nil, isCodemapOnly: false
+        )
+        let workflow = AgentWorkflowDefinition(builtIn: .review)
+        session.pendingFileAttachments = [attachment]
+        session.pendingTaggedFileAttachments = [taggedFile]
+        session.selectedWorkflow = workflow
+        let workflowGeneration = session.userWorkflowSelectionMutationGeneration
+
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+            return XCTFail("Expected claim")
+        }
+        defer { scope.submissions.release(claim) }
+
+        var bindingChangedCount = 0
+        let presenter = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
+            binding: { _ in bindingChangedCount += 1 }
+        ))
+        defer { scope.presentation.detach(presenter) }
+
+        let row = AgentChatItem.user(
+            "Ship stage 3B",
+            attachments: [attachment],
+            taggedFileAttachments: [taggedFile],
+            sequenceIndex: 0
+        )
+        var acceptedRowID: UUID?
+        let admission = scope.submissions.acceptCanonicalInputCore(
+            row: row,
+            claim: claim,
+            stopFence: nil,
+            registersLocalComposerOrigin: true,
+            consumesPreparedAttachments: true,
+            workflowMutationGeneration: workflowGeneration,
+            hostIsCurrent: { true },
+            makePayload: { _, publishedRow, published, _ in
+                let rollback = AgentSessionComposerSubmitRuntime.CanonicalRollbackPayload(
+                    publication: published.publication,
+                    userItemID: publishedRow.id,
+                    draftText: "Ship stage 3B",
+                    attachments: publishedRow.attachments,
+                    taggedFiles: publishedRow.taggedFileAttachments,
+                    workflow: workflow,
+                    workflowMutationGeneration: workflowGeneration,
+                    anchorRollback: published.anchorRollback,
+                    localComposerCandidate: published.localComposerCandidate,
+                    isCodexProviderSwitchHandover: false
+                )
+                return (payload: publishedRow.id, rollback: rollback)
+            },
+            enqueue: { _, _, _, _, receipt in
+                receipt.settle(.accepted)
+                return nil
+            },
+            didAccept: { payloadID, _ in
+                acceptedRowID = payloadID
+            }
+        )
+
+        XCTAssertEqual(admission, .queued)
+        XCTAssertEqual(acceptedRowID, row.id)
+        XCTAssertEqual(session.items.map(\.id), [row.id])
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(session.pendingTaggedFileAttachments.isEmpty)
+        XCTAssertNil(session.selectedWorkflow)
+        XCTAssertEqual(bindingChangedCount, 1)
+    }
+
+    func testAcceptCanonicalInputCoreRefusesStaleHostAndPrePublishFailureWithoutMutatingSession() throws {
+        let (scope, session, command) = boundFixture()
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+            return XCTFail("Expected claim")
+        }
+        defer { scope.submissions.release(claim) }
+
+        let row = AgentChatItem.user("Blocked", sequenceIndex: 0)
+        let staleAdmission = scope.submissions.acceptCanonicalInputCore(
+            row: row,
+            claim: claim,
+            stopFence: nil,
+            registersLocalComposerOrigin: false,
+            consumesPreparedAttachments: false,
+            workflowMutationGeneration: nil,
+            hostIsCurrent: { false },
+            makePayload: { _, publishedRow, published, _ in
+                (
+                    payload: publishedRow.id,
+                    rollback: .init(
+                        publication: published.publication, userItemID: publishedRow.id, draftText: "",
+                        attachments: [], taggedFiles: [], workflow: nil, workflowMutationGeneration: nil,
+                        anchorRollback: published.anchorRollback, localComposerCandidate: published.localComposerCandidate,
+                        isCodexProviderSwitchHandover: false
+                    )
+                )
+            },
+            enqueue: { _, _, _, _, _ in nil }
+        )
+        XCTAssertEqual(staleAdmission, .refused(AgentSessionComposerSubmitRuntime.staleTargetMessage))
+        XCTAssertTrue(session.items.isEmpty)
+
+        let prePublishAdmission = scope.submissions.acceptCanonicalInputCore(
+            row: row,
+            claim: claim,
+            stopFence: nil,
+            registersLocalComposerOrigin: false,
+            consumesPreparedAttachments: false,
+            workflowMutationGeneration: nil,
+            hostIsCurrent: { true },
+            validatePrePublish: { _ in "Handover requires review." },
+            makePayload: { _, publishedRow, published, _ in
+                (
+                    payload: publishedRow.id,
+                    rollback: .init(
+                        publication: published.publication, userItemID: publishedRow.id, draftText: "",
+                        attachments: [], taggedFiles: [], workflow: nil, workflowMutationGeneration: nil,
+                        anchorRollback: published.anchorRollback, localComposerCandidate: published.localComposerCandidate,
+                        isCodexProviderSwitchHandover: false
+                    )
+                )
+            },
+            enqueue: { _, _, _, _, _ in nil }
+        )
+        XCTAssertEqual(prePublishAdmission, .refused("Handover requires review."))
+        XCTAssertTrue(session.items.isEmpty)
+    }
+
+    func testAcceptCanonicalInputCoreRollsBackImmediatelyAndPreservesNewerTypingOnDelayedRefusal() throws {
+        // Case 1: Immediate enqueue refusal rolls back row and restores draft.
+        do {
+            let (scope, session, command) = boundFixture()
+            let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+            guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+                return XCTFail("Expected claim")
+            }
+            defer { scope.submissions.release(claim) }
+
+            var rejectedMessage: String?
+            let row = AgentChatItem.user("Immediate refusal", sequenceIndex: 0)
+            let admission = scope.submissions.acceptCanonicalInputCore(
+                row: row,
+                claim: claim,
+                stopFence: nil,
+                registersLocalComposerOrigin: true,
+                consumesPreparedAttachments: false,
+                workflowMutationGeneration: nil,
+                hostIsCurrent: { true },
+                makePayload: { _, publishedRow, published, _ in
+                    (
+                        payload: publishedRow.id,
+                        rollback: .init(
+                            publication: published.publication, userItemID: publishedRow.id,
+                            draftText: "Immediate refusal", attachments: [], taggedFiles: [],
+                            workflow: nil, workflowMutationGeneration: nil,
+                            anchorRollback: published.anchorRollback,
+                            localComposerCandidate: published.localComposerCandidate,
+                            isCodexProviderSwitchHandover: false
+                        )
+                    )
+                },
+                rejectedPresentation: { rejectedMessage = $0 },
+                enqueue: { _, _, _, _, _ in "Active send refused." }
+            )
+
+            XCTAssertEqual(admission, .refused("Active send refused."))
+            XCTAssertTrue(session.items.isEmpty)
+            XCTAssertEqual(session.draftText, "Immediate refusal")
+            XCTAssertEqual(rejectedMessage, "Active send refused.")
+        }
+
+        // Case 2: Delayed refusal after files were released and newer typing/items arrived
+        // retains the row, restores released attachments above newer typing, and appends a diagnostic.
+        do {
+            let (scope, session, command) = boundFixture()
+            let attachment = AgentFileAttachment(
+                id: UUID(), fileName: "diagram.png", mimeType: "image/png",
+                data: Data([1, 2, 3, 4]), sizeBytes: 4
+            )
+            session.pendingFileAttachments = [attachment]
+            let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+            guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+                return XCTFail("Expected claim")
+            }
+            defer { scope.submissions.release(claim) }
+
+            var capturedReceipt: AgentSessionMessageDelivery.Receipt?
+            var rejectedMessage: String?
+            let row = AgentChatItem.user("Queued with image", attachments: [attachment], sequenceIndex: 0)
+            let admission = scope.submissions.acceptCanonicalInputCore(
+                row: row,
+                claim: claim,
+                stopFence: nil,
+                registersLocalComposerOrigin: true,
+                consumesPreparedAttachments: true,
+                workflowMutationGeneration: nil,
+                hostIsCurrent: { true },
+                makePayload: { _, publishedRow, published, _ in
+                    (
+                        payload: publishedRow.id,
+                        rollback: .init(
+                            publication: published.publication, userItemID: publishedRow.id,
+                            draftText: "Queued with image", attachments: publishedRow.attachments, taggedFiles: [],
+                            workflow: nil, workflowMutationGeneration: nil,
+                            anchorRollback: published.anchorRollback,
+                            localComposerCandidate: published.localComposerCandidate,
+                            isCodexProviderSwitchHandover: false
+                        )
+                    )
+                },
+                rejectedPresentation: { rejectedMessage = $0 },
+                enqueue: { _, _, _, _, receipt in
+                    capturedReceipt = receipt
+                    return nil
+                }
+            )
+
+            XCTAssertEqual(admission, .queued)
+            XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+
+            // User starts typing a new message and a streaming row lands before delayed refusal.
+            session.draftText = "Next thought"
+            session.appendItem(.assistant("Streaming delta", sequenceIndex: session.nextSequenceIndex))
+
+            let rolledBackRow = try XCTUnwrap(capturedReceipt).settle(.notDispatched("Provider rejected start."))
+            XCTAssertFalse(rolledBackRow)
+            XCTAssertNil(rejectedMessage)
+            XCTAssertTrue(session.items.contains { $0.id == row.id })
+            XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
+            XCTAssertEqual(session.draftText, "Queued with image\nNext thought")
+            XCTAssertEqual(session.items.last?.recoveryDiagnostic?.outcome, AgentSessionMessageDelivery.DiagnosticKind.notDispatched.rawValue)
+        }
+    }
+
+    func testRestoreUnsentInputShortCircuitsAfterPendingStartWithdrawal() throws {
+        let (scope, session, command) = boundFixture()
+        let attachment = AgentFileAttachment(
+            id: UUID(), fileName: "note.png", mimeType: "image/png",
+            data: Data([9, 8, 7]), sizeBytes: 3
+        )
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+            return XCTFail("Expected claim")
+        }
+        defer { scope.submissions.release(claim) }
+
+        let row = AgentChatItem.user("Withdraw me", attachments: [attachment], sequenceIndex: session.nextSequenceIndex)
+        let published = try XCTUnwrap(scope.submissions.publishCanonicalInput(
+            row, claim: claim, hostIsCurrent: { true }, command: command, registersLocalComposerOrigin: true
+        ))
+        XCTAssertTrue(claim.cancellation.withdraw(on: session))
+        // User removes restored attachment after Stop.
+        session.pendingFileAttachments.removeAll()
+
+        var presentedRejection = false
+        let payload = AgentSessionComposerSubmitRuntime.CanonicalRollbackPayload(
+            publication: published.publication,
+            userItemID: row.id,
+            draftText: "Withdraw me",
+            attachments: [attachment],
+            taggedFiles: [],
+            workflow: nil,
+            workflowMutationGeneration: nil,
+            anchorRollback: published.anchorRollback,
+            localComposerCandidate: published.localComposerCandidate,
+            isCodexProviderSwitchHandover: false
+        )
+        XCTAssertTrue(scope.submissions.restoreUnsentInput(
+            payload, claim: claim, message: "Late refusal",
+            rejectedPresentation: { _ in presentedRejection = true }, releasedFiles: true
+        ))
+        XCTAssertFalse(presentedRejection)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+    }
+
+    func testRecordInputDiagnosticAppendsOnceForLiveWriterAndIgnoresStaleMembership() throws {
+        let (scope, session, command) = boundFixture()
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+            return XCTFail("Expected claim")
+        }
+        defer { scope.submissions.release(claim) }
+
+        let row = AgentChatItem.user("Hello", sequenceIndex: 0)
+        let published = try XCTUnwrap(scope.submissions.publishCanonicalInput(
+            row, claim: claim, hostIsCurrent: { true }, command: command, registersLocalComposerOrigin: false
+        ))
+        scope.submissions.recordInputDiagnostic(published.publication, outcome: .deliveryUncertain, message: "Unconfirmed delivery.")
+        XCTAssertEqual(session.items.count, 2)
+        XCTAssertEqual(session.items.last?.text, "Message 1. Unconfirmed delivery.")
+        XCTAssertEqual(session.items.last?.recoveryDiagnostic?.outcome, "deliveryUncertain")
+
+        // Retiring/replacing the session makes membership stale; diagnostic recording must no-op.
+        scope.replaceSessions([:])
+        scope.submissions.recordInputDiagnostic(published.publication, outcome: .notDispatched, message: "Should be ignored.")
+        XCTAssertEqual(session.items.count, 2)
+    }
 }
