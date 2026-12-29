@@ -59,16 +59,11 @@ enum MarkdownUTF8TextComparison {
     /// Hashes exact UTF-8 bytes without Unicode canonical normalization so `Hashable`
     /// remains strictly consistent with `bytesEqual(_:_:)`.
     static func hashUTF8Bytes(of text: String, into hasher: inout Hasher) {
-        let usedContiguous = text.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+        // Use the same Hasher operation for bridged and native representations.
+        var source = text
+        source.withUTF8 { buffer in
             hasher.combine(buffer.count)
             hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
-            return true
-        } ?? false
-        if !usedContiguous {
-            hasher.combine(text.utf8.count)
-            for byte in text.utf8 {
-                hasher.combine(byte)
-            }
         }
     }
 }
@@ -497,14 +492,41 @@ package final class MarkdownChunkPlanCache {
         let frozenEndOffsets: [Int]
         let frozenSlices: [MarkdownChunkSlice]
         let lastFrozenSampleUTF8: [UInt8] // 32 bytes immediately before last frozen offset
-        var lastPlannedText: String
-        var lastTailSlice: MarkdownChunkSlice
+        var lastPlan: RepeatPlan?
         var accessSequence: UInt64
+    }
+
+    /// Keep only frozen slices for very large sources. In particular, one long code fence
+    /// can have no frozen slices at all. Bound the extra source and tail to at most
+    /// 2 × 256 KB per entry, even after the originating window closes.
+    private struct RepeatPlan {
+        let source: String
+        let tail: MarkdownChunkSlice
+
+        init?(source: String, tail: MarkdownChunkSlice) {
+            guard tail.endUTF8 <= 256_000 else { return nil }
+            self.source = source
+            self.tail = tail
+        }
     }
 
     private let maxEntries = 16
     private var entries: [Entry] = []
     private var accessCounter: UInt64 = 0
+
+    /// Exact repeats can reuse the tail too. Shared native storage needs no byte scan.
+    func cachedPlan(for text: String) -> (frozen: [MarkdownChunkSlice], tail: MarkdownChunkSlice)? {
+        let length = text.utf8.count
+        for idx in entries.indices {
+            guard let plan = entries[idx].lastPlan, plan.tail.endUTF8 == length,
+                  MarkdownUTF8TextComparison.bytesEqual(text, plan.source)
+            else { continue }
+            accessCounter &+= 1
+            entries[idx].accessSequence = accessCounter
+            return (entries[idx].frozenSlices, plan.tail)
+        }
+        return nil
+    }
 
     package func plan(for text: String) -> (frozen: [MarkdownChunkSlice], tail: MarkdownChunkSlice) {
         let utf8 = text.utf8
@@ -513,12 +535,7 @@ package final class MarkdownChunkPlanCache {
             return ([], MarkdownChunkSlice(startUTF8: 0, endUTF8: total, text: text))
         }
 
-        // Fast O(1) exact-repeat hit (shared CoW storage or identical bytes) before scanning.
-        for idx in entries.indices where MarkdownUTF8TextComparison.bytesEqual(text, entries[idx].lastPlannedText) {
-            accessCounter &+= 1
-            entries[idx].accessSequence = accessCounter
-            return (entries[idx].frozenSlices, entries[idx].lastTailSlice)
-        }
+        if let cached = cachedPlan(for: text) { return cached }
 
         guard MarkdownChunkPlanner.hasIndependentParagraphs(text) else {
             return ([], MarkdownChunkSlice(startUTF8: 0, endUTF8: total, text: text))
@@ -552,8 +569,7 @@ package final class MarkdownChunkPlanCache {
                     endUTF8: total,
                     text: lastOffset == 0 ? text : String(text[tailStartIdx...])
                 )
-                entries[idx].lastPlannedText = text
-                entries[idx].lastTailSlice = tail
+                entries[idx].lastPlan = RepeatPlan(source: text, tail: tail)
                 entries[idx].accessSequence = accessCounter
                 return (candidate.frozenSlices, tail)
             }
@@ -670,8 +686,7 @@ package final class MarkdownChunkPlanCache {
             frozenEndOffsets: offsets,
             frozenSlices: slices,
             lastFrozenSampleUTF8: sample,
-            lastPlannedText: text,
-            lastTailSlice: tail,
+            lastPlan: RepeatPlan(source: text, tail: tail),
             accessSequence: accessCounter
         )
     }
