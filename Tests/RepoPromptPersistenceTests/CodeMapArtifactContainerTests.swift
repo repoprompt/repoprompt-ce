@@ -808,6 +808,35 @@ private extension NSLock {
             XCTAssertEqual(accounting.manifestCount, 1)
         }
 
+        func testCodeMapSelectionGraphContributionMatchesNFCForASCIIAndNonASCII() async throws {
+            let fixture = try await makeFixture()
+            let pipeline = fixture.namespace.pipelineIdentity
+            let key = try CodeMapArtifactKey(
+                rawSHA256: CodeMapRawSourceDigest(bytes: Data(repeating: 0xAB, count: 32)),
+                rawByteCount: 128,
+                pipelineIdentity: pipeline
+            )
+            // "e\u{0301}" (NFD) and "\u{00E9}" (NFC) must normalize and deduplicate identically.
+            let nfd = "Cafe\u{0301}"
+            let nfc = "Caf\u{00E9}"
+            let contribution = CodeMapSelectionGraphContribution(
+                artifactKey: key,
+                definitions: ["Zebra", "Alpha", nfd, nfc, "Alpha"],
+                references: ["Beta", nfd]
+            )
+            XCTAssertEqual(contribution.sortedUniqueDefinitions, ["Alpha", nfc, "Zebra"])
+            XCTAssertEqual(contribution.sortedUniqueReferences, ["Beta", nfc])
+
+            let withPrecomputed = CodeMapSelectionGraphContribution(
+                artifactKey: key,
+                artifactKeyCanonicalBytes: key.canonicalBytes,
+                definitions: ["Alpha", nfc, "Zebra"],
+                references: ["Beta", nfc]
+            )
+            XCTAssertEqual(contribution, withPrecomputed)
+            XCTAssertEqual(contribution.contributionDigest, withPrecomputed.contributionDigest)
+        }
+
         func testReplacedRootCannotBeModifiedUnderTheRetiredDirectoryLock() async throws {
             let fixture = try await makeFixture(recordCount: 1)
             let retired = fixture.root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)

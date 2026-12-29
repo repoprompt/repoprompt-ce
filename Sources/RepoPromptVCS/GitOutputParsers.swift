@@ -153,6 +153,41 @@ package enum GitOutputParsers {
         return drivers
     }
 
+    package static func parseGitBlobCheckoutConfiguration(_ stdout: String) throws -> GitBlobCheckoutConfiguration {
+        var coreAutoCRLF: String?
+        var coreEOL: String?
+        var drivers: [String: String] = [:]
+        for record in stdout.split(separator: "\0", omittingEmptySubsequences: true) {
+            let entry = String(record)
+            let key: String
+            let rawValue: String?
+            if let separator = entry.firstIndex(where: { $0 == "\n" || $0 == " " }) {
+                key = String(entry[..<separator]).lowercased()
+                rawValue = String(entry[entry.index(after: separator)...])
+            } else {
+                key = entry.lowercased()
+                rawValue = nil
+            }
+            if key == "core.autocrlf" {
+                let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                coreAutoCRLF = normalized?.isEmpty == false ? normalized : nil
+            } else if key == "core.eol" {
+                let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                coreEOL = normalized?.isEmpty == false ? normalized : nil
+            } else if key.hasPrefix("filter.") {
+                guard let rawValue else {
+                    throw GitBlobIdentityError.malformedGitOutput("invalid filter configuration record")
+                }
+                drivers[key] = rawValue
+            }
+        }
+        return GitBlobCheckoutConfiguration(
+            coreAutoCRLF: coreAutoCRLF,
+            coreEOL: coreEOL,
+            filterDriverConfiguration: drivers
+        )
+    }
+
     package static func parseGitBooleanConfig(_ rawValue: String?) throws -> Bool {
         guard let value = rawValue?.lowercased() else { return false }
         switch value {

@@ -277,6 +277,92 @@ final class GitReadRootAuthorizationTests: XCTestCase {
         } catch is GitRepoTargetResolverError {}
     }
 
+    func testParseGitBlobCheckoutConfigurationSingleCommandFormat() throws {
+        let empty = try GitOutputParsers.parseGitBlobCheckoutConfiguration("")
+        XCTAssertNil(empty.coreAutoCRLF)
+        XCTAssertNil(empty.coreEOL)
+        XCTAssertTrue(empty.filterDriverConfiguration.isEmpty)
+
+        // Precedence order: later entries override earlier ones (system -> global -> local).
+        let combined = [
+            "core.autocrlf\ntrue",
+            "core.eol\ncrlf",
+            "filter.lfs.clean\ngit-lfs clean -- %f",
+            "filter.lfs.required\ntrue",
+            "core.autocrlf\nINPUT",
+            "core.eol\nLF"
+        ].joined(separator: "\0") + "\0"
+        let parsed = try GitOutputParsers.parseGitBlobCheckoutConfiguration(combined)
+        XCTAssertEqual(parsed.coreAutoCRLF, "input")
+        XCTAssertEqual(parsed.coreEOL, "lf")
+        XCTAssertEqual(parsed.filterDriverConfiguration["filter.lfs.clean"], "git-lfs clean -- %f")
+        XCTAssertEqual(parsed.filterDriverConfiguration["filter.lfs.required"], "true")
+
+        // Valueless filter records must still be rejected as malformed.
+        XCTAssertThrowsError(
+            try GitOutputParsers.parseGitBlobCheckoutConfiguration("filter.lfs.clean\0")
+        )
+    }
+
+    func testGitServiceReusesVerifiedOwnershipProbeAndInvalidatesOnConfigChange() async throws {
+        let base = try fixture()
+        let repo = base.appendingPathComponent("repo")
+        try directory(repo)
+        let globalConfig = base.appendingPathComponent("global.gitconfig")
+        try write("[user]\n\tname = Test\n", to: globalConfig)
+
+        let initProcess = Process()
+        initProcess.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        initProcess.arguments = ["init", "-q", repo.path]
+        try initProcess.run()
+        initProcess.waitUntilExit()
+        XCTAssertEqual(initProcess.terminationStatus, 0)
+
+        final class SpawnCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var commands: [[String]] = []
+
+            func record(_ arguments: [String]) {
+                lock.lock()
+                commands.append(arguments)
+                lock.unlock()
+            }
+
+            func probeCount() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return commands.count(where: { $0.contains("--absolute-git-dir") })
+            }
+        }
+
+        let counter = SpawnCounter()
+        let service = GitService(
+            processSpawner: { executablePath, arguments, environment, workingDirectoryPath in
+                counter.record(arguments)
+                return try GitService.defaultProcessSpawner(
+                    executablePath, arguments, environment, workingDirectoryPath
+                )
+            },
+            inheritedProcessEnvironment: [
+                "HOME": base.path,
+                "GIT_CONFIG_GLOBAL": globalConfig.path,
+                "GIT_CONFIG_NOSYSTEM": "1"
+            ]
+        )
+
+        _ = try await service.gitBlobCheckoutConfiguration(at: repo)
+        XCTAssertEqual(counter.probeCount(), 1)
+
+        // Second read reuses the verified ownership probe without spawning another rev-parse probe.
+        _ = try await service.gitBlobCheckoutConfiguration(at: repo)
+        XCTAssertEqual(counter.probeCount(), 1)
+
+        // Modifying the global gitconfig (e.g., safe.directory changes) must invalidate the cache.
+        try write("[user]\n\tname = Test\n\temail = test@example.com\n", to: globalConfig)
+        _ = try await service.gitBlobCheckoutConfiguration(at: repo)
+        XCTAssertEqual(counter.probeCount(), 2)
+    }
+
     private func fixture() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("git-read-root-\(UUID().uuidString)")
         try directory(root)

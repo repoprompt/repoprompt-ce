@@ -44,13 +44,63 @@ enum WorkspaceCodemapGraphSlotValidationError: Error, Hashable {
 }
 
 struct WorkspaceCodemapGraphSlot: Hashable {
-    let rootEpoch: WorkspaceCodemapRootEpoch
-    let identity: WorkspaceCodemapArtifactBindingIdentity
-    let requestGeneration: UInt64
-    let pathGeneration: UInt64
-    let pipelineIdentity: CodeMapPipelineIdentity
-    let state: WorkspaceCodemapGraphSlotState
-    let diagnostics: WorkspaceCodemapGraphSlotDiagnostics?
+    private final class Storage: Sendable {
+        let rootEpoch: WorkspaceCodemapRootEpoch
+        let identity: WorkspaceCodemapArtifactBindingIdentity
+        let requestGeneration: UInt64
+        let pathGeneration: UInt64
+        let pipelineIdentity: CodeMapPipelineIdentity
+        let state: WorkspaceCodemapGraphSlotState
+        let diagnostics: WorkspaceCodemapGraphSlotDiagnostics?
+
+        init(
+            rootEpoch: WorkspaceCodemapRootEpoch,
+            identity: WorkspaceCodemapArtifactBindingIdentity,
+            requestGeneration: UInt64,
+            pathGeneration: UInt64,
+            pipelineIdentity: CodeMapPipelineIdentity,
+            state: WorkspaceCodemapGraphSlotState,
+            diagnostics: WorkspaceCodemapGraphSlotDiagnostics?
+        ) {
+            self.rootEpoch = rootEpoch
+            self.identity = identity
+            self.requestGeneration = requestGeneration
+            self.pathGeneration = pathGeneration
+            self.pipelineIdentity = pipelineIdentity
+            self.state = state
+            self.diagnostics = diagnostics
+        }
+    }
+
+    private let storage: Storage
+
+    var rootEpoch: WorkspaceCodemapRootEpoch {
+        storage.rootEpoch
+    }
+
+    var identity: WorkspaceCodemapArtifactBindingIdentity {
+        storage.identity
+    }
+
+    var requestGeneration: UInt64 {
+        storage.requestGeneration
+    }
+
+    var pathGeneration: UInt64 {
+        storage.pathGeneration
+    }
+
+    var pipelineIdentity: CodeMapPipelineIdentity {
+        storage.pipelineIdentity
+    }
+
+    var state: WorkspaceCodemapGraphSlotState {
+        storage.state
+    }
+
+    var diagnostics: WorkspaceCodemapGraphSlotDiagnostics? {
+        storage.diagnostics
+    }
 
     private init(
         rootEpoch: WorkspaceCodemapRootEpoch,
@@ -61,13 +111,36 @@ struct WorkspaceCodemapGraphSlot: Hashable {
         state: WorkspaceCodemapGraphSlotState,
         diagnostics: WorkspaceCodemapGraphSlotDiagnostics?
     ) {
-        self.rootEpoch = rootEpoch
-        self.identity = identity
-        self.requestGeneration = requestGeneration
-        self.pathGeneration = pathGeneration
-        self.pipelineIdentity = pipelineIdentity
-        self.state = state
-        self.diagnostics = diagnostics
+        storage = Storage(
+            rootEpoch: rootEpoch,
+            identity: identity,
+            requestGeneration: requestGeneration,
+            pathGeneration: pathGeneration,
+            pipelineIdentity: pipelineIdentity,
+            state: state,
+            diagnostics: diagnostics
+        )
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        if lhs.storage === rhs.storage { return true }
+        return lhs.storage.rootEpoch == rhs.storage.rootEpoch &&
+            lhs.storage.identity == rhs.storage.identity &&
+            lhs.storage.requestGeneration == rhs.storage.requestGeneration &&
+            lhs.storage.pathGeneration == rhs.storage.pathGeneration &&
+            lhs.storage.pipelineIdentity == rhs.storage.pipelineIdentity &&
+            lhs.storage.state == rhs.storage.state &&
+            lhs.storage.diagnostics == rhs.storage.diagnostics
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(storage.rootEpoch)
+        hasher.combine(storage.identity)
+        hasher.combine(storage.requestGeneration)
+        hasher.combine(storage.pathGeneration)
+        hasher.combine(storage.pipelineIdentity)
+        hasher.combine(storage.state)
+        hasher.combine(storage.diagnostics)
     }
 
     static func validated(

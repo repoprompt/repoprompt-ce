@@ -229,8 +229,84 @@ package actor GitService {
         evictWorktreeLayoutsIfNeeded()
     }
 
+    package struct BlobObjectFormatCacheKey: Hashable {
+        let commonDirIdentity: GitFilesystemIdentity
+        let configFingerprint: GitFileStatFingerprint?
+        let gitExecutablePath: String
+    }
+
+    package struct VerifiedOwnershipProbeKey: Hashable {
+        let bindingKey: GitOwnershipProbeCacheKey
+        let gitExecutablePath: String
+        let configEnvironmentFingerprint: String
+    }
+
+    package var blobObjectFormatCache: [BlobObjectFormatCacheKey: GitObjectFormat] = [:]
+    package var verifiedOwnershipProbes: [VerifiedOwnershipProbeKey: UInt64] = [:]
+    package static let ownershipProbeCacheTTLNanoseconds: UInt64 = 10_000_000_000
+    package static let ownershipProbeCacheLimit = 256
+
+    package func blobObjectFormatCacheKey(for repositoryRoot: URL) -> BlobObjectFormatCacheKey? {
+        guard let layout = getLayout(for: repositoryRoot) else { return nil }
+        let commonPath = layout.commonDir.resolvingSymlinksInPath().standardizedFileURL.path
+        guard let commonIdentity = GitFilesystemIdentity.lstat(atPath: commonPath) else {
+            return nil
+        }
+        let configPath = layout.commonDir.appendingPathComponent("config").path
+        return BlobObjectFormatCacheKey(
+            commonDirIdentity: commonIdentity,
+            configFingerprint: GitFileStatFingerprint.capture(atPath: configPath),
+            gitExecutablePath: gitExecutableURL.path
+        )
+    }
+
+    nonisolated static func ownershipConfigEnvironmentFingerprint(_ environment: [String: String]) -> String {
+        let relevantKeys = [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS"
+        ]
+        var parts: [String] = []
+        parts.reserveCapacity(relevantKeys.count + 8)
+        for key in relevantKeys {
+            if let value = environment[key] {
+                parts.append("\(key)=\(value)")
+            }
+        }
+        for key in environment.keys.filter({ $0.hasPrefix("GIT_CONFIG_KEY_") || $0.hasPrefix("GIT_CONFIG_VALUE_") }).sorted() {
+            if let value = environment[key] {
+                parts.append("\(key)=\(value)")
+            }
+        }
+        var configPaths: [String] = []
+        if environment["GIT_CONFIG_NOSYSTEM"] == nil {
+            configPaths.append(environment["GIT_CONFIG_SYSTEM"] ?? "/etc/gitconfig")
+        }
+        if let globalPath = environment["GIT_CONFIG_GLOBAL"] {
+            configPaths.append(globalPath)
+        } else if let home = environment["HOME"], !home.isEmpty {
+            configPaths.append((home as NSString).appendingPathComponent(".gitconfig"))
+            let xdg = environment["XDG_CONFIG_HOME"] ?? (home as NSString).appendingPathComponent(".config")
+            configPaths.append(((xdg as NSString).appendingPathComponent("git") as NSString).appendingPathComponent("config"))
+        }
+        for path in configPaths {
+            if let fp = GitFileStatFingerprint.capture(atPath: path) {
+                parts.append("f:\(path):\(fp.device):\(fp.inode):\(fp.uid):\(fp.size):\(fp.mtimeSeconds):\(fp.mtimeNanoseconds)")
+            } else {
+                parts.append("f:\(path):missing")
+            }
+        }
+        return parts.joined(separator: "\u{1F}")
+    }
+
     /// Clear the worktree layout cache (e.g., when workspace changes).
     package func clearLayoutCache() {
+        blobObjectFormatCache.removeAll(keepingCapacity: false)
+        verifiedOwnershipProbes.removeAll(keepingCapacity: false)
         for key in Array(worktreeLayoutCache.keys) {
             guard var cached = worktreeLayoutCache[key] else { continue }
             if cached.retainCount == 0 {

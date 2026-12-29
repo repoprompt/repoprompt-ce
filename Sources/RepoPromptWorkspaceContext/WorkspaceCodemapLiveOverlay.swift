@@ -955,7 +955,11 @@ package actor WorkspaceCodemapLiveOverlay {
             root = roots[rootEpoch] ?? root
         }
 
+        var dirtyPaths: Set<String> = [relativePath]
         for fileID in removalFileIDs {
+            if let removedPath = root.liveByFileID[fileID]?.identity.standardizedRelativePath {
+                dirtyPaths.insert(removedPath)
+            }
             removeLiveEntry(fileID: fileID, from: &root)
         }
         root.shadows.removeValue(forKey: shadowKey)
@@ -975,7 +979,16 @@ package actor WorkspaceCodemapLiveOverlay {
             owners: [owner]
         ))
         root.liveFileIDByRelativePath[relativePath] = token.identity.fileID
-        advanceContributionGeneration(&root, rootEpoch: rootEpoch)
+        advanceContributionGeneration(
+            &root,
+            rootEpoch: rootEpoch,
+            incrementalScope: GraphIncrementalScope(
+                dirtyRelativePaths: dirtyPaths,
+                touchedFileIDs: removalFileIDs.union([token.identity.fileID]),
+                newlySeenFileIDs: [],
+                replacedVisibleSlots: [:]
+            )
+        )
         roots[rootEpoch] = root
         return .started(ticket)
     }
@@ -1036,13 +1049,23 @@ package actor WorkspaceCodemapLiveOverlay {
         else { return false }
         if pending.owners.isEmpty {
             let path = pending.binding.identity.standardizedRelativePath
-            removeLiveEntry(fileID: pending.binding.identity.fileID, from: &root)
+            let fileID = pending.binding.identity.fileID
+            removeLiveEntry(fileID: fileID, from: &root)
             root.shadows[ShadowKey(
                 pipelineIdentity: pending.ticket.token.pipelineIdentity,
                 relativePath: path
             )] = Shadow(reason: .modified, accessOrdinal: takeAccessOrdinal())
             advanceAllManifestInvalidationGenerations(&root, rootEpoch: rootEpoch)
-            advanceContributionGeneration(&root, rootEpoch: rootEpoch)
+            advanceContributionGeneration(
+                &root,
+                rootEpoch: rootEpoch,
+                incrementalScope: GraphIncrementalScope(
+                    dirtyRelativePaths: [path],
+                    touchedFileIDs: [fileID],
+                    newlySeenFileIDs: [],
+                    replacedVisibleSlots: [:]
+                )
+            )
         } else {
             root.liveByFileID[ticket.token.identity.fileID] = .pending(pending)
         }
@@ -1060,8 +1083,18 @@ package actor WorkspaceCodemapLiveOverlay {
               case let .ready(ready)? = root.liveByFileID[fileID],
               ready.completion.token.requestGeneration == requestGeneration
         else { return false }
+        let path = ready.binding.identity.standardizedRelativePath
         removeLiveEntry(fileID: fileID, from: &root)
-        advanceContributionGeneration(&root, rootEpoch: rootEpoch)
+        advanceContributionGeneration(
+            &root,
+            rootEpoch: rootEpoch,
+            incrementalScope: GraphIncrementalScope(
+                dirtyRelativePaths: [path],
+                touchedFileIDs: [fileID],
+                newlySeenFileIDs: [],
+                replacedVisibleSlots: [:]
+            )
+        )
         roots[rootEpoch] = root
         return true
     }
@@ -1187,7 +1220,16 @@ package actor WorkspaceCodemapLiveOverlay {
             accessOrdinal: takeAccessOrdinal()
         )
         root.liveByFileID[ticket.token.identity.fileID] = .ready(ready)
-        advanceContributionGeneration(&root, rootEpoch: rootEpoch)
+        advanceContributionGeneration(
+            &root,
+            rootEpoch: rootEpoch,
+            incrementalScope: GraphIncrementalScope(
+                dirtyRelativePaths: [ticket.token.identity.standardizedRelativePath],
+                touchedFileIDs: [ticket.token.identity.fileID],
+                newlySeenFileIDs: [],
+                replacedVisibleSlots: [:]
+            )
+        )
         roots[rootEpoch] = root
         return .accepted(readySnapshot(rootEpoch: rootEpoch, ready: ready))
     }
@@ -1201,15 +1243,17 @@ package actor WorkspaceCodemapLiveOverlay {
         ensureAccessOrdinalCapacity(requiredCount: standardizedRelativePaths.count)
         guard var root = roots[rootEpoch], root.authorityIsCurrent else { return 0 }
         var invalidated = 0
-        var observedValidPath = false
+        var dirtyPaths: Set<String> = []
+        var touchedFileIDs: Set<UUID> = []
         for path in standardizedRelativePaths {
             guard let relativePath = validatedRelativePath(path) else { continue }
-            observedValidPath = true
+            dirtyPaths.insert(relativePath)
             var affectedPipelines: Set<CodeMapPipelineIdentity> = []
             var removedGraphSlots: [WorkspaceCodemapGraphSlot] = []
             let graphIndexFileIDs = root.graphIndexSlotsByFileID.fileIDs(atRelativePath: relativePath)
             let retainedFileIDs = root.retainedGraphSlotsByFileID.fileIDs(atRelativePath: relativePath)
             for fileID in graphIndexFileIDs.union(retainedFileIDs) {
+                touchedFileIDs.insert(fileID)
                 if let slot = root.graphIndexSlotsByFileID.removeValue(forKey: fileID) ??
                     root.retainedGraphSlotsByFileID.removeValue(forKey: fileID)
                 {
@@ -1236,6 +1280,7 @@ package actor WorkspaceCodemapLiveOverlay {
             }
             if let manifestSlot = root.manifestGraphSlotsByRelativePath.removeValue(forKey: relativePath) {
                 affectedPipelines.insert(manifestSlot.pipelineIdentity)
+                touchedFileIDs.insert(manifestSlot.fileID)
             }
             let removedGraphSlot = !graphIndexFileIDs.isEmpty || !retainedFileIDs.isEmpty
             let removedClean = root.cleanByRelativePath.removeValue(forKey: relativePath) != nil
@@ -1249,6 +1294,7 @@ package actor WorkspaceCodemapLiveOverlay {
             let liveFileID = root.liveFileIDByRelativePath[relativePath]
             if let liveFileID, let live = root.liveByFileID[liveFileID] {
                 affectedPipelines.insert(live.pipelineIdentity)
+                touchedFileIDs.insert(liveFileID)
                 removeLiveEntry(fileID: liveFileID, from: &root)
             }
             let manifestPrefix = root.registration.capability.gitCapability?
@@ -1272,7 +1318,7 @@ package actor WorkspaceCodemapLiveOverlay {
                 }
             }
         }
-        if observedValidPath {
+        if !dirtyPaths.isEmpty {
             advanceAllManifestInvalidationGenerations(&root, rootEpoch: rootEpoch)
             let removalReason: WorkspaceCodemapGraphRemovalReason = switch reason {
             case .deleted: .deleted
@@ -1282,7 +1328,13 @@ package actor WorkspaceCodemapLiveOverlay {
             advanceContributionGeneration(
                 &root,
                 rootEpoch: rootEpoch,
-                removalReason: removalReason
+                removalReason: removalReason,
+                incrementalScope: GraphIncrementalScope(
+                    dirtyRelativePaths: dirtyPaths,
+                    touchedFileIDs: touchedFileIDs,
+                    newlySeenFileIDs: [],
+                    replacedVisibleSlots: [:]
+                )
             )
         }
         roots[rootEpoch] = root
@@ -2257,14 +2309,28 @@ package actor WorkspaceCodemapLiveOverlay {
         else { return false }
 
         if !candidate.isNegative {
-            for slot in root.graphSlotsByFileID.values where
-                slot.standardizedRelativePath == candidate.relativePath
-            {
-                switch slot.state {
-                case .contributed, .empty:
-                    root.retainedGraphSlotsByFileID[slot.fileID] = slot
-                case .pending, .terminalArtifact, .terminalExcluded:
-                    break
+            if !root.graphSlotsHaveCollisions {
+                if let fileID = root.graphFileIDByRelativePath[candidate.relativePath],
+                   let slot = root.graphSlotsByFileID[fileID],
+                   slot.standardizedRelativePath == candidate.relativePath
+                {
+                    switch slot.state {
+                    case .contributed, .empty:
+                        root.retainedGraphSlotsByFileID[slot.fileID] = slot
+                    case .pending, .terminalArtifact, .terminalExcluded:
+                        break
+                    }
+                }
+            } else {
+                for slot in root.graphSlotsByFileID.values where
+                    slot.standardizedRelativePath == candidate.relativePath
+                {
+                    switch slot.state {
+                    case .contributed, .empty:
+                        root.retainedGraphSlotsByFileID[slot.fileID] = slot
+                    case .pending, .terminalArtifact, .terminalExcluded:
+                        break
+                    }
                 }
             }
         }
@@ -2282,7 +2348,16 @@ package actor WorkspaceCodemapLiveOverlay {
         if candidate.isNegative {
             advanceAllManifestInvalidationGenerations(&root, rootEpoch: candidate.rootEpoch)
         }
-        advanceContributionGeneration(&root, rootEpoch: candidate.rootEpoch)
+        advanceContributionGeneration(
+            &root,
+            rootEpoch: candidate.rootEpoch,
+            incrementalScope: GraphIncrementalScope(
+                dirtyRelativePaths: [candidate.relativePath],
+                touchedFileIDs: candidate.fileID.map { [$0] } ?? [],
+                newlySeenFileIDs: [],
+                replacedVisibleSlots: [:]
+            )
+        )
         roots[candidate.rootEpoch] = root
         evictionCount = addingSaturating(evictionCount, 1)
         return true
@@ -3249,7 +3324,16 @@ package actor WorkspaceCodemapLiveOverlay {
             reason: .terminalArtifact(outcome),
             accessOrdinal: takeAccessOrdinal()
         )
-        advanceContributionGeneration(&root, rootEpoch: rootEpoch)
+        advanceContributionGeneration(
+            &root,
+            rootEpoch: rootEpoch,
+            incrementalScope: GraphIncrementalScope(
+                dirtyRelativePaths: [identity.standardizedRelativePath],
+                touchedFileIDs: [identity.fileID],
+                newlySeenFileIDs: [],
+                replacedVisibleSlots: [:]
+            )
+        )
         roots[rootEpoch] = root
         lease.closeSynchronously()
         return .acceptedUnavailable(outcome)

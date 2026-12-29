@@ -139,7 +139,7 @@ struct DomainDeletionTombstone: Codable {
     }
 }
 
-struct DomainFileMetadata: Codable, Equatable, Sendable {
+struct DomainFileMetadata: Codable, Equatable {
     let exists: Bool
     let byteCount: UInt64
     let modificationNanoseconds: Int64
@@ -163,7 +163,7 @@ enum DomainExternalDocumentProbe {
     case cancelled
 }
 
-enum DomainSavedConsolidationMarkerStatus: Sendable {
+enum DomainSavedConsolidationMarkerStatus {
     case unmarked
     case marked
     case unreadable
@@ -198,7 +198,7 @@ struct DomainPersistenceBootstrap {
     let catalogRevision: UInt64
 }
 
-struct DomainPersistenceFastCatalogSummary: Sendable {
+struct DomainPersistenceFastCatalogSummary {
     let entries: [DomainWorkspaceCatalogEntry]
     let unavailableWorkspaceIDs: Set<UUID>
     let health: DomainAuthorityHealth
@@ -241,7 +241,7 @@ enum DomainPersistenceError: Error, Equatable {
     case recoveryBackupRequired(location: String, reason: String)
 }
 
-package struct DomainPersistenceDataSnapshot: Sendable {
+package struct DomainPersistenceDataSnapshot {
     package let data: Data?
     package let digest: String?
 
@@ -422,8 +422,8 @@ package struct DomainPersistenceCoordinator {
     private let identity: DomainRuntimeIdentity
     private let runtimeRoot: URL
     private var cancellation: DomainBlockingCancellation?
-    // Queue writers for the same workspace before starting the cross-process
-    // lock timeout. A save in another workspace can still make progress.
+    /// Queue writers for the same workspace before starting the cross-process
+    /// lock timeout. A save in another workspace can still make progress.
     private let workspaceWrites = MCPDomainToolResourceAdmissionController(limit: 1)
 
     package init(
@@ -585,8 +585,13 @@ package struct DomainPersistenceCoordinator {
         runtimeRoot.appendingPathComponent("oracle", isDirectory: true)
     }
 
-    private var journalDirectory: URL { runtimeRoot.appendingPathComponent("working-journals", isDirectory: true) }
-    private var revisionDirectory: URL { runtimeRoot.appendingPathComponent("revisions", isDirectory: true) }
+    private var journalDirectory: URL {
+        runtimeRoot.appendingPathComponent("working-journals", isDirectory: true)
+    }
+
+    private var revisionDirectory: URL {
+        runtimeRoot.appendingPathComponent("revisions", isDirectory: true)
+    }
 
     private var workingDocuments: DomainWorkingDocumentStore {
         DomainWorkingDocumentStore(root: runtimeRoot, pathPolicy: configuration.metadataPathPolicy)
@@ -646,11 +651,25 @@ package struct DomainPersistenceCoordinator {
         return stamp
     }
 
-    private var deletionDirectory: URL { runtimeRoot.appendingPathComponent("deletion-tombstones", isDirectory: true) }
-    private var lockDirectory: URL { runtimeRoot.appendingPathComponent("locks", isDirectory: true) }
-    private var settingsDirectory: URL { runtimeRoot.appendingPathComponent("settings", isDirectory: true) }
-    private var rollbackRoot: URL { runtimeRoot.appendingPathComponent("rollback", isDirectory: true) }
-    private var policyURL: URL { settingsDirectory.appendingPathComponent("runtime-policy.json") }
+    private var deletionDirectory: URL {
+        runtimeRoot.appendingPathComponent("deletion-tombstones", isDirectory: true)
+    }
+
+    private var lockDirectory: URL {
+        runtimeRoot.appendingPathComponent("locks", isDirectory: true)
+    }
+
+    private var settingsDirectory: URL {
+        runtimeRoot.appendingPathComponent("settings", isDirectory: true)
+    }
+
+    private var rollbackRoot: URL {
+        runtimeRoot.appendingPathComponent("rollback", isDirectory: true)
+    }
+
+    private var policyURL: URL {
+        settingsDirectory.appendingPathComponent("runtime-policy.json")
+    }
 
     private var protectedMutationPolicyURL: URL {
         settingsDirectory.appendingPathComponent("protected-mutations.json")
@@ -699,9 +718,17 @@ package struct DomainPersistenceCoordinator {
             .appendingPathComponent("agent-sessions.json")
     }
 
-    private var catalogURL: URL { runtimeRoot.appendingPathComponent("workspace-catalog.json") }
-    private var catalogCacheURL: URL { runtimeRoot.appendingPathComponent("workspace-catalog-cache.json") }
-    private var indexURL: URL { workspaceRoot.appendingPathComponent("workspacesIndex.json") }
+    private var catalogURL: URL {
+        runtimeRoot.appendingPathComponent("workspace-catalog.json")
+    }
+
+    private var catalogCacheURL: URL {
+        runtimeRoot.appendingPathComponent("workspace-catalog-cache.json")
+    }
+
+    private var indexURL: URL {
+        workspaceRoot.appendingPathComponent("workspacesIndex.json")
+    }
 
     private func journalURL(_ workspaceID: UUID) -> URL {
         journalDirectory.appendingPathComponent("\(workspaceID.uuidString).json")
@@ -1150,6 +1177,19 @@ package struct DomainPersistenceCoordinator {
         }
     }
 
+    struct RecoveryProbeFingerprint: Equatable {
+        let workspaceFileMetadata: DomainFileMetadata
+        let journalFileMetadata: DomainFileMetadata
+    }
+
+    enum ReloadIfChangedResult {
+        case unchanged
+        case reloaded(
+            workspace: DomainPersistenceBootstrap.Workspace?,
+            fingerprint: RecoveryProbeFingerprint
+        )
+    }
+
     func reloadWorkspace(
         workspaceID: UUID,
         fileURL: URL
@@ -1164,6 +1204,39 @@ package struct DomainPersistenceCoordinator {
             }
         } catch {
             return nil
+        }
+    }
+
+    func reloadWorkspaceIfChanged(
+        workspaceID: UUID,
+        fileURL: URL,
+        skippingIfUnchanged previousFingerprint: RecoveryProbeFingerprint?
+    ) async -> ReloadIfChangedResult {
+        do {
+            return try await DomainBlockingIO.run { cancellation in
+                try cancellation.check()
+                let worker = blockingWorker(cancellation)
+                let currentFingerprint = RecoveryProbeFingerprint(
+                    workspaceFileMetadata: worker.fileMetadata(at: fileURL),
+                    journalFileMetadata: worker.fileMetadata(at: worker.journalURL(workspaceID))
+                )
+                if let previousFingerprint, currentFingerprint == previousFingerprint {
+                    return .unchanged
+                }
+                let workspace = worker.loadWorkspace(
+                    workspaceID: workspaceID,
+                    fileURL: fileURL
+                )?.workspace
+                return .reloaded(workspace: workspace, fingerprint: currentFingerprint)
+            }
+        } catch {
+            return .reloaded(
+                workspace: nil,
+                fingerprint: previousFingerprint ?? RecoveryProbeFingerprint(
+                    workspaceFileMetadata: .missing,
+                    journalFileMetadata: .missing
+                )
+            )
         }
     }
 
@@ -1216,8 +1289,8 @@ package struct DomainPersistenceCoordinator {
         }
     }
 
-    // Another runtime can change membership while this authority's snapshot is still cached.
-    // Match both the revision and the registered URLs, including legacy profiles at revision zero.
+    /// Another runtime can change membership while this authority's snapshot is still cached.
+    /// Match both the revision and the registered URLs, including legacy profiles at revision zero.
     private func catalogMatches(revision: UInt64, registrations: [UUID: URL]) throws -> Bool {
         try validateMetadata(catalogURL)
         var info = stat()
@@ -1484,22 +1557,21 @@ package struct DomainPersistenceCoordinator {
         )
         let loadEntry: @Sendable (Int) -> Void = { index in
             let entry = uniqueEntries[index]
-            let outcome: BootstrapEntryOutcome
-            if duplicateWorkspaceIDs.contains(entry.workspaceID) {
-                outcome = .unavailable(.init(
+            let outcome: BootstrapEntryOutcome = if duplicateWorkspaceIDs.contains(entry.workspaceID) {
+                .unavailable(.init(
                     workspaceID: entry.workspaceID,
                     fileURL: entry.fileURL,
                     reason: "duplicate_workspace_catalog_id",
-                    fileMetadata: self.fileMetadata(at: entry.fileURL)
+                    fileMetadata: fileMetadata(at: entry.fileURL)
                 ))
-            } else if let result = self.loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL) {
-                outcome = .loaded(result.workspace)
+            } else if let result = loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL) {
+                .loaded(result.workspace)
             } else {
-                outcome = .unavailable(.init(
+                .unavailable(.init(
                     workspaceID: entry.workspaceID,
                     fileURL: entry.fileURL,
                     reason: "workspace_document_unavailable",
-                    fileMetadata: self.fileMetadata(at: entry.fileURL)
+                    fileMetadata: fileMetadata(at: entry.fileURL)
                 ))
             }
             outcomes.withLock { $0[index] = outcome }
@@ -3256,7 +3328,7 @@ package enum DomainPersistenceLock {
     /// Injects a recovery-backup refusal at a persistence entry point, so tests can exercise the
     /// authority's handling on recovery sub-paths that rarely discard bytes in practice.
     package enum DomainPersistenceRecoveryFaultsForTesting {
-        package enum Site: String, Sendable {
+        package enum Site: String {
             case working
             case conflictRebase
             case externalReload
