@@ -106,10 +106,10 @@ function serve({html, selected, alternate, options}) {
         issues:[{code:"graph_retry_exhausted",message:"Code Map indexing stopped after repeated retries."}]}]
     };
     if (name === "get_code_structure") return {
-      status:"partial",files:[{path:"Atlas/Sources/Parser.swift",role:"seed",depth:0,reached_by:[],tokens:34,
+      status:host.indexReady ? "ok" : "partial",files:[{path:"Atlas/Sources/Parser.swift",role:"seed",depth:0,reached_by:[],tokens:34,
         content:"File: Atlas/Sources/Parser.swift\nMethods:\n  - L44: func parse<T>(_ input: T) -> Endpoint"}],
-      roots:[{root,index:{state:"building"},nodes:[{path:"Atlas/Sources/Parser.swift",depth:0,seed:true,reached_by:[]}],
-        edges:[{from:"Parser.swift",to:"Endpoint.swift",symbols:["Endpoint"],ambiguous:true}]}]
+      roots:[{root,index:{state:"complete"},updates_pending:!host.indexReady,nodes:[{path:"Atlas/Sources/Parser.swift",depth:0,seed:true,reached_by:[]}],
+        edges:[{from:"Parser.swift",to:"Endpoint.swift",symbols:[host.changedSymbols ? "NewEndpoint" : "Endpoint"],ambiguous:true}]}]
     };
     if (name === "get_file_tree") return {tree:"Sources\n└─ Parser.swift"};
     if (name === "manage_selection") {
@@ -1339,6 +1339,30 @@ test("the keyboard can choose one matching tab without opening an ambiguous resu
   await el("filter").press("Enter");
   await wait("tabLabel","Background session 25");
   assert.deepEqual(await get(() => fixture.calls),[]);
+});
+
+test("index activity alone cannot trap an unchanged code outline in review",async t => {
+  const {el,click,get,wait} = await fixture(t);
+  await el("quickQuery").fill("Parser");
+  await click("quickSearch");
+  await el("results").getByText("Inspect").click();
+  await click("structure");
+  await wait("source","func parse");
+  await click("askSource");
+  const preview = await el("preview").textContent();
+  await get(() => { fixture.indexReady = true; });
+  await click("attach");
+  await wait("notice",/accepted|changed/);
+  assert.deepEqual(await get(() => fixture.delivered),[{
+    method:"ui/update-model-context",params:{content:[{type:"text",text:preview}]}
+  }]);
+  assert.match(preview,/may be incomplete/);
+  await click("askSource");
+  await get(() => { fixture.indexReady = false; fixture.changedSymbols = true; });
+  await click("send");
+  await wait("notice","Nothing was sent");
+  await wait("preview","Parser.swift → Endpoint.swift · NewEndpoint");
+  assert.equal((await get(() => fixture.delivered)).length,1);
 });
 
 test("an unavailable graph is never offered as code and losing it blocks a pending handoff",async t => {

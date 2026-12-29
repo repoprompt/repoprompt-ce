@@ -1816,7 +1816,12 @@ async function loadStructure(path) {
     if (root.truncated) lines.push("Limited output · " + root.truncated.reason);
   }
   for (const issue of result.issues || []) if (!lines.includes(issue.message)) lines.push(issue.message);
-  return {kind:"structure",path,summary:(result.status || "Code structure") + " · Check references against source.",body:lines.join("\n")};
+  // CE can alternate between partial and ok as updates settle, even for
+  // identical outlines. Keep that live status in the UI. Compare every
+  // rendered signature, edge and warning again before handing off the text.
+  const status = result.status === "ok" ? "Code structure" : "Partial code structure";
+  return {kind:"structure",path,summary:status + " · Check references against source.",
+    heading:path + " · Code structure may be incomplete. Check references against source.",body:lines.join("\n")};
 }
 
 const diffPageSize = 12;
