@@ -100,4 +100,42 @@ final class ProviderUsagePresentationPrimitivesTests: XCTestCase {
         XCTAssertTrue(unavailable.isDimmed)
         XCTAssertTrue(unavailable.tooltip.contains("sign in"))
     }
+
+    func testDetailsOnlyPresentationHasNoGaugeAndDimsOnlyWhileUpdating() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let idle = AgentUsageLimitsPillPresentation(
+            detailsOnlyTooltip: "View Google Antigravity CLI limits by model group",
+            isUpdating: false
+        )
+        XCTAssertEqual(idle.label, "Usage")
+        XCTAssertNil(idle.ringFraction)
+        XCTAssertNil(idle.sessionFraction)
+        XCTAssertFalse(idle.isReached)
+        XCTAssertFalse(idle.isDimmed)
+        XCTAssertEqual(idle.tooltip, "View Google Antigravity CLI limits by model group")
+
+        let updating = AgentUsageLimitsPillPresentation(
+            detailsOnlyTooltip: "View Google Antigravity CLI limits by model group",
+            isUpdating: true
+        )
+        XCTAssertEqual(updating.label, "Usage")
+        XCTAssertNil(updating.ringFraction)
+        XCTAssertTrue(updating.isDimmed)
+        XCTAssertEqual(updating.tooltip, "View Google Antigravity CLI limits by model group · updating…")
+
+        let grouped = AgentUsageLimitsPillPresentation(
+            state: .init(usedPercent: 18, isReached: false, resetAt: nil, shortWindowPercent: 1, freshness: .fresh),
+            providerName: "Antigravity CLI (Gemini)",
+            now: now,
+            tooltipNote: "CLI account may differ from Agent Mode"
+        )
+        XCTAssertEqual(grouped.label, "18%")
+        XCTAssertEqual(grouped.ringFraction, 0.18)
+        XCTAssertEqual(grouped.sessionFraction, 0.01)
+        XCTAssertFalse(grouped.isDimmed)
+        XCTAssertEqual(
+            grouped.tooltip,
+            "Antigravity CLI (Gemini) plan usage: 18% used · 5-hour: 1% · CLI account may differ from Agent Mode"
+        )
+    }
 }

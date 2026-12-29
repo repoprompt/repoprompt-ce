@@ -579,6 +579,7 @@ extension AgentModeViewModel {
     func refreshAvailableAgents() {
         availableAgents = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext)
         syncComposerUIState()
+        ui.statusPills.update(makeStatusPillsSnapshot())
     }
 
     func handleAgentProviderAvailabilityChanged() {

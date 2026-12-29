@@ -35,6 +35,7 @@ package final class ProviderQuotaUIStore {
     package private(set) var state: ProviderQuotaViewState = .hidden
     package private(set) var isRefreshing = false
     package private(set) var indicatorState: ProviderQuotaIndicatorState?
+    package private(set) var bucketIndicatorStates: [ProviderQuotaBucketID: ProviderQuotaIndicatorState] = [:]
 
     /// How often the surface re-projects existing data so relative wording can age, and checks
     /// whether the displayed reading has aged enough to request an automatic refresh (which
@@ -46,8 +47,13 @@ package final class ProviderQuotaUIStore {
     private let service: any ProviderQuotaObserving
     private let settingsProvider: @MainActor () -> Bool
     private let presentationProvider: @MainActor () -> Bool
-    /// Keep a details entry point for providers that cannot truthfully show an account-wide gauge.
-    private let showsDetailsOnlyIndicator: Bool
+    /// Explicit bucket IDs for display-only grouped providers that cannot truthfully show an
+    /// account-wide gauge. Non-empty keeps a details entry point even before any bucket is read.
+    private let detailBucketIDs: [ProviderQuotaBucketID]
+    private var showsDetailsOnlyIndicator: Bool {
+        !detailBucketIDs.isEmpty
+    }
+
     @ObservationIgnored private var presentationEnabled: Bool?
     private let now: @Sendable () -> Date
     private let freshnessInterval: TimeInterval
@@ -72,14 +78,14 @@ package final class ProviderQuotaUIStore {
         service: any ProviderQuotaObserving,
         settingsProvider: @escaping @MainActor () -> Bool,
         presentationProvider: @escaping @MainActor () -> Bool = { true },
-        showsDetailsOnlyIndicator: Bool = false,
+        detailBucketIDs: [ProviderQuotaBucketID] = [],
         now: @escaping @Sendable () -> Date = { Date() },
         freshnessInterval: TimeInterval = ProviderQuotaUIStore.freshnessRevalidationInterval
     ) {
         self.service = service
         self.settingsProvider = settingsProvider
         self.presentationProvider = presentationProvider
-        self.showsDetailsOnlyIndicator = showsDetailsOnlyIndicator
+        self.detailBucketIDs = detailBucketIDs
         self.now = now
         self.freshnessInterval = freshnessInterval
     }
@@ -327,20 +333,39 @@ package final class ProviderQuotaUIStore {
     private func publishIndicator() {
         let status = displayStatus
         let wasShown = indicatorState != nil || showsDetailsOnlyIndicator
+        let isUpdating = isRefreshing || automaticReadInFlight || status == .loading
+        let currentNow = now()
         var projected: ProviderQuotaIndicatorState?
+        var projectedBuckets: [ProviderQuotaBucketID: ProviderQuotaIndicatorState] = [:]
         switch status {
         case .disabled:
             projected = nil
+            projectedBuckets = [:]
         case let .loaded(snapshot):
-            projected = ProviderQuotaIndicatorState.project(snapshot, now: now()) ?? (wasShown ? .unavailable : nil)
+            projected = ProviderQuotaIndicatorState.project(snapshot, now: currentNow) ?? (wasShown ? .unavailable : nil)
+            for bucketID in detailBucketIDs {
+                if var bucketState = ProviderQuotaIndicatorState.project(snapshot, now: currentNow, bucketID: bucketID) {
+                    bucketState.isUpdating = isUpdating
+                    projectedBuckets[bucketID] = bucketState
+                }
+            }
         case let .failed(_, previous?):
-            projected = ProviderQuotaIndicatorState.project(previous, now: now()) ?? (wasShown ? .unavailable : nil)
+            projected = ProviderQuotaIndicatorState.project(previous, now: currentNow) ?? (wasShown ? .unavailable : nil)
             projected?.refreshFailed = true
+            for bucketID in detailBucketIDs {
+                if var bucketState = ProviderQuotaIndicatorState.project(previous, now: currentNow, bucketID: bucketID) {
+                    bucketState.refreshFailed = true
+                    bucketState.isUpdating = isUpdating
+                    projectedBuckets[bucketID] = bucketState
+                }
+            }
         case .idle, .loading, .unavailable, .failed(_, .none):
             projected = wasShown ? .unavailable : nil
+            projectedBuckets = [:]
         }
-        projected?.isUpdating = isRefreshing || automaticReadInFlight || status == .loading
+        projected?.isUpdating = isUpdating
         if projected != indicatorState { indicatorState = projected }
+        if projectedBuckets != bucketIndicatorStates { bucketIndicatorStates = projectedBuckets }
     }
 
     /// Keep unrendered provider changes from triggering a write to the observed state.

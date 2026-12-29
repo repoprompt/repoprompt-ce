@@ -33,5 +33,6 @@ extension AgentModeViewModel {
         props.selectedReasoningEffortDisplayName = selectedReasoningEffortDisplayName
         props.acpModelParameterControls = []
         ui.composer.update(props)
+        syncUsagePillIfChanged(for: session.tabID)
     }
 }

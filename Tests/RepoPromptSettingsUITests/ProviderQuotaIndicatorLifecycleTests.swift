@@ -393,6 +393,108 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
         await service.shutdown()
     }
 
+    // MARK: - Grouped detail buckets (Antigravity)
+
+    func testDetailBucketStorePublishesPerGroupStatesAndNeverTriggersAutomaticRefresh() async throws {
+        let clock = MutableClock(start)
+        let formatter = ISO8601DateFormatter()
+        let weeklyReset = formatter.string(from: start.addingTimeInterval(300_000))
+        let fiveHourReset = formatter.string(from: start.addingTimeInterval(14400))
+        let data = Data("""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.824,"reset_time":"\(weeklyReset)"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.99,"reset_time":"\(fiveHourReset)"},
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1.0},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1.0}
+        ]}]}}}
+        """.utf8)
+        let agySnapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: start))
+        let manualReader = SnapshotReader(snapshot: agySnapshot)
+        let service = ProviderAccountQuotaService(
+            automaticInterval: 30,
+            manualInterval: 0,
+            periodicReads: false,
+            manualOnly: true,
+            now: { clock.now },
+            read: { _ in await manualReader.read() }
+        )
+        await service.setEnabled(true)
+        let store = ProviderQuotaUIStore(
+            service: service,
+            settingsProvider: { true },
+            detailBucketIDs: AntigravityUsageGroup.allCases.map(\.bucketID),
+            now: { clock.now },
+            freshnessInterval: 0
+        )
+        let indicator = ProviderQuotaIndicatorStore(store: store)
+        store.activate()
+
+        let idleShown = await waitUntil { indicator.state?.freshness == .unavailable }
+        XCTAssertTrue(idleShown, "grouped provider keeps its details entry point before first manual read")
+        XCTAssertTrue(indicator.bucketIndicatorStates.isEmpty)
+        let initialReads = await manualReader.count
+        XCTAssertEqual(initialReads, 0, "manualOnly source never launches in the background")
+
+        await manualReader.setHold(true)
+        store.refresh()
+        XCTAssertEqual(indicator.state?.isUpdating, true, "details entry dims while manual refresh is in flight")
+        await manualReader.release()
+
+        let loaded = await waitUntil {
+            indicator.bucketIndicatorStates[AntigravityUsageGroup.gemini.bucketID]?.usedPercent == 18
+                && indicator.state?.isUpdating == false
+        }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.gemini.bucketID]?.shortWindowPercent, 1)
+        XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.thirdParty.bucketID]?.usedPercent, 0)
+        XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.thirdParty.bucketID]?.shortWindowPercent, 0)
+
+        // Aging unattributed buckets updates freshness in place but never triggers an automatic read.
+        clock.advance(by: 3 * 24 * 3600)
+        store.revalidateFreshness()
+        await settle()
+        XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.gemini.bucketID]?.freshness, .resetPassed)
+        XCTAssertEqual(indicator.bucketIndicatorStates[AntigravityUsageGroup.thirdParty.bucketID]?.freshness, .stale)
+        let readsAfterAging = await manualReader.count
+        XCTAssertEqual(readsAfterAging, 1)
+
+        store.setEnabled(false)
+        XCTAssertNil(indicator.state)
+        XCTAssertTrue(indicator.bucketIndicatorStates.isEmpty)
+        store.deactivate()
+        await service.shutdown()
+    }
+
+    private actor SnapshotReader {
+        private let snapshot: ProviderQuotaSnapshot
+        private(set) var count = 0
+        private var hold = false
+        private var held: [CheckedContinuation<Void, Never>] = []
+
+        init(snapshot: ProviderQuotaSnapshot) {
+            self.snapshot = snapshot
+        }
+
+        func setHold(_ hold: Bool) {
+            self.hold = hold
+        }
+
+        func release() {
+            hold = false
+            let pending = held
+            held = []
+            pending.forEach { $0.resume() }
+        }
+
+        func read() async -> ProviderQuotaSnapshot {
+            count += 1
+            if hold {
+                await withCheckedContinuation { held.append($0) }
+            }
+            return snapshot
+        }
+    }
+
     // MARK: - Helpers
 
     /// Record the state before each mutation. A transient nil is visible on the next

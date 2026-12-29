@@ -206,13 +206,28 @@ extension AgentModeViewModel {
         return nil
     }
 
-    func syncComposerUIState(tabID: UUID? = nil) {
+    func syncComposerUIState(tabID: UUID? = nil, syncUsagePillIfChanged: Bool = true) {
         invalidateRepromptIfNeeded()
         #if DEBUG
             test_syncComposerCallCount += 1
         #endif
         reconcileOpenCodeModelParameterObservation()
         ui.composer.update(makeComposerProps(tabID: tabID))
+        if syncUsagePillIfChanged {
+            self.syncUsagePillIfChanged(for: tabID)
+        }
+    }
+
+    func syncUsagePillIfChanged(for tabID: UUID? = nil) {
+        let targetTabID = tabID ?? currentTabID
+        guard targetTabID == currentTabID,
+              usagePillInput(
+                  for: currentTabID.flatMap { sessions[$0] },
+                  currentTabID: currentTabID,
+                  isCurrentSubject: true
+              ) != ui.statusPills.snapshot.usagePill
+        else { return }
+        ui.statusPills.update(makeStatusPillsSnapshot())
     }
 
     func syncAllActiveUIState(tabID: UUID? = nil) {
@@ -220,7 +235,7 @@ extension AgentModeViewModel {
             perfRecorder.increment("ui.syncAllActiveUIState", tabID: tabID)
             perfRecorder.event("ui.syncAllActiveUIState", tabID: tabID)
         #endif
-        syncComposerUIState(tabID: tabID)
+        syncComposerUIState(tabID: tabID, syncUsagePillIfChanged: false)
         ui.statusPills.update(makeStatusPillsSnapshot())
         syncRuntimeMetricsUIState()
         // Sidebar revision should publish only on sidebar-relevant changes (session
@@ -250,7 +265,7 @@ extension AgentModeViewModel {
             )
         #endif
         if invalidation.contains(.composer) {
-            syncComposerUIState(tabID: tabID)
+            syncComposerUIState(tabID: tabID, syncUsagePillIfChanged: !invalidation.contains(.statusPills))
         }
         if invalidation.contains(.statusPills) {
             ui.statusPills.update(makeStatusPillsSnapshot())

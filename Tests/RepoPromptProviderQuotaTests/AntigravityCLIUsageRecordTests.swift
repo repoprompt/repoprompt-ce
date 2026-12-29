@@ -103,4 +103,36 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
         XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(#"{"description":"Contact your administrator"}"#)))
         XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(group) + Data(repeating: 32, count: 65536)))
     }
+
+    func testUsageGroupMappingMatchesSnapshotBucketsAndPreservesBalanceSafety() throws {
+        XCTAssertEqual(AntigravityUsageGroup(modelRaw: "gemini-4-neon-high"), .gemini)
+        XCTAssertEqual(AntigravityUsageGroup(modelRaw: "  GEMINI-PRO-ORCHESTRATOR "), .gemini)
+        XCTAssertEqual(AntigravityUsageGroup(modelRaw: "claude-opus-5-5-high"), .thirdParty)
+        XCTAssertEqual(AntigravityUsageGroup(modelRaw: "gpt-oss-120b"), .thirdParty)
+        XCTAssertNil(AntigravityUsageGroup(modelRaw: "gemini-4-argon-high"), "Argon stays neutral")
+        XCTAssertNil(AntigravityUsageGroup(modelRaw: "gemini-argon-wtu"))
+        XCTAssertNil(AntigravityUsageGroup(modelRaw: ""))
+        XCTAssertNil(AntigravityUsageGroup(modelRaw: "   "))
+        XCTAssertNil(AntigravityUsageGroup(modelRaw: "default"))
+        XCTAssertNil(AntigravityUsageGroup(modelRaw: "unknown-model"))
+
+        let data = payload("""
+        {"buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.824},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.99},
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1.0},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1.0}
+        ]}
+        """)
+        let snapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: now))
+        XCTAssertEqual(snapshot.buckets.map(\.bucketID), [
+            AntigravityUsageGroup.gemini.bucketID,
+            AntigravityUsageGroup.thirdParty.bucketID
+        ])
+        XCTAssertEqual(snapshot.buckets.map(\.scope), [.unattributed, .unattributed])
+        XCTAssertFalse(
+            ProviderUsageBalancePolicy.reading(snapshot, now: now).known,
+            "Unattributed Antigravity CLI readings must stay invisible to usage-balancing policy"
+        )
+    }
 }

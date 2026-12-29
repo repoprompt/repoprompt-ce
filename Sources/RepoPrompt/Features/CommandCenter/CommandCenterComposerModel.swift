@@ -391,7 +391,15 @@ final class CommandCenterComposerModel {
                     executionLocation: nil,
                     activeAgentSessionID: nil,
                     activeRunID: nil,
-                    monitor: .empty
+                    monitor: .empty,
+                    usagePill: AgentUsagePillInput.resolve(
+                        hasLoadedSession: true,
+                        hasAvailableAgentProviders: props.hasAvailableAgentProviders && !props.availableAgents.isEmpty,
+                        isGlobalModelRouterControllingFreshTask: props.isGlobalModelRouterControllingFreshTask,
+                        selectedAgent: props.selectedAgent,
+                        isSelectedAgentAvailable: props.unavailableSelectedAgentMessage == nil,
+                        selectedModelRaw: props.selectedModelRaw
+                    )
                 ))
                 composerUI.update(props)
             }

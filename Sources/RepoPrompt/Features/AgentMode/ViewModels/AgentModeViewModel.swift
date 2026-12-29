@@ -86,6 +86,9 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
+            if oldValue != activeSessionLoadInProgressTabID {
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
         }
     }
 

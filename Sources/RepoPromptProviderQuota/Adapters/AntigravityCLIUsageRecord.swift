@@ -1,5 +1,41 @@
 import Foundation
 
+/// Display-only quota group for Antigravity CLI usage readings.
+///
+/// Only groups with unambiguous model-ID mapping are represented here. Argon models are
+/// intentionally excluded because user reports indicate they can drain standard Gemini quota
+/// rather than their own WTU weekly bucket; unmapped models fall back to a neutral entry point.
+package enum AntigravityUsageGroup: Hashable, CaseIterable {
+    case gemini
+    case thirdParty
+
+    package var bucketID: ProviderQuotaBucketID {
+        switch self {
+        case .gemini: ProviderQuotaBucketID(rawValue: "agy.group.gemini", isSynthesized: true)
+        case .thirdParty: ProviderQuotaBucketID(rawValue: "agy.group.3p", isSynthesized: true)
+        }
+    }
+
+    package var displayName: String {
+        switch self {
+        case .gemini: "Gemini"
+        case .thirdParty: "Third-party models"
+        }
+    }
+
+    package init?(modelRaw: String) {
+        let normalized = modelRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty, !normalized.contains("argon") else { return nil }
+        if normalized.hasPrefix("gemini-") {
+            self = .gemini
+        } else if normalized.hasPrefix("claude-") || normalized.hasPrefix("gpt-") {
+            self = .thirdParty
+        } else {
+            return nil
+        }
+    }
+}
+
 /// Projects only recognized account limits from `agy usage --json`. The command
 /// does not identify the account. Never retain its free-form response or session fields.
 package enum AntigravityCLIUsageRecord {
@@ -59,10 +95,10 @@ package enum AntigravityCLIUsageRecord {
     }
 
     /// Native IDs define both the group and the order, independent of localized labels.
-    private static let groups: [(id: String, label: String, ids: [String])] = [
-        ("gemini", "Gemini", ["gemini-5h", "gemini-weekly"]),
-        ("3p", "Third-party models", ["3p-5h", "3p-weekly"]),
-        ("gemini-argon-wtu", "Gemini Argon (WTU)", ["gemini-argon-wtu-weekly"])
+    private static let groups: [(bucketID: ProviderQuotaBucketID, label: String, ids: [String])] = [
+        (AntigravityUsageGroup.gemini.bucketID, AntigravityUsageGroup.gemini.displayName, ["gemini-5h", "gemini-weekly"]),
+        (AntigravityUsageGroup.thirdParty.bucketID, AntigravityUsageGroup.thirdParty.displayName, ["3p-5h", "3p-weekly"]),
+        (ProviderQuotaBucketID(rawValue: "agy.group.gemini-argon-wtu", isSynthesized: true), "Gemini Argon (WTU)", ["gemini-argon-wtu-weekly"])
     ]
 
     /// agy prints help on either stream. Ignore examples, wrapped descriptions
@@ -84,7 +120,7 @@ package enum AntigravityCLIUsageRecord {
         let fractionalISO = ISO8601DateFormatter()
         fractionalISO.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let buckets: [ProviderQuotaBucket] = groups.compactMap { group in
-            let bucketID = ProviderQuotaBucketID(rawValue: "agy.group.\(group.id)", isSynthesized: true)
+            let bucketID = group.bucketID
             let windows = group.ids.compactMap { id -> ProviderQuotaWindow? in
                 let matches = reported.filter { $0.id == id }
                 let fiveHour = id.hasSuffix("-5h")
