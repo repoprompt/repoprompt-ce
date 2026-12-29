@@ -2364,10 +2364,13 @@ extension FileSystemService {
     }
 
     private nonisolated static func pathContainsSymlinkComponent(_ relativePath: String, rootURL: URL) -> Bool {
-        var current = rootURL
+        // One lstat per component: URL resource values cost several times more on this per-file read path.
+        var current = rootURL.path
+        var info = stat()
         for component in relativePath.split(separator: "/") {
-            current.appendPathComponent(String(component))
-            if ((try? current.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false) == true {
+            current += "/"
+            current += component
+            if lstat(current, &info) == 0, info.st_mode & S_IFMT == S_IFLNK {
                 return true
             }
         }
