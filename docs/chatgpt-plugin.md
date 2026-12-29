@@ -32,6 +32,8 @@ On a small screen, select **Workspaces** to expand the list. CE uses the
 confirmed connection or an unambiguous active tab. If there are several
 possible targets, choose a project first.
 
+![Sample workspace with open and saved projects alongside recent, pinned and active sessions](images/chatgpt-workspaces.png)
+
 The opener puts the project index in panel metadata and returns a short
 status to the chat. With the desktop session library enabled, Home also
 requests one page of session metadata and any available saved workspace names.
@@ -109,6 +111,8 @@ a model or change the selection.
   session after review and can steer an active run. It is available only for
   the latest page of an open workspace with agent access. If the provider or
   model changes while you read, the panel asks you to refresh before sending.
+
+![Sample session with folded tool calls, formatted code, a table and a Use reply action](images/chatgpt-conversation.png)
 
 CE can auto-select files when you read source or search file contents. Refresh
 after changing a selection or the loaded repositories in CE. The connection

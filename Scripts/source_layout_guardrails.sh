@@ -931,6 +931,8 @@ allowed_tracked_docs=(
   "docs/architecture/xcode-workspace.md"
   "docs/chatgpt-plugin.md"
   "docs/designs/cross-restart-durability-root-search-cas-2026-06-25.md"
+  "docs/images/chatgpt-conversation.png"
+  "docs/images/chatgpt-workspaces.png"
   "docs/mcp-progress.md"
   "docs/migrations/swift-6-2-concurrency-migration-2026-07-18.md"
   "docs/migrations/swift-6-2-concurrency/migration-ledger.md"
