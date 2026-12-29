@@ -469,9 +469,8 @@ extension WorkspaceManagerViewModel {
                   snapshot.document.workspaceID == workspaceID,
                   snapshot.document.fileURL == fileURL
             else { return nil }
-            persisted = try? Self.decodeDomainWorkspaceProjection(
-                documentBytes: snapshot.document.documentBytes,
-                fileURL: snapshot.document.fileURL
+            persisted = try? await WorkspaceFileDecodeCache.shared.documentPreparation.projection(
+                from: snapshot.document
             )
         } else {
             persisted = await Task.detached(priority: .utility) {

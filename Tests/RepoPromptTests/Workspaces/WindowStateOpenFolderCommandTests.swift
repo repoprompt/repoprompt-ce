@@ -1752,7 +1752,9 @@ import XCTest
                 )
             ) { completions.append($0) }
 
-            var snapshotRaceCount = 0
+            var resolutionPasses = 0
+            var admissionPasses = 0
+            window.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting { resolutionPasses += 1 }
             window.workspaceManager.setWorkspaceRoutingAuthorityDidSnapshotHandlerForTesting {
                 guard window.workspaceManager.activeWorkspaceID == target.id,
                       let activeIndex = window.workspaceManager.workspaces.firstIndex(where: {
@@ -1761,13 +1763,20 @@ import XCTest
                 else {
                     return
                 }
-                snapshotRaceCount += 1
-                window.workspaceManager.workspaces[activeIndex].isHiddenInMenus = true
+                admissionPasses += 1
+                if admissionPasses == 1 {
+                    window.workspaceManager.workspaces[activeIndex].isHiddenInMenus = true
+                }
+            }
+            defer {
+                window.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil)
+                window.workspaceManager.setWorkspaceRoutingAuthorityDidSnapshotHandlerForTesting(nil)
             }
 
             await window.processCommands()
 
-            XCTAssertEqual(snapshotRaceCount, 2)
+            XCTAssertEqual(resolutionPasses, 2)
+            XCTAssertEqual(admissionPasses, 1)
             XCTAssertEqual(completions, [.failed(.routeChangedAfterRetry)])
             XCTAssertEqual(window.queuedCommandCountForTesting, 0)
             XCTAssertEqual(window.workspaceManager.activeWorkspaceID, target.id)
@@ -1781,7 +1790,8 @@ import XCTest
             })
 
             await window.processCommands()
-            XCTAssertEqual(snapshotRaceCount, 2)
+            XCTAssertEqual(resolutionPasses, 2)
+            XCTAssertEqual(admissionPasses, 1)
             XCTAssertEqual(completions, [.failed(.routeChangedAfterRetry)])
             XCTAssertEqual(window.queuedCommandCountForTesting, 0)
             XCTAssertEqual(window.promptManager.promptText, "before")
@@ -1791,6 +1801,44 @@ import XCTest
             XCTAssertFalse(window.promptManager.storedPrompts.contains {
                 $0.title == storedPromptTitle
             })
+        }
+
+        func testFolderCommandCannotReviveWorkspaceRemovedDuringResolution() async throws {
+            let runtime = try await makeDomainRuntime()
+            let authorityWindow = await makeWindow(domainRuntime: runtime)
+            let window = await makeWindow(domainRuntime: runtime)
+            let folder = try makeFolder(named: "RemovedDuringResolution")
+            let target = WorkspaceModel(name: "Removed During Resolution", repoPaths: [folder.path])
+            try await saveAuthoritativeWorkspace(target, in: authorityWindow, runtime: runtime)
+            try await waitUntil {
+                window.workspaceManager.workspace(withID: target.id) != nil
+            }
+            window.setAutomaticCommandProcessingForTesting(false)
+            window.stopDomainWorkspaceProjectionForTesting()
+            let initialID = window.workspaceManager.activeWorkspaceID
+            window.promptManager.promptText = "before"
+            var completions: [AppCommandExecutionResult] = []
+            window.enqueueCommand(folderCommand(folderPath: folder.path, promptText: "after")) {
+                completions.append($0)
+            }
+            var resolutionPasses = 0
+            window.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting {
+                resolutionPasses += 1
+                if resolutionPasses == 1 {
+                    window.workspaceManager.workspaces.removeAll { $0.id == target.id }
+                }
+            }
+            defer { window.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil) }
+
+            await window.processCommands()
+            await window.processCommands()
+
+            XCTAssertEqual(resolutionPasses, 1)
+            XCTAssertEqual(completions, [.failed(.workspaceUnavailable)])
+            XCTAssertEqual(window.queuedCommandCountForTesting, 0)
+            XCTAssertNil(window.workspaceManager.workspace(withID: target.id))
+            XCTAssertEqual(window.workspaceManager.activeWorkspaceID, initialID)
+            XCTAssertEqual(window.promptManager.promptText, "before")
         }
 
         func testAuthorityBackedActivationRejectsWorkspaceAbsentFromCanonicalCatalog() async throws {

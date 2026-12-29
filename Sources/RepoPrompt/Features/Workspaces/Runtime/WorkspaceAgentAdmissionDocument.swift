@@ -80,13 +80,6 @@ enum WorkspaceAgentAdmissionDocument {
         return .removed(recovered)
     }
 
-    static func encode(_ workspace: WorkspaceModel, fileURL: URL) throws -> DomainWorkspaceDocument {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let bytes = try encoder.encode(workspace)
-        return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
-    }
-
     /// The caller establishes ownership of the captured revision (and, on recovery,
     /// its exact digest). A save does not replace the working bytes. A retry uses the
     /// same operation ID and may not replay over an unrelated durable winner.

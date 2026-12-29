@@ -1335,6 +1335,58 @@ import XCTest
             XCTAssertEqual(targetManager.fileManager.selectedFiles.map(\.fullPath), [requestedFile.path])
         }
 
+        func testFolderReusePreservesDraftEditedDuringResolution() async throws {
+            let runtime = try await makeDomainRuntime()
+            let manager = makeManager(domainRuntime: runtime)
+            await manager.awaitInitialized()
+            let bridge = try XCTUnwrap(domainBridges.last)
+            await bridge.stopAndJoinForTesting()
+            let folder = try makeFolder(named: "FolderDraft")
+            let created = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+            let id = created.workspace.id
+            var tab = try XCTUnwrap(created.workspace.composeTabs.first)
+            tab.promptText = "unsaved while opening the folder"
+            let draft = tab
+            manager.setPersistentFolderOpenDidSnapshotHandlerForTesting {
+                XCTAssertTrue(manager.updateComposeTabStoredOnly(draft, inWorkspaceID: id))
+            }
+            defer { manager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil) }
+
+            let result = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+
+            XCTAssertEqual(result.provenance, .reused)
+            XCTAssertEqual(result.workspace.id, id)
+            XCTAssertEqual(result.workspace.composeTabs.first?.promptText, draft.promptText)
+            XCTAssertEqual(manager.workspace(withID: id)?.composeTabs.first?.promptText, draft.promptText)
+
+            manager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil)
+            let reopened = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+            XCTAssertEqual(reopened.workspace.composeTabs.first?.promptText, draft.promptText)
+            XCTAssertEqual(manager.workspace(withID: id)?.composeTabs.first?.promptText, draft.promptText)
+            XCTAssertNotNil(manager.fullDocumentWriteBaseline(workspaceID: id))
+        }
+
+        func testFolderResolutionDoesNotReviveRemovedRow() async throws {
+            let runtime = try await makeDomainRuntime()
+            let manager = makeManager(domainRuntime: runtime)
+            await manager.awaitInitialized()
+            let bridge = try XCTUnwrap(domainBridges.last)
+            await bridge.stopAndJoinForTesting()
+            let folder = try makeFolder(named: "RemovedWhileOpening")
+            let created = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+            let id = created.workspace.id
+            manager.setPersistentFolderOpenDidSnapshotHandlerForTesting {
+                manager.workspaces.removeAll { $0.id == id }
+            }
+            defer { manager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil) }
+
+            do {
+                _ = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+                XCTFail("A stale result republished a removed workspace")
+            } catch PersistentFolderOpenError.authorityConflictUnresolved {}
+            XCTAssertNil(manager.workspace(withID: id))
+        }
+
         func testManagerResolutionExposesCreatedAndReusedProvenance() async throws {
             let runtime = try await makeDomainRuntime()
             let manager = makeManager(domainRuntime: runtime)

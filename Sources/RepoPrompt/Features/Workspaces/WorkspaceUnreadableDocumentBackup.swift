@@ -103,10 +103,9 @@ enum WorkspaceUnreadableDocumentBackup {
         return verdict
     }
 
-    /// Records that `bytes` were produced by the app's own encoder, so they are not lossy.
-    static func recordAppEncodedDocument(_ bytes: Data) {
-        let digest = DomainContentDigest.sha256(bytes)
-        verdicts.withLock { $0.store(false, for: digest) }
+    /// Only called with a document freshly encoded from the app model. Its digest covers those exact bytes.
+    static func recordAppEncodedDocument(_ document: DomainWorkspaceDocument) {
+        verdicts.withLock { $0.store(false, for: document.contentDigest) }
     }
 
     #if DEBUG
