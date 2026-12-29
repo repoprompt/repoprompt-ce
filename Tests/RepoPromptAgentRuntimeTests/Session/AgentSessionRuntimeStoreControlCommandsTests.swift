@@ -6,20 +6,33 @@ import XCTest
 
 @MainActor
 final class AgentSessionRuntimeStoreControlCommandsTests: XCTestCase {
+    @MainActor
+    private final class ControlPresenter: AgentSessionPresenter {
+        var events: [String] = []
+
+        func mcpControl(_ session: AgentTabSession, controlled: Bool) {
+            XCTAssertFalse(controlled)
+            XCTAssertNil(session.mcpControlContext)
+            events.append("control")
+        }
+
+        func permissions(_: AgentTabSession) {
+            events.append("permissions")
+        }
+    }
+
     private func makeBoundSession(
         in scope: AgentSessionRuntimeStore.Scope,
         sessionID: UUID = UUID(),
         workspaceID: UUID = UUID()
-    ) -> (AgentTabSession, AgentSessionRuntimeStore.Writer) {
-        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
-        var next = scope.sessions
-        next[session.tabID] = session
-        scope.replaceSessions(next)
+    ) throws -> (AgentTabSession, AgentSessionRuntimeStore.Writer) {
+        let session = scope.makeSession(tabID: UUID())
+        scope.installSession(session)
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
         session.hasLoadedPersistedState = true
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        guard case let .unique(writer) = scope.resolveWriter(sessionID: sessionID) else {
-            fatalError("Expected unique writer for test session")
+        guard case let .unique(writer) = scope.resolveWriter(sessionID: sessionID), writer.session === session else {
+            throw NSError(domain: "Expected a unique writer for the test session", code: 1)
         }
         return (session, writer)
     }
@@ -33,8 +46,8 @@ final class AgentSessionRuntimeStoreControlCommandsTests: XCTestCase {
         autoEditEnabledBeforeOverride: Bool = false
     ) -> AgentMCPControlContext {
         let registration = DomainAgentSessionRegistration(
-            runtimeID: UUID(),
-            runtimeGeneration: 1,
+            runtimeID: currentEpoch?.runtimeID ?? UUID(),
+            runtimeGeneration: currentEpoch?.runtimeGeneration ?? 1,
             sessionID: writer.identity.sessionID,
             generation: generation
         )
@@ -55,19 +68,21 @@ final class AgentSessionRuntimeStoreControlCommandsTests: XCTestCase {
         )
     }
 
-    func testMCPControlQueriesRespectExactOwnershipAndAmbiguityVeto() {
+    func testMCPControlQueriesRespectExactOwnershipAndAmbiguityVeto() throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let sessionID = UUID()
-        let (session, writer) = makeBoundSession(in: scope, sessionID: sessionID)
+        let (session, writer) = try makeBoundSession(in: scope, sessionID: sessionID)
         let epoch = DomainAgentRunTurnEpoch(
+            runtimeID: UUID(),
+            runtimeGeneration: 1,
             sessionID: sessionID,
             activationID: UUID(),
             registrationGeneration: 1,
             id: UUID(),
             ordinal: 1,
             continuityGeneration: 1,
-            transitionKind: .initialStart
+            transitionKind: .initial
         )
         let context = makeControlContext(writer: writer, activationID: epoch.activationID, currentEpoch: epoch)
         session.mcpControlContext = context
@@ -123,11 +138,16 @@ final class AgentSessionRuntimeStoreControlCommandsTests: XCTestCase {
         ))
     }
 
-    func testMCPFollowUpRunPendingAndTerminalPublicationGuardIncarnation() {
+    func testMCPFollowUpRunPendingAndTerminalPublicationGuardIncarnation() throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
-        let (session, writer) = makeBoundSession(in: scope)
-        let context = makeControlContext(writer: writer)
+        let (session, writer) = try makeBoundSession(in: scope)
+        let initial = DomainAgentRunTurnEpoch(
+            runtimeID: UUID(), runtimeGeneration: 1, sessionID: writer.identity.sessionID,
+            activationID: UUID(), registrationGeneration: 1, id: UUID(),
+            ordinal: 1, continuityGeneration: 1, transitionKind: .initial
+        )
+        let context = makeControlContext(writer: writer, activationID: initial.activationID, currentEpoch: initial)
         session.mcpControlContext = context
 
         let enabled = scope.setMCPFollowUpRunPending(sessionID: writer.identity.sessionID, true)
@@ -140,20 +160,22 @@ final class AgentSessionRuntimeStoreControlCommandsTests: XCTestCase {
         XCTAssertFalse(session.mcpFollowUpRunPending)
 
         let successor = DomainAgentRunTurnEpoch(
+            runtimeID: context.registration.runtimeID,
+            runtimeGeneration: context.registration.runtimeGeneration,
             sessionID: writer.identity.sessionID,
             activationID: context.activationID,
             registrationGeneration: context.registration.generation,
             id: UUID(),
             ordinal: 2,
             continuityGeneration: 1,
-            transitionKind: .followUp
+            transitionKind: .relatedFollowUp
         )
         XCTAssertTrue(scope.applyMCPTerminalPublicationResult(
             session: session,
             binding: session.currentRestorationBindingToken,
             expectedContext: context,
-            successorEpoch: successor,
-            isResolved: true
+            publishedEpoch: initial,
+            result: .accepted(successorEpoch: successor)
         ))
         XCTAssertEqual(session.mcpControlContext?.currentEpoch, successor)
         XCTAssertEqual(session.mcpControlContext?.preparedEpoch, successor)
@@ -161,86 +183,129 @@ final class AgentSessionRuntimeStoreControlCommandsTests: XCTestCase {
         session.mcpControlCleanupTask?.cancel()
         session.mcpControlCleanupTask = nil
 
-        // Removing the session from scope prevents terminal publication from mutating a retired object.
-        scope.replaceSessions([:])
-        let staleEpoch = DomainAgentRunTurnEpoch(
+        let published = try XCTUnwrap(session.mcpControlContext)
+        let binding = session.currentRestorationBindingToken
+        let next = DomainAgentRunTurnEpoch(
+            runtimeID: context.registration.runtimeID,
+            runtimeGeneration: context.registration.runtimeGeneration,
             sessionID: writer.identity.sessionID,
             activationID: context.activationID,
             registrationGeneration: context.registration.generation,
             id: UUID(),
             ordinal: 3,
             continuityGeneration: 1,
-            transitionKind: .followUp
+            transitionKind: .relatedFollowUp
         )
+        // An earlier turn within the same activation cannot overwrite its successor.
         XCTAssertFalse(scope.applyMCPTerminalPublicationResult(
-            session: session,
-            binding: session.currentRestorationBindingToken,
-            expectedContext: context,
-            successorEpoch: staleEpoch,
-            isResolved: true
+            session: session, binding: binding, expectedContext: context,
+            publishedEpoch: initial, result: .accepted(successorEpoch: successor)
         ))
-        XCTAssertEqual(session.mcpControlContext?.currentEpoch, successor)
+        XCTAssertEqual(session.mcpControlContext, published)
+        XCTAssertNil(session.mcpControlCleanupTask)
+
+        // Reinstall the same object, binding and context. Only the claim incarnation changes.
+        scope.removeSession(tabID: session.tabID)
+        XCTAssertFalse(scope.applyMCPTerminalPublicationResult(
+            session: session, binding: binding, expectedContext: published,
+            publishedEpoch: successor, result: .accepted(successorEpoch: next)
+        ))
+        scope.installSession(session)
+        XCTAssertTrue(scope.containsExactSession(session))
+        XCTAssertEqual(session.currentRestorationBindingToken, binding)
+        XCTAssertFalse(scope.matchesControlReadIdentity(writer.identity, session: session))
+        XCTAssertFalse(scope.applyMCPTerminalPublicationResult(
+            session: session, binding: binding, expectedContext: published,
+            publishedEpoch: successor, result: .accepted(successorEpoch: next)
+        ))
+        XCTAssertEqual(session.mcpControlContext, published)
+        XCTAssertNil(session.mcpControlCleanupTask)
     }
 
     func testDetachMCPControlStateRestoresAutoEditNotifiesAndEnforcesRequireInactive() throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
-        let (session, writer) = makeBoundSession(in: scope)
+        let (session, writer) = try makeBoundSession(in: scope)
         let context = makeControlContext(writer: writer, forceAutoEditEnabled: true, autoEditEnabledBeforeOverride: false)
         session.mcpControlContext = context
         session.autoEditEnabled = true
         session.mcpFollowUpRunPending = true
         session.runState = .running
 
-        var controlChanges: [Bool] = []
-        var permissionChanges = 0
-        let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
-            mcpControl: { _, controlled in controlChanges.append(controlled) },
-            permissions: { _ in permissionChanges += 1 }
-        ))
+        let presenter = ControlPresenter()
+        let attachment = scope.presentation.attach(session, presenter: presenter)
         defer { scope.presentation.detach(attachment) }
 
         XCTAssertNil(scope.detachMCPControlState(
             session: session,
             expectedContext: context,
             requireInactive: true,
-            publishChanges: true
+            publishChanges: true,
+            restorePermissionProfile: { _ in XCTFail("Active control must stay installed") }
         ))
-        XCTAssertNotNil(session.mcpControlContext)
+        XCTAssertEqual(session.mcpControlContext, context)
+        XCTAssertTrue(presenter.events.isEmpty)
 
         session.runState = .idle
-        var beforeDetachRan = false
         let generation = try XCTUnwrap(scope.detachMCPControlState(
             session: session,
             expectedContext: context,
             requireInactive: true,
             publishChanges: true,
-            beforeDetach: { _ in beforeDetachRan = true }
+            beforeDetach: { original in
+                XCTAssertEqual(original.mcpControlContext, context)
+                presenter.events.append("before")
+            },
+            restorePermissionProfile: { detached in
+                XCTAssertNil(detached.mcpControlContext)
+                XCTAssertFalse(detached.autoEditEnabled)
+                XCTAssertFalse(detached.mcpFollowUpRunPending)
+                presenter.events.append("reset")
+            }
         ))
-        XCTAssertTrue(beforeDetachRan)
         XCTAssertNil(session.mcpControlContext)
         XCTAssertFalse(session.mcpFollowUpRunPending)
         XCTAssertFalse(session.autoEditEnabled)
-        XCTAssertEqual(controlChanges, [false])
-        XCTAssertEqual(permissionChanges, 1)
+        XCTAssertEqual(presenter.events, ["before", "reset", "control", "permissions"])
         XCTAssertTrue(scope.isMCPControlDetached(session: session, generation: generation))
 
         session.runState = .running
         XCTAssertFalse(scope.isMCPControlDetached(session: session, generation: generation))
     }
 
+    func testControlResetDoesNotDetachAReinstalledSessionDuringQueuedInputCleanup() throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let (session, writer) = try makeBoundSession(in: scope)
+        let context = makeControlContext(writer: writer)
+        session.mcpControlContext = context
+        session.autoEditEnabled = true
+        let activation = session.mcpControlActivationGeneration
+        XCTAssertNil(scope.detachMCPControlState(
+            session: session, expectedContext: context, requireInactive: true, publishChanges: true,
+            beforeDetach: { original in
+                scope.removeSession(tabID: original.tabID)
+                scope.installSession(original)
+            },
+            restorePermissionProfile: { _ in XCTFail("A new installation owns the permissions") }
+        ))
+        XCTAssertFalse(scope.matchesControlReadIdentity(writer.identity, session: session))
+        XCTAssertEqual(session.mcpControlActivationGeneration, activation)
+        XCTAssertEqual(session.mcpControlContext, context)
+        XCTAssertTrue(session.autoEditEnabled)
+    }
+
     func testRemoteSessionControlCheckAndActiveProviderRunQuery() throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let sessionID = UUID()
-        let (session, _) = makeBoundSession(in: scope, sessionID: sessionID)
+        let (session, _) = try makeBoundSession(in: scope, sessionID: sessionID)
         session.selectedAgent = .codexExec
 
         let check = try XCTUnwrap(scope.remoteSessionControlCheck(tabID: session.tabID))
         XCTAssertEqual(check.activeAgentSessionID, sessionID)
         XCTAssertEqual(check.selectedAgent, .codexExec)
         XCTAssertTrue(check.permitsBoundOperationAndSave)
-        XCTAssertNil(check.operationAdmissionFailureMessage)
         XCTAssertFalse(scope.hasActiveRun(for: .codexExec))
 
         session.runState = .running
@@ -249,10 +314,10 @@ final class AgentSessionRuntimeStoreControlCommandsTests: XCTestCase {
         XCTAssertNil(scope.remoteSessionControlCheck(tabID: UUID()))
     }
 
-    func testOversightControlCommandsMutateAndQuerySessionOversight() {
+    func testOversightControlCommandsMutateAndQuerySessionOversight() throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
-        let (session, _) = makeBoundSession(in: scope)
+        let (session, _) = try makeBoundSession(in: scope)
 
         let queueEpoch = UUID()
         let occurrence = AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity(
@@ -277,10 +342,13 @@ final class AgentSessionRuntimeStoreControlCommandsTests: XCTestCase {
         scope.reconcileOversightOverseerMessageSuppression(tabID: session.tabID, pending: [])
         XCTAssertTrue(session.oversight.suppressedOverseerMessageOccurrences.isEmpty)
 
-        session.oversight.periodicIdleWakeRequiresOversight = false
+        session.oversight.periodicIdleWakeEnabled = false
         XCTAssertFalse(scope.periodicIdleWakeRequiresOversight(tabID: session.tabID))
-        session.oversight.periodicIdleWakeRequiresOversight = true
+        session.oversight.periodicIdleWakeEnabled = true
+        session.oversight.periodicIdleWakeAllowsStandalone = false
         XCTAssertTrue(scope.periodicIdleWakeRequiresOversight(tabID: session.tabID))
+        session.oversight.periodicIdleWakeAllowsStandalone = true
+        XCTAssertFalse(scope.periodicIdleWakeRequiresOversight(tabID: session.tabID))
         XCTAssertFalse(scope.periodicIdleWakeRequiresOversight(tabID: UUID()))
     }
 }

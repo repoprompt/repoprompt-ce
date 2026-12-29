@@ -1362,6 +1362,31 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
         await AgentRunSessionStore.cleanup(registration: f.registration)
     }
 
+    func testReplayingCommittedTerminalDoesNotRewindANewerMCPTurn() async throws {
+        let f = try await makeFixture()
+        let revision = try f.revision()
+        let runtime = f.scope.mcp
+        let original = await runtime.publishTerminalCommit(revision, successorKind: .relatedFollowUp, for: f.session)
+        let successor = try XCTUnwrap(original.successorEpoch)
+        guard case let .accepted(current) = await AgentRunSessionStore.beginEpoch(
+            registration: f.registration, activationID: f.epoch.activationID,
+            expectedCurrentEpoch: successor, transitionKind: .steering
+        ) else { return XCTFail("Expected a later steering turn") }
+        var context = try XCTUnwrap(f.session.mcpControlContext)
+        context.currentEpoch = current
+        context.preparedEpoch = nil
+        f.session.mcpControlContext = context
+        f.session.mcpControlCleanupTask?.cancel()
+        f.session.mcpControlCleanupTask = nil
+
+        let replay = await runtime.publishTerminalCommit(revision, successorKind: .relatedFollowUp, for: f.session)
+        XCTAssertEqual(replay, original, "The domain store still acknowledges the original commit")
+        let domainEpoch = await AgentRunSessionStore.currentEpoch(for: f.registration)
+        XCTAssertEqual(domainEpoch, current)
+        XCTAssertEqual(f.session.mcpControlContext, context)
+        XCTAssertNil(f.session.mcpControlCleanupTask)
+    }
+
     func testRemovedScopeObjectStillPublishesOwnedTerminalWithoutTouchingReplacement() async throws {
         let f = try await makeFixture()
         let revision = try f.revision()

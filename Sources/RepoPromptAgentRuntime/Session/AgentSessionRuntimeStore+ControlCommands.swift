@@ -18,19 +18,6 @@ package extension AgentSessionRuntimeStore.Scope {
         package let activeAgentSessionID: UUID?
         package let selectedAgent: AgentProviderKind
         package let permitsBoundOperationAndSave: Bool
-        package let operationAdmissionFailureMessage: String?
-
-        package init(
-            activeAgentSessionID: UUID?,
-            selectedAgent: AgentProviderKind,
-            permitsBoundOperationAndSave: Bool,
-            operationAdmissionFailureMessage: String?
-        ) {
-            self.activeAgentSessionID = activeAgentSessionID
-            self.selectedAgent = selectedAgent
-            self.permitsBoundOperationAndSave = permitsBoundOperationAndSave
-            self.operationAdmissionFailureMessage = operationAdmissionFailureMessage
-        }
     }
 
     // MARK: - Exact Session Queries
@@ -140,24 +127,26 @@ package extension AgentSessionRuntimeStore.Scope {
         session: AgentTabSession,
         binding: AgentSessionRestorationBindingToken?,
         expectedContext: AgentMCPControlContext,
-        successorEpoch: AgentRunTurnEpoch?,
-        isResolved: Bool
+        publishedEpoch: AgentRunTurnEpoch,
+        result: AgentRunTerminalPublicationResult
     ) -> Bool {
-        guard containsExactSession(session),
+        // Scope and object identity alone survive a remove/reinstall of the same
+        // session. A late result still belongs to the original claim and turn.
+        guard matchesControlReadIdentity(expectedContext.writerIdentity, session: session),
               session.currentRestorationBindingToken == binding,
-              session.mcpControlContext?.activationID == expectedContext.activationID,
-              session.mcpControlContext?.registration == expectedContext.registration
+              var liveContext = session.mcpControlContext,
+              liveContext.writerIdentity == expectedContext.writerIdentity,
+              liveContext.activationID == expectedContext.activationID,
+              liveContext.registration == expectedContext.registration,
+              expectedContext.currentEpoch == publishedEpoch,
+              liveContext.currentEpoch == publishedEpoch
         else { return false }
-        if let successorEpoch,
-           var liveContext = session.mcpControlContext,
-           liveContext.activationID == expectedContext.activationID,
-           liveContext.registration == expectedContext.registration
-        {
+        if let successorEpoch = result.successorEpoch {
             liveContext.currentEpoch = successorEpoch
             liveContext.preparedEpoch = successorEpoch
             session.mcpControlContext = liveContext
         }
-        if isResolved, session.mcpControlCleanupTask == nil {
+        if result.isResolved, session.mcpControlCleanupTask == nil {
             session.mcpControlCleanupTask = Task {}
         }
         return true
@@ -171,17 +160,26 @@ package extension AgentSessionRuntimeStore.Scope {
         expectedContext: AgentMCPControlContext,
         requireInactive: Bool,
         publishChanges: Bool,
-        beforeDetach: (AgentTabSession) -> Void = { _ in }
+        beforeDetach: (AgentTabSession) -> Void = { _ in },
+        restorePermissionProfile: (AgentTabSession) -> Void
     ) -> UInt64? {
-        guard containsExactSession(session),
-              session.mcpControlContext == expectedContext,
-              // Local ambiguity remains a veto. Across scopes, use structural installation
-              // ownership rather than writer uniqueness: conflicts must not let a copied
-              // receipt remove the actual holder's registration or approval override.
-              sessions.values.count(where: { $0.mcpControlContext?.sessionID == expectedContext.sessionID }) == 1,
-              !hasOtherControlResourceHolder(expectedContext, excluding: session),
-              !requireInactive || !session.runState.isActive else { return nil }
+        let activation = session.mcpControlActivationGeneration
+        let installation = membership(of: session)?.identity
+        func mayDetach() -> Bool {
+            // Teardown can outlive its writer. Preserve the local ambiguity veto
+            // and the structural installation holder even under conflicting claims.
+            containsExactSession(session)
+                && session.mcpControlActivationGeneration == activation
+                && membership(of: session)?.identity == installation
+                && session.mcpControlContext == expectedContext
+                && (!requireInactive || !session.runState.isActive)
+                && sessions.values.count(where: { $0.mcpControlContext?.sessionID == expectedContext.sessionID }) == 1
+                && !hasOtherControlResourceHolder(expectedContext, excluding: session)
+        }
+        guard mayDetach() else { return nil }
         beforeDetach(session)
+        // Withdrawing queued Codex input may synchronously notify other owners.
+        guard mayDetach() else { return nil }
         session.mcpControlActivationGeneration &+= 1
         let generation = session.mcpControlActivationGeneration
         session.mcpStateObservationCancellable?.cancel()
@@ -193,7 +191,12 @@ package extension AgentSessionRuntimeStore.Scope {
             session.autoEditEnabled = expectedContext.autoEditEnabledBeforeOverride
         }
         session.mcpControlContext = nil
-        if publishChanges {
+        // The app's setter synchronously applies provider permissions. It must see
+        // detached control and restored auto-edit before presentation is notified.
+        restorePermissionProfile(session)
+        if publishChanges, containsExactSession(session), membership(of: session)?.identity == installation,
+           session.mcpControlActivationGeneration == generation, session.mcpControlContext == nil
+        {
             presentation.mcpControlChanged(session, controlled: false)
             presentation.permissionsChanged(session)
         }
@@ -214,8 +217,7 @@ package extension AgentSessionRuntimeStore.Scope {
         return RemoteSessionControlCheck(
             activeAgentSessionID: session.activeAgentSessionID,
             selectedAgent: session.selectedAgent,
-            permitsBoundOperationAndSave: session.permitsBoundOperationAndSave,
-            operationAdmissionFailureMessage: session.operationAdmissionFailureMessage
+            permitsBoundOperationAndSave: session.permitsBoundOperationAndSave
         )
     }
 

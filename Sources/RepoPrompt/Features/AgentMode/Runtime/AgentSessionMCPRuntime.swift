@@ -1361,8 +1361,8 @@ final class AgentSessionMCPRuntime {
             session: session,
             binding: binding,
             expectedContext: context,
-            successorEpoch: result.successorEpoch,
-            isResolved: result.isResolved
+            publishedEpoch: envelope.epoch,
+            result: result
         )
         return result
     }
@@ -1617,8 +1617,8 @@ final class AgentSessionMCPRuntime {
                       codexCoordinator?.handleMCPControlReset(
                           for: session, reason: "Codex queued follow-up was cancelled because MCP control was deactivated."
                       )
-                      session.permissionProfile = .userConfigured
-                  }
+                  },
+                  restorePermissionProfile: { $0.permissionProfile = .userConfigured }
               ) else { return nil }
         return {
             #if DEBUG
