@@ -386,16 +386,19 @@ extension AgentModeViewModel {
             return .rejected(rejection)
         }
         let source = sessions[target.tabID]
+        let draftCarrier = foregroundDraftCarrier(for: target, session: source)
         let result = composerSubmitRuntime.claim(
             attempt,
             presentationRejection: submitTargetRejectionReason(target, session: source),
-            foregroundDraftCarrier: foregroundDraftCarrier(for: target, session: source),
             publishesPresentation: false,
             awaitsExecutor: awaitsExecutor,
             allowsPendingStartWithdrawal: allowsPendingStartWithdrawal
         )
         switch result {
         case let .claimed(claim):
+            if let draftCarrier {
+                foregroundDraftCarriersByAttemptID[claim.receipt.attemptID] = draftCarrier
+            }
             if requireActiveTabOwnership || adoptsLocalReprompt { adoptRepromptPreparation(into: claim) }
             // Transfer local preparation before publishing the rotated submission token. An
             // earlier UI refresh would invalidate and discard that still-unadopted preparation.
@@ -410,6 +413,7 @@ extension AgentModeViewModel {
 
     @discardableResult
     func releaseComposerSubmitClaim(_ claim: AgentComposerSubmitClaim) -> Bool {
+        foregroundDraftCarriersByAttemptID.removeValue(forKey: claim.receipt.attemptID)
         let released = claim.scope.submissions.release(claim)
         logComposerSubmitClaimRelease(claim, accepted: released)
         return released
@@ -424,7 +428,7 @@ extension AgentModeViewModel {
         let attempt = claim.attempt
         let session = claim.sourceSession
         guard ObjectIdentifier(session) == attempt.sourceTabSessionIdentity,
-              session.draftMutationGeneration == claim.draftMutationGeneration,
+              session.draftMutationGeneration == claim.receipt.draftMutationGeneration,
               session.draftText == attempt.rawDraftSnapshot
         else { return }
         claim.cancellation.oweDraftRestoration(attempt.rawDraftSnapshot)

@@ -249,7 +249,7 @@ extension AgentModeViewModel {
             }
             let repromptedText = repromptDispatchTexts[claim.attempt.id]
             approvedBriefForRecovery = repromptedText
-            if createAndActivateSessionTab == nil, let draft = claim.foregroundDraftCarrier, let host = claim.canonicalHost {
+            if createAndActivateSessionTab == nil, let draft = foregroundDraftCarriersByAttemptID[claim.receipt.attemptID], let host = claim.canonicalHost {
                 let result = await sendFromForegroundDraft(text, repromptedText: repromptedText, claim: claim, host: host, draft: draft)
                 if result == .submitted {
                     submittedApprovedBrief = true
