@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import KeyboardShortcuts
 import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptInstrumentation
@@ -368,12 +369,21 @@ struct ModernTranscriptScrollContainer<Content: View>: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Resolve at the rail so approval updates do not invalidate the routed workspace.
+    @Entry var transcriptNavigationBlocked: @MainActor () -> Bool = { false }
+}
+
 /// Observes only `AgentTranscriptScrollOverlayButtonStore` so toggling the floating
 /// navigation controls during scrolling never re-evaluates the transcript `ScrollView`
 /// or `LazyVStack`.
 @MainActor
 struct AgentTranscriptScrollOverlayButtons: View {
+    @Environment(\.agentWindowIsFocused) private var windowIsFocused
+    @Environment(\.transcriptNavigationBlocked) private var navigationBlocked
+
     let store: AgentTranscriptScrollOverlayButtonStore
+    let showsNavigationRail: Bool
     let composerBottomInset: CGFloat
     let onForceDetach: () -> Void
     let onScrollToTop: () -> Void
@@ -381,13 +391,6 @@ struct AgentTranscriptScrollOverlayButtons: View {
     let onNextResponse: () -> Void
     let onToggleFoldAllTools: () -> Void
     let onScrollToBottom: () -> Void
-
-    private var showsNavigationRail: Bool {
-        store.showScrollToTop
-            || store.showResponseHopControls
-            || store.hasExpandableToolContent
-            || store.showScrollToBottom
-    }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -407,63 +410,60 @@ struct AgentTranscriptScrollOverlayButtons: View {
 
             if showsNavigationRail {
                 VStack(spacing: 2) {
-                    if store.showScrollToTop {
-                        navRailButton(
-                            systemImage: "arrow.up.to.line",
-                            tooltip: "Scroll to top",
-                            identifier: "agentTranscript.scrollToTop",
-                            action: onScrollToTop
-                        )
-                    }
+                    navRailButton(
+                        systemImage: "arrow.up.to.line",
+                        tooltip: "Scroll to top",
+                        shortcut: .transcriptScrollToTop,
+                        identifier: "agentTranscript.scrollToTop",
+                        isDisabled: !store.showScrollToTop,
+                        action: onScrollToTop
+                    )
 
-                    if store.showResponseHopControls {
-                        if store.showScrollToTop {
-                            navRailDivider
-                        }
-                        navRailButton(
-                            systemImage: "chevron.up",
-                            tooltip: "Previous agent response",
-                            identifier: "agentTranscript.previousResponse",
-                            isDisabled: !store.canHopToPreviousResponse,
-                            action: onPreviousResponse
-                        )
-                        navRailButton(
-                            systemImage: "chevron.down",
-                            tooltip: "Next agent response",
-                            identifier: "agentTranscript.nextResponse",
-                            isDisabled: !store.canHopToNextResponse,
-                            action: onNextResponse
-                        )
-                    }
+                    navRailDivider
 
-                    if store.hasExpandableToolContent {
-                        if store.showScrollToTop || store.showResponseHopControls {
-                            navRailDivider
-                        }
-                        navRailButton(
-                            systemImage: store.areToolsBulkFolded
-                                ? "rectangle.expand.vertical"
-                                : "rectangle.compress.vertical",
-                            tooltip: store.areToolsBulkFolded
-                                ? "Expand all"
-                                : "Fold all tool calls",
-                            identifier: "agentTranscript.toggleFoldAllTools",
-                            action: onToggleFoldAllTools
-                        )
-                    }
+                    navRailButton(
+                        systemImage: "chevron.up",
+                        tooltip: "Previous agent response",
+                        shortcut: .transcriptPreviousResponse,
+                        identifier: "agentTranscript.previousResponse",
+                        isDisabled: !store.canHopToPreviousResponse,
+                        action: onPreviousResponse
+                    )
+                    navRailButton(
+                        systemImage: "chevron.down",
+                        tooltip: "Next agent response",
+                        shortcut: .transcriptNextResponse,
+                        identifier: "agentTranscript.nextResponse",
+                        isDisabled: !store.canHopToNextResponse,
+                        action: onNextResponse
+                    )
 
-                    if store.showScrollToBottom {
-                        if store.showScrollToTop || store.showResponseHopControls || store.hasExpandableToolContent {
-                            navRailDivider
-                        }
-                        navRailButton(
-                            systemImage: "arrow.down.to.line",
-                            tooltip: "Scroll to bottom",
-                            identifier: "agentTranscript.scrollToBottom",
-                            isProminent: true,
-                            action: onScrollToBottom
-                        )
-                    }
+                    navRailDivider
+
+                    navRailButton(
+                        systemImage: store.areToolsBulkFolded
+                            ? "rectangle.expand.vertical"
+                            : "rectangle.compress.vertical",
+                        tooltip: store.areToolsBulkFolded
+                            ? "Expand all"
+                            : "Fold all tool calls",
+                        shortcut: .transcriptToggleFoldAllTools,
+                        identifier: "agentTranscript.toggleFoldAllTools",
+                        isDisabled: !store.hasExpandableToolContent,
+                        action: onToggleFoldAllTools
+                    )
+
+                    navRailDivider
+
+                    navRailButton(
+                        systemImage: "arrow.down.to.line",
+                        tooltip: "Scroll to bottom",
+                        shortcut: .transcriptScrollToBottom,
+                        identifier: "agentTranscript.scrollToBottom",
+                        isDisabled: !store.showScrollToBottom,
+                        isProminent: true,
+                        action: onScrollToBottom
+                    )
                 }
                 .padding(.vertical, 4)
                 .padding(.horizontal, 4)
@@ -490,6 +490,7 @@ struct AgentTranscriptScrollOverlayButtons: View {
     private func navRailButton(
         systemImage: String,
         tooltip: String,
+        shortcut: KeyboardShortcuts.Name,
         identifier: String,
         isDisabled: Bool = false,
         isProminent: Bool = false,
@@ -508,7 +509,8 @@ struct AgentTranscriptScrollOverlayButtons: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .hoverTooltip(tooltip)
+        .localKeyboardShortcut(shortcut, isActive: !isDisabled && windowIsFocused && !navigationBlocked())
+        .localShortcutTooltip(tooltip, for: shortcut)
         .accessibilityIdentifier(identifier)
     }
 }

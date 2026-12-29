@@ -26,6 +26,7 @@ struct ContentRootShellView: View {
     var body: some View {
         ZStack {
             routedContent
+                .environment(\.transcriptNavigationBlocked) { agentNavigationHUD.isPresented || isBlockingOverlayVisible }
                 .blur(radius: showWorkspaceSwitchOverlay ? 6 : 0, opaque: false)
                 .animation(.easeInOut(duration: 0.12), value: showWorkspaceSwitchOverlay)
 

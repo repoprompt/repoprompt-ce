@@ -23,6 +23,11 @@ struct AgentTranscriptUISnapshot: Equatable {
     var panePresentation: AgentTranscriptPanePresentation
     var paneTarget: AgentTranscriptPaneTarget
 
+    /// A restored transcript may have only folded, archived history and no visible rows.
+    var showsNavigationRail: Bool {
+        panePresentation == .transcript
+    }
+
     static let empty = AgentTranscriptUISnapshot(
         currentTabID: nil,
         presentation: .empty,

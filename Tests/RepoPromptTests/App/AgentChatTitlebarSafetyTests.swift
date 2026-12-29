@@ -2403,6 +2403,33 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         XCTAssertEqual(send.modifiers, [.command, .shift])
     }
 
+    func testTranscriptShortcutsRespectActiveScopeRemapsAndRemoval() throws {
+        let transcriptNames: [(KeyboardShortcuts.Name, KeyEquivalent, SwiftUI.EventModifiers)] = [
+            (.transcriptScrollToTop, .upArrow, [.command, .option]),
+            (.transcriptScrollToBottom, .downArrow, [.command, .option]),
+            (.transcriptPreviousResponse, .upArrow, [.command, .control]),
+            (.transcriptNextResponse, .downArrow, [.command, .control]),
+            (.transcriptToggleFoldAllTools, KeyEquivalent("f"), [.command, .option])
+        ]
+        for (name, expectedKey, expectedModifiers) in transcriptNames {
+            let saved = KeyboardShortcuts.getShortcut(for: name)
+            defer { KeyboardShortcuts.setShortcut(saved, for: name) }
+            KeyboardShortcuts.reset(name)
+            let converted = try XCTUnwrap(LocalKeyboardShortcut.swiftUIShortcut(for: name), "\(name.rawValue) should convert to SwiftUI shortcut")
+            XCTAssertEqual(converted.key, expectedKey, "\(name.rawValue) must map special arrow keys to SwiftUI KeyEquivalent")
+            XCTAssertEqual(converted.modifiers, expectedModifiers)
+            XCTAssertNil(LocalKeyboardShortcut.swiftUIShortcut(for: name, isActive: false))
+
+            let remap = KeyboardShortcuts.Shortcut(carbonKeyCode: kVK_PageDown, carbonModifiers: cmdKey | optionKey)
+            KeyboardShortcuts.setShortcut(remap, for: name)
+            let current = try XCTUnwrap(LocalKeyboardShortcut.swiftUIShortcut(for: name))
+            XCTAssertEqual(current.key, .pageDown)
+            XCTAssertEqual(current.modifiers, [.command, .option])
+            KeyboardShortcuts.setShortcut(nil, for: name)
+            XCTAssertNil(LocalKeyboardShortcut.swiftUIShortcut(for: name))
+        }
+    }
+
     func testNextAttentionSessionWrapsInSidebarOrderAndSkipsTheActiveSession() {
         let ids = (0 ..< 4).map { _ in UUID() }
         let next = AgentModeViewModel.nextAttentionSidebarSessionTabID

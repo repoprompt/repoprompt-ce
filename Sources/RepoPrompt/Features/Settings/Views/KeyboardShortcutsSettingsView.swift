@@ -97,6 +97,23 @@ enum KeyboardShortcutCatalog {
             ]
         ),
         KeyboardShortcutCatalogSection(
+            id: "transcript-navigation",
+            title: "Transcript navigation",
+            blurb: "Navigate and fold content in the active Agent transcript without leaving the keyboard.",
+            bindings: [
+                .init(id: "transcript-scroll-top", title: "Scroll to top", detail: nil, name: .transcriptScrollToTop),
+                .init(id: "transcript-prev-response", title: "Previous agent response", detail: nil, name: .transcriptPreviousResponse),
+                .init(id: "transcript-next-response", title: "Next agent response", detail: nil, name: .transcriptNextResponse),
+                .init(
+                    id: "transcript-toggle-fold-tools",
+                    title: "Fold / expand all tool calls",
+                    detail: "Folds tool calls in the current session, or expands all folded tools, messages, and older history.",
+                    name: .transcriptToggleFoldAllTools
+                ),
+                .init(id: "transcript-scroll-bottom", title: "Scroll to bottom", detail: nil, name: .transcriptScrollToBottom)
+            ]
+        ),
+        KeyboardShortcutCatalogSection(
             id: "workspace-presets",
             title: "Workspace & presets",
             blurb: "Save and navigate the active workspace. Preset shortcuts jump to the numbered preset in the workspace manager.",
