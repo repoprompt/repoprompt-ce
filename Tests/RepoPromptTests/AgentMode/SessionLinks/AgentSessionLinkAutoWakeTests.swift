@@ -6726,9 +6726,15 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             )
             var handoffResults: [Bool] = []
             harness.pendingHandoffSendOutcome = { _, sent in handoffResults.append(sent) }
-            var releaseMCP: CheckedContinuation<Bool, Never>?
+            // Signal entry directly. Stop cancels the send task, but the test must keep the
+            // original preparation suspended until the new ownership state is in place.
+            let enteredMCP = AgentSessionLinkStopSignal<Bool>()
+            let releaseMCP = AgentSessionLinkStopSignal<Bool>()
             let runner = CodexIntegratedAgentModeRunner(
-                mcpServerEnabler: { await withCheckedContinuation { releaseMCP = $0 } },
+                mcpServerEnabler: {
+                    enteredMCP.finish(true)
+                    return await releaseMCP.value()
+                },
                 codexCoordinator: fixture.viewModel.test_codexCoordinator, hooks: harness.hooks
             )
             // Only an admitted serial submission may send files on an existing attempt.
@@ -6745,13 +6751,18 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             }
             defer { if let ticket = fallback?.dispatchTicket { session.codexDispatchSerialGate.finish(ticket) } }
             let task = Task {
-                await runner.startRun(
+                defer { enteredMCP.finish(false) }
+                return await runner.startRun(
                     tabID: fixture.tabID, session: session, origin: origin,
                     initialMessageForRun: "preserve startup", attachments: [attachment], fallbackContext: fallback,
                     selfCompactDispatchID: noteID
                 )
             }
-            try await AsyncTestWait.waitUntil("Codex MCP preparation held") { releaseMCP != nil }
+            defer {
+                task.cancel()
+                releaseMCP.finish(false)
+            }
+            guard await enteredMCP.value() else { return XCTFail("Codex returned before MCP preparation: \(drift)") }
             let originalOwnership = try XCTUnwrap(session.activeRunOwnership)
             let originalTask = try XCTUnwrap(session.agentTask)
             let originalReservation = session.attachmentTurnState
@@ -6779,8 +6790,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, originalOwnership)
             }
             let dirty = session.isDirty
-            releaseMCP?.resume(returning: drift.hasPrefix("reacquire") || drift.hasPrefix("successor") || drift.hasPrefix("stop"))
-            releaseMCP = nil
+            releaseMCP.finish(drift.hasPrefix("reacquire") || drift.hasPrefix("successor") || drift.hasPrefix("stop"))
             let outcome = await task.value
             XCTAssertFalse(outcome.didSend, drift)
             XCTAssertNil(session.codexController, drift)

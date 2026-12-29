@@ -40,16 +40,22 @@ enum AgentSessionLinkEndpointTestSupport {
         let keyManager = KeyManager(
             secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
         )
+        // These fixtures supply their own provider and catalog state. Keep the endpoint
+        // independent of installed CLIs and the prompt's separate stored-key refresh.
         let apiSettings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keyManager),
             keyManager: keyManager,
-            loadStoredDataOnInit: false
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
         )
         let prompt = PromptViewModel(
             fileManager: workspaceFiles,
             apiSettingsViewModel: apiSettings,
             windowID: -1,
-            settingsManager: WindowSettingsManager(windowID: -1)
+            settingsManager: WindowSettingsManager(windowID: -1),
+            refreshAvailableModelsOnInit: false
         )
         let manager = WorkspaceManagerViewModel(
             fileManager: workspaceFiles,

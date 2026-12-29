@@ -2446,12 +2446,33 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             bindCurrentRequestToTab: { _, _ in }
         )
         let sessionRefArgs: [String: MCP.Value] = ["session_id": .string(sessionID.uuidString)]
-        let logValue = try await manageService.executeGetLog(args: sessionRefArgs)
-        XCTAssertTrue(logValue.objectValue?["transcript_xml"]?.stringValue?.contains("detached live reply") == true)
-
-        let handoffValue = try await manageService.executeExtractHandoff(args: sessionRefArgs)
-        XCTAssertEqual(handoffValue.objectValue?["source"]?.stringValue, "live")
-        XCTAssertTrue(handoffValue.objectValue?["handoff_xml"]?.stringValue?.contains("detached live reply") == true)
+        do {
+            // B is still switching workspaces. A's independent host owns this transcript.
+            let caller = windowB.agentModeViewModel.runtimeSessionStore
+            XCTAssertFalse(caller === host.scope)
+            let wasPending = caller.isAwaitingWorkspaceAdoption
+            caller.setWorkspaceAdoptionPending(true)
+            defer { caller.setWorkspaceAdoptionPending(wasPending) }
+            XCTAssertTrue(windowB.agentModeViewModel.isAwaitingWorkspaceAdoption)
+            XCTAssertTrue(command.isCurrent)
+            let logValue = try await manageService.executeGetLog(args: sessionRefArgs)
+            XCTAssertTrue(logValue.objectValue?["transcript_xml"]?.stringValue?.contains("detached live reply") == true)
+            let handoffValue = try await manageService.executeExtractHandoff(args: sessionRefArgs)
+            XCTAssertEqual(handoffValue.objectValue?["source"]?.stringValue, "live")
+            XCTAssertTrue(handoffValue.objectValue?["handoff_xml"]?.stringValue?.contains("detached live reply") == true)
+        }
+        do {
+            host.scope.setWorkspaceAdoptionPending(true)
+            defer { host.scope.setWorkspaceAdoptionPending(false) }
+            XCTAssertFalse(command.isCurrent)
+            do {
+                _ = try await manageService.executeGetLog(args: sessionRefArgs)
+                XCTFail("The detached writer's own adoption must still block transcript reads")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertEqual(message, "The session transcript is unavailable.")
+            }
+        }
+        XCTAssertTrue(command.isCurrent)
 
         session.runState = .running
         let stopValue = try await manageService.executeStopSession(args: sessionRefArgs)

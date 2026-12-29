@@ -1296,12 +1296,23 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             await MainActor.run { callerCompletion.isWaiting }
         }
         let acceptedItems = session.items
-        let acceptedTranscript = session.transcript
+        let acceptedRevision = session.sourceItemsRevision
         let acceptedAudit = session.automationTurnAudit
         let acceptedQueue = session.pendingClaudeSteeringInstructions
         XCTAssertEqual(acceptedValue?.objectValue?["_meta"]?.objectValue?["delivery"], .string("queued_claude_interrupt"))
         XCTAssertEqual(acceptedQueue.count, 1)
-        XCTAssertEqual(session.items.last { $0.kind == .user }?.text, "accepted client task")
+        let request = try XCTUnwrap(acceptedItems.last { $0.kind == .user })
+        XCTAssertEqual(request.text, "accepted client task")
+        // Service acceptance precedes off-main transcript publication. Hold the caller until
+        // the canonical snapshot includes this exact request, even without a display reader.
+        try await AsyncTestWait.waitUntil("accepted steer published to the canonical transcript") {
+            await MainActor.run {
+                session.derivedTranscriptSyncState?.sourceItemsRevision == acceptedRevision
+                    && session.transcript.turns.last?.request?.id == request.id
+            }
+        }
+        let acceptedTranscript = session.transcript
+        XCTAssertEqual(acceptedTranscript.turns.last?.request?.id, request.id)
         task.cancel()
         callerCompletion.release()
         do {
@@ -1311,6 +1322,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             XCTAssertTrue(error is CancellationError)
         }
         XCTAssertEqual(session.items, acceptedItems)
+        XCTAssertEqual(session.sourceItemsRevision, acceptedRevision)
         XCTAssertEqual(session.transcript, acceptedTranscript)
         XCTAssertEqual(session.automationTurnAudit, acceptedAudit)
         XCTAssertEqual(session.pendingClaudeSteeringInstructions, acceptedQueue)
