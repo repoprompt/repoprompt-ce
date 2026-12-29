@@ -1544,6 +1544,21 @@ final class AgentRepromptSubmissionTests: XCTestCase {
     }
 
     func testChangingWorkflowDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        try await checkExecutionChangeDuringAutomaticReprompt { fixture in
+            let workflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "Inspect this")
+            fixture.viewModel.selectWorkflow(workflow)
+            XCTAssertEqual(fixture.session.selectedWorkflow, workflow)
+        }
+    }
+
+    func testChangingUsageBalancingDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        try await checkExecutionChangeDuringAutomaticReprompt { fixture in
+            let enabled = fixture.store.modelRouterConfiguration().usageBalancing.enabled
+            fixture.store.setUsageBalancingEnabled(!enabled)
+        }
+    }
+
+    private func checkExecutionChangeDuringAutomaticReprompt(_ change: (AgentRepromptTestFixture) -> Void) async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
         fixture.enableReprompt()
@@ -1560,8 +1575,8 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertTrue(try fixture.begin(text: "Original"))
         try await AsyncTestWait.waitUntil("partial rewrite", timeout: 5) { fixture.session.draftText == "Partial" }
         let operation = try XCTUnwrap(vm.repromptOperation)
-        let workflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "Inspect this")
-        vm.selectWorkflow(workflow)
+        change(fixture)
+        vm.invalidateRepromptIfNeeded()
         XCTAssertTrue(vm.repromptOperation === operation)
         XCTAssertTrue(operation.requiresExecutionReview)
 
@@ -1573,7 +1588,6 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         let claim = try fixture.claim(text: fixture.session.draftText, local: true)
         defer { vm.releaseComposerSubmitClaim(claim) }
         XCTAssertEqual(vm.repromptDispatchTexts[claim.attempt.id], "Partial rewrite")
-        XCTAssertEqual(fixture.session.selectedWorkflow, workflow)
     }
 
     func testSwitchingSessionsDoesNotInterruptARewrite() async throws {

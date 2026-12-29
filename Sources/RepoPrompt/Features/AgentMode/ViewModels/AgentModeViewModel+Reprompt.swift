@@ -114,7 +114,7 @@ extension AgentModeViewModel {
         let modelParameters = session.acpModelParameterSelections
         let autoEdit = session.autoEditEnabled
         let includesInterview = interviewFirst
-        let routerRevision = modelRouterSettingsStore.modelRouterConfiguration().revision
+        let routerConfiguration = modelRouterSettingsStore.modelRouterConfiguration()
         let autoEffort = modelRouterSettingsStore.autoEffortConfiguration()
         let history = repromptIncludesRecentChat ? AgentRepromptHistory.make(
             items: session.items, compactedAt: session.contextCompactedAt, hasActiveTurn: session.runState.isActive,
@@ -158,7 +158,7 @@ extension AgentModeViewModel {
                     && session.acpModelParameterSelections == modelParameters
                     && session.autoEditEnabled == autoEdit
                     && interviewFirst == includesInterview
-                    && modelRouterSettingsStore.modelRouterConfiguration().revision == routerRevision
+                    && modelRouterSettingsStore.modelRouterConfiguration() == routerConfiguration
                     && modelRouterSettingsStore.autoEffortConfiguration() == autoEffort
             },
             // Which session is visible is deliberately not part of this: a rewrite outlives a switch.
