@@ -490,6 +490,8 @@ package extension AgentTabSession {
         transcriptPerformanceSnapshot = .empty
         rawToolResultPayloadRenderRevisionByItemID = [:]
         derivedTranscriptSyncState = nil
+        displayProjectionSyncState = nil
+        displayProjectionTranscriptRevision = nil
     }
 
     func replaceItems(_ items: [AgentChatItem]) {
@@ -511,7 +513,15 @@ package extension AgentTabSession {
     /// A late acceptance can arrive after a marker moves from the live suffix into history.
     /// Let the transcript retire its identity with the last retained anchor.
     func containsHostMarkerID(_ id: UUID) -> Bool {
-        liveItemIDs.contains(id) || fullTranscriptProjection.rowAnchorIndex[id] != nil
+        if liveItemIDs.contains(id) || fullTranscriptProjection.rowAnchorIndex[id] != nil {
+            return true
+        }
+        guard displayProjectionTranscriptRevision != remoteTranscriptMutationRevision else {
+            return false
+        }
+        return transcript.turns.contains { turn in
+            turn.request?.id == id || turn.allActivities.contains { $0.id == id }
+        }
     }
 
     @discardableResult

@@ -471,13 +471,32 @@ extension AgentModeViewModel {
         return didChange
     }
 
+    private func registerActiveInteractiveTranscriptReader(for session: TabSession?) {
+        let targetIdentity = session.map(ObjectIdentifier.init)
+        if activeInteractiveTranscriptReaderSessionIdentity == targetIdentity {
+            if session == nil || activeInteractiveTranscriptReaderSubscription != nil {
+                return
+            }
+        }
+        activeInteractiveTranscriptReaderSubscription?.cancel()
+        activeInteractiveTranscriptReaderSubscription = nil
+        activeInteractiveTranscriptReaderSessionIdentity = targetIdentity
+        if let session {
+            activeInteractiveTranscriptReaderSubscription = runtimeSessionStore.presentation
+                .registerTranscriptReader(for: session, kind: .interactive)
+                .subscription
+        }
+    }
+
     func applySessionToBindings(_ session: TabSession) {
         guard canBuildOrPublishActiveTranscriptBindings(for: session) else {
+            registerActiveInteractiveTranscriptReader(for: nil)
             if session.tabID == currentTabID, !publishRetainedLocalProjection(session) {
                 publishLoadingTranscriptPresentation(tabID: session.tabID)
             }
             return
         }
+        registerActiveInteractiveTranscriptReader(for: session)
         session.markCurrentBindingHydrated()
         runtimeSessionStore.presentation.withActiveUISyncSuppressed {
             isRestoringState = true
@@ -487,12 +506,22 @@ extension AgentModeViewModel {
             if session.selectedAgent != .codexExec, !session.pendingAssistantDelta.isEmpty {
                 streamRuntime.flushPendingAssistantDelta(session)
             }
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(
+            let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
                 for: session,
                 reason: .liveMutation,
                 validateProjectionIntegrity: true
             )
-            publishTranscriptPresentation(from: session, forceRevision: false)
+            if displayCatchUpInFlight {
+                // Keep the editor/composer immediately usable while preparing the latest tail off-main.
+                // Never leave another tab's rows visible under this tab's identity.
+                if activeTranscriptPresentation.tabID != session.tabID
+                    || !activeTranscriptPresentation.bindingsHydrated
+                {
+                    publishLoadingTranscriptPresentation(tabID: session.tabID)
+                }
+            } else {
+                publishTranscriptPresentation(from: session, forceRevision: false)
+            }
 
             let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID
             if activeBashLiveExecutionByItemID != nextLiveBashExecutionByItemID {
@@ -568,6 +597,7 @@ extension AgentModeViewModel {
     }
 
     func clearBindings() {
+        registerActiveInteractiveTranscriptReader(for: nil)
         runtimeSessionStore.presentation.withActiveUISyncSuppressed {
             activeSessionLoadInProgressTabID = nil
             isRestoringState = true
@@ -905,9 +935,10 @@ extension AgentModeViewModel {
             return
         }
 
-        let didRefreshDerivedTranscript = runtimeSessionStore.presentation.withActiveUISyncSuppressed {
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-        }
+        let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+            for: session,
+            reason: .liveMutation
+        )
         guard canAdmitAssistantPresentationRequest(request, session: session) else {
             #if DEBUG
                 perfRecorder.increment("ui.assistantPresentation.rejectedAfterCatchUp", tabID: session.tabID)
@@ -915,7 +946,7 @@ extension AgentModeViewModel {
             return
         }
 
-        if !didRefreshDerivedTranscript {
+        if !displayCatchUpInFlight {
             runtimeSessionStore.presentation.withActiveUISyncSuppressed {
                 _ = publishTranscriptPresentation(from: session)
             }
@@ -949,8 +980,14 @@ extension AgentModeViewModel {
             // Deferred owner-side catch-up, never on the ledger/mask callback stack.
             // In particular an occurrence can release staged rows without adding text.
             if !session.terminalCommitInProgress {
-                _ = runtimeSessionStore.presentation.withActiveUISyncSuppressed {
-                    catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
+                let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                    for: session,
+                    reason: .liveMutation
+                )
+                if !displayCatchUpInFlight {
+                    runtimeSessionStore.presentation.withActiveUISyncSuppressed {
+                        _ = publishTranscriptPresentation(from: session)
+                    }
                 }
             }
             #if DEBUG
@@ -1046,8 +1083,13 @@ extension AgentModeViewModel {
             isRestoringState = true
             defer { isRestoringState = false }
 
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-            publishTranscriptPresentation(from: session)
+            let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                for: session,
+                reason: .liveMutation
+            )
+            if !displayCatchUpInFlight {
+                publishTranscriptPresentation(from: session)
+            }
             if activeTranscriptPresentation != previousTranscriptPresentation {
                 invalidation.formUnion([.transcript, .runtimeMetrics, .runInteraction])
             }

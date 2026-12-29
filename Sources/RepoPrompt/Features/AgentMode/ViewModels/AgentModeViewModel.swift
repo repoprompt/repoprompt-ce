@@ -1640,6 +1640,8 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     /// The presentation scope whose committed projection `activeTranscriptPresentation` currently
     /// holds; attached at each publish boundary, never re-derived from the selected session (§4.1).
     @ObservationIgnored var activeTranscriptPresentationScope: AgentSessionPresentationScope?
+    @ObservationIgnored var activeInteractiveTranscriptReaderSubscription: AgentRuntimeSubscription?
+    @ObservationIgnored var activeInteractiveTranscriptReaderSessionIdentity: ObjectIdentifier?
 
     /// The workspace switch operation currently in flight, as last emitted by the manager.
     @ObservationIgnored var activeSwitchOperationID: UUID?

@@ -62,6 +62,41 @@ package struct AgentBuiltTranscriptPresentation {
     }
 }
 
+/// Canonical transcript maintenance result without display projection blocks or caches.
+/// Used when a session has no attached interactive or peer display readers so saves,
+/// retention compaction, local-input tracking, counts, and analytics stay exact with zero
+/// display-only projection work.
+package struct AgentCanonicalTranscriptUpdate {
+    package let localInputSeed: AgentSessionLinkRetainedLocalInputIndex.Seed
+    package let transcript: AgentTranscript
+    package let projectionProtection: AgentTranscriptProjectionProtection
+    package let canonicalVisibleRowCount: Int
+    package let projectionCounts: AgentTranscriptProjectionCounts
+    package let analyticsSnapshot: AgentTranscriptAnalyticsSnapshot
+    package let sanitizedActivityCount: Int
+    package let performanceSnapshot: AgentTranscriptPerformanceSnapshot
+
+    package init(
+        localInputSeed: AgentSessionLinkRetainedLocalInputIndex.Seed,
+        transcript: AgentTranscript,
+        projectionProtection: AgentTranscriptProjectionProtection,
+        canonicalVisibleRowCount: Int,
+        projectionCounts: AgentTranscriptProjectionCounts,
+        analyticsSnapshot: AgentTranscriptAnalyticsSnapshot,
+        sanitizedActivityCount: Int,
+        performanceSnapshot: AgentTranscriptPerformanceSnapshot
+    ) {
+        self.localInputSeed = localInputSeed
+        self.transcript = transcript
+        self.projectionProtection = projectionProtection
+        self.canonicalVisibleRowCount = canonicalVisibleRowCount
+        self.projectionCounts = projectionCounts
+        self.analyticsSnapshot = analyticsSnapshot
+        self.sanitizedActivityCount = sanitizedActivityCount
+        self.performanceSnapshot = performanceSnapshot
+    }
+}
+
 package struct AgentDerivedTranscriptSyncState: Equatable {
     package let sourceItemsRevision: Int
     package let nextSequenceIndex: Int
@@ -90,36 +125,36 @@ package struct AgentDerivedTranscriptSyncState: Equatable {
 /// Pure transcript construction shared by live sessions and window-free saved payloads.
 /// Cache reuse, identity, sanitization and instrumentation stay single-sourced here.
 package enum AgentSessionTranscriptBuilder {
-    package nonisolated static func buildTranscriptPresentation(
+    private struct CanonicalCoreResult {
+        let processingContext: AgentToolResultProcessingContext
+        let capturedPayloadByItemID: [UUID: String]
+        let capturedPayloadRevisionByItemID: [UUID: Int]
+        let capturedPayloadBytes: Int
+        let payloadScannedItemCount: Int
+        let payloadCaptureDurationMS: Double
+        let sanitizeDurationMS: Double
+        let sanitizedTranscript: AgentTranscript
+        let sanitizedActivityCount: Int
+        let sanitizeReusedTurnCount: Int
+        let localInputSeed: AgentSessionLinkRetainedLocalInputIndex.Seed
+        let analyticsSnapshot: AgentTranscriptAnalyticsSnapshot
+        var performanceSnapshot: AgentTranscriptPerformanceSnapshot
+    }
+
+    private nonisolated static func buildCanonicalCore(
         from transcript: AgentTranscript,
         sourceItems: [AgentChatItem],
-        precomputedEphemeralPayloadByItemID: [UUID: String]? = nil,
-        precomputedEphemeralPayloadRevisionByItemID: [UUID: Int]? = nil,
+        precomputedEphemeralPayloadByItemID: [UUID: String]?,
+        precomputedEphemeralPayloadRevisionByItemID: [UUID: Int]?,
         selectedAgent: AgentProviderKind,
         previousPerformanceSnapshot: AgentTranscriptPerformanceSnapshot,
-        trackedLocalInputIDs: Set<UUID> = [],
-        previousSanitizedTranscript: AgentTranscript? = nil,
-        previousBaseProjection: AgentTranscriptProjection? = nil,
-        previousWorkingProjection: AgentTranscriptProjection? = nil,
-        previousArchivedSnapshot: AgentArchivedTranscriptSnapshot? = nil,
-        previousAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot? = nil,
-        previousTurnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
-        previousProjectionProtection: AgentTranscriptProjectionProtection = .none,
-        projectionProtection: AgentTranscriptProjectionProtection = .none,
-        isCompressedHistoryRevealed: Bool = false,
-        isColdLoad: Bool = false,
-        degradeCollapsedBlocksOnColdLoad: Bool = true,
-        trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
-        trustedEqualPrefixTurnCount: Int? = nil
-    ) -> AgentBuiltTranscriptPresentation {
+        trackedLocalInputIDs: Set<UUID>,
+        previousSanitizedTranscript: AgentTranscript?,
+        previousAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot?,
+        trustedIncrementalFinalTurnStartSequenceIndex: Int?,
+        trustedEqualPrefixTurnCount: Int?
+    ) -> CanonicalCoreResult {
         let processingContext = AgentToolResultProcessingContext()
-        #if DEBUG || EDIT_FLOW_PERF
-            let buildStartedAt = CFAbsoluteTimeGetCurrent()
-        #endif
-        let projectionSignpost = EditFlowPerf.begin(
-            EditFlowPerf.Stage.Transcript.projectionBuild,
-            EditFlowPerf.Dimensions(sourceItemCount: sourceItems.count)
-        )
         #if DEBUG || EDIT_FLOW_PERF
             let payloadCaptureStartedAt = CFAbsoluteTimeGetCurrent()
         #endif
@@ -166,6 +201,7 @@ package enum AgentSessionTranscriptBuilder {
             var performanceSnapshot = previousPerformanceSnapshot
             let sanitizeStartedAt = CFAbsoluteTimeGetCurrent()
         #else
+            let payloadCaptureDurationMS = 0.0
             var performanceSnapshot = AgentTranscriptPerformanceSnapshot.empty
         #endif
         let sanitizeSignpost = EditFlowPerf.begin(
@@ -181,8 +217,6 @@ package enum AgentSessionTranscriptBuilder {
                transcript.turns[trustedEqualPrefixTurnCount - 1].id
                == previousSanitizedTranscript.turns[trustedEqualPrefixTurnCount - 1].id
             {
-                // Extend across any small unchanged suffix prefix (typically 0-2 full turns)
-                // without re-checking the already-trusted frozen prefix.
                 var extendedCount = trustedEqualPrefixTurnCount
                 let limit = min(transcript.turns.count, previousSanitizedTranscript.turns.count)
                 while extendedCount < limit,
@@ -229,6 +263,8 @@ package enum AgentSessionTranscriptBuilder {
                 performanceSnapshot.lastSanitizeReusedTurnCount = nil
             }
             let sanitizeDurationMS = max(0, (CFAbsoluteTimeGetCurrent() - sanitizeStartedAt) * 1000)
+        #else
+            let sanitizeDurationMS = 0.0
         #endif
         EditFlowPerf.end(
             EditFlowPerf.Stage.Transcript.sanitize,
@@ -238,6 +274,179 @@ package enum AgentSessionTranscriptBuilder {
                 sanitizedActivityCount: sanitizeMetrics.sanitizedActivityCount
             )
         )
+        var localInputSeedBuilder = AgentSessionLinkRetainedLocalInputIndex.SeedBuilder(trackedIDs: trackedLocalInputIDs)
+        let analytics: AgentTranscriptAnalyticsSnapshot
+        if sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
+           let previousSanitizedTranscript,
+           let previousAnalyticsSnapshot,
+           let incrementalAnalytics = AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+               from: sanitizedTranscript,
+               previousTranscript: previousSanitizedTranscript,
+               previousSnapshot: previousAnalyticsSnapshot,
+               selectedAgent: selectedAgent
+           )
+        {
+            if !trackedLocalInputIDs.isEmpty {
+                for turn in sanitizedTranscript.turns {
+                    if let request = turn.request {
+                        localInputSeedBuilder.append(request)
+                    }
+                }
+            }
+            analytics = incrementalAnalytics
+        } else {
+            analytics = AgentTranscriptAnalyticsBuilder.build(
+                from: sanitizedTranscript, selectedAgent: selectedAgent,
+                visitRequest: { localInputSeedBuilder.append($0) }
+            )
+        }
+        return CanonicalCoreResult(
+            processingContext: processingContext,
+            capturedPayloadByItemID: capturedPayloadByItemID,
+            capturedPayloadRevisionByItemID: capturedPayloadRevisionByItemID,
+            capturedPayloadBytes: capturedPayloadBytes,
+            payloadScannedItemCount: payloadScannedItemCount,
+            payloadCaptureDurationMS: payloadCaptureDurationMS,
+            sanitizeDurationMS: sanitizeDurationMS,
+            sanitizedTranscript: sanitizedTranscript,
+            sanitizedActivityCount: sanitizeMetrics.sanitizedActivityCount,
+            sanitizeReusedTurnCount: sanitizeMetrics.reusedTurnCount,
+            localInputSeed: localInputSeedBuilder.makeSeed(),
+            analyticsSnapshot: analytics,
+            performanceSnapshot: performanceSnapshot
+        )
+    }
+
+    /// Maintains canonical transcript state (sanitization, retention metadata, local input seed,
+    /// projection counts, and analytics) without building display projection blocks or caches.
+    package nonisolated static func buildCanonicalTranscriptUpdate(
+        from transcript: AgentTranscript,
+        sourceItems: [AgentChatItem],
+        precomputedEphemeralPayloadByItemID: [UUID: String]? = nil,
+        precomputedEphemeralPayloadRevisionByItemID: [UUID: Int]? = nil,
+        selectedAgent: AgentProviderKind,
+        previousPerformanceSnapshot: AgentTranscriptPerformanceSnapshot,
+        trackedLocalInputIDs: Set<UUID> = [],
+        previousSanitizedTranscript: AgentTranscript? = nil,
+        previousAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot? = nil,
+        projectionProtection: AgentTranscriptProjectionProtection = .none,
+        trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
+        trustedEqualPrefixTurnCount: Int? = nil
+    ) -> AgentCanonicalTranscriptUpdate {
+        let projectionSignpost = EditFlowPerf.begin(
+            EditFlowPerf.Stage.Transcript.projectionBuild,
+            EditFlowPerf.Dimensions(outcome: "canonical_only", sourceItemCount: sourceItems.count)
+        )
+        var core = buildCanonicalCore(
+            from: transcript,
+            sourceItems: sourceItems,
+            precomputedEphemeralPayloadByItemID: precomputedEphemeralPayloadByItemID,
+            precomputedEphemeralPayloadRevisionByItemID: precomputedEphemeralPayloadRevisionByItemID,
+            selectedAgent: selectedAgent,
+            previousPerformanceSnapshot: previousPerformanceSnapshot,
+            trackedLocalInputIDs: trackedLocalInputIDs,
+            previousSanitizedTranscript: previousSanitizedTranscript,
+            previousAnalyticsSnapshot: previousAnalyticsSnapshot,
+            trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
+            trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
+        )
+        let projectionCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: core.sanitizedTranscript)
+        let canonicalVisibleRowCount = projectionCounts.canonicalVisibleRowCount
+        #if DEBUG || EDIT_FLOW_PERF
+            core.performanceSnapshot.lastPayloadCaptureDurationMS = core.payloadCaptureDurationMS
+            core.performanceSnapshot.maxPayloadCaptureDurationMS = max(
+                core.performanceSnapshot.maxPayloadCaptureDurationMS ?? 0,
+                core.payloadCaptureDurationMS
+            )
+            core.performanceSnapshot.lastSanitizeDurationMS = core.sanitizeDurationMS
+            core.performanceSnapshot.maxSanitizeDurationMS = max(
+                core.performanceSnapshot.maxSanitizeDurationMS ?? 0,
+                core.sanitizeDurationMS
+            )
+            core.performanceSnapshot.lastPayloadCaptureScannedItemCount = core.payloadScannedItemCount
+            core.performanceSnapshot.lastSanitizedActivityCount = core.sanitizedActivityCount
+            core.performanceSnapshot.retainedRawPayloadEntryCount = core.capturedPayloadByItemID.count
+            core.performanceSnapshot.retainedRawPayloadTotalBytes = core.capturedPayloadBytes
+            let toolProcessingMetrics = core.processingContext.snapshotMetrics()
+            core.performanceSnapshot.lastToolProcessingMetrics = toolProcessingMetrics
+            core.performanceSnapshot.cumulativeToolProcessingMetrics.add(toolProcessingMetrics)
+        #endif
+        EditFlowPerf.end(
+            EditFlowPerf.Stage.Transcript.projectionBuild,
+            projectionSignpost,
+            EditFlowPerf.Dimensions(
+                outcome: "canonical_only",
+                lineCount: canonicalVisibleRowCount,
+                sourceItemCount: sourceItems.count,
+                retainedPayloadCount: core.capturedPayloadByItemID.count,
+                retainedPayloadBytes: core.capturedPayloadBytes
+            )
+        )
+        return AgentCanonicalTranscriptUpdate(
+            localInputSeed: core.localInputSeed,
+            transcript: core.sanitizedTranscript,
+            projectionProtection: projectionProtection,
+            canonicalVisibleRowCount: canonicalVisibleRowCount,
+            projectionCounts: projectionCounts,
+            analyticsSnapshot: core.analyticsSnapshot,
+            sanitizedActivityCount: core.sanitizedActivityCount,
+            performanceSnapshot: core.performanceSnapshot
+        )
+    }
+
+    package nonisolated static func buildTranscriptPresentation(
+        from transcript: AgentTranscript,
+        sourceItems: [AgentChatItem],
+        precomputedEphemeralPayloadByItemID: [UUID: String]? = nil,
+        precomputedEphemeralPayloadRevisionByItemID: [UUID: Int]? = nil,
+        selectedAgent: AgentProviderKind,
+        previousPerformanceSnapshot: AgentTranscriptPerformanceSnapshot,
+        trackedLocalInputIDs: Set<UUID> = [],
+        previousSanitizedTranscript: AgentTranscript? = nil,
+        previousBaseProjection: AgentTranscriptProjection? = nil,
+        previousWorkingProjection: AgentTranscriptProjection? = nil,
+        previousArchivedSnapshot: AgentArchivedTranscriptSnapshot? = nil,
+        previousAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot? = nil,
+        previousTurnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
+        previousProjectionProtection: AgentTranscriptProjectionProtection = .none,
+        projectionProtection: AgentTranscriptProjectionProtection = .none,
+        isCompressedHistoryRevealed: Bool = false,
+        isColdLoad: Bool = false,
+        degradeCollapsedBlocksOnColdLoad: Bool = true,
+        trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
+        trustedEqualPrefixTurnCount: Int? = nil
+    ) -> AgentBuiltTranscriptPresentation {
+        #if DEBUG || EDIT_FLOW_PERF
+            let buildStartedAt = CFAbsoluteTimeGetCurrent()
+        #endif
+        let projectionSignpost = EditFlowPerf.begin(
+            EditFlowPerf.Stage.Transcript.projectionBuild,
+            EditFlowPerf.Dimensions(sourceItemCount: sourceItems.count)
+        )
+        let core = buildCanonicalCore(
+            from: transcript,
+            sourceItems: sourceItems,
+            precomputedEphemeralPayloadByItemID: precomputedEphemeralPayloadByItemID,
+            precomputedEphemeralPayloadRevisionByItemID: precomputedEphemeralPayloadRevisionByItemID,
+            selectedAgent: selectedAgent,
+            previousPerformanceSnapshot: previousPerformanceSnapshot,
+            trackedLocalInputIDs: trackedLocalInputIDs,
+            previousSanitizedTranscript: previousSanitizedTranscript,
+            previousAnalyticsSnapshot: previousAnalyticsSnapshot,
+            trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
+            trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
+        )
+        let processingContext = core.processingContext
+        let capturedPayloadByItemID = core.capturedPayloadByItemID
+        let capturedPayloadRevisionByItemID = core.capturedPayloadRevisionByItemID
+        let capturedPayloadBytes = core.capturedPayloadBytes
+        let payloadScannedItemCount = core.payloadScannedItemCount
+        let payloadCaptureDurationMS = core.payloadCaptureDurationMS
+        let sanitizeDurationMS = core.sanitizeDurationMS
+        let sanitizedTranscript = core.sanitizedTranscript
+        let sanitizeReusedTurnCount = core.sanitizeReusedTurnCount
+        let sanitizedActivityCount = core.sanitizedActivityCount
+        var performanceSnapshot = core.performanceSnapshot
         func rebuildProjection() -> AgentTranscriptProjectionBuildResult {
             AgentTranscriptProjectionBuilder.buildWithCaches(
                 from: sanitizedTranscript,
@@ -254,8 +463,8 @@ package enum AgentSessionTranscriptBuilder {
            let previousSanitizedTranscript,
            let previousBaseProjection,
            let previousWorkingProjection,
-           sanitizeMetrics.reusedTurnCount > 0,
-           sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
+           sanitizeReusedTurnCount > 0,
+           sanitizeReusedTurnCount == sanitizedTranscript.turns.count - 1,
            let fastUpdate = AgentTranscriptProjectionBuilder.buildUpdatingFinalFullTurn(
                from: sanitizedTranscript,
                previousTranscript: previousSanitizedTranscript,
@@ -274,7 +483,7 @@ package enum AgentSessionTranscriptBuilder {
             #if DEBUG || EDIT_FLOW_PERF
                 performanceSnapshot.projectionReuseAttemptCount += 1
                 performanceSnapshot.projectionReuseSuccessCount += 1
-                performanceSnapshot.lastProjectionReusedTurnCount = sanitizeMetrics.reusedTurnCount
+                performanceSnapshot.lastProjectionReusedTurnCount = sanitizeReusedTurnCount
             #endif
         } else {
             fastWorkingProjection = nil
@@ -295,7 +504,7 @@ package enum AgentSessionTranscriptBuilder {
                     previousReplyPresentation: true,
                     protection: projectionProtection,
                     reusableFrozenPrefixTurnCount: projectionReusableTurnCount,
-                    validatedEqualPrefixTurnCount: sanitizeMetrics.reusedTurnCount,
+                    validatedEqualPrefixTurnCount: sanitizeReusedTurnCount,
                     turnCaches: previousTurnProjectionCaches,
                     context: processingContext,
                     replyPresentation: true
@@ -356,20 +565,20 @@ package enum AgentSessionTranscriptBuilder {
             isColdLoad: isColdLoad && degradeCollapsedBlocksOnColdLoad
         )
         // The sanitizer already validated the equal prefix. With the same protection and no
-        // archived turns at or after `reusedTurnCount`, no archived projection block can change.
+        // archived turns at or after `sanitizeReusedTurnCount`, no archived projection block can change.
         // Forward that existing proof; do not compare/scan the archive a second time here.
         let reusesPreviousArchive: Bool = {
             guard !isColdLoad,
                   previousBaseProjection != nil,
                   previousArchivedSnapshot != nil,
                   projectionProtection == previousProjectionProtection,
-                  sanitizeMetrics.reusedTurnCount > 0,
+                  sanitizeReusedTurnCount > 0,
                   let previousSanitizedTranscript
             else {
                 return false
             }
             if trustedIncrementalFinalTurnStartSequenceIndex != nil,
-               sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
+               sanitizeReusedTurnCount == sanitizedTranscript.turns.count - 1,
                previousSanitizedTranscript.turns.count == sanitizedTranscript.turns.count,
                previousSanitizedTranscript.turns.last?.id == sanitizedTranscript.turns.last?.id,
                previousSanitizedTranscript.turns.last?.retentionTier == .full,
@@ -377,9 +586,9 @@ package enum AgentSessionTranscriptBuilder {
             {
                 return true
             }
-            return previousSanitizedTranscript.turns.dropFirst(sanitizeMetrics.reusedTurnCount)
+            return previousSanitizedTranscript.turns.dropFirst(sanitizeReusedTurnCount)
                 .allSatisfy { $0.retentionTier != .archived }
-                && sanitizedTranscript.turns.dropFirst(sanitizeMetrics.reusedTurnCount)
+                && sanitizedTranscript.turns.dropFirst(sanitizeReusedTurnCount)
                 .allSatisfy { $0.retentionTier != .archived }
         }()
         let workingProjection = fastWorkingProjection
@@ -453,7 +662,7 @@ package enum AgentSessionTranscriptBuilder {
                 buildDurationMS
             )
             performanceSnapshot.lastPayloadCaptureScannedItemCount = payloadScannedItemCount
-            performanceSnapshot.lastSanitizedActivityCount = sanitizeMetrics.sanitizedActivityCount
+            performanceSnapshot.lastSanitizedActivityCount = sanitizedActivityCount
             performanceSnapshot.retainedRawPayloadEntryCount = capturedPayloadByItemID.count
             performanceSnapshot.retainedRawPayloadTotalBytes = capturedPayloadBytes
             let toolProcessingMetrics = processingContext.snapshotMetrics()
@@ -462,7 +671,7 @@ package enum AgentSessionTranscriptBuilder {
             EditFlowPerf.event(
                 EditFlowPerf.Stage.Transcript.toolProcessing,
                 EditFlowPerf.Dimensions(
-                    sanitizedActivityCount: sanitizeMetrics.sanitizedActivityCount,
+                    sanitizedActivityCount: sanitizedActivityCount,
                     retainedPayloadCount: capturedPayloadByItemID.count,
                     retainedPayloadBytes: capturedPayloadBytes,
                     jsonParseAttemptCount: toolProcessingMetrics.jsonParseAttemptCount,
@@ -493,34 +702,8 @@ package enum AgentSessionTranscriptBuilder {
                 performanceSnapshot.lastColdLoadProjectionBuildDurationMS = buildDurationMS
             }
         #endif
-        var localInputSeedBuilder = AgentSessionLinkRetainedLocalInputIndex.SeedBuilder(trackedIDs: trackedLocalInputIDs)
-        let analytics: AgentTranscriptAnalyticsSnapshot
-        if sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
-           let previousSanitizedTranscript,
-           let previousAnalyticsSnapshot,
-           let incrementalAnalytics = AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
-               from: sanitizedTranscript,
-               previousTranscript: previousSanitizedTranscript,
-               previousSnapshot: previousAnalyticsSnapshot,
-               selectedAgent: selectedAgent
-           )
-        {
-            if !trackedLocalInputIDs.isEmpty {
-                for turn in sanitizedTranscript.turns {
-                    if let request = turn.request {
-                        localInputSeedBuilder.append(request)
-                    }
-                }
-            }
-            analytics = incrementalAnalytics
-        } else {
-            analytics = AgentTranscriptAnalyticsBuilder.build(
-                from: sanitizedTranscript, selectedAgent: selectedAgent,
-                visitRequest: { localInputSeedBuilder.append($0) }
-            )
-        }
         return AgentBuiltTranscriptPresentation(
-            localInputSeed: localInputSeedBuilder.makeSeed(),
+            localInputSeed: core.localInputSeed,
             transcript: sanitizedTranscript,
             baseProjection: baseProjection,
             fullProjection: fullProjection,
@@ -532,8 +715,8 @@ package enum AgentSessionTranscriptBuilder {
             projectionProtection: projectionProtection,
             canonicalVisibleRowCount: canonicalVisibleRowCount,
             projectionCounts: projectionCounts,
-            analyticsSnapshot: analytics,
-            sanitizedActivityCount: sanitizeMetrics.sanitizedActivityCount,
+            analyticsSnapshot: core.analyticsSnapshot,
+            sanitizedActivityCount: sanitizedActivityCount,
             performanceSnapshot: performanceSnapshot,
             rawToolResultPayloadRenderRevisionByItemID: rawToolResultPayloadRenderRevisionByItemID
         )

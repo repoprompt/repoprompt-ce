@@ -288,7 +288,10 @@ enum AgentSessionHydrationRuntime {
             preparedHydrationSyncState: preparedSyncState,
             to: session
         )
-        if !payload.canReusePreparedTranscript { session.derivedTranscriptSyncState = nil }
+        if !payload.canReusePreparedTranscript {
+            session.derivedTranscriptSyncState = nil
+            session.displayProjectionSyncState = nil
+        }
         session.hasSentFirstMessage = payload.transcript.turns.contains { $0.request != nil }
         session.parentSessionID = persisted.parentSessionID
         session.createdByOverseerSessionID = persisted.createdByOverseerSessionID

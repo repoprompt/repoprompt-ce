@@ -48,6 +48,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
     private struct RefreshInput {
         let tabID: UUID
         let reason: AgentDerivedTranscriptRefreshReason
+        let buildDisplayProjection: Bool
+        let canReusePreviousDisplayProjection: Bool
         let workingItemsSnapshot: [AgentChatItem]
         let sourceItemsRevisionAtStart: Int
         let nextSequenceIndex: Int
@@ -81,8 +83,39 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let retainedRawPayload: String
     }
 
+    private enum RefreshPayload {
+        case full(AgentBuiltTranscriptPresentation)
+        case canonicalOnly(AgentCanonicalTranscriptUpdate)
+
+        var transcript: AgentTranscript {
+            switch self {
+            case let .full(presentation): presentation.transcript
+            case let .canonicalOnly(update): update.transcript
+            }
+        }
+
+        var projectionProtection: AgentTranscriptProjectionProtection {
+            switch self {
+            case let .full(presentation): presentation.projectionProtection
+            case let .canonicalOnly(update): update.projectionProtection
+            }
+        }
+
+        var sanitizedActivityCount: Int {
+            switch self {
+            case let .full(presentation): presentation.sanitizedActivityCount
+            case let .canonicalOnly(update): update.sanitizedActivityCount
+            }
+        }
+
+        var includesDisplayProjection: Bool {
+            if case .full = self { return true }
+            return false
+        }
+    }
+
     private struct RefreshOutput {
-        let builtPresentation: AgentBuiltTranscriptPresentation
+        let payload: RefreshPayload
         let incrementalCompaction: IncrementalSummaryOnlyCompaction?
         let trimmedWorkingItems: [AgentChatItem]?
     }
@@ -100,12 +133,16 @@ package enum AgentSessionTranscriptRefreshRuntime {
     package static func prepareSave(
         for session: AgentTabSession,
         isActiveOwnedForSave: Bool,
+        hasDisplayReadersForBackgroundSave: Bool = false,
         perfRecorder: any AgentModePerfRecording,
         diagnosticPresentationID: @autoclosure () -> String,
         didRefreshDerivedState: (AgentTabSession) -> Void = { _ in }
     ) -> SavePreparation {
         let input = captureSaveInput(
-            for: session, isActiveOwnedForSave: isActiveOwnedForSave, perfRecorder: perfRecorder,
+            for: session,
+            isActiveOwnedForSave: isActiveOwnedForSave,
+            hasDisplayReadersForBackgroundSave: hasDisplayReadersForBackgroundSave,
+            perfRecorder: perfRecorder,
             didRefreshDerivedState: didRefreshDerivedState
         )
         return applySaveResult(
@@ -116,6 +153,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
     package static func prepareSaveAsync(
         for session: AgentTabSession,
         isActiveOwnedForSave: () -> Bool,
+        hasDisplayReadersForBackgroundSave: () -> Bool = { false },
         perfRecorder: any AgentModePerfRecording,
         diagnosticPresentationID: () -> String,
         admissionIsCurrent: () -> Bool,
@@ -123,7 +161,10 @@ package enum AgentSessionTranscriptRefreshRuntime {
     ) async -> SavePreparation? {
         let binding = session.currentRestorationBindingToken
         let input = captureSaveInput(
-            for: session, isActiveOwnedForSave: isActiveOwnedForSave(), perfRecorder: perfRecorder,
+            for: session,
+            isActiveOwnedForSave: isActiveOwnedForSave(),
+            hasDisplayReadersForBackgroundSave: hasDisplayReadersForBackgroundSave(),
+            perfRecorder: perfRecorder,
             didRefreshDerivedState: didRefreshDerivedState
         )
         let result: SaveResult
@@ -139,8 +180,12 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 // An admitted save must still complete if the stream advanced or the user
                 // scrolled. Take one fresh, atomic snapshot instead of chasing a moving target.
                 return prepareSave(
-                    for: session, isActiveOwnedForSave: active, perfRecorder: perfRecorder,
-                    diagnosticPresentationID: diagnosticPresentationID(), didRefreshDerivedState: didRefreshDerivedState
+                    for: session,
+                    isActiveOwnedForSave: active,
+                    hasDisplayReadersForBackgroundSave: hasDisplayReadersForBackgroundSave(),
+                    perfRecorder: perfRecorder,
+                    diagnosticPresentationID: diagnosticPresentationID(),
+                    didRefreshDerivedState: didRefreshDerivedState
                 )
             }
         }
@@ -165,6 +210,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
     private static func captureSaveInput(
         for session: AgentTabSession,
         isActiveOwnedForSave: Bool,
+        hasDisplayReadersForBackgroundSave: Bool,
         perfRecorder: any AgentModePerfRecording,
         didRefreshDerivedState: (AgentTabSession) -> Void
     ) -> SaveInput {
@@ -180,7 +226,11 @@ package enum AgentSessionTranscriptRefreshRuntime {
             if repairedCount > 0 {
                 session.setItemsSilentlyForPendingToolFinalizationRepair(workingItemsSnapshot)
                 session.isDirty = true
-                refreshDerivedTranscriptState(for: session, reason: .saveSession)
+                refreshDerivedTranscriptState(
+                    for: session,
+                    reason: .saveSession,
+                    buildDisplayProjection: isActiveOwnedForSave || hasDisplayReadersForBackgroundSave
+                )
                 didRefreshDerivedState(session)
                 #if DEBUG
                     perfRecorder.increment("save.session.localPendingToolRepair", tabID: tabID)
@@ -198,7 +248,11 @@ package enum AgentSessionTranscriptRefreshRuntime {
         if !isActiveOwnedForSave,
            session.derivedTranscriptRefreshTask != nil || session.pendingDerivedTranscriptRefreshReason != nil
         {
-            refreshDerivedTranscriptState(for: session, reason: session.pendingDerivedTranscriptRefreshReason ?? .liveMutation)
+            refreshDerivedTranscriptState(
+                for: session,
+                reason: session.pendingDerivedTranscriptRefreshReason ?? .liveMutation,
+                buildDisplayProjection: hasDisplayReadersForBackgroundSave
+            )
             didRefreshDerivedState(session)
         }
         let state = AgentSessionTranscriptRuntime.syncState(
@@ -312,18 +366,31 @@ package enum AgentSessionTranscriptRefreshRuntime {
         #endif
     }
 
-    private static func markDerivedTranscriptSynchronized(for session: AgentTabSession, projectionProtection: AgentTranscriptProjectionProtection) {
-        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: projectionProtection)
+    private static func markDerivedTranscriptSynchronized(
+        for session: AgentTabSession,
+        projectionProtection: AgentTranscriptProjectionProtection,
+        includeDisplayProjection: Bool = true
+    ) {
+        let state = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: projectionProtection)
+        session.derivedTranscriptSyncState = state
+        if includeDisplayProjection {
+            session.displayProjectionSyncState = state
+        }
     }
 
     package static func refreshDerivedTranscriptState(
         for session: AgentTabSession,
-        reason: AgentDerivedTranscriptRefreshReason = .manualRefresh
+        reason: AgentDerivedTranscriptRefreshReason = .manualRefresh,
+        buildDisplayProjection: Bool = true
     ) {
         session.derivedTranscriptRefreshGeneration &+= 1
         session.derivedTranscriptRefreshTask?.cancel()
         session.derivedTranscriptRefreshTask = nil
-        let input = captureRefreshInput(for: session, reason: reason)
+        let input = captureRefreshInput(
+            for: session,
+            reason: reason,
+            buildDisplayProjection: buildDisplayProjection
+        )
         session.pendingSourceItemsMutationSummary = nil
         session.pendingDerivedTranscriptRefreshReason = nil
         #if DEBUG || EDIT_FLOW_PERF
@@ -335,6 +402,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             EditFlowPerf.Stage.Transcript.refreshTotal,
             EditFlowPerf.Dimensions(
                 status: reason.rawValue,
+                outcome: buildDisplayProjection ? "display" : "canonical_only",
                 sourceItemCount: input.workingItemsSnapshot.count
             )
         )
@@ -349,14 +417,19 @@ package enum AgentSessionTranscriptRefreshRuntime {
     }
 
     /// Snapshots immutable transcript inputs on `@MainActor`, performs transcript import,
-    /// sanitization, projection construction, and retention-compaction calculation off `@MainActor`,
-    /// then commits the built presentation only if the session did not advance while in flight.
+    /// sanitization, optional display projection construction, and retention-compaction calculation
+    /// off `@MainActor`, then commits the built result only if the session did not advance while in flight.
     package static func refreshDerivedTranscriptStateOffMain(
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason,
+        buildDisplayProjection: Bool = true,
         isCurrent: () -> Bool
     ) async -> Bool {
-        let input = captureRefreshInput(for: session, reason: reason)
+        let input = captureRefreshInput(
+            for: session,
+            reason: reason,
+            buildDisplayProjection: buildDisplayProjection
+        )
         #if DEBUG || EDIT_FLOW_PERF
             let refreshStartedAt = CFAbsoluteTimeGetCurrent()
         #else
@@ -366,6 +439,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             EditFlowPerf.Stage.Transcript.refreshTotal,
             EditFlowPerf.Dimensions(
                 status: reason.rawValue,
+                outcome: buildDisplayProjection ? "display" : "canonical_only",
                 sourceItemCount: input.workingItemsSnapshot.count
             )
         )
@@ -399,7 +473,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
 
     private static func captureRefreshInput(
         for session: AgentTabSession,
-        reason: AgentDerivedTranscriptRefreshReason
+        reason: AgentDerivedTranscriptRefreshReason,
+        buildDisplayProjection: Bool
     ) -> RefreshInput {
         let existingTranscript = session.transcript
         let viewportState = session.transcriptViewportState
@@ -407,9 +482,13 @@ package enum AgentSessionTranscriptRefreshRuntime {
             for: existingTranscript,
             viewportState: viewportState
         )
+        let canReusePreviousDisplayProjection = buildDisplayProjection
+            && session.displayProjectionTranscriptRevision == session.remoteTranscriptMutationRevision
         return RefreshInput(
             tabID: session.tabID,
             reason: reason,
+            buildDisplayProjection: buildDisplayProjection,
+            canReusePreviousDisplayProjection: canReusePreviousDisplayProjection,
             workingItemsSnapshot: session.items,
             sourceItemsRevisionAtStart: session.sourceItemsRevision,
             nextSequenceIndex: session.nextSequenceIndex,
@@ -427,12 +506,12 @@ package enum AgentSessionTranscriptRefreshRuntime {
             localInputIndexEpoch: session.localInputIndex.epoch,
             localInputIndexRevision: session.localInputIndex.revision,
             trackedLocalInputIDs: Set(session.localInputIndex.records.map(\.itemID)),
-            baseTranscriptProjection: session.baseTranscriptProjection,
-            workingTranscriptProjection: session.workingTranscriptProjection,
-            archivedTranscriptSnapshot: session.archivedTranscriptSnapshot,
+            baseTranscriptProjection: canReusePreviousDisplayProjection ? session.baseTranscriptProjection : .empty,
+            workingTranscriptProjection: canReusePreviousDisplayProjection ? session.workingTranscriptProjection : .empty,
+            archivedTranscriptSnapshot: canReusePreviousDisplayProjection ? session.archivedTranscriptSnapshot : .empty,
             transcriptAnalyticsSnapshot: session.transcriptAnalyticsSnapshot,
             turnProjectionCaches: session.turnProjectionCaches,
-            transcriptProjectionProtection: session.transcriptProjectionProtection,
+            transcriptProjectionProtection: canReusePreviousDisplayProjection ? session.transcriptProjectionProtection : .none,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             previousPerformanceSnapshot: session.transcriptPerformanceSnapshot
         )
@@ -686,34 +765,56 @@ package enum AgentSessionTranscriptRefreshRuntime {
         #else
             let previousPerformanceSnapshotForBuild = AgentTranscriptPerformanceSnapshot.empty
         #endif
-        let builtPresentation = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
-            from: importedTranscript,
-            sourceItems: workingItemsSnapshot,
-            precomputedEphemeralPayloadByItemID: input.ephemeralPayloadByItemID,
-            precomputedEphemeralPayloadRevisionByItemID: input.ephemeralPayloadRevisionByItemID,
-            selectedAgent: input.selectedAgent,
-            previousPerformanceSnapshot: previousPerformanceSnapshotForBuild,
-            trackedLocalInputIDs: input.trackedLocalInputIDs,
-            previousSanitizedTranscript: existingTranscript,
-            previousBaseProjection: input.baseTranscriptProjection,
-            previousWorkingProjection: input.workingTranscriptProjection,
-            previousArchivedSnapshot: input.archivedTranscriptSnapshot,
-            previousAnalyticsSnapshot: input.transcriptAnalyticsSnapshot,
-            previousTurnProjectionCaches: input.turnProjectionCaches,
-            previousProjectionProtection: input.transcriptProjectionProtection,
-            projectionProtection: projectionProtection,
-            isCompressedHistoryRevealed: input.isCompressedHistoryRevealed,
-            isColdLoad: reason == .coldLoad,
-            degradeCollapsedBlocksOnColdLoad: false,
-            trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
-            trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
-        )
+        let payload: RefreshPayload
+        if input.buildDisplayProjection {
+            let builtPresentation = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+                from: importedTranscript,
+                sourceItems: workingItemsSnapshot,
+                precomputedEphemeralPayloadByItemID: input.ephemeralPayloadByItemID,
+                precomputedEphemeralPayloadRevisionByItemID: input.ephemeralPayloadRevisionByItemID,
+                selectedAgent: input.selectedAgent,
+                previousPerformanceSnapshot: previousPerformanceSnapshotForBuild,
+                trackedLocalInputIDs: input.trackedLocalInputIDs,
+                previousSanitizedTranscript: existingTranscript,
+                previousBaseProjection: input.canReusePreviousDisplayProjection ? input.baseTranscriptProjection : nil,
+                previousWorkingProjection: input.canReusePreviousDisplayProjection ? input.workingTranscriptProjection : nil,
+                previousArchivedSnapshot: input.canReusePreviousDisplayProjection ? input.archivedTranscriptSnapshot : nil,
+                previousAnalyticsSnapshot: input.transcriptAnalyticsSnapshot,
+                previousTurnProjectionCaches: input.turnProjectionCaches,
+                previousProjectionProtection: input.canReusePreviousDisplayProjection ? input.transcriptProjectionProtection : .none,
+                projectionProtection: projectionProtection,
+                isCompressedHistoryRevealed: input.isCompressedHistoryRevealed,
+                isColdLoad: reason == .coldLoad,
+                degradeCollapsedBlocksOnColdLoad: false,
+                trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
+                trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
+            )
+            payload = .full(builtPresentation)
+        } else {
+            let canonicalUpdate = AgentSessionTranscriptBuilder.buildCanonicalTranscriptUpdate(
+                from: importedTranscript,
+                sourceItems: workingItemsSnapshot,
+                precomputedEphemeralPayloadByItemID: input.ephemeralPayloadByItemID,
+                precomputedEphemeralPayloadRevisionByItemID: input.ephemeralPayloadRevisionByItemID,
+                selectedAgent: input.selectedAgent,
+                previousPerformanceSnapshot: previousPerformanceSnapshotForBuild,
+                trackedLocalInputIDs: input.trackedLocalInputIDs,
+                previousSanitizedTranscript: existingTranscript,
+                previousAnalyticsSnapshot: input.transcriptAnalyticsSnapshot,
+                projectionProtection: projectionProtection,
+                trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
+                trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
+            )
+            payload = .canonicalOnly(canonicalUpdate)
+        }
+        let updatedTranscript = payload.transcript
+        let sanitizedActivityCount = payload.sanitizedActivityCount
         let fullDetailTurnEnvelopeChanged: Bool = {
             if let trustedEqualPrefixTurnCount,
                trustedEqualPrefixTurnCount == existingTranscript.turns.count - 1,
-               existingTranscript.turns.count == builtPresentation.transcript.turns.count,
+               existingTranscript.turns.count == updatedTranscript.turns.count,
                let oldLast = existingTranscript.turns.last,
-               let newLast = builtPresentation.transcript.turns.last,
+               let newLast = updatedTranscript.turns.last,
                oldLast.id == newLast.id,
                oldLast.retentionTier == newLast.retentionTier
             {
@@ -721,11 +822,11 @@ package enum AgentSessionTranscriptRefreshRuntime {
             }
             return AgentTranscriptIO.fullDetailTurnEnvelopeChanged(
                 from: existingTranscript,
-                to: builtPresentation.transcript
+                to: updatedTranscript
             )
         }()
-        let hasCompactedTranscriptPrefix = builtPresentation.transcript.compactionFrontier != nil
-            || builtPresentation.transcript.turns.contains { $0.retentionTier != .full }
+        let hasCompactedTranscriptPrefix = updatedTranscript.compactionFrontier != nil
+            || updatedTranscript.turns.contains { $0.retentionTier != .full }
         let canReconcileForStandardRetention = (!input.runState.isActive || hasCompactedTranscriptPrefix)
             && (input.runState != .completed || hasCompactedTranscriptPrefix)
         let containsExcludedLegacyItems = AgentTranscriptIO.containsExcludedLegacyItems(
@@ -736,14 +837,14 @@ package enum AgentSessionTranscriptRefreshRuntime {
             guard canReconcileForStandardRetention else { return false }
             return containsExcludedLegacyItems
                 || fullDetailTurnEnvelopeChanged
-                || builtPresentation.sanitizedActivityCount > 0
+                || sanitizedActivityCount > 0
         }()
         let mayCompactActiveSummaryOnlyToolResults = !shouldReconcileWorkingItems
             && input.runState.isActive
             && !hasCompactedTranscriptPrefix
-            && builtPresentation.sanitizedActivityCount > 0
+            && sanitizedActivityCount > 0
         let incrementalCompaction: IncrementalSummaryOnlyCompaction? = {
-            guard builtPresentation.sanitizedActivityCount > 0,
+            guard sanitizedActivityCount > 0,
                   !containsExcludedLegacyItems,
                   !fullDetailTurnEnvelopeChanged,
                   let mutationSummary = pendingMutationSummary,
@@ -755,7 +856,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             let changedIndex = mutationSummary.earliestChangedIndex
             let sourceItem = workingItemsSnapshot[changedIndex]
             guard let compactedItem = Self.transcriptItem(
-                in: builtPresentation.transcript,
+                in: updatedTranscript,
                 matching: sourceItem
             ),
                 let retainedRawPayload = input.ephemeralPayloadByItemID[sourceItem.id],
@@ -778,7 +879,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
            shouldReconcileWorkingItems || mayCompactActiveSummaryOnlyToolResults
         {
             let candidateWorkingItems = AgentTranscriptIO.workingSourceItems(
-                from: builtPresentation.transcript, preservingLiveInputFrom: workingItemsSnapshot
+                from: updatedTranscript, preservingLiveInputFrom: workingItemsSnapshot
             )
             let canApplyWorkingItems = shouldReconcileWorkingItems
                 || Self.canApplyActiveSummaryOnlyToolResultCompaction(
@@ -791,7 +892,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             trimmedWorkingItems = nil
         }
         return RefreshOutput(
-            builtPresentation: builtPresentation,
+            payload: payload,
             incrementalCompaction: incrementalCompaction,
             trimmedWorkingItems: trimmedWorkingItems
         )
@@ -804,14 +905,23 @@ package enum AgentSessionTranscriptRefreshRuntime {
         refreshSignpost: EditFlowPerf.IntervalState?,
         refreshStartedAt: CFAbsoluteTime
     ) {
-        let builtPresentation = output.builtPresentation
-        applyBuiltTranscriptPresentation(
-            builtPresentation,
-            sourceItems: input.workingItemsSnapshot,
-            expectedSourceItemsRevision: input.sourceItemsRevisionAtStart,
-            isLiveRefresh: input.reason == .liveMutation,
-            to: session
-        )
+        switch output.payload {
+        case let .full(builtPresentation):
+            applyBuiltTranscriptPresentation(
+                builtPresentation,
+                sourceItems: input.workingItemsSnapshot,
+                expectedSourceItemsRevision: input.sourceItemsRevisionAtStart,
+                isLiveRefresh: input.reason == .liveMutation,
+                to: session
+            )
+        case let .canonicalOnly(canonicalUpdate):
+            _ = AgentSessionTranscriptRuntime.applyCanonical(
+                canonicalUpdate,
+                sourceItems: input.workingItemsSnapshot,
+                expectedSourceItemsRevision: input.sourceItemsRevisionAtStart,
+                to: session
+            )
+        }
         if session.sourceItemsRevision == input.sourceItemsRevisionAtStart {
             if let incremental = output.incrementalCompaction,
                session.replaceItemSilentlyForRetentionCompaction(
@@ -822,7 +932,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
             {
                 markDerivedTranscriptSynchronized(
                     for: session,
-                    projectionProtection: builtPresentation.projectionProtection
+                    projectionProtection: output.payload.projectionProtection,
+                    includeDisplayProjection: output.payload.includesDisplayProjection
                 )
             } else if let trimmedWorkingItems = output.trimmedWorkingItems,
                       trimmedWorkingItems != session.items
@@ -830,7 +941,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 session.setItemsSilentlyForRetentionCompaction(trimmedWorkingItems)
                 markDerivedTranscriptSynchronized(
                     for: session,
-                    projectionProtection: builtPresentation.projectionProtection
+                    projectionProtection: output.payload.projectionProtection,
+                    includeDisplayProjection: output.payload.includesDisplayProjection
                 )
             }
         }
@@ -850,6 +962,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             refreshSignpost,
             EditFlowPerf.Dimensions(
                 status: input.reason.rawValue,
+                outcome: output.payload.includesDisplayProjection ? "display" : "canonical_only",
                 lineCount: session.transcriptCanonicalVisibleRowCount,
                 sourceItemCount: session.items.count
             )
@@ -1005,6 +1118,16 @@ package enum AgentSessionTranscriptRefreshRuntime {
         projectionProtection: AgentTranscriptProjectionProtection
     ) -> Bool {
         session.derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(
+            for: session,
+            projectionProtection: projectionProtection
+        )
+    }
+
+    package static func canReuseDisplayProjection(
+        for session: AgentTabSession,
+        projectionProtection: AgentTranscriptProjectionProtection
+    ) -> Bool {
+        session.displayProjectionSyncState == AgentSessionTranscriptRuntime.syncState(
             for: session,
             projectionProtection: projectionProtection
         )

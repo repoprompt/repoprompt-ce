@@ -177,7 +177,18 @@ import RepoPromptAgentRuntime
             let appended = Self.item(child.nextSequenceIndex, stream: 10, kind: .assistant)
             child.appendItem(appended)
             _ = try await drain(child)
-            XCTAssertEqual(child.transcriptPerformanceSnapshot.projectionBuildCount, childBuilds + 1)
+            XCTAssertEqual(
+                child.transcriptPerformanceSnapshot.projectionBuildCount,
+                childBuilds,
+                "Unobserved background child with no display readers must not perform display-only projection builds"
+            )
+            XCTAssertEqual(
+                child.derivedTranscriptSyncState,
+                AgentSessionTranscriptRuntime.syncState(
+                    for: child,
+                    projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: child)
+                )
+            )
             let activity = try XCTUnwrap(child.transcript.turns.flatMap(\.allActivities).first { $0.id == appended.id })
             XCTAssertEqual(activity.text, appended.text)
             XCTAssertEqual(activity.itemKind, appended.kind)

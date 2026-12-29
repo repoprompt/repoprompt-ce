@@ -495,7 +495,9 @@ package final class AgentSessionPersistenceRuntime {
             return .failed(.init(operation: .save, tabID: tabID, message: "Active workspace is unavailable."))
         }
         let preparation = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
-            for: session, isActiveOwnedForSave: { [self] in presentation?.isActivelyPresenting(session) == true },
+            for: session,
+            isActiveOwnedForSave: { [self] in presentation?.isActivelyPresenting(session) == true },
+            hasDisplayReadersForBackgroundSave: { [self] in scope?.presentation.hasTranscriptDisplayReaders(for: session) == true },
             perfRecorder: perfRecorder, diagnosticPresentationID: { [self] in perfRecorder.shortID(presentation?.currentTabID()) },
             admissionIsCurrent: { membership.isCurrent && admissionFailure() == nil },
             didRefreshDerivedState: { [self] session in

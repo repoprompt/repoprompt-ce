@@ -68,7 +68,6 @@ final class AgentRunningSessionTranscript: Identifiable {
         isRetainedSession = retained
         isSubagent = retained && activation?.savedCarrierSessionID == nil
         isDetached = writer.hasDetachedCanonicalHost
-        update(writer)
         let identity = writer.identity
         deletion = AgentSessionDeletionRegistry.shared.observeDeletion(of: identity.sessionID) { [weak self, weak store = writer.scope.store] in
             guard store?.deletionStatus(identity.sessionID) == .deleted else { return }
@@ -107,6 +106,7 @@ final class AgentRunningSessionTranscript: Identifiable {
                 trigger.send(())
             }
         ]
+        update(writer)
     }
 
     @ObservationIgnored private var hasCarrier = true
@@ -158,6 +158,13 @@ final class AgentRunningSessionTranscript: Identifiable {
             } else {
                 isLoading = !readiness.isInterrupted && readiness.terminalFailure == nil
             }
+            return
+        }
+        if writer.scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+            for: session,
+            reason: .liveMutation
+        ) {
+            if snapshot == nil { isLoading = true }
             return
         }
         if isLoading { isLoading = false }

@@ -152,19 +152,201 @@ package final class AgentSessionPresentationRuntime {
         }
     }
 
+    package enum TranscriptReaderKind: Equatable, Hashable {
+        case interactive
+        case peer
+    }
+
+    package struct TranscriptReaderToken: Equatable, Hashable {
+        fileprivate let sessionIdentity: ObjectIdentifier
+        fileprivate let readerID: UUID
+        package let kind: TranscriptReaderKind
+    }
+
+    package struct DisplayReaderSnapshot: Equatable {
+        fileprivate let sessionIdentity: ObjectIdentifier
+        fileprivate let readerIDs: Set<UUID>
+        fileprivate let wasInteractivePresenter: Bool
+    }
+
+    private struct TranscriptReaderEntry {
+        weak var session: AgentTabSession?
+        let token: TranscriptReaderToken
+    }
+
     package var detachedSink: DetachedSink?
     private let transcriptChanges = AgentRuntimeEventBroadcaster<ObjectIdentifier?>()
+    private var transcriptReaders: [ObjectIdentifier: [UUID: TranscriptReaderEntry]] = [:]
+    private var transcriptReaderGenerations: [ObjectIdentifier: UInt64] = [:]
+
+    /// Registers explicit transcript display demand keyed by writer incarnation and reader token.
+    /// Cancelling the returned subscription (or releasing it) removes only that exact reader token.
+    package func registerTranscriptReader(
+        for session: AgentTabSession,
+        kind: TranscriptReaderKind
+    ) -> (token: TranscriptReaderToken, subscription: AgentRuntimeSubscription) {
+        let identity = ObjectIdentifier(session)
+        pruneDeadTranscriptReaders(for: identity)
+        let token = TranscriptReaderToken(sessionIdentity: identity, readerID: UUID(), kind: kind)
+        transcriptReaders[identity, default: [:]][token.readerID] = TranscriptReaderEntry(
+            session: session,
+            token: token
+        )
+        transcriptReaderGenerations[identity, default: 0] &+= 1
+        let subscription = AgentRuntimeSubscription { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.unregisterTranscriptReader(token)
+                }
+            } else {
+                Task { [weak self] in
+                    await self?.unregisterTranscriptReader(token)
+                }
+            }
+        }
+        return (token, subscription)
+    }
+
+    /// Synchronously unregisters the exact reader token if it is still installed.
+    package func unregisterTranscriptReader(_ token: TranscriptReaderToken) {
+        guard var byID = transcriptReaders[token.sessionIdentity],
+              byID.removeValue(forKey: token.readerID) != nil
+        else {
+            return
+        }
+        if byID.isEmpty {
+            transcriptReaders.removeValue(forKey: token.sessionIdentity)
+        } else {
+            transcriptReaders[token.sessionIdentity] = byID
+        }
+        transcriptReaderGenerations[token.sessionIdentity, default: 0] &+= 1
+    }
+
+    package func isTranscriptReaderCurrent(
+        _ token: TranscriptReaderToken,
+        for session: AgentTabSession
+    ) -> Bool {
+        let identity = ObjectIdentifier(session)
+        guard token.sessionIdentity == identity,
+              let entry = transcriptReaders[identity]?[token.readerID],
+              entry.session === session
+        else {
+            return false
+        }
+        return true
+    }
+
+    package func transcriptReaderGeneration(for session: AgentTabSession) -> UInt64 {
+        transcriptReaderGenerations[ObjectIdentifier(session)] ?? 0
+    }
+
+    package func hasRegisteredTranscriptReader(
+        for session: AgentTabSession,
+        kind: TranscriptReaderKind? = nil
+    ) -> Bool {
+        let identity = ObjectIdentifier(session)
+        pruneDeadTranscriptReaders(for: identity)
+        guard let byID = transcriptReaders[identity] else { return false }
+        return byID.values.contains { entry in
+            entry.session === session && (kind == nil || entry.token.kind == kind)
+        }
+    }
+
+    /// Whether any interactive pane or live peer transcript reader currently requires display projections.
+    package func hasTranscriptDisplayReaders(for session: AgentTabSession) -> Bool {
+        hasRegisteredTranscriptReader(for: session) || isActivelyPresenting(session)
+    }
+
+    package func captureDisplayReaderSnapshot(for session: AgentTabSession) -> DisplayReaderSnapshot {
+        let identity = ObjectIdentifier(session)
+        pruneDeadTranscriptReaders(for: identity)
+        let readerIDs: Set<UUID> = if let byID = transcriptReaders[identity] {
+            Set(byID.values.compactMap { $0.session === session ? $0.token.readerID : nil })
+        } else {
+            []
+        }
+        return DisplayReaderSnapshot(
+            sessionIdentity: identity,
+            readerIDs: readerIDs,
+            wasInteractivePresenter: isActivelyPresenting(session)
+        )
+    }
+
+    /// True while at least one originating display reader from `snapshot` is still attached.
+    /// Rejects delayed builds whose originating reader detached (even if a newer reader attached later).
+    package func isDisplayReaderSnapshotStillRelevant(
+        _ snapshot: DisplayReaderSnapshot,
+        for session: AgentTabSession
+    ) -> Bool {
+        let identity = ObjectIdentifier(session)
+        guard snapshot.sessionIdentity == identity else { return false }
+        if snapshot.wasInteractivePresenter, isActivelyPresenting(session) {
+            return true
+        }
+        guard !snapshot.readerIDs.isEmpty else { return false }
+        pruneDeadTranscriptReaders(for: identity)
+        guard let byID = transcriptReaders[identity] else { return false }
+        return snapshot.readerIDs.contains { readerID in
+            byID[readerID]?.session === session
+        }
+    }
+
+    private func pruneDeadTranscriptReaders(for identity: ObjectIdentifier) {
+        guard var byID = transcriptReaders[identity] else { return }
+        let previousCount = byID.count
+        byID = byID.filter { $0.value.session != nil }
+        guard byID.count != previousCount else { return }
+        if byID.isEmpty {
+            transcriptReaders.removeValue(forKey: identity)
+        } else {
+            transcriptReaders[identity] = byID
+        }
+    }
 
     /// A transcript reader observes values without becoming an interactive presenter.
+    /// Registers peer display demand for the lifetime of the returned subscription.
     package func observeTranscriptChanges(
         for session: AgentTabSession,
         _ receive: @escaping () -> Void
     ) -> AgentRuntimeSubscription {
-        let identity = ObjectIdentifier(session)
-        return transcriptChanges.observe { changedIdentity in
-            guard changedIdentity == nil || changedIdentity == identity else { return }
+        observeTranscriptChangesWithReader(for: session, kind: .peer) { _ in
             receive()
+        }.subscription
+    }
+
+    /// Registers a token-qualified transcript display reader and delivers changes only while
+    /// that exact reader token remains installed for the session.
+    package func observeTranscriptChangesWithReader(
+        for session: AgentTabSession,
+        kind: TranscriptReaderKind = .peer,
+        _ receive: @escaping (TranscriptReaderToken) -> Void
+    ) -> (token: TranscriptReaderToken, subscription: AgentRuntimeSubscription) {
+        let identity = ObjectIdentifier(session)
+        pruneDeadTranscriptReaders(for: identity)
+        let token = TranscriptReaderToken(sessionIdentity: identity, readerID: UUID(), kind: kind)
+        transcriptReaders[identity, default: [:]][token.readerID] = TranscriptReaderEntry(
+            session: session,
+            token: token
+        )
+        transcriptReaderGenerations[identity, default: 0] &+= 1
+        let observer = transcriptChanges.observe { [weak self, weak session] changedIdentity in
+            guard changedIdentity == nil || changedIdentity == identity else { return }
+            guard let self, let session, isTranscriptReaderCurrent(token, for: session) else { return }
+            receive(token)
         }
+        let subscription = AgentRuntimeSubscription { [weak self] in
+            observer.cancel()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.unregisterTranscriptReader(token)
+                }
+            } else {
+                Task { [weak self] in
+                    await self?.unregisterTranscriptReader(token)
+                }
+            }
+        }
+        return (token, subscription)
     }
 
     package func transcriptSnapshotChanged(_ session: AgentTabSession) {

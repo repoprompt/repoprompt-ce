@@ -13,6 +13,8 @@ final class TestAgentSessionPresenter: AgentSessionPresenter {
     var onComposerClaim: ((AgentTabSession) -> Void)?
     var onIsAvailable: (() -> Bool)?
     var onAdmitsNewWork: (() -> Bool)?
+    var onIsActivelyPresenting: ((AgentTabSession) -> Bool)?
+    var onDerivedTranscript: ((AgentTabSession) -> Void)?
 
     init(
         activityChanged: ((AgentTabSession, Bool) -> Void)? = nil,
@@ -20,16 +22,28 @@ final class TestAgentSessionPresenter: AgentSessionPresenter {
         turnComplete: ((AgentTabSession) -> Void)? = nil,
         turnFailed: ((AgentTabSession, String?) -> Void)? = nil,
         composerClaim: ((AgentTabSession) -> Void)? = nil,
+        derivedTranscript: ((AgentTabSession) -> Void)? = nil,
         isAvailable: (() -> Bool)? = nil,
-        admitsNewWork: (() -> Bool)? = nil
+        admitsNewWork: (() -> Bool)? = nil,
+        isActivelyPresenting: ((AgentTabSession) -> Bool)? = nil
     ) {
         onActivityChanged = activityChanged
         onRefresh = refresh
         onTurnComplete = turnComplete
         onTurnFailed = turnFailed
         onComposerClaim = composerClaim
+        onDerivedTranscript = derivedTranscript
         onIsAvailable = isAvailable
         onAdmitsNewWork = admitsNewWork
+        onIsActivelyPresenting = isActivelyPresenting
+    }
+
+    func derivedTranscript(_ session: AgentTabSession) {
+        onDerivedTranscript?(session)
+    }
+
+    func isActivelyPresenting(_ session: AgentTabSession) -> Bool {
+        onIsActivelyPresenting?(session) ?? false
     }
 
     func activityChanged(_ session: AgentTabSession, isActive: Bool) {
@@ -336,6 +350,231 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         hooks.notifyAgentTurnComplete(session)
         XCTAssertEqual(next.completions, 1)
         XCTAssertEqual(complete, 1, "A stale detach cannot re-enable fallback over a newer presenter")
+    }
+
+    func testTranscriptDisplayDemandSeparatesNoReaderInteractiveAndPeerSessionsWithObsoleteReaderFencing() async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+
+        func makeSession(sessionID: UUID, tabID: UUID) -> AgentTabSession {
+            let session = scope.makeSession(tabID: tabID)
+            session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+            session.hasLoadedPersistedState = true
+            return session
+        }
+
+        let noReaderID = UUID()
+        let interactiveID = UUID()
+        let peerID = UUID()
+        let noReader = makeSession(sessionID: noReaderID, tabID: UUID())
+        let interactive = makeSession(sessionID: interactiveID, tabID: UUID())
+        let peerOnly = makeSession(sessionID: peerID, tabID: UUID())
+        scope.replaceSessions([
+            noReader.tabID: noReader,
+            interactive.tabID: interactive,
+            peerOnly.tabID: peerOnly
+        ])
+
+        var interactivePublications = 0
+        let interactivePresenter = TestAgentSessionPresenter(
+            derivedTranscript: { _ in interactivePublications += 1 },
+            isActivelyPresenting: { $0 === interactive }
+        )
+        let interactiveAttachment = scope.presentation.attach(interactive, presenter: interactivePresenter)
+        defer { scope.presentation.detach(interactiveAttachment) }
+        let interactiveReader = scope.presentation.registerTranscriptReader(for: interactive, kind: .interactive)
+        defer { interactiveReader.subscription.cancel() }
+
+        var peerToken1Deliveries = 0
+        var peerLatestWorkingText: String?
+        let peerReader1 = scope.presentation.observeTranscriptChangesWithReader(for: peerOnly, kind: .peer) { _ in
+            peerToken1Deliveries += 1
+            peerLatestWorkingText = peerOnly.workingTranscriptProjection.workingRows.last?.text
+        }
+        defer { peerReader1.subscription.cancel() }
+
+        XCTAssertFalse(scope.presentation.hasTranscriptDisplayReaders(for: noReader))
+        XCTAssertTrue(scope.presentation.hasTranscriptDisplayReaders(for: interactive))
+        XCTAssertTrue(scope.presentation.hasTranscriptDisplayReaders(for: peerOnly))
+
+        // Drive identical deterministic turns & pending text through all three sessions.
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let userID = UUID()
+        let assistantID = UUID()
+        let userItem = AgentChatItem(
+            id: userID,
+            timestamp: fixedDate,
+            kind: .user,
+            text: "Explain actor isolation",
+            sequenceIndex: 0
+        )
+        let assistantItem = AgentChatItem(
+            id: assistantID,
+            timestamp: fixedDate.addingTimeInterval(1),
+            kind: .assistant,
+            text: "Part 1: ",
+            sequenceIndex: 1,
+            isStreaming: true
+        )
+
+        for session in [noReader, interactive, peerOnly] {
+            session.appendItem(userItem)
+            session.appendItem(assistantItem)
+            _ = session.appendAssistantText("canonical transcript parity", at: 1)
+        }
+
+        for session in [noReader, interactive, peerOnly] {
+            if let task = session.derivedTranscriptRefreshTask {
+                await task.value
+            }
+        }
+
+        // 1. Identical canonical turns and saved bytes across all three sessions.
+        XCTAssertEqual(noReader.transcript, interactive.transcript)
+        XCTAssertEqual(peerOnly.transcript, interactive.transcript)
+        XCTAssertEqual(noReader.transcriptProjectionCounts, interactive.transcriptProjectionCounts)
+        XCTAssertEqual(peerOnly.transcriptProjectionCounts, interactive.transcriptProjectionCounts)
+        XCTAssertEqual(
+            noReader.derivedTranscriptSyncState,
+            AgentSessionTranscriptRuntime.syncState(
+                for: noReader,
+                projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: noReader)
+            )
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let noReaderBytes = try encoder.encode(noReader.transcript)
+        let interactiveBytes = try encoder.encode(interactive.transcript)
+        let peerBytes = try encoder.encode(peerOnly.transcript)
+        XCTAssertEqual(noReaderBytes, interactiveBytes)
+        XCTAssertEqual(peerBytes, interactiveBytes)
+
+        // 2. Zero display-only projection builds on the no-reader session; active & peer both built.
+        XCTAssertEqual(noReader.transcriptPerformanceSnapshot.projectionBuildCount, 0)
+        XCTAssertNil(noReader.displayProjectionSyncState)
+        XCTAssertTrue(noReader.workingTranscriptProjection.workingRows.isEmpty)
+
+        XCTAssertGreaterThan(interactive.transcriptPerformanceSnapshot.projectionBuildCount, 0)
+        XCTAssertGreaterThan(interactivePublications, 0)
+        XCTAssertEqual(interactive.workingTranscriptProjection.workingRows.last?.text, "Part 1: canonical transcript parity")
+
+        XCTAssertGreaterThan(peerOnly.transcriptPerformanceSnapshot.projectionBuildCount, 0)
+        XCTAssertGreaterThan(peerToken1Deliveries, 0)
+        XCTAssertEqual(peerLatestWorkingText, "Part 1: canonical transcript parity")
+
+        // 3. Status changes on the no-reader session propagate immediately without a display reader.
+        let statusDelivered = expectation(description: "no-reader status change delivered immediately")
+        let statusObserver = store.observeWriterRunStateChanges { ids in
+            if ids.contains(noReaderID) {
+                statusDelivered.fulfill()
+            }
+        }
+        defer { statusObserver.cancel() }
+        noReader.runState = .running
+        await fulfillment(of: [statusDelivered], timeout: 5)
+        XCTAssertEqual(noReader.transcriptPerformanceSnapshot.projectionBuildCount, 0)
+
+        // 4. Reopening (attaching a reader to) the no-reader session after the burst matches a full rebuild.
+        let reopenReader = scope.presentation.registerTranscriptReader(for: noReader, kind: .interactive)
+        defer { reopenReader.subscription.cancel() }
+        XCTAssertTrue(scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(for: noReader, reason: .liveMutation))
+        if let reopenTask = noReader.derivedTranscriptRefreshTask {
+            await reopenTask.value
+        }
+        let fullRebuild = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+            from: noReader.transcript,
+            sourceItems: noReader.items,
+            precomputedEphemeralPayloadByItemID: noReader.ephemeralToolResultPayloadByItemID,
+            precomputedEphemeralPayloadRevisionByItemID: noReader.ephemeralToolResultPayloadRevisionByItemID,
+            selectedAgent: noReader.selectedAgent,
+            previousPerformanceSnapshot: .empty,
+            trackedLocalInputIDs: Set(noReader.localInputIndex.records.map(\.itemID)),
+            projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: noReader),
+            isCompressedHistoryRevealed: noReader.isCompressedHistoryRevealed,
+            isColdLoad: false
+        )
+        XCTAssertEqual(noReader.workingTranscriptProjection, fullRebuild.workingProjection)
+        XCTAssertEqual(noReader.archivedTranscriptSnapshot, fullRebuild.archivedSnapshot)
+        XCTAssertEqual(noReader.transcriptProjectionCounts, fullRebuild.projectionCounts)
+        XCTAssertEqual(noReader.transcriptPerformanceSnapshot.projectionBuildCount, 1)
+
+        // 5. Detach and reattach the peer under a new token, then release a delayed old build.
+        //    Verify zero publication from the obsolete reader and a current snapshot for token 2.
+        let gateEntered = expectation(description: "peer token 1 off-main build entered gate")
+        final class ContinuationGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var released = false
+
+            func wait() async {
+                await withCheckedContinuation { continuation in
+                    lock.lock()
+                    if released {
+                        lock.unlock()
+                        continuation.resume()
+                        return
+                    }
+                    self.continuation = continuation
+                    lock.unlock()
+                }
+            }
+
+            func release() {
+                lock.lock()
+                released = true
+                let pending = continuation
+                continuation = nil
+                lock.unlock()
+                pending?.resume()
+            }
+        }
+        let oldBuildGate = ContinuationGate()
+        AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: peerOnly.tabID) { isMain in
+            XCTAssertFalse(isMain, "Display projection build must execute off MainActor")
+            gateEntered.fulfill()
+            await oldBuildGate.wait()
+        }
+        defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: peerOnly.tabID, nil) }
+
+        let deliveriesBeforeOldBuild = peerToken1Deliveries
+        _ = peerOnly.appendAssistantText(" [stale token 1]", at: 1)
+        let oldBuildTask = try XCTUnwrap(peerOnly.derivedTranscriptRefreshTask)
+        await fulfillment(of: [gateEntered], timeout: 5)
+
+        // Detach peer token 1 and reattach peer token 2 while build 1 is suspended off-main.
+        peerReader1.subscription.cancel()
+        XCTAssertFalse(scope.presentation.isTranscriptReaderCurrent(peerReader1.token, for: peerOnly))
+
+        var peerToken2Deliveries = 0
+        var peerToken2LatestText: String?
+        let peerReader2 = scope.presentation.observeTranscriptChangesWithReader(for: peerOnly, kind: .peer) { _ in
+            peerToken2Deliveries += 1
+            peerToken2LatestText = peerOnly.workingTranscriptProjection.workingRows.last?.text
+        }
+        defer { peerReader2.subscription.cancel() }
+        XCTAssertTrue(scope.presentation.isTranscriptReaderCurrent(peerReader2.token, for: peerOnly))
+
+        // Remove the gate for future builds, then release build 1 (originating from detached token 1).
+        AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: peerOnly.tabID, nil)
+        oldBuildGate.release()
+        await oldBuildTask.value
+
+        XCTAssertEqual(peerToken1Deliveries, deliveriesBeforeOldBuild, "Obsolete reader token 1 must not receive late publications")
+        XCTAssertEqual(peerToken2Deliveries, 0, "Delayed build from obsolete token 1 must not publish into token 2")
+
+        // Now catch up under token 2 and verify token 2 receives the current snapshot.
+        _ = peerOnly.appendAssistantText(" [fresh token 2]", at: 1)
+        if let newBuildTask = peerOnly.derivedTranscriptRefreshTask {
+            await newBuildTask.value
+        }
+        XCTAssertEqual(peerToken1Deliveries, deliveriesBeforeOldBuild)
+        XCTAssertGreaterThan(peerToken2Deliveries, 0)
+        XCTAssertEqual(
+            peerToken2LatestText,
+            "Part 1: canonical transcript parity [stale token 1] [fresh token 2]"
+        )
     }
 
     func testDataServiceRuntimeDelegateOverrideTakesPrecedenceOverDefault() async {

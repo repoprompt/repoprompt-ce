@@ -31,11 +31,13 @@ package struct AgentTabSessionUIState {
     package var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
     package var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
     package var pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+    package var derivedTranscriptRefreshBuildsDisplayProjection = false
     package var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity?
     package var derivedTranscriptRefreshTask: Task<Void, Never>? {
         didSet {
             if derivedTranscriptRefreshTask == nil {
                 pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+                derivedTranscriptRefreshBuildsDisplayProjection = false
                 derivedTranscriptRefreshMembership = nil
             }
         }
@@ -43,6 +45,8 @@ package struct AgentTabSessionUIState {
 
     package var derivedTranscriptRefreshGeneration: UInt64 = 0
     package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
+    package var displayProjectionSyncState: AgentDerivedTranscriptSyncState?
+    package var displayProjectionTranscriptRevision: UInt64?
 
     // MARK: - Transient Auto-Effort Feedback, Running Status & Streaming Display Buffers
 
@@ -196,6 +200,11 @@ package extension AgentTabSession {
         set { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = newValue }
     }
 
+    var derivedTranscriptRefreshBuildsDisplayProjection: Bool {
+        get { uiState.derivedTranscriptRefreshBuildsDisplayProjection }
+        set { uiState.derivedTranscriptRefreshBuildsDisplayProjection = newValue }
+    }
+
     var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity? {
         get { uiState.derivedTranscriptRefreshMembership }
         set { uiState.derivedTranscriptRefreshMembership = newValue }
@@ -214,6 +223,16 @@ package extension AgentTabSession {
     var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState? {
         get { uiState.derivedTranscriptSyncState }
         set { uiState.derivedTranscriptSyncState = newValue }
+    }
+
+    var displayProjectionSyncState: AgentDerivedTranscriptSyncState? {
+        get { uiState.displayProjectionSyncState }
+        set { uiState.displayProjectionSyncState = newValue }
+    }
+
+    var displayProjectionTranscriptRevision: UInt64? {
+        get { uiState.displayProjectionTranscriptRevision }
+        set { uiState.displayProjectionTranscriptRevision = newValue }
     }
 
     var autoEffortFeedback: AutoEffortTurnFeedback? {

@@ -212,8 +212,14 @@ package final class AgentSessionObservationRuntime {
         }
         scope.presentation.prepareTerminalPublication(session)
         guard writer.isCurrent else { return }
+        let needsDisplay = scope.presentation.hasTranscriptDisplayReaders(for: session)
         scope.presentation.withActiveUISyncSuppressed {
-            catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation, publishPresentation: false)
+            catchUpDerivedTranscriptIfNeeded(
+                for: session,
+                reason: .liveMutation,
+                requireDisplayProjection: needsDisplay,
+                publishPresentation: false
+            )
         }
     }
 
@@ -222,21 +228,117 @@ package final class AgentSessionObservationRuntime {
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason,
         validateProjectionIntegrity: Bool = false,
+        requireDisplayProjection: Bool = true,
         publishPresentation: Bool = true
     ) -> Bool {
         guard canSynchronizeDerivedTranscript(for: session) else { return false }
         guard !session.items.isEmpty || !session.transcript.turns.isEmpty else { return false }
         let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session, transcript: session.transcript)
-        let canReuse = AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(for: session, projectionProtection: protection)
-        let projectionLooksStale = validateProjectionIntegrity && canReuse && derivedTranscriptProjectionLooksStale(for: session)
+        let canReuse = requireDisplayProjection
+            ? AgentSessionTranscriptRefreshRuntime.canReuseDisplayProjection(for: session, projectionProtection: protection)
+            : AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(for: session, projectionProtection: protection)
+        let projectionLooksStale = requireDisplayProjection && validateProjectionIntegrity && canReuse && derivedTranscriptProjectionLooksStale(for: session)
         guard !canReuse || projectionLooksStale else { return false }
         session.derivedTranscriptRefreshGeneration &+= 1
         session.derivedTranscriptRefreshTask?.cancel()
         session.derivedTranscriptRefreshTask = nil
         let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? reason
         session.pendingDerivedTranscriptRefreshReason = nil
-        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: scheduledReason)
-        if publishPresentation { scope?.presentation.derivedTranscriptChanged(session) }
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(
+            for: session,
+            reason: scheduledReason,
+            buildDisplayProjection: requireDisplayProjection
+        )
+        if publishPresentation, requireDisplayProjection {
+            scope?.presentation.derivedTranscriptChanged(session)
+        }
+        return true
+    }
+
+    /// Ensures a session with attached display readers gets an up-to-date display projection
+    /// without blocking `@MainActor` when coalesced refreshes are enabled.
+    ///
+    /// Returns `true` when an off-main display projection build is now in flight and will publish
+    /// via `derivedTranscriptChanged(session)` upon completion. Returns `false` when the display
+    /// projection is already current (or was synchronized synchronously because coalescing is off).
+    @discardableResult
+    package func scheduleDisplayProjectionCatchUpIfNeeded(
+        for session: AgentTabSession,
+        reason: AgentDerivedTranscriptRefreshReason = .liveMutation,
+        validateProjectionIntegrity: Bool = false
+    ) -> Bool {
+        guard let owner = scope, canSynchronizeDerivedTranscript(for: session) else { return false }
+        guard !session.items.isEmpty || !session.transcript.turns.isEmpty else { return false }
+        let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session, transcript: session.transcript)
+        let canReuse = AgentSessionTranscriptRefreshRuntime.canReuseDisplayProjection(for: session, projectionProtection: protection)
+        let projectionLooksStale = validateProjectionIntegrity && canReuse && derivedTranscriptProjectionLooksStale(for: session)
+        guard !canReuse || projectionLooksStale else { return false }
+        guard coalescesDerivedRefresh() else {
+            _ = catchUpDerivedTranscriptIfNeeded(
+                for: session,
+                reason: reason,
+                validateProjectionIntegrity: validateProjectionIntegrity,
+                requireDisplayProjection: true,
+                publishPresentation: false
+            )
+            return false
+        }
+        if session.derivedTranscriptRefreshTask?.isCancelled == false,
+           session.derivedTranscriptRefreshBuildsDisplayProjection,
+           !session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay,
+           let scheduledOwner = session.derivedTranscriptRefreshMembership,
+           owner.holds(scheduledOwner, for: session)
+        {
+            if session.pendingDerivedTranscriptRefreshReason == nil {
+                session.pendingDerivedTranscriptRefreshReason = reason
+            }
+            return true
+        }
+        session.pendingDerivedTranscriptRefreshReason = session.pendingDerivedTranscriptRefreshReason ?? reason
+        session.derivedTranscriptRefreshGeneration &+= 1
+        let scheduledGeneration = session.derivedTranscriptRefreshGeneration
+        session.derivedTranscriptRefreshTask?.cancel()
+        guard let membership = owner.membership(of: session) else {
+            session.derivedTranscriptRefreshTask = nil
+            return false
+        }
+        let transition = session.bindingTransitionGeneration
+        let originatingReaders = owner.presentation.captureDisplayReaderSnapshot(for: session)
+        session.derivedTranscriptRefreshMembership = membership.identity
+        session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+        session.derivedTranscriptRefreshBuildsDisplayProjection = true
+        session.derivedTranscriptRefreshTask = Task { [self, owner, session] in
+            let isCurrent = {
+                !Task.isCancelled && membership.isCurrent
+                    && !session.bindingTransitionInProgress
+                    && session.bindingTransitionGeneration == transition
+                    && session.derivedTranscriptRefreshGeneration == scheduledGeneration
+                    && owner.presentation.isDisplayReaderSnapshotStillRelevant(originatingReaders, for: session)
+            }
+
+            defer {
+                if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
+                    session.derivedTranscriptRefreshTask = nil
+                }
+            }
+            for _ in 0 ..< 2 {
+                guard isCurrent(), let scheduledReason = session.pendingDerivedTranscriptRefreshReason else { return }
+                let applied = await AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptStateOffMain(
+                    for: session,
+                    reason: scheduledReason,
+                    buildDisplayProjection: true,
+                    isCurrent: isCurrent
+                )
+                if applied {
+                    guard isCurrent() else { return }
+                    owner.presentation.derivedTranscriptChanged(session)
+                    return
+                }
+            }
+            guard isCurrent(), let fallbackReason = session.pendingDerivedTranscriptRefreshReason else { return }
+            session.derivedTranscriptRefreshTask = nil
+            refreshDerivedTranscriptState(for: session, reason: fallbackReason, buildDisplayProjection: true)
+        }
         return true
     }
 
@@ -262,9 +364,19 @@ package final class AgentSessionObservationRuntime {
         }
     }
 
-    private func refreshDerivedTranscriptState(for session: AgentTabSession, reason: AgentDerivedTranscriptRefreshReason) {
-        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: reason)
-        scope?.presentation.derivedTranscriptChanged(session)
+    private func refreshDerivedTranscriptState(
+        for session: AgentTabSession,
+        reason: AgentDerivedTranscriptRefreshReason,
+        buildDisplayProjection: Bool = true
+    ) {
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(
+            for: session,
+            reason: reason,
+            buildDisplayProjection: buildDisplayProjection
+        )
+        if buildDisplayProjection {
+            scope?.presentation.derivedTranscriptChanged(session)
+        }
     }
 
     private func scheduleDerivedTranscriptRefresh(
@@ -331,13 +443,16 @@ package final class AgentSessionObservationRuntime {
             return
         }
 
-        // Only coalesce background updates behind a delay while the current provider run is streaming.
-        // Idle consumers such as routine check-ins may need a completed turn on the next actor turn.
+        // Explicit reader demand drives both whether display projections are built and whether
+        // live-output coalescing delays apply. Sessions with zero display readers maintain
+        // canonical transcript state only (zero display-only projection builds).
+        let hasDisplayReaders = owner.presentation.hasTranscriptDisplayReaders(for: session)
         let delaysForBackground = session.runState == .running
             && session.activeRunOwnership.map { session.isCurrentRunAttemptForCurrentBinding($0) } == true
             && session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild == true
-            && owner.persistence.presentation?.isActivelyPresenting(session) == false
-        let promotesQueuedRefresh = session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay && !delaysForBackground
+            && !hasDisplayReaders
+        let promotesQueuedRefresh = (session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay && !delaysForBackground)
+            || (!session.derivedTranscriptRefreshBuildsDisplayProjection && hasDisplayReaders)
         if !promotesQueuedRefresh, session.derivedTranscriptRefreshTask?.isCancelled == false,
            let scheduledOwner = session.derivedTranscriptRefreshMembership,
            owner.holds(scheduledOwner, for: session)
@@ -357,7 +472,10 @@ package final class AgentSessionObservationRuntime {
         EditFlowPerf.end(
             EditFlowPerf.Stage.Transcript.scheduleRefresh,
             scheduleSignpost,
-            EditFlowPerf.Dimensions(status: reason.rawValue, outcome: "scheduled")
+            EditFlowPerf.Dimensions(
+                status: reason.rawValue,
+                outcome: hasDisplayReaders ? "scheduled" : "scheduled_canonical"
+            )
         )
         session.pendingDerivedTranscriptRefreshReason = .liveMutation
         session.derivedTranscriptRefreshGeneration &+= 1
@@ -368,14 +486,25 @@ package final class AgentSessionObservationRuntime {
             return
         }
         let transition = session.bindingTransitionGeneration
+        let originatingReaders: AgentSessionPresentationRuntime.DisplayReaderSnapshot? = hasDisplayReaders
+            ? owner.presentation.captureDisplayReaderSnapshot(for: session)
+            : nil
         session.derivedTranscriptRefreshMembership = membership.identity
         session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = delaysForBackground
+        session.derivedTranscriptRefreshBuildsDisplayProjection = hasDisplayReaders
         session.derivedTranscriptRefreshTask = Task { [self, owner, session] in
-            let isCurrent = {
+            let isTaskCurrent = {
                 !Task.isCancelled && membership.isCurrent
                     && !session.bindingTransitionInProgress
                     && session.bindingTransitionGeneration == transition
                     && session.derivedTranscriptRefreshGeneration == scheduledGeneration
+            }
+            let isCurrent = {
+                guard isTaskCurrent() else { return false }
+                if let originatingReaders {
+                    return owner.presentation.isDisplayReaderSnapshotStillRelevant(originatingReaders, for: session)
+                }
+                return true
             }
 
             defer {
@@ -393,16 +522,22 @@ package final class AgentSessionObservationRuntime {
                 let applied = await AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptStateOffMain(
                     for: session,
                     reason: scheduledReason,
+                    buildDisplayProjection: hasDisplayReaders,
                     isCurrent: isCurrent
                 )
                 if applied {
-                    owner.presentation.derivedTranscriptChanged(session)
+                    guard isCurrent() else { return }
+                    if hasDisplayReaders {
+                        owner.presentation.derivedTranscriptChanged(session)
+                    } else if owner.presentation.hasTranscriptDisplayReaders(for: session) {
+                        _ = scheduleDisplayProjectionCatchUpIfNeeded(for: session, reason: .liveMutation)
+                    }
                     return
                 }
             }
             guard isCurrent(), let reason = session.pendingDerivedTranscriptRefreshReason else { return }
             session.derivedTranscriptRefreshTask = nil
-            refreshDerivedTranscriptState(for: session, reason: reason)
+            refreshDerivedTranscriptState(for: session, reason: reason, buildDisplayProjection: hasDisplayReaders)
         }
     }
 }
