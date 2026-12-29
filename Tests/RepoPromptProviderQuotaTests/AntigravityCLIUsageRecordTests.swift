@@ -11,6 +11,29 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
         """.utf8)
     }
 
+    func testUsageRequiresAnEntryInTheSubcommandTable() {
+        func advertised(_ text: String) -> Bool {
+            AntigravityCLIUsageRecord.advertisesUsage(in: Data(text.utf8))
+        }
+
+        XCTAssertTrue(advertised("Usage of agy:\n\nAvailable subcommands:\n  acp     Start ACP\n  usage   Show account quota usage\n"))
+        XCTAssertFalse(advertised("usage information is available in /usage"))
+        XCTAssertFalse(advertised("  usage   Show account quota usage\nAvailable subcommands:\n  agent   List agents"))
+        XCTAssertFalse(advertised("Available subcommands:\n  agent   List agents\n\nExamples:\n  usage   Show usage"))
+        XCTAssertFalse(advertised("Available subcommands:\n  agent   List agents\n          usage  details"))
+        XCTAssertFalse(advertised("Available subcommands:\n  usage-list   List usage"))
+    }
+
+    func testUnreadableGroupDoesNotHideValidSibling() throws {
+        let unreadable = #"null,{"buckets":"not available"}"#
+        let valid = #"{"buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.25}]}"#
+        let snapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: payload("\(unreadable),\(valid)")))
+        let windows = snapshot.buckets.flatMap(\.windows)
+        XCTAssertEqual(windows.map(\.nativeRole), ["3p-5h"])
+        XCTAssertEqual(windows.first?.percent?.rawValue, 25)
+        XCTAssertNil(AntigravityCLIUsageRecord.snapshot(from: payload(unreadable)))
+    }
+
     func testGroupsKeepIndependentWeeklyAndFiveHourWindows() throws {
         let data = payload("""
         {"name":"Gemini","buckets":[

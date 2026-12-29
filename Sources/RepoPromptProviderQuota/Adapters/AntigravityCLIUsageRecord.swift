@@ -19,7 +19,14 @@ package enum AntigravityCLIUsageRecord {
         }
 
         struct Group: Decodable {
-            let buckets: [Bucket]?
+            let buckets: [Bucket]
+
+            private enum CodingKeys: String, CodingKey { case buckets }
+
+            init(from decoder: Decoder) throws {
+                let fields = try? decoder.container(keyedBy: CodingKeys.self)
+                buckets = (try? fields?.decode([Bucket].self, forKey: .buckets)) ?? []
+            }
         }
     }
 
@@ -58,11 +65,21 @@ package enum AntigravityCLIUsageRecord {
         ("gemini-argon-wtu", "Gemini Argon (WTU)", ["gemini-argon-wtu-weekly"])
     ]
 
+    /// agy prints help on either stream. Ignore examples, wrapped descriptions
+    /// and unrelated diagnostics, even if their first word is "usage".
+    package static func advertisesUsage(in help: Data) -> Bool {
+        let lines = String(decoding: help, as: UTF8.self).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard let header = lines.firstIndex(of: "Available subcommands:") else { return false }
+        return lines.dropFirst(header + 1).prefix { $0.hasPrefix("  ") }.contains {
+            $0.hasPrefix("  usage  ") || $0.hasPrefix("  usage\t")
+        }
+    }
+
     package static func snapshot(from data: Data, at now: Date = Date()) -> ProviderQuotaSnapshot? {
         guard data.count <= maximumBytes,
               let payload = try? JSONDecoder().decode(Payload.self, from: data),
               payload.status == "SUCCESS", payload.command.name == "usage" else { return nil }
-        let reported = payload.command.data.groups.flatMap { $0.buckets ?? [] }
+        let reported = payload.command.data.groups.flatMap(\.buckets)
         let iso = ISO8601DateFormatter()
         let fractionalISO = ISO8601DateFormatter()
         fractionalISO.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
