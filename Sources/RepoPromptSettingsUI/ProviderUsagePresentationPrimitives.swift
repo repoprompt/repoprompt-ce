@@ -39,7 +39,7 @@ package struct AgentUsageLimitsPillPresentation: Equatable {
     package let isDimmed: Bool
     package let tooltip: String
 
-    package init(state: ProviderQuotaIndicatorState, providerName: String, now: Date) {
+    package init(state: ProviderQuotaIndicatorState, providerName: String, now: Date, tooltipNote: String? = nil) {
         if let value = Self(
             usedPercent: state.usedPercent,
             isReached: state.isReached,
@@ -52,12 +52,28 @@ package struct AgentUsageLimitsPillPresentation: Equatable {
             freshness: state.freshness,
             observedAt: state.observedAt,
             isUpdating: state.isUpdating,
-            refreshFailed: state.refreshFailed
+            refreshFailed: state.refreshFailed,
+            tooltipNote: tooltipNote
         ) {
             self = value
         } else {
             self.init(unavailableFor: providerName, isUpdating: state.isUpdating)
         }
+    }
+
+    /// Details-only entry point for grouped providers before a reading exists or when the
+    /// selected model's group is unmapped. Draws no gauge and dims only while refreshing.
+    package init(detailsOnlyTooltip: String, isUpdating: Bool = false) {
+        let tooltip = isUpdating ? "\(detailsOnlyTooltip) · updating…" : detailsOnlyTooltip
+        self.init(
+            label: "Usage",
+            ringFraction: nil,
+            sessionFraction: nil,
+            sessionIsHot: false,
+            isReached: false,
+            isDimmed: isUpdating,
+            tooltip: tooltip
+        )
     }
 
     package init?(
@@ -72,7 +88,8 @@ package struct AgentUsageLimitsPillPresentation: Equatable {
         freshness: ProviderQuotaIndicatorState.Freshness = .fresh,
         observedAt: Date? = nil,
         isUpdating: Bool = false,
-        refreshFailed: Bool = false
+        refreshFailed: Bool = false,
+        tooltipNote: String? = nil
     ) {
         if freshness == .unavailable {
             self.init(unavailableFor: providerName, isUpdating: isUpdating)
@@ -102,6 +119,7 @@ package struct AgentUsageLimitsPillPresentation: Equatable {
             break
         }
         if isUpdating { parts.append("updating…") }
+        if let tooltipNote, !tooltipNote.isEmpty { parts.append(tooltipNote) }
         self.init(
             label: isReached ? "Limit" : usedPercent.map { "\($0)%" } ?? "",
             ringFraction: usedPercent.map { min(max(Double($0), 0), 100) / 100 },

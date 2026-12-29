@@ -67,9 +67,21 @@ package struct ProviderQuotaIndicatorState: Equatable {
 
     /// Fresh account-wide values win. Only when none is fresh does the projection fall back to
     /// the aged/reset-passed values, marked as such, so the pill never vanishes for age alone.
-    package static func project(_ snapshot: ProviderQuotaSnapshot, now: Date) -> Self? {
-        let valued = ProviderUsageSignal.readings(from: snapshot, now: now, maximumObservationAge: nil).filter {
-            $0.scope == .accountWide && $0.headroom != .unknown
+    ///
+    /// When `bucketID` is `nil` (the default), only `.accountWide` signals are eligible.
+    /// Passing an explicit `bucketID` projects that exact bucket's windows for display-only
+    /// grouped providers without changing `.unattributed` safety in routing or balancing.
+    package static func project(
+        _ snapshot: ProviderQuotaSnapshot,
+        now: Date,
+        bucketID: ProviderQuotaBucketID? = nil
+    ) -> Self? {
+        let valued = ProviderUsageSignal.readings(from: snapshot, now: now, maximumObservationAge: nil).filter { signal in
+            guard signal.headroom != .unknown else { return false }
+            if let bucketID {
+                return signal.windowKey.bucketID == bucketID
+            }
+            return signal.scope == .accountWide
         }
         let fresh = valued.filter(\.availability.isFresh)
         let signals = fresh.isEmpty ? valued : fresh
@@ -148,6 +160,10 @@ package struct ProviderQuotaIndicatorState: Equatable {
 package final class ProviderQuotaIndicatorStore {
     package var state: ProviderQuotaIndicatorState? {
         store.indicatorState
+    }
+
+    package var bucketIndicatorStates: [ProviderQuotaBucketID: ProviderQuotaIndicatorState] {
+        store.bucketIndicatorStates
     }
 
     private let store: ProviderQuotaUIStore

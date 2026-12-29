@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptProviderQuota
 
 struct AgentExecutionLocationProps: Equatable {
     let tabID: UUID
@@ -61,6 +62,32 @@ struct AgentKeepAlivePillProps: Equatable {
     let intervalSeconds: Int
 }
 
+struct AgentUsagePillInput: Equatable {
+    let target: ProviderQuotaSettingsTarget
+    let antigravityGroup: AntigravityUsageGroup?
+
+    static func resolve(
+        hasLoadedSession: Bool,
+        hasAvailableAgentProviders: Bool,
+        isGlobalModelRouterControllingFreshTask: Bool,
+        selectedAgent: AgentProviderKind,
+        isSelectedAgentAvailable: Bool,
+        selectedModelRaw: String
+    ) -> Self? {
+        guard hasLoadedSession,
+              hasAvailableAgentProviders,
+              !isGlobalModelRouterControllingFreshTask,
+              isSelectedAgentAvailable,
+              !selectedModelRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let target = ProviderQuotaSettingsTarget(agent: selectedAgent)
+        else { return nil }
+        let group: AntigravityUsageGroup? = target == .antigravity
+            ? AntigravityModelSpecifier(raw: selectedModelRaw).quotaGroup.flatMap(AntigravityUsageGroup.init(rawValue:))
+            : nil
+        return Self(target: target, antigravityGroup: group)
+    }
+}
+
 struct AgentCodexWindowProps: Equatable {
     let sessionIdentity: ObjectIdentifier
     let binding: AgentPersistentSessionBindingIdentity?
@@ -107,6 +134,7 @@ struct AgentStatusPillsSnapshot: Equatable {
     var keepAlive: AgentKeepAlivePillProps?
     var reprompt = AgentRepromptPillProps()
     var usageBalancing = AgentUsageBalancingPillProps()
+    var usagePill: AgentUsagePillInput?
 
     static let empty = AgentStatusPillsSnapshot(
         currentTabID: nil,

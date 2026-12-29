@@ -1582,6 +1582,7 @@ final class CommandCenterLibraryAndFolderTests: XCTestCase {
         model.selectSession(.init(workspaceID: UUID(), sessionID: UUID()))
         XCTAssertTrue(model.isUnavailableSession)
         XCTAssertEqual(model.props, .empty)
+        XCTAssertNil(model.statusPillsUI.snapshot.usagePill)
         model.stop()
     }
 

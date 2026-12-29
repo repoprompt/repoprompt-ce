@@ -46,6 +46,50 @@ final class ProviderQuotaIndicatorTests: XCTestCase {
         XCTAssertNil(ProviderQuotaIndicatorState.project(anonymous, now: date))
     }
 
+    func testExplicitBucketProjectionReadsAntigravityGroupsWithoutChangingAccountWideDefault() throws {
+        let formatter = ISO8601DateFormatter()
+        let weeklyReset = formatter.string(from: date.addingTimeInterval(300_000))
+        let fiveHourReset = formatter.string(from: date.addingTimeInterval(14400))
+        let data = Data("""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.824,"reset_time":"\(weeklyReset)"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.99,"reset_time":"\(fiveHourReset)"},
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1.0},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1.0}
+        ]}]}}}
+        """.utf8)
+        let snapshot = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: date))
+
+        XCTAssertNil(
+            ProviderQuotaIndicatorState.project(snapshot, now: date),
+            "Default account-wide projection must still exclude unattributed buckets"
+        )
+
+        let gemini = try XCTUnwrap(ProviderQuotaIndicatorState.project(
+            snapshot,
+            now: date,
+            bucketID: AntigravityUsageGroup.gemini.bucketID
+        ))
+        XCTAssertEqual(gemini.usedPercent, 18)
+        XCTAssertEqual(gemini.shortWindowPercent, 1)
+        XCTAssertEqual(gemini.freshness, .fresh)
+
+        let thirdParty = try XCTUnwrap(ProviderQuotaIndicatorState.project(
+            snapshot,
+            now: date,
+            bucketID: AntigravityUsageGroup.thirdParty.bucketID
+        ))
+        XCTAssertEqual(thirdParty.usedPercent, 0)
+        XCTAssertEqual(thirdParty.shortWindowPercent, 0)
+        XCTAssertEqual(thirdParty.freshness, .fresh)
+
+        XCTAssertNil(ProviderQuotaIndicatorState.project(
+            snapshot,
+            now: date,
+            bucketID: ProviderQuotaBucketID(rawValue: "agy.group.missing", isSynthesized: true)
+        ))
+    }
+
     @MainActor
     func testMasterOffDoesNotSubscribeEvenWithAcquisitionEnabledAndVisibleSurface() async {
         let source = CountedSource()
