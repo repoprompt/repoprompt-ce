@@ -9,6 +9,70 @@ package enum MarkdownRenderCadence: Equatable {
     case streamingCoalesced
 }
 
+enum MarkdownUTF8TextComparison {
+    /// Exact UTF-8 byte equality with O(1) byte-length rejection, O(1) proven identical
+    /// contiguous UTF-8 storage fast path, and `memcmp` for distinct contiguous buffers.
+    static func bytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let lhsCount = lhs.utf8.count
+        guard lhsCount == rhs.utf8.count else { return false }
+        guard lhsCount > 0 else { return true }
+        if let contiguousEqual = lhs.utf8.withContiguousStorageIfAvailable({ lhsBuffer -> Bool? in
+            rhs.utf8.withContiguousStorageIfAvailable { rhsBuffer -> Bool in
+                guard lhsBuffer.count == rhsBuffer.count else { return false }
+                guard let lhsBase = lhsBuffer.baseAddress, let rhsBase = rhsBuffer.baseAddress else {
+                    return lhsBuffer.isEmpty && rhsBuffer.isEmpty
+                }
+                if lhsBase == rhsBase {
+                    return true
+                }
+                return memcmp(lhsBase, rhsBase, lhsBuffer.count) == 0
+            }
+        }), let equal = contiguousEqual {
+            return equal
+        }
+        return lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    /// Exact UTF-8 byte prefix check with O(1) length rejection, O(1) identical contiguous
+    /// storage fast path, and `memcmp` for distinct contiguous UTF-8 buffers.
+    static func hasUTF8Prefix(_ text: String, prefix: String) -> Bool {
+        let prefixCount = prefix.utf8.count
+        guard prefixCount > 0 else { return true }
+        guard text.utf8.count >= prefixCount else { return false }
+        if let contiguousMatch = text.utf8.withContiguousStorageIfAvailable({ textBuffer -> Bool? in
+            prefix.utf8.withContiguousStorageIfAvailable { prefixBuffer -> Bool in
+                guard textBuffer.count >= prefixBuffer.count else { return false }
+                guard let textBase = textBuffer.baseAddress, let prefixBase = prefixBuffer.baseAddress else {
+                    return prefixBuffer.isEmpty
+                }
+                if textBase == prefixBase {
+                    return true
+                }
+                return memcmp(textBase, prefixBase, prefixBuffer.count) == 0
+            }
+        }), let matches = contiguousMatch {
+            return matches
+        }
+        return text.utf8.starts(with: prefix.utf8)
+    }
+
+    /// Hashes exact UTF-8 bytes without Unicode canonical normalization so `Hashable`
+    /// remains strictly consistent with `bytesEqual(_:_:)`.
+    static func hashUTF8Bytes(of text: String, into hasher: inout Hasher) {
+        let usedContiguous = text.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+            hasher.combine(buffer.count)
+            hasher.combine(bytes: UnsafeRawBufferPointer(buffer))
+            return true
+        } ?? false
+        if !usedContiguous {
+            hasher.combine(text.utf8.count)
+            for byte in text.utf8 {
+                hasher.combine(byte)
+            }
+        }
+    }
+}
+
 struct MarkdownRenderSignature: Equatable, Hashable {
     let text: String
     let fontSize: CGFloat
@@ -40,21 +104,34 @@ struct MarkdownRenderSignature: Equatable, Hashable {
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.hasSameRenderingConfiguration(as: rhs) && lhs.text.utf8.elementsEqual(rhs.text.utf8)
+        lhs.hasSameRenderingConfiguration(as: rhs)
+            && MarkdownUTF8TextComparison.bytesEqual(lhs.text, rhs.text)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(fontSize)
+        hasher.combine(forceTextColor)
+        hasher.combine(useMonospaced)
+        hasher.combine(bareURLLinkificationPolicy)
+        hasher.combine(suppressBareLinksTouchingEndBoundary)
+        hasher.combine(preservesTrailingParagraphBreak)
+        hasher.combine(darkCodeHighlighting)
+        MarkdownUTF8TextComparison.hashUTF8Bytes(of: text, into: &hasher)
     }
 
     func hasSameRenderingConfiguration(as other: Self) -> Bool {
         fontSize == other.fontSize &&
-            forceTextColor == other.forceTextColor &&
             useMonospaced == other.useMonospaced &&
             bareURLLinkificationPolicy == other.bareURLLinkificationPolicy &&
             suppressBareLinksTouchingEndBoundary == other.suppressBareLinksTouchingEndBoundary &&
             preservesTrailingParagraphBreak == other.preservesTrailingParagraphBreak &&
-            darkCodeHighlighting == other.darkCodeHighlighting
+            darkCodeHighlighting == other.darkCodeHighlighting &&
+            forceTextColor == other.forceTextColor
     }
 
     func isAppendOnlyRelative(to other: Self) -> Bool {
-        hasSameRenderingConfiguration(as: other) && text.utf8.starts(with: other.text.utf8)
+        hasSameRenderingConfiguration(as: other)
+            && MarkdownUTF8TextComparison.hasUTF8Prefix(text, prefix: other.text)
     }
 }
 
@@ -248,6 +325,18 @@ package struct MarkdownChunkSlice: Equatable, Hashable, Identifiable {
         self.endUTF8 = endUTF8
         self.text = text
     }
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.startUTF8 == rhs.startUTF8
+            && lhs.endUTF8 == rhs.endUTF8
+            && MarkdownUTF8TextComparison.bytesEqual(lhs.text, rhs.text)
+    }
+
+    package func hash(into hasher: inout Hasher) {
+        hasher.combine(startUTF8)
+        hasher.combine(endUTF8)
+        MarkdownUTF8TextComparison.hashUTF8Bytes(of: text, into: &hasher)
+    }
 }
 
 package enum MarkdownChunkPlanner {
@@ -408,6 +497,8 @@ package final class MarkdownChunkPlanCache {
         let frozenEndOffsets: [Int]
         let frozenSlices: [MarkdownChunkSlice]
         let lastFrozenSampleUTF8: [UInt8] // 32 bytes immediately before last frozen offset
+        var lastPlannedText: String
+        var lastTailSlice: MarkdownChunkSlice
         var accessSequence: UInt64
     }
 
@@ -418,9 +509,18 @@ package final class MarkdownChunkPlanCache {
     package func plan(for text: String) -> (frozen: [MarkdownChunkSlice], tail: MarkdownChunkSlice) {
         let utf8 = text.utf8
         let total = utf8.count
-        guard total >= MarkdownChunkPlanner.activationUTF8Bytes,
-              MarkdownChunkPlanner.hasIndependentParagraphs(text)
-        else {
+        guard total >= MarkdownChunkPlanner.activationUTF8Bytes else {
+            return ([], MarkdownChunkSlice(startUTF8: 0, endUTF8: total, text: text))
+        }
+
+        // Fast O(1) exact-repeat hit (shared CoW storage or identical bytes) before scanning.
+        for idx in entries.indices where MarkdownUTF8TextComparison.bytesEqual(text, entries[idx].lastPlannedText) {
+            accessCounter &+= 1
+            entries[idx].accessSequence = accessCounter
+            return (entries[idx].frozenSlices, entries[idx].lastTailSlice)
+        }
+
+        guard MarkdownChunkPlanner.hasIndependentParagraphs(text) else {
             return ([], MarkdownChunkSlice(startUTF8: 0, endUTF8: total, text: text))
         }
 
@@ -439,20 +539,22 @@ package final class MarkdownChunkPlanCache {
                 let sampleStart = utf8.index(utf8.startIndex, offsetBy: lastOffset - sampleLen)
                 let sampleEnd = utf8.index(sampleStart, offsetBy: sampleLen)
                 guard utf8[sampleStart ..< sampleEnd].elementsEqual(candidate.lastFrozenSampleUTF8),
-                      matchesFrozenPrefix(candidate.frozenSlices, in: utf8)
+                      matchesFrozenPrefix(candidate.frozenSlices, in: text)
                 else { continue }
             }
 
             let additional = MarkdownChunkPlanner.independentFrozenEndOffsets(in: text, startingAt: lastOffset)
             accessCounter &+= 1
             if additional.isEmpty {
-                entries[idx].accessSequence = accessCounter
                 let tailStartIdx = utf8.index(utf8.startIndex, offsetBy: lastOffset)
                 let tail = MarkdownChunkSlice(
                     startUTF8: lastOffset,
                     endUTF8: total,
                     text: lastOffset == 0 ? text : String(text[tailStartIdx...])
                 )
+                entries[idx].lastPlannedText = text
+                entries[idx].lastTailSlice = tail
+                entries[idx].accessSequence = accessCounter
                 return (candidate.frozenSlices, tail)
             }
 
@@ -480,7 +582,8 @@ package final class MarkdownChunkPlanCache {
                 text: text,
                 anchorBytes: anchorBytes,
                 offsets: updatedOffsets,
-                slices: updatedSlices
+                slices: updatedSlices,
+                tail: tail
             )
             return (updatedSlices, tail)
         }
@@ -492,7 +595,8 @@ package final class MarkdownChunkPlanCache {
             text: text,
             anchorBytes: anchorBytes,
             offsets: offsets,
-            slices: planned.frozen
+            slices: planned.frozen,
+            tail: planned.tail
         )
         entries.append(entry)
         if entries.count > maxEntries,
@@ -507,7 +611,33 @@ package final class MarkdownChunkPlanCache {
         entries.removeAll()
     }
 
-    private func matchesFrozenPrefix(_ slices: [MarkdownChunkSlice], in utf8: String.UTF8View) -> Bool {
+    private func matchesFrozenPrefix(_ slices: [MarkdownChunkSlice], in text: String) -> Bool {
+        if let contiguousResult = text.utf8.withContiguousStorageIfAvailable({ textBuffer -> Bool in
+            guard let textBase = textBuffer.baseAddress else { return slices.isEmpty }
+            var offset = 0
+            for slice in slices {
+                let sliceLength = slice.endUTF8 - slice.startUTF8
+                guard offset + sliceLength <= textBuffer.count else { return false }
+                let sliceMatches = slice.text.utf8.withContiguousStorageIfAvailable { sliceBuffer -> Bool in
+                    guard sliceBuffer.count == sliceLength else { return false }
+                    guard let sliceBase = sliceBuffer.baseAddress else { return sliceLength == 0 }
+                    return memcmp(textBase.advanced(by: offset), sliceBase, sliceLength) == 0
+                }
+                if let sliceMatches {
+                    guard sliceMatches else { return false }
+                } else {
+                    let utf8 = text.utf8
+                    let start = utf8.index(utf8.startIndex, offsetBy: offset)
+                    let end = utf8.index(start, offsetBy: sliceLength)
+                    guard utf8[start ..< end].elementsEqual(slice.text.utf8) else { return false }
+                }
+                offset += sliceLength
+            }
+            return true
+        }) {
+            return contiguousResult
+        }
+        let utf8 = text.utf8
         var start = utf8.startIndex
         for slice in slices {
             let end = utf8.index(start, offsetBy: slice.endUTF8 - slice.startUTF8)
@@ -521,7 +651,8 @@ package final class MarkdownChunkPlanCache {
         text: String,
         anchorBytes: [UInt8],
         offsets: [Int],
-        slices: [MarkdownChunkSlice]
+        slices: [MarkdownChunkSlice],
+        tail: MarkdownChunkSlice
     ) -> Entry {
         let utf8 = text.utf8
         let lastOffset = offsets.last ?? 0
@@ -539,6 +670,8 @@ package final class MarkdownChunkPlanCache {
             frozenEndOffsets: offsets,
             frozenSlices: slices,
             lastFrozenSampleUTF8: sample,
+            lastPlannedText: text,
+            lastTailSlice: tail,
             accessSequence: accessCounter
         )
     }
@@ -557,6 +690,16 @@ private struct ChunkedMarkdownTextView: View, Equatable {
     let bareURLLinkificationPolicy: BareURLLinkificationPolicy
     let suppressBareLinksTouchingEndBoundary: Bool
     let renderCadence: MarkdownRenderCadence
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.allowInteraction == rhs.allowInteraction
+            && lhs.useMonospaced == rhs.useMonospaced
+            && lhs.bareURLLinkificationPolicy == rhs.bareURLLinkificationPolicy
+            && lhs.suppressBareLinksTouchingEndBoundary == rhs.suppressBareLinksTouchingEndBoundary
+            && lhs.renderCadence == rhs.renderCadence
+            && lhs.forceTextColor == rhs.forceTextColor
+            && MarkdownUTF8TextComparison.bytesEqual(lhs.text, rhs.text)
+    }
 
     var body: some View {
         let planned = MarkdownChunkPlanCache.shared.plan(for: text)
@@ -661,16 +804,16 @@ package struct MarkdownTextView: View, Equatable {
     }
 
     package static func == (lhs: MarkdownTextView, rhs: MarkdownTextView) -> Bool {
-        lhs.text.utf8.elementsEqual(rhs.text.utf8) &&
-            lhs.isMarkdown == rhs.isMarkdown &&
+        lhs.isMarkdown == rhs.isMarkdown &&
             lhs.allowInteraction == rhs.allowInteraction &&
-            lhs.forceTextColor == rhs.forceTextColor &&
             lhs.useMonospaced == rhs.useMonospaced &&
             lhs.bareURLLinkificationPolicy == rhs.bareURLLinkificationPolicy &&
             lhs.suppressBareLinksTouchingEndBoundary == rhs.suppressBareLinksTouchingEndBoundary &&
             lhs.preservesTrailingParagraphBreak == rhs.preservesTrailingParagraphBreak &&
             lhs.renderCadence == rhs.renderCadence &&
-            lhs.allowsStreamingSegmentation == rhs.allowsStreamingSegmentation
+            lhs.allowsStreamingSegmentation == rhs.allowsStreamingSegmentation &&
+            lhs.forceTextColor == rhs.forceTextColor &&
+            MarkdownUTF8TextComparison.bytesEqual(lhs.text, rhs.text)
     }
 
     package var body: some View {

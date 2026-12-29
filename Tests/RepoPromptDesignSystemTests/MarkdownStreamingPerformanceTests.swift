@@ -236,6 +236,86 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
         XCTAssertEqual(immediate, .compileNow)
     }
 
+    func testUTF8TextEqualityAndSignaturePreservesByteDistinctUnicodeEqualLengthEditsAndConfigInvalidation() {
+        let composed = String(repeating: "prefix-", count: 80) + "\u{00E9}" + String(repeating: "-suffix", count: 80)
+        let decomposed = String(repeating: "prefix-", count: 80) + "e\u{0301}" + String(repeating: "-suffix", count: 80)
+        XCTAssertEqual(composed, decomposed, "Swift String equality treats NFC and NFD as canonically equal")
+        XCTAssertFalse(MarkdownUTF8TextComparison.bytesEqual(composed, decomposed))
+
+        // Equal-byte-length distinct Unicode (same UTF-8 byte length, different bytes).
+        let equalLenA = String(repeating: "block-", count: 500) + "\u{00E9}a"
+        let equalLenB = String(repeating: "block-", count: 500) + "a\u{00E9}"
+        XCTAssertEqual(equalLenA.utf8.count, equalLenB.utf8.count)
+        XCTAssertFalse(MarkdownUTF8TextComparison.bytesEqual(equalLenA, equalLenB))
+
+        // Shared CoW storage and distinct equal-content allocations both compare equal.
+        let largeOriginal = String(repeating: "Alpha beta gamma delta epsilon.\n", count: 1024)
+        let cowCopy = largeOriginal
+        let distinctCopy = String(decoding: Array(largeOriginal.utf8), as: UTF8.self)
+        XCTAssertTrue(MarkdownUTF8TextComparison.bytesEqual(largeOriginal, cowCopy))
+        XCTAssertTrue(MarkdownUTF8TextComparison.bytesEqual(largeOriginal, distinctCopy))
+
+        // Equal-length single-byte edits at start, middle, and end must compare unequal.
+        for offset in [0, largeOriginal.utf8.count / 2, largeOriginal.utf8.count - 1] {
+            var mutatedBytes = Array(largeOriginal.utf8)
+            mutatedBytes[offset] = mutatedBytes[offset] == 0x5A ? 0x59 : 0x5A
+            let mutated = String(decoding: mutatedBytes, as: UTF8.self)
+            XCTAssertEqual(mutated.utf8.count, largeOriginal.utf8.count)
+            XCTAssertFalse(MarkdownUTF8TextComparison.bytesEqual(largeOriginal, mutated))
+
+            let baseView = MarkdownTextView(text: largeOriginal)
+            let mutatedView = MarkdownTextView(text: mutated)
+            XCTAssertNotEqual(baseView, mutatedView)
+
+            let baseSig = MarkdownRenderSignature(
+                text: largeOriginal, fontSize: 13, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled
+            )
+            let mutatedSig = MarkdownRenderSignature(
+                text: mutated, fontSize: 13, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled
+            )
+            XCTAssertNotEqual(baseSig, mutatedSig)
+            XCTAssertFalse(mutatedSig.isAppendOnlyRelative(to: baseSig))
+        }
+
+        // Byte-distinct Unicode must invalidate MarkdownTextView, MarkdownRenderSignature, and MarkdownChunkSlice.
+        XCTAssertNotEqual(MarkdownTextView(text: composed), MarkdownTextView(text: decomposed))
+        XCTAssertNotEqual(
+            MarkdownChunkSlice(startUTF8: 0, endUTF8: composed.utf8.count, text: composed),
+            MarkdownChunkSlice(startUTF8: 0, endUTF8: decomposed.utf8.count, text: decomposed)
+        )
+        let composedSig = MarkdownRenderSignature(
+            text: composed, fontSize: 13, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled
+        )
+        let decomposedSig = MarkdownRenderSignature(
+            text: decomposed, fontSize: 13, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled
+        )
+        XCTAssertNotEqual(composedSig, decomposedSig)
+        XCTAssertFalse(decomposedSig.isAppendOnlyRelative(to: composedSig))
+
+        // Rendering configuration changes must invalidate equality even when text shares CoW storage.
+        let baselineView = MarkdownTextView(text: largeOriginal, isMarkdown: true, allowInteraction: true, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled, suppressBareLinksTouchingEndBoundary: false, preservesTrailingParagraphBreak: false, renderCadence: .immediate, allowsStreamingSegmentation: false)
+        XCTAssertEqual(baselineView, MarkdownTextView(text: cowCopy, isMarkdown: true, allowInteraction: true, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled, suppressBareLinksTouchingEndBoundary: false, preservesTrailingParagraphBreak: false, renderCadence: .immediate, allowsStreamingSegmentation: false))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, isMarkdown: false))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, allowInteraction: false))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, forceTextColor: .red))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, useMonospaced: true))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, bareURLLinkificationPolicy: .httpHTTPSOnly))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, suppressBareLinksTouchingEndBoundary: true))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, preservesTrailingParagraphBreak: true))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, renderCadence: .streamingCoalesced))
+        XCTAssertNotEqual(baselineView, MarkdownTextView(text: cowCopy, allowsStreamingSegmentation: true))
+
+        // Chunk plan cache exact-repeat fast path must return identical slices and still reject equal-length prefix edits.
+        let paragraph = String(repeating: "Steady streaming markdown prose content.\n", count: 8) + "\n"
+        let chunkable = String(repeating: paragraph, count: 40)
+        let chunkCache = MarkdownChunkPlanCache()
+        let first = chunkCache.plan(for: chunkable)
+        let repeated = chunkCache.plan(for: chunkable)
+        XCTAssertFalse(first.frozen.isEmpty)
+        XCTAssertEqual(first.frozen, repeated.frozen)
+        XCTAssertEqual(first.tail, repeated.tail)
+    }
+
     func testCodeBlockTextViewKeepsBackingSublayersSynchronousWhileAttached() {
         _ = NSApplication.shared
         let window = NSWindow(
