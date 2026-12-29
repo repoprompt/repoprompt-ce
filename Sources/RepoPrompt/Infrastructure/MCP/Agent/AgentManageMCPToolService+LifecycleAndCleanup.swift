@@ -1171,8 +1171,10 @@ extension AgentManageMCPToolService {
             let generation = session.hostMarkerSequenceGeneration
             let transcript = await AgentSessionTranscriptRefreshRuntime.transcriptForExport(for: session)
             try Task.checkCancellation()
+            // The window's adoption gates its own sessions. A detached writer belongs to
+            // another host, whose readiness is rechecked by admitCommand below.
             guard !agentModeVM.hasPreparedForWindowClose, !agentModeVM.hasDetachedClosingPresentation,
-                  !agentModeVM.isAwaitingWorkspaceAdoption, agentModeVM.runtimeHost === host,
+                  agentModeVM.runtimeHost === host, !isLocal || !agentModeVM.isAwaitingWorkspaceAdoption,
                   session.hostMarkerSequenceGeneration == generation,
                   try currentWriter()?.identity == writer.identity,
                   case .success = writer.admitCommand()
