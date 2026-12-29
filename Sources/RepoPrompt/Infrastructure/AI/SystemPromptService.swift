@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation

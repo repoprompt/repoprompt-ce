@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptFoundation
 @testable import RepoPromptWorkspaceContext

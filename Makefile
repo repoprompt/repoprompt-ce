@@ -168,6 +168,7 @@ conductor-portable-selftest:
 	python3 Scripts/test_conductor_cache_retry.py
 	python3 Scripts/test_conductor_storage_retention.py
 	python3 Scripts/test_conductor_heavy_admission.py
+	python3 Scripts/test_build_speed_flags.py
 	python3 Scripts/test_security_inventory.py
 
 .PHONY: ci-portable-selftest
@@ -266,7 +267,7 @@ dev-codex-schema-check:
 	./conductor codex-schema-check
 
 dev-test:
-	python3 Scripts/modularization_dev_test.py$(if $(MODULE), --module '$(MODULE)')$(if $(FILTER), --filter '$(FILTER)')$(if $(TEST_PRODUCT), --test-product '$(TEST_PRODUCT)')
+	python3 Scripts/modularization_dev_test.py$(if $(MODULE), --module '$(MODULE)')$(if $(FILTER), --filter '$(FILTER)')$(if $(TEST_PRODUCT), --test-product '$(TEST_PRODUCT)')$(if $(JOBS), --jobs '$(JOBS)')
 
 dev-provider-test:
 	./conductor provider-test$(if $(TEST_PRODUCT), --test-product $(TEST_PRODUCT))$(if $(FILTER), --filter $(FILTER))

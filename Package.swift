@@ -342,8 +342,7 @@ let package = Package(
         .target(
             name: "RepoPromptFoundation",
             dependencies: [
-                "RepoPromptWorkspaceCore",
-                "RepoPromptCodeMapCore"
+                "RepoPromptWorkspaceCore"
             ],
             path: "Sources/RepoPromptFoundation",
             swiftSettings: swift6LanguageMode + [
@@ -631,7 +630,7 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptMCPCore",
-            dependencies: ["RepoPromptShared", "RepoPromptDomainRuntime", "RepoPromptCodeMapCore", "RepoPromptProcess", "RepoPromptVCS", "RepoPromptC", .product(name: "Logging", package: "swift-log"), .product(name: "MCP", package: "swift-sdk"), .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"), .product(name: "SystemPackage", package: "swift-system")],
+            dependencies: ["RepoPromptShared", "RepoPromptDomainRuntime", "RepoPromptProcess", "RepoPromptVCS", "RepoPromptC", .product(name: "Logging", package: "swift-log"), .product(name: "MCP", package: "swift-sdk"), .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"), .product(name: "SystemPackage", package: "swift-system")],
             path: "Sources/RepoPromptMCPCore",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
