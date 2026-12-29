@@ -303,14 +303,8 @@ extension AgentSessionComposerSubmitRuntime {
             guard let proof = session.pendingHandoff.providerSwitchDispatch, proof.acceptedInputID == turn.userItemID,
                   proof.dispatchID == nil, proof.runID == nil, proof.stopFence.permitsStart(of: session),
                   session.pendingHandoffRevision == handoffRevision, receipt.command.isCurrent,
-                  receipt.item.kind == .user, session.items.last == receipt.item,
-                  let tail = session.transcript.turns.last, tail.retentionTier == .full,
-                  tail.conclusionActivityID == nil,
-                  tail.request == AgentTranscriptRequestAnchor(from: receipt.item) else { return false }
-            // Import creates one empty span with the request, before any provider activity.
-            guard let span = tail.responseSpans.first else { return true }
-            return tail.responseSpans.count == 1 && span.activities.isEmpty && span.providerTurnID == nil
-                && span.collapsedSummary == nil
+                  session.items.last == receipt.item, session.hasUnansweredTail(matching: receipt.item) else { return false }
+            return true
         }
         guard !savedHandover || ownsUnsentTail() else { return false }
         // Preserve owed user data before row removal can synchronously notify a presenter.

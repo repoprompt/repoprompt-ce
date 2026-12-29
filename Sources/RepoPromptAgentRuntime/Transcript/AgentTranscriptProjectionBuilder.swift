@@ -47,6 +47,14 @@ package struct AgentTranscriptReplySplitPlan: Equatable {
 
     package let segments: [Segment]
 
+    /// Shared by compacted block assembly and the count-only path for hidden writers.
+    init?(compactLeafCount: Int, replyIndices: [Int], buckets: [Int], conclusionCuts: [Int]) {
+        var breaks = buckets.indices.dropFirst().filter { buckets[$0 - 1] != buckets[$0] }
+        breaks.append(contentsOf: conclusionCuts.filter { $0 > 0 && $0 < compactLeafCount })
+        guard !replyIndices.isEmpty || !breaks.isEmpty else { return nil }
+        self.init(leafCount: compactLeafCount, replyIndices: replyIndices, breakIndices: Array(Set(breaks)).sorted())
+    }
+
     package init(replyFlags: [Bool]) {
         self.init(leafCount: replyFlags.count, replyIndices: replyFlags.indices.filter { replyFlags[$0] })
     }
@@ -683,7 +691,7 @@ package enum AgentTranscriptProjectionBuilder {
         return compactTierCount(for: turn, countingRows: false)
     }
 
-    package static func projectionCounts(for transcript: AgentTranscript) -> AgentTranscriptProjectionCounts {
+    package static func projectionCounts(for transcript: AgentTranscript, replyPresentation: Bool = false) -> AgentTranscriptProjectionCounts {
         let detailedToolTailLimits = detailedToolTailLimits(for: transcript)
         var workingVisibleRowCount = 0
         var archivedVisibleRowCount = 0
@@ -692,12 +700,13 @@ package enum AgentTranscriptProjectionBuilder {
             case .full:
                 fullTurnVisibleRowCount(
                     for: turn,
-                    detailedToolTailLimit: detailedToolTailLimits[turn.id] ?? 0
+                    detailedToolTailLimit: detailedToolTailLimits[turn.id] ?? 0,
+                    replyPresentation: replyPresentation
                 )
             case .condensed, .summary:
-                compactTierCount(for: turn, countingRows: true)
+                compactTierCount(for: turn, countingRows: true, replyPresentation: replyPresentation)
             case .archived:
-                compactedVisibleRowCount(for: turn)
+                compactedVisibleRowCount(for: turn, replyPresentation: replyPresentation)
             }
             if turn.retentionTier == .archived {
                 archivedVisibleRowCount += visibleRowCount
