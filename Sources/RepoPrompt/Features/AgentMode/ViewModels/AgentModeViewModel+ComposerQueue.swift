@@ -138,6 +138,11 @@ extension AgentModeViewModel {
         )
         let workflowGeneration = session.userWorkflowSelectionMutationGeneration
 
+        if let operation = repromptOperations[tabID], operation.expectedDraft.utf8.elementsEqual(rawDraft.utf8),
+           session.draftText.utf8.elementsEqual(rawDraft.utf8)
+        {
+            operation.cancel(restoreOriginal: false, recover: false)
+        }
         if draftRuntime.enqueueComposerTurn(
             tabID: tabID, session: session, providerText: composedBaseText,
             rawDraft: rawDraft, trimmedText: trimmedText,

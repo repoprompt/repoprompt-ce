@@ -108,6 +108,14 @@ extension AgentModeViewModel {
         let mode = workspaceID.map { modelRouterSettingsStore.workspaceAgentModelsSettings(for: $0).inheritanceMode }
         let capturedPending = Self.pendingUserTurnState(from: session)
         let workflowGeneration = session.userWorkflowSelectionMutationGeneration
+        let selectedAgent = session.selectedAgent
+        let selectedModel = session.selectedModelRaw
+        let selectedEffort = session.selectedReasoningEffortRaw
+        let modelParameters = session.acpModelParameterSelections
+        let autoEdit = session.autoEditEnabled
+        let includesInterview = interviewFirst
+        let routerRevision = modelRouterSettingsStore.modelRouterConfiguration().revision
+        let autoEffort = modelRouterSettingsStore.autoEffortConfiguration()
         let history = repromptIncludesRecentChat ? AgentRepromptHistory.make(
             items: session.items, compactedAt: session.contextCompactedAt, hasActiveTurn: session.runState.isActive,
             completedUserItemIDs: AgentRepromptHistory.closedRequestIDs(in: session.transcript)
@@ -139,6 +147,20 @@ extension AgentModeViewModel {
             chooseEffort: { [weak self] model in
                 await self?.chooseRepromptEffort(model: model, text: rewriteSource, requestID: id) ?? model
             },
+            executionContextIsCurrent: { [weak self, weak session] in
+                guard let self, let session else { return false }
+                return session.selectedWorkflow == capturedPending.workflow
+                    && session.userWorkflowSelectionMutationGeneration == workflowGeneration
+                    && session.pendingInitialStartLocation == capturedPending.initialStartLocation
+                    && session.selectedAgent == selectedAgent
+                    && session.selectedModelRaw == selectedModel
+                    && session.selectedReasoningEffortRaw == selectedEffort
+                    && session.acpModelParameterSelections == modelParameters
+                    && session.autoEditEnabled == autoEdit
+                    && interviewFirst == includesInterview
+                    && modelRouterSettingsStore.modelRouterConfiguration().revision == routerRevision
+                    && modelRouterSettingsStore.autoEffortConfiguration() == autoEffort
+            },
             // Which session is visible is deliberately not part of this: a rewrite outlives a switch.
             isCurrent: { [weak self, weak session] in
                 guard let self, let session, let operation = repromptOperations[target.tabID], operation.id == id else { return false }
@@ -159,14 +181,14 @@ extension AgentModeViewModel {
                     && (session.activeRunAttemptID == nil || session.activeRunAttemptID == target.expectedRunAttemptID)
                     && composerSourceAgentSessionID(tabID: target.tabID, session: session) == target.expectedSourceAgentSessionID
                     && (operation.isPublishing || (session.draftText == operation.expectedDraft && session.draftMutationGeneration == operation.expectedDraftGeneration))
-                    && Self.pendingUserTurnState(from: session) == capturedPending
-                    && session.userWorkflowSelectionMutationGeneration == workflowGeneration
+                    && session.pendingFileAttachments == capturedPending.attachments
+                    && session.pendingTaggedFileAttachments == capturedPending.taggedFileAttachments
                     && session.operationAdmissionFailureMessage == nil
                     && liveMode == mode && live.agentRepromptModelRaw == profile.agentRepromptModelRaw
                     && live.agentRepromptGuidance == profile.agentRepromptGuidance
                     && live.agentRepromptMode == profile.agentRepromptMode
                     && live.agentRepromptIncludesRecentChat == profile.agentRepromptIncludesRecentChat
-                    && resolvedRepromptModel(session: session) == model
+                    && (model.map { configuredRepromptModels().contains($0) } ?? (resolvedRepromptModel(session: session) == nil))
             }
         )
         repromptOperations[target.tabID] = operation
@@ -175,7 +197,7 @@ extension AgentModeViewModel {
             sendBackgroundRepromptIfReady(operation)
         }
         operation.onComplete = { [weak self, weak operation, weak session] brief in
-            guard let self, let operation, let session else { return }
+            guard let self, let operation, let session, operation.validate(), !operation.requiresExecutionReview else { return }
             startRepromptSpeculation(session: session, operationID: operation.id, text: brief, originalText: operation.rawDraft)
         }
         operation.onStateChange = { [weak self] in if let self { ui.statusPills.update(makeStatusPillsSnapshot()) } }

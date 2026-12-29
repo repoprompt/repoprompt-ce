@@ -1504,6 +1504,61 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         }
     }
 
+    func testQueueingCompletedRewriteRetiresItsPreparation() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        let vm = fixture.viewModel
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.installRunID(UUID())
+        session.runState = .running
+        fixture.enableReprompt()
+        vm.selectWorkflow(AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "Inspect this"))
+        XCTAssertTrue(try fixture.begin(text: "First draft"))
+        try await ready(fixture)
+
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID), .queued)
+        XCTAssertNil(vm.repromptOperation)
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertTrue(try fixture.begin(text: "Second draft"))
+        XCTAssertEqual(vm.repromptOperation?.rawDraft, "Second draft")
+    }
+
+    func testChangingWorkflowDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        fixture.enableReprompt()
+        fixture.viewModel.setRepromptMode(.sendAutomatically)
+        let vm = fixture.viewModel
+        let gate = AgentRepromptStartGate()
+        defer { Task { await gate.release() } }
+        vm.repromptService = .init(transport: { _, _, publish in
+            try await publish("Partial")
+            _ = await gate.wait()
+            try await publish(" rewrite")
+        })
+
+        XCTAssertTrue(try fixture.begin(text: "Original"))
+        try await AsyncTestWait.waitUntil("partial rewrite", timeout: 5) { fixture.session.draftText == "Partial" }
+        let operation = try XCTUnwrap(vm.repromptOperation)
+        let workflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "Inspect this")
+        vm.selectWorkflow(workflow)
+        XCTAssertTrue(vm.repromptOperation === operation)
+        XCTAssertTrue(operation.requiresExecutionReview)
+
+        await gate.release()
+        try await AsyncTestWait.waitUntil("completed rewrite", timeout: 5) { operation.phase == .completed }
+        XCTAssertEqual(fixture.session.draftText, "Partial rewrite")
+        XCTAssertNil(vm.repromptUIStore.autoSendRequests[fixture.session.tabID])
+        XCTAssertFalse(try fixture.begin(text: fixture.session.draftText))
+        let claim = try fixture.claim(text: fixture.session.draftText, local: true)
+        defer { vm.releaseComposerSubmitClaim(claim) }
+        XCTAssertEqual(vm.repromptDispatchTexts[claim.attempt.id], "Partial rewrite")
+        XCTAssertEqual(fixture.session.selectedWorkflow, workflow)
+    }
+
     func testSwitchingSessionsDoesNotInterruptARewrite() async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
