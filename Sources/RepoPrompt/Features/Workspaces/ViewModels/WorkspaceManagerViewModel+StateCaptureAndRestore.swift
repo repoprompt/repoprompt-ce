@@ -226,7 +226,8 @@ extension WorkspaceManagerViewModel {
 
     /// Dirty canonical state is this window's to save only when it is exactly the revision and
     /// bytes this window last committed. There is no weaker fallback: foreign or unprovable dirty
-    /// state (another window, an MCP tool, an earlier app session) stays fail-closed.
+    /// state (another window, an earlier app session) stays fail-closed. State written only by
+    /// agent tools is proven by the authority instead; see `saveAgentToolWorkingState`.
     func ownedCanonicalWorkingProvenance(
         _ snapshot: DomainWorkspaceSnapshot,
         workspaceID: UUID
@@ -285,6 +286,38 @@ extension WorkspaceManagerViewModel {
         return .converged
     }
 
+    enum AgentToolWorkingSaveResult {
+        case saved
+        case failed(WorkspacePersistenceFailureCategory)
+        /// Clean, or dirty with a change that agent tools did not make.
+        case notApplicable
+    }
+
+    /// Agent hosts commit tool effects, such as a read added to a tab's selection, that no window
+    /// owns or saves. Nothing else will ever save them, so finish that save here. The authority
+    /// proves the origin of every unsaved change and the save is pinned to that revision.
+    func saveAgentToolWorkingState(
+        workspaceID: UUID,
+        source: WorkspaceSaveSource
+    ) async -> AgentToolWorkingSaveResult {
+        guard let domainWorkspaceAuthorityClient,
+              !agentAdmissionRecoveryOwnsWorkspace(workspaceID),
+              let outcome = await domainWorkspaceAuthorityClient.saveAgentToolWorkingRevision(workspaceID: workspaceID)
+        else { return .notApplicable }
+        guard Self.isSuccessfulDomainOutcome(outcome) else {
+            let category = WorkspacePersistenceFailureCategory.classify(domainErrorCode: outcome.errorCode)
+            recordOwnedWorkingConvergence("agentToolFailed", workspaceID: workspaceID, source: source, category: category)
+            return .failed(category)
+        }
+        // This window may not have adopted the tool's document yet. Its CAS baseline must keep
+        // coming from the authority's publication, or its next save could overwrite these bytes.
+        if let fileURL = outcome.workspace?.document.fileURL ?? workspace(withID: workspaceID).map({ workspaceFileURL(for: $0) }) {
+            WorkspaceFileDecodeCache.shared.invalidate(url: fileURL)
+        }
+        recordOwnedWorkingConvergence("agentToolSaved", workspaceID: workspaceID, source: source)
+        return .saved
+    }
+
     enum UnsavedWorkingPublicationResolution {
         case converged
         case convergenceFailed(WorkspacePersistenceFailureCategory)
@@ -330,6 +363,19 @@ extension WorkspaceManagerViewModel {
         case let .failed(category):
             return .convergenceFailed(category)
         }
+    }
+
+    /// The window itself has nothing to save. A failed tool save is logged and retried by the next
+    /// poll; it is not a failure of this window's own save.
+    private func agentToolWorkingSaveOutcome(
+        workspaceID: UUID,
+        stateVersion: Int,
+        source: WorkspaceSaveSource
+    ) async -> WorkspacePersistenceOutcome {
+        guard case .saved = await saveAgentToolWorkingState(workspaceID: workspaceID, source: source) else {
+            return .notRequired(workspaceID: workspaceID)
+        }
+        return .persisted(workspaceID: workspaceID, stateVersion: stateVersion)
     }
 
     func recordOwnedWorkingConvergence(
@@ -604,7 +650,7 @@ extension WorkspaceManagerViewModel {
             // without bumping it. If that save was interrupted, canonical stays dirty with no live
             // save (#1089): finish it only when the dirty bytes are provably this window's own.
             guard needsOwnWorkingPublicationResolution(workspaceID: wsID) else {
-                return .notRequired(workspaceID: wsID)
+                return await agentToolWorkingSaveOutcome(workspaceID: wsID, stateVersion: cur, source: source)
             }
             switch await resolveUnsavedWorkingPublication(workspaceID: wsID, source: source) {
             case .converged:
@@ -618,7 +664,7 @@ extension WorkspaceManagerViewModel {
                 return .rejected(reason: "owned_working_convergence_failed", category: category)
             case .notOwned:
                 // Foreign dirty state stays fail-closed; this window has nothing newer to save.
-                return .notRequired(workspaceID: wsID)
+                return await agentToolWorkingSaveOutcome(workspaceID: wsID, stateVersion: cur, source: source)
             case .canonicalClean, .unavailable:
                 // A capture that never reached canonical state is saved by the ordinary path below,
                 // which re-captures it and reports any owning persistence failure.

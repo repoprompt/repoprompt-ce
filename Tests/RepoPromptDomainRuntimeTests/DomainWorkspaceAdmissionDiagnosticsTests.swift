@@ -92,7 +92,72 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: candidate.fileURL), changedOnDisk.documentBytes)
     }
 
+    func testAgentToolRevisionCoversOnlyAnUnbrokenRunOfToolCommits() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let store = DomainWorkspaceStore(authority: authority)
+        let id = fixture.workspaceID
+        _ = try await authority.execute(fixture.command(.createWorkspace(fixture.document("saved"))))
+        var claimed = await store.agentToolWorkingRevision(id)
+        XCTAssertNil(claimed, "A clean workspace has nothing to save.")
+
+        _ = try await fixture.commitTool(store, name: "read-1")
+        let second = try await fixture.commitTool(store, name: "read-2")
+        claimed = await store.agentToolWorkingRevision(id)
+        XCTAssertEqual(claimed, second.workingRevision)
+
+        // A window edit on top ends the claim, and a later tool commit cannot restore it.
+        _ = try await authority.execute(fixture.command(.replaceWorkingDocument(fixture.document("window-edit"))))
+        claimed = await store.agentToolWorkingRevision(id)
+        XCTAssertNil(claimed)
+        _ = try await fixture.commitTool(store, name: "read-3")
+        claimed = await store.agentToolWorkingRevision(id)
+        XCTAssertNil(claimed, "This commit carries the window's unsaved edit.")
+
+        // Saving that edit gives later tool commits a clean baseline again.
+        let saved = await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: id)))
+        XCTAssertNil(saved.after?.dirtyRevision)
+        let next = try await fixture.commitTool(store, name: "read-4")
+        claimed = await store.agentToolWorkingRevision(id)
+        XCTAssertEqual(claimed, next.workingRevision)
+
+        let restarted = DomainWorkspaceStore(authority: fixture.authority())
+        _ = await restarted.snapshot()
+        let reconstructed = await restarted.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(reconstructed?.revisions, next)
+        claimed = await restarted.agentToolWorkingRevision(id)
+        XCTAssertNil(claimed, "A relaunch cannot prove who wrote the journal.")
+    }
+
     #if DEBUG
+        /// The window's save lands while a tool commit is suspended, so only the tool's change is
+        /// left unsaved even though the workspace was dirty when that commit began.
+        func testAgentToolCommitOverlappingAWindowSaveIsClaimed() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            let store = DomainWorkspaceStore(authority: authority)
+            let dirty = try await fixture.makeDirty(authority)
+            let entered = expectation(description: "tool commit captured its record")
+            let gate = Gate()
+            await authority.testSetBeforeWorkingPersistence { _ in
+                entered.fulfill()
+                await gate.wait()
+            }
+            let tool = Task { try await fixture.commitTool(store, name: "read") }
+            await fulfillment(of: [entered], timeout: 5)
+            let saved = await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID)))
+            XCTAssertNil(saved.after?.dirtyRevision)
+            await gate.release()
+
+            let committed = try await tool.value
+
+            XCTAssertEqual(committed.savedRevision, dirty.workingRevision)
+            let claimed = await store.agentToolWorkingRevision(fixture.workspaceID)
+            XCTAssertEqual(claimed, committed.workingRevision)
+        }
+
         func testOverlappingWorkingCommitAndCASRefreshPreserveCancelledSaveEvidence() async throws {
             let fixture = try Fixture()
             defer { fixture.remove() }
@@ -1002,6 +1067,16 @@ private struct Fixture {
         let edited = try await authority.execute(command(.replaceWorkingDocument(document("working-secret", contextName: contextName))))
         XCTAssertEqual(edited.disposition, .applied)
         return try XCTUnwrap(edited.after)
+    }
+
+    func commitTool(_ store: DomainWorkspaceStore, name: String) async throws -> DomainRevisionState {
+        let current = await store.canonicalWorkspaceSnapshot(workspaceID)
+        let outcome = try await store.replaceWorkingAgentCarrier(
+            document: document(name), workspaceRevision: XCTUnwrap(current).revisions.workingRevision,
+            origin: .appMCP(connectionID: nil), operationID: UUID(), validatesOrigin: { true }
+        )
+        XCTAssertEqual(outcome.disposition, .applied, outcome.diagnostic ?? "")
+        return try XCTUnwrap(outcome.after)
     }
 
     func remove() {

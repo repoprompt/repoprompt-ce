@@ -273,6 +273,14 @@ package struct DomainWorkspaceStore: Sendable {
         return await authority.executeContextMutation(envelope, requiresMatchingSavedDocument: true, validatesOrigin: validatesOrigin)
     }
 
+    /// The dirty working revision, only while every unsaved change since the last save came from
+    /// agent tools. Such state has no window that owns it and holds nobody's pending edit, so a
+    /// caller may save exactly this revision. Nil means clean, mixed with another writer's change,
+    /// or reconstructed after a relaunch.
+    package func agentToolWorkingRevision(_ workspaceID: UUID) async -> UInt64? {
+        await authority.agentToolWorkingRevision(workspaceID)
+    }
+
     @discardableResult
     package func reloadExternalChanges() async -> DomainExternalReloadActivity {
         await authority.reloadExternalChanges()
@@ -500,6 +508,9 @@ actor DomainWorkspaceContextAuthority {
         var fileMetadata: DomainFileMetadata
         var diagnosticDirtyOrigin: DomainWorkspaceTransitionDiagnostic.DirtyOrigin?
         var diagnosticLastSave: DomainWorkspaceTransitionDiagnostic.LastSave?
+        /// Newest working commit in an unbroken run of agent-tool commits since the saved baseline.
+        /// Any other writer advances the revision past it, which ends the claim without a reset.
+        var agentToolCommit: (revision: UInt64, digest: String)?
 
         mutating func mergeReceipts(from journal: DomainWorkingJournal) {
             let ids = Set(journal.operations.map(\.operationID))
@@ -857,6 +868,16 @@ actor DomainWorkspaceContextAuthority {
             operation: .agentAdmission
         )
         return .init(snapshot: snapshot, diagnostic: diagnostic)
+    }
+
+    func agentToolWorkingRevision(_ workspaceID: UUID) -> UInt64? {
+        guard let record = records[workspaceID], record.health.acceptsMutations,
+              record.revisions.dirtyRevision != nil,
+              let commit = record.agentToolCommit,
+              commit.revision == record.revisions.workingRevision,
+              commit.digest == record.document.contentDigest
+        else { return nil }
+        return commit.revision
     }
 
     func transitionDiagnostics(_ workspaceID: UUID) -> [DomainWorkspaceTransitionDiagnostic] {
@@ -3116,6 +3137,15 @@ actor DomainWorkspaceContextAuthority {
                 return persistenceFailureOutcome(envelope, record: record, error: error)
             } catch {
                 return persistenceFailureOutcome(envelope, record: record, error: error)
+            }
+            // The journal's saved baseline also covers a save that finished while this commit waited.
+            let extendsAgentToolRun = persisted.journal.revisions.savedRevision == before.workingRevision
+                || (record.agentToolCommit?.revision == before.workingRevision
+                    && record.agentToolCommit?.digest == record.document.contentDigest)
+            if case .appMCP = envelope.origin, extendsAgentToolRun {
+                record.agentToolCommit = (persisted.journal.revisions.workingRevision, document.contentDigest)
+            } else {
+                record.agentToolCommit = nil
             }
             record.document = document
             record.savedDigest = persisted.journal.savedDigest

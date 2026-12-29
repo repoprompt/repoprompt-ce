@@ -28,11 +28,14 @@ enum WorkspaceAgentAdmissionReadiness {
         case notOwnedByWindow
         /// This window's own interrupted save could not be finished.
         case ownedConvergenceFailed(WorkspacePersistenceFailureCategory)
+        /// Only agent tools wrote the dirty state, and saving it for them failed.
+        case agentToolSaveFailed(WorkspacePersistenceFailureCategory)
 
         var userInfoValue: String {
             switch self {
             case .notOwnedByWindow: "not_owned_by_window"
             case .ownedConvergenceFailed: "owned_convergence_failed"
+            case .agentToolSaveFailed: "agent_tool_save_failed"
             }
         }
     }
@@ -78,9 +81,11 @@ enum WorkspaceAgentAdmissionReadiness {
             && snapshot?.revisions.dirtyRevision != nil
         let description = switch ownership {
         case .notOwnedByWindow where isDirtyAndWritable:
-            "Canonical workspace has unsaved changes that are not owned by this window (they were written by another window, an agent tool, or an earlier app session) and no save is in flight; Agent admission remains blocked so they are never overwritten. Save or discard them where they were made, then retry."
+            "Canonical workspace has unsaved changes that are not owned by this window (they include changes from another window or an earlier app session) and no save is in flight; Agent admission remains blocked so they are never overwritten. Save or discard them where they were made, then retry."
         case let .ownedConvergenceFailed(category) where isDirtyAndWritable:
             "Canonical workspace has unsaved changes from this window whose interrupted save could not be completed (category=\(category.rawValue)); Agent admission remains blocked. Retry once the workspace persistence failure is resolved."
+        case let .agentToolSaveFailed(category) where isDirtyAndWritable:
+            "Canonical workspace has unsaved changes written by agent tools that could not be saved (category=\(category.rawValue)); Agent admission remains blocked. Retry once the workspace persistence failure is resolved."
         default:
             diagnostic?.rejectionDescription
                 ?? (
@@ -92,8 +97,11 @@ enum WorkspaceAgentAdmissionReadiness {
         }
         if isDirtyAndWritable, let ownership {
             userInfo[agentAdmissionCanonicalOwnershipKey] = ownership.userInfoValue
-            if case let .ownedConvergenceFailed(category) = ownership {
+            switch ownership {
+            case let .ownedConvergenceFailed(category), let .agentToolSaveFailed(category):
                 userInfo[agentAdmissionConvergenceFailureCategoryKey] = category.rawValue
+            case .notOwnedByWindow:
+                break
             }
         }
         let evidence = diagnostic.map { " Canonical diagnostic: \($0.encodedEvidence)" } ?? ""

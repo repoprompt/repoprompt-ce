@@ -780,8 +780,8 @@ extension WorkspaceManagerViewModel {
 
     static let agentAdmissionCanonicalOwnershipKey = WorkspaceAgentAdmissionReadiness.agentAdmissionCanonicalOwnershipKey
     static let agentAdmissionConvergenceFailureCategoryKey = WorkspaceAgentAdmissionReadiness.agentAdmissionConvergenceFailureCategoryKey
-    /// One bounded attempt, no loop: prove ownership of the dirty canonical revision, finish that
-    /// save with a revision-pinned fail-closed command, then return a fresh admission read.
+    /// Prove ownership of the dirty canonical revision, finish that save with one revision-pinned
+    /// fail-closed command, then return a fresh admission read.
     private func resolveDirtyCanonicalForAgentAdmission(
         workspaceID: UUID,
         client: DomainWorkspaceAuthorityClient
@@ -805,6 +805,9 @@ extension WorkspaceManagerViewModel {
             if ownWorkingCommitProvenanceByWorkspaceID[workspaceID] != nil {
                 forgetSupersededOwnWorkingPublication(workspaceID: workspaceID)
             }
+            if let resolution = await saveAgentToolWorkingStateForAdmission(workspaceID: workspaceID, client: client) {
+                return resolution
+            }
             recordOwnedWorkingConvergence(
                 "notOwned",
                 workspaceID: workspaceID,
@@ -825,12 +828,40 @@ extension WorkspaceManagerViewModel {
         let refreshed = await client.agentAdmissionSnapshot(workspaceID)
         switch result {
         case .converged:
-            // A write that landed after the pinned save is not this attempt's to converge.
-            let stillDirty = refreshed.snapshot?.revisions.dirtyRevision != nil
-            return (stillDirty ? .notOwnedByWindow : nil, refreshed)
+            // A write that landed after the pinned save is not this window's to converge.
+            guard refreshed.snapshot?.revisions.dirtyRevision != nil else { return (nil, refreshed) }
+            return await saveAgentToolWorkingStateForAdmission(workspaceID: workspaceID, client: client)
+                ?? (.notOwnedByWindow, refreshed)
         case let .failed(category):
             return (.ownedConvergenceFailed(category), refreshed)
         }
+    }
+
+    /// Saves state written only by agent tools, then returns a fresh admission read. Attempts are
+    /// bounded but not single, because a running agent can commit another read in between. Nil
+    /// when another writer's change is unsaved too; that state stays fail-closed.
+    private func saveAgentToolWorkingStateForAdmission(
+        workspaceID: UUID,
+        client: DomainWorkspaceAuthorityClient
+    ) async -> (ownership: WorkspaceAgentAdmissionReadiness.DirtyOwnership?, refreshed: DomainWorkspaceAdmissionSnapshot?)? {
+        var refreshed: DomainWorkspaceAdmissionSnapshot?
+        for _ in 0 ..< 4 {
+            var failure: WorkspacePersistenceFailureCategory?
+            switch await saveAgentToolWorkingState(workspaceID: workspaceID, source: .agentAdmissionOwnedWorkingConvergence) {
+            case .notApplicable:
+                guard refreshed != nil else { return nil }
+                return await (.notOwnedByWindow, client.agentAdmissionSnapshot(workspaceID))
+            case .saved:
+                break
+            case let .failed(category):
+                failure = category
+            }
+            let latest = await client.agentAdmissionSnapshot(workspaceID)
+            refreshed = latest
+            guard latest.snapshot?.revisions.dirtyRevision != nil else { return (nil, latest) }
+            if let failure, failure != .authorityRevisionConflict { return (.agentToolSaveFailed(failure), latest) }
+        }
+        return (.agentToolSaveFailed(.authorityRevisionConflict), refreshed)
     }
 
     private func refreshCanonicalWorkspaceForAgentAdmission(

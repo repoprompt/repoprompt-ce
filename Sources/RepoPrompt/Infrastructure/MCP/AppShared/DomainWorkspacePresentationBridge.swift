@@ -607,6 +607,13 @@ struct DomainWorkspaceAuthorityClient {
         ))
     }
 
+    /// Saves the working revision agent tools left dirty, submitting no new bytes. Nil when the
+    /// dirty state is not entirely theirs. A newer commit turns the pinned save into a conflict.
+    func saveAgentToolWorkingRevision(workspaceID: UUID) async -> DomainCommandOutcome? {
+        guard let revision = await store.agentToolWorkingRevision(workspaceID) else { return nil }
+        return await saveCommittedWorkingRevision(workspaceID: workspaceID, expectedWorkspaceRevision: revision)
+    }
+
     /// Saves one exact captured document without replaying or rebasing it after any durable or
     /// external conflict. Used by operations whose preflight authority must remain their authority.
     func saveFailClosed(
