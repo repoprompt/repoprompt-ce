@@ -341,6 +341,23 @@ final class AgentWorkspaceSessionIndexStore {
         censusIndexChangesSubject.eraseToAnyPublisher()
     }
 
+    private(set) var sessionIndexRevision: UInt64 = 0
+    private(set) var sessionListSortDatesRevision: UInt64 = 0
+
+    private func bumpSessionIndexRevision() {
+        sessionIndexRevision &+= 1
+        if sessionIndexRevision == 0 {
+            sessionIndexRevision = 1
+        }
+    }
+
+    private func bumpSessionListSortDatesRevision() {
+        sessionListSortDatesRevision &+= 1
+        if sessionListSortDatesRevision == 0 {
+            sessionListSortDatesRevision = 1
+        }
+    }
+
     private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
         didSet {
             if !isApplyingSessionIndexDelta {
@@ -349,6 +366,7 @@ final class AgentWorkspaceSessionIndexStore {
                     sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
                 }
             }
+            bumpSessionIndexRevision()
             censusIndexChangesSubject.send()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
@@ -357,6 +375,7 @@ final class AgentWorkspaceSessionIndexStore {
 
     private(set) var sessionListSortDates: [UUID: Date] = [:] {
         didSet {
+            bumpSessionListSortDatesRevision()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sortDates)
         }
@@ -484,6 +503,19 @@ final class AgentWorkspaceSessionIndexStore {
         return sessionIndex
     }
 
+    /// Monotonic revision for `ownerValidatedSessionIndex`, returning `0` whenever the
+    /// validated dictionary is empty or unowned. Enables O(1) sidebar fingerprinting
+    /// without retaining or deep-comparing thousands of `AgentSessionIndexEntry` values.
+    var ownerValidatedSessionIndexRevision: UInt64 {
+        guard let owner = sessionIndexOwner,
+              isOwnerCurrent(owner),
+              !sessionIndex.isEmpty
+        else {
+            return 0
+        }
+        return sessionIndexRevision
+    }
+
     func ownerValidatedEntries(forTabID tabID: UUID) -> [AgentSessionIndexEntry] {
         guard let owner = sessionIndexOwner, isOwnerCurrent(owner) else { return [] }
         return (sessionIDsByTabID[tabID] ?? []).compactMap { id in
@@ -501,6 +533,18 @@ final class AgentWorkspaceSessionIndexStore {
             return [:]
         }
         return sessionListSortDates
+    }
+
+    /// Monotonic revision for `ownerValidatedSessionListSortDates`, returning `0` whenever
+    /// the validated dictionary is empty or unowned.
+    var ownerValidatedSessionListSortDatesRevision: UInt64 {
+        guard let owner = sessionListSortDatesOwner,
+              isOwnerCurrent(owner),
+              !sessionListSortDates.isEmpty
+        else {
+            return 0
+        }
+        return sessionListSortDatesRevision
     }
 
     var ownerValidatedSessionListCacheReady: Bool {
@@ -562,8 +606,12 @@ final class AgentWorkspaceSessionIndexStore {
         sessionListCacheReadyOwner = owner
         sessionIndexLocalUpserts.removeAll()
         sessionIndexLocalRemovals.removeAll()
-        sessionIndex.removeAll()
-        sessionListSortDates.removeAll()
+        if !sessionIndex.isEmpty {
+            sessionIndex.removeAll()
+        }
+        if !sessionListSortDates.isEmpty {
+            sessionListSortDates.removeAll()
+        }
         sessionListCacheReady = false
         if let workspace, var baseline = delegate?.makeSidebarRestoreBaseline(
             for: workspace,
@@ -810,9 +858,15 @@ final class AgentWorkspaceSessionIndexStore {
         }
         sessionIndexLocalUpserts.removeValue(forKey: sessionID)
         sessionIndexLocalRemovals.insert(sessionID)
-        if sessionIndex.removeValue(forKey: sessionID) != nil {
-            rebuildSessionSortDatesFromIndex()
+        guard let removed = sessionIndex[sessionID] else { return }
+        isApplyingSessionIndexDelta = true
+        sessionIDsByTabID[removed.tabID]?.remove(sessionID)
+        if sessionIDsByTabID[removed.tabID]?.isEmpty == true {
+            sessionIDsByTabID.removeValue(forKey: removed.tabID)
         }
+        sessionIndex.removeValue(forKey: sessionID)
+        isApplyingSessionIndexDelta = false
+        rebuildSessionSortDatesFromIndex()
     }
 
     @discardableResult
@@ -857,12 +911,14 @@ final class AgentWorkspaceSessionIndexStore {
     /// view model's `publishSessionIndexReplacement` after it has already
     /// applied the overlay and validated the refresh token.
     func setSessionIndex(_ entries: [UUID: AgentSessionIndexEntry]) {
+        guard sessionIndex != entries else { return }
         sessionIndex = entries
     }
 
     /// Removes a sort-date entry for a tab. Used by session teardown paths
     /// that previously called `sessionListSortDates.removeValue(forKey:)`.
     func removeSortDate(forTabID tabID: UUID) {
+        guard sessionListSortDates[tabID] != nil else { return }
         sessionListSortDates.removeValue(forKey: tabID)
     }
 

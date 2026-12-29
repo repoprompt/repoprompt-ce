@@ -720,7 +720,7 @@ extension AgentModeViewModel {
     /// independent of class identity.
     func makeSessionSidebarContentFingerprint(for sidebarTabs: [ComposeTabState]? = nil) -> AgentSessionSidebarContentFingerprint {
         let tabs = sidebarTabs ?? sidebarContentFingerprintTabs
-        let tabMetadataSignatures = makeSessionSidebarTabMetadataSignatures(for: tabs)
+        let tabMetadataSignaturesBox = memoizedComposeTabMetadataSignatures(for: tabs).box
         let signatures: [AgentSessionSidebarTabSignature] = sessions
             .keys
             .sorted { $0.uuidString < $1.uuidString }
@@ -747,10 +747,10 @@ extension AgentModeViewModel {
             sessionListCacheReady: ownerValidatedSessionListCacheReady,
             tabsWithActiveAgentRun: tabsWithActiveAgentRun,
             mcpControlledTabIDs: mcpControlledTabIDs,
-            tabMetadataSignatures: tabMetadataSignatures,
+            tabMetadataSignaturesBox: tabMetadataSignaturesBox,
             sessionSignatures: signatures,
-            sessionIndex: ownerValidatedSessionIndex,
-            sessionListSortDates: ownerValidatedSessionListSortDates,
+            sessionIndexRevision: ownerValidatedSessionIndexRevision,
+            sessionListSortDatesRevision: ownerValidatedSessionListSortDatesRevision,
             sidebarRestorePresentation: sidebarRestorePresentationKey
         )
     }
@@ -800,8 +800,8 @@ extension AgentModeViewModel {
 
             let tabChanges = debugTabMetadataChanges(from: previous, categories: &categories)
             let sessionChanges = debugSessionSignatureChanges(from: previous, categories: &categories)
-            let sessionIndexChanged = previous.sessionIndex != sessionIndex
-            let sortDatesChanged = previous.sessionListSortDates != sessionListSortDates
+            let sessionIndexChanged = previous.sessionIndexRevision != sessionIndexRevision
+            let sortDatesChanged = previous.sessionListSortDatesRevision != sessionListSortDatesRevision
             if sessionIndexChanged { categories.insert("sessionIndex") }
             if sortDatesChanged { categories.insert("sessionListSortDates") }
 
