@@ -116,11 +116,12 @@ struct AgentManageMCPToolService {
         let name: String
         let transcript: AgentTranscript
         let sourceTabID: UUID?
+        let sourceWorkspaceID: UUID
+        let sourceProviderID: String?
+        let sourceModelRaw: String?
         let sourceTabName: String
         let sourceAgentName: String
         let sourceModelName: String
-        let sourceProviderID: String?
-        let sourceModelRaw: String?
         let isLive: Bool
     }
 
@@ -184,6 +185,9 @@ struct AgentManageMCPToolService {
 
     func execute(args: [String: Value]) async throws -> Value {
         let op = normalizedString(args["op"])?.lowercased() ?? "list_sessions"
+        if args["expected_workspace_id"] != nil, op != "get_log" {
+            throw MCPError.invalidParams("expected_workspace_id requires agent_manage.get_log.")
+        }
         switch op {
         case "list_agents":
             return try await executeListAgents(args: args)
@@ -744,7 +748,8 @@ struct AgentManageMCPToolService {
         let owner = indexStore.sessionIndexOwner
         let latestOwner = indexStore.latestSessionIndexOwner
         let storage = AgentSessionWorkspaceDescriptor(workspace)
-        func checkOwner() throws {
+        @discardableResult
+        func checkOwner() throws -> WorkspaceModel {
             guard !targetWindow.isClosing, try requireTargetWindow() === targetWindow,
                   let active = targetWindow.workspaceManager.activeWorkspace, AgentSessionWorkspaceDescriptor(active) == storage,
                   indexStore.sessionIndexOwner == owner, indexStore.latestSessionIndexOwner == latestOwner,
@@ -752,6 +757,7 @@ struct AgentManageMCPToolService {
             else {
                 throw MCPError.invalidParams("Session discovery context changed while reading; retry the request.")
             }
+            return active
         }
         try checkOwner()
         let agentFilter = normalizedString(args["agent"])?.lowercased()
@@ -775,7 +781,7 @@ struct AgentManageMCPToolService {
         #endif
         try Task.checkCancellation()
         let currentCaller = await operationCaller(metadata: metadata, targetWindow: targetWindow)
-        try checkOwner()
+        let currentWorkspace = try checkOwner()
         guard currentCaller == caller else {
             throw MCPError.invalidParams("Session discovery caller changed while reading; retry the request.")
         }
@@ -784,67 +790,15 @@ struct AgentManageMCPToolService {
         var entriesByID = AgentManageSessionSummary.inventory(
             persisted: persisted,
             index: library == nil ? agentModeVM.sessionIndex : indexStore.censusIndex(for: storage).entries,
-            isLive: { agentModeVM.sessions[$0] != nil }
+            normalizeSavedState: library != nil,
+            isLive: { agentModeVM.sessions[$0.tabID]?.activeAgentSessionID == $0.id }
         )
 
-        for session in agentModeVM.sessions.values {
-            guard let activeSessionID = session.activeAgentSessionID else { continue }
-            let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name
-            entriesByID[activeSessionID] = AgentManageSessionSummary.object(
-                sessionID: activeSessionID,
-                name: tabName ?? "Agent Session",
-                lastModified: session.lastActivityAt,
-                itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-                agentRaw: session.selectedAgent.rawValue,
-                modelRaw: session.selectedModelRaw,
-                stateRaw: session.runState.rawValue,
-                isLive: true,
-                // A loading carrier has no provenance yet. Do not erase the persisted immutable
-                // spawn parent with its default nil. A completed load remains authoritative, even nil.
-                parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID
-                    : entriesByID[activeSessionID]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
-                isMCPOriginated: session.isMCPOriginated,
-                modelParameterSelections: session.acpModelParameterSelections
-            )
-        }
-
-        // Overlay live sessions owned by detached-retained canonical hosts for this workspace.
-        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts {
-            guard host.scope !== agentModeVM.runtimeSessionStore,
-                  host.route.identity.kind == .independent,
-                  !host.route.isClosing,
-                  !host.scope.isRetiring,
-                  let activation = host.workspaceActivation,
-                  activation.isCurrent,
-                  activation.key.owner.workspaceID == workspace.id,
-                  activation.owns(scope: host.scope, route: host.route),
-                  !host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) })
-            else { continue }
-            for session in host.scope.sessions.values {
-                guard let activeSessionID = session.activeAgentSessionID,
-                      entriesByID[activeSessionID]?["is_live"]?.boolValue != true,
-                      case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                          workspaceID: workspace.id, sessionID: activeSessionID
-                      ),
-                      writer.scope === host.scope,
-                      writer.session === session
-                else { continue }
-                entriesByID[activeSessionID] = AgentManageSessionSummary.object(
-                    sessionID: activeSessionID,
-                    name: AgentMCPCanonicalSessionResolver.displayName(for: writer),
-                    lastModified: session.lastActivityAt,
-                    itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-                    agentRaw: session.selectedAgent.rawValue,
-                    modelRaw: session.selectedModelRaw,
-                    stateRaw: session.runState.rawValue,
-                    isLive: true,
-                    parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID
-                        : entriesByID[activeSessionID]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
-                    isMCPOriginated: session.isMCPOriginated,
-                    modelParameterSelections: session.acpModelParameterSelections
-                )
-            }
-        }
+        AgentManageSessionSummary.overlayLiveSessions(
+            in: &entriesByID, localScope: agentModeVM.runtimeSessionStore, workspaceID: workspace.id,
+            tabName: { targetWindow.workspaceManager.composeTab(with: $0)?.name },
+            detachedName: { AgentMCPCanonicalSessionResolver.displayName(for: $0) }
+        )
 
         // Agent-origin discovery is filtered to the caller's direct children so an unrelated sibling
         // cannot be enumerated before a target operation is attempted. An Agent Mode run whose
@@ -874,7 +828,7 @@ struct AgentManageMCPToolService {
         }
         if let library {
             var tabs: [UUID: AgentSessionLibrary.Tab] = [:]
-            for row in agentModeVM.sidebarSessions(for: workspace.composeTabs) {
+            for row in agentModeVM.sidebarSessions(for: currentWorkspace.composeTabs) {
                 guard let sessionID = row.sessionID else { continue }
                 tabs[sessionID] = .init(
                     id: row.tabID, title: row.title, pinned: row.isPinned, group: row.searchFieldSource.sidebarGroup
@@ -1072,7 +1026,8 @@ struct AgentManageMCPToolService {
             reference: sessionReference,
             workspace: workspace,
             targetWindow: targetWindow,
-            agentModeVM: agentModeVM
+            agentModeVM: agentModeVM,
+            expectedWorkspace: args["expected_workspace_id"]
         )
         let totalTurns = transcriptInfo.transcript.turns.count
         let offset = tail ? max(0, totalTurns - limit) : max(0, args["offset"]?.intValue ?? 0)
@@ -1086,6 +1041,7 @@ struct AgentManageMCPToolService {
 
         var result: [String: Value] = [
             "session_id": .string(transcriptInfo.sessionID.uuidString),
+            "workspace_id": .string(transcriptInfo.sourceWorkspaceID.uuidString),
             "agent": .object([
                 "id": transcriptInfo.sourceProviderID.map(Value.string) ?? .null,
                 "model": transcriptInfo.sourceModelRaw.map(Value.string) ?? .null

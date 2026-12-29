@@ -12,6 +12,30 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 
 extension AgentRunMCPToolService {
+    private func checkSessionWorkspace(
+        _ expected: Value?, sessionID: UUID, window: WindowState, allowSaved: Bool
+    ) throws {
+        guard let expected else { return }
+        let active = window.workspaceManager.activeWorkspaceID
+        let owner: UUID?
+        switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) {
+        case let .unique(writer):
+            owner = writer.identity.workspaceID
+        case .unavailable(.absent):
+            // A saved steer is reconstructed from the active workspace below.
+            // A completed poll needs a remaining, unambiguous local carrier.
+            if allowSaved {
+                owner = active
+            } else {
+                let claims = window.workspaceManager.sessionCarriers(sessionIDs: [sessionID])
+                owner = claims.count == 1 ? claims.first?.workspaceID : nil
+            }
+        case .conflicting, .unavailable:
+            owner = nil
+        }
+        try AgentMCPCanonicalSessionResolver.checkWorkspace(expected, active: active, owner: owner)
+    }
+
     func executeWait(args: [String: Value], forcePoll: Bool = false) async throws -> Value {
         if args["session_ids"] != nil {
             if forcePoll {
@@ -30,6 +54,7 @@ extension AgentRunMCPToolService {
             agentModeVM: agentModeVM,
             metadata: metadata
         )
+        try checkSessionWorkspace(args["expected_workspace_id"], sessionID: sessionID, window: targetWindow, allowSaved: false)
         if forcePoll, let resident = try agentModeVM.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true) {
             let (snapshot, overseer) = try await residentPoll(
                 resident, targetWindow: targetWindow, agentModeVM: agentModeVM, metadata: metadata
@@ -63,6 +88,7 @@ extension AgentRunMCPToolService {
                 args["timeout"],
                 capturedDefaultWaitSeconds: capturedDefaultWaitSeconds
             )
+        try checkSessionWorkspace(args["expected_workspace_id"], sessionID: sessionID, window: targetWindow, allowSaved: false)
         let read = windowReadAccess(agentModeVM, sessionIDs: [sessionID])
         return try await executeResolvedWait(sessionID: sessionID, read: read, metadata: metadata, timeoutSeconds: timeoutSeconds)
     }
@@ -423,6 +449,7 @@ extension AgentRunMCPToolService {
             agentModeVM: agentModeVM,
             metadata: metadata
         )
+        try checkSessionWorkspace(args["expected_workspace_id"], sessionID: sessionID, window: targetWindow, allowSaved: true)
         let text = try resolveMessage(args["message"], name: "message")
         let workflow = try AgentWorkflowReference.resolve(args: args)
         if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
@@ -454,7 +481,8 @@ extension AgentRunMCPToolService {
             return decoratedRunValue(
                 snapshot: snapshot, workflow: workflow, delivery: delivery,
                 warning: args["timeout_seconds"] != nil
-                    ? "Ignoring timeout_seconds because wait=false; the steering instruction was accepted without waiting." : nil
+                    ? "Ignoring timeout_seconds because wait=false; the steering instruction was accepted without waiting." : nil,
+                isDispatchReceipt: true
             )
         }
         let resolution = try await ensureSteerControlContext(
@@ -465,8 +493,11 @@ extension AgentRunMCPToolService {
             expectedWorkspaceID: expectedWorkspaceID
         )
         let delivery: AgentModeViewModel.MCPInstructionDispatch
-        let snapshot: AgentRunMCPSnapshot
+        let runtime = agentModeVM.mcpRuntime
+        let originalControl = resolution.session.mcpControlContext
         do {
+            // Reconstruction may have suspended since the first workspace check.
+            try checkSessionWorkspace(args["expected_workspace_id"], sessionID: sessionID, window: targetWindow, allowSaved: true)
             if let reactivatedTarget = resolution.reactivatedTarget {
                 guard let expectedWorkspaceID else {
                     throw MCPError.invalidParams(
@@ -491,8 +522,6 @@ extension AgentRunMCPToolService {
                 #if DEBUG
                     try await testAfterSteerDispatchBeforeBookkeeping?(resolution.reactivatedTarget)
                 #endif
-                await Task.yield()
-                snapshot = await currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM)
             } else {
                 // Inactive steering starts a new epoch without replacing the session activation.
                 agentModeVM.mcpRuntime.setFollowUpRunPending(sessionID: sessionID, true)
@@ -537,8 +566,6 @@ extension AgentRunMCPToolService {
                     )
                     throw error
                 }
-                await Task.yield()
-                snapshot = await currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM)
             }
         } catch {
             if let identity = resolution.reactivatedControlIdentity {
@@ -552,6 +579,11 @@ extension AgentRunMCPToolService {
             throw error
         }
         await Task.yield()
+        let read = steerReceiptAccess(
+            runtime: runtime, session: resolution.session, original: originalControl, agentModeVM: agentModeVM
+        )
+        let snapshot = await read.snapshot(sessionID)
+        await Task.yield()
 
         return try await completeSteer(
             args,
@@ -559,7 +591,7 @@ extension AgentRunMCPToolService {
             snapshot: snapshot,
             workflow: workflow,
             delivery: delivery,
-            read: windowReadAccess(agentModeVM, sessionIDs: [snapshot.sessionID])
+            read: read
         )
     }
 
@@ -608,7 +640,8 @@ extension AgentRunMCPToolService {
             )
         }
         return decoratedRunValue(
-            snapshot: snapshot, workflow: workflow, delivery: delivery, warning: waitOptions.ignoredTimeoutWarning
+            snapshot: snapshot, workflow: workflow, delivery: delivery, warning: waitOptions.ignoredTimeoutWarning,
+            isDispatchReceipt: true
         )
     }
 

@@ -145,6 +145,8 @@ struct AgentRunHostAdmission {
 
     func executeAgentRun(_ args: [String: Value]) async throws -> Value {
         let operation = try makeHostToolService().resolveOperation(args)
+        // Host admission already limits every target to this activation.
+        try AgentMCPCanonicalSessionResolver.checkWorkspace(args["expected_workspace_id"], active: workspaceID, owner: workspaceID)
         if [.start, .steer, .respond].contains(operation), AgentWorkflowReference.isPresent(in: args) {
             try await AgentWorkflowReference.prepareCatalog()
             try await requireCurrent()

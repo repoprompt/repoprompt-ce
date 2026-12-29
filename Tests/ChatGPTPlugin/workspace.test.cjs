@@ -101,7 +101,7 @@ function serve({html, selected, alternate, options}) {
       const offset = args.tail ? Math.max(0,total-args.limit) : args.offset;
       const n = Math.max(0,Math.min(total-offset,args.limit));
       const entries = Array.from({length:n},(_,i) => "<user>Question "+(offset+i+1)+"</user><assistant>Reply "+(offset+i+1)+" for "+row.name+"</assistant>");
-      return {session_id:row.session_id,name:row.saved_name || row.name,agent:row.agent,turn_offset:offset,returned_turn_count:n,total_turns:total,
+      return {session_id:row.session_id,workspace_id:host.logWorkspace ?? workspace,name:row.saved_name || row.name,agent:row.agent,turn_offset:offset,returned_turn_count:n,total_turns:total,
         transcript_xml:host.transcript || "<transcript>"+entries.join("\n")+"</transcript>"};
     }
     if (name === "history") {
@@ -254,7 +254,11 @@ function serve({html, selected, alternate, options}) {
     try {
       if (method === "ui/initialize") {
         host.info = params;
-        if (options.earlyOpener) sendOpener();
+        if (options.earlyOpener && !host.cancelled) sendOpener();
+        if (options.cancelEarly && !host.cancelled) {
+          host.cancelled = true;
+          host.send({method:"ui/notifications/tool-cancelled",params:{}});
+        }
         host.send({id,result:{
           protocolVersion:"2026-01-26",
           hostInfo:{name:"Isolated tests",version:"1"},
@@ -298,6 +302,10 @@ function serve({html, selected, alternate, options}) {
           host.reconnected = true;
           if (options.afterInit === "late") sendOpener();
           delete meta["repoprompt/tools"];
+        }
+        if (options.holdDiscovery && name === "bind_context" && !host.pending) {
+          host.pending = {id,result:reply(value,meta)};
+          return;
         }
         if (host.hold === name && (!host.holdOp || host.holdOp === (args.op || args.action))) { host.pending = {id,result:reply(value,meta)}; return; }
         host.send({id,result:reply(value,meta)});
@@ -1180,6 +1188,28 @@ test("a late opener cannot restore a missing catalog after live discovery has be
   assert.equal(await el("homeList").textContent(),"");
 });
 
+test("early cancellation discards an opener delivered before initialization",async t => {
+  const {get,wait,click} = await fixture(t,{earlyOpener:true,cancelEarly:true,library:true});
+  await wait("notice","cancelled");
+  assert.equal(await get(() => fixture.bootstrap),null);
+  assert.deepEqual(await get(() => fixture.calls),[]);
+  await click("retry");
+  await wait("homeList","PR 485 review");
+});
+
+test("cancelling fallback discovery ignores the held reply and permits an explicit reconnect",async t => {
+  const {get,wait,click,page} = await fixture(t,{afterInit:"absent",holdDiscovery:true,library:true});
+  await page.waitForFunction(() => !!fixture.pending);
+  await get(() => {
+    fixture.send({method:"ui/notifications/tool-cancelled",params:{}});
+    fixture.send(fixture.pending);
+  });
+  await wait("notice","cancelled");
+  assert.deepEqual(await get(() => fixture.calls),[]);
+  await click("retry");
+  await wait("homeList","PR 485 review");
+});
+
 test("a cancelled opener waits for a deliberate reconnect before any reads",async t => {
   const {get,wait,click} = await fixture(t,{afterInit:"cancelled"});
   await wait("notice","cancelled");
@@ -1816,6 +1846,7 @@ test("library warm Back and repeated reads reuse the page, refresh and share byp
   assert.deepEqual(await calls(),["get_log","list","list_sessions"]);
   const page = await get(() => fixture.calls.find(c => c.arguments.op === "get_log").arguments);
   assert.equal(page.tail,true);
+  assert.equal(page.expected_workspace_id.toLowerCase(),await get(() => fixture.windows[0].workspace.id.toLowerCase()));
   assert.ok(!Object.hasOwn(page,"offset"));
   await click("askLog");
   await get(() => { fixture.rows[0].saved_turns = 8; });
@@ -1951,6 +1982,8 @@ test("library delegation resolves an explicit mention, checks the provider and d
   await get(() => { fixture.run.status="completed"; fixture.run.assistant_text="**Actionable** review"; });
   await click("poll");
   await wait("answer","Actionable");
+  assert.equal(await get(() => fixture.calls.find(c => c.arguments.op==="poll").arguments.expected_workspace_id.toLowerCase()),
+    await get(() => fixture.windows[0].workspace.id.toLowerCase()));
   assert.equal(await el("answer").locator("strong").textContent(),"Actionable");
   await click("shareAnswer");
   await wait("preview","**Actionable**");
@@ -2181,6 +2214,22 @@ test("library uses short-lived paths and tree results, never replays a content s
   assert.deepEqual(await operations(),["path","auto","path","content","content"]);
 });
 
+test("file trees refresh their selection markers after a content read within the cache lifetime",async t => {
+  const {el,wait,get,click} = await fixture(t,{...library,fixedCacheClock:true});
+  await wait("homeList","PR 485 review");
+  await click("browse");
+  await wait("results","Parser.swift");
+  await click("treeButton");
+  await wait("tree","Parser.swift");
+  await el("searchKind").selectOption("content");
+  await el("query").fill("Parser");
+  await click("searchButton");
+  await wait("results","onerror=alert");
+  await click("treeButton");
+  await wait("tree","Parser.swift");
+  assert.equal(await get(() => fixture.calls.filter(c => c.name === "get_file_tree").length),2);
+});
+
 test("library active saved workspace stays highlighted across projects and narrow layouts never overflow",async t => {
   for (const width of [320,766,1280]) {
     const {frame,el,wait,click} = await fixture(t,{...library,width,height:660,savedCount:12,transcript:sampleLog});
@@ -2222,6 +2271,58 @@ test("library starts with saved choices if no workspace is open and waits for co
   assert.deepEqual(await get(() => fixture.calls.map(c => c.arguments.action || c.arguments.op)),["list"]);
 });
 
+test("a matching session UUID from another workspace cannot be displayed or steered",async t => {
+  const {el,wait,get,click} = await fixture(t,{...library,fixedCacheClock:true});
+  await wait("homeList","PR 485 review");
+  const first = el("homeList").locator("button").first();
+  await get(() => { fixture.logWorkspace = fixture.windows[1].workspace.id; });
+  await first.click();
+  await wait("notice","another workspace");
+  assert.doesNotMatch(await el("log").textContent(),/Reply 1/);
+  await get(() => { delete fixture.logWorkspace; });
+  await first.click();
+  await wait("log","Reply 1");
+  await click("followSession");
+  await el("taskMessage").fill("Stay in this project.");
+  await click("inspectTask");
+  await get(() => { fixture.logWorkspace = fixture.windows[1].workspace.id; });
+  await click("dispatch");
+  await wait("notice","another workspace");
+  assert.equal(await get(() => fixture.calls.some(c => c.name === "agent_run")),false);
+  assert.equal(await get(() => fixture.delivered.length),0);
+});
+
+test("a queued reply cannot reuse the predecessor’s answer, run ID or poll shortcut",async t => {
+  const {el,wait,get,click} = await fixture(t,library);
+  await wait("homeList","PR 485 review");
+  await el("homeList").locator("button").first().click();
+  await wait("log","Reply 1");
+  await click("followSession");
+  await el("taskMessage").fill("Check the tests.");
+  await click("inspectTask");
+  await get(() => {
+    fixture.run._meta = {delivery:"queued_follow_up"};
+    fixture.run.status = "completed";
+    fixture.run.assistant_text = "Previous response";
+  });
+  await click("dispatch");
+  await wait("runMeta","Queued");
+  await wait("runStatus","Open the conversation");
+  assert.equal(await el("answer").textContent(),"");
+  for (const id of ["poll","replyTask","shareAnswer"]) assert.equal(await el(id).isVisible(),false);
+  await get(() => {
+    fixture.run = {...fixture.run,run_id:"DCBA0000-0000-4000-8000-000000000002",status:"running"};
+    delete fixture.run._meta;
+  });
+  await click("refresh");
+  await click("readResult");
+  await wait("log","Reply 1");
+  await click("home");
+  await wait("homeList","PR 485 review");
+  assert.equal(await el("runningTasks").isVisible(),false);
+  assert.deepEqual(await get(() => fixture.calls.filter(c => c.name==="agent_run").map(c => c.arguments.op)),["steer"]);
+});
+
 test("library rechecks the resolved conversation model before a reply and targets the original session",async t => {
   const {el,wait,get,click} = await fixture(t,{...library,fixedCacheClock:true});
   await wait("homeList","PR 485 review");
@@ -2245,6 +2346,7 @@ test("library rechecks the resolved conversation model before a reply and target
   const sends = await get(() => fixture.calls.filter(c => c.name === "agent_run" && c.arguments.op === "steer"));
   assert.equal(sends.length,1);
   assert.equal(sends[0].arguments.session_id,await get(() => fixture.rows[0].session_id));
+  assert.equal(sends[0].arguments.expected_workspace_id.toLowerCase(),await get(() => fixture.windows[0].workspace.id.toLowerCase()));
   assert.ok(!("model_id" in sends[0].arguments));
 });
 
@@ -2357,6 +2459,9 @@ test("library opens the right workspace header and keeps the same reader and ses
   assert.equal(await neighbor.nth(2).getAttribute("aria-current"),"true");
   await el("log").getByText("Show full prompt").click();
   await click("refresh");
+  // The refreshed page can have identical text. Wait for the replacement
+  // read to complete before checking that the expanded prompt was reset.
+  await frame.locator("#content[aria-busy=false]").waitFor({state:"attached"});
   await wait("log","Failed to scan");
   assert.equal(await el("log").locator(".user.fullText").count(),0);
   assert.equal(await get(() => fixture.calls.filter(c=>c.arguments.op==="get_log").length),3);

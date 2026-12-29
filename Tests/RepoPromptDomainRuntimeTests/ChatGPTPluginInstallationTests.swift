@@ -25,7 +25,7 @@ final class ChatGPTPluginInstallationTests: XCTestCase {
         try await fixture.check()
         try fixture.plugin.verify(at: fixture.cache)
         let calls = await fixture.calls
-        XCTAssertEqual(calls.filter { $0.starts(with: ["plugin", "marketplace", "add"]) }.count, 1)
+        XCTAssertEqual(calls.count(where: { $0.starts(with: ["plugin", "marketplace", "add"]) }), 1)
     }
 
     func testConflictingMarketplaceDoesNotPublishOrInstall() async throws {

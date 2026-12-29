@@ -1665,6 +1665,10 @@
             "description" : "[start] Return immediately instead of waiting. Default false.",
             "type" : "boolean"
           },
+          "expected_workspace_id" : {
+            "description" : "[poll, steer] Optional workspace UUID for a single session. Reject a different active workspace or live owner.",
+            "type" : "string"
+          },
           "inherit_worktree" : {
             "description" : "[start] Inheritance copies the source session's complete worktree binding set, secondary roots included, before provider startup. New children of Agent Mode runs inherit their parent's worktree bindings by default. App-backed starts in an occupied tab preserve that session's bindings by default. Set true to request inheritance for an existing session or false to skip copying while keeping parent session threading. Explicit worktree/worktree_id/worktree_create args take precedence, suppress parent inheritance, and bind only the requested worktree.",
             "type" : "boolean"
@@ -1817,6 +1821,10 @@
               "delete",
               "archive"
             ],
+            "type" : "string"
+          },
+          "expected_workspace_id" : {
+            "description" : "[get_log] Optional workspace UUID. Reject a different active workspace or live owner.",
             "type" : "string"
           },
           "include_file_contents" : {

@@ -1066,7 +1066,7 @@ function request(method, params, timeout = 60000) {
     const opening = params.name === "manage_workspaces" && params.arguments?.action === "switch";
     const sending = params.name === "agent_run" && ["start","steer"].includes(params.arguments?.op);
     const abandonable = method === "tools/call" && (discovery || params.name !== "bind_context" && !selectionWrite && !opening && !sending);
-    requests.set(id, {resolve,reject,timer,method,abandonable});
+    requests.set(id, {resolve,reject,timer,method,abandonable,openingDiscovery:state.starting && discovery});
     post({method, params, id});
   });
 }
@@ -1093,7 +1093,19 @@ window.addEventListener("message", event => {
   } else if (msg.method === "ui/notifications/tool-input" && handoff) {
     handoff.expected = true;
   } else if (msg.method === "ui/notifications/tool-cancelled") {
-    handoff?.finish(null,new Error("Opening the workspace was cancelled."));
+    if (!state.starting) return;
+    // A host may cancel before initialization, while delivering the opener,
+    // or during fallback discovery. Discard even an already queued response.
+    earlyOpener = null;
+    state.accessVersion++;
+    handoff?.finish();
+    for (const [id,entry] of requests) {
+      if (entry.method !== "ui/initialize" && !entry.openingDiscovery) continue;
+      clearTimeout(entry.timer);
+      requests.delete(id);
+      entry.reject(stale);
+    }
+    offline("Opening the workspace was cancelled.");
   } else if (msg.method === "ui/notifications/tool-result") {
     // Only the private directory from CE's opener can replace discovery.
     // Never reuse a late result for a refresh or an existing draft.
@@ -2048,10 +2060,15 @@ async function snapshot(bodies = false) {
 }
 async function recount() {
   invalidateReview();
-  const {selection,token_accounting} = await snapshot();
+  applySelection(await snapshot());
+}
+function applySelection({selection,token_accounting}) {
   if (state.reconcile) {
-    // Auto mode annotates the tree with the current selection.
+    // Both normal and verification reads can auto-select files. Drop
+    // selection markers without discarding an independent excerpt preview.
     for (const [key,entry] of reads) if (entry.kind === "tree") forget(key);
+    text("tree","");
+    show("tree",false);
   }
   state.snapshot = {selection,token_accounting};
   state.reconcile = false;
@@ -2198,10 +2215,7 @@ async function loadLines(path,start,end,verify = false) {
     // keeping the independent excerpt available for comparison.
     state.reconcile = true;
     data = await call("read_file",args);
-    const {selection,token_accounting} = await snapshot();
-    state.snapshot = {selection,token_accounting};
-    state.reconcile = false;
-    renderSelection();
+    applySelection(await snapshot());
   } else data = await change("read_file",args);
   if (typeof data.content !== "string" || data.first_line !== start || data.last_line < start || data.last_line > end
     || !Number.isSafeInteger(data.last_line)) throw new Error(data.message || "CE returned a different line range. Check the file and try again.");
@@ -2414,8 +2428,13 @@ async function getLog(kind,id,title,{offset = 0,size = 5,latest = true,info,save
   if (agent) {
     const tail = latest && nativeLibrary();
     async function turns() {
-      const page = await call("agent_manage",{op:"get_log",session_id:id,...(tail ? {tail:true} : {offset}),limit:size});
+      const scope = nativeLibrary() ? {expected_workspace_id:state.tab.workspace_id} : {};
+      const page = await call("agent_manage",{op:"get_log",session_id:id,...scope,...(tail ? {tail:true} : {offset}),limit:size});
       if (!same(page.session_id,id)) throw new Error("The returned log belongs to another session.");
+      if (nativeLibrary() && (!uuid(scope.expected_workspace_id) || !same(page.workspace_id,scope.expected_workspace_id))) {
+        flushReads();
+        throw new Error("The returned log belongs to another workspace. Refresh the session list.");
+      }
       if (page.total_turns != null) {
         total = page.total_turns;
         if (tail) offset = Math.max(0,total-size);
@@ -3295,7 +3314,7 @@ function cached(parts,age,fetchData,force = false) {
     const bytes = 2 * JSON.stringify(data).length;
     if (bytes <= memoryLimit / 2) {
       while (reads.size >= 48 || cacheBytes + bytes > memoryLimit) forget(reads.keys().next().value);
-      reads.set(key,{time:performance.now(),bytes,data});
+      reads.set(key,{kind:parts[0],time:performance.now(),bytes,data});
       cacheBytes += bytes;
     }
     return data;
@@ -3306,7 +3325,7 @@ function cached(parts,age,fetchData,force = false) {
 const uuid = s => typeof s === "string" && /^[0-9a-f]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(s);
 const nativeLibrary = () => state.library && !state.binding?.run_scoped && state.tools.has("agent_manage");
 const allowHistory = () => nativeLibrary() && state.tools.has("history") && uuid(state.tab?.workspace_id);
-const canDelegate = () => nativeLibrary() && state.tools.has("agent_run") && !state.reconcile && state.tab;
+const canDelegate = () => nativeLibrary() && state.tools.has("agent_run") && !state.reconcile && uuid(state.tab?.workspace_id);
 function localButton(label,action,style = "quiet") {
   const button = node("button",style,label);
   button.type = "button";
@@ -3784,7 +3803,7 @@ async function dispatchTask() {
     throw new Error(error.message+" Nothing was sent.");
   }
   const message = approval.message, title = task.reply?.title || taskBody().replace(/\s+/g," ").slice(0,90);
-  const args = task.reply ? {op:"steer",session_id:task.reply.id,message,wait:false}
+  const args = task.reply ? {op:"steer",session_id:task.reply.id,expected_workspace_id:state.tab.workspace_id,message,wait:false}
     : {op:"start",model_id:task.choice.id,session_name:title,message,detach:true};
   const model = task.reply?.model || task.choice?.name || "Existing session";
   const initiated = {id:task.reply?.id,context:task.context,model,title};
@@ -3793,6 +3812,11 @@ async function dispatchTask() {
   try {
     const result = await call("agent_run",args);
     current = parseRun(result,initiated);
+    if (task.reply && ["queued_follow_up","queued_claude_interrupt","queued_acp_interrupt"].includes(result._meta?.delivery)) {
+      // The receipt describes the previous turn. It cannot identify the
+      // successor run, even if the previous turn just finished.
+      current = {...initiated,status:"queued",answer:"",statusText:"Your reply is queued in CE. Open the conversation to follow the next turn."};
+    }
   } catch (error) {
     // A transport error does not prove that a paid run didn't start.
     state.unknownTask = true;
@@ -3805,7 +3829,7 @@ async function dispatchTask() {
   rememberRun(current);
   if (task !== state.task || state.screen !== "compose") {
     if (state.screen === "landing") refreshLibrary();
-    notice("Task accepted by CE. Check its progress from Home.","success");
+    notice(current.status === "queued" ? current.statusText : "Task accepted by CE. Check its progress from Home.","success");
     return;
   }
   clearTask();
@@ -3837,12 +3861,13 @@ function parseRun(data,expected) {
 }
 async function checkSnapshot(run) {
   if (!run || !canDelegate() || identity(state.tab) !== run.context) throw stale;
-  return parseRun(await call("agent_run",{op:"poll",session_id:run.id}),run);
+  return parseRun(await call("agent_run",{op:"poll",session_id:run.id,expected_workspace_id:state.tab.workspace_id}),run);
 }
 function rememberRun(current) {
   // The shortcut on Home holds metadata only. Re-read before displaying a result.
   const {id,runID,context,title,model,status} = current;
   taskRuns.delete(id);
+  if (status === "queued") return;
   taskRuns.set(id,{id,runID,context,title,model,status});
   while (taskRuns.size > 6) taskRuns.delete(taskRuns.keys().next().value);
 }
@@ -3884,7 +3909,9 @@ function showRun(item) {
   state.dispatched = item;
   if (state.screen !== "runDetail") screen("runDetail");
   text("runTitle",item.title);
-  text("runMeta",[item.model,state.tab.workspace_name,taskStates[item.status]].filter(Boolean).join(" · "));
+  const queued = item.status === "queued";
+  text("runMeta",[item.model,state.tab.workspace_name,queued ? "Queued" : taskStates[item.status]].filter(Boolean).join(" · "));
+  show("poll",!queued);
   const prompt = item.interaction || item.status === "waiting_for_input" ? "CE needs input. Review the request in CE before continuing." : "";
   text("runStatus",[prompt,item.statusText,item.truncated ? "This is a shortened answer. Open the conversation for the full reply." : ""].filter(Boolean).join(" "));
   const body = $("answer");
@@ -3894,13 +3921,13 @@ function showRun(item) {
     if (item.answer) prose(body,item.answer);
   }
   show("shareAnswer",item.complete && !!item.answer && !item.truncated);
-  show("replyTask",!prompt);
+  show("replyTask",!prompt && !queued);
   schedulePolling();
   controls();
 }
 async function pollRun(automatic = false) {
   const item = state.dispatched;
-  if (!item || item.checking) return;
+  if (!item || item.status === "queued" || item.checking) return;
   pausePolling();
   item.checking = true;
   $("poll").disabled = true;

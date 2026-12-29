@@ -96,6 +96,11 @@ package struct MCPWorkspaceApp {
     /// paths. Keep it in app metadata, separate from the conversation. Ordinary
     /// bind_context.list calls continue to return their original data.
     private static func openingResult(_ result: CallTool.Result, metadata: Metadata) -> CallTool.Result {
+        // Discovery can contain private tab names and paths even when the
+        // server returns an unfamiliar shape. Never forward an unparsed opener.
+        let unavailable = CallTool.Result(content: [
+            .text(text: "Could not verify the workspace list. Refresh the panel.", annotations: nil, _meta: nil)
+        ], isError: true)
         let data: Value
         if let object = result.structuredContent {
             data = object
@@ -104,9 +109,9 @@ package struct MCPWorkspaceApp {
         {
             data = object
         } else {
-            return result
+            return unavailable
         }
-        guard let windows = data.objectValue?["windows"]?.arrayValue else { return result }
+        guard let windows = data.objectValue?["windows"]?.arrayValue else { return unavailable }
         var metadata = metadata
         metadata.fields["repoprompt/discovery"] = data
         let summary = windows.isEmpty

@@ -671,7 +671,13 @@ extension ServerNetworkManager {
             if let capturedProgressState {
                 await domainHost.finishRequestProgress(capturedProgressState)
             }
-            let explicitPanelRoute = capturedRawJSON && extractedContextID != nil && MCPClientPresentation.supportsWorkspacePanel(ingressClientName)
+            let explicitPanelRoute: Bool = if capturedRawJSON, extractedContextID != nil,
+                                              MCPClientPresentation.supportsWorkspacePanel(ingressClientName)
+            {
+                await workspacePanel(for: connectionID) != nil
+            } else {
+                false
+            }
             return MCPWorkspaceApp.presenting(
                 result, openingTools: openingTools,
                 resolvedContext: explicitPanelRoute ? capturedTabContextHint : nil,

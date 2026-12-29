@@ -299,7 +299,8 @@ package enum HistoryMCPToolService {
             else {
                 return .error(HistoryErrorReply(
                     error: "No verified session in this workspace. Refresh its history before opening the session.",
-                    retryable: scan.isTruncated, scanTruncated: scan.isTruncated,
+                    retryable: scan.diagnostics.contains { $0.makesInventoryIncomplete && $0.retryable },
+                    scanTruncated: scan.isTruncated,
                     scanDiagnostics: scan.diagnostics.isEmpty ? nil : scan.diagnostics
                 ))
             }

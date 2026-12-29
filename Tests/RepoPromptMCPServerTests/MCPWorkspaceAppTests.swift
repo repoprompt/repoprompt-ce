@@ -80,6 +80,23 @@ final class MCPWorkspaceAppTests: XCTestCase {
         XCTAssertNil(result._meta?["repoprompt/route"])
     }
 
+    func testMalformedOpenerNeverReturnsDiscoveryContentToTheConversation() {
+        let part = Tool.Content.text(text: "/private/Project", annotations: nil, _meta: nil)
+        for result in [
+            CallTool.Result(content: [part]), CallTool.Result(content: [part, part]),
+            CallTool.Result(content: [], structuredContent: Optional.some(Value.object(["path": .string("/private/Project")])))
+        ] {
+            let opened = MCPWorkspaceApp.presenting(
+                result, openingTools: ["bind_context"], resolvedContext: nil, tool: MCPWorkspaceApp.openToolName, invocationID: UUID()
+            )
+            XCTAssertEqual(opened.isError, true)
+            XCTAssertNil(opened.structuredContent)
+            XCTAssertNil(opened._meta?["repoprompt/discovery"])
+            guard case let .text(summary, _, _) = opened.content.first else { return XCTFail("Missing opener error") }
+            XCTAssertFalse(summary.contains("/private/Project"))
+        }
+    }
+
     func testOpenerKeepsSessionNamesInAppMetadataWhileOrdinaryDiscoveryRemainsIntact() throws {
         let raw = #"{"windows":[{"tabs":[{"context_id":"tab-id","name":"Private task","repo_paths":["/private/Project"]}]}]}"#
         let data = try JSONDecoder().decode(Value.self, from: Data(raw.utf8))

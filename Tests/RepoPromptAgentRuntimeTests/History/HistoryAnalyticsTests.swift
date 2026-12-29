@@ -324,6 +324,25 @@ final class HistoryAnalyticsTests: XCTestCase {
         XCTAssertEqual(enumeration.count, 0)
     }
 
+    func testScopedGetSessionDistinguishesInvalidWorkspaceFromTransientDiscoveryFailure() async throws {
+        let fixture = try SelectedHistoryFixture()
+        defer { fixture.remove() }
+        let cases: [(HistoryWorkspaceSelection, String, Bool)] = [
+            (.ambiguous, fixture.location.name, false), (.notRegistered, fixture.location.workspaceID.uuidString, false),
+            (.notReady, fixture.location.name, true), (.unavailable, fixture.location.workspaceID.uuidString, true)
+        ]
+        for (selection, selector, retryable) in cases {
+            let scanner = fixture.scanner(owner: WorkspaceSelectionScript([selection]))
+            let reply = try await HistoryMCPToolService.execute(args: [
+                "op": .string("get_session"), "workspace": .string(selector), "session_id": .string(UUID().uuidString)
+            ], scanner: scanner)
+            guard case let .error(failure) = reply else { return XCTFail("Unresolved workspace exposed a session") }
+            XCTAssertEqual(failure.retryable, retryable)
+            XCTAssertEqual(failure.scanTruncated, true)
+            XCTAssertEqual(failure.scanDiagnostics?.first?.kind, .workspaceDiscovery)
+        }
+    }
+
     func testScopedGetSessionHonorsOwnerAndRechecksWarmCache() async throws {
         let fixture = try SelectedHistoryFixture(customLocation: true)
         defer { fixture.remove() }

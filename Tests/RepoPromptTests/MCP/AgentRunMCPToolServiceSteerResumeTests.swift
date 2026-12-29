@@ -1085,6 +1085,79 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
     }
 
+    func testScopedSteerReceiptFollowsRenewedRegistrationOnTheSameActivation() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let sessionID = UUID()
+        let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
+        session.isMCPOriginated = true
+        session.runState = .completed
+        var service = makeService(window: window)
+        var recovered: AgentRunSessionStore.Registration?
+        service.testDispatchSteerInstruction = { _, _, _, vm in
+            let before = try XCTUnwrap(session.mcpControlContext)
+            // Simulate an expired terminal record without waiting for its retention period.
+            await AgentRunSessionStore.cleanup(registration: before.registration)
+            let prepared = await vm.mcpRuntime.prepareWaitTrackingForRunStart(session: session, stopFence: .init(session: session))
+            XCTAssertTrue(prepared)
+            let after = try XCTUnwrap(session.mcpControlContext)
+            XCTAssertEqual(after.activationID, before.activationID)
+            XCTAssertNotEqual(after.registration, before.registration)
+            recovered = after.registration
+            session.runState = .running
+            vm.publishMCPStateChange(for: session)
+            return .startedRun
+        }
+        let result = try await service.execute(args: [
+            "op": .string("steer"), "session_id": .string(sessionID.uuidString),
+            "expected_workspace_id": .string(workspaceID.uuidString), "message": .string("Resume"), "wait": .bool(false)
+        ])
+        XCTAssertEqual(result.objectValue?["status"], .string("running"))
+        XCTAssertEqual(try XCTUnwrap(recovered), session.mcpControlContext?.registration)
+        session.runState = .completed
+        await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+    }
+
+    func testScopedSteerReceiptDoesNotAdoptAReplacementRegistrationAfterDispatch() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let sessionID = UUID()
+        let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
+        session.isMCPOriginated = true
+        session.runState = .completed
+        var count = 0
+        var service = makeService(window: window)
+        service.testDispatchSteerInstruction = { _, _, _, _ in
+            count += 1
+            return .startedRun
+        }
+        service.testAfterSteerDispatchBeforeBookkeeping = { _ in
+            let first = try XCTUnwrap(session.mcpControlContext?.registration)
+            try await viewModel.mcpActivateControlContext(
+                forTabID: session.tabID,
+                sessionID: sessionID,
+                originatingConnectionID: UUID(),
+                startPending: true,
+                markSessionAsMCPOriginated: false,
+                requireInactiveRunState: true
+            )
+            XCTAssertNotEqual(try XCTUnwrap(session.mcpControlContext?.registration), first)
+        }
+        let result = try await service.execute(args: [
+            "op": .string("steer"), "session_id": .string(sessionID.uuidString),
+            "expected_workspace_id": .string(workspaceID.uuidString), "message": .string("Deliver once"), "wait": .bool(false)
+        ])
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(result.objectValue?["status"], .string("expired"))
+        XCTAssertNil(result.objectValue?["assistant_text"])
+        let replacement = try XCTUnwrap(session.mcpControlContext?.registration)
+        let current = await AgentRunSessionStore.currentRegistration(for: sessionID)
+        XCTAssertEqual(current, replacement)
+        await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+    }
+
     func testSteerUnknownSessionIDStillFailsWithoutCreatingRegistration() async throws {
         let window = try await makeWindow()
 

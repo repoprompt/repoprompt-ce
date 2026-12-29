@@ -533,7 +533,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         XCTAssertEqual(first.objectValue?["turn_offset"], .int(0))
         XCTAssertTrue(first.objectValue?["transcript_xml"]?.stringValue?.contains("First result") == true)
         request["tail"] = .bool(true)
+        request["expected_workspace_id"] = .string(workspace.id.uuidString)
         let newest = try await admin.execute(args: request)
+        XCTAssertEqual(newest.objectValue?["workspace_id"], .string(workspace.id.uuidString))
         XCTAssertEqual(newest.objectValue?["turn_offset"], .int(1))
         XCTAssertEqual(newest.objectValue?["total_turns"], .int(2))
         XCTAssertEqual(newest.objectValue?["agent"], .object(["id": .string("claudeCode"), "model": .string("opus")]))
@@ -575,6 +577,12 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         )
         XCTAssertFalse(info.isLive)
         XCTAssertEqual(info.transcript.turns.last?.terminalState, .cancelled)
+        let recent = try await admin.execute(args: [
+            "op": .string("list_sessions"), "library": .string("recent"), "query": .string(id.uuidString)
+        ])
+        XCTAssertEqual(try sessionIDs(in: recent), [id.uuidString])
+        XCTAssertEqual(recent.objectValue?["sessions"]?.arrayValue?.first?.objectValue?["state"], .string("idle"))
+        XCTAssertEqual(recent.objectValue?["active_count"], .int(0))
         for (op, field) in [("extract_handoff", "handoff_xml"), ("get_log", "transcript_xml")] {
             let reply = try await admin.execute(args: ["op": .string(op), "session_id": .string(id.uuidString)])
             XCTAssertTrue(reply.objectValue?[field]?.stringValue?.contains("Saved-only transcript") == true)
@@ -737,6 +745,21 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         XCTAssertEqual(ids, [target.uuidString])
         XCTAssertEqual(result.objectValue?["workspace_id"], .string(workspace.id.uuidString))
         XCTAssertEqual(result.objectValue?["matching_count"], .int(1))
+    }
+
+    func testLibraryReadsCurrentPinsAfterMetadataLookup() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
+        let session = window.agentModeViewModel.session(for: tabID)
+        let id = try XCTUnwrap(window.agentModeViewModel.test_ensureSessionBoundToTab(session))
+        window.promptManager.setComposeTabPinned(false, for: tabID)
+        var admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        admin.testAfterListMetadata = {
+            window.promptManager.setComposeTabPinned(true, for: tabID)
+        }
+        let result = try await admin.execute(args: ["op": .string("list_sessions"), "library": .string("pinned")])
+        XCTAssertEqual(try sessionIDs(in: result), [id.uuidString])
     }
 
     func testLibraryRejectsOldIndexDuringWorkspaceActivationEvenBeforeReading() async throws {
