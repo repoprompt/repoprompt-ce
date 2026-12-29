@@ -195,7 +195,7 @@ extension AgentModeViewModel {
         session: TabSession,
         expectedPendingUserInputReceipt: CodexServerRequestReceipt? = nil
     ) -> AgentRunCancelTarget {
-        AgentRunCancelTarget.capture(
+        AgentSessionRuntimeStore.captureCancelTarget(
             tabID: tabID, session: session, expectedPendingUserInputReceipt: expectedPendingUserInputReceipt
         )
     }

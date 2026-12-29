@@ -292,8 +292,20 @@ package final class AgentSessionRuntimeStore {
             guard let workspaceID = binding.workspaceID,
                   case let .unique(current) = scope.store.resolveWriter(workspaceID: workspaceID, sessionID: binding.sessionID)
             else { return false }
-            return current.scope === scope && current.session === session
-                && current.identity == identity
+            return matches(current)
+        }
+
+        /// Presentation reads can use the membership index and must stop during deletion.
+        /// Originating cleanup still uses isCurrent through a reversible deletion.
+        var isCurrentForLiveRead: Bool {
+            guard let workspaceID = binding.workspaceID,
+                  let current = scope.store.indexedWriter(workspaceID: workspaceID, sessionID: binding.sessionID)
+            else { return false }
+            return matches(current)
+        }
+
+        private func matches(_ current: Writer) -> Bool {
+            current.scope === scope && current.session === session && current.identity == identity
         }
     }
 

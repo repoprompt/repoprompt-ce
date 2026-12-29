@@ -197,7 +197,7 @@ extension AgentSessionCarrierResolver.RuntimeOwner {
     func cancelHumanRun(target: AgentRunCancelTarget) async -> Bool {
         let vm = location.window.agentModeViewModel
         guard !Task.isCancelled, SessionAdminWindows.isCurrent(self) else { return false }
-        guard target == AgentSharedTurnTarget(session).cancellation else { return false }
+        guard target == AgentSessionRuntimeStore.captureSharedTurnTarget(for: session).cancellation else { return false }
         return await vm.cancelAgentRun(target: target, completion: .terminalPublished)
     }
 }
