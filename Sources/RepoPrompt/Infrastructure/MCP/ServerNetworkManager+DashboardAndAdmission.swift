@@ -241,7 +241,7 @@ extension ServerNetworkManager {
             taskLabelKind: policy.taskLabelKind,
             allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
         )
-        let gatedAllows = !MCPPolicyGatedTools.names.contains(toolName)
+        let gatedAllows = !MCPClientToolPolicyCatalog.policyGatedToolNames.contains(toolName)
             || policy.additional.contains(toolName)
         let ephemeralGrantedToolNames: Set<String> = if !policy.restricted.contains(toolName),
                                                         roleAllows,

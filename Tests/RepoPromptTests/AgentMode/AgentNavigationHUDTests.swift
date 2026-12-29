@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import SwiftUI

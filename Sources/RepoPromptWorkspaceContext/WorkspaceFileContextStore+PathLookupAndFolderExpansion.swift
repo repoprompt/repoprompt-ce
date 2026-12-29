@@ -598,6 +598,25 @@ extension WorkspaceFileContextStore {
         )
     }
 
+    /// Validates a batch of user paths in a single actor hop and a single root-ref snapshot,
+    /// returning the first resolution issue encountered in input order.
+    package func firstExactPathResolutionIssue(
+        for userPaths: [String],
+        kind: WorkspaceExactPathLookupKind,
+        rootScope: WorkspaceLookupRootScope = .visibleWorkspace
+    ) throws -> PathResolutionIssue? {
+        try Task.checkCancellation()
+        guard !userPaths.isEmpty else { return nil }
+        let roots = rootRefs(scope: rootScope)
+        for userPath in userPaths {
+            try Task.checkCancellation()
+            if let issue = exactPathResolutionIssue(for: userPath, kind: kind, rootRefs: roots) {
+                return issue
+            }
+        }
+        return nil
+    }
+
     package func exactPathResolutionIssue(
         for userPath: String,
         kind: WorkspaceExactPathLookupKind,

@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 
 extension MCPBootstrapLeaseSpec {
     @MainActor
