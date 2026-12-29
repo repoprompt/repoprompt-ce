@@ -1510,16 +1510,8 @@ extension AgentModeViewModel {
         sessionIndexStore.ownerValidatedSessionIndex
     }
 
-    var ownerValidatedSessionIndexRevision: UInt64 {
-        sessionIndexStore.ownerValidatedSessionIndexRevision
-    }
-
     var ownerValidatedSessionListSortDates: [UUID: Date] {
         sessionIndexStore.ownerValidatedSessionListSortDates
-    }
-
-    var ownerValidatedSessionListSortDatesRevision: UInt64 {
-        sessionIndexStore.ownerValidatedSessionListSortDatesRevision
     }
 
     var ownerValidatedSessionListCacheReady: Bool {

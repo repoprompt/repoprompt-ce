@@ -707,12 +707,6 @@ extension AgentModeViewModel {
         return memo
     }
 
-    func makeSessionSidebarTabMetadataSignatures(
-        for tabs: [ComposeTabState]
-    ) -> [AgentSessionSidebarTabMetadataSignature] {
-        memoizedComposeTabMetadataSignatures(for: tabs).signatures
-    }
-
     /// Captures the current VM-level sidebar inputs (compose tab titles/metadata,
     /// sessions, sessionIndex, sort dates, badges, tree state, current tab, etc.)
     /// into a value-type fingerprint. Snapshotting every `TabSession` into
@@ -721,36 +715,35 @@ extension AgentModeViewModel {
     func makeSessionSidebarContentFingerprint(for sidebarTabs: [ComposeTabState]? = nil) -> AgentSessionSidebarContentFingerprint {
         let tabs = sidebarTabs ?? sidebarContentFingerprintTabs
         let tabMetadataSignaturesBox = memoizedComposeTabMetadataSignatures(for: tabs).box
-        let signatures: [AgentSessionSidebarTabSignature] = sessions
-            .keys
-            .sorted { $0.uuidString < $1.uuidString }
-            .compactMap { tabID -> AgentSessionSidebarTabSignature? in
-                guard let session = sessions[tabID] else { return nil }
-                return AgentSessionSidebarTabSignature(
-                    tabID: session.tabID,
-                    activeAgentSessionID: session.activeAgentSessionID,
-                    parentSessionID: session.parentSessionID,
-                    hasLoadedPersistedState: session.hasLoadedPersistedState,
-                    itemsIsEmpty: session.items.isEmpty,
-                    transcriptTurnsIsEmpty: session.transcript.turns.isEmpty,
-                    runState: session.runState,
-                    lastActivityAt: session.lastActivityAt,
-                    lastUserMessageAt: session.lastUserMessageAt,
-                    worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
-                    worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(
-                        in: session.worktreeMergeOperations
-                    ),
-                    isUnsentForegroundDraft: session.localConversationOrigin == .foregroundDraft
-                )
-            }
+        let signatures = sessions.mapValues { session in
+            AgentSessionSidebarTabSignature(
+                tabID: session.tabID,
+                activeAgentSessionID: session.activeAgentSessionID,
+                parentSessionID: session.parentSessionID,
+                hasLoadedPersistedState: session.hasLoadedPersistedState,
+                itemsIsEmpty: session.items.isEmpty,
+                transcriptTurnsIsEmpty: session.transcript.turns.isEmpty,
+                runState: session.runState,
+                lastActivityAt: session.lastActivityAt,
+                lastUserMessageAt: session.lastUserMessageAt,
+                worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
+                worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(
+                    in: session.worktreeMergeOperations
+                ),
+                isUnsentForegroundDraft: session.localConversationOrigin == .foregroundDraft
+            )
+        }
+        let indexRevision = sessionIndexStore.ownerValidatedSessionIndexRevision
+        let datesRevision = sessionIndexStore.ownerValidatedSessionListSortDatesRevision
         return AgentSessionSidebarContentFingerprint(
             sessionListCacheReady: ownerValidatedSessionListCacheReady,
             tabsWithActiveAgentRun: tabsWithActiveAgentRun,
             mcpControlledTabIDs: mcpControlledTabIDs,
             tabMetadataSignaturesBox: tabMetadataSignaturesBox,
             sessionSignatures: signatures,
-            sessionIndexRevision: ownerValidatedSessionIndexRevision,
-            sessionListSortDatesRevision: ownerValidatedSessionListSortDatesRevision,
+            revisionScope: indexRevision == 0 && datesRevision == 0 ? nil : sessionIndexStore.revisionScope,
+            sessionIndexRevision: indexRevision,
+            sessionListSortDatesRevision: datesRevision,
             sidebarRestorePresentation: sidebarRestorePresentationKey
         )
     }
@@ -800,8 +793,9 @@ extension AgentModeViewModel {
 
             let tabChanges = debugTabMetadataChanges(from: previous, categories: &categories)
             let sessionChanges = debugSessionSignatureChanges(from: previous, categories: &categories)
-            let sessionIndexChanged = previous.sessionIndexRevision != sessionIndexRevision
-            let sortDatesChanged = previous.sessionListSortDatesRevision != sessionListSortDatesRevision
+            let scopeChanged = previous.revisionScope != revisionScope
+            let sessionIndexChanged = previous.sessionIndexRevision != sessionIndexRevision || (scopeChanged && sessionIndexRevision != 0)
+            let sortDatesChanged = previous.sessionListSortDatesRevision != sessionListSortDatesRevision || (scopeChanged && sessionListSortDatesRevision != 0)
             if sessionIndexChanged { categories.insert("sessionIndex") }
             if sortDatesChanged { categories.insert("sessionListSortDates") }
 
@@ -852,6 +846,7 @@ extension AgentModeViewModel {
             categories: inout Set<String>
         ) -> DebugTabMetadataChanges {
             var changes = DebugTabMetadataChanges()
+            guard previous.tabMetadataSignaturesBox !== tabMetadataSignaturesBox else { return changes }
             if previous.tabMetadataSignatures.count != tabMetadataSignatures.count { categories.insert("tabMetadata.count") }
             if previous.tabMetadataSignatures.map(\.tabID) != tabMetadataSignatures.map(\.tabID) { categories.insert("tabMetadata.order") }
 
@@ -908,8 +903,8 @@ extension AgentModeViewModel {
             var changes = DebugSessionSignatureChanges()
             if previous.sessionSignatures.count != sessionSignatures.count { categories.insert("session.count") }
 
-            let previousByID = Dictionary(uniqueKeysWithValues: previous.sessionSignatures.map { ($0.tabID, $0) })
-            let currentByID = Dictionary(uniqueKeysWithValues: sessionSignatures.map { ($0.tabID, $0) })
+            let previousByID = previous.sessionSignatures
+            let currentByID = sessionSignatures
             for tabID in Set(previousByID.keys).union(currentByID.keys) {
                 guard let previousSession = previousByID[tabID], let currentSession = currentByID[tabID] else {
                     changes.changedSignatureCount += 1

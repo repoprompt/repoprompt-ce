@@ -329,6 +329,7 @@ final class AgentWorkspaceSessionIndexStore {
 
     private var suppressDelegateNotifications = false
     private var isApplyingSessionIndexDelta = false
+    private var isPublishingStructuralChange = false
     private var sessionIDsByTabID: [UUID: Set<UUID>] = [:]
     #if DEBUG
         var test_metadataRowsVisited = 0
@@ -341,32 +342,24 @@ final class AgentWorkspaceSessionIndexStore {
         censusIndexChangesSubject.eraseToAnyPublisher()
     }
 
-    private(set) var sessionIndexRevision: UInt64 = 0
-    private(set) var sessionListSortDatesRevision: UInt64 = 0
+    /// Two stores can have the same write count but different sidebar content.
+    let revisionScope = UUID()
+    private var sessionIndexRevision: UInt64 = 0
+    private var sessionListSortDatesRevision: UInt64 = 0
 
-    private func bumpSessionIndexRevision() {
-        sessionIndexRevision &+= 1
-        if sessionIndexRevision == 0 {
-            sessionIndexRevision = 1
-        }
-    }
-
-    private func bumpSessionListSortDatesRevision() {
-        sessionListSortDatesRevision &+= 1
-        if sessionListSortDatesRevision == 0 {
-            sessionListSortDatesRevision = 1
-        }
+    private static func advance(_ revision: inout UInt64) {
+        revision &+= 1
+        if revision == 0 { revision = 1 }
     }
 
     private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
         didSet {
-            if !isApplyingSessionIndexDelta {
-                sessionIDsByTabID.removeAll(keepingCapacity: true)
-                for entry in sessionIndex.values {
-                    sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
-                }
+            Self.advance(&sessionIndexRevision)
+            guard !isApplyingSessionIndexDelta else { return }
+            sessionIDsByTabID.removeAll(keepingCapacity: true)
+            for entry in sessionIndex.values {
+                sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
             }
-            bumpSessionIndexRevision()
             censusIndexChangesSubject.send()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
@@ -375,7 +368,7 @@ final class AgentWorkspaceSessionIndexStore {
 
     private(set) var sessionListSortDates: [UUID: Date] = [:] {
         didSet {
-            bumpSessionListSortDatesRevision()
+            Self.advance(&sessionListSortDatesRevision)
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sortDates)
         }
@@ -792,7 +785,7 @@ final class AgentWorkspaceSessionIndexStore {
     /// `publishSessionIndexReplacement` after checking the refresh token.
     func setSessionIndexAndRebuildSortDates(_ replacement: [UUID: AgentSessionIndexEntry]) {
         let indexChanged = sessionIndex != replacement
-        let previousSortDates = sessionListSortDates
+        let previousSortDatesRevision = sessionListSortDatesRevision
 
         // The index and its derived sort dates are one logical sidebar state.
         // Publishing their didSet notifications separately exposed an
@@ -807,7 +800,7 @@ final class AgentWorkspaceSessionIndexStore {
             rebuildSessionSortDatesFromIndex()
         }
 
-        let sortDatesChanged = previousSortDates != sessionListSortDates
+        let sortDatesChanged = previousSortDatesRevision != sessionListSortDatesRevision
         guard indexChanged || sortDatesChanged else { return }
         delegate?.sessionIndexStore(
             self,
@@ -821,33 +814,16 @@ final class AgentWorkspaceSessionIndexStore {
         sessionIndexLocalUpserts[entry.id] = entry
         let previous = sessionIndex[entry.id]
         guard previous != entry else { return }
-        let wasSuppressed = suppressDelegateNotifications
-        suppressDelegateNotifications = true
-        isApplyingSessionIndexDelta = true
-        if let previous {
-            sessionIDsByTabID[previous.tabID]?.remove(entry.id)
-            if sessionIDsByTabID[previous.tabID]?.isEmpty == true { sessionIDsByTabID.removeValue(forKey: previous.tabID) }
+        if let previous, previous.tabID != entry.tabID {
+            removeTabMembership(previous)
         }
+        isApplyingSessionIndexDelta = true
         sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
         sessionIndex[entry.id] = entry
         isApplyingSessionIndexDelta = false
-        sessionListSortDatesOwner = sessionIndexOwner
-        if previous?.tabID != entry.tabID || previous?.lastUserMessageAt != entry.lastUserMessageAt || previous?.savedAt != entry.savedAt {
-            let affectedTabs = Set([previous?.tabID, entry.tabID].compactMap(\.self))
-            for tabID in affectedTabs {
-                let entries = ownerValidatedEntries(forTabID: tabID)
-                let dates = AgentSessionRestoreSupport.sidebarSortDates(from: Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }))
-                if sessionListSortDates[tabID] != dates[tabID] { sessionListSortDates[tabID] = dates[tabID] }
-            }
-        }
-        suppressDelegateNotifications = wasSuppressed
-        if !wasSuppressed {
-            delegate?.sessionIndexStore(
-                self,
-                didChangeStateWithReason:
-                previous != nil && previous?.parentSessionID == entry.parentSessionID ? .sessionMetadata : .sessionIndex
-            )
-        }
+        let datesChanged = previous?.tabID != entry.tabID || previous?.lastUserMessageAt != entry.lastUserMessageAt || previous?.savedAt != entry.savedAt
+        let reason: SessionIndexStateChangeReason = previous != nil && previous?.parentSessionID == entry.parentSessionID ? .sessionMetadata : .sessionIndex
+        finishLocalChange(affectedTabs: datesChanged ? Set([previous?.tabID, entry.tabID].compactMap(\.self)) : [], reason: reason)
     }
 
     func applyLocalRemoval(sessionID: UUID) {
@@ -859,14 +835,41 @@ final class AgentWorkspaceSessionIndexStore {
         sessionIndexLocalUpserts.removeValue(forKey: sessionID)
         sessionIndexLocalRemovals.insert(sessionID)
         guard let removed = sessionIndex[sessionID] else { return }
+        removeTabMembership(removed)
         isApplyingSessionIndexDelta = true
-        sessionIDsByTabID[removed.tabID]?.remove(sessionID)
-        if sessionIDsByTabID[removed.tabID]?.isEmpty == true {
-            sessionIDsByTabID.removeValue(forKey: removed.tabID)
-        }
         sessionIndex.removeValue(forKey: sessionID)
         isApplyingSessionIndexDelta = false
-        rebuildSessionSortDatesFromIndex()
+        finishLocalChange(affectedTabs: [removed.tabID], reason: .sessionIndex)
+    }
+
+    private func removeTabMembership(_ entry: AgentSessionIndexEntry) {
+        sessionIDsByTabID[entry.tabID]?.remove(entry.id)
+        if sessionIDsByTabID[entry.tabID]?.isEmpty == true {
+            sessionIDsByTabID.removeValue(forKey: entry.tabID)
+        }
+    }
+
+    /// Publish only after the reverse lookup and the affected dates agree. A census
+    /// subscriber can synchronously install a replacement index during delivery.
+    private func finishLocalChange(affectedTabs: Set<UUID>, reason: SessionIndexStateChangeReason) {
+        let wasSuppressed = suppressDelegateNotifications
+        suppressDelegateNotifications = true
+        sessionListSortDatesOwner = sessionIndexOwner
+        for tabID in affectedTabs {
+            let entries = ownerValidatedEntries(forTabID: tabID)
+            let dates = AgentSessionRestoreSupport.sidebarSortDates(from: Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }))
+            if sessionListSortDates[tabID] != dates[tabID] { sessionListSortDates[tabID] = dates[tabID] }
+        }
+        suppressDelegateNotifications = wasSuppressed
+        // Only the newest nested write notifies the delegate. A synchronous
+        // rename must still rebuild the census if it interrupted a removal.
+        let revision = sessionIndexRevision
+        let wasPublishingStructuralChange = isPublishingStructuralChange
+        isPublishingStructuralChange = wasPublishingStructuralChange || reason == .sessionIndex
+        censusIndexChangesSubject.send()
+        isPublishingStructuralChange = wasPublishingStructuralChange
+        guard !wasSuppressed, revision == sessionIndexRevision else { return }
+        delegate?.sessionIndexStore(self, didChangeStateWithReason: wasPublishingStructuralChange ? .sessionIndex : reason)
     }
 
     @discardableResult
@@ -888,7 +891,7 @@ final class AgentWorkspaceSessionIndexStore {
             let rebuildStartMS = perfRecorder.timestampMSIfEnabled()
             let debugSessionIndexCount = sessionIndex.count
         #endif
-        var sortDates = AgentSessionRestoreSupport.sidebarSortDates(from: sessionIndex)
+        let sortDates = AgentSessionRestoreSupport.sidebarSortDates(from: sessionIndex)
         sessionListSortDatesOwner = sessionIndexOwner
         if sessionListSortDates != sortDates {
             sessionListSortDates = sortDates
@@ -918,7 +921,14 @@ final class AgentWorkspaceSessionIndexStore {
     /// Removes a sort-date entry for a tab. Used by session teardown paths
     /// that previously called `sessionListSortDates.removeValue(forKey:)`.
     func removeSortDate(forTabID tabID: UUID) {
-        guard sessionListSortDates[tabID] != nil else { return }
+        guard sessionListSortDates[tabID] != nil else {
+            // Clearing a chat can change the live row even when it never had a sort date.
+            // Recheck the fingerprint without manufacturing a date change.
+            if !suppressDelegateNotifications {
+                delegate?.sessionIndexStore(self, didChangeStateWithReason: .sortDates)
+            }
+            return
+        }
         sessionListSortDates.removeValue(forKey: tabID)
     }
 

@@ -115,6 +115,77 @@ final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCa
         XCTAssertEqual(Set(fixture.store.ownerValidatedSessionIndex.keys), [retained.id])
     }
 
+    func testSingleRemovalPublishesTheFallbackDateOnceAndPreservesOtherLiveDates() {
+        let fixture = makeInstalledStore()
+        let store = fixture.store
+        let fallback = entry(id(201), tabID: id(11))
+        var newer = entry(id(202), tabID: fallback.tabID)
+        newer.lastUserMessageAt = day.addingTimeInterval(60)
+        let unrelated = entry(id(203), tabID: id(12))
+        let liveDate = day.addingTimeInterval(120)
+        store.setSessionIndexAndRebuildSortDates([newer.id: newer, fallback.id: fallback, unrelated.id: unrelated])
+        store.setSortDate(liveDate, forTabID: unrelated.tabID)
+        XCTAssertEqual(store.ownerValidatedSessionListSortDates[fallback.tabID], newer.lastUserMessageAt)
+        fixture.delegate.notifications.removeAll()
+        var datesAtDelivery: [Date?] = []
+        let observation = store.censusIndexChanges.sink {
+            datesAtDelivery.append(store.ownerValidatedSessionListSortDates[fallback.tabID])
+        }
+        defer { observation.cancel() }
+
+        store.applyLocalRemoval(sessionID: newer.id)
+
+        XCTAssertEqual(datesAtDelivery, [fallback.lastUserMessageAt])
+        XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.sessionIndex])
+        XCTAssertEqual(store.ownerValidatedEntries(forTabID: fallback.tabID), [fallback])
+        XCTAssertEqual(store.ownerValidatedSessionListSortDates[unrelated.tabID], liveDate)
+    }
+
+    func testNestedRenameDuringRemovalPreservesStructuralNotification() {
+        let fixture = makeInstalledStore()
+        let store = fixture.store
+        let removed = entry(id(207), tabID: id(11))
+        let retained = entry(id(208), tabID: id(12))
+        store.setSessionIndexAndRebuildSortDates([removed.id: removed, retained.id: retained])
+        fixture.delegate.notifications.removeAll()
+        var renamed = retained
+        renamed.name = "Renamed"
+        let observation = store.censusIndexChanges.prefix(1).sink {
+            store.applyLocalUpsert(renamed)
+        }
+        defer { observation.cancel() }
+
+        store.applyLocalRemoval(sessionID: removed.id)
+
+        XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.sessionIndex])
+        XCTAssertEqual(store.ownerValidatedSessionIndex, [renamed.id: renamed])
+        store.applyLocalUpsert(retained)
+        XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.sessionIndex, .sessionMetadata])
+    }
+
+    func testCensusReplacementDuringRemovalRebuildsTheTabLookup() {
+        let fixture = makeInstalledStore()
+        defer { withExtendedLifetime(fixture.delegate) {} }
+        let store = fixture.store
+        let original = entry(id(205), tabID: id(11))
+        let successor = entry(id(206), tabID: id(12))
+        store.setSessionIndexAndRebuildSortDates([original.id: original])
+        var replaced = false
+        let observation = store.censusIndexChanges.sink {
+            guard !replaced else { return }
+            replaced = true
+            store.setSessionIndexAndRebuildSortDates([successor.id: successor])
+        }
+        defer { observation.cancel() }
+
+        store.applyLocalRemoval(sessionID: original.id)
+
+        XCTAssertTrue(replaced)
+        XCTAssertEqual(store.ownerValidatedEntries(forTabID: successor.tabID), [successor])
+        XCTAssertTrue(store.ownerValidatedEntries(forTabID: original.tabID).isEmpty)
+        XCTAssertEqual(store.ownerValidatedSessionListSortDates[successor.tabID], successor.lastUserMessageAt)
+    }
+
     func testOwnerValidatedSessionIndexAndSortDateRevisionsTrackMutationsSkipNoOpsAndResetAcrossOwners() {
         let fixture = makeInstalledStore()
         defer { withExtendedLifetime(fixture.delegate) {} }
@@ -136,9 +207,8 @@ final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCa
         store.applyLocalUpsert(first)
         store.applyLocalRemoval(sessionID: id(999))
         store.removeSortDate(forTabID: id(999))
-        if let existingSortDate = store.ownerValidatedSessionListSortDates[first.tabID] {
-            store.setSortDate(existingSortDate, forTabID: first.tabID)
-        }
+        XCTAssertEqual(store.ownerValidatedSessionListSortDates[first.tabID], day)
+        store.setSortDate(day, forTabID: first.tabID)
         XCTAssertEqual(store.ownerValidatedSessionIndexRevision, rev1)
         XCTAssertEqual(store.ownerValidatedSessionListSortDatesRevision, sortRev1)
 

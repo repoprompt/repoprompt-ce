@@ -423,7 +423,8 @@ extension AgentModeViewModel {
         let tabsWithActiveAgentRun: Set<UUID>
         let mcpControlledTabIDs: Set<UUID>
         let tabMetadataSignaturesBox: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
-        let sessionSignatures: [AgentSessionSidebarTabSignature]
+        let sessionSignatures: [UUID: AgentSessionSidebarTabSignature]
+        let revisionScope: UUID?
         let sessionIndexRevision: UInt64
         let sessionListSortDatesRevision: UInt64
         /// Baseline revision (nil once released) and owner-pending state; a baseline-only change must
