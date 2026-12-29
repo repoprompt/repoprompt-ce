@@ -373,6 +373,7 @@ package extension ToolOutputFormatter {
         if let interactionPrompt, !interactionPrompt.isEmpty {
             lines.append("\n**Prompt**\n\n\(interactionPrompt)")
         }
+        lines.append(contentsOf: formattedAgentRunApprovalRequestLines(interaction))
         if let assistantText, !assistantText.isEmpty {
             let heading = isTerminal ? "Output" : "Preview"
             lines.append("\n**\(heading)**\n\n\(assistantText)")
@@ -382,6 +383,31 @@ package extension ToolOutputFormatter {
             }
         }
         return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)]
+    }
+
+    /// What an approval would allow. Without it the responder has to accept or decline blind.
+    private static func formattedAgentRunApprovalRequestLines(_ interaction: [String: Value]?) -> [String] {
+        guard interaction?["kind"]?.stringValue == "approval" else { return [] }
+        let details = (interaction?["details"]?.arrayValue ?? []).compactMap { detail -> String? in
+            guard let label = detail.objectValue?["label"]?.stringValue,
+                  let value = detail.objectValue?["value"]?.stringValue,
+                  !value.isEmpty
+            else {
+                return nil
+            }
+            guard detail.objectValue?["is_code"]?.boolValue == true else { return "- \(label): \(value)" }
+            // A fence longer than any backtick run inside keeps the whole value visible as code.
+            var fence = "```"
+            while value.contains(fence) {
+                fence += "`"
+            }
+            return "- \(label):\n\(fence)\n\(value)\n\(fence)"
+        }
+        let title = interaction?["title"]?.stringValue ?? ""
+        let heading = title.isEmpty ? "**Approval request**" : "**Approval request: \(title)**"
+        // Providers can repeat the command among their own details.
+        var seen = Set<String>()
+        return details.isEmpty ? [] : ["\n\(heading)\n"] + details.filter { seen.insert($0).inserted }
     }
 
     private static func agentRunWorktreeObjects(from object: [String: Value]) -> [[String: Value]] {
