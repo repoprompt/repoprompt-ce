@@ -1265,11 +1265,7 @@ extension ClaudeAgentModeCoordinator {
             clearClaudeControllerLaunchMetadata(for: session)
         }
         AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-        session.pendingSupersedingTurnCompletions = 0
-        session.claudeSupersedingProtectedTurnIDs.removeAll()
-        session.clearClaudeCooperativeSettlementHolds()
-        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        session.setRunningStatus(nil, source: nil)
+        session.resetClaudeRuntimeTransientState()
         await clearClaudeToolTracking(for: session)
     }
 
@@ -1291,11 +1287,7 @@ extension ClaudeAgentModeCoordinator {
         if detached == nil {
             clearClaudeControllerLaunchMetadata(for: session)
         }
-        session.pendingSupersedingTurnCompletions = 0
-        session.claudeSupersedingProtectedTurnIDs.removeAll()
-        session.clearClaudeCooperativeSettlementHolds()
-        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        session.setRunningStatus(nil, source: nil)
+        session.resetClaudeRuntimeTransientState()
         return detached
     }
 

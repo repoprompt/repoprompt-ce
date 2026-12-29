@@ -14,7 +14,7 @@ import RepoPromptSettingsCore
 /// Presentation observes this state through the existing session observation callbacks.
 @MainActor
 @Observable
-package final class AgentTabSession: ClaudeCoordinatorSession {
+package final class AgentTabSession {
     package typealias SessionAction = @MainActor () -> Void
 
     package let tabID: UUID

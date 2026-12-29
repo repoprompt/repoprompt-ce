@@ -3,41 +3,6 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-/// Narrow session-state port consumed by Claude provider-coordination logic in `RepoPromptAgentRuntime`.
-///
-/// Keeps provider execution coordination decoupled from `AgentTabSession`, `AgentModeViewModel`,
-/// and AppKit/SwiftUI presentation state.
-@MainActor
-package protocol ClaudeCoordinatorSession: AnyObject {
-    var tabID: UUID { get }
-    var runID: UUID? { get }
-    var activeRunOwnership: AgentRunOwnership? { get }
-    var selectedAgent: AgentProviderKind { get }
-    var selectedModelRaw: String { get }
-    var selectedClaudeEffortRaw: String? { get set }
-    var selectedReasoningEffortRaw: String? { get }
-    var isMCPOriginated: Bool { get }
-    var providerSessionID: String? { get set }
-    var providerCleanupHandle: ProviderConversationCleanupHandle? { get set }
-    var codexConversationID: String? { get }
-    var codexRolloutPath: String? { get }
-    var claudeController: (any NativeAgentRuntimeControlling)? { get set }
-    var claudeAutoCompactWindowTokens: Int? { get set }
-    var claudeExpectedTurnIDs: Set<UUID> { get set }
-    var claudeSupersedingProtectedTurnIDs: Set<UUID> { get set }
-    var pendingSupersedingTurnCompletions: Int { get set }
-    var runState: AgentSessionRunState { get set }
-    var mcpFollowUpRunPending: Bool { get set }
-    var isDirty: Bool { get set }
-    var operationAdmissionFailureMessage: String? { get }
-    var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity? { get }
-    var bindingTransitionGeneration: UInt64 { get }
-    var bindingTransitionInProgress: Bool { get }
-
-    func persistentBindingTransitionToken() -> AgentPersistentBindingTransitionToken
-    func isCurrentRunAttemptForCurrentBinding(_ ownership: AgentRunOwnership, expectedRunID: UUID?) -> Bool
-}
-
 package enum ClaudeNativeSessionIntent: Equatable {
     case runAttempt(ownership: AgentRunOwnership, runID: UUID)
     case reconnect(
@@ -60,20 +25,73 @@ package enum ClaudeNativeSessionIntent: Equatable {
         return false
     }
 
-    @MainActor
-    package func isCurrent(for session: any ClaudeCoordinatorSession) -> Bool {
+    package func isCurrent(
+        activeRunOwnership: AgentRunOwnership?,
+        runID: UUID?,
+        providerSessionID: String?,
+        bindingTransitionToken: AgentPersistentBindingTransitionToken,
+        matchesCurrentRunAttempt: (AgentRunOwnership, UUID?) -> Bool
+    ) -> Bool {
         switch self {
-        case let .runAttempt(ownership, runID):
-            session.isCurrentRunAttemptForCurrentBinding(
-                ownership,
-                expectedRunID: runID
-            )
-        case let .reconnect(runID, providerSessionID, currency):
-            session.persistentBindingTransitionToken() == currency
-                && session.activeRunOwnership == nil
-                && session.runID == runID
-                && session.providerSessionID == providerSessionID
+        case let .runAttempt(ownership, expectedRunID):
+            matchesCurrentRunAttempt(ownership, expectedRunID)
+        case let .reconnect(expectedRunID, expectedProviderSessionID, currency):
+            bindingTransitionToken == currency
+                && activeRunOwnership == nil
+                && runID == expectedRunID
+                && providerSessionID == expectedProviderSessionID
         }
+    }
+}
+
+package extension AgentTabSession {
+    func matchesClaudeNativeSessionIntent(_ intent: ClaudeNativeSessionIntent) -> Bool {
+        intent.isCurrent(
+            activeRunOwnership: activeRunOwnership,
+            runID: runID,
+            providerSessionID: providerSessionID,
+            bindingTransitionToken: persistentBindingTransitionToken(),
+            matchesCurrentRunAttempt: { isCurrentRunAttemptForCurrentBinding($0, expectedRunID: $1) }
+        )
+    }
+
+    @discardableResult
+    func applyProviderSessionIDIfNeeded(
+        _ candidate: String?,
+        scheduleSave: Bool = true
+    ) -> Bool {
+        guard let candidate = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !candidate.isEmpty,
+              providerSessionID != candidate
+        else {
+            return false
+        }
+        providerSessionID = candidate
+        providerCleanupHandle = ProviderConversationCleanupHandle.resolved(
+            provider: selectedAgent.rawValue,
+            explicit: nil,
+            providerSessionID: candidate,
+            codexConversationID: codexConversationID,
+            codexRolloutPath: codexRolloutPath
+        )
+        guard scheduleSave else { return true }
+        isDirty = true
+        return true
+    }
+
+    func retireClaudeTrackedTurnIDs(_ retiredIDs: Set<UUID>) {
+        claudeExpectedTurnIDs.subtract(retiredIDs)
+        let protected = claudeSupersedingProtectedTurnIDs.intersection(retiredIDs)
+        claudeSupersedingProtectedTurnIDs.subtract(retiredIDs)
+        pendingSupersedingTurnCompletions = max(0, pendingSupersedingTurnCompletions - protected.count)
+    }
+
+    func resetClaudeRuntimeTransientState() {
+        pendingSupersedingTurnCompletions = 0
+        claudeSupersedingProtectedTurnIDs.removeAll()
+        clearClaudeCooperativeSettlementHolds()
+        clearClaudeReasoningStatus(clearDisplayedStatus: true)
+        setRunningStatus(nil, source: nil)
     }
 }
 
@@ -95,13 +113,13 @@ package final class ClaudeControllerLifecycleState {
 
     package func sessionOwnsClaudeController(
         _ controller: any NativeAgentRuntimeControlling,
-        for session: any ClaudeCoordinatorSession
+        for session: AgentTabSession
     ) -> Bool {
         guard let currentController = session.claudeController else { return false }
         return ObjectIdentifier(currentController as AnyObject) == ObjectIdentifier(controller as AnyObject)
     }
 
-    package func hasTurnInFlight(for session: any ClaudeCoordinatorSession) async -> Bool {
+    package func hasTurnInFlight(for session: AgentTabSession) async -> Bool {
         guard let controller = session.claudeController else { return false }
         return await controller.hasTurnInFlight
     }
@@ -109,26 +127,14 @@ package final class ClaudeControllerLifecycleState {
     @discardableResult
     package func updateProviderSessionIDIfNeeded(
         _ candidate: String?,
-        for session: any ClaudeCoordinatorSession,
+        for session: AgentTabSession,
         scheduleSave: Bool = true,
         onSave: () -> Void
     ) -> Bool {
-        guard let candidate = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !candidate.isEmpty,
-              session.providerSessionID != candidate
-        else {
+        guard session.applyProviderSessionIDIfNeeded(candidate, scheduleSave: scheduleSave) else {
             return false
         }
-        session.providerSessionID = candidate
-        session.providerCleanupHandle = ProviderConversationCleanupHandle.resolved(
-            provider: session.selectedAgent.rawValue,
-            explicit: nil,
-            providerSessionID: candidate,
-            codexConversationID: session.codexConversationID,
-            codexRolloutPath: session.codexRolloutPath
-        )
         guard scheduleSave else { return true }
-        session.isDirty = true
         onSave()
         return true
     }
@@ -212,7 +218,7 @@ package final class ClaudeControllerLifecycleState {
     }
 
     package func awaitPendingResumeTransfer(
-        for session: any ClaudeCoordinatorSession,
+        for session: AgentTabSession,
         onSave: () -> Void
     ) async {
         let tabID = session.tabID
@@ -299,5 +305,6 @@ package final class ClaudeControllerLifecycleState {
         pendingResumeTransferEpochByTabID.removeValue(forKey: tabID)
         let retiredTasks = retiredResumeTransferTasksByTabID.removeValue(forKey: tabID) ?? []
         retiredTasks.forEach { $0.cancel() }
+        claudeRuntimeEpochByTabID.removeValue(forKey: tabID)
     }
 }
