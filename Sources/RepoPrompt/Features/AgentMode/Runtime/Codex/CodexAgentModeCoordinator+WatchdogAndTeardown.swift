@@ -541,11 +541,7 @@ extension CodexAgentModeCoordinator {
         session.providerCleanupHandle = nil
         session.codexContextUsage = nil
         usageRuntime.clearContextUsageSnapshot(for: session)
-        session.activeReasoningItemID = nil
-        session.reasoningItemIDsByGroupID.removeAll()
-        session.codexReasoningSegmentsByKey.removeAll()
-        session.pendingCodexAssistantScope = nil
-        session.codexAssistantRowIDByScope.removeAll()
+        session.resetCodexStreamingTransientState()
         session.runningStatusSource = nil
         session.pendingCommandRunningFlushTask?.cancel()
         session.pendingCommandRunningFlushTask = nil
@@ -585,11 +581,7 @@ extension CodexAgentModeCoordinator {
             reason: "Codex queued follow-up was cancelled with the active run."
         )
         resetTrackedCodexTurns(session)
-        session.activeReasoningItemID = nil
-        session.reasoningItemIDsByGroupID.removeAll()
-        session.codexReasoningSegmentsByKey.removeAll()
-        session.pendingCodexAssistantScope = nil
-        session.codexAssistantRowIDByScope.removeAll()
+        session.resetCodexStreamingTransientState()
     }
 
     func codexTerminalBuffersAreDrained(_ session: AgentTabSession) -> Bool {

@@ -227,9 +227,10 @@ package extension AgentTabSession {
         assistantDeltaFlushTask = nil
     }
 
-    func endActiveAssistantSegment() {
-        guard items.contains(where: { $0.kind == .assistant && $0.isStreaming }) else { return }
-        mutateItemsBatch(touchActivity: false) { items in
+    @discardableResult
+    func endActiveAssistantSegment() -> Bool {
+        guard items.contains(where: { $0.kind == .assistant && $0.isStreaming }) else { return false }
+        return mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
                 items[index].isStreaming = false
             }
@@ -306,7 +307,11 @@ package extension AgentTabSession {
             )
         }
         if finalizedCount > 0 {
-            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: self, reason: .manualRefresh)
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(
+                for: self,
+                reason: .manualRefresh,
+                buildDisplayProjection: presentation.hasTranscriptDisplayReaders(for: self)
+            )
             presentation.derivedTranscriptChanged(self)
         }
         return finalizedCount
@@ -319,9 +324,17 @@ package extension AgentTabSession {
         guard !pendingAssistantDelta.isEmpty else { return }
         if let owner = uiState.assistantDeltaMembership,
            scope?.canSealAssistantDelta(owner, for: self) != true { return }
-        let delta = pendingAssistantDelta
-        clearPendingAssistantDelta()
-        if applyAssistantDelta(delta) {
+        // Submit and steer can flush the first Codex delta before the adapter timer fires.
+        // Keep its item binding so completion still finds this row after an interjection.
+        let applied: Bool
+        if pendingCodexAssistantScope != nil, uiState.assistantDeltaMembership == nil {
+            applied = flushPendingCodexAssistantDeltaState()
+        } else {
+            let delta = pendingAssistantDelta
+            clearPendingAssistantDelta()
+            applied = applyAssistantDelta(delta)
+        }
+        if applied {
             assistantDeltaFlushGeneration &+= 1
             presentation.assistantDeltaApplied(
                 self,

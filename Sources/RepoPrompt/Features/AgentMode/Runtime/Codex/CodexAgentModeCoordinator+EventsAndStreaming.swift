@@ -235,6 +235,7 @@ extension CodexAgentModeCoordinator {
         scope explicitScope: CodexNativeSessionController.ItemScope? = nil,
         session: AgentTabSession
     ) {
+        guard !delta.isEmpty else { return }
         let effectiveScope = explicitScope ?? session.pendingCodexAssistantScope
         if let pendingScope = session.pendingCodexAssistantScope,
            let effectiveScope,
@@ -251,20 +252,20 @@ extension CodexAgentModeCoordinator {
         if let effectiveScope {
             session.pendingCodexAssistantScope = effectiveScope
         }
-        let index = Self.assistantRowIndex(scope: effectiveScope, session: session)
+        let index = session.codexAssistantRowIndex(scope: effectiveScope)
         session.enqueueCodexAssistantText(delta, at: index)
         guard session.assistantDeltaFlushTask == nil else { return }
         session.assistantDeltaTaskGeneration &+= 1
         let taskGeneration = session.assistantDeltaTaskGeneration
         let assistantDeltaFlushDelayNanos = assistantDeltaFlushDelayNanos
-        session.assistantDeltaFlushTask = Task { @MainActor [weak self, session] in
+        session.assistantDeltaFlushTask = Task { [weak self, session] in
             do {
                 try await Task.sleep(nanoseconds: assistantDeltaFlushDelayNanos)
             } catch {
                 return
             }
             guard session.assistantDeltaTaskGeneration == taskGeneration,
-                  Self.flushPendingAssistantDeltaState(session)
+                  session.flushPendingCodexAssistantDeltaState()
             else { return }
             session.assistantDeltaFlushGeneration &+= 1
             self?.presentationRuntime.assistantDeltaApplied(
@@ -275,25 +276,8 @@ extension CodexAgentModeCoordinator {
         }
     }
 
-    private static func clearPendingAssistantDeltaState(_ session: AgentTabSession) {
-        session.pendingAssistantDelta = ""
-        session.assistantDeltaTaskGeneration &+= 1
-        session.assistantDeltaFlushTask?.cancel()
-        session.assistantDeltaFlushTask = nil
-    }
-
-    @discardableResult
-    private static func flushPendingAssistantDeltaState(_ session: AgentTabSession) -> Bool {
-        guard !session.pendingAssistantDelta.isEmpty else { return false }
-        let delta = session.pendingAssistantDelta
-        let scope = session.pendingCodexAssistantScope
-        clearPendingAssistantDeltaState(session)
-        applyAssistantDelta(delta, scope: scope, session: session)
-        return true
-    }
-
     func clearPendingAssistantDelta(_ session: AgentTabSession) {
-        Self.clearPendingAssistantDeltaState(session)
+        session.clearPendingAssistantDelta()
         session.pendingCodexAssistantScope = nil
     }
 
@@ -309,8 +293,8 @@ extension CodexAgentModeCoordinator {
 
     private func flushPendingAssistantDelta(_ session: AgentTabSession) {
         guard !session.pendingAssistantDelta.isEmpty || session.assistantDeltaFlushTask != nil else { return }
-        guard Self.flushPendingAssistantDeltaState(session) else {
-            Self.clearPendingAssistantDeltaState(session)
+        guard session.flushPendingCodexAssistantDeltaState() else {
+            session.clearPendingAssistantDelta()
             return
         }
         session.assistantDeltaFlushGeneration &+= 1
@@ -321,19 +305,9 @@ extension CodexAgentModeCoordinator {
         )
     }
 
-    @discardableResult
-    private static func endActiveAssistantSegmentState(_ session: AgentTabSession) -> Bool {
-        guard session.items.contains(where: { $0.kind == .assistant && $0.isStreaming }) else { return false }
-        return session.mutateItemsBatch(touchActivity: false) { items in
-            for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
-                items[index].isStreaming = false
-            }
-        }
-    }
-
     private func sealAssistantBoundary(_ session: AgentTabSession) {
-        let didFlush = Self.flushPendingAssistantDeltaState(session)
-        let didSeal = Self.endActiveAssistantSegmentState(session)
+        let didFlush = session.flushPendingCodexAssistantDeltaState()
+        let didSeal = session.endActiveAssistantSegment()
         session.pendingCodexAssistantScope = nil
         guard didFlush || didSeal else { return }
         session.assistantDeltaFlushGeneration &+= 1
@@ -342,38 +316,6 @@ extension CodexAgentModeCoordinator {
             sourceItemsRevision: session.sourceItemsRevision,
             flushGeneration: session.assistantDeltaFlushGeneration
         )
-    }
-
-    private static func assistantRowIndex(scope: CodexItemScope?, session: AgentTabSession) -> Int? {
-        let last = session.items.indices.last
-        if let scope, let rowID = session.codexAssistantRowIDByScope[scope] {
-            if let last, session.items[last].id == rowID { return last }
-            if let index = session.items.firstIndex(where: { $0.id == rowID }) { return index }
-        }
-        guard let last, session.items[last].kind == .assistant, session.items[last].isStreaming else { return nil }
-        return last
-    }
-
-    private static func applyAssistantDelta(
-        _ delta: String,
-        scope: CodexNativeSessionController.ItemScope?,
-        session: AgentTabSession
-    ) {
-        let previousID = scope.flatMap { session.codexAssistantRowIDByScope[$0] }
-        let rowID: UUID
-        if let targetIndex = assistantRowIndex(scope: scope, session: session) {
-            rowID = session.items[targetIndex].id
-            session.flushCodexAssistantText(delta, at: targetIndex)
-        } else {
-            guard AgentDisplayableText.hasDisplayableBody(delta) else { return }
-            var assistantItem = AgentChatItem.assistant(delta, sequenceIndex: session.nextSequenceIndex)
-            assistantItem.isStreaming = true
-            rowID = assistantItem.id
-            session.appendItem(assistantItem)
-        }
-        // A synchronous transcript refresh can trim the prefix or reassign this scope.
-        guard let scope, session.codexAssistantRowIDByScope[scope] == previousID else { return }
-        session.codexAssistantRowIDByScope[scope] = session.liveItemIDs.contains(rowID) ? rowID : nil
     }
 
     private func reconcileAssistantCompletion(
@@ -390,46 +332,7 @@ extension CodexAgentModeCoordinator {
             sealAssistantBoundary(session)
         }
 
-        var didChange = false
-        if let rowID = session.codexAssistantRowIDByScope[payload.scope],
-           let index = session.items.firstIndex(where: { $0.id == rowID })
-        {
-            if !AgentDisplayableText.hasDisplayableBody(payload.text) {
-                _ = session.removeItem(at: index)
-                session.codexAssistantRowIDByScope.removeValue(forKey: payload.scope)
-                didChange = true
-            } else {
-                let existingText = session.items[index].text
-                let existingUTF8 = existingText.utf8
-                let completedUTF8 = payload.text.utf8
-                var reconciledText = existingText
-                if !completedUTF8.elementsEqual(existingUTF8) {
-                    if completedUTF8.starts(with: existingUTF8) {
-                        reconciledText += String(decoding: completedUTF8.dropFirst(existingUTF8.count), as: UTF8.self)
-                    } else {
-                        reconciledText = payload.text
-                    }
-                }
-                if reconciledText != existingText || session.items[index].isStreaming {
-                    session.mutateItem(at: index) { item in
-                        item.text = reconciledText
-                        item.isStreaming = false
-                    }
-                    didChange = true
-                }
-            }
-        } else if AgentDisplayableText.hasDisplayableBody(payload.text) {
-            var assistantItem = AgentChatItem.assistant(
-                payload.text,
-                sequenceIndex: session.nextSequenceIndex
-            )
-            assistantItem.isStreaming = false
-            session.appendItem(assistantItem)
-            session.codexAssistantRowIDByScope[payload.scope] = assistantItem.id
-            didChange = true
-        }
-
-        guard didChange else { return }
+        guard session.reconcileCodexAssistantCompletion(payload) else { return }
         session.assistantDeltaFlushGeneration &+= 1
         presentationRuntime.assistantDeltaApplied(
             session,
@@ -448,201 +351,21 @@ extension CodexAgentModeCoordinator {
         presentationRuntime.requestUIRefresh(for: session, urgent: urgent)
     }
 
-    private static func reasoningAggregationKey(
-        for payload: CodexNativeSessionController.ReasoningDeltaPayload
-    ) -> String? {
-        let trimmedItemID = payload.itemID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let itemID = trimmedItemID, !itemID.isEmpty, let index = payload.index {
-            return "reasoning:\(itemID):\(index)"
-        }
-        if let itemID = trimmedItemID, !itemID.isEmpty {
-            return itemID
-        }
-        if let groupID = payload.groupID?.trimmingCharacters(in: .whitespacesAndNewlines), !groupID.isEmpty {
-            return normalizedReasoningGroupID(groupID) ?? groupID
-        }
-        if let index = payload.index {
-            return "reasoning-\(index)"
-        }
-        return nil
-    }
-
-    private static func normalizedReasoningGroupID(_ groupID: String) -> String? {
-        for prefix in ["summary:", "text:"] where groupID.hasPrefix(prefix) {
-            let suffix = groupID.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !suffix.isEmpty else { return nil }
-            return "reasoning:\(suffix)"
-        }
-        return nil
-    }
-
-    private static func latestReasoningSummaryTitle(
-        from markdown: String,
-        maxTitleLength: Int = 80
-    ) -> String? {
-        let normalized = ReasoningTextFormatter.normalize(markdown)
-        var latestTitle: String?
-        for line in normalized.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("**"), trimmed.hasSuffix("**"), trimmed.count > 4 else {
-                continue
-            }
-            let title = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty, title.count <= maxTitleLength else {
-                continue
-            }
-            latestTitle = title
-        }
-        return latestTitle
-    }
-
-    private static func hasPendingReasoningTitle(_ markdown: String) -> Bool {
-        guard let firstLine = markdown
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-            .first(where: { !$0.isEmpty })
-        else {
-            return false
-        }
-        return firstLine.hasPrefix("**") && !firstLine.hasSuffix("**")
-    }
-
-    private static func parseReasoningSummary(
-        from markdown: String,
-        maxTitleLength: Int = 80
-    ) -> (title: String, bodyMarkdown: String?)? {
-        let normalized = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return nil }
-        let lines = normalized.components(separatedBy: .newlines)
-        guard let firstIndex = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
-            return nil
-        }
-        let firstLine = lines[firstIndex].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard firstLine.hasPrefix("**"), firstLine.hasSuffix("**"), firstLine.count > 4 else { return nil }
-        let rawTitle = String(firstLine.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawTitle.isEmpty, rawTitle.count <= maxTitleLength else { return nil }
-        let remainingLines = Array(lines[(firstIndex + 1)...])
-        let body = remainingLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (rawTitle, body.isEmpty ? nil : body)
-    }
-
-    private static func shouldUseReasoningSummaryAsStatus(_ title: String) -> Bool {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 60 else { return false }
-        guard let firstWord = trimmed.split(whereSeparator: \.isWhitespace).first else { return false }
-        let normalizedFirstWord = firstWord
-            .trimmingCharacters(in: CharacterSet(charactersIn: ":.,!?()[]{}\"'“”‘’"))
-            .lowercased()
-        return normalizedFirstWord.hasSuffix("ing")
-    }
-
-    private static func renderedReasoningMarkdown(
-        for segment: AgentTabSession.CodexReasoningSegmentState
-    ) -> String? {
-        let summary = segment.summaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = segment.bodyMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !summary.isEmpty,
-           let parsed = parseReasoningSummary(from: summary),
-           parsed.bodyMarkdown == nil,
-           body.isEmpty
-        {
-            return nil
-        }
-        if !summary.isEmpty, hasPendingReasoningTitle(summary), body.isEmpty {
-            return nil
-        }
-        let parts = [summary, body].filter { !$0.isEmpty }
-        guard !parts.isEmpty else { return nil }
-        return parts.joined(separator: "\n\n")
-    }
-
-    @discardableResult
-    private func upsertReasoningTranscript(
-        for key: String,
-        session: AgentTabSession
-    ) -> Bool {
-        guard var segment = session.codexReasoningSegmentsByKey[key] else { return false }
-        guard let markdown = Self.renderedReasoningMarkdown(for: segment) else {
-            session.codexReasoningSegmentsByKey[key] = segment
-            return false
-        }
-        if let transcriptItemID = segment.transcriptItemID,
-           let index = session.items.firstIndex(where: { $0.id == transcriptItemID })
-        {
-            guard session.items[index].text != markdown || !session.items[index].isStreaming else {
-                return false
-            }
-            session.mutateItem(at: index) { item in
-                item.text = markdown
-                item.isStreaming = true
-            }
-            session.codexReasoningSegmentsByKey[key] = segment
-            return true
-        }
-        var thinkingItem = AgentChatItem.thinking(markdown, sequenceIndex: session.nextSequenceIndex)
-        thinkingItem.isStreaming = true
-        session.appendItem(thinkingItem)
-        segment.transcriptItemID = thinkingItem.id
-        session.codexReasoningSegmentsByKey[key] = segment
-        return true
-    }
-
     private func applyReasoningDelta(
         _ payload: CodexNativeSessionController.ReasoningDeltaPayload,
         session: AgentTabSession
     ) {
-        guard !payload.text.isEmpty else { return }
-        let key = Self.reasoningAggregationKey(for: payload) ?? UUID().uuidString
-        var segment = session.codexReasoningSegmentsByKey[key] ?? .init()
-        let previousStatusTitle = segment.statusTitle
-        switch payload.kind {
-        case .summary:
-            segment.summaryMarkdown += payload.text
-            segment.summaryMarkdown = ReasoningTextFormatter.normalize(segment.summaryMarkdown)
-        case .text:
-            segment.bodyMarkdown += payload.text
-        }
-        if let title = Self.latestReasoningSummaryTitle(from: segment.summaryMarkdown),
-           Self.shouldUseReasoningSummaryAsStatus(title)
-        {
-            segment.statusTitle = title
-        } else {
-            segment.statusTitle = nil
-        }
-        session.codexReasoningSegmentsByKey[key] = segment
-        let didUpdateTranscript = upsertReasoningTranscript(for: key, session: session)
-        if let title = segment.statusTitle {
+        let outcome = session.applyCodexReasoningDelta(payload, normalize: ReasoningTextFormatter.normalize)
+        if let title = outcome.statusTitle {
             setRunningStatus(title, source: .reasoning, session: session, urgent: true)
-        } else if let previousStatusTitle,
+        } else if let previousStatusTitle = outcome.clearedPreviousStatusTitle,
                   session.runningStatusSource == .reasoning,
                   session.runningStatusText == previousStatusTitle
         {
             setRunningStatus(nil, source: nil, session: session, urgent: true)
         }
-        if didUpdateTranscript {
+        if outcome.didUpdateTranscript {
             presentationRuntime.requestUIRefresh(for: session)
-        }
-    }
-
-    private static func insertTranscriptItem(
-        _ item: AgentChatItem,
-        at index: Int,
-        session: AgentTabSession
-    ) {
-        var insertedItem = item
-        session.mutateItemsBatch { items in
-            let insertionIndex = min(max(index, 0), items.count)
-            guard insertionIndex < items.count else {
-                insertedItem.sequenceIndex = session.nextSequenceIndex
-                items.append(insertedItem)
-                return
-            }
-            let insertionSequence = items[insertionIndex].sequenceIndex
-            for shiftedIndex in insertionIndex ..< items.count {
-                items[shiftedIndex].sequenceIndex += 1
-            }
-            insertedItem.sequenceIndex = insertionSequence
-            items.insert(insertedItem, at: insertionIndex)
         }
     }
 
@@ -650,103 +373,13 @@ extension CodexAgentModeCoordinator {
         _ payload: CodexNativeSessionController.ReasoningCompletionPayload,
         session: AgentTabSession
     ) {
-        let itemID = payload.scope.itemID
-        let keyPrefix = "reasoning:\(itemID):"
-        let count = max(payload.summary.count, payload.content.count)
-        let authoritativeKeys = Set((0 ..< count).map { "\(keyPrefix)\($0)" })
-        let existingKeys = session.codexReasoningSegmentsByKey.keys.filter {
-            $0 == itemID || $0 == "reasoning:\(itemID)" || $0.hasPrefix(keyPrefix)
-        }
-        var didChange = false
-        for key in existingKeys where !authoritativeKeys.contains(key) {
-            if let rowID = session.codexReasoningSegmentsByKey[key]?.transcriptItemID,
-               let index = session.items.firstIndex(where: { $0.id == rowID })
-            {
-                _ = session.removeItem(at: index)
-                didChange = true
-            }
-            session.codexReasoningSegmentsByKey.removeValue(forKey: key)
-        }
-
-        var latestStatusTitle: String?
-        for index in 0 ..< count {
-            let key = "\(keyPrefix)\(index)"
-            let summary = index < payload.summary.count
-                ? ReasoningTextFormatter.normalize(payload.summary[index])
-                : ""
-            let content = index < payload.content.count ? payload.content[index] : ""
-            var segment = session.codexReasoningSegmentsByKey[key] ?? .init()
-            let previousRowID = segment.transcriptItemID
-            segment.summaryMarkdown = summary
-            segment.bodyMarkdown = content
-            if let title = Self.latestReasoningSummaryTitle(from: summary),
-               Self.shouldUseReasoningSummaryAsStatus(title)
-            {
-                segment.statusTitle = title
-                latestStatusTitle = title
-            } else {
-                segment.statusTitle = nil
-            }
-            session.codexReasoningSegmentsByKey[key] = segment
-
-            guard let markdown = Self.renderedReasoningMarkdown(for: segment) else {
-                if let previousRowID,
-                   let rowIndex = session.items.firstIndex(where: { $0.id == previousRowID })
-                {
-                    _ = session.removeItem(at: rowIndex)
-                    segment.transcriptItemID = nil
-                    session.codexReasoningSegmentsByKey[key] = segment
-                    didChange = true
-                }
-                continue
-            }
-            if let previousRowID,
-               let rowIndex = session.items.firstIndex(where: { $0.id == previousRowID })
-            {
-                if session.items[rowIndex].text != markdown || session.items[rowIndex].isStreaming {
-                    session.mutateItem(at: rowIndex) { item in
-                        item.text = markdown
-                        item.isStreaming = false
-                    }
-                    didChange = true
-                }
-            } else {
-                var thinkingItem = AgentChatItem.thinking(
-                    markdown,
-                    sequenceIndex: session.nextSequenceIndex
-                )
-                thinkingItem.isStreaming = false
-                let higherRowIndex = ((index + 1) ..< count).compactMap { higherIndex -> Int? in
-                    let higherKey = "\(keyPrefix)\(higherIndex)"
-                    guard let rowID = session.codexReasoningSegmentsByKey[higherKey]?.transcriptItemID else {
-                        return nil
-                    }
-                    return session.items.firstIndex(where: { $0.id == rowID })
-                }.min()
-                let lowerRowIndex = (0 ..< index).reversed().compactMap { lowerIndex -> Int? in
-                    let lowerKey = "\(keyPrefix)\(lowerIndex)"
-                    guard let rowID = session.codexReasoningSegmentsByKey[lowerKey]?.transcriptItemID else {
-                        return nil
-                    }
-                    return session.items.firstIndex(where: { $0.id == rowID })
-                }.first
-                if let insertionIndex = higherRowIndex ?? lowerRowIndex.map({ $0 + 1 }) {
-                    Self.insertTranscriptItem(thinkingItem, at: insertionIndex, session: session)
-                } else {
-                    session.appendItem(thinkingItem)
-                }
-                segment.transcriptItemID = thinkingItem.id
-                session.codexReasoningSegmentsByKey[key] = segment
-                didChange = true
-            }
-        }
-
-        if let latestStatusTitle {
+        let outcome = session.reconcileCodexReasoningCompletion(payload, normalize: ReasoningTextFormatter.normalize)
+        if let latestStatusTitle = outcome.latestStatusTitle {
             setRunningStatus(latestStatusTitle, source: .reasoning, session: session, urgent: true)
         } else if session.runningStatusSource == .reasoning {
             setRunningStatus(nil, source: nil, session: session, urgent: true)
         }
-        if didChange {
+        if outcome.didChange {
             presentationRuntime.requestUIRefresh(for: session)
         }
     }
@@ -815,11 +448,7 @@ extension CodexAgentModeCoordinator {
         )
         resetCodexWatchdogState(session)
         clearCodexNativeToolLiveness(session)
-        session.activeReasoningItemID = nil
-        session.reasoningItemIDsByGroupID.removeAll()
-        session.codexReasoningSegmentsByKey.removeAll()
-        session.pendingCodexAssistantScope = nil
-        session.codexAssistantRowIDByScope.removeAll()
+        session.resetCodexStreamingTransientState()
         clearCodexPendingInteractions(in: session)
 
         let terminalState: AgentSessionRunState = switch turnStatus {

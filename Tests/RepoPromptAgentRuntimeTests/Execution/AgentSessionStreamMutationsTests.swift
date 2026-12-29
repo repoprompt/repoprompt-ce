@@ -225,6 +225,23 @@ final class AgentSessionStreamMutationsTests: XCTestCase {
     }
 
     @MainActor
+    func testDetachedToolFinalizationUpdatesCanonicalHistoryWithoutDisplayWork() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        session.appendItem(.user("Check files", sequenceIndex: 0))
+        session.appendItem(.toolCall(name: "read_file", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 1))
+        let finalized = session.finalizePendingToolCalls(
+            terminalState: .cancelled,
+            includeExplicitRepoPromptToolCalls: true,
+            presentation: AgentSessionPresentationRuntime()
+        )
+        XCTAssertEqual(finalized, 1)
+        XCTAssertEqual(session.items.last?.kind, .toolResult)
+        XCTAssertFalse(session.transcript.turns.isEmpty)
+        XCTAssertNil(session.displayProjectionSyncState)
+        XCTAssertTrue(session.workingTranscriptProjection.workingRows.isEmpty)
+    }
+
+    @MainActor
     func testReasoningSegmentsFinalizeAndTransportStatusRespectsReasoningLock() {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         session.applyReasoningDelta("Step 1", groupID: "g1")
