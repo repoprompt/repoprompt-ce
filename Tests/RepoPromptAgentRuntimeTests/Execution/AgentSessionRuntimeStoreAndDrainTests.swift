@@ -117,15 +117,25 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         session.runState = .running
         scope.replaceSessions([tab: session])
         func read() -> AgentSessionRuntimeStore.WriterRunState? {
-            store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: id)
+            let scalar = store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: id)
+            let batch = store.writerRunStatesBySessionID(workspaceID: workspace, matching: [id], includingTab: { $0 == tab })
+            XCTAssertEqual(batch[id]?.status, scalar)
+            XCTAssertEqual(batch[id]?.tabID, scalar == nil ? nil : tab)
+            return scalar
         }
         #if DEBUG
             var visits = 0
             store.test_onWriterScopeVisit = { visits += 1 }
         #endif
-        let initial = try XCTUnwrap(read())
+        let initial = try XCTUnwrap(store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: id))
         #if DEBUG
             XCTAssertEqual(visits, 1, "Unrelated scopes must not be visited for a sidebar row")
+            visits = 0
+            XCTAssertEqual(read(), initial)
+            XCTAssertEqual(visits, 2, "Each lookup must resolve only the matching scope")
+            visits = 0
+            XCTAssertTrue(store.writerRunStatesBySessionID(workspaceID: workspace, matching: [UUID()], includingTab: { _ in true }).isEmpty)
+            XCTAssertEqual(visits, 0)
             store.test_onWriterScopeVisit = nil
         #endif
         XCTAssertEqual(initial.state, .running)
@@ -150,6 +160,34 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertNotEqual(try XCTUnwrap(read()).identity, initial.identity)
         scope.beginRetirement()
         XCTAssertNil(read())
+    }
+
+    func testWriterBatchReadsOnlyMatchingSessionIDsAndIncludedTabs() throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let workspace = UUID()
+        let scope = store.makeScope()
+        let ids = [UUID(), UUID(), UUID()]
+        let sessions = ids.enumerated().map { index, id in
+            let session = scope.makeSession(tabID: UUID())
+            session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: id, workspaceID: index == 2 ? UUID() : workspace))
+            return session
+        }
+        scope.replaceSessions(Dictionary(uniqueKeysWithValues: sessions.map { ($0.tabID, $0) }))
+        let expected = try XCTUnwrap(store.writerRunState(workspaceID: workspace, tabID: sessions[0].tabID, sessionID: ids[0]))
+        #if DEBUG
+            var visits = 0
+            store.test_onWriterScopeVisit = { visits += 1 }
+            defer { store.test_onWriterScopeVisit = nil }
+        #endif
+        for candidates in [Set(ids.prefix(2)), Set(ids + [UUID()])] {
+            let batch = store.writerRunStatesBySessionID(workspaceID: workspace, matching: candidates) { $0 != sessions[1].tabID }
+            XCTAssertEqual(batch.count, 1)
+            XCTAssertEqual(batch[ids[0]]?.tabID, sessions[0].tabID)
+            XCTAssertEqual(batch[ids[0]]?.status, expected)
+        }
+        #if DEBUG
+            XCTAssertEqual(visits, 5, "Two requested sessions in the first read and three indexed matches in the second")
+        #endif
     }
 
     func testWriterRunStateInvalidatesOnInstallTransitionAndRemoval() async throws {

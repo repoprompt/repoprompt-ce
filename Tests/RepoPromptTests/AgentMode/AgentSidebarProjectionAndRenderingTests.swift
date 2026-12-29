@@ -998,6 +998,142 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         )
     }
 
+    func testSidebarSignaturesCompareContentAcrossIndependentWindows() {
+        let first = makeViewModel()
+        let second = makeViewModel()
+        var tab = ComposeTabState(id: id(1), name: "First", activeAgentSessionID: id(101))
+        let original = first.memoizedComposeTabMetadataSignatures(for: [tab]).box
+        tab.name = "Second"
+        let renamed = second.memoizedComposeTabMetadataSignatures(for: [tab]).box
+        XCTAssertNotEqual(original, renamed)
+        tab.name = "First"
+        let restored = second.memoizedComposeTabMetadataSignatures(for: [tab]).box
+        XCTAssertEqual(original, restored)
+        XCTAssertFalse(original === restored)
+    }
+
+    func testSidebarTabSignatureMemoizationSkipsRecomputeOnUnchangedArraysAndUpdatesOnMutation() {
+        let now = Date()
+        let viewModel = makeViewModel()
+        let workspaceID = id(500)
+        viewModel.lastKnownWorkspaceSnapshot = WorkspaceModel(id: workspaceID, name: "MemoWS", repoPaths: [])
+        let store = viewModel.ui.sessionSidebar
+
+        var tabs = [
+            ComposeTabState(id: id(1), name: "Alpha", lastModified: now, activeAgentSessionID: id(101)),
+            ComposeTabState(id: id(2), name: "Beta", lastModified: now.addingTimeInterval(-60), activeAgentSessionID: id(102)),
+            ComposeTabState(id: id(3), name: "Draft", lastModified: now.addingTimeInterval(-120))
+        ]
+        let stashed = [
+            StashedTab(
+                id: id(201),
+                tab: ComposeTabState(id: id(11), name: "Archived One", lastModified: now.addingTimeInterval(-3600), activeAgentSessionID: id(111)),
+                stashedAt: now.addingTimeInterval(-300)
+            )
+        ]
+
+        // Initial projection computes signatures once for compose and stashed arrays.
+        let initial = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(1),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(initial.filteredSessions.map(\.title), ["Alpha", "Beta"])
+        XCTAssertEqual(viewModel.test_sidebarComposeTabSignatureRecomputeCount, 1)
+        XCTAssertEqual(viewModel.test_sidebarStashedTabSignatureRecomputeCount, 1)
+
+        // Repeated calls with the same CoW buffers (including search/tab changes and direct sidebarSessions calls)
+        // must reuse the memoized signatures without recomputing.
+        _ = viewModel.sidebarSessions(for: tabs)
+        _ = viewModel.agentChatsSidebarSessions(for: tabs)
+        viewModel.setSessionSidebarSearchText("Al")
+        _ = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(1),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: true,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        viewModel.setSessionSidebarSearchText("")
+        XCTAssertEqual(viewModel.test_sidebarComposeTabSignatureRecomputeCount, 1)
+        XCTAssertEqual(viewModel.test_sidebarStashedTabSignatureRecomputeCount, 1)
+
+        // Mutating an unrelated field (promptText) produces a new CoW buffer but preserves the
+        // sidebar signature box, so row projection cache still hits without rebuilding rows.
+        let rowBuildsBeforePromptEdit = viewModel.test_sidebarSessionRowsBuildCount
+        tabs[0].promptText = "updated prompt text only"
+        _ = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(1),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(viewModel.test_sidebarComposeTabSignatureRecomputeCount, 2)
+        XCTAssertEqual(viewModel.test_sidebarStashedTabSignatureRecomputeCount, 1)
+        XCTAssertEqual(viewModel.test_sidebarSessionRowsBuildCount, rowBuildsBeforePromptEdit)
+
+        // Flipping `isForegroundAgentDraft` on an unbound tab must surface immediately even though
+        // the metadata signature fields did not change.
+        tabs[2].isForegroundAgentDraft = true
+        let withDraft = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(3),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(withDraft.filteredSessions.map(\.tabID), [id(1), id(2), id(3)])
+
+        // Mutating a sidebar-visible field (name) replaces the signature box and updates rendered rows.
+        tabs[0].name = "Alpha Renamed"
+        let renamed = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(1),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(renamed.filteredSessions.first?.title, "Alpha Renamed")
+
+        // Replace the stash with an equally long array while the same search stays active.
+        viewModel.setSessionSidebarSearchText("Revised")
+        let search = store.snapshot
+        func archivedTitles(_ input: [StashedTab]) -> [String] {
+            viewModel.sidebarListProjection(
+                workspaceID: workspaceID, composeTabs: tabs, stashedTabs: input, currentTabID: id(1),
+                sidebarSnapshot: search, archivedSessionsExpanded: true, showComposeTabsWithoutAgentSessions: false
+            ).archivedSessionTabsForRows.map(\.tab.name)
+        }
+        XCTAssertEqual(archivedTitles(stashed), [])
+        var revised = stashed
+        revised[0].tab.name = "Revised title"
+        XCTAssertEqual(archivedTitles(revised), ["Revised title"])
+        XCTAssertEqual(archivedTitles(stashed), [])
+
+        // A temporary empty projection in this workspace preserves the cache. A different
+        // workspace must release retained tab contents even when its arrays are empty.
+        _ = viewModel.memoizedComposeTabMetadataSignatures(for: [])
+        _ = archivedTitles([])
+        XCTAssertNotNil(viewModel.sidebarComposeTabSignaturesMemo)
+        XCTAssertNotNil(viewModel.sidebarStashedTabSignaturesMemo)
+        viewModel.lastKnownWorkspaceSnapshot = WorkspaceModel(id: id(501), name: "Next", repoPaths: [])
+        XCTAssertNil(viewModel.sidebarComposeTabSignaturesMemo)
+        XCTAssertNil(viewModel.sidebarStashedTabSignaturesMemo)
+    }
+
     private func makeViewModel() -> AgentModeViewModel {
         AgentModeViewModel(
             testWindowID: -991,
