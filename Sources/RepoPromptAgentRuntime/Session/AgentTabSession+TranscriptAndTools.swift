@@ -566,7 +566,7 @@ package extension AgentTabSession {
         nextSequenceIndex += 1
         let candidateItems = items + [newItem]
         if commitRepairedSourceItemsIfNeeded(candidateItems, diagnosticContext: "appendItem") {
-            if newItem.kind == .user {
+            if newItem.kind == .user, liveItemIDs.contains(newItem.id) {
                 hasSentFirstMessage = true
                 lastUserMessageAt = newItem.timestamp
             }
@@ -581,7 +581,8 @@ package extension AgentTabSession {
         reconcileIncrementalEphemeralPayload(previousItem: nil, updatedItem: newItem)
         appendToolCorrelationIndexes(for: newItem, at: appendedIndex)
         finishIncrementalSourceItemsMutation(.append(index: appendedIndex, itemKind: newItem.kind))
-        if newItem.kind == .user {
+        // An observer can synchronously withdraw this optimistic input during append.
+        if newItem.kind == .user, liveItemIDs.contains(newItem.id) {
             hasSentFirstMessage = true
             lastUserMessageAt = newItem.timestamp
         }

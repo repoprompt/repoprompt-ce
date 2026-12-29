@@ -1244,6 +1244,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     @ObservationIgnored var unscopedRepromptEnabled = false
     @ObservationIgnored var repromptDispatchTexts: [UUID: String] = [:]
     @ObservationIgnored var repromptDispatchOriginals: [UUID: String] = [:]
+    @ObservationIgnored var foregroundDraftCarriersByAttemptID: [UUID: ComposeTabState] = [:]
     /// Monotonic uptime of the most recent `syncRuntimeMetricsUIState()` push, used to
     /// throttle 40Hz token-estimate UI churn during active streaming.
     @ObservationIgnored var lastStreamingRuntimeMetricsSyncUptime: TimeInterval = 0

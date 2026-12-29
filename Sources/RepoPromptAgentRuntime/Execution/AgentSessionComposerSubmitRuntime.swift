@@ -9,34 +9,56 @@ package protocol AgentPeerComposerInput: AnyObject {
     func restore()
 }
 
+/// Immutable value receipt describing an admitted composer submission attempt.
+package struct AgentComposerSubmitReceipt: Equatable {
+    package let attemptID: UUID
+    package let sourceTabID: UUID
+    package let sourceTabSessionIdentity: ObjectIdentifier
+    package let draftMutationGeneration: UInt64
+    package let route: AgentComposerSubmitTarget.Route
+    package let draftOrigin: AgentComposerSubmitAttempt.DraftOrigin
+    package let expectedWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
+
+    package init(
+        attempt: AgentComposerSubmitAttempt,
+        draftMutationGeneration: UInt64
+    ) {
+        attemptID = attempt.id
+        sourceTabID = attempt.sourceTabID
+        sourceTabSessionIdentity = attempt.sourceTabSessionIdentity
+        self.draftMutationGeneration = draftMutationGeneration
+        route = attempt.target.route
+        draftOrigin = attempt.draftOrigin
+        expectedWriterIdentity = attempt.target.expectedWriterIdentity
+    }
+}
+
 /// A transient claim retains the source of the draft. Execution uses the existing source writer
 /// or the one exact destination writer installed by the first-send handoff.
 @MainActor
 package struct AgentSessionComposerSubmitClaim {
     package let attempt: AgentComposerSubmitAttempt
     package let sourceSession: AgentTabSession
-    package let draftMutationGeneration: UInt64
     package let scope: AgentSessionRuntimeStore.Scope
     package let command: AgentSessionRuntimeStore.Command?
     package let cancellation: AgentComposerStartCancellation
-    package let foregroundDraftCarrierStorage: Any?
 
-    package init(
+    package var receipt: AgentComposerSubmitReceipt {
+        cancellation.receipt
+    }
+
+    fileprivate init(
         attempt: AgentComposerSubmitAttempt,
         sourceSession: AgentTabSession,
-        draftMutationGeneration: UInt64,
         scope: AgentSessionRuntimeStore.Scope,
         command: AgentSessionRuntimeStore.Command?,
-        cancellation: AgentComposerStartCancellation,
-        foregroundDraftCarrierStorage: Any? = nil
+        cancellation: AgentComposerStartCancellation
     ) {
         self.attempt = attempt
         self.sourceSession = sourceSession
-        self.draftMutationGeneration = draftMutationGeneration
         self.scope = scope
         self.command = command
         self.cancellation = cancellation
-        self.foregroundDraftCarrierStorage = foregroundDraftCarrierStorage
     }
 
     package func ownsInput(to session: AgentTabSession) -> Bool {
@@ -105,7 +127,6 @@ package final class AgentSessionComposerSubmitRuntime {
         _ attempt: AgentComposerSubmitAttempt,
         command suppliedCommand: AgentSessionRuntimeStore.Command? = nil,
         presentationRejection: String? = nil,
-        foregroundDraftCarrierStorage: Any? = nil,
         publishesPresentation: Bool = true,
         awaitsExecutor: Bool = false,
         allowsPendingStartWithdrawal: Bool = true
@@ -159,8 +180,8 @@ package final class AgentSessionComposerSubmitRuntime {
         session.activeComposerSubmitAttempt = attempt
         session.composerSubmissionToken = UUID()
         let claim = AgentSessionComposerSubmitClaim(
-            attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration,
-            scope: scope, command: command, cancellation: cancellation, foregroundDraftCarrierStorage: foregroundDraftCarrierStorage
+            attempt: attempt, sourceSession: session,
+            scope: scope, command: command, cancellation: cancellation
         )
         if publishesPresentation { scope.presentation.composerClaimChanged(session) }
         return .claimed(claim)
@@ -195,7 +216,7 @@ package final class AgentSessionComposerSubmitRuntime {
     @discardableResult
     package func clearSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) -> Bool {
         guard claim.attempt.draftOrigin == .session, let scope, isCurrent(claim), claim.scope === scope,
-              claim.sourceSession.draftMutationGeneration == claim.draftMutationGeneration,
+              claim.sourceSession.draftMutationGeneration == claim.receipt.draftMutationGeneration,
               claim.sourceSession.draftText == claim.attempt.rawDraftSnapshot else { return false }
         claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
         claim.cancellation.ownedDraftClearGeneration = claim.sourceSession.draftMutationGeneration
@@ -321,10 +342,12 @@ package final class AgentSessionComposerSubmitRuntime {
               let itemID = cancellation.optimisticUserItemID else { return }
         if let index = session.items.firstIndex(where: { $0.id == itemID }) {
             let row = session.items[index]
-            if !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
-                // A first send may publish on a different tab. Restore to its original composer
-                // while it exists, otherwise keep the files with the exact destination.
-                let source = cancellation.source.flatMap { scope.sessions[$0.tabID] === $0 ? $0 : nil }
+            // A first send can publish on another tab. Only the original composer owns
+            // its workflow. A text-only submission may have consumed it before Stop.
+            let source = cancellation.source.flatMap { scope.sessions[$0.tabID] === $0 ? $0 : nil }
+            let restoreWorkflow = cancellation.peerInput == nil && cancellation.sourceWorkflow != nil && source?.selectedWorkflow == nil
+                && source?.userWorkflowSelectionMutationGeneration == cancellation.sourceWorkflowGeneration
+            if restoreWorkflow || !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
                 let generation = session.bindingTransitionGeneration
                 scope.drafts.restoreRejectedSubmission(
                     session: source ?? session, draftText: source == nil ? "" : cancellation.takeOwedDraft() ?? "",
@@ -336,7 +359,10 @@ package final class AgentSessionComposerSubmitRuntime {
                 guard isCurrent(cancellation, on: session), session.bindingTransitionGeneration == generation,
                       session.items.indices.contains(index), session.items[index].id == itemID else { return }
             }
-            _ = session.removeItem(at: index)
+            let membership = scope.membership(of: session)
+            if let removed = session.removeItem(at: index), membership?.isCurrent == true {
+                cancellation.didRemoveOptimisticInput(removed, from: session)
+            }
         }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == itemID }
         session.isDirty = true
@@ -374,7 +400,7 @@ package final class AgentSessionComposerSubmitRuntime {
               ObjectIdentifier(session) == attempt.sourceTabSessionIdentity,
               session.activeComposerSubmitAttempt?.id == attempt.id,
               let cancellation = session.composerStartCancellation, cancellation.attemptID == attempt.id else { return nil }
-        return .init(attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration, scope: scope, command: nil, cancellation: cancellation, foregroundDraftCarrierStorage: nil)
+        return .init(attempt: attempt, sourceSession: session, scope: scope, command: nil, cancellation: cancellation)
     }
 }
 
@@ -383,9 +409,19 @@ package final class AgentSessionComposerSubmitRuntime {
 /// acknowledges drain, even when Stop has already withdrawn its visible claim.
 /// Inherit main actor isolation from AgentComposerStartCancelling.
 package final class AgentComposerStartCancellation: AgentComposerStartCancelling {
-    package let attemptID: UUID
-    package let sourceTabID: UUID
-    package let sourceObjectIdentity: ObjectIdentifier
+    fileprivate let receipt: AgentComposerSubmitReceipt
+    package var attemptID: UUID {
+        receipt.attemptID
+    }
+
+    package var sourceTabID: UUID {
+        receipt.sourceTabID
+    }
+
+    package var sourceObjectIdentity: ObjectIdentifier {
+        receipt.sourceTabSessionIdentity
+    }
+
     package private(set) var sourceWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
     package private(set) weak var source: AgentTabSession?
     package private(set) weak var destination: AgentTabSession?
@@ -401,6 +437,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     package var peerInput: (any AgentPeerComposerInput)?
     private var stopFence: AgentRunStartStopFence
     package private(set) var optimisticUserItemID: UUID?
+    private var previousUserActivity: (sent: Bool, date: Date?, revision: Int)?
     private var executorEntered: Bool
     private var executionClaimed = false
     private var releaseRequested = false
@@ -415,10 +452,8 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     package private(set) var isFinalized = false
     package let finalized = AgentSessionLinkStopSignal<Void>()
 
-    package init(attempt: AgentComposerSubmitAttempt, source: AgentTabSession, runtime: AgentSessionComposerSubmitRuntime, awaitsExecutor: Bool, allowsPendingStartWithdrawal: Bool) {
-        attemptID = attempt.id
-        sourceTabID = source.tabID
-        sourceObjectIdentity = ObjectIdentifier(source)
+    fileprivate init(attempt: AgentComposerSubmitAttempt, source: AgentTabSession, runtime: AgentSessionComposerSubmitRuntime, awaitsExecutor: Bool, allowsPendingStartWithdrawal: Bool) {
+        receipt = AgentComposerSubmitReceipt(attempt: attempt, draftMutationGeneration: source.draftMutationGeneration)
         sourceBindingGeneration = source.bindingTransitionGeneration
         sourceWorkflow = source.selectedWorkflow
         sourceWorkflowGeneration = source.userWorkflowSelectionMutationGeneration
@@ -543,6 +578,19 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     package func recordOptimisticInput(_ itemID: UUID, on session: AgentTabSession) {
         guard session === runTarget, !isWithdrawn else { return }
         optimisticUserItemID = itemID
+        // Only pre-append registration has evidence of the preceding user turn.
+        previousUserActivity = session.liveItemIDs.contains(itemID) ? nil
+            : (session.hasSentFirstMessage, session.lastUserMessageAt, session.sourceItemsRevision)
+    }
+
+    func didRemoveOptimisticInput(_ item: AgentChatItem, from session: AgentTabSession) {
+        // Require exactly the observed append and removal. Never overwrite a later turn.
+        guard session === runTarget, item.id == optimisticUserItemID, item.kind == .user,
+              let previousUserActivity, session.sourceItemsRevision == previousUserActivity.revision &+ 2,
+              !session.liveItemIDs.contains(item.id), session.lastUserMessageAt == item.timestamp
+        else { return }
+        session.hasSentFirstMessage = previousUserActivity.sent
+        session.lastUserMessageAt = previousUserActivity.date
     }
 
     package func ownsInitialPreparation(on session: AgentTabSession) {
