@@ -308,7 +308,7 @@ pre.code {white-space:pre;tab-size:4}
       </div>
       <div class="searchBox">
         <i data-i="search"></i>
-        <input type="search" id="quickQuery" placeholder="Find a file or search code…" aria-label="Find files or code" autocomplete="off" maxlength="512">
+        <input type="search" id="quickQuery" placeholder="Find files or code…" aria-label="Find files or code" autocomplete="off" maxlength="512">
         <select id="quickKind" aria-label="Search type"><option value="path">Files</option><option value="content">Code</option></select>
         <button id="quickSearch" class="primary icon" aria-label="Search this project"><i data-i="arrow"></i></button>
       </div>
@@ -394,7 +394,7 @@ pre.code {white-space:pre;tab-size:4}
       <section id="explore" class="stack" hidden>
         <div class="between"><h1>Find code</h1><button class="link" id="openPath"><i data-i="file"></i>Open by path</button></div>
         <div id="searchForm" class="searchBox smallSearch" role="search">
-          <i data-i="search"></i><input type="search" id="query" placeholder="File path or literal text" aria-label="Search query" autocomplete="off" maxlength="512">
+          <i data-i="search"></i><input type="search" id="query" placeholder="Path or text" aria-label="Search query" autocomplete="off" maxlength="512">
           <select id="searchKind" aria-label="Search in"><option value="path">Files</option><option value="content">Code</option></select>
           <button type="button" class="primary" id="searchButton">Search</button>
         </div>
@@ -742,6 +742,10 @@ window.addEventListener("message", event => {
 let observer, lastHeight;
 function reportHeight() {
   if (!observer || state.closed) return;
+  // The sticky header grows when a status message wraps. Keep keyboard
+  // focus and scrollIntoView targets below it, including in fixed-height hosts.
+  const inset = Math.ceil(document.querySelector("header").getBoundingClientRect().height) + 5;
+  document.documentElement.style.scrollPaddingTop = inset + "px";
   const dimensions = state.host.containerDimensions;
   if (dimensions?.height != null) {
     lastHeight = undefined;
@@ -777,6 +781,7 @@ async function connect() {
       observer?.disconnect();
       observer = new ResizeObserver(reportHeight);
       observer.observe(document.querySelector("main"));
+      observer.observe(document.querySelector("header"));
       if (!canCall()) throw new Error("This host cannot call local tools.");
     }
     // A pinned sidebar can receive just the resource, with no opener.

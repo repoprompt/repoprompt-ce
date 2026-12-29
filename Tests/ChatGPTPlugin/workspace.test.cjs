@@ -1268,6 +1268,27 @@ test("an inline host can size to a long diff without losing Back or Home",async 
   await wait("landing","Review changes");
 });
 
+test("the fixed header cannot cover a focused control in a long diff or under a notice",async t => {
+  const {el,click,wait,choose} = await fixture(t,{width:320,height:440,diffExtra:20});
+  const reveal = async target => {
+    await target.focus();
+    assert.ok(await target.evaluate(control => {
+      control.scrollIntoView({block:"start"});
+      const rect = control.getBoundingClientRect();
+      const header = document.querySelector("header").getBoundingClientRect();
+      return control === document.activeElement && rect.top >= header.bottom && rect.bottom <= innerHeight;
+    }),"The full control should remain visible below the header");
+  };
+  await click("startChanges");
+  await wait("diffRange","1–12 of 21");
+  await reveal(el("diffList").locator("input[type=checkbox]").nth(5));
+  await click("home");
+  await choose();
+  await click("prepare");
+  await wait("notice","Add a task");
+  await reveal(el("budget"));
+});
+
 test("visible project and connection names are announced and source can receive keyboard focus",async t => {
   const {el,frame,get,click,wait} = await fixture(t,{width:320,height:568,dark:true});
   await wait("projectTitle","Atlas");
