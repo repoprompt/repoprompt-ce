@@ -399,6 +399,34 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testDiscardedTabRejectsLateClaudeTransferWithoutBlockingItsReplacement() async {
+        let tabID = UUID()
+        let lifecycle = ClaudeControllerLifecycleState()
+        let discarded = lifecycle.currentClaudeRuntimeEpoch(for: tabID)
+        lifecycle.discardTabState(for: tabID)
+        let replacement = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
+        replacement.selectedAgent = .claudeCode
+        replacement.providerSessionID = "replacement"
+        let current = lifecycle.currentClaudeRuntimeEpoch(for: tabID)
+        var saves = 0
+
+        lifecycle.beginResumeTransfer(for: tabID, contextEpoch: discarded) {
+            NativeAgentRuntimeSessionRef(sessionID: "old-controller")
+        }
+        await lifecycle.awaitPendingResumeTransfer(for: replacement) { saves += 1 }
+        XCTAssertEqual(replacement.providerSessionID, "replacement")
+        XCTAssertEqual(saves, 0)
+        XCTAssertFalse(lifecycle.hasPendingResumeTransfer(for: tabID))
+
+        lifecycle.beginResumeTransfer(for: tabID, contextEpoch: current) {
+            NativeAgentRuntimeSessionRef(sessionID: "new-controller")
+        }
+        await lifecycle.awaitPendingResumeTransfer(for: replacement) { saves += 1 }
+        XCTAssertEqual(replacement.providerSessionID, "new-controller")
+        XCTAssertEqual(saves, 1)
+    }
+
+    @MainActor
     func testNativeSessionIntentAndLifecycleStateEpochFencing() async {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         session.selectedAgent = .claudeCode
@@ -425,7 +453,10 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         )
         XCTAssertFalse(reconnectIntent.allowsFreshStartRecovery)
         XCTAssertTrue(session.matchesClaudeNativeSessionIntent(reconnectIntent))
-        session.bindingTransitionGeneration &+= 1
+        let generation = session.beginPersistentBindingTransition()
+        session.finishPersistentBindingTransition(generation: generation)
+        XCTAssertFalse(session.bindingTransitionInProgress)
+        XCTAssertNotEqual(session.persistentBindingTransitionToken(), token)
         XCTAssertFalse(session.matchesClaudeNativeSessionIntent(reconnectIntent))
 
         // Direct nonisolated value-level evaluation without MainActor protocol indirection.
