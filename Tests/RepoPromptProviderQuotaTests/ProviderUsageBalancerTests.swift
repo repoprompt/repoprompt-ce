@@ -229,6 +229,43 @@ final class ProviderUsageBalancerTests: XCTestCase {
         try balancer.update(weeklySnapshot(30, resetIn: 24 * 3600), provider: "claude")
         try balancer.update(weeklySnapshot(30, resetIn: 120 * 3600), provider: "codex")
         XCTAssertNil(balancer.usageOverride(options: [codex, claude], strategy: .nearLimits, now: instant))
+
+        // N-pool ranking: a stale starting pool stays put against equal-pace fresh peers,
+        // moves when a peer has genuinely better weekly pace, and prefers fresh over stale destinations.
+        let week: TimeInterval = 604_800
+        let staleStarting = try combinedSnapshot(weeklyUsed: 50, weeklyResetIn: week * 0.5, age: 50 * 60, shortUsed: 10, shortResetIn: 18000)
+        let freshEqual = try combinedSnapshot(weeklyUsed: 50, weeklyResetIn: week * 0.5, age: 0, shortUsed: 0, shortResetIn: 18000)
+        let freshBetter = try combinedSnapshot(weeklyUsed: 10, weeklyResetIn: week * 0.5, age: 0, shortUsed: 0, shortResetIn: 18000)
+        let staleBetter = try combinedSnapshot(weeklyUsed: 10, weeklyResetIn: week * 0.5, age: 50 * 60, shortUsed: 10, shortResetIn: 18000)
+
+        balancer.update(staleStarting, provider: "codex")
+        balancer.update(freshEqual, provider: "claude")
+        XCTAssertEqual(choose(balancer, codex, [codex, claude]), codex, "Stale starting pool must not be repelled at equal weekly pace")
+
+        // With two better-weekly peers (one stale, one fresh), N-pool destination ranking picks the fresh peer.
+        balancer.update(staleBetter, provider: "claude")
+        balancer.update(freshBetter, provider: "antigravity")
+        let agyAccountOption = option("antigravity")
+        XCTAssertEqual(choose(balancer, codex, [codex, claude, agyAccountOption]), agyAccountOption, "Among eligible destinations, fresh beats stale at equal weekly pace")
+    }
+
+    private func combinedSnapshot(
+        weeklyUsed: Double,
+        weeklyResetIn: TimeInterval,
+        age: TimeInterval,
+        shortUsed: Double,
+        shortResetIn: TimeInterval
+    ) throws -> ProviderQuotaSnapshot {
+        let shortReset = ISO8601DateFormatter().string(from: instant.addingTimeInterval(shortResetIn))
+        let weeklyReset = ISO8601DateFormatter().string(from: instant.addingTimeInterval(weeklyResetIn))
+        let json = """
+        {"five_hour":{"utilization":\(shortUsed),"resets_at":"\(shortReset)"},"seven_day":{"utilization":\(weeklyUsed),"resets_at":"\(weeklyReset)"}}
+        """
+        return try ClaudeAccountUsageMapper.snapshot(
+            data: Data(json.utf8),
+            account: .init(lineage: .anthropicFirstParty, opaqueAccountID: nil, credentialProfileID: "test"),
+            observedAt: instant.addingTimeInterval(-age)
+        )
     }
 
     func testManualOnlyServiceWithAdvisoryOptInPermitsOnlyApprovedAdvisoryReads() async throws {

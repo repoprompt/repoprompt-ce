@@ -172,7 +172,16 @@ package enum ProviderUsageBalancePolicy {
     ///
     /// Both weekly spare pace and short-window (5h) pressure map onto the same `q / (1 + q)` scale
     /// where `0.5` represents exact on-pace consumption, `< 0.5` is tight/behind, and `> 0.5` is spare.
-    package static func score(_ reading: Reading, strategy: Strategy) -> Double? {
+    ///
+    /// By default (`penalizeStaleShortWindow == true`, used for candidate destinations and ranking),
+    /// a pool whose short window is stale is scored conservatively (`0.65 * w`) so stale data never
+    /// attracts work. When evaluating a starting pool in `preferPeer`, `penalizeStaleShortWindow` is
+    /// `false` so stale data does not repel work off an otherwise equal or better starting pool.
+    package static func score(
+        _ reading: Reading,
+        strategy: Strategy,
+        penalizeStaleShortWindow: Bool = true
+    ) -> Double? {
         guard reading.known, !reading.blocked else { return nil }
         let weeklyScore: Double? = reading.weeklySparePace.map { pace in
             max(0, pace) / (1 + max(0, pace))
@@ -195,9 +204,16 @@ package enum ProviderUsageBalancePolicy {
             let effectiveShort = s <= 0.5 ? s * max(1.0, 2.0 * w) : max(s, w)
             baseScore = 0.65 * w + 0.35 * effectiveShort
         case let (w?, _) where reading.shortWindowStale:
-            // Short window is declared for this pool but stale/unknown: never allow missing
-            // short-window data to improve the score over any pool with a healthy short window.
-            baseScore = 0.65 * w
+            if penalizeStaleShortWindow {
+                // Destination scoring: never allow stale short-window data to attract work over a
+                // pool with a healthy short window (`0.65 * w < 0.65 * w + 0.35 * effectiveShort`).
+                baseScore = 0.65 * w
+            } else {
+                // Origin scoring: treat a stale short window neutrally (untouched 5h parity:
+                // `w` for `w >= 0.5`, `0.65 * w + 0.35 * 0.5` for `w < 0.5`) so aging alone
+                // never repels work off the starting pool. Always `>= 0.65 * w`, preserving acyclicity.
+                baseScore = 0.65 * w + 0.35 * max(0.5, w)
+            }
         case let (w?, nil):
             // Genuinely weekly-only pool (no short window declared): stays usable at `w` without
             // outscoring an unpressured 5h+weekly pool at the same weekly pace.
@@ -210,7 +226,7 @@ package enum ProviderUsageBalancePolicy {
 
         guard strategy == .expiringQuota,
               !reading.nearLimit,
-              !reading.shortWindowStale,
+              !penalizeStaleShortWindow || !reading.shortWindowStale,
               let resetIn = reading.weeklyResetIn,
               resetIn < 48 * 3600,
               let headroom = reading.weeklyHeadroom,
@@ -290,8 +306,8 @@ package enum ProviderUsageBalancePolicy {
             fallthrough
         case .evenPace:
             guard base.known, peer.known,
-                  let origin = score(base, strategy: strategy),
-                  let destination = score(peer, strategy: strategy) else { return false }
+                  let origin = score(base, strategy: strategy, penalizeStaleShortWindow: false),
+                  let destination = score(peer, strategy: strategy, penalizeStaleShortWindow: true) else { return false }
             return destination - origin >= switchScoreHysteresis
         }
     }

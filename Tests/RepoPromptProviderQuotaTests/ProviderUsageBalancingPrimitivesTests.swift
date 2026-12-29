@@ -251,6 +251,43 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
             "Stale 5h must not receive the expiringQuota score lift"
         )
         XCTAssertTrue(ProviderUsageBalancePolicy.isExpiringSoon(expiringWeeklyOnly))
+
+        // Stale short-window data must neither attract nor repel work:
+        // 1. Equal weekly pace (w = 0.50 and w = 0.30) with a stale starting pool -> stay put.
+        let staleOriginOnPace = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 50, weeklyResetIn: week * 0.5, weeklyAge: 50 * 60, shortUsed: 10, shortResetIn: fiveHours, shortAge: 50 * 60),
+            now: instant
+        )
+        let freshPeerOnPace = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 50, weeklyResetIn: week * 0.5, shortUsed: 0, shortResetIn: nil, shortAge: 0),
+            now: instant
+        )
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: staleOriginOnPace, peer: freshPeerOnPace, strategy: .evenPace), "Aging alone must not repel work off a starting pool at equal weekly pace")
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: staleOriginOnPace, peer: freshPeerOnPace, strategy: .expiringQuota))
+
+        let staleOriginTight = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 78, weeklyResetIn: week * 0.5, weeklyAge: 50 * 60, shortUsed: 10, shortResetIn: fiveHours, shortAge: 50 * 60),
+            now: instant
+        )
+        let freshPeerTight = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 78, weeklyResetIn: week * 0.5, shortUsed: 0, shortResetIn: nil, shortAge: 0),
+            now: instant
+        )
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: staleOriginTight, peer: freshPeerTight, strategy: .evenPace), "Aging alone must not repel work even when weekly pace is below 1.0")
+
+        // Stale starting pool with better weekly pace than fresh peer -> stay put.
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: staleShort, peer: freshPeerOnPace, strategy: .evenPace), "A stale 5h reading must not outweigh a better weekly pace on the starting pool")
+
+        // 2. Much better peer weekly pace with a stale starting pool -> move.
+        XCTAssertTrue(ProviderUsageBalancePolicy.preferPeer(base: staleOriginOnPace, peer: freshUntouched, strategy: .evenPace), "A genuinely much better peer weekly pace still moves work off a stale starting pool")
+
+        // 3. Two stale pools at equal pace -> neither prefers the other.
+        let secondStaleOnPace = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 50, weeklyResetIn: week * 0.5, weeklyAge: 55 * 60, shortUsed: 15, shortResetIn: fiveHours, shortAge: 55 * 60),
+            now: instant
+        )
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: staleOriginOnPace, peer: secondStaleOnPace, strategy: .evenPace))
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: secondStaleOnPace, peer: staleOriginOnPace, strategy: .evenPace))
     }
 
     func testExhaustedPoolUnblocksAfterLimitingWindowResets() {
