@@ -74,6 +74,7 @@ package struct AgentTabSessionUIState {
     package fileprivate(set) var pendingAssistantDelta: String = ""
     package var pendingCodexAssistantScope: CodexItemScope?
     package var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
+    var assistantDeltaMembership: AgentSessionRuntimeStore.MembershipIdentity?
     package var assistantDeltaFlushTask: Task<Void, Never>?
     package var assistantDeltaTaskGeneration: UInt64 = 0
     package var assistantDeltaFlushGeneration: UInt64 = 0
@@ -93,6 +94,7 @@ package struct AgentTabSessionUIState {
         assistantDeltaFlushTask?.cancel()
         assistantDeltaFlushTask = nil
         pendingAssistantDelta = ""
+        assistantDeltaMembership = nil
         codexAssistantCache = nil
     }
 }
@@ -335,6 +337,7 @@ package extension AgentTabSession {
         // Invalidate on any outside write, even a same-length replacement. Keep += in place.
         set {
             uiState.codexAssistantCache?.includingPending = nil
+            uiState.assistantDeltaMembership = nil
             uiState.pendingAssistantDelta = newValue
         }
         _modify {

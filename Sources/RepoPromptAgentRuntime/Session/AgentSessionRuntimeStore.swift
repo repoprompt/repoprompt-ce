@@ -1034,6 +1034,14 @@ package final class AgentSessionRuntimeStore {
             identity.scopeID == id && holdsSlot(session: session, incarnationID: identity.incarnationID, binding: identity.binding)
         }
 
+        /// A terminal hook can still seal accepted text on a removed object. A delayed flush
+        /// requires live membership, and neither operation may follow a new installation.
+        func canSealAssistantDelta(_ identity: MembershipIdentity, for session: AgentTabSession) -> Bool {
+            if holds(identity, for: session) { return true }
+            return identity.scopeID == id && identity.binding == session.persistentSessionBindingIdentity
+                && sessions[session.tabID] !== session && session.writerStore == nil
+        }
+
         /// Presentation follows this installed object through an authorized same-object rebind.
         /// This is not command admission and never follows a removed/reinstalled incarnation.
         package func holdsPresentationIncarnation(of writer: WriterIdentity, session: AgentTabSession) -> Bool {
@@ -1084,6 +1092,13 @@ package final class AgentSessionRuntimeStore {
             }
             guard let session = sessions[tabID] else { return }
             incarnations.install(tabID: tabID, sessionID: session.activeAgentSessionID)
+            // A removed session may still finish its own stream, but its buffered text must
+            // never survive a reinstall, even if this same object is immediately removed again.
+            if let owner = session.uiState.assistantDeltaMembership,
+               store.scopes[owner.scopeID]?.value?.holds(owner, for: session) != true
+            {
+                session.clearPendingAssistantDelta()
+            }
             if let sessionID = session.activeAgentSessionID {
                 store.scopeIDsBySessionID[sessionID, default: []].insert(id)
                 store.invalidateWriterRunState(sessionID: sessionID)
