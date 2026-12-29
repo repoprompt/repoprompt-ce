@@ -44,7 +44,7 @@ package struct MCPWorkspaceApp {
         return MCP.Tool(
             name: Self.openToolName,
             title: "RepoPrompt CE",
-            description: "Open the RepoPrompt CE panel to search code, review changes, prepare context or continue a session. Use when the user asks for the interactive workspace.",
+            description: "Open the RepoPrompt CE panel to browse workspaces, find sessions, read conversations, choose a model, search code or review changes. Use when the user asks for the interactive workspace.",
             inputSchema: .object(["type": .string("object"), "properties": .object([:]), "additionalProperties": .bool(false)]),
             annotations: .init(readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false),
             _meta: Metadata(additionalFields: [
@@ -131,6 +131,12 @@ package struct MCPWorkspaceApp {
         var metadata = result._meta ?? Metadata()
         if let openingTools {
             metadata.fields["repoprompt/tools"] = .array(openingTools.sorted().map(Value.string))
+            // A newer panel can be restored against an older server. Only enable
+            // native paging on an advertised desktop library. Authorization still
+            // belongs to the individual workspace and tool handlers.
+            if openingTools.contains(MCPWindowToolName.agentManage) {
+                metadata.fields["repoprompt/sessionLibrary"] = .int(1)
+            }
             if tool == openToolName { return openingResult(result, metadata: metadata) }
         }
         if let resolvedContext {

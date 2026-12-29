@@ -1167,6 +1167,8 @@ extension AgentManageMCPToolService {
                     rawModel: session.selectedModelRaw,
                     agentKind: session.selectedAgent
                 ),
+                sourceProviderID: session.selectedAgent.rawValue,
+                sourceModelRaw: session.selectedModelRaw,
                 isLive: true
             )
         }
@@ -1201,6 +1203,8 @@ extension AgentManageMCPToolService {
             sourceTabName: sourceTabName,
             sourceAgentName: agentName,
             sourceModelName: modelName,
+            sourceProviderID: persisted.agentKind,
+            sourceModelRaw: persisted.agentModel,
             isLive: false
         )
     }

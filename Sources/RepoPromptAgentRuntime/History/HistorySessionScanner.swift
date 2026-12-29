@@ -444,7 +444,7 @@ package actor HistorySessionScanner: HistorySessionScanning {
     }
 
     /// A registered selection bypasses both the full-inventory cache and its root-scan gate.
-    private func scanRegisteredWorkspace(
+    func scanRegisteredWorkspace(
         matching workspace: String?, requestBudget: HistoryRequestBudget
     ) async throws -> HistoryInventoryScan? {
         guard let workspaceLocations, let raw = workspace?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }

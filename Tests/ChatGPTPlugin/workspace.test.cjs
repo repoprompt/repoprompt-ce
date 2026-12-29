@@ -53,7 +53,79 @@ function serve({html, selected, alternate, options}) {
   for (let i=1;i<=options.savedCount;i++) {
     host.saved.push(saved("BBDD0000-0000-4000-8000-" + String(i).padStart(12,"0"),"Saved " + i));
   }
+  if (options.library) {
+    for (const name of ["history","agent_run"]) if (options.disabled !== name) host.tools.push(name);
+    if (windows[1]) windows[1].workspace.id = "B04C0000-0000-4000-8000-000000000002";
+    host.models = [
+      {name:"Claude Code",available:true,default_model_id:"claudeCode:opus",models:[
+        {model_id:"claudeCode:opus[1m]:high",name:"Claude Opus · 1M · High"},
+        {model_id:"claudeCode:opus:high",name:"Claude Opus · High"},
+        {model_id:"claudeCode:opus:low",name:"Claude Opus · Low"}]},
+      {name:"Google Antigravity",available:true,default_model_id:"antigravity:gemini-4-neon-high",models:[
+        {model_id:"antigravity:gemini-pro-orchestrator-neon",name:"Neon orchestrator"},
+        {model_id:"antigravity:gemini-4-neon-high",name:"Gemini 4 Neon · High"},
+        {model_id:"antigravity:gemini-4-neon-low",name:"Gemini 4 Neon · Low"}]},
+      {name:"Unavailable",available:false,models:[{name:"Do not use",model_id:"unavailable:opus"}]}];
+    const titles = ["Fix cancellation during project switching","Network request retry policy","T60","Migration plan for saved sessions",
+      "T57","Handle missing files in a patch","Improve first launch performance","Test large repository indexing","Review the import workflow",
+      "Settings screen keyboard navigation","Async build queue and timeouts","Refresh account status","Make search case insensitive"];
+    const now = Date.now();
+    host.rows = Array.from({length:options.sessionCount || 44},(_,i) => ({
+      session_id:"A0BC0000-0000-4000-8000-"+String(i+1).padStart(12,"0"),
+      name:titles[i] || "Project session "+(i+1),
+      saved_name:i === 2 ? "PR 485 review" : null,tab_name:titles[i],file_names:i === 4 ? ["SearchIndex.swift","Store.swift"] : [],
+      agent:[{id:"claudeCode",model:"opus"},{id:"codexExec",model:"gpt-6.2"},{id:"antigravity",model:"gemini-4-neon-high"}][i%3],
+      pinned:i === 0 || i === 2,state:i === 1 ? "running" : i === 6 ? "waiting_for_input" : "completed",
+      last_activity:new Date(now - (60+i*37+i*i*9)*60000).toISOString(),saved_turns:i === 0 ? 1 : 2+i%9
+    }));
+    host.run = {session_id:host.rows.at(-1).session_id,run_id:"DCBA0000-0000-4000-8000-000000000001",status:"running"};
+    host.transcript = options.transcript;
+  }
+  function libraryTool(name,args) {
+    if (name === "agent_manage" && args.op === "list_agents") return {agents:host.models};
+    if (name === "agent_manage" && args.op === "list_sessions" && args.library) {
+      const pinned = host.rows.filter(s => s.pinned);
+      const active = host.rows.filter(s => s.state !== "completed");
+      const other = args.context_id === alternate;
+      const pool = other ? [{...host.rows[0],name:"A different project"}] : {recent:host.rows,pinned,active}[args.library];
+      const query = (args.query || "").toLowerCase();
+      const matches = pool.filter(row => [row.name,row.agent.model,row.saved_name,row.state].join(" ").toLowerCase().includes(query));
+      return {workspace_id:host.wrongList ? birch : other ? windows[1].workspace.id : workspace,library:args.library,total_count:host.rows.length,
+        pinned_count:pinned.length,active_count:active.length,matching_count:matches.length,offset:args.offset,
+        sessions:matches.slice(args.offset,args.offset+args.limit)};
+    }
+    if (name === "agent_manage" && args.op === "get_log") {
+      const row = host.rows.find(row => row.session_id === args.session_id);
+      if (!row) throw new Error("Unknown session");
+      const total = row.saved_turns;
+      const offset = args.tail ? Math.max(0,total-args.limit) : args.offset;
+      const n = Math.max(0,Math.min(total-offset,args.limit));
+      const entries = Array.from({length:n},(_,i) => "<user>Question "+(offset+i+1)+"</user><assistant>Reply "+(offset+i+1)+" for "+row.name+"</assistant>");
+      return {session_id:row.session_id,name:row.saved_name || row.name,agent:row.agent,turn_offset:offset,returned_turn_count:n,total_turns:total,
+        transcript_xml:host.transcript || "<transcript>"+entries.join("\n")+"</transcript>"};
+    }
+    if (name === "history") {
+      const archived = args.workspace === birch.toLowerCase();
+      if (!archived && args.workspace !== workspace) throw new Error("History requires a workspace UUID");
+      const base = {session_name:archived ? "Birch release notes" : "Atlas saved draft",session_id:host.rows[7].session_id};
+      if (args.op === "list_sessions") return {sessions:[{...base,turn_count:6,agent_kind:"claudeCode",agent_model:"opus"}],
+        sessions_scanned:50,scan_truncated:args.max_sessions_scanned === 50};
+      if (args.op === "search") return {results:[{...base,turn_index:2,role:"assistant",snippet:"Found the original changelog."}]};
+      if (args.op === "get_session") {
+        const n = args.around_turn;
+        return {...base,total_turns:6,returned_turn_start:n,returned_turn_end:n,turns:[{turn_index:n,request_text:"Saved question "+(n+1),
+          entries:[{role:"assistant",text:"Saved reply "+(n+1)+" for "+base.session_name}],entries_omitted:n === 2 ? 3 : 0}]};
+      }
+    }
+    if (name === "agent_run") {
+      if (args.op === "steer") host.run.session_id = args.session_id;
+      if (args.op === "start" && host.loseTask) throw new Error("Lost reply");
+      return host.run;
+    }
+  }
   function tool(name,args) {
+    const result = options.library && libraryTool(name,args);
+    if (result) return result;
     if (name === "manage_workspaces") {
       if (args.action === "list") return {status:"ok",action:"list",workspaces:host.saved};
       if (args.action !== "switch" || args.workspace !== birch.toLowerCase() || !args.open_in_new_window || args.window_id) {
@@ -157,9 +229,12 @@ function serve({html, selected, alternate, options}) {
     if (name === "oracle_chat_log") return {chat_id:"o1",context_id:options.wrongChat ? alternate : selected,messages:[{role:"assistant",content:"Check the task handler."}]};
     throw new Error("Unexpected call " + name + " " + args.op);
   }
-  const reply = (data,meta) => options.structured
+  const reply = (data,meta) => {
+    if (options.library && meta["repoprompt/tools"]) meta["repoprompt/sessionLibrary"] = 1;
+    return options.structured
     ? {structuredContent:data,content:[],_meta:meta}
     : {content:[{type:"text",text:JSON.stringify(data)}],_meta:meta};
+  };
   window.addEventListener("message",({data,source}) => {
     if (source !== iframe.contentWindow || data?.jsonrpc !== "2.0") return;
     const {id,method,params} = data;
@@ -169,7 +244,7 @@ function serve({html, selected, alternate, options}) {
         host.info = params;
         if (options.earlyOpener) host.send({method:"ui/notifications/tool-result",params:{
           content:[{type:"text",text:"Open the workspace panel."}],
-          _meta:{"repoprompt/tools":host.tools,"repoprompt/discovery":{windows,binding:host.binding}}
+          _meta:{"repoprompt/tools":host.tools,"repoprompt/sessionLibrary":options.library ? 1 : 0,"repoprompt/discovery":{windows,binding:host.binding}}
         }});
         host.send({id,result:{
           protocolVersion:"2026-01-26",
@@ -226,6 +301,12 @@ function serve({html, selected, alternate, options}) {
 }
 async function fixture(t,options = {}) {
   const page = await browser.newPage({viewport:{width:options.width || 1040,height:options.height || 980}});
+  if (options.virtualTime) await page.clock.install();
+  // Hold the panel's cache clock steady across user actions on a slow host.
+  // Keep animation frames, browser automation and network timeouts on real time.
+  if (options.fixedCacheClock) await page.addInitScript(() => {
+    if (window !== window.top) Object.defineProperty(performance,"now",{value:() => 1000});
+  });
   page.setDefaultTimeout(12000);
   const errors = [];
   page.on("pageerror",e => errors.push(e.message));
@@ -561,12 +642,12 @@ test("git and session views use read-only scoped calls and bounded logs",async t
   await shot("git");
   await frame.locator('[data-page="sessions"]').click();
   await wait("activity","Inspect Client");
-  await el("activity").getByText("Read recent log").click();
+  await el("activity").locator("button.sessionRow").click();
   await wait("log","Review completed");
   await click("back");
   await click("oracles");
   await wait("activity","Check cancellation");
-  await el("activity").getByText("Read recent log").click();
+  await el("activity").locator("button.sessionRow").click();
   await wait("log","task handler");
   await click("back");
   await click("workflows");
@@ -656,11 +737,14 @@ test("a large payload fails closed and never falls back to filenames or a trunca
   assert.deepEqual(await get(() => fixture.delivered),[]);
 });
 
-test("a restored sidebar with 1,676 tabs shows a single project and can search inactive sessions",async t => {
+test("a restored sidebar groups 1,676 tabs into projects and can search inactive sessions",async t => {
   const {el,get,click,wait,shot,frame} = await fixture(t,{tabCount:1676,restored:true,dark:true,width:1376,height:740});
   await wait("projectTitle","Atlas");
   assert.equal(await el("tabLabel").textContent(),"API migration");
-  assert.ok(await frame.locator("button:visible").count() <= 11);
+  assert.equal(await el("workspaceList").locator("button").count(),2);
+  assert.equal(await el("workspaceList").locator("[aria-current=true]").count(),1);
+  assert.doesNotMatch(await el("workspaceList").innerText(),/Background session/);
+  assert.equal(await frame.locator("#choices button:visible").count(),0);
   assert.doesNotMatch(await frame.locator("main").innerText(),/Background session|enabled tools|1,676/);
   assert.deepEqual(await get(() => fixture.calls),[]);
   const boot = await get(() => fixture.bootstrap);
@@ -927,7 +1011,7 @@ test("an excerpt or session is reviewed independently of selection and revalidat
   const {el,get,click,wait,shot} = await fixture(t);
   await click("startSessions");
   await wait("activity","Inspect Client");
-  await el("activity").getByText("Read recent log").click();
+  await el("activity").locator("button.sessionRow").click();
   await wait("log","Review completed");
   await click("askLog");
   await wait("preview","Review completed");
@@ -1053,14 +1137,14 @@ test("long sessions open at the end, page without overlap and verify only the ch
   const {el,get,click,wait,shot} = await fixture(t,{turns:12,sessionCount:17});
   await click("startSessions");
   await wait("activity","Inspect Client");
-  assert.equal(await el("activity").locator(".file").count(),15);
+  assert.equal(await el("activity").locator("button.sessionRow").count(),15);
   await el("sessionFilter").fill("Session 17");
   await wait("sessionMatches","0 of 15");
   await click("moreSessions");
   await wait("sessionMatches","1 of 17");
   await el("sessionFilter").fill("test-model");
   await wait("activity","Inspect Client");
-  await el("activity").getByText("Read recent log").filter({visible:true}).click();
+  await el("activity").locator("button.sessionRow").filter({visible:true}).click();
   await wait("logNote","Turns 8–12 of 12");
   await wait("log","Turn 12");
   assert.doesNotMatch(await el("log").textContent(),/Turn 7/);
@@ -1073,7 +1157,8 @@ test("long sessions open at the end, page without overlap and verify only the ch
   await wait("logNote","Turns 1–2 of 12");
   assert.equal(await el("olderTurns").isDisabled(),true);
   await click("askLog");
-  await wait("preview","<user>Turn 2</user>");
+  await wait("preview","You\nTurn 2");
+  assert.doesNotMatch(await el("preview").textContent(),/<user>|<transcript>/);
   await click("attach");
   await wait("notice","attachment");
   assert.deepEqual(await get(() => fixture.calls.filter(c => c.arguments.op === "get_log").map(c => [c.arguments.offset,c.arguments.limit])),
@@ -1101,7 +1186,7 @@ test("Oracle log from the wrong tab stays out of preview",async t => {
   await click("startSessions");
   await click("oracles");
   await wait("activity","Check cancellation");
-  await el("activity").getByText("Read recent log").click();
+  await el("activity").locator("button.sessionRow").click();
   await wait("notice","another session or tab");
   assert.equal(await el("transcript").isVisible(),false);
   assert.equal(await el("log").textContent(),"");
@@ -1196,7 +1281,7 @@ test("refresh stays in the reader and follows log pages, while source reads rema
   await click("startSessions");
   await wait("activity","Inspect Client");
   await el("sessionFilter").fill("test-model");
-  await el("activity").locator(".file:visible").getByText("Read recent log").click();
+  await el("activity").locator("button.sessionRow:visible").click();
   await wait("logNote","Turns 15–19");
   await get(() => { fixture.turns = 22; });
   await click("refresh");
@@ -1593,4 +1678,554 @@ test("an initializing graph keeps Read lines available and a single changed file
   assert.equal(await el("askSource").isVisible(),false);
   await click("read");
   await wait("source","func load");
+});
+
+const library = {library:true,saved:true,tabCount:1676,sessionCount:2107,restored:true,dark:true};
+const sampleLog = [
+  "<transcript><user>"+("Please review the change carefully. ".repeat(40))+"</user>",
+  "<assistant>I’ll inspect the implementation.</assistant><system>Ran commands</system>",
+  '<tool_call name="bash">{"exitCode":0,"summary_text":"bash · success","summary_only":true,"processId":"123"}</tool_call>',
+  '<tool_call name="read_file">{"path":"Source.swift"}</tool_call>',
+  "<assistant>### Summary\n\nThe **last** result includes \x60safe()\x60 and &lt;img src=x&gt;.",
+  "- Recheck status\n- Reopen the workspace\n\n\x60\x60\x60swift\nlet n = 2\n\x60\x60\x60",
+  "| Name | Status |\n|---|---|\n| Branch | Ready |",
+  "[outside](https://example.com) ![external](https://example.com/image.png) &lt;script&gt;bad()&lt;/script&gt;</assistant>",
+  "<error>Failed to scan one file.</error><note>2 items omitted.</note></transcript>"
+].join("\n");
+
+test("library groups projects, pages across thousands and never reads a transcript to draw rows",async t => {
+  const {el,wait,get,click} = await fixture(t,{...library,fixedCacheClock:true});
+  await wait("homeList","PR 485 review");
+  await wait("workspaceList","Birch");
+  assert.equal(await el("workspaceList").locator("button").count(),3);
+  assert.equal(await el("homeList").locator("button").count(),12);
+  assert.match(await el("homeList").innerText(),/Claude Opus/);
+  assert.match(await el("homeList").innerText(),/SearchIndex\.swift/);
+  assert.doesNotMatch(await el("workspaceList").textContent(),/Archived|Bad ID|Background session|Already open/);
+  assert.equal(await el("choices").locator("button").count(),0);
+  assert.equal(await el("targets").locator("button").count(),0);
+  assert.deepEqual(await get(() => fixture.calls.map(c => c.arguments.op || c.arguments.action).sort()),["list","list_sessions"]);
+  await el("homePages").getByText("Next").click();
+  await wait("homeList","Project session 24");
+  await el("homeGroups").getByText("Pinned").click();
+  await wait("homeList","PR 485 review");
+  assert.equal(await el("homeList").locator("button").count(),2);
+  await el("homeGroups").getByText("Active").click();
+  await wait("homeList","Needs input");
+  assert.doesNotMatch(await el("homeList").innerText(),/Completed/);
+  await el("homeGroups").getByText("Recent").click();
+  await wait("homeList","PR 485 review");
+  await el("homeFilter").fill("Project session 2099");
+  await wait("homeList","Project session 2099");
+  assert.equal(await el("homeList").locator("button").count(),1);
+  const calls = await get(() => fixture.calls.filter(c => c.name === "agent_manage").map(c => c.arguments));
+  assert.ok(calls.every(args => args.op === "list_sessions" && args.limit === 12 && args.context_id === selected));
+  assert.equal(calls.filter(args => !args.query && args.library === "recent" && !args.offset).length,1);
+  assert.equal(calls.at(-1).query,"Project session 2099");
+  await click("startSessions");
+  await wait("activity","Project session 30");
+  await el("sessionFilter").fill("PR 485");
+  await wait("sessionMatches","1 match");
+  await el("activity").locator("button:visible").click();
+  await wait("logTitle","PR 485");
+  await click("back");
+  assert.equal(await el("sessionFilter").inputValue(),"PR 485");
+  await click("back");
+  assert.equal(await el("homeFilter").inputValue(),"Project session 2099");
+});
+
+test("library warm Back and repeated reads reuse the page, refresh and share bypass it",async t => {
+  const {el,wait,get,click} = await fixture(t,{...library,earlyOpener:true,restored:false,fixedCacheClock:true});
+  await wait("homeList","PR 485 review");
+  const first = el("homeList").locator("button").first();
+  await first.click();
+  await wait("log","Reply 1");
+  await click("back");
+  await first.click();
+  await wait("log","Reply 1");
+  const calls = () => get(() => fixture.calls.map(c => c.arguments.op || c.arguments.action).sort());
+  assert.deepEqual(await calls(),["get_log","list","list_sessions"]);
+  const page = await get(() => fixture.calls.find(c => c.arguments.op === "get_log").arguments);
+  assert.equal(page.tail,true);
+  assert.ok(!Object.hasOwn(page,"offset"));
+  await click("askLog");
+  await get(() => { fixture.rows[0].saved_turns = 8; });
+  await click("send");
+  await wait("notice","Nothing was sent");
+  await wait("preview","Reply 8");
+  assert.equal((await get(() => fixture.delivered)).length,0);
+  await click("back");
+  await wait("logNote","Turns 4–8 of 8");
+  await click("olderTurns");
+  await wait("logNote","Turns 1–3 of 8");
+  await click("home");
+  await get(() => { fixture.rows[0].name = "New label in CE"; });
+  await click("refresh");
+  await wait("homeList","New label in CE");
+  await first.click();
+  await wait("log","New label in CE");
+  assert.equal((await calls()).filter(op => op === "get_log").length,4);
+});
+
+test("library transcript renders dialogue and Markdown, folds activity, finds messages and shares only reviewed prose",async t => {
+  const {el,get,wait,click,frame} = await fixture(t,{...library,transcript:sampleLog});
+  await wait("homeList","PR 485 review");
+  await el("homeList").locator("button").first().click();
+  await wait("log","Failed to scan");
+  const log = el("log");
+  assert.equal(await log.locator("h2").textContent(),"Summary");
+  assert.equal(await log.locator("li").count(),2);
+  assert.equal(await log.locator("code").textContent(),"safe()");
+  assert.equal(await log.locator("table td").last().textContent(),"Ready");
+  assert.equal(await log.locator(".codeBlock pre").textContent(),"let n = 2");
+  assert.equal(await log.locator("img,script,iframe,a").count(),0);
+  assert.equal(await log.locator(".work[open]").count(),0);
+  assert.match(await log.innerText(),/2 tool calls/);
+  assert.doesNotMatch(await log.innerText(),/processId|summary_only|I’ll inspect|Ran commands/);
+  assert.match(await log.innerText(),/2 items omitted/);
+  await log.getByText("Show full prompt").click();
+  assert.equal(await log.locator(".user.fullText").count(),1);
+  await click("readMode");
+  assert.match(await log.innerText(),/bash · success/);
+  assert.doesNotMatch(await log.innerText(),/processId/);
+  await click("readMode");
+  await click("findMessage");
+  await el("logFilter").fill("inspect");
+  await wait("logMatches","1 of 1");
+  assert.equal(await log.locator(".work[open]").count(),1);
+  await el("logFilter").press("Escape");
+  assert.equal(await el("logSearch").isVisible(),false);
+  await log.getByText("Use reply").click();
+  await wait("preview","Selected reply");
+  assert.doesNotMatch(await el("preview").textContent(),/Please review|Ran commands|<transcript>/);
+  await click("attach");
+  await wait("notice","attachment");
+  const text = await get(() => fixture.delivered[0].params.content[0].text);
+  assert.ok(text.includes("**last**") && !text.includes("Please review"));
+  await click("askLog");
+  await wait("preview","Please review");
+  assert.doesNotMatch(await el("preview").textContent(),/processId|system>|Ran commands|I’ll inspect/);
+  await click("back");
+  await el("relatedSessions").locator("button").nth(2).click();
+  await wait("logTitle","PR 485 review");
+  assert.equal(await frame.locator("#relatedSessions [aria-current=true]").count(),1);
+  await click("returnList");
+  await el("homeShelf").waitFor();
+});
+
+test("library history searches the selected saved workspace without opening, binding or delegating",async t => {
+  const {el,get,wait,click} = await fixture(t,library);
+  await wait("workspaceList","Birch");
+  await el("workspaceFilter").fill("bir");
+  await el("workspaceFilter").press("Enter");
+  await wait("savedRows","Birch release notes");
+  await wait("savedNotice","Partial");
+  await el("savedNotice").getByText("Search more").click();
+  await wait("savedNotice",/^1 saved session[s]?$/);
+  await el("savedQuery").fill("original");
+  await el("savedQuery").press("Enter");
+  await wait("savedRows","changelog");
+  await el("savedRows").locator("button").click();
+  await wait("log","Saved reply 3");
+  await wait("log","3 events left out");
+  assert.equal(await el("askModelLog").isVisible(),false);
+  assert.equal(await el("followSession").isVisible(),false);
+  await click("askLog");
+  await wait("preview","RepoPrompt CE · Birch");
+  assert.doesNotMatch(await el("preview").textContent(),/Atlas|Window 3/);
+  assert.equal(await el("previewModel").isVisible(),false);
+  await click("back");
+  await click("newerTurns");
+  await wait("log","Saved reply 4");
+  await click("back");
+  await wait("savedRows","changelog");
+  assert.equal(await el("savedQuery").inputValue(),"original");
+  await click("back");
+  await wait("projectTitle","Atlas");
+  const calls = await get(() => fixture.calls.map(c => c.arguments));
+  assert.ok(calls.every(args => args.action !== "switch" && !["bind","start","steer"].includes(args.op)));
+  assert.ok(calls.filter(args=>args.workspace).every(args=>args.workspace==="cdef0000-0000-4000-8000-000000000003" && args.context_id===selected));
+  assert.equal(calls.filter(args => args.op === "search").length,1);
+  await click("startSessions");
+  await click("archive");
+  await wait("activity","Atlas saved draft");
+  assert.equal((await get(() => fixture.calls.at(-1).arguments)).workspace,"ABCD0000-0000-4000-8000-000000000001");
+});
+
+
+test("library delegation resolves an explicit mention, checks the provider and delivers only on a click",async t => {
+  const {el,get,click,wait} = await fixture(t,library);
+  await wait("homeList","PR 485 review");
+  await click("newTask");
+  await wait("suggested","@neon");
+  await click("browseModels");
+  assert.doesNotMatch(await el("targets").innerText(),/Do not use/);
+  await el("modelSearch").fill("pro-orchestrator");
+  assert.equal(await el("targets").locator("button").count(),1);
+  await el("taskMessage").fill("@opus Review the failure.");
+  await wait("selectedModel","claudeCode:opus:high");
+  assert.equal(await el("taskMessage").inputValue(),"Review the failure.");
+  await click("inspectTask");
+  await wait("outbound","Advice only.");
+  await wait("launchNote","Claude Opus · High in Atlas");
+  assert.equal(await el("dispatchHeading").evaluate(heading => document.activeElement === heading),true);
+  await el("dispatchHeading").press("Enter");
+  const text = await el("outbound").textContent();
+  assert.doesNotMatch(text,/Private CE prompt|@opus|PR 485|Original transcript/);
+  assert.equal((await get(() => fixture.calls.filter(c => c.name === "agent_run"))).length,0);
+  await click("dispatch");
+  await wait("runMeta","Running");
+  const args = await get(() => fixture.calls.find(c => c.name==="agent_run").arguments);
+  assert.deepEqual(args,{op:"start",session_name:"Review the failure.",model_id:"claudeCode:opus:high",detach:true,
+    message:text,context_id:selected,_rawJSON:true});
+  assert.equal(await get(() => fixture.calls.filter(c => c.arguments.op === "list_agents").length),2);
+  await get(() => { fixture.run.status="completed"; fixture.run.assistant_text="**Actionable** review"; });
+  await click("poll");
+  await wait("answer","Actionable");
+  assert.equal(await el("answer").locator("strong").textContent(),"Actionable");
+  await click("shareAnswer");
+  await wait("preview","**Actionable**");
+  await get(() => { fixture.run.assistant_text="An updated review"; });
+  await click("attach");
+  await wait("notice","Nothing was sent");
+  assert.equal(await get(() => fixture.delivered.length),0);
+  await wait("preview","An updated review");
+  await click("attach");
+  await wait("notice","attachment");
+  assert.equal(await get(() => fixture.delivered.length),1);
+  await click("back");
+  await wait("homeList","PR 485 review");
+  assert.equal(await el("compose").isVisible(),false);
+  await el("runningTasks").locator("button").first().click();
+  await wait("answer","An updated review");
+  await click("replyTask");
+  await el("taskMessage").fill("Add a test plan.");
+  await click("inspectTask");
+  await click("dispatch");
+  await wait("runMeta","Completed");
+  const steer = await get(() => fixture.calls.filter(c => c.arguments.op === "steer").map(c => c.arguments));
+  assert.equal(steer.length,1);
+  assert.equal(steer[0].session_id,await get(() => fixture.run.session_id));
+  assert.ok(!("model_id" in steer[0]));
+});
+
+test("library Neon handoff never substitutes another model or sends after provider or project changes",async t => {
+  const {get,el,click,wait} = await fixture(t,library);
+  await wait("homeList","PR 485 review");
+  await click("newTask");
+  await wait("suggested","@neon");
+  await el("taskMessage").fill("@neon: Inspect failure paths.");
+  await wait("selectedModel","antigravity:gemini-4-neon-high");
+  await click("inspectTask");
+  await get(() => { fixture.models[1].available = false; });
+  await click("dispatch");
+  await wait("notice","Nothing was sent");
+  assert.ok(!(await el("suggested").innerText()).includes("@neon"));
+  assert.ok(await el("inspectTask").isDisabled());
+  await el("taskMessage").fill("@neon Inspect failure paths.");
+  await wait("modelNotice","No unique");
+  assert.ok(await el("inspectTask").isDisabled());
+  await el("suggested").getByText("@opus").click();
+  await click("inspectTask");
+  await get(() => { fixture.windows[0].tabs.at(-1).repo_paths=["/Projects/Moved"]; });
+  await click("dispatch");
+  await wait("notice","Nothing was sent");
+  assert.equal(await get(() => fixture.calls.filter(c => c.name === "agent_run").length),0);
+});
+
+test("library model chooser caches availability but always verifies fresh context for a send",async t => {
+  const {get,el,click,wait} = await fixture(t,library);
+  await wait("homeList","PR 485 review");
+  await click("newTask");
+  await wait("suggested","@neon");
+  await click("back");
+  await el("homeList").locator("button").first().click();
+  await wait("log","Reply 1");
+  await click("askModelLog");
+  await wait("suggested","@neon");
+  assert.equal(await get(() => fixture.calls.filter(c => c.arguments.op==="list_agents").length),1);
+  await el("taskMessage").fill("@neon Check this answer");
+  await click("inspectTask");
+  await wait("outbound","Reply 1");
+  await get(() => { fixture.transcript="<transcript><assistant>A new answer</assistant></transcript>"; });
+  await click("dispatch");
+  await wait("notice","Nothing was sent");
+  assert.equal(await get(() => fixture.calls.filter(c => c.name === "agent_run").length),0);
+  await el("useExcerpt").uncheck();
+  await click("inspectTask");
+  assert.doesNotMatch(await el("outbound").textContent(),/answer for|Question 1|Reply 1|new answer/);
+  await click("dispatch");
+  await wait("runMeta","Running");
+  const launch = await get(() => fixture.calls.find(c => c.name === "agent_run").arguments);
+  assert.equal(launch.model_id,"antigravity:gemini-4-neon-high");
+  assert.doesNotMatch(launch.message,/Question 1|Reply 1|new answer/);
+  assert.equal(await get(() => fixture.delivered.length),0);
+});
+
+test("library no duplicate paid starts after a lost response or late completion",async t => {
+  const {get,el,click,wait,page} = await fixture(t,library);
+  await wait("homeList","PR 485 review");
+  await click("newTask");
+  await wait("suggested","@neon");
+  await el("taskMessage").fill("@neon Check for regressions");
+  await click("inspectTask");
+  await get(() => { fixture.loseTask = true; });
+  await click("dispatch");
+  await wait("notice","Check CE before");
+  assert.ok(await el("dispatch").isDisabled());
+  await click("changeTask");
+  assert.ok(await el("inspectTask").isDisabled());
+  assert.equal(await get(() => fixture.calls.filter(c => c.arguments.op==="start").length),1);
+  await click("checkedCE");
+  await click("inspectTask");
+  await get(() => { fixture.loseTask = false; fixture.hold = "agent_run"; fixture.holdOp = "start"; });
+  await click("dispatch");
+  await page.waitForFunction(() => !!fixture.pending);
+  await click("home");
+  await get(() => { fixture.hold=null;fixture.send(fixture.pending); });
+  await wait("runningTasks","Check for regressions");
+  assert.equal(await el("runDetail").isVisible(),false);
+  assert.equal(await el("compose").isVisible(),false);
+  assert.equal(await get(() => fixture.calls.filter(c => c.arguments.op==="start").length),2);
+});
+
+test("library permissions purge all cached rows, messages and models on loss of access",async t => {
+  const {get,el,click,wait} = await fixture(t,library);
+  await wait("homeList","PR 485 review");
+  await el("homeList").locator("button").first().click();
+  await wait("log","Reply 1");
+  await click("askModelLog");
+  await wait("suggested","@opus");
+  await el("taskMessage").fill("@opus Private task");
+  await click("inspectTask");
+  await wait("outbound","Private task");
+  await get(() => {
+    fixture.tools=fixture.tools.filter(n=>!["agent_run","agent_manage","manage_workspaces","history"].includes(n));
+    fixture.send({method:"notifications/tools/list_changed",params:{}});
+  });
+  await wait("offlineTitle","Reconnect");
+  for (const id of ["workspaceList","homeList","activity","log","relatedSessions","outbound","targets","suggested","answer","preview"]) {
+    assert.equal(await el(id).textContent(),"",id);
+  }
+  assert.equal(await el("taskMessage").inputValue(),"");
+  await click("retry");
+  await wait("projectTitle","Atlas");
+  assert.equal(await el("homeShelf").isVisible(),false);
+  assert.equal(await el("newTask").isVisible(),false);
+  assert.equal(await el("workspaceList").locator("button").count(),2);
+});
+
+test("library ignores stale and mismatched replies, coalesces identical searches and clears when switching projects",async t => {
+  const {el,get,page,wait,click} = await fixture(t,library);
+  await wait("homeList","PR 485 review");
+  await get(() => { fixture.hold = "agent_manage"; fixture.holdOp = "list_sessions"; });
+  const active = el("homeGroups").getByText("Active");
+  await active.click();
+  await page.waitForFunction(() => !!fixture.pending);
+  await active.click();
+  await get(() => { fixture.hold = null; });
+  await el("homeGroups").getByText("Pinned").click();
+  await wait("homeList","PR 485 review");
+  await get(() => { fixture.send(fixture.pending); fixture.pending = null; });
+  assert.equal(await get(() => fixture.calls.filter(c => c.arguments.library==="active").length),1);
+  await get(() => { fixture.wrongList = true; });
+  await el("homeFilter").fill("Review");
+  await wait("homeResults","did not confirm");
+  assert.equal(await el("homeList").textContent(),"");
+  await get(() => { fixture.wrongList = false; });
+  await el("homeResults").getByText("Try again").click();
+  await wait("homeList","PR 485 review");
+  assert.doesNotMatch(await el("homeList").textContent(),/Network request retry/);
+  await get(() => { fixture.hold = "agent_manage"; });
+  await el("homeFilter").fill("Fix");
+  await page.waitForFunction(() => !!fixture.pending);
+  await get(() => { fixture.hold = null; });
+  await el("workspaceList").getByText("Sample",{exact:true}).click();
+  await wait("homeList","A different project");
+  await get(() => { fixture.send(fixture.pending); fixture.pending=null; });
+  assert.equal(await el("homeFilter").inputValue(),"");
+  await wait("projectTitle","Sample");
+  assert.doesNotMatch(await el("homeList").innerText(),/PR 485|Fix cancellation/);
+  await click("back");
+  await wait("homeList","PR 485 review");
+  assert.equal(await get(() => fixture.calls.filter(c => c.arguments.context_id==="AAAA0000-0000-4000-8000-000000000001" && c.arguments.library==="recent").length),2);
+});
+
+test("library expiring pages and active transcripts refresh without expiring the workspace directory",async t => {
+  const {el,get,page,wait,click,frame} = await fixture(t,{...library,virtualTime:true});
+  await wait("homeList","Network request retry");
+  const open = () => el("homeList").getByText("Network request retry policy").click();
+  await open();
+  await wait("log","Reply 3");
+  await click("back");
+  await get(() => { fixture.rows[1].saved_turns=4; });
+  await page.clock.fastForward(5000);
+  await open();
+  await wait("log","Reply 4");
+  await click("back");
+  await wait("homeList","4 turns");
+  // Active rows on the first page must not shorten the lifetime of Pinned,
+  // and visiting Pinned must not lengthen the lifetime of the active page.
+  const show = async section => {
+    await el("homeGroups").getByText(section).click();
+    await frame.locator("#homeList:not([aria-busy])").waitFor();
+  };
+  await show("Pinned");
+  const totals = () => get(() => fixture.calls.filter(c => c.arguments.library).map(c => c.arguments.library));
+  const before = await totals();
+  await page.clock.fastForward(5000);
+  await show("Recent");
+  assert.deepEqual(await totals(),[...before,"recent"]);
+  await page.clock.fastForward(5000);
+  await show("Pinned");
+  assert.deepEqual(await totals(),[...before,"recent"]);
+  assert.equal(await get(() => fixture.calls.filter(c => c.arguments.action==="list").length),1);
+  assert.equal(await get(() => fixture.calls.filter(c => c.arguments.op==="get_log").length),2);
+  await click("newTask");
+  await wait("suggested","@neon");
+  await page.clock.fastForward(62000);
+  await click("back");
+  await page.waitForFunction(() => fixture.calls.filter(c=>c.arguments.action==="list").length===2);
+});
+
+test("library uses short-lived paths and tree results, never replays a content search with selection effects",async t => {
+  const {el,wait,get,click} = await fixture(t,library);
+  await wait("homeList","PR 485 review");
+  for (let n=0;n<2;n++) {
+    await click("browse");
+    await wait("results","Parser.swift");
+    await click("treeButton");
+    await wait("tree","Parser.swift");
+    await click("home");
+  }
+  const operations = () => get(() => fixture.calls.filter(c=>c.name==="file_search" || c.name==="get_file_tree").map(c=>c.arguments.mode));
+  assert.deepEqual(await operations(),["path","auto"]);
+  await click("refresh");
+  await click("browse");
+  await wait("results","Parser.swift");
+  await el("searchKind").selectOption("content");
+  await el("query").fill("Parser");
+  for (let n=0;n<2;n++) {
+    await click("searchButton");
+    await wait("results","onerror=alert");
+  }
+  assert.deepEqual(await operations(),["path","auto","path","content","content"]);
+});
+
+test("library active saved workspace stays highlighted across projects and narrow layouts never overflow",async t => {
+  for (const width of [320,766,1280]) {
+    const {frame,el,wait,click} = await fixture(t,{...library,width,height:660,savedCount:12,transcript:sampleLog});
+    await wait("homeList","PR 485 review");
+    const fits = async () => {
+      const extra = await frame.locator("body").evaluate(node => node.scrollWidth - innerWidth);
+      assert.ok(extra <= 1,"overflowed by "+extra+"px at "+width);
+    };
+    await fits();
+    if (width <= 740) await click("expandWorkspaces");
+    await el("workspaceList").getByText("Birch",{exact:true}).click();
+    await wait("savedHeading","Birch");
+    await fits();
+    if (width <= 740) await click("expandWorkspaces");
+    assert.match(await el("workspaceList").locator("[aria-current=true]").innerText(),/Birch/);
+    await el("workspaceList").getByText("Saved 1",{exact:true}).click();
+    await wait("savedHeading","Saved 1");
+    await click("back");
+    await wait("projectTitle","Atlas");
+    await el("homeList").locator("button").first().click();
+    await wait("log","Summary");
+    await fits();
+    await click("home");
+    await click("newTask");
+    await wait("suggested","@neon");
+    await click("browseModels");
+    await fits();
+  }
+});
+
+test("library starts with saved choices if no workspace is open and waits for confirmation",async t => {
+  const {el,wait,get,click} = await fixture(t,{...library,empty:true,savedCount:24,restored:false});
+  await wait("choices","Birch");
+  await el("filter").fill("Birch");
+  await el("choices").getByText("Birch",{exact:true}).click();
+  await wait("routeChange","Open Birch");
+  await click("back");
+  assert.equal(await el("filter").inputValue(),"Birch");
+  assert.deepEqual(await get(() => fixture.calls.map(c => c.arguments.action || c.arguments.op)),["list"]);
+});
+
+test("library rechecks the resolved conversation model before a reply and targets the original session",async t => {
+  const {el,wait,get,click} = await fixture(t,{...library,fixedCacheClock:true});
+  await wait("homeList","PR 485 review");
+  await el("homeList").locator("button").first().click();
+  await wait("log","Reply 1");
+  const reply = async () => {
+    await click("followSession");
+    await el("taskMessage").fill("How should we test this?");
+    await click("inspectTask");
+    await click("dispatch");
+  };
+  await get(() => { fixture.rows[0].agent = {id:"antigravity",model:"gemini-4-neon-high"}; });
+  await reply();
+  await wait("notice","model changed");
+  assert.equal(await get(() => fixture.calls.some(c => c.name === "agent_run")),false);
+  await click("back");
+  await click("refresh");
+  await wait("logNote","Gemini 4 Neon");
+  await reply();
+  await wait("runMeta","Running");
+  const sends = await get(() => fixture.calls.filter(c => c.name === "agent_run" && c.arguments.op === "steer"));
+  assert.equal(sends.length,1);
+  assert.equal(sends[0].arguments.session_id,await get(() => fixture.rows[0].session_id));
+  assert.ok(!("model_id" in sends[0].arguments));
+});
+
+test("library keeps a recently reused search and evicts older pages under pressure",async t => {
+  const {el,wait,get} = await fixture(t,{...library,fixedCacheClock:true,sessionCount:88,tabCount:1});
+  await wait("homeList","PR 485 review");
+  await wait("workspaceList","Birch");
+  const find = async n => {
+    const name = "Project session "+n;
+    await el("homeFilter").fill(name);
+    await el("homeFilter").press("Enter");
+    await wait("homeList",name);
+  };
+  // Two initial entries and 46 searches fill the 48-entry cache.
+  for (let n=15;n<61;n++) await find(n);
+  await find(15);
+  for (let n=61;n<=63;n++) await find(n);
+  await find(15);
+  await find(16);
+  const queries = await get(() => fixture.calls.map(call => call.arguments.query).filter(Boolean));
+  assert.equal(queries.filter(q => q==="Project session 15").length,1);
+  assert.equal(queries.filter(q => q==="Project session 16").length,2);
+  assert.equal(await get(() => fixture.calls.some(c => c.arguments.op==="get_log")),false);
+});
+
+test("library revalidates stale visible rows on return without fetching a transcript or polling in the background",async t => {
+  const {el,wait,page,get,click,frame} = await fixture(t,{...library,virtualTime:true});
+  await wait("homeList","Network request retry");
+  const change = hidden => el("homeList").evaluate((list,value) => {
+    Object.defineProperty(document,"hidden",{configurable:true,value});
+    document.dispatchEvent(new Event("visibilitychange"));
+  },hidden);
+  const settled = () => frame.locator("#homeList:not([aria-busy])").waitFor();
+  const calls = () => get(() => fixture.calls.filter(c => c.name === "agent_manage").map(c => c.arguments.op));
+  await change(false);
+  await settled();
+  assert.deepEqual(await calls(),["list_sessions"]);
+  await page.clock.fastForward(6000);
+  await get(() => { fixture.rows[1].name="Updated session title"; });
+  await change(true);
+  await settled();
+  assert.deepEqual(await calls(),["list_sessions"]);
+  await change(false);
+  await wait("homeList","Updated session title");
+  assert.deepEqual(await calls(),["list_sessions","list_sessions"]);
+  await el("homeList").getByText("Updated session title").click();
+  await wait("log","Reply 3");
+  await page.clock.fastForward(6000);
+  await change(false);
+  await click("back");
+  await settled();
+  assert.deepEqual(await calls(),["list_sessions","list_sessions","get_log","list_sessions"]);
 });

@@ -37,9 +37,11 @@ NODE_PATH="$deps/node_modules" RPCE_PANEL_BROWSER=webkit node --test Tests/ChatG
   Keep each page to ten rows. Enter should act on a unique match across
   all pages. After switching tabs or projects, use Back on Home and verify
   that it restores the draft, skips closed tabs and asks before rebinding.
-- Start at CE’s workspace chooser. Verify the panel only requests saved
-  projects on demand. Filter by name or folder, cancel and return to the
-  filter. Open a project in a new window. A changed root, a lost reply,
+- With the desktop session library, verify Home loads one page of metadata
+  and lists available saved workspaces. Verify a connection with no open
+  workspaces can pick a saved one. Older servers require explicit discovery.
+  Check that bound connections and hidden workspaces stay isolated. Filter
+  by name or folder, cancel and return to the filter. Open a project in a new window. A changed root, a lost reply,
   a different window ID or a permission change must prevent a stale read.
   Verify that neither Back nor refresh opens another window.
 - Let the inline host resize the panel around a long diff. At the last file,
@@ -54,6 +56,18 @@ NODE_PATH="$deps/node_modules" RPCE_PANEL_BROWSER=webkit node --test Tests/ChatG
   Verify recovery when only pending paths remain in the selection.
   Check the recovery guidance and verify that Read lines still works. Stop
   the index after opening a preview and ensure it cannot be shared.
+- Search a project with over 2,000 sessions. Change between Recent, Active
+  and Pinned while requests are outstanding. Test out-of-order replies,
+  duplicate requests, cache pressure and expiry with a controlled clock.
+  Returning should recheck stale lists and leave an open transcript alone.
+- Compare the conversation reader with the source. Check code, tables, long
+  prompts, adjacent tool calls, partial history and attempts to embed HTML
+  or remote images. Search folded events, preview just one answer, and check
+  saved history never silently opens a different project.
+- Use simulated providers for task creation, status and replies. Confirm a
+  review cannot send automatically, an unavailable model cannot be replaced
+  silently and a session that changes provider requires a new review. Lose
+  the acknowledgment of a start and verify no automatic duplicate happens.
 - Open an agent session with twelve turns. Expect turns 8–12, 3–7 and 1–2
   as you page back. Recheck the displayed range before delivery. A new turn
   should replace a pending latest-page preview and block sending the old one.

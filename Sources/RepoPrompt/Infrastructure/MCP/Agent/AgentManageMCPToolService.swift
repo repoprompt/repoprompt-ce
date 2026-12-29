@@ -119,6 +119,8 @@ struct AgentManageMCPToolService {
         let sourceTabName: String
         let sourceAgentName: String
         let sourceModelName: String
+        let sourceProviderID: String?
+        let sourceModelRaw: String?
         let isLive: Bool
     }
 
@@ -734,13 +736,19 @@ struct AgentManageMCPToolService {
                 "note": .string("Caller routing is unresolved; no sessions can be listed. This does not mean the workspace is empty.")
             ])
         }
+        let library = try AgentSessionLibrary(arguments: args)
+        if library != nil, caller != .administrativePrincipal {
+            throw MCPError.invalidParams("Browsing workspace pins and session metadata requires a desktop connection.")
+        }
         let indexStore = agentModeVM.sessionIndexStore
         let owner = indexStore.sessionIndexOwner
         let latestOwner = indexStore.latestSessionIndexOwner
+        let storage = AgentSessionWorkspaceDescriptor(workspace)
         func checkOwner() throws {
             guard !targetWindow.isClosing, try requireTargetWindow() === targetWindow,
-                  targetWindow.workspaceManager.activeWorkspace?.id == workspace.id,
-                  indexStore.sessionIndexOwner == owner, indexStore.latestSessionIndexOwner == latestOwner
+                  let active = targetWindow.workspaceManager.activeWorkspace, AgentSessionWorkspaceDescriptor(active) == storage,
+                  indexStore.sessionIndexOwner == owner, indexStore.latestSessionIndexOwner == latestOwner,
+                  library == nil || (owner == latestOwner && (owner == nil || owner?.workspaceID == workspace.id))
             else {
                 throw MCPError.invalidParams("Session discovery context changed while reading; retry the request.")
             }
@@ -750,7 +758,18 @@ struct AgentManageMCPToolService {
         let stateFilter = normalizedString(args["state"])
         let limit = max(1, args["limit"]?.intValue ?? 100)
 
-        let persisted = try await AgentSessionDataService.shared.listAgentSessionsMeta(for: workspace)
+        let records: [AgentSessionMetadataRecord]
+        let persisted: [AgentSessionMeta]
+        if library != nil {
+            records = try await AgentSessionDataService.shared.indexedAgentSessionMetadataRecords(for: workspace)
+            persisted = records.compactMap { record in
+                guard record.workspaceID == nil || record.workspaceID == workspace.id else { return nil }
+                return record.agentSessionMeta()
+            }
+        } else {
+            records = []
+            persisted = try await AgentSessionDataService.shared.listAgentSessionsMeta(for: workspace)
+        }
         #if DEBUG
             await testAfterListMetadata?()
         #endif
@@ -760,40 +779,13 @@ struct AgentManageMCPToolService {
         guard currentCaller == caller else {
             throw MCPError.invalidParams("Session discovery caller changed while reading; retry the request.")
         }
-        // Everything below is synchronous: captured metadata cannot be mixed with another
-        // activation's live/index rows or disclosed after the requesting caller changed.
-        var entriesByID: [UUID: [String: Value]] = [:]
-        for meta in persisted {
-            entriesByID[meta.id] = AgentManageSessionSummary.object(
-                sessionID: meta.id,
-                name: meta.name,
-                lastModified: meta.lastModified,
-                itemCount: meta.itemCount,
-                agentRaw: meta.agentKind,
-                modelRaw: meta.agentModel,
-                stateRaw: meta.lastRunState,
-                isLive: false,
-                parentSessionID: meta.parentSessionID,
-                isMCPOriginated: meta.isMCPOriginated,
-                modelParameterSelections: meta.acpModelParameterSelections
-            )
-        }
-
-        for entry in agentModeVM.sessionIndex.values {
-            entriesByID[entry.id] = AgentManageSessionSummary.object(
-                sessionID: entry.id,
-                name: entry.name,
-                lastModified: entry.savedAt,
-                itemCount: entry.itemCount,
-                agentRaw: entry.agentKindRaw,
-                modelRaw: entry.agentModelRaw,
-                stateRaw: entry.lastRunStateRaw,
-                isLive: agentModeVM.sessions[entry.tabID] != nil,
-                parentSessionID: entry.parentSessionID ?? entriesByID[entry.id]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
-                isMCPOriginated: entry.isMCPOriginated,
-                modelParameterSelections: entry.acpModelParameterSelections
-            )
-        }
+        // Capture live and indexed rows together. Recheck both fences after any
+        // off-main search before publishing the page.
+        var entriesByID = AgentManageSessionSummary.inventory(
+            persisted: persisted,
+            index: library == nil ? agentModeVM.sessionIndex : indexStore.censusIndex(for: storage).entries,
+            isLive: { agentModeVM.sessions[$0] != nil }
+        )
 
         for session in agentModeVM.sessions.values {
             guard let activeSessionID = session.activeAgentSessionID else { continue }
@@ -880,14 +872,31 @@ struct AgentManageMCPToolService {
             if let stateFilter, !AgentManageSessionSummary.matchesState(object: object, filter: stateFilter) { return false }
             return true
         }
-        .sorted {
+        if let library {
+            var tabs: [UUID: AgentSessionLibrary.Tab] = [:]
+            for row in agentModeVM.sidebarSessions(for: workspace.composeTabs) {
+                guard let sessionID = row.sessionID else { continue }
+                tabs[sessionID] = .init(
+                    id: row.tabID, title: row.title, pinned: row.isPinned, group: row.searchFieldSource.sidebarGroup
+                )
+            }
+            let result = try await library.page(summaries: filtered, records: records, tabs: tabs, workspaceID: workspace.id)
+            let finalCaller = await operationCaller(metadata: metadata, targetWindow: targetWindow)
+            try Task.checkCancellation()
+            try checkOwner()
+            guard finalCaller == caller else {
+                throw MCPError.invalidParams("Session discovery caller changed while searching. Refresh the workspace.")
+            }
+            return result
+        }
+        let sorted = filtered.sorted {
             let lhs = $0["last_modified"]?.stringValue ?? ""
             let rhs = $1["last_modified"]?.stringValue ?? ""
             return lhs > rhs
         }
 
         var result: [String: Value] = [
-            "sessions": .array(Array(filtered.prefix(limit)).map(Value.object))
+            "sessions": .array(Array(sorted.prefix(limit)).map(Value.object))
         ]
         switch discoveryScope {
         case .unrestricted:
@@ -1041,7 +1050,10 @@ struct AgentManageMCPToolService {
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.get_log.")
         }
-        let offset = max(0, args["offset"]?.intValue ?? 0)
+        let tail = try parseBool(args["tail"], name: "tail", defaultValue: false)
+        guard !tail || args["offset"] == nil else {
+            throw MCPError.invalidParams("Specify either tail or offset for agent_manage.get_log.")
+        }
         let limit = max(1, args["limit"]?.intValue ?? 20)
 
         let agentModeVM = targetWindow.agentModeViewModel
@@ -1063,6 +1075,7 @@ struct AgentManageMCPToolService {
             agentModeVM: agentModeVM
         )
         let totalTurns = transcriptInfo.transcript.turns.count
+        let offset = tail ? max(0, totalTurns - limit) : max(0, args["offset"]?.intValue ?? 0)
         let slicedTurns = Array(transcriptInfo.transcript.turns.dropFirst(offset).prefix(limit))
         let slicedTranscript = AgentTranscript(
             version: transcriptInfo.transcript.version,
@@ -1073,6 +1086,10 @@ struct AgentManageMCPToolService {
 
         var result: [String: Value] = [
             "session_id": .string(transcriptInfo.sessionID.uuidString),
+            "agent": .object([
+                "id": transcriptInfo.sourceProviderID.map(Value.string) ?? .null,
+                "model": transcriptInfo.sourceModelRaw.map(Value.string) ?? .null
+            ]),
             "turn_offset": .int(offset),
             "turn_limit": .int(limit),
             "returned_turn_count": .int(slicedTurns.count),

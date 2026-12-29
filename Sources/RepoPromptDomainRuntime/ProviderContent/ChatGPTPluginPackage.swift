@@ -20,6 +20,7 @@ package struct ChatGPTPluginPackage {
     private static let templateName = "repoprompt-ce"
     private static let templateServer = "rpce_chatgpt"
     private static let skills = ["setup", "workspace", "oracle", "sessions"]
+    private static let mentions = ["opus", "neon", "ask-model"]
 
     package enum Failure: LocalizedError {
         case invalidSource
@@ -60,11 +61,13 @@ package struct ChatGPTPluginPackage {
         connection["type"] = "stdio"
         connection["startup_timeout_sec"] = 60
         connection["tool_timeout_sec"] = MCPTimeoutPolicy.codexServerActiveTimeoutSeconds
-        var output = [
-            ".mcp.json": try Self.json(["mcpServers": [serverName: connection]]),
-            Self.manifestPath: try Self.json(manifest)
+        var output = try [
+            ".mcp.json": Self.json(["mcpServers": [serverName: connection]]),
+            Self.manifestPath: Self.json(manifest)
         ]
-        for path in ["assets/repoprompt.png"] + Self.skills.map({ "skills/\($0)/SKILL.md" }) {
+        let instructions = (Self.skills + Self.mentions).map { "skills/\($0)/SKILL.md" }
+        let policies = Self.mentions.map { "skills/\($0)/agents/openai.yaml" }
+        for path in ["assets/repoprompt.png"] + instructions + policies {
             let bytes = try Data(contentsOf: base.appendingPathComponent(path))
             guard !bytes.isEmpty else { throw Failure.invalidSource }
             output[path] = bytes

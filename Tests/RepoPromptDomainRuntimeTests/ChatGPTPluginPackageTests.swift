@@ -43,6 +43,21 @@ final class ChatGPTPluginPackageTests: XCTestCase {
         XCTAssertTrue(String(decoding: skill, as: UTF8.self).contains("name: setup\n"))
     }
 
+    func testModelMentionsAreExplicitAndPackagedWithBothEditions() throws {
+        for package in try [render(), render(debug: true, command: "/Applications/CE Debug.app/Contents/MacOS/repoprompt-mcp")] {
+            for skill in ["opus", "neon", "ask-model"] {
+                let root = "skills/\(skill)"
+                let instruction = try XCTUnwrap(package.files["\(root)/SKILL.md"])
+                let policy = try XCTUnwrap(package.files["\(root)/agents/openai.yaml"])
+                XCTAssertTrue(String(decoding: instruction, as: UTF8.self).hasPrefix("---\nname: \(skill)\n"))
+                XCTAssertTrue(String(decoding: policy, as: UTF8.self).contains("allow_implicit_invocation: false"))
+                let source = templates.appendingPathComponent("plugins/repoprompt-ce/\(root)")
+                XCTAssertEqual(try Data(contentsOf: source.appendingPathComponent("SKILL.md")), instruction)
+                XCTAssertEqual(try Data(contentsOf: source.appendingPathComponent("agents/openai.yaml")), policy)
+            }
+        }
+    }
+
     func testDebugUsesADistinctServerAndRejectsUnexpectedLaunchOptions() throws {
         let path = "/Users/Dev Machine/Library/RepoPrompt CE/repoprompt_ce_cli_debug"
         let release = try render()

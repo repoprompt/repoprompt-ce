@@ -28,6 +28,21 @@ final class MCPWorkspaceAppTests: XCTestCase {
         ]))
     }
 
+    func testSessionLibraryCapabilitySurvivesBothEntryPointsAndRequiresAgentAccess() {
+        let result = CallTool.Result(content: [.text(text: #"{"windows":[]}"#, annotations: nil, _meta: nil)])
+        for entry in [MCPWorkspaceApp.openToolName, "bind_context"] {
+            for enabled in [true, false] {
+                let advertised = enabled ? ["bind_context", "agent_manage"] : ["bind_context"]
+                let output = MCPWorkspaceApp.presenting(
+                    result, openingTools: advertised, resolvedContext: nil, tool: entry, invocationID: UUID()
+                )
+                XCTAssertEqual(output._meta?["repoprompt/sessionLibrary"], enabled ? .int(1) : nil)
+                XCTAssertNil(output.structuredContent)
+                XCTAssertEqual(output.content.count, 1)
+            }
+        }
+    }
+
     func testOpeningCanOnlyListAndCannotSelectOrOverrideAContext() throws {
         let arguments = try XCTUnwrap(MCPWorkspaceApp.openingArguments([:]))
         let normalized = MCPToolCallPreparation.normalize(

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPToolOutput
@@ -61,6 +62,56 @@ enum AgentManageSessionSummary {
             obj["is_mcp_originated"] = .bool(true)
         }
         return obj
+    }
+
+    static func inventory(
+        persisted: [AgentSessionMeta],
+        index: [UUID: AgentSessionIndexEntry],
+        isLive: (UUID) -> Bool
+    ) -> [UUID: [String: Value]] {
+        var entriesByID: [UUID: [String: Value]] = [:]
+        entriesByID.reserveCapacity(max(persisted.count, index.count))
+        // Indexed rows supersede disk rows, except for a missing spawn parent.
+        // Avoid resolving provider parameters and formatting timestamps twice.
+        let indexedIDs = Set(index.values.map(\.id))
+        var parents: [UUID: UUID] = [:]
+        for meta in persisted {
+            if indexedIDs.contains(meta.id) {
+                parents[meta.id] = meta.parentSessionID
+                continue
+            }
+            entriesByID[meta.id] = object(
+                sessionID: meta.id,
+                name: meta.name,
+                lastModified: meta.lastModified,
+                itemCount: meta.itemCount,
+                agentRaw: meta.agentKind,
+                modelRaw: meta.agentModel,
+                stateRaw: meta.lastRunState,
+                isLive: false,
+                parentSessionID: meta.parentSessionID,
+                isMCPOriginated: meta.isMCPOriginated,
+                modelParameterSelections: meta.acpModelParameterSelections
+            )
+        }
+
+        for entry in index.values {
+            if let parent = entry.parentSessionID { parents[entry.id] = parent }
+            entriesByID[entry.id] = object(
+                sessionID: entry.id,
+                name: entry.name,
+                lastModified: entry.savedAt,
+                itemCount: entry.itemCount,
+                agentRaw: entry.agentKindRaw,
+                modelRaw: entry.agentModelRaw,
+                stateRaw: entry.lastRunStateRaw,
+                isLive: isLive(entry.tabID),
+                parentSessionID: parents[entry.id],
+                isMCPOriginated: entry.isMCPOriginated,
+                modelParameterSelections: entry.acpModelParameterSelections
+            )
+        }
+        return entriesByID
     }
 
     static func matchesState(object: [String: Value], filter: String) -> Bool {

@@ -27,20 +27,29 @@ checks the live connection separately.
 
 ## Start from a project
 
-Home shows one project. The panel uses the confirmed CE connection or CE’s
-unambiguous active tab. If there is no clear choice, pick a project first.
-Home only requests project and tool information. The opener puts the project
-index in the panel’s metadata so chat gets a short status instead of a list of
-session names. It does not read source, open a log or change the selection.
+Home pairs a searchable workspace list with sessions in your current project.
+On a small screen, select **Workspaces** to expand the list. CE uses the
+confirmed connection or an unambiguous active tab. If there are several
+possible targets, choose a project first.
 
+The opener puts the project index in panel metadata and returns a short
+status to the chat. With the desktop session library enabled, Home also
+requests one page of session metadata and any available saved workspace names.
+Opening Home does not open a saved window, read source or transcripts, launch
+a model or change the selection.
+
+- Select a workspace to browse it. A saved project shows its local history
+  when available. **Open in CE** takes you to a separate confirmation before
+  creating a new window.
 - Select the **project name** to search projects and roots. Use the **tab name**
   to search that project's tabs by name or ID. The lists show ten results per
   page. Use **Next** and **Previous**, or type to filter the entire list. Switching
   an explicit binding requires a separate confirmation because it changes
   future requests on that connection. The panel verifies the result before
   loading data for the new tab.
-- If CE starts at its workspace chooser, select **Saved projects**. From Home,
-  choose the project name to reach the same button. Search by name or folder,
+- With no open workspace, the desktop library shows saved projects when
+  available. On other connections, choose **Saved projects** in the chooser.
+  From Home, the project name also opens the chooser. Search by name or folder,
   check the path, then choose **Open in new window**. CE keeps the other
   windows open. The panel checks the new window and tab before reading from
   the project. **Back** or **Cancel** leaves the project closed until you
@@ -57,7 +66,7 @@ session names. It does not read source, open a log or change the selection.
   search. In the project or tab picker, press **Enter** to choose a single match.
   Selection drafts and budgets stay separate by tab while this panel is open.
   Closing the panel clears them.
-- **Find a file or search code** looks up paths or literal text. Choose a
+- **Find code** looks up paths or literal text. Choose a
   repository first for a multi-root workspace. **Browse files** opens indexed
   paths. **Show tree** gives a directory overview. Use **Inspect** to read
   up to 200 lines, page through the file, or inspect signatures and references.
@@ -81,12 +90,25 @@ session names. It does not read source, open a log or change the selection.
   **Use range** replaces only that file’s selected lines. Sort large selections
   by token cost or filter by name. Filtering changes the view only. The preview
   still includes every selected file.
-- **Continue a session** lists recent agent sessions, Oracle chats and available
-  workflows. Filter the loaded list by name, model or state. **Load older
-  sessions** brings in more agent sessions. **Read recent log** opens the
-  latest five agent turns or up to ten Oracle messages. Use **Earlier**,
-  **Later** or **Jump to latest** in an agent log. **Continue in chat** prepares
-  just the displayed excerpt. The original CE session keeps its current state.
+- **Recent**, **Pinned** and **Active** show sessions in this workspace.
+  Select a row to read it. Search checks session names, CE tabs, groups, models
+  and status before paging. Try `is:pinned` or `group:Payments`. **All sessions**
+  has larger pages and access to Oracle chats, workflows and saved history.
+  **History** can search message text on disk. CE reports partial scans.
+  **Search more** increases the scan budget. A partial scan can miss matches.
+- The reader opens at the newest exchange. Expand the prompt or earlier
+  exchanges to see more. **Show activity** reveals intermediate progress and
+  tool details. **/** searches the current page, including folded activity.
+  **Earlier**, **Later** and **Jump to latest** navigate longer sessions.
+  The page covers up to five agent turns, ten recent Oracle messages or one
+  saved history turn. An omission notice means CE shortened the source.
+- **Use reply** previews one answer. **Continue in chat** previews the
+  conversation on this page, including earlier exchanges on the page.
+  The preview excludes background activity and tool records from structured
+  conversations. **Reply in CE** sends a follow-up to the original agent
+  session after review and can steer an active run. It is available only for
+  the latest page of an open workspace with agent access. If the provider or
+  model changes while you read, the panel asks you to refresh before sending.
 
 CE can auto-select files when you read source or search file contents. Refresh
 after changing a selection or the loaded repositories in CE. The connection
@@ -121,6 +143,55 @@ without using this panel. CE’s approval settings and the host’s tool permiss
 still apply. Editing tools can change files. Context Builder, Oracle and
 agents can contact configured providers and may incur charges.
 
+## Ask another model
+
+In ChatGPT, type `@` and choose the matching RepoPrompt CE skill. In Codex,
+type `$` to select a skill. [OpenAI’s guide to skills and plugins](https://learn.chatgpt.com/docs/skills-and-plugins)
+explains the two mention menus. If the client shows the plugin name in the
+menu, select the entry for the installed edition.
+
+- `@ask-model Which models are available in Atlas?`
+- `@opus Review this approach to cancellation in Atlas. Advice only.`
+- `@neon Give me an independent test plan for the change in Atlas. No edits.`
+
+A shortcut asks CE to run a separate task and bring the response back to this
+chat. ChatGPT keeps its own model. An availability check only lists providers.
+For a real task, specify the project and what the model should receive.
+Only the relevant named model family is eligible. The configured default
+wins when it is a listed match. For standard Claude Code Opus, CE can also
+use the listed High effort variant. When several options remain, choose
+the exact model.
+
+To inspect the destination and exact text first, select **New task** on
+Home. Pick **@opus**, **@neon** or **All models**. You can also start the task
+with a leading mention. **Ask a model** on a conversation or preview offers
+the displayed material as optional context. Review the provider, model,
+workspace and message, then choose **Send task**. The panel checks them
+again before sending. A provider can incur charges and access the workspace
+through CE tools. **Ask for advice only** adds an instruction. CE's own
+permission settings determine what the agent can do.
+
+While the task is visible, the panel checks status periodically. If the run
+needs an approval or other input, respond in CE. Return through Home to check
+a recent task, read its conversation, follow up or preview the completed
+answer in this chat. If CE cannot confirm a send, check the workspace for
+the task before initiating another. Leaving the panel does not cancel a run.
+
+## Speed and privacy
+
+The panel keeps a short-lived in-memory cache of read results for this
+connection and context. It shares duplicate reads in flight and holds up
+to 48 results with a 4 MiB budget for serialized data. On a return visit,
+a list with active sessions gets a fresh read after three seconds. Other
+session lists last up to 25 seconds. Active conversations last 2.5 seconds
+and completed conversations up to 45 seconds. Returning to the panel
+rechecks a stale visible session list without rereading message text.
+Back, repeated searches and opening the same session can reuse recent data.
+**Refresh** fetches the current view again. Switching tabs or projects,
+losing permissions, or closing the panel clears the read cache. A fresh
+check is required before a model task, message or attachment. The panel
+does not save transcripts to browser storage.
+
 ## Use the rest of CE in chat
 
 The plugin exposes the live set of tools CE offers to this connection. The
@@ -138,8 +209,8 @@ panel covers common tasks. Use natural language for other enabled operations.
 CE generates nine workflow skills from its built-in catalog at install or
 export time. These are `rp-build`, `rp-investigate`, `rp-deep-plan`,
 `rp-review`, `rp-refactor`, `rp-optimize`, `rp-orchestrate`,
-`rp-oracle-export` and `rp-reminder`. Four additional skills cover connection
-setup, workspace routing, Oracle and sessions. A workflow does not grant a
+`rp-oracle-export` and `rp-reminder`. Seven additional skills cover connection
+setup, workspace routing, Oracle, sessions and the three model shortcuts. A workflow does not grant a
 tool that CE has disabled.
 
 ## Manual installation
@@ -172,7 +243,7 @@ codex plugin list --marketplace repoprompt-ce-desktop --json
 ```
 
 For a source checkout, [AppResources/ChatGPT](../AppResources/ChatGPT) is
-also a standalone starter marketplace. It includes the four plugin-specific
+also a standalone starter marketplace. It includes the seven plugin-specific
 skills and the release helper registration. It relies on the connected CE
 build for tools, MCP prompts and the optional panel. The in-app installer
 and full export also include the generated workflow skills.
