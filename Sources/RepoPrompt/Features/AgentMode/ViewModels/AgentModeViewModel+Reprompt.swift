@@ -170,25 +170,27 @@ extension AgentModeViewModel {
                 }
                 let live = modelRouterSettingsStore.effectiveAgentModelsProfile(workspaceID: workspaceID)
                 let liveMode = workspaceID.map { self.modelRouterSettingsStore.workspaceAgentModelsSettings(for: $0).inheritanceMode }
-                return sessions[target.tabID] === session
-                    && workspaceManager?.activeWorkspaceID == workspaceID
-                    && (operation.mode != .sendAutomatically || repromptEnabled)
-                    && session.persistentSessionBindingIdentity == target.expectedPersistentBindingIdentity
-                    && session.bindingTransitionGeneration == target.expectedBindingTransitionGeneration
-                    && session.composerSubmissionToken == target.expectedSubmissionToken
-                    // Completion may clear a run; a different non-nil target is new inbound authority.
-                    && (session.runID == nil || session.runID == target.expectedRunID)
-                    && (session.activeRunAttemptID == nil || session.activeRunAttemptID == target.expectedRunAttemptID)
-                    && composerSourceAgentSessionID(tabID: target.tabID, session: session) == target.expectedSourceAgentSessionID
-                    && (operation.isPublishing || (session.draftText == operation.expectedDraft && session.draftMutationGeneration == operation.expectedDraftGeneration))
-                    && session.pendingFileAttachments == capturedPending.attachments
-                    && session.pendingTaggedFileAttachments == capturedPending.taggedFileAttachments
-                    && session.operationAdmissionFailureMessage == nil
-                    && liveMode == mode && live.agentRepromptModelRaw == profile.agentRepromptModelRaw
-                    && live.agentRepromptGuidance == profile.agentRepromptGuidance
-                    && live.agentRepromptMode == profile.agentRepromptMode
-                    && live.agentRepromptIncludesRecentChat == profile.agentRepromptIncludesRecentChat
-                    && (model.map { configuredRepromptModels().contains($0) } ?? (resolvedRepromptModel(session: session) == nil))
+                guard sessions[target.tabID] === session,
+                      workspaceManager?.activeWorkspaceID == workspaceID,
+                      operation.mode != .sendAutomatically || repromptEnabled,
+                      session.persistentSessionBindingIdentity == target.expectedPersistentBindingIdentity,
+                      session.bindingTransitionGeneration == target.expectedBindingTransitionGeneration,
+                      session.composerSubmissionToken == target.expectedSubmissionToken,
+                      // Completion may clear a run; a different non-nil target is new inbound authority.
+                      session.runID == nil || session.runID == target.expectedRunID,
+                      session.activeRunAttemptID == nil || session.activeRunAttemptID == target.expectedRunAttemptID,
+                      composerSourceAgentSessionID(tabID: target.tabID, session: session) == target.expectedSourceAgentSessionID,
+                      operation.isPublishing || (session.draftText == operation.expectedDraft && session.draftMutationGeneration == operation.expectedDraftGeneration),
+                      session.pendingFileAttachments == capturedPending.attachments,
+                      session.pendingTaggedFileAttachments == capturedPending.taggedFileAttachments,
+                      session.operationAdmissionFailureMessage == nil,
+                      liveMode == mode, live.agentRepromptModelRaw == profile.agentRepromptModelRaw,
+                      live.agentRepromptGuidance == profile.agentRepromptGuidance,
+                      live.agentRepromptMode == profile.agentRepromptMode,
+                      live.agentRepromptIncludesRecentChat == profile.agentRepromptIncludesRecentChat
+                else { return false }
+                if let model { return configuredRepromptModels().contains(model) }
+                return resolvedRepromptModel(session: session) == nil
             }
         )
         repromptOperations[target.tabID] = operation
