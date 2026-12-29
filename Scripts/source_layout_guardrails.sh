@@ -866,7 +866,7 @@ fi
 # The view model exposes a source-compatibility typealias for the same owner.
 agent_tab_session_source="Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift"
 agent_mode_types_source="Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+Types.swift"
-if ! grep -q -F 'final class AgentTabSession:' "$agent_tab_session_source"; then
+if ! grep -q -E 'final class AgentTabSession\b' "$agent_tab_session_source"; then
   fail "required AgentTabSession runtime owner missing: $agent_tab_session_source"
 fi
 if ! grep -q -F 'typealias TabSession = AgentTabSession' "$agent_mode_types_source"; then
