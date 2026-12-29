@@ -249,6 +249,22 @@ final class ProviderUsageBalancerTests: XCTestCase {
         XCTAssertEqual(choose(balancer, codex, [codex, claude, agyAccountOption]), agyAccountOption, "Among eligible destinations, fresh beats stale at equal weekly pace")
     }
 
+    func testLopsidedOverrideStillAppliesWhenThirdPoolUsageIsUnknown() throws {
+        let balancer = ProviderUsageBalancer()
+        let codex = option("codex")
+        let claude = option("claude")
+        let agyGemini = ProviderUsageModelOption(provider: "antigravity", peerClass: "strong", modelAliases: ["gemini-4-neon"], isPaidFast: false, quotaPoolID: "antigravity:gemini", quotaGroup: "gemini")
+
+        // Codex has 85% unused with 5 days left (spare ~1.19); Claude has 15% unused with 5 days left (spare ~0.21); Antigravity has no reading.
+        try balancer.update(weeklySnapshot(15, resetIn: 120 * 3600), provider: "codex")
+        try balancer.update(weeklySnapshot(85, resetIn: 120 * 3600), provider: "claude")
+
+        let forced = try XCTUnwrap(balancer.usageOverride(options: [codex, claude, agyGemini], strategy: .evenPace, now: instant))
+        XCTAssertEqual(forced.provider, "codex")
+        XCTAssertEqual(forced.reason, .lopsided)
+        XCTAssertEqual(forced.indices, [0])
+    }
+
     private func combinedSnapshot(
         weeklyUsed: Double,
         weeklyResetIn: TimeInterval,

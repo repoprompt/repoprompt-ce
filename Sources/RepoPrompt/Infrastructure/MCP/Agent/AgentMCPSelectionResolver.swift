@@ -38,7 +38,7 @@ enum AgentMCPSelectionResolver {
         /// drops the user's choice and runs at the provider default; `agent_explore` shipped that
         /// bug. Capture it with the resolution — never re-read role settings after awaited setup.
         let modelParameterSelections: [ACPModelParameterSelection]
-        /// Captured with role resolution. Explicit IDs and stored role overrides are not rebalanced.
+        /// Captured with role resolution. Explicit compound IDs, non-balanceable overrides, and parameterized roles are not rebalanced.
         var usageBalancingEligible = false
     }
 

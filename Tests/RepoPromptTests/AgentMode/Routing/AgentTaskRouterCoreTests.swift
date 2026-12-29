@@ -1938,7 +1938,8 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
 
         let codexService = CodexProviderQuotaService(
             clientFactory: { StubCodexQuotaClient(now: now) },
-            accountIDProvider: { nil }
+            accountIDProvider: { nil },
+            now: { now }
         )
         await codexService.setEnabled(true)
         let claudeService = ProviderAccountQuotaService(periodicReads: false, read: { _ in throw ProviderQuotaReadError.needsConsent })

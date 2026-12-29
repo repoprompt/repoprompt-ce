@@ -143,12 +143,14 @@ struct AgentTaskRoutingCandidateBuilder {
         availability: AgentModelCatalog.AvailabilityContext,
         surface: AgentModelCatalog.AgentSelectionSurface = .general,
         roleDefaults: [RoleDefaultReference] = [],
-        maximumChoices: Int = FiniteChoiceDecisionValidator.maximumChoices
+        maximumChoices: Int = FiniteChoiceDecisionValidator.maximumChoices,
+        enforceChoiceLimit: Bool = true
     ) throws -> [Candidate] {
         try build(
             snapshot: capture(allowedProviders: allowedProviders, availability: availability, surface: surface),
             roleDefaults: roleDefaults,
-            maximumChoices: maximumChoices
+            maximumChoices: maximumChoices,
+            enforceChoiceLimit: enforceChoiceLimit
         )
     }
 
@@ -156,18 +158,24 @@ struct AgentTaskRoutingCandidateBuilder {
         snapshot: RoutingExecutionMetadataSnapshot,
         roleDefaults: [RoleDefaultReference] = [],
         maximumChoices: Int = FiniteChoiceDecisionValidator.maximumChoices,
-        usagePeerClasses: Set<String>? = nil
+        usagePeerClasses: Set<String>? = nil,
+        enforceChoiceLimit: Bool = true
     ) throws -> [Candidate] {
         // Class filtering happens before capacity truncation so excluded tiers never consume slots.
         let allSelected = Self.executableModels(in: snapshot).filter { definition, _ in
             usagePeerClasses.map { classes in definition.usagePeerClass.map(classes.contains) == true } ?? true
         }
         guard !allSelected.isEmpty else { throw BuildError.noAvailableTargets }
-        let capacity = min(maximumChoices, FiniteChoiceDecisionValidator.maximumChoices)
-        guard capacity > 0, allSelected.count == 1 || capacity >= 2 else {
-            throw BuildError.insufficientCapacity
+        let selected: [(ModelDefinition, RoutingExecutionModelMetadata)]
+        if enforceChoiceLimit {
+            let capacity = min(maximumChoices, FiniteChoiceDecisionValidator.maximumChoices)
+            guard capacity > 0, allSelected.count == 1 || capacity >= 2 else {
+                throw BuildError.insufficientCapacity
+            }
+            selected = Array(allSelected.prefix(capacity))
+        } else {
+            selected = allSelected
         }
-        let selected = Array(allSelected.prefix(capacity))
         return selected.map { definition, model in
             let target = model.baseTarget
             let profile = profiles.resolve(model, catalogRevision: snapshot.scope.catalogRevision)
@@ -320,7 +328,12 @@ struct AgentTaskRoutingCandidateBuilder {
         guard target.modelParameters.isEmpty, !Self.isPaidFast(target),
               let provider = AgentProviderKind(rawValue: target.agentRaw),
               let base = Self.baseModelRaw(target.modelRaw, provider: provider),
-              let models = try? build(allowedProviders: allowedProviders, availability: availability, surface: surface),
+              let models = try? build(
+                  allowedProviders: allowedProviders,
+                  availability: availability,
+                  surface: surface,
+                  enforceChoiceLimit: false
+              ),
               let classification = Self.classifyUsageTarget(baseModel: base, provider: provider, builtModels: models)
         else { return nil }
 

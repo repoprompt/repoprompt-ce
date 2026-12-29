@@ -197,12 +197,6 @@ package enum ProviderUsageBalancePolicy {
 
         let baseScore: Double
         switch (weeklyScore, shortScore) {
-        case let (w?, s?) where !reading.shortWindowStale:
-            // Continuous, monotonic blend of weekly pace (65%) and short-window health (35%):
-            // an unpressured short window (`s >= 0.5`) never drags strong weekly spare pace below `w`,
-            // while pressured short windows (`s < 0.5`) smoothly pull the score down toward `0.65 * w`.
-            let effectiveShort = s <= 0.5 ? s * max(1.0, 2.0 * w) : max(s, w)
-            baseScore = 0.65 * w + 0.35 * effectiveShort
         case let (w?, _) where reading.shortWindowStale:
             if penalizeStaleShortWindow {
                 // Destination scoring: never allow stale short-window data to attract work over a
@@ -214,12 +208,20 @@ package enum ProviderUsageBalancePolicy {
                 // never repels work off the starting pool. Always `>= 0.65 * w`, preserving acyclicity.
                 baseScore = 0.65 * w + 0.35 * max(0.5, w)
             }
+        case let (w?, s?):
+            // Continuous, monotonic blend of weekly pace (65%) and short-window health (35%):
+            // an unpressured short window (`s >= 0.5`) never drags strong weekly spare pace below `w`,
+            // while pressured short windows (`s < 0.5`) smoothly pull the score down toward `0.65 * w`.
+            let effectiveShort = s <= 0.5 ? s * max(1.0, 2.0 * w) : max(s, w)
+            baseScore = 0.65 * w + 0.35 * effectiveShort
         case let (w?, nil):
             // Genuinely weekly-only pool (no short window declared): stays usable at `w` without
             // outscoring an unpressured 5h+weekly pool at the same weekly pace.
             baseScore = w
         case let (nil, s?):
-            baseScore = s
+            // Short-only reading where another applicable short window was stale: penalize as a
+            // destination so partly stale short-window evidence cannot attract work over healthy pools.
+            baseScore = reading.shortWindowStale && penalizeStaleShortWindow ? 0.65 * s : s
         case (nil, nil):
             return nil
         }

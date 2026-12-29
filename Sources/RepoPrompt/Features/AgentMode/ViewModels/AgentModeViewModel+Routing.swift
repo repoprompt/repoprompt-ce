@@ -343,6 +343,7 @@ extension AgentModeViewModel {
         let currentConfiguration = modelRouterSettingsStore.modelRouterConfiguration()
         guard claim.ownsInput(to: session),
               currentConfiguration.revision == configuration.revision,
+              stagedResult.usageBalancingReason == nil || currentConfiguration.usageBalancing == configuration.usageBalancing,
               currentConfiguration.selectedBackendID == backendID,
               freshTaskRoutingEligibility(session: session, text: text)
         else {
@@ -371,6 +372,8 @@ extension AgentModeViewModel {
             }
             guard claim.ownsInput(to: session),
                   modelRouterSettingsStore.modelRouterConfiguration().revision == configuration.revision,
+                  routedAudit.usageBalancingReason == nil
+                  || modelRouterSettingsStore.usageBalancingConfiguration() == configuration.usageBalancing,
                   freshTaskRoutingEligibility(session: session, text: text)
             else {
                 restoreRoutingSelection(baseline, on: session)

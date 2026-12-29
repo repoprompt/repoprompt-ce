@@ -456,6 +456,19 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
         XCTAssertFalse(ProviderUsageBalancePolicy.reading(ambiguousCause, now: observedAt.addingTimeInterval(46 * 60)).blocked, "Once snapshot ages past 45m, bucket-level block expires")
     }
 
+    func testShortOnlyReadingWithStaleSiblingShortWindowPenalizesDestinationOnly() throws {
+        var reading = ProviderUsageBalancePolicy.Reading()
+        reading.known = true
+        reading.shortRemaining = 0.80
+        reading.shortSparePace = 1.60
+        reading.shortWindowStale = true
+
+        let origin = try XCTUnwrap(ProviderUsageBalancePolicy.score(reading, strategy: .evenPace, penalizeStaleShortWindow: false))
+        let destination = try XCTUnwrap(ProviderUsageBalancePolicy.score(reading, strategy: .evenPace, penalizeStaleShortWindow: true))
+        XCTAssertEqual(destination, 0.65 * origin, accuracy: 1e-9, "Partly stale short-only reading must be penalized as a destination so it cannot attract work")
+        XCTAssertGreaterThan(origin, destination)
+    }
+
     func testBudgetSurvivesRestartGapDailyCapAndCorruption() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -93,7 +93,9 @@ struct AgentTaskRoutingPolicy {
         switch result.outcome {
         case let .selected(opaqueKey, _):
             guard let selected = result.candidates.only(where: { $0.opaqueKey == opaqueKey }),
-                  routingCandidateIsCurrent(selected)
+                  routingCandidateIsCurrent(selected),
+                  result.usageBalancingReason == nil
+                  || modelRouterSettingsStore.usageBalancingConfiguration() == configuration.usageBalancing
             else { return nil }
             return SubagentRoutingDecision(
                 target: selected.target,
@@ -353,7 +355,12 @@ struct AgentTaskRoutingPolicy {
         // pool onto a single dominant healthy pool while preserving effort and NEVER mutating a
         // model that is already in that winning pool (or an unmapped specialized model).
         if configuration.usageBalancing.overridesRouter,
-           let models = try? builder.build(allowedProviders: allowed, availability: availability, surface: surface),
+           let models = try? builder.build(
+               allowedProviders: allowed,
+               availability: availability,
+               surface: surface,
+               enforceChoiceLimit: false
+           ),
            let forced = advisor.routerOverride(candidates: models, configuration: configuration, scope: scope)
         {
             let winningPools = Set(forced.candidates.map(\.quotaPoolID))

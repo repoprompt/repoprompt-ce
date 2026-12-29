@@ -252,14 +252,20 @@ package final class ProviderUsageBalancer: Sendable {
 
         for index in rankedIndices {
             let pool = descriptors[index]
-            let reasons = poolReadings.indices.filter { $0 != index }.compactMap { otherIndex in
+            let otherIndices = poolReadings.indices.filter { $0 != index }
+            let knownOtherIndices = otherIndices.filter { poolReadings[$0].known }
+            // Ignore unknown pools when at least one competitor has known usage so a connected
+            // provider without quota readings never suppresses an active lopsided/expiring override.
+            // When all competitors are unknown, evaluate them all so only `.expiring` can trigger.
+            let comparedIndices = knownOtherIndices.isEmpty ? otherIndices : knownOtherIndices
+            let reasons = comparedIndices.compactMap { otherIndex in
                 ProviderUsageBalancePolicy.overrideReason(
                     poolReadings[index],
                     over: poolReadings[otherIndex],
                     thresholds: thresholds
                 )
             }
-            guard reasons.count == descriptors.count - 1 else { continue }
+            guard reasons.count == comparedIndices.count else { continue }
             // Deterministic reason precedence: expiring > lopsided > limit.
             let reason: ProviderUsageBalancePolicy.OverrideReason = if reasons.contains(.expiring) {
                 .expiring
