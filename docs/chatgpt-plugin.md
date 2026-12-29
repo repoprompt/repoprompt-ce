@@ -179,6 +179,11 @@ the task before initiating another. Leaving the panel does not cancel a run.
 
 ## Speed and privacy
 
+When ChatGPT supplies CE’s project directory as the panel opens, the panel
+uses it immediately. A restored sidebar can request the directory directly
+from CE. Session rows load before conversations, so opening a project
+does not fetch every transcript.
+
 The panel keeps a short-lived in-memory cache of read results for this
 connection and context. It shares duplicate reads in flight and holds up
 to 48 results with a 4 MiB budget for serialized data. On a return visit,

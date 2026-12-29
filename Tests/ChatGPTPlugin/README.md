@@ -28,6 +28,10 @@ NODE_PATH="$deps/node_modules" RPCE_PANEL_BROWSER=webkit node --test Tests/ChatG
 
 ### Regression cases
 
+- Deliver a complete private directory before or just after initialization.
+  Both orders should avoid an extra discovery. An incomplete or absent
+  directory needs one read. A cancellation or permission change stops
+  automatic reads. A late result cannot supply missing permissions.
 - Restore the sidebar from the resource without an opening tool result.
   Forward only the tool name and arguments on refresh. The server should
   return its current catalog on the exact raw discovery call. A missing

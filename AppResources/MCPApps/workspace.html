@@ -1011,7 +1011,8 @@ function closePanel() {
   state.ready = false;
   state.host = {};
   state.capabilities = {};
-  initialResult = state.binding = state.group = null;
+  handoff?.finish();
+  earlyOpener = state.binding = state.group = null;
   resetContext();
   state.tabs = state.groups = state.trail = state.visits = [];
   state.tools.clear();
@@ -1027,7 +1028,28 @@ function closePanel() {
 // MCP Apps JSON-RPC. Only the embedding host can answer requests. Pin its
 // origin on initialization, including opaque sandbox origins.
 const requests = new Map();
-let sequence = 0, origin, initialResult;
+let sequence = 0, origin, earlyOpener, handoff;
+// Host messages arrive as tasks, after ui/notifications/initialized. Give
+// the host one paint to announce the opener. A restored sidebar may never
+// get a result, and background views may never paint, so bound both waits.
+function openingDirectory() {
+  if (earlyOpener && earlyOpener.origin === origin) return earlyOpener.result;
+  return new Promise((resolve,reject) => {
+    const deadline = setTimeout(() => finish(),350);
+    let frame;
+    function finish(result,error) {
+      clearTimeout(deadline);
+      cancelAnimationFrame(frame);
+      handoff = null;
+      if (error) reject(error);
+      else resolve(result);
+    }
+    handoff = {finish,expected:state.host.toolInfo?.tool?.name === "open_repoprompt_workspace"};
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => { if (!handoff.expected) finish(); });
+    });
+  });
+}
 function post(payload) {
   window.parent.postMessage({jsonrpc:"2.0", ...payload}, origin && origin !== "null" ? origin : "*");
 }
@@ -1068,14 +1090,22 @@ window.addEventListener("message", event => {
     requests.delete(msg.id);
     if (msg.error) entry.reject(new Error(msg.error.message || "The host declined this request."));
     else entry.resolve(msg.result);
+  } else if (msg.method === "ui/notifications/tool-input" && handoff) {
+    handoff.expected = true;
+  } else if (msg.method === "ui/notifications/tool-cancelled") {
+    handoff?.finish(null,new Error("Opening the workspace was cancelled."));
   } else if (msg.method === "ui/notifications/tool-result") {
-    // The opener is optional for restored sidebars. It must never redirect a
-    // panel which already has a current project or a pending local draft.
-    if (state.starting) initialResult = msg.params;
+    // Only the private directory from CE's opener can replace discovery.
+    // Never reuse a late result for a refresh or an existing draft.
+    const result = msg.params;
+    const valid = !result?.isError && hasCatalog(result) && Array.isArray(result._meta["repoprompt/discovery"]?.windows);
+    if (handoff) handoff.finish(valid ? result : null);
+    else if (state.starting && !state.ready && valid) earlyOpener = {origin:event.origin,result};
   } else if (msg.method === "ui/notifications/host-context-changed") {
     hostContext(msg.params);
   } else if (msg.method === "notifications/tools/list_changed") {
     state.accessVersion++;
+    handoff?.finish();
     invalidateSelection();
     offline(toolMessage);
   } else if (msg.method === "ui/resource-teardown") {
@@ -1130,11 +1160,13 @@ async function connect() {
   controls();
   try {
     if (window.parent === window) throw new Error("This panel needs a local MCP Apps connection.");
+    let directory;
     if (!state.ready || !state.capabilities.serverTools) {
       const result = await request("ui/initialize", {
         protocolVersion:"2026-01-26", appInfo:{name:"RepoPrompt CE",version:"1.1.0"},
         appCapabilities:{availableDisplayModes:["inline","fullscreen"]}
       },15000);
+      if (access !== state.accessVersion || state.closed) return;
       if (!result?.hostCapabilities) throw new Error("This host did not provide MCP Apps capabilities.");
       state.ready = true;
       state.capabilities = result.hostCapabilities;
@@ -1145,20 +1177,20 @@ async function connect() {
       observer.observe(document.querySelector("main"));
       observer.observe(document.querySelector("header"));
       if (!canCall()) throw new Error("This host cannot call local tools.");
+      directory = await openingDirectory();
+      if (access !== state.accessVersion || state.closed) return;
     }
-    // A pinned sidebar can receive just the resource, with no opener.
-    // Bootstrap from a live, read-only list. Never guess a tool set.
     state.busy = true;
     controls();
-    const result = hasCatalog(initialResult) ? initialResult : await toolRequest("bind_context",{op:"list"},null);
+    const result = directory || await toolRequest("bind_context",{op:"list"},null);
     if (access !== state.accessVersion || state.closed) return;
-    discovery(hasCatalog(result) ? result : hasCatalog(initialResult) ? initialResult : result);
+    discovery(result);
     restoreTarget(null);
     notice();
   } catch (error) {
     if (!state.closed && error !== stale) offline(error.message);
   } finally {
-    initialResult = null;
+    earlyOpener = null;
     state.starting = state.busy = false;
     controls();
   }

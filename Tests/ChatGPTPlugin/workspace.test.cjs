@@ -236,6 +236,11 @@ function serve({html, selected, alternate, options}) {
     if (name === "oracle_chat_log") return {chat_id:"o1",context_id:options.wrongChat ? alternate : selected,messages:[{role:"assistant",content:"Check the task handler."}]};
     throw new Error("Unexpected call " + name + " " + args.op);
   }
+  const sendOpener = () => host.send({method:"ui/notifications/tool-result",params:{
+    content:[{type:"text",text:"Open the workspace panel."}],
+    _meta:{"repoprompt/tools":host.tools,"repoprompt/sessionLibrary":options.library ? 1 : 0,
+      "repoprompt/discovery":options.afterInit === "incomplete" ? {} : {windows,binding:host.binding}}
+  }});
   const reply = (data,meta) => {
     if (options.library && meta["repoprompt/tools"]) meta["repoprompt/sessionLibrary"] = 1;
     return options.structured
@@ -249,10 +254,7 @@ function serve({html, selected, alternate, options}) {
     try {
       if (method === "ui/initialize") {
         host.info = params;
-        if (options.earlyOpener) host.send({method:"ui/notifications/tool-result",params:{
-          content:[{type:"text",text:"Open the workspace panel."}],
-          _meta:{"repoprompt/tools":host.tools,"repoprompt/sessionLibrary":options.library ? 1 : 0,"repoprompt/discovery":{windows,binding:host.binding}}
-        }});
+        if (options.earlyOpener) sendOpener();
         host.send({id,result:{
           protocolVersion:"2026-01-26",
           hostInfo:{name:"Isolated tests",version:"1"},
@@ -261,6 +263,13 @@ function serve({html, selected, alternate, options}) {
             ...(options.inline ? {displayMode:"inline",containerDimensions:{maxHeight:options.maxHeight}} : {})}
         }});
       } else if (method === "ui/notifications/initialized") {
+        if (options.afterInit) {
+          host.send({method:"ui/notifications/tool-input",params:{arguments:{}}});
+          if (options.afterInit === "revoked") host.send({method:"notifications/tools/list_changed",params:{}});
+          if (options.afterInit === "cancelled") host.send({method:"ui/notifications/tool-cancelled",params:{}});
+          else if (!["absent","late"].includes(options.afterInit)) sendOpener();
+          return;
+        }
         const meta = options.noMeta ? {} : {"repoprompt/tools":host.tools};
         if (!options.restored) host.send({method:"ui/notifications/tool-result",params:reply({windows,binding:host.binding},meta)});
       } else if (method === "tools/call") {
@@ -287,6 +296,7 @@ function serve({html, selected, alternate, options}) {
         if (host.denyCatalog && name === "bind_context") delete meta["repoprompt/tools"];
         if (options.noMeta && !host.reconnected && name === "bind_context") {
           host.reconnected = true;
+          if (options.afterInit === "late") sendOpener();
           delete meta["repoprompt/tools"];
         }
         if (host.hold === name && (!host.holdOp || host.holdOp === (args.op || args.action))) { host.pending = {id,result:reply(value,meta)}; return; }
@@ -1138,6 +1148,58 @@ test("a preloaded opener can deliver the project index privately without a secon
   assert.equal(await el("choices").textContent(),"");
   await choose();
   assert.deepEqual((await get(() => fixture.calls)).map(c => c.name),["workspace_context"]);
+});
+
+test("an opener delivered after initialized avoids a second directory read until explicit refresh",async t => {
+  const {get,wait,click,el} = await fixture(t,{afterInit:"bridge",tabCount:1676,library:true,saved:true});
+  await wait("homeList","PR 485 review");
+  await wait("workspaceList","Birch");
+  assert.equal(await get(() => fixture.bootstrap),null);
+  assert.deepEqual(await get(() => fixture.calls.map(c => c.name).sort()),["agent_manage","manage_workspaces"]);
+  await get(() => { fixture.windows[0].workspace.name = "Renamed"; });
+  await click("refresh");
+  await wait("projectTitle","Renamed");
+  assert.deepEqual(await get(() => fixture.bootstrap.arguments),{op:"list",_rawJSON:true});
+  assert.equal(await el("choices").textContent(),"");
+});
+
+for (const afterInit of ["absent","incomplete"]) {
+  test("an " + afterInit + " opener falls back to exactly one read-only discovery",async t => {
+    const {get,wait} = await fixture(t,{afterInit});
+    await wait("projectTitle","Atlas");
+    assert.deepEqual(await get(() => fixture.bootstrap.arguments),{op:"list",_rawJSON:true});
+    assert.deepEqual(await get(() => fixture.calls),[]);
+  });
+}
+
+test("a late opener cannot restore a missing catalog after live discovery has begun",async t => {
+  const {get,wait,el} = await fixture(t,{afterInit:"late",noMeta:true,library:true});
+  await wait("connection","Offline");
+  assert.deepEqual(await get(() => fixture.bootstrap.arguments),{op:"list",_rawJSON:true});
+  assert.deepEqual(await get(() => fixture.calls),[]);
+  assert.equal(await el("homeList").textContent(),"");
+});
+
+test("a cancelled opener waits for a deliberate reconnect before any reads",async t => {
+  const {get,wait,click} = await fixture(t,{afterInit:"cancelled"});
+  await wait("notice","cancelled");
+  assert.equal(await get(() => fixture.bootstrap),null);
+  assert.deepEqual(await get(() => fixture.calls),[]);
+  await click("retry");
+  await wait("projectTitle","Atlas");
+  assert.deepEqual(await get(() => fixture.bootstrap.arguments),{op:"list",_rawJSON:true});
+});
+
+test("revoking access during initialization discards the opener and stops automatic reads",async t => {
+  const {get,wait,click,el} = await fixture(t,{afterInit:"revoked",library:true});
+  await wait("connection","Offline");
+  assert.equal(await get(() => fixture.bootstrap),null);
+  assert.deepEqual(await get(() => fixture.calls),[]);
+  assert.equal(await el("homeList").textContent(),"");
+  await get(() => { fixture.windows[0].workspace.name = "Current"; });
+  await click("retry");
+  await wait("projectTitle","Current");
+  assert.deepEqual(await get(() => fixture.bootstrap.arguments),{op:"list",_rawJSON:true});
 });
 
 test("long sessions open at the end, page without overlap and verify only the chosen excerpt",async t => {
