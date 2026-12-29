@@ -28,7 +28,8 @@ final class ChatGPTPluginExportTests: XCTestCase {
             try plugin.verify(at: destination.appendingPathComponent(plugin.directory))
             let workflows = WorkflowPromptCatalog.installDescriptors
             let skillNames = plugin.files.keys.filter { $0.hasSuffix("/SKILL.md") }.map { String($0.split(separator: "/")[1]) }
-            XCTAssertEqual(Set(skillNames), Set(workflows.map(\.name) + ["setup", "workspace", "oracle", "sessions"]))
+            let desktopSkills = ["setup", "workspace", "oracle", "sessions", "ask-model", "opus", "neon"]
+            XCTAssertEqual(Set(skillNames), Set(workflows.map(\.name) + desktopSkills))
             for workflow in workflows {
                 let directory = "skills/\(workflow.name)"
                 let actual = try XCTUnwrap(plugin.files["\(directory)/SKILL.md"])
