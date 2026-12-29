@@ -1382,10 +1382,10 @@ function back() {
   screen(previous.page,previous.scroll);
   if (previous.page === "sessions" && nativeLibrary()) {
     if (state.sessionKind === "agents") loadShelf();
-    if (state.sessionKind === "archive") loadHistory(null,$("sessionFilter").value.trim(),false);
+    if (state.sessionKind === "archive") resumeHistory();
   }
   if (previous.page === "savedDetail" && state.savedItem && allowHistory()) {
-    loadHistory(state.savedItem,$("savedQuery").value.trim(),true,state.historyPage?.wide);
+    resumeHistory(state.savedItem);
   }
   controls();
   if (previous.focus?.isConnected && previous.focus.getClientRects().length && !previous.focus.disabled) {
@@ -1795,7 +1795,7 @@ async function refresh() {
     state.savedDirectory = projects;
     const found = projects.find(item => item.id === state.savedItem?.id);
     if (!found) return restoreTarget(retained);
-    return savedOverview(found);
+    return savedOverview(found,true);
   }
   if (state.screen === "compose") return reloadModels();
   if (state.screen === "runDetail") return pollRun();
@@ -2814,6 +2814,7 @@ $("logFilter").onkeydown = event => {
 listen("toFirst",() => window.scrollTo(0,0));
 
 function resetActivity() {
+  if (!state.historyPage?.saved) state.historyPage = null;
   state.sessionKind = state.log = null;
   state.sessionLimit = 0;
   $("activity").replaceChildren();
@@ -2979,6 +2980,7 @@ function readPage(info,range) {
 let shelfVersion = 0, filterTimer;
 function stopShelf() {
   clearTimeout(filterTimer);
+  for (const id of ["homeList","activity","savedRows"]) $(id).removeAttribute("aria-busy");
   shelfVersion++;
 }
 function counters(container,page) {
@@ -2994,7 +2996,7 @@ function counters(container,page) {
     badge.textContent = count(number);
   }
 }
-async function loadShelf() {
+async function loadShelf({replace = false} = {}) {
   const view = state.screen, home = view === "landing";
   if (!nativeLibrary() || !(home || view === "sessions" && state.sessionKind === "agents")) return;
   stopShelf();
@@ -3008,6 +3010,12 @@ async function loadShelf() {
   for (const button of group.querySelectorAll("button")) button.setAttribute("aria-pressed",String(button.dataset.shelf === section));
   const list = $(home ? "homeList" : "activity"), nav = $(home ? "homePages" : "listPages");
   const status = $(home ? "homeResults" : "sessionMatches");
+  // Don't leave Recent rows or a previous page clickable under the new filter.
+  if (replace) {
+    list.replaceChildren();
+    nav.hidden = true;
+    shelf.page = null;
+  }
   status.hidden = false;
   const parts = ["sessions",section,query,offset,limit];
   const workspace = state.tab.workspace_id;
@@ -3034,12 +3042,13 @@ async function loadShelf() {
       return loadShelf();
     }
     // An empty list shows progress while loading. Restore its explanation even on a cache hit.
-    if (n > 0 && shelf.page === data && list.childElementCount === data.sessions.length && !list.querySelector("[hidden]")) {
+    if (n > 0 && shelf.page?.deref() === data && list.childElementCount === data.sessions.length && !list.querySelector("[hidden]")) {
       nav.hidden = n <= limit;
       return;
     }
     const rows = data.sessions.map(item => sessionInfo(item,"agents"));
-    shelf.page = data;
+    // DOM reuse must not keep evicted result pages alive.
+    shelf.page = new WeakRef(data);
     drawRows(list,rows);
     counters(group,data);
     status.textContent = query ? n === 1 ? "1 match" : count(n)+" matches" : "";
@@ -3051,8 +3060,9 @@ async function loadShelf() {
     function changePage(next) {
       if (state.busy) return;
       shelf.offset = next;
-      loadShelf().then(() => {
-        if (state.screen !== view) return;
+      const pending = loadShelf({replace:true}), requested = shelfVersion;
+      pending.then(() => {
+        if (state.screen !== view || requested !== shelfVersion || !shelf.page) return;
         group.scrollIntoView({block:"start"});
         list.querySelector("button")?.focus({preventScroll:true});
       });
@@ -3074,9 +3084,10 @@ async function loadShelf() {
 for (const button of document.querySelectorAll("[data-shelf]")) button.onclick = () => {
   const shelf = state.shelves[state.screen];
   if (!shelf || state.busy) return;
+  const replace = shelf.section !== button.dataset.shelf || shelf.offset !== 0;
   shelf.section = button.dataset.shelf;
   shelf.offset = 0;
-  loadShelf();
+  loadShelf({replace});
 };
 for (const id of ["homeFilter","sessionFilter"]) {
   const input = $(id);
@@ -3105,6 +3116,13 @@ for (const id of ["homeFilter","sessionFilter"]) {
   };
 }
 
+// Back and Refresh restore the search the user ran, including "Search more".
+// Text typed since then is a draft until the user submits it.
+function resumeHistory(project = null) {
+  const last = state.historyPage;
+  const match = last?.saved === !!project && last.project?.id === project?.id;
+  return loadHistory(project,match ? last.query : "",!!project,match && last.wide);
+}
 async function loadHistory(project,term,saved,wide = false) {
   if (!allowHistory() || saved && (!canBrowseSaved() || project !== state.savedItem)) return;
   stopShelf();
@@ -3114,6 +3132,10 @@ async function loadHistory(project,term,saved,wide = false) {
   const args = {workspace,op:query ? "search" : "list_sessions",...(query ? {query} : {}),
     limit:wide ? 100 : 30,max_sessions_scanned:wide ? 500 : query ? 120 : 50};
   const current = () => version === shelfVersion && view === state.screen && online();
+  const previous = state.historyPage;
+  if (previous && (previous.query !== query || previous.wide !== wide || previous.project?.id !== project?.id)) {
+    list.replaceChildren();
+  }
   list.setAttribute("aria-busy","true");
   hint.textContent = query ? "Searching saved messages…" : "Reading saved sessions…";
   try {
@@ -3128,16 +3150,17 @@ async function loadHistory(project,term,saved,wide = false) {
     });
     if (!current()) return;
     const entries = query ? data.results : data.sessions;
-    const rows = entries.map(item => sessionInfo(item,"archive",project));
-    drawRows(list,rows);
+    if (previous?.page?.deref() !== data || previous.project !== project || list.childElementCount !== entries.length) {
+      drawRows(list,entries.map(item => sessionInfo(item,"archive",project)));
+    }
     const more = data.scan_truncated || data.truncated || data.skipped_workspaces?.length;
-    const summary = rows.length ? count(rows.length)+(query ? rows.length === 1 ? " message match" : " message matches"
-      : rows.length === 1 ? " saved session" : " saved sessions") :
+    const summary = entries.length ? count(entries.length)+(query ? entries.length === 1 ? " message match" : " message matches"
+      : entries.length === 1 ? " saved session" : " saved sessions") :
       query ? "No matches in the messages checked." : "No saved sessions found.";
-    hint.textContent = summary + (data.scan_truncated || data.skipped_workspaces?.length
-      ? " · Partial results from "+count(data.sessions_scanned)+" sessions checked." : data.truncated ? " · Showing the first "+count(rows.length)+"." : "");
+    hint.textContent = summary + (query && entries.length ? " for “"+query+"”" : "") + (data.scan_truncated || data.skipped_workspaces?.length
+      ? " · Partial results from "+count(data.sessions_scanned)+" sessions checked." : data.truncated ? " · Showing the first "+count(entries.length)+"." : "");
     if (more && !wide) hint.append(" ",localButton("Search more",() => loadHistory(project,query,saved,true),"link small"));
-    state.historyPage = {project,query,saved,wide};
+    state.historyPage = {project,query,saved,wide,page:new WeakRef(data)};
     controls();
   } catch (error) {
     if (!current() || error === stale) return;
@@ -3173,7 +3196,7 @@ async function activity(kind,limit = 15,refresh = false) {
   show("sessionFilter",archive || shelf);
   $("sessionFilter").placeholder = workflow ? "Filter workflows" : archive ? "Search saved message text" : agent ? "Find by name, model or state" : "Filter Oracle chats";
   if (shelf) { loadShelf(); return; }
-  if (archive) { loadHistory(null,$("sessionFilter").value,false); return; }
+  if (archive) { resumeHistory(); return; }
   const data = await cached(["activity",kind,limit],15000,() => workflow ? call("agent_manage",{op:"list_workflows"})
     : agent ? call("agent_manage",{op:"list_sessions",limit})
     : call("oracle_utils",{op:"sessions",scope:"tab",limit}));
@@ -3362,22 +3385,24 @@ function drawDirectory() {
   }
   show("workspaceNote",false);
 }
-function savedOverview(item) {
+function savedOverview(item,refreshing = false) {
   if (!canBrowseSaved() || !state.savedDirectory.includes(item)) return;
   const samePage = state.screen === "savedDetail";
+  if (!refreshing || state.savedItem?.id !== item.id) {
+    state.historyPage = null;
+    $("savedQuery").value = "";
+    $("savedRows").replaceChildren();
+  }
   state.savedItem = item;
-  state.historyPage = null;
   text("savedHeading",item.name);
   text("savedPath",savedLocation(item));
-  $("savedQuery").value = "";
-  $("savedRows").replaceChildren();
   if (samePage) {
     drawDirectory();
     window.scrollTo(0,0);
   } else move("savedDetail");
   setWorkspaceDisclosure(false);
   show("savedFind",allowHistory());
-  if (allowHistory()) loadHistory(item,"",true);
+  if (allowHistory()) resumeHistory(item);
   else text("savedNotice","Open this project in CE to browse its sessions.");
 }
 listen("openInCE",() => {

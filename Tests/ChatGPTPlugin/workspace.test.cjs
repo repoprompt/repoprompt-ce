@@ -110,7 +110,14 @@ function serve({html, selected, alternate, options}) {
       const base = {session_name:archived ? "Birch release notes" : "Atlas saved draft",session_id:host.rows[7].session_id};
       if (args.op === "list_sessions") return {sessions:[{...base,turn_count:6,agent_kind:"claudeCode",agent_model:"opus"}],
         sessions_scanned:50,scan_truncated:args.max_sessions_scanned === 50};
-      if (args.op === "search") return {results:[{...base,turn_index:2,role:"assistant",snippet:"Found the original changelog."}]};
+      if (args.op === "search") {
+        const results = [{...base,turn_index:2,role:"assistant",snippet:"Found the original changelog."}];
+        const deep = args.query === "history depth";
+        if (deep && args.max_sessions_scanned === 500) {
+          results.push({...base,turn_index:4,role:"assistant",snippet:"Older changelog entry"});
+        }
+        return {results,sessions_scanned:args.max_sessions_scanned,scan_truncated:deep && results.length === 1};
+      }
       if (args.op === "get_session") {
         const n = args.around_turn;
         return {...base,total_turns:6,returned_turn_start:n,returned_turn_end:n,turns:[{turn_index:n,request_text:"Saved question "+(n+1),
@@ -2303,4 +2310,80 @@ test("library opens the right workspace header and keeps the same reader and ses
     return viewport.height > 0 && current.top >= viewport.top-1 && current.bottom <= viewport.bottom+1;
   });
   assert.ok(inView,"The selected session should be visible when opening a long list");
+});
+
+test("library changing a group or page never leaves the previous results available under a new filter",async t => {
+  const {el,wait,page,get} = await fixture(t,{...library,fixedCacheClock:true});
+  await wait("homeList","Refresh account status");
+  const hold = () => get(() => { fixture.hold = "agent_manage"; fixture.holdOp = "list_sessions"; });
+  const late = () => page.waitForFunction(() => !!fixture.pending);
+  const finish = () => get(() => { fixture.hold = null; fixture.send(fixture.pending); fixture.pending = null; });
+  await hold();
+  await el("homeGroups").getByText("Active").click();
+  await late();
+  assert.equal(await el("homeList").locator("button:visible").count(),0);
+  assert.equal(await el("homePages").isVisible(),false);
+  assert.match(await el("homeResults").innerText(),/Loading/);
+  await finish();
+  await wait("homeList","Needs input");
+  await el("homeGroups").getByText("Recent").click();
+  await wait("homeList","Refresh account status");
+  await hold();
+  await el("homePages").getByText("Next").click();
+  await late();
+  assert.equal(await el("homeList").locator("button:visible").count(),0);
+  await get(() => { fixture.hold = null; });
+  await el("homeFilter").fill("Project session 2099");
+  await el("homeFilter").press("Enter");
+  await wait("homeList","Project session 2099");
+  await finish();
+  // A second message on the host channel is a barrier for the late response.
+  await get(() => fixture.send({method:"ui/notifications/host-context-changed",params:{availableDisplayModes:["inline"]}}));
+  await el("expand").waitFor({state:"hidden"});
+  assert.equal(await el("homeFilter").evaluate(e => document.activeElement === e),true);
+  assert.equal(await el("homeList").locator("button:visible").count(),1);
+  assert.match(await el("homeList").innerText(),/2099/);
+});
+
+test("library keeps an expanded history search, the same row and the search budget across Back and Refresh",async t => {
+  const {el,click,wait,get,frame} = await fixture(t,{...library,fixedCacheClock:true});
+  await wait("homeList","PR 485 review");
+  for (const saved of [false,true]) {
+    const [list,query,note] = saved ? ["savedRows","savedQuery","savedNotice"] : ["activity","sessionFilter","sessionNote"];
+    if (saved) await el("workspaceList").getByText("Birch",{exact:true}).click();
+    else {
+      await click("startSessions");
+      await click("archive");
+    }
+    await wait(list,saved ? "Birch release notes" : "Atlas saved draft");
+    await el(query).fill("history depth");
+    await el(query).press("Enter");
+    await wait(list,"Found the original changelog");
+    await wait(note,"Partial");
+    await el(note).getByText("Search more").click();
+    await wait(list,"Older changelog entry");
+    const draft = saved ? "another query not yet submitted" : "history depth";
+    if (saved) await el(query).fill(draft);
+    const sameRow = await el(list).getByText("Older changelog entry").elementHandle();
+    await sameRow.click();
+    await wait("log","Saved reply 5");
+    const reads = () => get(() => fixture.calls.filter(c => c.name === "history").map(c => c.arguments.max_sessions_scanned));
+    const before = await reads();
+    assert.equal(before.at(-2),500);
+    await click("back");
+    await frame.locator("#"+list+":not([aria-busy])").waitFor();
+    assert.equal(await el(query).inputValue(),draft);
+    assert.match(await el(note).innerText(),/matches for “history depth”/);
+    assert.match(await el(list).innerText(),/Older changelog entry/);
+    assert.equal(await sameRow.evaluate(e => e.isConnected),true);
+    assert.deepEqual(await reads(),before);
+    await click("refresh");
+    await frame.locator("#content[aria-busy=false]").waitFor({state:"attached"});
+    await frame.locator("#"+list+":not([aria-busy])").waitFor();
+    assert.equal(await el(query).inputValue(),draft);
+    assert.match(await el(note).innerText(),/matches for “history depth”/);
+    assert.match(await el(list).innerText(),/Older changelog entry/);
+    assert.deepEqual(await reads(),[...before,500]);
+    await click("home");
+  }
 });
