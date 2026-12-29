@@ -18,7 +18,6 @@ struct AgentTranscriptScrollViewState {
 final class AgentTranscriptScrollOverlayButtonStore {
     private(set) var showScrollToBottom = false
     private(set) var showScrollToTop = false
-    private(set) var showResponseHopControls = false
     private(set) var canHopToPreviousResponse = false
     private(set) var canHopToNextResponse = false
     private(set) var hasExpandableToolContent = false
@@ -28,7 +27,6 @@ final class AgentTranscriptScrollOverlayButtonStore {
     func update(
         showScrollToBottom: Bool,
         showScrollToTop: Bool = false,
-        showResponseHopControls: Bool = false,
         canHopToPreviousResponse: Bool = false,
         canHopToNextResponse: Bool = false,
         hasExpandableToolContent: Bool = false,
@@ -40,9 +38,6 @@ final class AgentTranscriptScrollOverlayButtonStore {
         }
         if self.showScrollToTop != showScrollToTop {
             self.showScrollToTop = showScrollToTop
-        }
-        if self.showResponseHopControls != showResponseHopControls {
-            self.showResponseHopControls = showResponseHopControls
         }
         if self.canHopToPreviousResponse != canHopToPreviousResponse {
             self.canHopToPreviousResponse = canHopToPreviousResponse

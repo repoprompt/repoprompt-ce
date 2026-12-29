@@ -12,7 +12,16 @@ import SwiftUI
 /// These names live in the Settings catalog like every other binding, but the coordinator keeps them
 /// unregistered and the owning view matches the current assignment itself.
 enum LocalKeyboardShortcut {
-    static let names: [KeyboardShortcuts.Name] = [.repromptDraft, .repromptSendOriginal, .queueMessage]
+    static let names: [KeyboardShortcuts.Name] = [
+        .repromptDraft,
+        .repromptSendOriginal,
+        .queueMessage,
+        .transcriptScrollToTop,
+        .transcriptScrollToBottom,
+        .transcriptPreviousResponse,
+        .transcriptNextResponse,
+        .transcriptToggleFoldAllTools
+    ]
 
     /// Local bindings honor the Settings master switch like every other catalog row.
     @MainActor
@@ -41,16 +50,55 @@ enum LocalKeyboardShortcut {
 
     /// SwiftUI equivalent of the current, enabled assignment, for `.keyboardShortcut(_:)` on local buttons.
     @MainActor
-    static func swiftUIShortcut(for name: KeyboardShortcuts.Name) -> SwiftUI.KeyboardShortcut? {
-        guard isEnabled, let shortcut = KeyboardShortcuts.getShortcut(for: name),
-              let character = shortcut.nsMenuItemKeyEquivalent?.first
+    static func swiftUIShortcut(for name: KeyboardShortcuts.Name, isActive: Bool = true) -> SwiftUI.KeyboardShortcut? {
+        guard isActive, isEnabled, let shortcut = KeyboardShortcuts.getShortcut(for: name),
+              let keyEquivalent = swiftUIKeyEquivalent(for: shortcut)
         else { return nil }
         var modifiers: SwiftUI.EventModifiers = []
         if shortcut.modifiers.contains(.command) { modifiers.insert(.command) }
         if shortcut.modifiers.contains(.option) { modifiers.insert(.option) }
         if shortcut.modifiers.contains(.control) { modifiers.insert(.control) }
         if shortcut.modifiers.contains(.shift) { modifiers.insert(.shift) }
-        return SwiftUI.KeyboardShortcut(KeyEquivalent(character), modifiers: modifiers)
+        return SwiftUI.KeyboardShortcut(keyEquivalent, modifiers: modifiers)
+    }
+
+    /// Maps Carbon special keys (arrows, Home/End, Page Up/Down, Return, etc.) to SwiftUI's
+    /// function-key `KeyEquivalent` scalars instead of printable menu glyphs like `"↑"`.
+    @MainActor
+    private static func swiftUIKeyEquivalent(for shortcut: KeyboardShortcuts.Shortcut) -> SwiftUI.KeyEquivalent? {
+        switch normalizedKeyCode(shortcut.carbonKeyCode) {
+        case kVK_UpArrow:
+            return .upArrow
+        case kVK_DownArrow:
+            return .downArrow
+        case kVK_LeftArrow:
+            return .leftArrow
+        case kVK_RightArrow:
+            return .rightArrow
+        case kVK_Home:
+            return .home
+        case kVK_End:
+            return .end
+        case kVK_PageUp:
+            return .pageUp
+        case kVK_PageDown:
+            return .pageDown
+        case kVK_Return:
+            return .return
+        case kVK_Escape:
+            return .escape
+        case kVK_Tab:
+            return .tab
+        case kVK_Space:
+            return .space
+        case kVK_Delete:
+            return .delete
+        case kVK_ForwardDelete:
+            return .deleteForward
+        default:
+            guard let character = shortcut.nsMenuItemKeyEquivalent?.first else { return nil }
+            return KeyEquivalent(character)
+        }
     }
 }
 
@@ -66,19 +114,26 @@ private struct LocalShortcutTooltip: ViewModifier {
     }
 }
 
+/// Observes `KeyboardShortcutBindingDisplay` locally so remaps update `.keyboardShortcut(_:)`
+/// live without invalidating the parent view.
+private struct LocalKeyboardShortcutModifier: ViewModifier {
+    let name: KeyboardShortcuts.Name
+    let isActive: Bool
+    private let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+
+    func body(content: Content) -> some View {
+        let _ = display.localLabel(for: name)
+        content.keyboardShortcut(LocalKeyboardShortcut.swiftUIShortcut(for: name, isActive: isActive))
+    }
+}
+
 extension View {
     func localShortcutTooltip(_ title: String, for name: KeyboardShortcuts.Name) -> some View {
         modifier(LocalShortcutTooltip(title: title, name: name))
     }
 
     /// Applies the current assignment of a local binding; no shortcut when cleared.
-    /// Callers re-render on `KeyboardShortcutBindingDisplay` changes so remaps take effect live.
-    @ViewBuilder
-    func localKeyboardShortcut(_ name: KeyboardShortcuts.Name) -> some View {
-        if let shortcut = LocalKeyboardShortcut.swiftUIShortcut(for: name) {
-            keyboardShortcut(shortcut)
-        } else {
-            self
-        }
+    func localKeyboardShortcut(_ name: KeyboardShortcuts.Name, isActive: Bool = true) -> some View {
+        modifier(LocalKeyboardShortcutModifier(name: name, isActive: isActive))
     }
 }

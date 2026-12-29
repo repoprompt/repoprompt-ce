@@ -339,7 +339,6 @@ struct AgentModeChatDetailView: View {
         scrollEngine.scrollOverlayButtonStore.update(
             showScrollToBottom: shouldShowScrollToBottomButton,
             showScrollToTop: shouldShowScrollToTopButton,
-            showResponseHopControls: hasMultipleResponses,
             canHopToPreviousResponse: canHopPrevious,
             canHopToNextResponse: canHopNext,
             hasExpandableToolContent: hasExpandableToolContent || hasFoldedContent,
