@@ -390,8 +390,8 @@ package struct CodeMapRootManifestContributionEnvelope: Hashable {
             references: references
         )
         guard identity == CodeMapRootManifestContributionIdentity(contribution),
-              definitions == contribution.sortedUniqueDefinitions,
-              references == contribution.sortedUniqueReferences
+              definitions.elementsEqual(contribution.sortedUniqueDefinitions, by: { $0.utf8.elementsEqual($1.utf8) }),
+              references.elementsEqual(contribution.sortedUniqueReferences, by: { $0.utf8.elementsEqual($1.utf8) })
         else { throw CodeMapRootManifestModelError.invalidContribution }
         self.identity = identity
         sortedUniqueDefinitions = definitions
@@ -710,19 +710,13 @@ package struct CodeMapRootManifestRecord: Hashable {
                     maximumByteCount: CodeMapRootManifestContributionEnvelope.maximumNameByteCount
                 ))
             }
-            let envelope = try CodeMapRootManifestContributionEnvelope(
+            contributionEnvelope = try CodeMapRootManifestContributionEnvelope(
                 identity: contributionIdentity,
                 artifactKey: key,
                 artifactKeyCanonicalBytes: keyBytes,
                 definitions: definitions,
                 references: references
             )
-            guard envelope.sortedUniqueDefinitions == definitions,
-                  envelope.sortedUniqueReferences == references
-            else {
-                throw CodeMapRootManifestDecodeFailure.nonCanonicalEncoding
-            }
-            contributionEnvelope = envelope
         } else {
             contributionEnvelope = nil
         }
@@ -802,10 +796,14 @@ package struct CodeMapRootManifestSnapshot: Hashable {
             throw CodeMapRootManifestModelError.invalidAuthority
         }
         if records.count > 1 {
-            for index in 1 ..< records.count {
-                guard records[index - 1].repositoryRelativePath.utf8.lexicographicallyPrecedes(
-                    records[index].repositoryRelativePath.utf8
-                ) else {
+            // Byte order alone cannot exclude canonically equivalent String keys.
+            // They can be separated by other paths in the stored UTF-8 order.
+            var paths = Set<String>(minimumCapacity: records.count)
+            for (index, record) in records.enumerated() {
+                let path = record.repositoryRelativePath
+                guard paths.insert(path).inserted,
+                      index == 0 || records[index - 1].repositoryRelativePath.utf8.lexicographicallyPrecedes(path.utf8)
+                else {
                     throw CodeMapRootManifestModelError.invalidOrdering
                 }
             }

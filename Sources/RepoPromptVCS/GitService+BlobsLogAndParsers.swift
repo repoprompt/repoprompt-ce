@@ -4,10 +4,6 @@ import RepoPromptShared
 
 package extension GitService {
     func gitBlobObjectFormat(at repositoryRoot: URL) async throws -> GitObjectFormat {
-        let cacheKey = blobObjectFormatCacheKey(for: repositoryRoot)
-        if let cacheKey, let cached = blobObjectFormatCache[cacheKey] {
-            return cached
-        }
         let (stdout, stderr, exitCode) = try await runGit(
             ["rev-parse", "--show-object-format"],
             at: repositoryRoot,
@@ -17,14 +13,7 @@ package extension GitService {
         guard exitCode == 0 else {
             throw GitBlobIdentityError.unsupportedGit(stderr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        let format = try GitOutputParsers.parseGitBlobObjectFormat(stdout)
-        if let cacheKey {
-            if blobObjectFormatCache.count >= 256 {
-                blobObjectFormatCache.removeAll(keepingCapacity: true)
-            }
-            blobObjectFormatCache[cacheKey] = format
-        }
-        return format
+        return try GitOutputParsers.parseGitBlobObjectFormat(stdout)
     }
 
     func gitBlobObjectSize(in layout: GitRepositoryLayout, oid: GitBlobOID) async throws -> UInt64 {
@@ -161,7 +150,7 @@ package extension GitService {
     }
 
     func gitBlobCheckoutConfiguration(at repositoryRoot: URL) async throws -> GitBlobCheckoutConfiguration {
-        let result = try await runGit(
+        let result = try await runGitData(
             [
                 "config",
                 "--null",
@@ -180,7 +169,8 @@ package extension GitService {
             )
         }
         guard result.2 == 0 else {
-            throw GitError(message: "git config checkout configuration query failed: \(result.1)")
+            let detail = String(decoding: result.1, as: UTF8.self)
+            throw GitError(message: "git config checkout configuration query failed: \(detail)")
         }
         return try GitOutputParsers.parseGitBlobCheckoutConfiguration(result.0)
     }

@@ -34,7 +34,7 @@ package final class DomainWorkspacePublicationFence: @unchecked Sendable {
     #endif
 }
 
-package struct DomainWorkspaceStore {
+package struct DomainWorkspaceStore: Sendable {
     private let authority: DomainWorkspaceContextAuthority
 
     init(authority: DomainWorkspaceContextAuthority) {
@@ -527,7 +527,6 @@ actor DomainWorkspaceContextAuthority {
     /// never persist ephemeral/test workspaces. A later command invalidates the overlay.
     private var readRegistrations: [UUID: DomainWorkspaceSnapshot] = [:]
     private var unavailableWorkspaces: [UUID: DomainPersistenceBootstrap.UnavailableWorkspace] = [:]
-    private var failedRecoveryFingerprints: [UUID: DomainPersistenceCoordinator.RecoveryProbeFingerprint] = [:]
     private var deletedWorkspaceIDs: Set<UUID> = []
     private var globalOperations = BoundedDomainOperationIndex(capacity: maximumGlobalOperations)
     private var health: DomainAuthorityHealth = .writable
@@ -791,9 +790,7 @@ actor DomainWorkspaceContextAuthority {
     /// overlay is routing-only and must never leak into recovery health or revision baselines.
     func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) -> [UUID: DomainWorkspaceSnapshot] {
         var snapshots: [UUID: DomainWorkspaceSnapshot] = [:]
-        for id in workspaceIDs {
-            snapshots[id] = canonicalWorkspaceSnapshot(id)
-        }
+        for id in workspaceIDs { snapshots[id] = canonicalWorkspaceSnapshot(id) }
         return snapshots
     }
 
@@ -1627,32 +1624,17 @@ actor DomainWorkspaceContextAuthority {
             $0.uuidString < $1.uuidString
         }) {
             guard let unavailable = unavailableWorkspaces[workspaceID] else { continue }
-            let reloadResult = await persistence.reloadWorkspaceIfChanged(
+            let recovered = await persistence.reloadWorkspace(
                 workspaceID: workspaceID,
-                fileURL: unavailable.fileURL,
-                skippingIfUnchanged: failedRecoveryFingerprints[workspaceID]
+                fileURL: unavailable.fileURL
             )
-            let recovered: DomainPersistenceBootstrap.Workspace?
-            let observedFingerprint: DomainPersistenceCoordinator.RecoveryProbeFingerprint?
-            switch reloadResult {
-            case .unchanged:
-                recoveryPending = true
-                continue
-            case let .reloaded(workspace, fingerprint):
-                recovered = workspace
-                observedFingerprint = fingerprint
-            }
             guard unavailableWorkspaces[workspaceID]?.fileMetadata == unavailable.fileMetadata,
                   let recovered,
                   recovered.health.acceptsMutations
             else {
-                if let observedFingerprint {
-                    failedRecoveryFingerprints[workspaceID] = observedFingerprint
-                }
                 recoveryPending = true
                 continue
             }
-            failedRecoveryFingerprints.removeValue(forKey: workspaceID)
             installRecordPreservingDiagnostics(makeRecord(from: recovered))
             readRegistrations.removeValue(forKey: workspaceID)
             unavailableWorkspaces.removeValue(forKey: workspaceID)
@@ -1675,24 +1657,12 @@ actor DomainWorkspaceContextAuthority {
                 // sidecar state is repaired. Saved-file-scoped ("external_*") degradation is
                 // recovered by the metadata probe below instead, so a journal-backed reload
                 // cannot flip health back to writable while the saved document is still bad.
-                let reloadResult = await persistence.reloadWorkspaceIfChanged(
+                let recovered = await persistence.reloadWorkspace(
                     workspaceID: workspaceID,
-                    fileURL: current.document.fileURL,
-                    skippingIfUnchanged: failedRecoveryFingerprints[workspaceID]
+                    fileURL: current.document.fileURL
                 )
-                let recovered: DomainPersistenceBootstrap.Workspace?
-                let observedFingerprint: DomainPersistenceCoordinator.RecoveryProbeFingerprint?
-                switch reloadResult {
-                case .unchanged:
-                    recoveryPending = true
-                    continue
-                case let .reloaded(workspace, fingerprint):
-                    recovered = workspace
-                    observedFingerprint = fingerprint
-                }
                 guard records[workspaceID]?.revisions == current.revisions else { continue }
                 if let recovered, recovered.health.acceptsMutations {
-                    failedRecoveryFingerprints.removeValue(forKey: workspaceID)
                     current = makeRecord(from: recovered)
                     installRecordPreservingDiagnostics(current)
                     readRegistrations.removeValue(forKey: workspaceID)
@@ -1706,14 +1676,9 @@ actor DomainWorkspaceContextAuthority {
                         diagnostic: "workspace_persistence_recovered"
                     )
                 } else {
-                    if let observedFingerprint {
-                        failedRecoveryFingerprints[workspaceID] = observedFingerprint
-                    }
                     recoveryPending = true
                     continue
                 }
-            } else {
-                failedRecoveryFingerprints.removeValue(forKey: workspaceID)
             }
 
             let observedRevision = current.revisions
@@ -3990,7 +3955,7 @@ actor DomainWorkspaceContextAuthority {
         let code: DomainCommandErrorCode = switch error {
         case DomainPersistenceError.lockTimedOut: .lockTimedOut
         case DomainPersistenceError.cancelled: .cancelled
-        case DomainPersistenceError.recoveryBackupRequired: .recoveryBackupRequired
+        case DomainPersistenceError.recoveryBackupRequired(_, _): .recoveryBackupRequired
         default: .persistenceFailure
         }
         var location: DomainDurableReplacement.Location?

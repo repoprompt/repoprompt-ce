@@ -1254,13 +1254,21 @@ package actor WorkspaceCodemapLiveOverlay {
             let retainedFileIDs = root.retainedGraphSlotsByFileID.fileIDs(atRelativePath: relativePath)
             for fileID in graphIndexFileIDs.union(retainedFileIDs) {
                 touchedFileIDs.insert(fileID)
-                if let slot = root.graphIndexSlotsByFileID.removeValue(forKey: fileID) ??
-                    root.retainedGraphSlotsByFileID.removeValue(forKey: fileID)
-                {
-                    affectedPipelines.insert(slot.pipelineIdentity)
+                // A retained slot may still identify the path from before a rename.
+                // Removing both layers also invalidates a visible winner at the other path.
+                let indexed = root.graphIndexSlotsByFileID.removeValue(forKey: fileID)
+                let retained = root.retainedGraphSlotsByFileID.removeValue(forKey: fileID)
+                if let indexed {
+                    dirtyPaths.insert(indexed.standardizedRelativePath)
+                    affectedPipelines.insert(indexed.pipelineIdentity)
+                }
+                if let retained {
+                    dirtyPaths.insert(retained.standardizedRelativePath)
+                    affectedPipelines.insert(retained.pipelineIdentity)
+                }
+                if let slot = indexed ?? retained {
                     removedGraphSlots.append(slot)
                 }
-                root.retainedGraphSlotsByFileID.removeValue(forKey: fileID)
             }
             if reason == .modified {
                 for slot in removedGraphSlots {
@@ -2415,13 +2423,13 @@ package actor WorkspaceCodemapLiveOverlay {
         let oldCoverage = root.graphCoverage
         let changedSlots: [UUID: WorkspaceCodemapGraphSlot?]
         let coverageUpdated: Bool
-        if let incrementalScope,
+        if graphReconcileMode == .incremental, let incrementalScope,
            let scoped = reconcileGraphSlotsIncrementally(&root, rootEpoch: rootEpoch, scope: incrementalScope)
         {
             changedSlots = scoped
             coverageUpdated = updateGraphCoverageFromTally(&root, rootEpoch: rootEpoch)
         } else {
-            if incrementalScope != nil {
+            if graphReconcileMode == .incremental, incrementalScope != nil {
                 root.graphLedgerCounters.incrementalFallbackCount &+= 1
             }
             let oldSlots = root.graphSlotsByFileID
@@ -2692,9 +2700,8 @@ package actor WorkspaceCodemapLiveOverlay {
             removedSlots[fileID] = slot
         }
         for fileID in scope.touchedFileIDs {
-            guard let slot = root.graphSlotsByFileID[fileID],
-                  dirtyPaths.contains(slot.standardizedRelativePath)
-            else { continue }
+            guard let slot = root.graphSlotsByFileID[fileID] else { continue }
+            guard dirtyPaths.contains(slot.standardizedRelativePath) else { return nil }
             removedSlots[fileID] = slot
         }
         // A winner whose file ID stays visible at an untouched path would collide; the full

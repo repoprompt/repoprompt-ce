@@ -22,43 +22,6 @@ package struct GitFilesystemIdentity: Hashable {
     }
 }
 
-package struct GitFileStatFingerprint: Hashable {
-    package let device: dev_t
-    package let inode: ino_t
-    package let uid: uid_t
-    package let size: off_t
-    package let mtimeSeconds: Int
-    package let mtimeNanoseconds: Int
-
-    package static func capture(atPath path: String) -> Self? {
-        #if canImport(Darwin)
-            var info = Darwin.stat()
-            guard path.withCString({ stat($0, &info) }) == 0 else { return nil }
-            let mtimeSec = info.st_mtimespec.tv_sec
-            let mtimeNsec = info.st_mtimespec.tv_nsec
-        #else
-            var info = Glibc.stat()
-            guard path.withCString({ stat($0, &info) }) == 0 else { return nil }
-            let mtimeSec = info.st_mtim.tv_sec
-            let mtimeNsec = info.st_mtim.tv_nsec
-        #endif
-        return Self(
-            device: info.st_dev,
-            inode: info.st_ino,
-            uid: info.st_uid,
-            size: info.st_size,
-            mtimeSeconds: mtimeSec,
-            mtimeNanoseconds: mtimeNsec
-        )
-    }
-}
-
-package struct GitOwnershipProbeCacheKey: Hashable {
-    let canonicalPaths: [String]
-    let metadataIdentities: [GitFilesystemIdentity]
-    let metadataContents: [Data?]
-}
-
 package enum GitRepositoryKind: Equatable {
     case nonGit
     case bare
@@ -147,14 +110,6 @@ package struct GitReadRepositoryBinding {
     private let gitDirectoryIdentity: GitFilesystemIdentity
     private let metadataContents: [Data?]
     private let discoveryCeiling: String
-
-    package var ownershipProbeCacheKey: GitOwnershipProbeCacheKey {
-        GitOwnershipProbeCacheKey(
-            canonicalPaths: canonicalPaths,
-            metadataIdentities: metadataIdentities,
-            metadataContents: metadataContents
-        )
-    }
 
     package init(layout: GitRepositoryLayout) throws {
         self.layout = layout

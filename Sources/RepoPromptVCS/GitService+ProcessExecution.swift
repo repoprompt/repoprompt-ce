@@ -210,45 +210,25 @@ package extension GitService {
                 // Explicit GIT_DIR skips Git's native ownership check. Probe the
                 // exact checkout first, without ambient repository selectors, then
                 // keep the captured metadata binding for the actual data command.
-                // Reuse a recently verified probe when the binding identities (including UID),
-                // pointer contents, and global/system Git config files are unchanged.
-                let probeEnvironment = readBinding.ownershipProbeEnvironment(environment)
-                let probeCacheKey = VerifiedOwnershipProbeKey(
-                    bindingKey: readBinding.ownershipProbeCacheKey,
-                    gitExecutablePath: gitExecutableURL.path,
-                    configEnvironmentFingerprint: Self.ownershipConfigEnvironmentFingerprint(probeEnvironment)
+                let probe = try await runAdmittedGitData(
+                    readBinding.ownershipProbeArguments,
+                    at: readBinding.layout.workTreeRoot,
+                    environment: readBinding.ownershipProbeEnvironment(environment),
+                    stdin: nil,
+                    diagnosticRepositoryPath: budgetURL.standardizedFileURL.path,
+                    processQueueWaitMicroseconds: lease.queueWaitMicroseconds,
+                    stdoutByteLimit: 4096,
+                    stderrByteLimit: stderrByteLimit,
+                    admissionPriority: admissionPriority,
+                    commandFamily: .repositoryRead,
+                    commandTimeout: commandTimeout,
+                    hostAdmission: hostAdmission,
+                    readBinding: readBinding
                 )
-                let now = DispatchTime.now().uptimeNanoseconds
-                let hasValidCachedProbe = verifiedOwnershipProbes[probeCacheKey].map { verifiedAt in
-                    now >= verifiedAt && (now - verifiedAt) < Self.ownershipProbeCacheTTLNanoseconds
-                } ?? false
-                if hasValidCachedProbe {
-                    try readBinding.revalidate()
-                } else {
-                    let probe = try await runAdmittedGitData(
-                        readBinding.ownershipProbeArguments,
-                        at: readBinding.layout.workTreeRoot,
-                        environment: probeEnvironment,
-                        stdin: nil,
-                        diagnosticRepositoryPath: budgetURL.standardizedFileURL.path,
-                        processQueueWaitMicroseconds: lease.queueWaitMicroseconds,
-                        stdoutByteLimit: 4096,
-                        stderrByteLimit: stderrByteLimit,
-                        admissionPriority: admissionPriority,
-                        commandFamily: .repositoryRead,
-                        commandTimeout: commandTimeout,
-                        hostAdmission: hostAdmission,
-                        readBinding: readBinding
-                    )
-                    if probe.2 != 0 {
-                        throw GitError(message: GitReadSafety.ownershipProbeFailure(exitCode: probe.2, stderr: probe.1))
-                    }
-                    try readBinding.validateOwnershipProbe(String(decoding: probe.0, as: UTF8.self))
-                    if verifiedOwnershipProbes.count >= Self.ownershipProbeCacheLimit {
-                        verifiedOwnershipProbes.removeAll(keepingCapacity: true)
-                    }
-                    verifiedOwnershipProbes[probeCacheKey] = DispatchTime.now().uptimeNanoseconds
+                if probe.2 != 0 {
+                    throw GitError(message: GitReadSafety.ownershipProbeFailure(exitCode: probe.2, stderr: probe.1))
                 }
+                try readBinding.validateOwnershipProbe(String(decoding: probe.0, as: UTF8.self))
                 try Task.checkCancellation()
             }
             let result = try await runAdmittedGitData(

@@ -628,6 +628,20 @@ private extension NSLock {
             XCTAssertEqual(decoded.authority, fixture.authority)
         }
 
+        func testManifestRejectsNonAdjacentEquivalentPathsInByteOrder() async throws {
+            let paths = ["Cafe\u{301}.swift", "Cafz.swift", "Caf\u{e9}.swift"]
+            let fixture = try await makeFixture(paths: paths)
+            XCTAssertThrowsError(try CodeMapRootManifestSnapshot(
+                namespace: fixture.namespace,
+                authority: fixture.authority,
+                manifestGeneration: 1,
+                lastAccessEpochSeconds: 1,
+                records: fixture.records
+            )) { error in
+                XCTAssertEqual(error as? CodeMapRootManifestModelError, .invalidOrdering)
+            }
+        }
+
         func testChecksumValidMalformedTargetStillRequiresCanonicalDecode() async throws {
             let fixture = try await makeFixture()
             _ = try await fixture.publish()
@@ -811,7 +825,7 @@ private extension NSLock {
         func testCodeMapSelectionGraphContributionMatchesNFCForASCIIAndNonASCII() async throws {
             let fixture = try await makeFixture()
             let pipeline = fixture.namespace.pipelineIdentity
-            let key = try CodeMapArtifactKey(
+            let key = CodeMapArtifactKey(
                 rawSHA256: CodeMapRawSourceDigest(bytes: Data(repeating: 0xAB, count: 32)),
                 rawByteCount: 128,
                 pipelineIdentity: pipeline
@@ -826,6 +840,7 @@ private extension NSLock {
             )
             XCTAssertEqual(contribution.sortedUniqueDefinitions, ["Alpha", nfc, "Zebra"])
             XCTAssertEqual(contribution.sortedUniqueReferences, ["Beta", nfc])
+            XCTAssertTrue(contribution.sortedUniqueReferences.last?.utf8.elementsEqual(nfc.utf8) == true)
 
             let withPrecomputed = CodeMapSelectionGraphContribution(
                 artifactKey: key,
@@ -899,7 +914,7 @@ private extension NSLock {
             }
         }
 
-        private func makeFixture(recordCount: Int = 0) async throws -> Fixture {
+        private func makeFixture(recordCount: Int = 0, paths: [String]? = nil) async throws -> Fixture {
             let base = FileManager.default.temporaryDirectory
                 .appendingPathComponent("manifest-target-cache-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(
@@ -944,9 +959,9 @@ private extension NSLock {
                 artifactKey: key, casHandle: handle
             )
             let contribution = CodeMapSelectionGraphContribution(artifactKey: key, definitions: [], references: [])
-            let records = try (0 ..< recordCount).map { index in
+            let records = try (0 ..< (paths?.count ?? recordCount)).map { index in
                 try CodeMapRootManifestRecord.verifiedClean(
-                    namespace: namespace, repositoryRelativePath: String(format: "File%06d.swift", index),
+                    namespace: namespace, repositoryRelativePath: paths?[index] ?? String(format: "File%06d.swift", index),
                     gitMode: .regular, association: association, contribution: contribution,
                     authority: authority, bindingGeneration: 1
                 )

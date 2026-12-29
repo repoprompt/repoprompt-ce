@@ -141,19 +141,11 @@ package enum GitOutputParsers {
         return result
     }
 
-    package static func parseGitBlobFilterDrivers(_ stdout: String) throws -> [String: String] {
-        var drivers: [String: String] = [:]
-        for record in stdout.split(separator: "\0", omittingEmptySubsequences: true) {
-            let value = String(record)
-            guard let separator = value.firstIndex(where: { $0 == "\n" || $0 == " " }) else {
-                throw GitBlobIdentityError.malformedGitOutput("invalid filter configuration record")
-            }
-            drivers[String(value[..<separator]).lowercased()] = String(value[value.index(after: separator)...])
+    package static func parseGitBlobCheckoutConfiguration(_ bytes: Data) throws -> GitBlobCheckoutConfiguration {
+        // A malformed filter must never turn valid core transform settings into an empty result.
+        guard bytes.last == 0, let stdout = String(data: bytes, encoding: .utf8) else {
+            throw GitBlobIdentityError.malformedGitOutput("invalid checkout configuration output")
         }
-        return drivers
-    }
-
-    package static func parseGitBlobCheckoutConfiguration(_ stdout: String) throws -> GitBlobCheckoutConfiguration {
         var coreAutoCRLF: String?
         var coreEOL: String?
         var drivers: [String: String] = [:]
@@ -161,7 +153,8 @@ package enum GitOutputParsers {
             let entry = String(record)
             let key: String
             let rawValue: String?
-            if let separator = entry.firstIndex(where: { $0 == "\n" || $0 == " " }) {
+            // With --null, Git separates a key from its value with LF. A filter name may contain spaces.
+            if let separator = entry.firstIndex(of: "\n") {
                 key = String(entry[..<separator]).lowercased()
                 rawValue = String(entry[entry.index(after: separator)...])
             } else {
