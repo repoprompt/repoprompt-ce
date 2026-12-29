@@ -153,6 +153,272 @@ final class ProviderUsageBalancingPrimitivesTests: XCTestCase {
         XCTAssertTrue(ProviderUsageBalancePolicy.reading(disallowed, now: instant).blocked)
     }
 
+    func testStaleOrMissingShortWindowNeverImprovesScoreOverHealthyShortWindow() throws {
+        let week: TimeInterval = 604_800
+        let fiveHours: TimeInterval = 18000
+        let bucketID = ProviderQuotaBucketID.synthesizedDefault
+
+        func combinedSnapshot(
+            weeklyUsed: Double,
+            weeklyResetIn: TimeInterval,
+            weeklyAge: TimeInterval = 0,
+            shortUsed: Double?,
+            shortResetIn: TimeInterval?,
+            shortAge: TimeInterval = 0
+        ) -> ProviderQuotaSnapshot {
+            var windows: [ProviderQuotaWindow] = [
+                ProviderQuotaWindow(
+                    key: .init(bucketID: bucketID, nativeRole: "seven_day"),
+                    percent: .init(rawValue: weeklyUsed, sense: .used, declaredUpperBound: 100),
+                    windowDuration: week,
+                    resetsAt: instant.addingTimeInterval(weeklyResetIn),
+                    observedAt: instant.addingTimeInterval(-weeklyAge)
+                )
+            ]
+            if let shortUsed {
+                windows.append(
+                    ProviderQuotaWindow(
+                        key: .init(bucketID: bucketID, nativeRole: "five_hour"),
+                        percent: .init(rawValue: shortUsed, sense: .used, declaredUpperBound: 100),
+                        windowDuration: fiveHours,
+                        resetsAt: shortResetIn.map { instant.addingTimeInterval($0) },
+                        observedAt: instant.addingTimeInterval(-shortAge)
+                    )
+                )
+            }
+            return ProviderQuotaSnapshot(
+                accountKey: .codex(accountID: "test"),
+                buckets: [.init(bucketID: bucketID, displayLabel: nil, nativeModelAlias: nil, scope: .accountWide, reachedType: nil, isReached: nil, planType: nil, credits: nil, spendControl: nil, windows: windows)],
+                facets: .empty,
+                source: .codexAppServerRead,
+                coverage: .accountWide,
+                observedAt: instant.addingTimeInterval(-min(weeklyAge, shortAge))
+            )
+        }
+
+        // Exact scenario from review: both pools at weekly pace 2.0 (0% used, 50% of week left -> w = 0.667).
+        // Pool A has a fresh untouched 5h window (no reset time -> s = 0.5).
+        // Pool B's 5h reading is older than 45 minutes (dropped) while its weekly reading is still valid.
+        let freshUntouched = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 0, weeklyResetIn: week * 0.5, shortUsed: 0, shortResetIn: nil, shortAge: 0),
+            now: instant
+        )
+        let staleShort = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 0, weeklyResetIn: week * 0.5, weeklyAge: 50 * 60, shortUsed: 0, shortResetIn: fiveHours, shortAge: 50 * 60),
+            now: instant
+        )
+        let freshModerateShort = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 0, weeklyResetIn: week * 0.5, shortUsed: 45, shortResetIn: 4.5 * 3600, shortAge: 0),
+            now: instant
+        )
+        let genuinelyWeeklyOnly = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 0, weeklyResetIn: week * 0.5, shortUsed: nil, shortResetIn: nil),
+            now: instant
+        )
+
+        XCTAssertTrue(staleShort.shortWindowStale)
+        XCTAssertFalse(freshUntouched.shortWindowStale)
+        XCTAssertFalse(genuinelyWeeklyOnly.shortWindowStale)
+        XCTAssertTrue(genuinelyWeeklyOnly.known)
+
+        let untouchedScore = try XCTUnwrap(ProviderUsageBalancePolicy.score(freshUntouched, strategy: .evenPace))
+        let staleShortScore = try XCTUnwrap(ProviderUsageBalancePolicy.score(staleShort, strategy: .evenPace))
+        let moderateScore = try XCTUnwrap(ProviderUsageBalancePolicy.score(freshModerateShort, strategy: .evenPace))
+        let weeklyOnlyScore = try XCTUnwrap(ProviderUsageBalancePolicy.score(genuinelyWeeklyOnly, strategy: .evenPace))
+
+        XCTAssertLessThan(staleShortScore, untouchedScore, "A stale 5h reading must never score above a fresh untouched 5h window")
+        XCTAssertLessThan(staleShortScore, moderateScore, "A stale 5h reading must never outscore a healthy moderately-used 5h window")
+        XCTAssertLessThanOrEqual(weeklyOnlyScore, untouchedScore + 0.0001, "A genuinely weekly-only pool at equal weekly pace must not outscore an untouched 5h+weekly pool")
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: freshUntouched, peer: staleShort, strategy: .evenPace))
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: freshUntouched, peer: staleShort, strategy: .expiringQuota))
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: freshModerateShort, peer: staleShort, strategy: .evenPace))
+        XCTAssertFalse(ProviderUsageBalancePolicy.preferPeer(base: freshUntouched, peer: genuinelyWeeklyOnly, strategy: .evenPace))
+
+        // A stale 5h window must not be treated as 100% remaining for expiring overrides or expiry bonus,
+        // while a genuinely weekly-only pool remains eligible.
+        let expiringStaleShort = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 30, weeklyResetIn: 24 * 3600, weeklyAge: 50 * 60, shortUsed: 80, shortResetIn: fiveHours, shortAge: 50 * 60),
+            now: instant
+        )
+        let expiringWeeklyOnly = ProviderUsageBalancePolicy.reading(
+            combinedSnapshot(weeklyUsed: 30, weeklyResetIn: 24 * 3600, shortUsed: nil, shortResetIn: nil),
+            now: instant
+        )
+        XCTAssertFalse(ProviderUsageBalancePolicy.isExpiringSoon(expiringStaleShort))
+        XCTAssertEqual(
+            ProviderUsageBalancePolicy.score(expiringStaleShort, strategy: .expiringQuota),
+            ProviderUsageBalancePolicy.score(expiringStaleShort, strategy: .evenPace),
+            "Stale 5h must not receive the expiringQuota score lift"
+        )
+        XCTAssertTrue(ProviderUsageBalancePolicy.isExpiringSoon(expiringWeeklyOnly))
+    }
+
+    func testExhaustedPoolUnblocksAfterLimitingWindowResets() {
+        let week: TimeInterval = 604_800
+        let fiveHours: TimeInterval = 18000
+        let observedAt = instant
+        let bucketID = ProviderQuotaBucketID.synthesizedDefault
+
+        // Reading taken at T with 5h exhausted (resets at T+5m) and weekly at 35% (resets at T+5d),
+        // carrying both bucket.isReached == true and ordinaryUsageAllowed == false.
+        let bucketReachedSnapshot = ProviderQuotaSnapshot(
+            accountKey: .codex(accountID: "test"),
+            buckets: [.init(
+                bucketID: bucketID,
+                displayLabel: nil,
+                nativeModelAlias: nil,
+                scope: .accountWide,
+                reachedType: "rate_limit_reached",
+                isReached: true,
+                planType: nil,
+                credits: nil,
+                spendControl: nil,
+                windows: [
+                    ProviderQuotaWindow(
+                        key: .init(bucketID: bucketID, nativeRole: "five_hour"),
+                        percent: .init(rawValue: 100, sense: .used, declaredUpperBound: 100),
+                        windowDuration: fiveHours,
+                        resetsAt: observedAt.addingTimeInterval(5 * 60),
+                        observedAt: observedAt,
+                        isReached: true
+                    ),
+                    ProviderQuotaWindow(
+                        key: .init(bucketID: bucketID, nativeRole: "seven_day"),
+                        percent: .init(rawValue: 35, sense: .used, declaredUpperBound: 100),
+                        windowDuration: week,
+                        resetsAt: observedAt.addingTimeInterval(5 * 86400),
+                        observedAt: observedAt
+                    )
+                ]
+            )],
+            facets: .init(ordinaryUsageAllowed: false),
+            source: .codexAppServerRead,
+            coverage: .accountWide,
+            observedAt: observedAt
+        )
+
+        let beforeReset = ProviderUsageBalancePolicy.reading(bucketReachedSnapshot, now: observedAt.addingTimeInterval(2 * 60))
+        XCTAssertTrue(beforeReset.blocked)
+        XCTAssertTrue(beforeReset.nearLimit)
+
+        let afterReset = ProviderUsageBalancePolicy.reading(bucketReachedSnapshot, now: observedAt.addingTimeInterval(10 * 60))
+        XCTAssertFalse(afterReset.blocked, "Pool must not stay blocked for 40 more minutes after its exhausted 5h window resets")
+        XCTAssertFalse(afterReset.nearLimit)
+        XCTAssertTrue(afterReset.known, "Fresh 35% weekly window remains readable after 5h reset")
+
+        // Single-window snapshot with ordinaryUsageAllowed == false transitions to unknown once reset passes.
+        let fiveHourOnlyDisallowed = ProviderQuotaSnapshot(
+            accountKey: .codex(accountID: "test"),
+            buckets: [.init(
+                bucketID: bucketID,
+                displayLabel: nil,
+                nativeModelAlias: nil,
+                scope: .accountWide,
+                reachedType: "rate_limit_reached",
+                isReached: true,
+                planType: nil,
+                credits: nil,
+                spendControl: nil,
+                windows: [
+                    ProviderQuotaWindow(
+                        key: .init(bucketID: bucketID, nativeRole: "five_hour"),
+                        percent: .init(rawValue: 100, sense: .used, declaredUpperBound: 100),
+                        windowDuration: fiveHours,
+                        resetsAt: observedAt.addingTimeInterval(5 * 60),
+                        observedAt: observedAt,
+                        isReached: true
+                    )
+                ]
+            )],
+            facets: .init(ordinaryUsageAllowed: false),
+            source: .codexAppServerRead,
+            coverage: .accountWide,
+            observedAt: observedAt
+        )
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(fiveHourOnlyDisallowed, now: observedAt.addingTimeInterval(2 * 60)).blocked)
+        let afterFiveHourOnlyReset = ProviderUsageBalancePolicy.reading(fiveHourOnlyDisallowed, now: observedAt.addingTimeInterval(10 * 60))
+        XCTAssertFalse(afterFiveHourOnlyReset.blocked)
+        XCTAssertFalse(afterFiveHourOnlyReset.known)
+
+        // Control: when the weekly window itself is 100% exhausted (resets in 5d), a 5h reset must NOT unblock it.
+        let weeklyStillExhausted = ProviderQuotaSnapshot(
+            accountKey: .codex(accountID: "test"),
+            buckets: [.init(
+                bucketID: bucketID,
+                displayLabel: nil,
+                nativeModelAlias: nil,
+                scope: .accountWide,
+                reachedType: "rate_limit_reached",
+                isReached: true,
+                planType: nil,
+                credits: nil,
+                spendControl: nil,
+                windows: [
+                    ProviderQuotaWindow(
+                        key: .init(bucketID: bucketID, nativeRole: "five_hour"),
+                        percent: .init(rawValue: 20, sense: .used, declaredUpperBound: 100),
+                        windowDuration: fiveHours,
+                        resetsAt: observedAt.addingTimeInterval(5 * 60),
+                        observedAt: observedAt
+                    ),
+                    ProviderQuotaWindow(
+                        key: .init(bucketID: bucketID, nativeRole: "seven_day"),
+                        percent: .init(rawValue: 100, sense: .used, declaredUpperBound: 100),
+                        windowDuration: week,
+                        resetsAt: observedAt.addingTimeInterval(5 * 86400),
+                        observedAt: observedAt,
+                        isReached: true
+                    )
+                ]
+            )],
+            facets: .init(ordinaryUsageAllowed: false),
+            source: .codexAppServerRead,
+            coverage: .accountWide,
+            observedAt: observedAt
+        )
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(weeklyStillExhausted, now: observedAt.addingTimeInterval(10 * 60)).blocked)
+
+        // Control: when neither window individually declares exhaustion (e.g. 5h=20% elapsed, weekly=98%
+        // not yet elapsed), we cannot identify which window caused bucket.isReached / ordinaryUsageAllowed==false,
+        // so the pool must remain blocked until the snapshot ages out.
+        let ambiguousCause = ProviderQuotaSnapshot(
+            accountKey: .codex(accountID: "test"),
+            buckets: [.init(
+                bucketID: bucketID,
+                displayLabel: nil,
+                nativeModelAlias: nil,
+                scope: .accountWide,
+                reachedType: "rate_limit_reached",
+                isReached: true,
+                planType: nil,
+                credits: nil,
+                spendControl: nil,
+                windows: [
+                    ProviderQuotaWindow(
+                        key: .init(bucketID: bucketID, nativeRole: "five_hour"),
+                        percent: .init(rawValue: 20, sense: .used, declaredUpperBound: 100),
+                        windowDuration: fiveHours,
+                        resetsAt: observedAt.addingTimeInterval(5 * 60),
+                        observedAt: observedAt
+                    ),
+                    ProviderQuotaWindow(
+                        key: .init(bucketID: bucketID, nativeRole: "seven_day"),
+                        percent: .init(rawValue: 98, sense: .used, declaredUpperBound: 100),
+                        windowDuration: week,
+                        resetsAt: observedAt.addingTimeInterval(5 * 86400),
+                        observedAt: observedAt
+                    )
+                ]
+            )],
+            facets: .init(ordinaryUsageAllowed: false),
+            source: .codexAppServerRead,
+            coverage: .accountWide,
+            observedAt: observedAt
+        )
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(ambiguousCause, now: observedAt.addingTimeInterval(10 * 60)).blocked, "Ambiguous exhaustion cause must stay blocked until reading ages out")
+        XCTAssertFalse(ProviderUsageBalancePolicy.reading(ambiguousCause, now: observedAt.addingTimeInterval(46 * 60)).blocked, "Once snapshot ages past 45m, bucket-level block expires")
+    }
+
     func testBudgetSurvivesRestartGapDailyCapAndCorruption() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

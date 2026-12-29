@@ -1895,14 +1895,18 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json")))
 
+        let routerConfigBefore = store.modelRouterConfiguration()
         let routerRevBefore = store.modelRouterSettingsRevision
         let balancingRevBefore = store.usageBalancingSettingsRevision
         store.setUsageBalancingEnabled(true)
         store.setUsageBalancingPreset(.expiringQuota)
         store.setUsageBalancingOverride(true)
+        let routerConfigAfter = store.modelRouterConfiguration()
         XCTAssertEqual(store.modelRouterSettingsRevision, routerRevBefore, "Changing Usage Balancing settings must never cancel or invalidate Model Router requests")
         XCTAssertGreaterThan(store.usageBalancingSettingsRevision, balancingRevBefore)
         XCTAssertEqual(store.usageBalancingConfiguration().revision, store.usageBalancingSettingsRevision)
+        XCTAssertEqual(routerConfigAfter.usageBalancing, store.usageBalancingConfiguration())
+        XCTAssertNotEqual(routerConfigBefore, routerConfigAfter, "modelRouterConfiguration() equality must detect usageBalancing and revision changes for Re-prompt")
 
         XCTAssertFalse(store.antigravityBalancingRefreshEnabled())
         store.setAntigravityBalancingRefreshEnabled(true)

@@ -28,6 +28,9 @@ package enum ProviderUsageBalancePolicy {
         package var shortRemaining: Double?
         package var shortResetIn: TimeInterval?
         package var shortSparePace: Double?
+        /// True when an applicable bucket declares a short-window limit whose reading is missing,
+        /// stale, or reset-elapsed so short-window headroom is currently unknown.
+        package var shortWindowStale = false
         /// Highest used percent across applicable fresh windows (`0...100`).
         package var worstUsedPercent: Double?
         /// Newest applicable fresh observation timestamp.
@@ -44,27 +47,36 @@ package enum ProviderUsageBalancePolicy {
         var value = Reading()
         let snapshotAge = now.timeIntervalSince(snapshot.observedAt)
         let snapshotShortFresh = snapshotAge >= 0 && snapshotAge <= shortWindowMaximumAge
-        if snapshot.facets.ordinaryUsageAllowed == false, snapshotShortFresh {
+        var applicableBuckets: [(bucket: ProviderQuotaBucket, isPrimaryPoolScope: Bool)] = []
+        for bucket in snapshot.buckets {
+            switch bucket.scope {
+            case .accountWide:
+                applicableBuckets.append((bucket, true))
+            case let .quotaGroup(group):
+                guard let quotaGroup, quotaGroup == group else { continue }
+                applicableBuckets.append((bucket, true))
+            case let .nativeModelAlias(alias):
+                guard modelAliases.contains(alias) else { continue }
+                applicableBuckets.append((bucket, false))
+            case .unattributed:
+                continue
+            }
+        }
+        if snapshot.facets.ordinaryUsageAllowed == false,
+           snapshotShortFresh,
+           !isSnapshotLimitIdentifiablyElapsed(buckets: applicableBuckets.map(\.bucket), now: now)
+        {
             value.known = true
             value.blocked = true
             value.nearLimit = true
             value.observedAt = snapshot.observedAt
         }
-        for bucket in snapshot.buckets {
-            let isPrimaryPoolScope: Bool
-            switch bucket.scope {
-            case .accountWide:
-                isPrimaryPoolScope = true
-            case let .quotaGroup(group):
-                guard let quotaGroup, quotaGroup == group else { continue }
-                isPrimaryPoolScope = true
-            case let .nativeModelAlias(alias):
-                guard modelAliases.contains(alias) else { continue }
-                isPrimaryPoolScope = false
-            case .unattributed:
-                continue
-            }
-            if bucket.isReached == true, snapshotShortFresh {
+        var sawUnavailableShortWindow = false
+        for (bucket, isPrimaryPoolScope) in applicableBuckets {
+            if bucket.isReached == true,
+               snapshotShortFresh,
+               !isBucketLimitIdentifiablyElapsed(bucket, now: now)
+            {
                 value.known = true
                 value.blocked = true
                 value.nearLimit = true
@@ -89,16 +101,24 @@ package enum ProviderUsageBalancePolicy {
                 let age = now.timeIntervalSince(window.observedAt)
                 let maxAge = weekly ? weeklyWindowMaximumAge : shortWindowMaximumAge
                 guard age >= 0, age <= maxAge,
-                      ProviderQuotaSnapshot.availability(for: window, now: now).isFresh else { continue }
+                      ProviderQuotaSnapshot.availability(for: window, now: now).isFresh
+                else {
+                    if !weekly { sawUnavailableShortWindow = true }
+                    continue
+                }
                 value.observedAt = maxDate(value.observedAt, window.observedAt)
-                if window.isReached == true || bucket.isReached == true {
+                if window.isReached == true {
                     value.known = true
                     value.blocked = true
                     value.nearLimit = true
                 }
                 guard window.percent?.declaredUpperBound == 100,
                       let used = window.percent?.usedPercentIfDerivable,
-                      used.isFinite, (0 ... 100).contains(used) else { continue }
+                      used.isFinite, (0 ... 100).contains(used)
+                else {
+                    if !weekly { sawUnavailableShortWindow = true }
+                    continue
+                }
                 value.known = true
                 value.blocked = value.blocked || used == 100
                 value.nearLimit = value.nearLimit || used >= 90
@@ -143,6 +163,7 @@ package enum ProviderUsageBalancePolicy {
                 }
             }
         }
+        value.shortWindowStale = sawUnavailableShortWindow
         return value
     }
 
@@ -167,9 +188,19 @@ package enum ProviderUsageBalancePolicy {
 
         let baseScore: Double
         switch (weeklyScore, shortScore) {
-        case let (w?, s?):
-            baseScore = 0.65 * w + 0.35 * s
+        case let (w?, s?) where !reading.shortWindowStale:
+            // Continuous, monotonic blend of weekly pace (65%) and short-window health (35%):
+            // an unpressured short window (`s >= 0.5`) never drags strong weekly spare pace below `w`,
+            // while pressured short windows (`s < 0.5`) smoothly pull the score down toward `0.65 * w`.
+            let effectiveShort = s <= 0.5 ? s * max(1.0, 2.0 * w) : max(s, w)
+            baseScore = 0.65 * w + 0.35 * effectiveShort
+        case let (w?, _) where reading.shortWindowStale:
+            // Short window is declared for this pool but stale/unknown: never allow missing
+            // short-window data to improve the score over any pool with a healthy short window.
+            baseScore = 0.65 * w
         case let (w?, nil):
+            // Genuinely weekly-only pool (no short window declared): stays usable at `w` without
+            // outscoring an unpressured 5h+weekly pool at the same weekly pace.
             baseScore = w
         case let (nil, s?):
             baseScore = s
@@ -179,6 +210,7 @@ package enum ProviderUsageBalancePolicy {
 
         guard strategy == .expiringQuota,
               !reading.nearLimit,
+              !reading.shortWindowStale,
               let resetIn = reading.weeklyResetIn,
               resetIn < 48 * 3600,
               let headroom = reading.weeklyHeadroom,
@@ -217,6 +249,7 @@ package enum ProviderUsageBalancePolicy {
         thresholds: OverrideThresholds = .standard
     ) -> Bool {
         candidate.known && !candidate.blocked && !candidate.nearLimit
+            && !candidate.shortWindowStale
             && (candidate.shortRemaining ?? 1.0) >= 0.25
             && (candidate.weeklyResetIn ?? .infinity) <= thresholds.expiringWithin
             && (candidate.weeklyHeadroom ?? 0) >= thresholds.expiringMinimumUnused
@@ -261,6 +294,56 @@ package enum ProviderUsageBalancePolicy {
                   let destination = score(peer, strategy: strategy) else { return false }
             return destination - origin >= switchScoreHysteresis
         }
+    }
+
+    private static func isExhaustedWindow(_ window: ProviderQuotaWindow) -> Bool {
+        if window.isReached == true { return true }
+        if window.percent?.declaredUpperBound == 100,
+           let used = window.percent?.usedPercentIfDerivable,
+           used.isFinite, used >= 100
+        {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` only when the window(s) that caused `bucket.isReached` can be positively
+    /// identified as having passed `resetsAt`. Ambiguous or windowless buckets stay blocked until stale.
+    private static func isBucketLimitIdentifiablyElapsed(
+        _ bucket: ProviderQuotaBucket,
+        now: Date
+    ) -> Bool {
+        guard !bucket.windows.isEmpty else { return false }
+        let exhaustedWindows = bucket.windows.filter(isExhaustedWindow)
+        if !exhaustedWindows.isEmpty {
+            return exhaustedWindows.allSatisfy { ($0.resetsAt ?? .distantFuture) <= now }
+        }
+        return bucket.windows.allSatisfy { ($0.resetsAt ?? .distantFuture) <= now }
+    }
+
+    /// Returns `true` only when `ordinaryUsageAllowed == false` can be attributed to exhausted
+    /// window(s) or spend control(s) whose reset times have all passed.
+    private static func isSnapshotLimitIdentifiablyElapsed(
+        buckets: [ProviderQuotaBucket],
+        now: Date
+    ) -> Bool {
+        guard !buckets.isEmpty else { return false }
+        if buckets.contains(where: { $0.isReached == true && !isBucketLimitIdentifiablyElapsed($0, now: now) }) {
+            return false
+        }
+        let reachedSpendControls = buckets.compactMap(\.spendControl).filter { $0.isReached == true }
+        if reachedSpendControls.contains(where: { ($0.resetsAt ?? .distantFuture) > now }) {
+            return false
+        }
+        let allWindows = buckets.flatMap(\.windows)
+        let exhaustedWindows = allWindows.filter(isExhaustedWindow)
+        if !exhaustedWindows.isEmpty {
+            return exhaustedWindows.allSatisfy { ($0.resetsAt ?? .distantFuture) <= now }
+        }
+        if !reachedSpendControls.isEmpty {
+            return true
+        }
+        return !allWindows.isEmpty && allWindows.allSatisfy { ($0.resetsAt ?? .distantFuture) <= now }
     }
 
     private static func maxDate(_ lhs: Date?, _ rhs: Date) -> Date {
