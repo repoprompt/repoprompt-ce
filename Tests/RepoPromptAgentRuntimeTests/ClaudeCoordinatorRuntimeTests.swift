@@ -79,56 +79,6 @@ private actor StubNativeController: NativeAgentRuntimeControlling {
     func respondToPermissionRequest(id _: String, decision _: AgentApprovalDecision) async {}
 }
 
-@MainActor
-private final class FakeClaudeCoordinatorSession: ClaudeCoordinatorSession {
-    let tabID: UUID
-    var runID: UUID?
-    var activeRunOwnership: AgentRunOwnership?
-    var selectedAgent: AgentProviderKind = .claudeCode
-    var selectedModelRaw: String = "default"
-    var selectedClaudeEffortRaw: String?
-    var selectedReasoningEffortRaw: String?
-    var isMCPOriginated: Bool = false
-    var providerSessionID: String?
-    var providerCleanupHandle: ProviderConversationCleanupHandle?
-    var codexConversationID: String?
-    var codexRolloutPath: String?
-    var claudeController: (any NativeAgentRuntimeControlling)?
-    var claudeAutoCompactWindowTokens: Int?
-    var claudeExpectedTurnIDs: Set<UUID> = []
-    var claudeSupersedingProtectedTurnIDs: Set<UUID> = []
-    var pendingSupersedingTurnCompletions: Int = 0
-    var runState: AgentSessionRunState = .idle
-    var mcpFollowUpRunPending: Bool = false
-    var isDirty: Bool = false
-    var operationAdmissionFailureMessage: String?
-    var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
-    var bindingTransitionGeneration: UInt64 = 0
-    var bindingTransitionInProgress: Bool = false
-    var sourceItemsRevision: Int = 0
-
-    init(tabID: UUID = UUID()) {
-        self.tabID = tabID
-    }
-
-    func persistentBindingTransitionToken() -> AgentPersistentBindingTransitionToken {
-        AgentPersistentBindingTransitionToken(
-            tabID: tabID,
-            sessionIdentity: ObjectIdentifier(self),
-            binding: persistentSessionBindingIdentity,
-            transitionGeneration: bindingTransitionGeneration,
-            sourceItemsRevision: sourceItemsRevision
-        )
-    }
-
-    func isCurrentRunAttemptForCurrentBinding(
-        _ ownership: AgentRunOwnership,
-        expectedRunID: UUID?
-    ) -> Bool {
-        activeRunOwnership == ownership && (expectedRunID == nil || runID == expectedRunID)
-    }
-}
-
 final class ClaudeCoordinatorRuntimeTests: XCTestCase {
     func testOverflowRecoveryPolicyBoundaries() {
         XCTAssertFalse(ClaudeOverflowRecoveryPolicy.historyIsNearLimit(used: nil, window: 1_000_000))
@@ -449,24 +399,51 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testDiscardedTabRejectsLateClaudeTransferWithoutBlockingItsReplacement() async {
+        let tabID = UUID()
+        let lifecycle = ClaudeControllerLifecycleState()
+        let discarded = lifecycle.currentClaudeRuntimeEpoch(for: tabID)
+        lifecycle.discardTabState(for: tabID)
+        let replacement = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
+        replacement.selectedAgent = .claudeCode
+        replacement.providerSessionID = "replacement"
+        let current = lifecycle.currentClaudeRuntimeEpoch(for: tabID)
+        var saves = 0
+
+        lifecycle.beginResumeTransfer(for: tabID, contextEpoch: discarded) {
+            NativeAgentRuntimeSessionRef(sessionID: "old-controller")
+        }
+        await lifecycle.awaitPendingResumeTransfer(for: replacement) { saves += 1 }
+        XCTAssertEqual(replacement.providerSessionID, "replacement")
+        XCTAssertEqual(saves, 0)
+        XCTAssertFalse(lifecycle.hasPendingResumeTransfer(for: tabID))
+
+        lifecycle.beginResumeTransfer(for: tabID, contextEpoch: current) {
+            NativeAgentRuntimeSessionRef(sessionID: "new-controller")
+        }
+        await lifecycle.awaitPendingResumeTransfer(for: replacement) { saves += 1 }
+        XCTAssertEqual(replacement.providerSessionID, "new-controller")
+        XCTAssertEqual(saves, 1)
+    }
+
+    @MainActor
     func testNativeSessionIntentAndLifecycleStateEpochFencing() async {
-        let session = FakeClaudeCoordinatorSession()
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        session.selectedAgent = .claudeCode
         let runID = UUID()
-        let binding = AgentRunBindingIdentity(tabID: session.tabID, persistentSessionID: UUID())
-        let ownership = AgentRunOwnership(binding: binding)
-        session.runID = runID
-        session.activeRunOwnership = ownership
+        let ownership = session.beginRunAttempt(source: "claude-test")
+        session.installRunID(runID)
 
         let runIntent = ClaudeNativeSessionIntent.runAttempt(ownership: ownership, runID: runID)
         XCTAssertEqual(runIntent.runID, runID)
         XCTAssertTrue(runIntent.allowsFreshStartRecovery)
-        XCTAssertTrue(runIntent.isCurrent(for: session))
+        XCTAssertTrue(session.matchesClaudeNativeSessionIntent(runIntent))
 
-        session.runID = UUID()
-        XCTAssertFalse(runIntent.isCurrent(for: session))
+        session.installRunID(UUID())
+        XCTAssertFalse(session.matchesClaudeNativeSessionIntent(runIntent))
 
-        session.runID = runID
-        session.activeRunOwnership = nil
+        session.endCurrentRunAttempt(source: "claude-test")
+        session.installRunID(runID)
         session.providerSessionID = "claude-conv-1"
         let token = session.persistentBindingTransitionToken()
         let reconnectIntent = ClaudeNativeSessionIntent.reconnect(
@@ -475,9 +452,28 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
             currency: token
         )
         XCTAssertFalse(reconnectIntent.allowsFreshStartRecovery)
-        XCTAssertTrue(reconnectIntent.isCurrent(for: session))
-        session.bindingTransitionGeneration &+= 1
-        XCTAssertFalse(reconnectIntent.isCurrent(for: session))
+        XCTAssertTrue(session.matchesClaudeNativeSessionIntent(reconnectIntent))
+        let generation = session.beginPersistentBindingTransition()
+        session.finishPersistentBindingTransition(generation: generation)
+        XCTAssertFalse(session.bindingTransitionInProgress)
+        XCTAssertNotEqual(session.persistentBindingTransitionToken(), token)
+        XCTAssertFalse(session.matchesClaudeNativeSessionIntent(reconnectIntent))
+
+        // Direct nonisolated value-level evaluation without MainActor protocol indirection.
+        XCTAssertTrue(reconnectIntent.isCurrent(
+            activeRunOwnership: nil,
+            runID: runID,
+            providerSessionID: "claude-conv-1",
+            bindingTransitionToken: token,
+            matchesCurrentRunAttempt: { _, _ in false }
+        ))
+        XCTAssertFalse(reconnectIntent.isCurrent(
+            activeRunOwnership: ownership,
+            runID: runID,
+            providerSessionID: "claude-conv-1",
+            bindingTransitionToken: token,
+            matchesCurrentRunAttempt: { _, _ in true }
+        ))
 
         // Lifecycle state: session ID capture and epoch rotation fencing.
         let lifecycle = ClaudeControllerLifecycleState()
@@ -517,5 +513,23 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         lifecycle.invalidateControllerRetirement(for: session.tabID)
         XCTAssertFalse(lifecycle.isCurrentControllerRetirement(gen, for: session.tabID))
         XCTAssertFalse(lifecycle.completeControllerRetirement(gen, for: session.tabID))
+
+        // Synchronous owner methods for tracked turn retirement and transient reset.
+        let retiredProtected = UUID()
+        let keptProtected = UUID()
+        let retiredExpected = UUID()
+        session.claudeExpectedTurnIDs = [retiredProtected, retiredExpected]
+        session.claudeSupersedingProtectedTurnIDs = [retiredProtected, keptProtected]
+        session.pendingSupersedingTurnCompletions = 2
+        session.retireClaudeTrackedTurnIDs([retiredProtected, retiredExpected])
+        XCTAssertTrue(session.claudeExpectedTurnIDs.isEmpty)
+        XCTAssertEqual(session.claudeSupersedingProtectedTurnIDs, [keptProtected])
+        XCTAssertEqual(session.pendingSupersedingTurnCompletions, 1)
+
+        _ = session.setRunningStatus("Thinking…", source: .reasoning)
+        session.resetClaudeRuntimeTransientState()
+        XCTAssertEqual(session.pendingSupersedingTurnCompletions, 0)
+        XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty)
+        XCTAssertNil(session.runningStatusText)
     }
 }

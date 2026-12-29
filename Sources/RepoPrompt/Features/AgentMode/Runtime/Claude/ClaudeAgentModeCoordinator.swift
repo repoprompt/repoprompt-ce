@@ -647,7 +647,7 @@ final class ClaudeAgentModeCoordinator {
     ) -> Bool {
         hostCapabilities.isSessionCurrent(session)
             && session.operationAdmissionFailureMessage == nil
-            && intent.isCurrent(for: session)
+            && session.matchesClaudeNativeSessionIntent(intent)
             && providerLaunchInput?.isCurrent(for: session) != false
     }
 
@@ -977,11 +977,7 @@ final class ClaudeAgentModeCoordinator {
         preservingAttemptEvents: Bool = false
     ) {
         if preservingAttemptEvents, let listener = controllerListeners[session.tabID], listener.subscription != nil {
-            let retiredIDs = listener.providerTurnIDs
-            session.claudeExpectedTurnIDs.subtract(retiredIDs)
-            let protected = session.claudeSupersedingProtectedTurnIDs.intersection(retiredIDs)
-            session.claudeSupersedingProtectedTurnIDs.subtract(retiredIDs)
-            session.pendingSupersedingTurnCompletions = max(0, session.pendingSupersedingTurnCompletions - protected.count)
+            session.retireClaudeTrackedTurnIDs(listener.providerTurnIDs)
             listener.detachTransport()
         } else {
             controllerListeners.removeValue(forKey: session.tabID)?.retire()
