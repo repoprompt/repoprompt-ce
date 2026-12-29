@@ -38,20 +38,25 @@ final class ProviderAccountQuotaServiceTests: XCTestCase {
 
     func testAntigravityRefreshWithoutReadableQuotaClearsUnverifiedSnapshot() async throws {
         let snapshot = try reading()
-        let service = ProviderAccountQuotaService(manualInterval: 0, manualOnly: true) { context in
-            guard context.expectedAccount == nil else { throw ProviderQuotaReadError.antigravityUsageNotReported }
-            return snapshot
+        let failures: [ProviderQuotaReadError] = [
+            .antigravityUsageNotReported, .antigravityUsageUnsupported, .antigravityCLILaunchFailed(reason: "Cannot start")
+        ]
+        for failure in failures {
+            let service = ProviderAccountQuotaService(manualInterval: 0, manualOnly: true) { context in
+                guard context.expectedAccount == nil else { throw failure }
+                return snapshot
+            }
+            await service.setEnabled(true)
+            let stream = await service.subscribe()
+            await service.refreshNow()
+            let first = await service.latestSnapshot()
+            XCTAssertEqual(first, snapshot)
+            await service.refreshNow()
+            let second = await service.latestSnapshot()
+            XCTAssertNil(second, failure.message)
+            await service.shutdown()
+            withExtendedLifetime(stream) {}
         }
-        await service.setEnabled(true)
-        let stream = await service.subscribe()
-        await service.refreshNow()
-        let first = await service.latestSnapshot()
-        XCTAssertEqual(first, snapshot)
-        await service.refreshNow()
-        let second = await service.latestSnapshot()
-        XCTAssertNil(second)
-        await service.shutdown()
-        withExtendedLifetime(stream) {}
     }
 
     func testOneShotSourceDoesNotPollOnForegroundOrAnotherSubscriber() async throws {

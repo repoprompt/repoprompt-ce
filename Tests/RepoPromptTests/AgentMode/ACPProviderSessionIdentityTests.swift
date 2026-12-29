@@ -711,3 +711,87 @@ private final class BuildObserver: Sendable {
         value.withLock { $0 += 1 }
     }
 }
+
+final class AntigravityCLIUsageSourceTests: XCTestCase {
+    private func readFixture(_ script: String) async throws -> ProviderQuotaSnapshot {
+        try await AntigravityCLIUsageSource.read(using: CLIProcessConfiguration(
+            command: "/bin/sh", processPurpose: .tool,
+            commandSuffix: ["-c", script, "agy"], shellLookupMode: .disabled
+        ))
+    }
+
+    func testLaunchFailureDoesNotExposeProcessPaths() {
+        XCTAssertEqual(AntigravityCLIUsageSource.launchFailure(for: CLIProcessRunnerError.commandNotFound("/Users/private/agy")), .antigravityCLIUnavailable)
+        XCTAssertEqual(AntigravityCLIUsageSource.launchFailure(for: CLIProcessRunnerError.waitFailed("private detail")), .antigravityUsageNotReported)
+        let error = CLIProcessRunnerError.spawnFailed("Failed to launch /Users/private/agy in /private/tmp/secret")
+        XCTAssertEqual(AntigravityCLIUsageSource.launchFailure(for: error).message, "Could not start Antigravity.")
+    }
+
+    func testManualRefreshUsesHeadlessCommandWithClosedInputAndIgnoresStderr() async throws {
+        let snapshot = try await readFixture("""
+        if [ "$*" = "--help" ]; then
+            /usr/bin/touch .help-marker || exit 1
+            echo 'Available subcommands:' >&2
+            echo '  usage           Show account quota usage' >&2
+            exit 0
+        fi
+        [ ! -f .help-marker ] || exit 3
+        [ "$#" = 4 ] && [ "$*" = "--log-file /dev/null usage --json" ] || exit 1
+        if read -r input; then exit 2; fi
+        echo 'unrelated warning' >&2
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.42}]}]}}}'
+        """)
+        XCTAssertEqual(snapshot.buckets.first?.windows.first?.percent?.rawValue, 42)
+        XCTAssertNil(snapshot.accountKey.opaqueAccountID)
+    }
+
+    func testOldCLIDoesNotReceivePositionalUsageArgument() async throws {
+        do {
+            _ = try await readFixture("""
+            [ "$*" = "--help" ] || exit 1
+            echo 'usage information is available in /usage' >&2
+            echo 'Available subcommands:'
+            echo '  conversations   List disk usage'
+            """)
+            XCTFail("Expected an upgrade hint")
+        } catch let error as ProviderQuotaReadError {
+            XCTAssertEqual(error, .antigravityUsageUnsupported)
+        }
+    }
+
+    func testFailedCommandCannotPublishValidLookingOutput() async throws {
+        do {
+            _ = try await readFixture("""
+            if [ "$*" = "--help" ]; then echo 'Available subcommands:'; echo '  usage   Show account quota usage'; exit 0; fi
+            echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1}]}]}}}'
+            echo 'Please sign in as private@example.invalid' >&2
+            exit 1
+            """)
+            XCTFail("Expected a sanitized sign-in error")
+        } catch let error as ProviderQuotaReadError {
+            XCTAssertEqual(error, .signInRequired)
+        }
+    }
+
+    func testExcessiveDiagnosticOutputInvalidatesOtherwiseValidResponse() async throws {
+        do {
+            _ = try await readFixture("""
+            if [ "$*" = "--help" ]; then echo 'Available subcommands:'; echo '  usage   Show account quota usage'; exit 0; fi
+            /usr/bin/head -c 65536 /dev/zero >&2
+            echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1}]}]}}}'
+            """)
+            XCTFail("Expected bounded output")
+        } catch let error as ProviderQuotaReadError {
+            XCTAssertEqual(error, .antigravityUsageNotReported)
+        }
+    }
+
+    func testAutomaticReadRefusedBeforeProviderLaunch() async throws {
+        do {
+            _ = try await AntigravityCLIUsageSource.read(.init(userInitiated: false))
+            XCTFail("Expected manual refresh only")
+        } catch let error as ProviderQuotaReadError {
+            XCTAssertEqual(error, .needsConsent)
+        }
+    }
+}
