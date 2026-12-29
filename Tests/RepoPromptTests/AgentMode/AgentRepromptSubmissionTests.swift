@@ -1516,7 +1516,24 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         session.runState = .running
         fixture.enableReprompt()
         vm.selectWorkflow(AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "Inspect this"))
+        let gate = AgentRepromptStartGate()
+        defer { Task { await gate.release() } }
+        vm.repromptService = .init(transport: { _, _, publish in
+            try await publish("Partial")
+            _ = await gate.wait()
+            try await publish(" rewrite")
+        })
         XCTAssertTrue(try fixture.begin(text: "First draft"))
+        try await AsyncTestWait.waitUntil("partial rewrite", timeout: 5) { session.draftText == "Partial" }
+        let operation = try XCTUnwrap(vm.repromptOperation)
+        guard case .refused = vm.enqueueComposerMessage(tabID: session.tabID) else {
+            return XCTFail("Queue accepted a partial rewrite")
+        }
+        XCTAssertTrue(vm.repromptOperation === operation)
+        XCTAssertEqual(operation.phase, .generating)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+
+        await gate.release()
         try await ready(fixture)
 
         XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID), .queued)
