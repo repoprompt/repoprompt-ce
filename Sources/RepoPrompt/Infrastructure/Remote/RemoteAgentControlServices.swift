@@ -377,10 +377,10 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 purpose: .remoteCommand
             )
             defer { context.agentMode.mcpAcceptSessionTarget(target) }
-            guard let session = context.agentMode.sessions[target.tabID],
-                  session.activeAgentSessionID == sessionID
+            guard let controlCheck = context.agentMode.runtimeSessionStore.remoteSessionControlCheck(tabID: target.tabID),
+                  controlCheck.activeAgentSessionID == sessionID
             else { throw RemoteAgentControlServiceError.sessionNotFound }
-            guard session.selectedAgent == .codexExec else {
+            guard controlCheck.selectedAgent == .codexExec else {
                 throw RemoteAgentControlServiceError.commandRejected(
                     "Tool controls are only available for Codex chats."
                 )
@@ -693,7 +693,9 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             ?? context.workspaceManager.activeWorkspace?.composeTabs.first {
                 $0.activeAgentSessionID == sessionID
             }?.id
-        if let tabID, context.agentMode.sessions[tabID]?.permitsBoundOperationAndSave != true {
+        if let tabID,
+           context.agentMode.runtimeSessionStore.remoteSessionControlCheck(tabID: tabID)?.permitsBoundOperationAndSave != true
+        {
             let session = await context.agentMode.ensureSessionReady(tabID: tabID, expectedWorkspaceID: workspaceID)
             try authorizeDispatch()
             guard session.activeAgentSessionID == sessionID else {
@@ -1044,9 +1046,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
 
     static func hasActiveRetainedCodexRun() -> Bool {
         AgentSessionRuntimeStore.shared.retainedExecutionHosts.contains { host in
-            !host.route.isClosing && !host.scope.isRetiring && host.scope.sessions.values.contains {
-                $0.selectedAgent == .codexExec && $0.runState.isActive
-            }
+            !host.route.isClosing && !host.scope.isRetiring && host.scope.hasActiveRun(for: .codexExec)
         }
     }
 

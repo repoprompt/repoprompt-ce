@@ -43,49 +43,25 @@ final class AgentSessionMCPRuntime {
     /// Only selects an exact receipt for teardown. This deliberately does not grant a
     /// writer: an abandoned context must remain removable after its claim was superseded.
     func controlSessionForTeardown(sessionID: UUID) -> AgentTabSession? {
-        guard let scope else { return nil }
-        let matches = scope.sessions.values.filter { $0.mcpControlContext?.sessionID == sessionID }
-        return matches.count == 1 ? matches.first : nil
+        scope?.mcpControlSessionForTeardown(sessionID: sessionID)
     }
 
     /// Control provenance and live writer uniqueness are independent fences. Even an
     /// unbound copied context preserves the existing local ambiguity veto.
     func controlledWriter(sessionID: UUID) -> AgentSessionRuntimeStore.Writer? {
-        guard let scope, let session = controlSessionForTeardown(sessionID: sessionID),
-              let context = session.mcpControlContext,
-              context.writerIdentity.sessionID == sessionID,
-              context.registration.sessionID == sessionID else { return nil }
-        return scope.originatingWriter(identity: context.writerIdentity, session: session)
+        scope?.mcpControlledWriter(sessionID: sessionID)
     }
 
-    enum ControlReadResolution {
-        case available(AgentTabSession)
-        case unavailable
-        case expired
-
-        var session: AgentTabSession? {
-            if case let .available(session) = self { return session }
-            return nil
-        }
-    }
+    typealias ControlReadResolution = AgentSessionRuntimeStore.Scope.MCPControlReadResolution
 
     /// Select only the context installed on this exact claim, not an unbound copy or a
     /// replacement incarnation. Conflicting write claims do not expire an existing read receipt.
     func controlRead(sessionID: UUID, registration: AgentRunSessionStore.Registration? = nil) -> ControlReadResolution {
-        guard let scope else { return .expired }
-        let matches = scope.sessions.values.filter { session in
-            guard let context = session.mcpControlContext,
-                  context.sessionID == sessionID, context.writerIdentity.sessionID == sessionID,
-                  context.registration.sessionID == sessionID,
-                  registration == nil || context.registration == registration else { return false }
-            return scope.matchesControlReadIdentity(context.writerIdentity, session: session)
-        }
-        guard matches.count <= 1 else { return .unavailable }
-        return matches.first.map(ControlReadResolution.available) ?? .expired
+        scope?.mcpControlRead(sessionID: sessionID, registration: registration) ?? .expired
     }
 
     func registration(sessionID: UUID) -> AgentRunSessionStore.Registration? {
-        controlRead(sessionID: sessionID).session?.mcpControlContext?.registration
+        scope?.mcpRegistration(sessionID: sessionID)
     }
 
     func waitPublication(sessionID: UUID) -> (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)? {
@@ -99,18 +75,12 @@ final class AgentSessionMCPRuntime {
     }
 
     func waitCursor(sessionID: UUID) -> AgentRunSessionStore.WaitCursor? {
-        guard let context = controlRead(sessionID: sessionID).session?.mcpControlContext else { return nil }
-        return .init(registration: context.registration, epoch: context.currentEpoch)
+        scope?.mcpWaitCursor(sessionID: sessionID)
     }
 
     func setFollowUpRunPending(sessionID: UUID, _ pending: Bool) {
-        guard let writer = controlledWriter(sessionID: sessionID),
-              writer.session.mcpFollowUpRunPending != pending else { return }
-        if pending {
-            guard case .success = writer.admitCommand() else { return }
-        }
-        writer.session.mcpFollowUpRunPending = pending
-        handleObservedMCPStateChange(for: writer.session)
+        guard let session = scope?.setMCPFollowUpRunPending(sessionID: sessionID, pending) else { return }
+        handleObservedMCPStateChange(for: session)
     }
 
     struct StagedEpochTransition {
@@ -1198,28 +1168,24 @@ final class AgentSessionMCPRuntime {
         activationID: UUID,
         registration: AgentRunSessionStore.Registration
     ) -> Bool {
-        guard let writer = controlledWriter(sessionID: sessionID), writer.isCurrent,
-              writer.session.tabID == tabID,
-              let context = writer.session.mcpControlContext
-        else {
-            return false
-        }
-        return context.sessionID == sessionID
-            && context.activationID == activationID
-            && context.registration == registration
-            && writer.identity.sessionID == sessionID
+        scope?.mcpControlContextMatches(
+            tabID: tabID,
+            sessionID: sessionID,
+            activationID: activationID,
+            registration: registration
+        ) ?? false
     }
 
     private func matchesObservedControl(
         session: AgentTabSession, scope: AgentSessionRuntimeStore.Scope,
         binding: AgentSessionRestorationBindingToken?, sessionID: UUID, context: AgentMCPControlContext
     ) -> Bool {
-        scope.sessions[session.tabID] === session
-            && session.currentRestorationBindingToken == binding
-            && mcpControlContextMatches(
-                tabID: session.tabID, sessionID: sessionID,
-                activationID: context.activationID, registration: context.registration
-            )
+        scope.matchesObservedMCPControl(
+            session: session,
+            binding: binding,
+            sessionID: sessionID,
+            context: context
+        )
     }
 
     private struct ObservedMCPStatePublication {
@@ -1244,7 +1210,7 @@ final class AgentSessionMCPRuntime {
         else {
             return nil
         }
-        guard let scope, scope.sessions[session.tabID] === session else { return nil }
+        guard let scope, scope.containsExactSession(session) else { return nil }
         let binding = session.currentRestorationBindingToken
         let cursor = AgentRunSessionStore.WaitCursor(
             registration: context.registration,
@@ -1391,23 +1357,13 @@ final class AgentSessionMCPRuntime {
         }
         // Publication may have committed in the domain store during suspension. Keep that
         // result honest, but never apply its successor epoch to a rebound/replaced object.
-        guard scope?.sessions[session.tabID] === session,
-              session.currentRestorationBindingToken == binding,
-              session.mcpControlContext?.activationID == context.activationID,
-              session.mcpControlContext?.registration == context.registration
-        else { return result }
-        if let successorEpoch = result.successorEpoch,
-           var liveContext = session.mcpControlContext,
-           liveContext.activationID == context.activationID,
-           liveContext.registration == context.registration
-        {
-            liveContext.currentEpoch = successorEpoch
-            liveContext.preparedEpoch = successorEpoch
-            session.mcpControlContext = liveContext
-        }
-        if result.isResolved, session.mcpControlCleanupTask == nil {
-            session.mcpControlCleanupTask = Task {}
-        }
+        _ = scope?.applyMCPTerminalPublicationResult(
+            session: session,
+            binding: binding,
+            expectedContext: context,
+            successorEpoch: result.successorEpoch,
+            isResolved: result.isResolved
+        )
         return result
     }
 
@@ -1433,7 +1389,7 @@ final class AgentSessionMCPRuntime {
     }
 
     func signalMCPInstructionDelivered(for session: AgentTabSession) async {
-        guard let scope, scope.sessions[session.tabID] === session else { return }
+        guard let scope, scope.containsExactSession(session) else { return }
         guard let (snapshot, context) = currentSteeringSnapshot(for: session, operation: "delivered signal") else { return }
         Self.steeringDebugLog("[AgentRunSteeringWake] signal delivered sessionID=\(snapshot.sessionID) tab=\(session.tabID) status=\(snapshot.status.rawValue) runState=\(session.runState.rawValue)")
         await AgentRunSessionStore.signalSnapshotAndWakeWaiters(
@@ -1450,7 +1406,7 @@ final class AgentSessionMCPRuntime {
             Self.steeringDebugLog("[AgentRunSteeringWake] skip delivered signal fire-and-forget: missing snapshot/control context tab=\(session.tabID) runState=\(session.runState.rawValue)")
             return
         }
-        guard let scope, scope.sessions[session.tabID] === session else { return }
+        guard let scope, scope.containsExactSession(session) else { return }
         let tabID = session.tabID
         let binding = session.currentRestorationBindingToken
         Task { @MainActor [self, scope, session] in
@@ -1481,7 +1437,7 @@ final class AgentSessionMCPRuntime {
         _ source: AgentRunOracleReviewSource, session: AgentTabSession,
         sessionID: UUID, workspaceID: UUID, expectedParentSessionID: UUID?
     ) throws {
-        guard scope?.sessions[session.tabID] === session, session.activeAgentSessionID == sessionID,
+        guard scope?.containsExactSession(session) == true, session.activeAgentSessionID == sessionID,
               let context = session.mcpControlContext, context.sessionID == sessionID
         else { throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch }
         let failure: AgentRunOracleReviewUnavailableReason? = if source.workspaceID != workspaceID {
@@ -1650,34 +1606,20 @@ final class AgentSessionMCPRuntime {
         approvalStore: ApplyEditsApprovalStore, cleanupRegistration: Bool,
         requireInactive: Bool, publishChanges: Bool
     ) -> (@MainActor () async -> Bool)? {
-        guard let scope, scope.sessions[session.tabID] === session,
-              session.mcpControlContext == expectedContext,
-              // Local ambiguity remains a veto. Across scopes, use structural installation
-              // ownership rather than writer uniqueness: conflicts must not let a copied
-              // receipt remove the actual holder's registration or approval override.
-              scope.sessions.values.count(where: { $0.mcpControlContext?.sessionID == expectedContext.sessionID }) == 1,
-              !scope.hasOtherControlResourceHolder(expectedContext, excluding: session),
-              !requireInactive || !session.runState.isActive else { return nil }
-        mcpRemoveAgentRunOracleReviewContexts(sessionID: expectedContext.sessionID)
-        codexCoordinator?.handleMCPControlReset(
-            for: session, reason: "Codex queued follow-up was cancelled because MCP control was deactivated."
-        )
-        session.mcpControlActivationGeneration &+= 1
-        let generation = session.mcpControlActivationGeneration
-        session.mcpStateObservationCancellable?.cancel()
-        session.mcpStateObservationCancellable = nil
-        session.mcpControlCleanupTask?.cancel()
-        session.mcpControlCleanupTask = nil
-        session.mcpFollowUpRunPending = false
-        if expectedContext.forceAutoEditEnabled {
-            session.autoEditEnabled = expectedContext.autoEditEnabledBeforeOverride
-        }
-        session.mcpControlContext = nil
-        session.permissionProfile = .userConfigured
-        if publishChanges {
-            scope.presentation.mcpControlChanged(session, controlled: false)
-            scope.presentation.permissionsChanged(session)
-        }
+        guard let scope,
+              let generation = scope.detachMCPControlState(
+                  session: session,
+                  expectedContext: expectedContext,
+                  requireInactive: requireInactive,
+                  publishChanges: publishChanges,
+                  beforeDetach: { session in
+                      mcpRemoveAgentRunOracleReviewContexts(sessionID: expectedContext.sessionID)
+                      codexCoordinator?.handleMCPControlReset(
+                          for: session, reason: "Codex queued follow-up was cancelled because MCP control was deactivated."
+                      )
+                      session.permissionProfile = .userConfigured
+                  }
+              ) else { return nil }
         return {
             #if DEBUG
                 await self.test_afterMCPControlDetached?(session)
@@ -1687,10 +1629,7 @@ final class AgentSessionMCPRuntime {
             }
             await AgentRunSessionStore.removeCancellationHandler(registration: expectedContext.registration)
             if cleanupRegistration { await AgentRunSessionStore.cleanup(registration: expectedContext.registration) }
-            return scope.sessions[session.tabID] === session
-                && session.mcpControlActivationGeneration == generation
-                && session.mcpControlContext == nil
-                && !session.runState.isActive
+            return scope.isMCPControlDetached(session: session, generation: generation)
         }
     }
 
