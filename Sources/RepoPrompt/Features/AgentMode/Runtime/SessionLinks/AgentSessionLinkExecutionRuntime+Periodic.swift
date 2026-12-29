@@ -29,7 +29,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func agentSessionLinkPeriodicInventoryDidChange(for endpoint: DomainAgentSessionLinkEndpointIdentity) {
-        guard sessions[endpoint.tabID]?.oversight.periodicIdleWakeRequiresOversight == true else { return }
+        guard scope?.periodicIdleWakeRequiresOversight(tabID: endpoint.tabID) == true else { return }
         agentSessionLinkReconcilePeriodicWake(for: endpoint)
     }
 

@@ -335,7 +335,7 @@ extension AgentSessionLinkExecutionRuntime {
     /// selected, unsnoozed routine basis or exact purposeful-attention occurrence — so this can retry
     /// a known failure but cannot manufacture a wake out of a queue that has nothing new in it.
     func agentSessionLinkClearAutoWakeSuppression(for endpoint: DomainAgentSessionLinkEndpointIdentity) {
-        sessions[endpoint.tabID]?.oversight.clearWakeSuppression()
+        scope?.clearOversightWakeSuppression(tabID: endpoint.tabID)
     }
 
     // MARK: Dispatch
