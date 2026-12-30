@@ -63,7 +63,7 @@ struct ProviderUsageSectionConfiguration {
     var setupRequired = false
     var completeSetup: (@MainActor () async throws -> Void)?
 
-    static let observeOnlyLine = "Read-only. Never changes which model runs."
+    static let observeOnlyLine = "Read-only plan limits. Used by Usage Balancing only when you turn it on."
 
     static let claudeConsent = ProviderUsageConsentCopy(
         title: "Connect Claude usage?",

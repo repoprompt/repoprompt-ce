@@ -22,9 +22,16 @@ struct AgentModelRouterPillProps: Equatable {
     let isAvailable: Bool
     let isRouting: Bool
     let disabledReason: String?
-    /// Usage balancing is independent of Jev; the router pill surfaces it as a badge.
     let routedModelDisplayName: String?
     var usageBalancing = false
+}
+
+struct AgentUsageBalancingPillProps: Equatable {
+    var isOn = false
+    var strategyTitle = ""
+    var movedModelDisplayName: String?
+    var lastReasonSummary: String?
+    var poolStatusSummary: String?
 }
 
 struct AgentAutoEffortPillProps: Equatable {
@@ -99,6 +106,7 @@ struct AgentStatusPillsSnapshot: Equatable {
     var codexWindow: AgentCodexWindowProps?
     var keepAlive: AgentKeepAlivePillProps?
     var reprompt = AgentRepromptPillProps()
+    var usageBalancing = AgentUsageBalancingPillProps()
 
     static let empty = AgentStatusPillsSnapshot(
         currentTabID: nil,

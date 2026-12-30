@@ -449,7 +449,7 @@ final class AgentMCPSelectionResolverTests: XCTestCase {
                 modelID: nil, defaultTaskLabel: .pair, availability: .none.assumingAvailable(.antigravity),
                 workspaceID: workspaceID, surface: .general
             )
-            assertSelection(general, agent: .antigravity, model: interactiveModel, role: .pair, label: "eligible general control")
+            assertSelection(general, agent: .antigravity, model: interactiveModel, role: .pair, usageBalancingEligible: true, label: "eligible general control")
         }
     }
 
@@ -523,14 +523,14 @@ final class AgentMCPSelectionResolverTests: XCTestCase {
     private func assertSelection(
         _ result: AgentMCPSelectionResolver.ResolvedSelection,
         agent: AgentProviderKind?, model: String?, role: AgentModelCatalog.TaskLabelKind?,
-        parameters: [ACPModelParameterSelection] = [], label: String,
+        parameters: [ACPModelParameterSelection] = [], usageBalancingEligible: Bool = false, label: String,
         file: StaticString = #filePath, line: UInt = #line
     ) {
         XCTAssertEqual(result.agentRaw, agent?.rawValue, label, file: file, line: line)
         XCTAssertEqual(result.modelRaw, model, label, file: file, line: line)
         XCTAssertEqual(result.taskLabelKind, role, label, file: file, line: line)
         XCTAssertEqual(result.modelParameterSelections, parameters, label, file: file, line: line)
-        XCTAssertFalse(result.usageBalancingEligible, label, file: file, line: line)
+        XCTAssertEqual(result.usageBalancingEligible, usageBalancingEligible, label, file: file, line: line)
     }
 }
 

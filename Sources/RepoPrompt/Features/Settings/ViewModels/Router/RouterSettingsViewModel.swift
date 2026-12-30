@@ -77,6 +77,14 @@ final class RouterSettingsViewModel {
         let reason: String
     }
 
+    struct UsageBalancingPoolRow: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let statusText: String
+        let isHealthy: Bool
+        let isKnown: Bool
+    }
+
     private struct ActiveCredentialOperation {
         let token: UUID
         let backendID: DecisionServiceID
@@ -125,6 +133,16 @@ final class RouterSettingsViewModel {
     @ObservationIgnored private var lastObservedRouterConfiguration: AgentTaskRouterConfiguration
     @ObservationIgnored private var lastObservedAutoEffortConfiguration: AutoEffortConfiguration
     @ObservationIgnored private var lastObservedAutoWorkflowConfiguration: AutoWorkflowConfiguration
+    @ObservationIgnored private var lastObservedQuotaConnectionState: QuotaConnectionState
+    private struct QuotaConnectionState: Equatable {
+        let codexQuota: Bool
+        let claudeGrant: ClaudeCLIUsageGrant?
+        let claudeRefreshGrant: ClaudeCLIUsageGrant?
+        let agyQuota: Bool
+        let agyRefresh: Bool
+    }
+
+    private var quotaSettingsRevision: UInt64 = 0
     private var lastForwardedReadinessByID: [DecisionServiceID: DecisionReadiness]
     @ObservationIgnored private var targetPreviewAvailability: AgentModelCatalog.AvailabilityContext?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
@@ -162,6 +180,7 @@ final class RouterSettingsViewModel {
         lastObservedRouterConfiguration = initialRouterConfiguration
         lastObservedAutoEffortConfiguration = initialAutoEffortConfiguration
         lastObservedAutoWorkflowConfiguration = settingsStore.autoWorkflowConfiguration()
+        lastObservedQuotaConnectionState = Self.quotaConnectionState(from: settingsStore)
         lastForwardedReadinessByID = runtime.decisionServiceReadinessByID
         let settingsObservation = settingsStore.observeChanges { [weak self] _ in
             RunLoop.main.perform { MainActor.assumeIsolated { self?.settingsStoreDidChange() } }
@@ -348,10 +367,143 @@ final class RouterSettingsViewModel {
         claudeUsageConnected && settingsStore.scalarPreferences.agentMode?.claudeBalancingRefreshGrant?.applies(toProfileID: ClaudeUsageCredentialProfile.current().id) == true
     }
 
+    var antigravityUsageConnected: Bool {
+        settingsStore.antigravityUsageQuotaEnabled()
+    }
+
+    var antigravitySharesCLIRuntime: Bool {
+        AntigravityCLIUsageSource.sharesRuntimeWithAgentMode()
+    }
+
+    var antigravityBackgroundRefreshEnabled: Bool {
+        antigravityUsageConnected && antigravitySharesCLIRuntime && settingsStore.antigravityBalancingRefreshEnabled()
+    }
+
+    var legacyPinnedProvidersDescription: String? {
+        var pins: [String] = []
+        if let primary = configuration.primaryProvider {
+            pins.append("primary sessions → \(primary.displayName)")
+        }
+        if let subagent = configuration.subagentProvider {
+            pins.append("subagents → \(subagent.displayName)")
+        }
+        return pins.isEmpty ? nil : pins.joined(separator: ", ")
+    }
+
+    func clearLegacyProviderPins() {
+        settingsStore.setModelRouterProvider(nil, scope: .primarySession)
+        settingsStore.setModelRouterProvider(nil, scope: .subagent)
+        synchronizeConfiguration()
+    }
+
     var usageBalancingStatus: String {
-        if !configuration.usageBalancing.enabled { return "Shift new tasks between Claude and Codex. No decision-service key required." }
-        if !claudeUsageConnected, !settingsStore.codexUsageQuotaEnabled() { return "Connect plan usage in Models & Providers to use fresh readings." }
-        return "Works independently, or alongside Model Router. Stale or missing usage keeps the starting choice."
+        if !configuration.usageBalancing.enabled {
+            return "Standalone local balancing across Codex, Claude, and Antigravity. No decision-service key required."
+        }
+        if !claudeUsageConnected, !settingsStore.codexUsageQuotaEnabled(), !antigravityUsageConnected {
+            return "Connect plan usage in Models & Providers to supply fresh readings."
+        }
+        return "Works standalone or alongside Model Router. Stale or missing readings keep your starting choice."
+    }
+
+    var usageBalancingPoolRows: [UsageBalancingPoolRow] {
+        _ = quotaSettingsRevision
+        _ = runtime.usageBalancer?.revision
+        let now = Date()
+        let strategy = configuration.usageBalancing.preset.strategy
+        let diagnostics = runtime.usageBalancer?.poolDiagnostics(strategy: strategy, now: now) ?? []
+        let byPool = Dictionary(uniqueKeysWithValues: diagnostics.map { ($0.quotaPoolID, $0) })
+        return AgentUsageBalancer.diagnosticPools.map { pool in
+            let connected: Bool = switch pool.provider {
+            case .codexExec: settingsStore.codexUsageQuotaEnabled()
+            case .claudeCode: claudeUsageConnected
+            case .antigravity: antigravityUsageConnected
+            default: false
+            }
+            if !connected {
+                return UsageBalancingPoolRow(
+                    id: pool.quotaPoolID,
+                    label: pool.label,
+                    statusText: "Not connected",
+                    isHealthy: false,
+                    isKnown: false
+                )
+            }
+            if pool.provider == .antigravity, !antigravitySharesCLIRuntime {
+                return UsageBalancingPoolRow(
+                    id: pool.quotaPoolID,
+                    label: pool.label,
+                    statusText: "Managed ACP runtime active — CLI quota excluded to avoid account mismatch",
+                    isHealthy: false,
+                    isKnown: false
+                )
+            }
+            guard let diag = byPool[pool.quotaPoolID], diag.reading.known else {
+                return UsageBalancingPoolRow(
+                    id: pool.quotaPoolID,
+                    label: pool.label,
+                    statusText: "Connected · no fresh reading yet",
+                    isHealthy: false,
+                    isKnown: false
+                )
+            }
+            var segments: [String] = []
+            if diag.reading.blocked {
+                segments.append("Limit reached")
+            } else if diag.reading.nearLimit {
+                segments.append("Near limit")
+            }
+            if let shortRem = diag.reading.shortRemaining {
+                segments.append("5h: \(Int(((1 - shortRem) * 100).rounded()))% used")
+            }
+            if let weekHeadroom = diag.reading.weeklyHeadroom {
+                segments.append("Weekly: \(Int((100 - weekHeadroom).rounded()))% used")
+            } else if let worst = diag.reading.worstUsedPercent, segments.isEmpty {
+                segments.append("\(Int(worst.rounded()))% used")
+            }
+            if let observedAt = diag.reading.observedAt {
+                let minutes = max(0, Int(now.timeIntervalSince(observedAt) / 60))
+                segments.append(minutes == 0 ? "just now" : "\(minutes)m ago")
+            }
+            return UsageBalancingPoolRow(
+                id: pool.quotaPoolID,
+                label: pool.label,
+                statusText: segments.joined(separator: " · "),
+                isHealthy: !diag.reading.blocked && !diag.reading.nearLimit,
+                isKnown: true
+            )
+        }
+    }
+
+    var usageBalancingPreviewSummary: String {
+        _ = quotaSettingsRevision
+        _ = runtime.usageBalancer?.revision
+        guard configuration.usageBalancing.enabled else {
+            return "Turn on Usage Balancing to see live pool preference."
+        }
+        let strategy = configuration.usageBalancing.preset.strategy
+        let diagnostics = runtime.usageBalancer?.poolDiagnostics(strategy: strategy) ?? []
+        let healthy = diagnostics
+            .filter { $0.reading.known && !$0.reading.blocked && !$0.reading.nearLimit }
+            .sorted { ($0.score ?? -1) > ($1.score ?? -1) }
+        guard let leader = healthy.first else {
+            return "Waiting for at least one fresh quota reading; new tasks currently keep your starting model."
+        }
+        let leaderLabel = AgentUsageBalancer.diagnosticPools.first(where: { $0.quotaPoolID == leader.quotaPoolID })?.label ?? leader.quotaPoolID
+        if strategy == .nearLimits {
+            let limited = diagnostics.filter { $0.reading.blocked || ($0.reading.known && $0.reading.nearLimit) }
+            if !limited.isEmpty {
+                return "Limited pool detected — new tasks would shift toward \(leaderLabel)."
+            }
+            return "All reported pools are below 90% — new tasks keep your starting model."
+        }
+        if healthy.count >= 2, let runnerUp = healthy.dropFirst().first,
+           let lScore = leader.score, let rScore = runnerUp.score,
+           lScore - rScore < ProviderUsageBalancePolicy.switchScoreHysteresis
+        {
+            return "Connected pools are evenly balanced — new tasks keep your starting model."
+        }
+        return "Current favorite for comparable tiers: \(leaderLabel)."
     }
 
     func setUsageBalancingEnabled(_ enabled: Bool) {
@@ -378,6 +530,13 @@ final class RouterSettingsViewModel {
     func setClaudeBackgroundRefreshEnabled(_ enabled: Bool) {
         guard !enabled || claudeUsageConnected else { return }
         settingsStore.setClaudeBalancingRefreshGrant(enabled ? ClaudeCLIUsageGrant(credentialProfileID: ClaudeUsageCredentialProfile.current().id, grantedAt: Date()) : nil)
+        synchronizeConfiguration()
+    }
+
+    /// UI-only, separately disclosed background refresh consent for `agy usage --json`.
+    func setAntigravityBackgroundRefreshEnabled(_ enabled: Bool) {
+        guard !enabled || (antigravityUsageConnected && antigravitySharesCLIRuntime) else { return }
+        settingsStore.setAntigravityBalancingRefreshEnabled(enabled)
         synchronizeConfiguration()
     }
 
@@ -609,16 +768,33 @@ final class RouterSettingsViewModel {
         }
     }
 
+    private static func quotaConnectionState(from store: GlobalSettingsStore) -> QuotaConnectionState {
+        QuotaConnectionState(
+            codexQuota: store.codexUsageQuotaEnabled(),
+            claudeGrant: store.claudeCLIUsageGrant(),
+            claudeRefreshGrant: store.scalarPreferences.agentMode?.claudeBalancingRefreshGrant,
+            agyQuota: store.antigravityUsageQuotaEnabled(),
+            agyRefresh: store.antigravityBalancingRefreshEnabled()
+        )
+    }
+
     private func settingsStoreDidChange() {
         let currentRouterConfiguration = settingsStore.modelRouterConfiguration()
         let currentAutoEffortConfiguration = settingsStore.autoEffortConfiguration()
         let currentAutoWorkflowConfiguration = settingsStore.autoWorkflowConfiguration()
+        let currentQuotaState = Self.quotaConnectionState(from: settingsStore)
+        let quotaChanged = currentQuotaState != lastObservedQuotaConnectionState
         let changed = currentAutoWorkflowConfiguration != lastObservedAutoWorkflowConfiguration
             || currentRouterConfiguration != lastObservedRouterConfiguration
             || currentAutoEffortConfiguration != lastObservedAutoEffortConfiguration
+            || quotaChanged
         lastObservedRouterConfiguration = currentRouterConfiguration
         lastObservedAutoEffortConfiguration = currentAutoEffortConfiguration
         lastObservedAutoWorkflowConfiguration = currentAutoWorkflowConfiguration
+        lastObservedQuotaConnectionState = currentQuotaState
+        if quotaChanged {
+            quotaSettingsRevision &+= 1
+        }
         if changed {
             scheduleRefresh()
         }
