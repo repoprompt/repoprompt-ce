@@ -90,6 +90,10 @@ extension AgentModeViewModel {
         if session.hasDraftIntake {
             return .refused(message: "Wait for the attachment to finish importing before queueing this message.")
         }
+        // Must precede canQueueComposerMessage, which folds a busy rewrite into .notEligible.
+        if session.runState.isActive, repromptOperations[tabID]?.phase.isBusy == true {
+            return .refused(message: "Wait for Re-prompt to finish before queueing this draft.")
+        }
         guard canQueueComposerMessage(for: session) else {
             return onlyForFollowUp ? .refused(message: "Cannot queue this message right now. Your draft is unchanged.") : .notEligible
         }
@@ -138,6 +142,11 @@ extension AgentModeViewModel {
         )
         let workflowGeneration = session.userWorkflowSelectionMutationGeneration
 
+        if let operation = repromptOperations[tabID], operation.expectedDraft.utf8.elementsEqual(rawDraft.utf8),
+           session.draftText.utf8.elementsEqual(rawDraft.utf8)
+        {
+            operation.cancel(restoreOriginal: false, recover: false)
+        }
         if draftRuntime.enqueueComposerTurn(
             tabID: tabID, session: session, providerText: composedBaseText,
             rawDraft: rawDraft, trimmedText: trimmedText,

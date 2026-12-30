@@ -1029,6 +1029,8 @@ package struct DomainPersistenceCoordinator {
     func persistSaved(
         document: DomainWorkspaceDocument,
         expectedWorkingRevision: UInt64,
+        expectedCatalogRevision: UInt64? = nil,
+        expectedWorkingOperationID: UUID? = nil,
         metadataBaseDigest: String? = nil,
         operation: DomainRecordedOperation,
         contextRevisions: [UUID: DomainRevisionState],
@@ -1040,6 +1042,8 @@ package struct DomainPersistenceCoordinator {
             try worker.persistSavedBlocking(
                 document: document,
                 expectedWorkingRevision: expectedWorkingRevision,
+                expectedCatalogRevision: expectedCatalogRevision,
+                expectedWorkingOperationID: expectedWorkingOperationID,
                 metadataBaseDigest: metadataBaseDigest,
                 operation: operation,
                 contextRevisions: contextRevisions,
@@ -2350,6 +2354,8 @@ package struct DomainPersistenceCoordinator {
     private func persistSavedBlocking(
         document: DomainWorkspaceDocument,
         expectedWorkingRevision: UInt64,
+        expectedCatalogRevision: UInt64?,
+        expectedWorkingOperationID: UUID?,
         metadataBaseDigest: String?,
         operation: DomainRecordedOperation,
         contextRevisions: [UUID: DomainRevisionState],
@@ -2359,8 +2365,26 @@ package struct DomainPersistenceCoordinator {
         try ensureLazyMigration(now: now)
         let contextDigests = document.contextDigests()
         return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+            // A delete and recreation can reuse the URL, UUID and working revision
+            // after admission. Recheck the generation while both locks protect the write.
+            if let expectedCatalogRevision, catalogRevision != expectedCatalogRevision {
+                throw DomainPersistenceError.stateConflict(expected: expectedCatalogRevision, actual: catalogRevision)
+            }
             let (durable, onDisk) = try readCurrentJournalOrSeed(document: document)
             try durable.requireNewOperation(operation)
+            // An unrelated workspace can refresh the global catalog without refreshing
+            // this record. The original tool receipt must still back the dirty revision.
+            if let expectedWorkingOperationID,
+               !durable.committedOperations.contains(where: {
+                   $0.operationID == expectedWorkingOperationID
+                       && $0.after?.workingRevision == expectedWorkingRevision
+                       && $0.resultingDigest == document.contentDigest
+               })
+            {
+                throw DomainPersistenceError.stateConflict(
+                    expected: expectedWorkingRevision, actual: durable.revisions.workingRevision
+                )
+            }
             guard durable.revisions.workingRevision == expectedWorkingRevision else {
                 throw DomainPersistenceError.stateConflict(
                     expected: expectedWorkingRevision,

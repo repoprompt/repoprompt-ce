@@ -15,6 +15,19 @@ import RepoPromptWorkspaceContext
 struct AgentRunStartSelection {
     let resolved: AgentMCPSelectionResolver.ResolvedSelection
     let routedTarget: AgentRoutingExecutableTarget?
+    /// True only when Model Router itself selected the target/effort; false when standalone
+    /// Usage Balancing substituted a peer (so Auto Effort stays eligible).
+    var routedByModelRouter: Bool
+
+    init(
+        resolved: AgentMCPSelectionResolver.ResolvedSelection,
+        routedTarget: AgentRoutingExecutableTarget?,
+        routedByModelRouter: Bool? = nil
+    ) {
+        self.resolved = resolved
+        self.routedTarget = routedTarget
+        self.routedByModelRouter = routedByModelRouter ?? (routedTarget != nil)
+    }
 
     func resolveParameters(_ value: Value?, workspacePath: String?) async throws -> [ACPModelParameterSelection] {
         // Resolve advertised parameters only after worktree preparation. Stored role pins
@@ -144,7 +157,7 @@ struct AgentRunMCPToolService {
         workspaceID: UUID,
         availability: () -> AgentModelCatalog.AvailabilityContext,
         usageBalancingEnabled: () -> Bool,
-        route: (_ task: String, _ baseline: AgentRoutingExecutableTarget?, _ allowUsageBalance: Bool) async throws -> AgentRoutingExecutableTarget?
+        route: (_ task: String, _ baseline: AgentRoutingExecutableTarget?, _ allowUsageBalance: Bool) async throws -> (target: AgentRoutingExecutableTarget, routedByModelRouter: Bool)?
     ) async throws -> AgentRunStartSelection {
         let defaultTaskLabel = defaultTaskLabelForStart(resolvedTabID: resolvedTabID)
         let shouldRouteStart = shouldRouteModelForStart(
@@ -163,9 +176,10 @@ struct AgentRunMCPToolService {
             guard let agent = value.agentRaw, let model = value.modelRaw else { return nil }
             return .init(agentRaw: agent, modelRaw: model, reasoningEffortRaw: nil, modelParameters: value.modelParameterSelections)
         }
-        if shouldRouteStart, let routed = try await route(
+        if shouldRouteStart, let decision = try await route(
             message, baselineTarget, resolvedTabID == nil && usageBaseline?.usageBalancingEligible == true
         ) {
+            let routed = decision.target
             return AgentRunStartSelection(
                 resolved: .init(
                     agentRaw: routed.agentRaw,
@@ -175,10 +189,11 @@ struct AgentRunMCPToolService {
                     ),
                     modelParameterSelections: routed.modelParameters
                 ),
-                routedTarget: routed
+                routedTarget: routed,
+                routedByModelRouter: decision.routedByModelRouter
             )
         }
-        return try AgentRunStartSelection(resolved: usageBaseline ?? resolveBaseline(), routedTarget: nil)
+        return try AgentRunStartSelection(resolved: usageBaseline ?? resolveBaseline(), routedTarget: nil, routedByModelRouter: false)
     }
 
     let toolName: String
@@ -562,11 +577,11 @@ struct AgentRunMCPToolService {
                     requestedModelID: normalizedString(args["model_id"]), hasExplicitModelParameters: args["model_parameters"] != nil,
                     resolvedTabID: resolvedTabID, message: message, workspaceID: workspace.id,
                     availability: { targetWindow.apiSettingsViewModel.agentModeAvailabilityContext },
-                    usageBalancingEnabled: { agentModeVM.modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled }
+                    usageBalancingEnabled: { agentModeVM.modelRouterSettingsStore.usageBalancingConfiguration().enabled }
                 ) { task, baseline, allowUsageBalance in
-                    try await agentModeVM.routeSubagentTargetIfEnabled(
+                    try await agentModeVM.routeSubagentDecisionIfEnabled(
                         task: task, surface: .general, baseline: baseline, allowUsageBalance: allowUsageBalance
-                    )
+                    ).map { ($0.target, $0.routedByModelRouter) }
                 }
             }
         } catch {
@@ -574,7 +589,7 @@ struct AgentRunMCPToolService {
         }
         let selection = startSelection.resolved
         let routedReasoningEffortRaw = startSelection.routedTarget?.reasoningEffortRaw
-        let routerSelectedTarget = startSelection.routedTarget != nil
+        let routerSelectedTarget = startSelection.routedByModelRouter
         #if DEBUG
             if let routed = startSelection.routedTarget {
                 perfRecorder.event("modelRouter.subagent.selected", fields: [

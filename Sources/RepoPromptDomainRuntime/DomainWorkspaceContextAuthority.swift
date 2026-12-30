@@ -277,7 +277,7 @@ package struct DomainWorkspaceStore: Sendable {
     /// agent tools. Such state has no window that owns it and holds nobody's pending edit, so a
     /// caller may save exactly this revision. Nil means clean, mixed with another writer's change,
     /// or reconstructed after a relaunch.
-    package func agentToolWorkingRevision(_ workspaceID: UUID) async -> UInt64? {
+    package func agentToolWorkingRevision(_ workspaceID: UUID) async -> (workspace: UInt64, catalog: UInt64, operationID: UUID)? {
         await authority.agentToolWorkingRevision(workspaceID)
     }
 
@@ -510,7 +510,7 @@ actor DomainWorkspaceContextAuthority {
         var diagnosticLastSave: DomainWorkspaceTransitionDiagnostic.LastSave?
         /// Newest working commit in an unbroken run of agent-tool commits since the saved baseline.
         /// Any other writer advances the revision past it, which ends the claim without a reset.
-        var agentToolCommit: (revision: UInt64, digest: String)?
+        var agentToolCommit: (revision: UInt64, digest: String, operationID: UUID)?
 
         mutating func mergeReceipts(from journal: DomainWorkingJournal) {
             let ids = Set(journal.operations.map(\.operationID))
@@ -870,14 +870,16 @@ actor DomainWorkspaceContextAuthority {
         return .init(snapshot: snapshot, diagnostic: diagnostic)
     }
 
-    func agentToolWorkingRevision(_ workspaceID: UUID) -> UInt64? {
+    func agentToolWorkingRevision(_ workspaceID: UUID) -> (workspace: UInt64, catalog: UInt64, operationID: UUID)? {
         guard let record = records[workspaceID], record.health.acceptsMutations,
               record.revisions.dirtyRevision != nil,
               let commit = record.agentToolCommit,
               commit.revision == record.revisions.workingRevision,
               commit.digest == record.document.contentDigest
         else { return nil }
-        return commit.revision
+        // A deleted and recreated workspace can reuse both the UUID and working
+        // revision. Capture the catalog generation in this same authority turn.
+        return (commit.revision, catalogRevision, commit.operationID)
     }
 
     func transitionDiagnostics(_ workspaceID: UUID) -> [DomainWorkspaceTransitionDiagnostic] {
@@ -3139,11 +3141,16 @@ actor DomainWorkspaceContextAuthority {
                 return persistenceFailureOutcome(envelope, record: record, error: error)
             }
             // The journal's saved baseline also covers a save that finished while this commit waited.
-            let extendsAgentToolRun = persisted.journal.revisions.savedRevision == before.workingRevision
-                || (record.agentToolCommit?.revision == before.workingRevision
-                    && record.agentToolCommit?.digest == record.document.contentDigest)
-            if case .appMCP = envelope.origin, extendsAgentToolRun {
-                record.agentToolCommit = (persisted.journal.revisions.workingRevision, document.contentDigest)
+            func extendsToolRun() -> Bool {
+                if persisted.journal.revisions.savedRevision == before.workingRevision { return true }
+                guard let last = record.agentToolCommit, last.revision == before.workingRevision,
+                      last.digest == record.document.contentDigest else { return false }
+                return persisted.journal.committedOperations.contains {
+                    $0.operationID == last.operationID && $0.after?.workingRevision == last.revision && $0.resultingDigest == last.digest
+                }
+            }
+            if case .appMCP = envelope.origin, extendsToolRun() {
+                record.agentToolCommit = (persisted.journal.revisions.workingRevision, document.contentDigest, recorded.operationID)
             } else {
                 record.agentToolCommit = nil
             }
@@ -3217,6 +3224,14 @@ actor DomainWorkspaceContextAuthority {
         guard record.revisions.dirtyRevision != nil else {
             return await unchangedOutcome(envelope, fingerprint: fingerprint, record: record)
         }
+        if let receipt = envelope.expectedAgentToolOperationID {
+            guard envelope.conflictRecoveryPolicy == .failClosed,
+                  let claim = agentToolWorkingRevision(workspaceID),
+                  claim.operationID == receipt, claim.catalog == envelope.expectedCatalogRevision
+            else {
+                return conflictOutcome(envelope, record: record, diagnostic: "agent_tool_receipt_mismatch")
+            }
+        }
         let before = record.revisions
         let after = DomainRevisionState(
             workingRevision: before.workingRevision,
@@ -3249,6 +3264,8 @@ actor DomainWorkspaceContextAuthority {
             let saved = try await persistence.persistSaved(
                 document: record.document,
                 expectedWorkingRevision: before.workingRevision,
+                expectedCatalogRevision: envelope.expectedCatalogRevision,
+                expectedWorkingOperationID: envelope.expectedAgentToolOperationID,
                 operation: recorded,
                 contextRevisions: record.contextRevisions,
                 contextTombstones: record.contextTombstones,
@@ -3295,6 +3312,12 @@ actor DomainWorkspaceContextAuthority {
                         workspaceID: workspaceID,
                         fileURL: record.document.fileURL
                     )
+                    if let expected = envelope.expectedCatalogRevision, expected != catalogRevision {
+                        return recordTransientOutcome(
+                            envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
+                            errorCode: .stateConflict, diagnostic: "catalog_revision_mismatch"
+                        )
+                    }
                     guard allowsCASRecovery else {
                         return conflictOutcome(
                             envelope,
@@ -3758,7 +3781,13 @@ actor DomainWorkspaceContextAuthority {
             ),
             health: priorConflictDocument == nil ? workspace.health : previous?.health ?? workspace.health,
             externalDocument: priorConflictDocument,
-            fileMetadata: workspace.fileMetadata
+            fileMetadata: workspace.fileMetadata,
+            agentToolCommit: previous?.agentToolCommit.flatMap { claim in
+                guard canPreserveConflict, previous?.savedDigest == workspace.savedDigest,
+                      workspace.operations.contains(where: { $0.operationID == claim.operationID })
+                else { return nil }
+                return claim
+            }
         ))
         unavailableWorkspaces.removeValue(forKey: workspaceID)
         recordReconstruction(workspaceID)

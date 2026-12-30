@@ -92,6 +92,114 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: candidate.fileURL), changedOnDisk.documentBytes)
     }
 
+    func testRecreatedWorkspaceWithTheSameWorkingRevisionRejectsAnOldToolSave() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let store = DomainWorkspaceStore(authority: authority)
+        let id = fixture.workspaceID
+        _ = try await authority.execute(fixture.command(.createWorkspace(fixture.document("original"))))
+        _ = try await fixture.commitTool(store, name: "tool")
+        let value = await store.agentToolWorkingRevision(id)
+        let claim = try XCTUnwrap(value)
+        let deleted = await authority.execute(fixture.command(.deleteWorkspace(workspaceID: id)))
+        XCTAssertEqual(deleted.disposition, .applied)
+        let replacement = try fixture.document("replacement")
+        let created = await authority.execute(fixture.command(.createWorkspace(replacement)))
+        XCTAssertEqual(created.disposition, .applied)
+        let edit = try await authority.execute(fixture.command(.replaceWorkingDocument(fixture.document("unsaved-window"))))
+        XCTAssertEqual(edit.after?.workingRevision, claim.workspace)
+        XCTAssertNotNil(edit.after?.dirtyRevision)
+
+        let stale = await fixture.saveClaim(store, claim: claim)
+        XCTAssertEqual(stale.disposition, .conflict)
+        XCTAssertEqual(stale.diagnostic, "catalog_revision_mismatch")
+        let current = await store.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(current?.revisions, edit.after)
+        XCTAssertEqual(try Data(contentsOf: replacement.fileURL), replacement.documentBytes)
+    }
+
+    func testToolClaimCannotCrossRecreationWhenAnotherWorkspaceRefreshedTheCatalog() async throws {
+        try await checkRecreatedWorkspace(appendToolCommit: false)
+    }
+
+    func testToolCommitAfterRecreationCannotInheritOwnershipOfTheReplacementsEdit() async throws {
+        try await checkRecreatedWorkspace(appendToolCommit: true)
+    }
+
+    private func checkRecreatedWorkspace(appendToolCommit: Bool) async throws {
+        let first = try Fixture()
+        defer { first.remove() }
+        let other = Fixture(root: first.root)
+        let authority = first.authority()
+        let store = DomainWorkspaceStore(authority: authority)
+        let id = first.workspaceID
+        let baseline = try first.document("saved")
+        let working = try first.document("tool")
+        _ = await authority.execute(first.command(.createWorkspace(baseline)))
+        _ = try await authority.execute(other.command(.createWorkspace(other.document("other"))))
+        let original = try await first.commitTool(store, name: "tool")
+
+        // Reuse even the original saved and working bytes, but the peer's edit is its own.
+        let peer = first.authority()
+        let deleted = await peer.execute(first.command(.deleteWorkspace(workspaceID: id)))
+        XCTAssertEqual(deleted.disposition, .applied)
+        let created = await peer.execute(first.command(.createWorkspace(baseline)))
+        XCTAssertEqual(created.disposition, .applied)
+        let edited = await peer.execute(first.command(.replaceWorkingDocument(working)))
+        XCTAssertEqual(edited.after, original)
+        let refreshed = try await authority.execute(other.command(.replaceWorkingDocument(other.document("new"))))
+        XCTAssertEqual(refreshed.disposition, .applied)
+        let value = await store.agentToolWorkingRevision(id)
+        let claim = try XCTUnwrap(value)
+        XCTAssertEqual(claim.catalog, created.catalogRevision)
+
+        if appendToolCommit {
+            _ = try await first.commitTool(store, name: "next")
+            let inherited = await store.agentToolWorkingRevision(id)
+            XCTAssertNil(inherited)
+            XCTAssertEqual(try Data(contentsOf: baseline.fileURL), baseline.documentBytes)
+            return
+        }
+        let rejected = await first.saveClaim(store, claim: claim)
+        XCTAssertEqual(rejected.disposition, .conflict)
+        XCTAssertEqual(rejected.diagnostic, "durable_save_revision_mismatch")
+        let stale = await store.agentToolWorkingRevision(id)
+        XCTAssertNil(stale)
+        // A second caller may have captured the same claim before the first one failed.
+        let overlapping = await first.saveClaim(store, claim: claim)
+        XCTAssertEqual(overlapping.disposition, .conflict)
+        XCTAssertEqual(overlapping.diagnostic, "agent_tool_receipt_mismatch")
+        let current = await store.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(current?.revisions, original)
+        XCTAssertEqual(try Data(contentsOf: baseline.fileURL), baseline.documentBytes)
+    }
+
+    func testUnrelatedCatalogConflictPreservesTheExactToolReceiptForNextSave() async throws {
+        let first = try Fixture()
+        defer { first.remove() }
+        let other = Fixture(root: first.root)
+        let authority = first.authority()
+        let store = DomainWorkspaceStore(authority: authority)
+        _ = try await authority.execute(first.command(.createWorkspace(first.document("saved"))))
+        _ = try await first.commitTool(store, name: "tool")
+        let value = await store.agentToolWorkingRevision(first.workspaceID)
+        let claim = try XCTUnwrap(value)
+        let peer = first.authority()
+        let created = try await peer.execute(other.command(.createWorkspace(other.document("other"))))
+        XCTAssertEqual(created.disposition, .applied)
+        let rejected = await first.saveClaim(store, claim: claim)
+        XCTAssertEqual(rejected.diagnostic, "catalog_revision_mismatch")
+        let next = await store.agentToolWorkingRevision(first.workspaceID)
+        let refreshed = try XCTUnwrap(next)
+        XCTAssertEqual(refreshed.workspace, claim.workspace)
+        XCTAssertEqual(refreshed.catalog, created.catalogRevision)
+        let saved = await first.saveClaim(store, claim: refreshed)
+        XCTAssertEqual(saved.disposition, .applied)
+        let tool = try first.document("tool")
+        XCTAssertEqual(try Data(contentsOf: tool.fileURL), tool.documentBytes)
+    }
+
     func testAgentToolRevisionCoversOnlyAnUnbrokenRunOfToolCommits() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -105,7 +213,7 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         _ = try await fixture.commitTool(store, name: "read-1")
         let second = try await fixture.commitTool(store, name: "read-2")
         claimed = await store.agentToolWorkingRevision(id)
-        XCTAssertEqual(claimed, second.workingRevision)
+        XCTAssertEqual(claimed?.workspace, second.workingRevision)
 
         // A window edit on top ends the claim, and a later tool commit cannot restore it.
         _ = try await authority.execute(fixture.command(.replaceWorkingDocument(fixture.document("window-edit"))))
@@ -120,7 +228,7 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertNil(saved.after?.dirtyRevision)
         let next = try await fixture.commitTool(store, name: "read-4")
         claimed = await store.agentToolWorkingRevision(id)
-        XCTAssertEqual(claimed, next.workingRevision)
+        XCTAssertEqual(claimed?.workspace, next.workingRevision)
 
         let restarted = DomainWorkspaceStore(authority: fixture.authority())
         _ = await restarted.snapshot()
@@ -131,6 +239,41 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
     }
 
     #if DEBUG
+        func testToolSaveRejectsPeerRecreationAfterAdmissionUnderPersistenceLock() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            let store = DomainWorkspaceStore(authority: authority)
+            let id = fixture.workspaceID
+            _ = try await authority.execute(fixture.command(.createWorkspace(fixture.document("original"))))
+            _ = try await fixture.commitTool(store, name: "tool")
+            let value = await store.agentToolWorkingRevision(id)
+            let claim = try XCTUnwrap(value)
+
+            let peer = fixture.authority()
+            let replacement = try fixture.document("replacement")
+            let working = try fixture.document("tool")
+            // Both incarnations have the same dirty revision and working bytes.
+            // Only the catalog generation distinguishes them at the locked write.
+            await authority.testSetBeforeSavedPersistence { _ in
+                let deleted = await peer.execute(fixture.command(.deleteWorkspace(workspaceID: id)))
+                XCTAssertEqual(deleted.disposition, .applied)
+                let created = await peer.execute(fixture.command(.createWorkspace(replacement)))
+                XCTAssertEqual(created.disposition, .applied)
+                let edited = await peer.execute(fixture.command(.replaceWorkingDocument(working)))
+                XCTAssertEqual(edited.after?.workingRevision, claim.workspace)
+                XCTAssertNotNil(edited.after?.dirtyRevision)
+            }
+            let outcome = await fixture.saveClaim(store, claim: claim)
+            await authority.testSetBeforeSavedPersistence(nil)
+            XCTAssertEqual(outcome.disposition, .conflict)
+            XCTAssertEqual(outcome.diagnostic, "catalog_revision_mismatch")
+            let current = await store.canonicalWorkspaceSnapshot(id)
+            XCTAssertEqual(current?.document.contentDigest, working.contentDigest)
+            XCTAssertNotNil(current?.revisions.dirtyRevision)
+            XCTAssertEqual(try Data(contentsOf: replacement.fileURL), replacement.documentBytes)
+        }
+
         /// The window's save lands while a tool commit is suspended, so only the tool's change is
         /// left unsaved even though the workspace was dirty when that commit began.
         func testAgentToolCommitOverlappingAWindowSaveIsClaimed() async throws {
@@ -155,7 +298,7 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
 
             XCTAssertEqual(committed.savedRevision, dirty.workingRevision)
             let claimed = await store.agentToolWorkingRevision(fixture.workspaceID)
-            XCTAssertEqual(claimed, committed.workingRevision)
+            XCTAssertEqual(claimed?.workspace, committed.workingRevision)
         }
 
         func testOverlappingWorkingCommitAndCASRefreshPreserveCancelledSaveEvidence() async throws {
@@ -1067,6 +1210,15 @@ private struct Fixture {
         let edited = try await authority.execute(command(.replaceWorkingDocument(document("working-secret", contextName: contextName))))
         XCTAssertEqual(edited.disposition, .applied)
         return try XCTUnwrap(edited.after)
+    }
+
+    func saveClaim(_ store: DomainWorkspaceStore, claim: (workspace: UInt64, catalog: UInt64, operationID: UUID)) async -> DomainCommandOutcome {
+        await store.execute(.init(
+            operationID: UUID(), expectedCatalogRevision: claim.catalog, expectedWorkspaceRevision: claim.workspace,
+            expectedAgentToolOperationID: claim.operationID,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .saveWorkspaceDocument(workspaceID: workspaceID)
+        ))
     }
 
     func commitTool(_ store: DomainWorkspaceStore, name: String) async throws -> DomainRevisionState {

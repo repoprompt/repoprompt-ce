@@ -1123,6 +1123,58 @@ import XCTest
             try await assertAgentToolRevisionSaved(fixture, written: written, path: "/tmp/agent-read-2")
         }
 
+        func testAgentToolAdmissionRefreshesAfterAnotherWindowWinsTheSave() async throws {
+            let fixture = try await establishCleanActiveWorkspaceBaseline()
+            let id = fixture.workspaceA.id
+            let written = try await commitAgentToolSelection(fixture, path: "/tmp/peer-saved-tool-read")
+            let observed = await fixture.client.agentAdmissionSnapshot(id)
+            XCTAssertNotNil(observed.snapshot?.revisions.dirtyRevision)
+            let peer = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -885)
+            let saved = await peer.saveAgentToolWorkingRevision(workspaceID: id)
+            XCTAssertEqual(saved?.outcome.disposition, .applied)
+            XCTAssertEqual(saved?.revision, written.revisions.workingRevision)
+
+            // Admission already saw the dirty snapshot, but its first ownership
+            // check now has nothing to save. That check must return fresh evidence.
+            let result = await fixture.manager.saveAgentToolWorkingStateForAdmission(workspaceID: id, client: fixture.client)
+            XCTAssertNil(result.ownership)
+            XCTAssertEqual(result.refreshed?.diagnostic.admissionState, .clean)
+            XCTAssertEqual(result.refreshed?.snapshot?.revisions.savedRevision, written.revisions.workingRevision)
+        }
+
+        func testExternalChangeStopsToolSaveAfterOneAttemptAndBlocksLifecycleSuccess() async throws {
+            let fixture = try await establishCleanActiveWorkspaceBaseline()
+            let id = fixture.workspaceA.id
+            let written = try await commitAgentToolSelection(fixture, path: "/tmp/pending-tool-read")
+            var external = fixture.workspaceA
+            external.currentPromptText = "independent document edit"
+            let bytes = try JSONEncoder().encode(external)
+            try bytes.write(to: fixture.workspaceAURL, options: .atomic)
+            let before = await fixture.client.store.transitionDiagnostics(id)
+            let rejection = try await assertAdmissionRejectsDirtyCanonical(fixture, workspaceID: id)
+            XCTAssertEqual(
+                rejection.error.userInfo[WorkspaceManagerViewModel.agentAdmissionCanonicalOwnershipKey] as? String,
+                "agent_tool_save_failed"
+            )
+            XCTAssertEqual(
+                rejection.error.userInfo[WorkspaceManagerViewModel.agentAdmissionConvergenceFailureCategoryKey] as? String,
+                WorkspacePersistenceFailureCategory.authorityExternalConflict.rawValue
+            )
+            let after = await fixture.client.store.transitionDiagnostics(id)
+            XCTAssertEqual(
+                after.count(where: { $0.transition == .saveStarted }),
+                before.count(where: { $0.transition == .saveStarted }) + 1
+            )
+            let outcome = await fixture.manager.pollAndSaveStateWithOutcomeAsync(
+                workspaceID: id, source: .pollTimer, allowRetainedAgentAdmissionRecoveryRetry: false
+            )
+            guard case let .rejected(failure) = outcome else { return XCTFail("A failed tool save cannot authorize closing") }
+            XCTAssertEqual(failure.category, .authorityExternalConflict)
+            let current = await fixture.client.canonicalWorkspaceSnapshot(id)
+            XCTAssertEqual(current?.revisions, written.revisions)
+            XCTAssertEqual(try Data(contentsOf: fixture.workspaceAURL), bytes)
+        }
+
         func testPollSavesWorkingStateWrittenOnlyByAgentTools() async throws {
             for windowCount in [1, 2] {
                 let fixture = try await establishCleanActiveWorkspaceBaseline()

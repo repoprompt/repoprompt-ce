@@ -115,7 +115,7 @@ enum AgentRunHostStartTransaction {
                         let judgesEffort = AutoEffortModelPolicy.shouldJudgeMCPUserTurn(
                             isEnabled: host.modelRouterSettingsStore.autoEffortEnabled(),
                             startsNewRun: !session.runState.isActive, hasPriorUserTurn: session.hasSentFirstMessage,
-                            isNativePreparedTurn: false, preserveRoutedInitialEffort: selection.routedTarget != nil
+                            isNativePreparedTurn: false, preserveRoutedInitialEffort: selection.routedByModelRouter
                         )
                         let effort = judgesEffort ? await policy.chooseAutoEffortForUserTurn(
                             text: message, session: session, workflow: workflow,

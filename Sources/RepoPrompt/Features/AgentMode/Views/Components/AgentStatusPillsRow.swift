@@ -155,7 +155,7 @@ struct AgentStatusPillsRow: View {
             }
 
             if OptionalToolbarButton.modelRouter.isVisible(
-                in: shownButtons, activeOrBusy: snapshot.modelRouter.isOn || snapshot.modelRouter.isRouting || snapshot.modelRouter.usageBalancing
+                in: shownButtons, activeOrBusy: snapshot.modelRouter.isOn || snapshot.modelRouter.isRouting
             ) {
                 AgentModelRouterPill(
                     props: snapshot.modelRouter,
@@ -167,6 +167,20 @@ struct AgentStatusPillsRow: View {
                         }
                     },
                     onOpenSettings: { openAgentDecisionsSettings(section: .modelRouter) }
+                )
+            }
+
+            if snapshot.usageBalancing.isOn {
+                AgentUsageBalancingPill(
+                    props: snapshot.usageBalancing,
+                    onToggle: {
+                        if let agentModeVM {
+                            agentModeVM.toggleUsageBalancing()
+                        } else {
+                            openAgentDecisionsSettings(section: .usageBalancing)
+                        }
+                    },
+                    onOpenSettings: { openAgentDecisionsSettings(section: .usageBalancing) }
                 )
             }
 

@@ -789,11 +789,9 @@ extension WorkspaceManagerViewModel {
         // Like an explicit save, this supersedes a queued capture: a delayed working commit must not
         // land between the ownership proof and the pinned save. The capture stays unsaved locally
         // and is persisted by the next ordinary save.
-        var awaitedPendingCommit = false
         if let pending = domainWorkingCommitTasks.removeValue(forKey: workspaceID) {
             pending.cancel()
             await pending.value
-            awaitedPendingCommit = true
         }
         guard let current = await client.canonicalWorkspaceSnapshot(workspaceID),
               current.health.acceptsMutations
@@ -805,19 +803,7 @@ extension WorkspaceManagerViewModel {
             if ownWorkingCommitProvenanceByWorkspaceID[workspaceID] != nil {
                 forgetSupersededOwnWorkingPublication(workspaceID: workspaceID)
             }
-            if let resolution = await saveAgentToolWorkingStateForAdmission(workspaceID: workspaceID, client: client) {
-                return resolution
-            }
-            recordOwnedWorkingConvergence(
-                "notOwned",
-                workspaceID: workspaceID,
-                source: .agentAdmissionOwnedWorkingConvergence
-            )
-            // Evidence must describe the state this decision saw, which a landed commit changed.
-            return await (
-                .notOwnedByWindow,
-                awaitedPendingCommit ? client.agentAdmissionSnapshot(workspaceID) : nil
-            )
+            return await saveAgentToolWorkingStateForAdmission(workspaceID: workspaceID, client: client)
         }
         let result = await convergeOwnedWorkingPublication(
             workspaceID: workspaceID,
@@ -831,35 +817,32 @@ extension WorkspaceManagerViewModel {
             // A write that landed after the pinned save is not this window's to converge.
             guard refreshed.snapshot?.revisions.dirtyRevision != nil else { return (nil, refreshed) }
             return await saveAgentToolWorkingStateForAdmission(workspaceID: workspaceID, client: client)
-                ?? (.notOwnedByWindow, refreshed)
         case let .failed(category):
             return (.ownedConvergenceFailed(category), refreshed)
         }
     }
 
-    /// Saves state written only by agent tools, then returns a fresh admission read. Attempts are
-    /// bounded but not single, because a running agent can commit another read in between. Nil
-    /// when another writer's change is unsaved too; that state stays fail-closed.
-    private func saveAgentToolWorkingStateForAdmission(
+    /// A peer may have completed the save before our first ownership check.
+    /// Re-read on every path and retry only a newer dirty working revision.
+    func saveAgentToolWorkingStateForAdmission(
         workspaceID: UUID,
         client: DomainWorkspaceAuthorityClient
-    ) async -> (ownership: WorkspaceAgentAdmissionReadiness.DirtyOwnership?, refreshed: DomainWorkspaceAdmissionSnapshot?)? {
+    ) async -> (ownership: WorkspaceAgentAdmissionReadiness.DirtyOwnership?, refreshed: DomainWorkspaceAdmissionSnapshot?) {
         var refreshed: DomainWorkspaceAdmissionSnapshot?
         for _ in 0 ..< 4 {
-            var failure: WorkspacePersistenceFailureCategory?
-            switch await saveAgentToolWorkingState(workspaceID: workspaceID, source: .agentAdmissionOwnedWorkingConvergence) {
-            case .notApplicable:
-                guard refreshed != nil else { return nil }
-                return await (.notOwnedByWindow, client.agentAdmissionSnapshot(workspaceID))
-            case .saved:
-                break
-            case let .failed(category):
-                failure = category
-            }
+            let result = await saveAgentToolWorkingState(workspaceID: workspaceID, source: .agentAdmissionOwnedWorkingConvergence)
             let latest = await client.agentAdmissionSnapshot(workspaceID)
+            guard let revisions = latest.snapshot?.revisions, revisions.dirtyRevision != nil else { return (nil, latest) }
+            switch result {
+            case .notApplicable:
+                recordOwnedWorkingConvergence("notOwned", workspaceID: workspaceID, source: .agentAdmissionOwnedWorkingConvergence)
+                return (.notOwnedByWindow, latest)
+            case let .saved(revision), let .failed(.authorityRevisionConflict, revision):
+                guard revisions.workingRevision > revision else { return (.agentToolSaveFailed(.authorityRevisionConflict), latest) }
+            case let .failed(category, _):
+                return (.agentToolSaveFailed(category), latest)
+            }
             refreshed = latest
-            guard latest.snapshot?.revisions.dirtyRevision != nil else { return (nil, latest) }
-            if let failure, failure != .authorityRevisionConflict { return (.agentToolSaveFailed(failure), latest) }
         }
         return (.agentToolSaveFailed(.authorityRevisionConflict), refreshed)
     }

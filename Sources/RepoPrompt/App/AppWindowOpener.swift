@@ -24,6 +24,17 @@ final class RestoredWorkspaceWindow: NSWindow {
         !placingInBackground && super.canBecomeMain
     }
 
+    /// The only place a restored host window is built. SwiftUI scene windows run their content under
+    /// the toolbar; without the same style mask a restored window's sidebar starts below it.
+    static func hosting(_ controller: NSViewController) -> RestoredWorkspaceWindow {
+        let window = RestoredWorkspaceWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.styleMask.insert(.fullSizeContentView)
+        window.toolbarStyle = .unified
+        window.setContentSize(NSSize(width: 1080, height: 720))
+        return window
+    }
+
     static func placeInBackground(_ window: NSWindow, asTab: Bool, perform: () -> Void) {
         guard let restored = window as? RestoredWorkspaceWindow else {
             perform()
@@ -100,10 +111,7 @@ final class AppWindowOpener {
         let state = WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime, openRequestID: requestID)
         let controller = NSHostingController(rootView: content(state))
         controller.sceneBridgingOptions = .all
-        let window = RestoredWorkspaceWindow(contentViewController: controller)
-        window.isReleasedWhenClosed = false
-        window.toolbarStyle = .unified
-        window.setContentSize(NSSize(width: 1080, height: 720))
+        let window = RestoredWorkspaceWindow.hosting(controller)
         window.center()
         restoredWindows[state.windowID] = window
         state.attachWindow(window)

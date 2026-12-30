@@ -287,8 +287,8 @@ extension WorkspaceManagerViewModel {
     }
 
     enum AgentToolWorkingSaveResult {
-        case saved
-        case failed(WorkspacePersistenceFailureCategory)
+        case saved(revision: UInt64)
+        case failed(WorkspacePersistenceFailureCategory, revision: UInt64)
         /// Clean, or dirty with a change that agent tools did not make.
         case notApplicable
     }
@@ -302,12 +302,16 @@ extension WorkspaceManagerViewModel {
     ) async -> AgentToolWorkingSaveResult {
         guard let domainWorkspaceAuthorityClient,
               !agentAdmissionRecoveryOwnsWorkspace(workspaceID),
-              let outcome = await domainWorkspaceAuthorityClient.saveAgentToolWorkingRevision(workspaceID: workspaceID)
+              let (revision, outcome) = await domainWorkspaceAuthorityClient.saveAgentToolWorkingRevision(workspaceID: workspaceID)
         else { return .notApplicable }
         guard Self.isSuccessfulDomainOutcome(outcome) else {
-            let category = WorkspacePersistenceFailureCategory.classify(domainErrorCode: outcome.errorCode)
+            let category: WorkspacePersistenceFailureCategory = switch (outcome.errorCode, outcome.diagnostic) {
+            case (.stateConflict, "external_document_changed_during_save"): .authorityExternalConflict
+            case (.stateConflict, "catalog_revision_mismatch"): .workspaceChanged
+            default: .classify(domainErrorCode: outcome.errorCode)
+            }
             recordOwnedWorkingConvergence("agentToolFailed", workspaceID: workspaceID, source: source, category: category)
-            return .failed(category)
+            return .failed(category, revision: revision)
         }
         // This window may not have adopted the tool's document yet. Its CAS baseline must keep
         // coming from the authority's publication, or its next save could overwrite these bytes.
@@ -315,7 +319,7 @@ extension WorkspaceManagerViewModel {
             WorkspaceFileDecodeCache.shared.invalidate(url: fileURL)
         }
         recordOwnedWorkingConvergence("agentToolSaved", workspaceID: workspaceID, source: source)
-        return .saved
+        return .saved(revision: revision)
     }
 
     enum UnsavedWorkingPublicationResolution {
@@ -365,17 +369,18 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    /// The window itself has nothing to save. A failed tool save is logged and retried by the next
-    /// poll; it is not a failure of this window's own save.
+    /// Lifecycle callers must distinguish an unowned change from a failed save of a
+    /// tool-owned change. The latter is still dirty and cannot authorize closing.
     private func agentToolWorkingSaveOutcome(
         workspaceID: UUID,
         stateVersion: Int,
         source: WorkspaceSaveSource
     ) async -> WorkspacePersistenceOutcome {
-        guard case .saved = await saveAgentToolWorkingState(workspaceID: workspaceID, source: source) else {
-            return .notRequired(workspaceID: workspaceID)
+        switch await saveAgentToolWorkingState(workspaceID: workspaceID, source: source) {
+        case .saved: .persisted(workspaceID: workspaceID, stateVersion: stateVersion)
+        case .notApplicable: .notRequired(workspaceID: workspaceID)
+        case let .failed(category, _): .rejected(reason: "agent_tool_save_failed", category: category)
         }
-        return .persisted(workspaceID: workspaceID, stateVersion: stateVersion)
     }
 
     func recordOwnedWorkingConvergence(

@@ -43,15 +43,30 @@ struct AgentTaskRoutingPolicy {
         var usageBalancingReason: String?
     }
 
-    func routeSubagentTargetIfEnabled(
+    struct SubagentRoutingDecision: Equatable {
+        let target: AgentRoutingExecutableTarget
+        /// True only when Model Router itself selected the target/effort; false when standalone
+        /// Usage Balancing swapped a peer (so Auto Effort remains eligible to choose effort).
+        let routedByModelRouter: Bool
+        let usageBalancingReason: String?
+    }
+
+    func routeSubagentDecisionIfEnabled(
         task: String,
         surface: AgentModelCatalog.AgentSelectionSurface,
         baseline: AgentRoutingExecutableTarget? = nil,
         allowUsageBalance: Bool = true
-    ) async throws -> AgentRoutingExecutableTarget? {
+    ) async throws -> SubagentRoutingDecision? {
         let configuration = modelRouterSettingsStore.modelRouterConfiguration()
-        let fallback = { [self] in
-            baseline.flatMap { allowUsageBalance ? localUsageDecision(basedOn: $0, scope: .subagent, surface: surface)?.candidate.target : nil }
+        let fallback = { [self] () -> SubagentRoutingDecision? in
+            guard allowUsageBalance, let baseline,
+                  let decision = localUsageDecision(basedOn: baseline, scope: .subagent, surface: surface)
+            else { return nil }
+            return SubagentRoutingDecision(
+                target: decision.candidate.target,
+                routedByModelRouter: false,
+                usageBalancingReason: decision.reason
+            )
         }
         guard configuration.enabled else { return fallback() }
         guard let runtime = modelRouterRuntime,
@@ -65,7 +80,7 @@ struct AgentTaskRoutingPolicy {
             scope: .subagent,
             surface: surface,
             providers: AgentTaskRoutingCandidateBuilder.providers(
-                for: .subagent, configuration: configuration, availability: modelRouterAvailabilityContext, surface: .headless
+                for: .subagent, configuration: configuration, availability: modelRouterAvailabilityContext, surface: surface
             ),
             configuration: configuration,
             backendID: backendID,
@@ -78,14 +93,34 @@ struct AgentTaskRoutingPolicy {
         switch result.outcome {
         case let .selected(opaqueKey, _):
             guard let selected = result.candidates.only(where: { $0.opaqueKey == opaqueKey }),
-                  routingCandidateIsCurrent(selected)
+                  routingCandidateIsCurrent(selected),
+                  result.usageBalancingReason == nil
+                  || modelRouterSettingsStore.usageBalancingConfiguration() == configuration.usageBalancing
             else { return nil }
-            return selected.target
+            return SubagentRoutingDecision(
+                target: selected.target,
+                routedByModelRouter: true,
+                usageBalancingReason: result.usageBalancingReason
+            )
         case .cancelled:
             throw GlobalModelRoutingError.cancelled
         case .abstained, .failed:
             return fallback()
         }
+    }
+
+    func routeSubagentTargetIfEnabled(
+        task: String,
+        surface: AgentModelCatalog.AgentSelectionSurface,
+        baseline: AgentRoutingExecutableTarget? = nil,
+        allowUsageBalance: Bool = true
+    ) async throws -> AgentRoutingExecutableTarget? {
+        try await routeSubagentDecisionIfEnabled(
+            task: task,
+            surface: surface,
+            baseline: baseline,
+            allowUsageBalance: allowUsageBalance
+        )?.target
     }
 
     /// Model-stage picks below this service-reported confidence fall back locally.
@@ -128,8 +163,8 @@ struct AgentTaskRoutingPolicy {
         var models = builtModels
         var unbalancedModel: AgentTaskRoutingCandidateBuilder.Candidate?
         var usageBalancingReason: String?
-        // Critical usage decides the provider outright: the other provider is never offered, and a
-        // single remaining model skips the decision service entirely.
+        // Critical usage narrows the provider pools outright: blocked/near-limit pools are
+        // excluded and a dominant pool is prioritized, skipping the decision service when one model remains.
         let usageOverride = allowUsageBalance ? runtime.usageBalancer?.routerOverride(candidates: builtModels, configuration: configuration, scope: scope) : nil
         if let usageOverride {
             models = usageOverride.candidates
@@ -180,10 +215,20 @@ struct AgentTaskRoutingPolicy {
                 let decision = advisor.choose(selected: match, candidates: models, evidence: evidence, configuration: configuration)
                 selectedModel = decision.candidate
                 usageBalancingReason = decision.reason
+                advisor.recordDecision(from: match.target, to: decision.candidate.target, reason: decision.reason)
             }
         }
+        if let usageOverride {
+            runtime.usageBalancer?.recordDecision(
+                from: builtModels[0].target,
+                to: selectedModel.target,
+                reason: usageOverride.reason
+            )
+        }
 
-        balanceObserver?(unbalancedModel ?? selectedModel, models, selectedModel.target)
+        // Pass the full pre-narrowed candidate universe so speculative replay can detect
+        // override changes across previously excluded pools.
+        balanceObserver?(unbalancedModel ?? selectedModel, builtModels, selectedModel.target)
         guard !Task.isCancelled else {
             return StagedTaskRoutingResult(candidates: models, outcome: .cancelled, judgmentRequested: judgmentRequested)
         }
@@ -279,8 +324,9 @@ struct AgentTaskRoutingPolicy {
         return current.scope == scope && current.contains(candidate.target)
     }
 
-    /// A fresh task uses the original model as its starting choice when Jev is disabled/unavailable.
-    /// Runs entirely on attributed memory; acquisition is scheduled independently by the advisor.
+    /// Standalone usage balancing: starts from the user's or role's model and shifts to a healthier
+    /// comparable peer on another quota pool (Codex, Claude, Antigravity Gemini, Antigravity 3P)
+    /// without requiring Model Router or any external decision service.
     func localUsageDecision(
         basedOn target: AgentRoutingExecutableTarget,
         scope: AgentTaskRoutingScope,
@@ -298,32 +344,50 @@ struct AgentTaskRoutingPolicy {
             surface: surface
         )
         let builder = AgentTaskRoutingCandidateBuilder()
-        // Critical usage is not limited to a same-tier, same-effort peer of the starting model:
-        // when the dominant provider has no such peer (for example Luna-low vs Haiku), the task
-        // still moves to that provider's comparable tier, falling back to its strong tier.
-        // Same starting-target exclusions as ordinary balancing: explicit paid Fast, parameterized
-        // targets, and providers outside Claude/Codex are never replaced.
+        guard let input = builder.usageCandidates(basedOn: target, allowedProviders: allowed, availability: availability, surface: surface) else {
+            return nil
+        }
+        let startingProvider = AgentProviderKind(rawValue: target.agentRaw)
+        let startingEffort = startingProvider.flatMap { AgentTaskRoutingCandidateBuilder.effortRaw(target, provider: $0) }
+        let startingPoolID = input.selected.quotaPoolID
+
+        // Critical usage override (when enabled): allows shifting off an unknown or limited starting
+        // pool onto a single dominant healthy pool while preserving effort and NEVER mutating a
+        // model that is already in that winning pool (or an unmapped specialized model).
         if configuration.usageBalancing.overridesRouter,
-           target.modelParameters.isEmpty, !AgentTaskRoutingCandidateBuilder.isPaidFast(target),
-           [AgentProviderKind.claudeCode.rawValue, AgentProviderKind.codexExec.rawValue].contains(target.agentRaw),
-           let models = try? builder.build(allowedProviders: allowed, availability: availability, surface: surface),
+           let models = try? builder.build(
+               allowedProviders: allowed,
+               availability: availability,
+               surface: surface,
+               enforceChoiceLimit: false
+           ),
            let forced = advisor.routerOverride(candidates: models, configuration: configuration, scope: scope)
         {
-            let startingClass = models.first { $0.target.agentRaw == target.agentRaw && $0.target.modelRaw == target.modelRaw }?.usagePeerClass
-                ?? builder.usageCandidates(basedOn: target, allowedProviders: allowed, availability: availability, surface: surface)?.selected.usagePeerClass
-            // Keep the starting model only when it is already an allowed tier of the dominant provider;
-            // a Luna start with OpenAI dominant still moves up to Sol, just as it would move to Opus.
-            if forced.candidates.contains(where: { $0.target.agentRaw == target.agentRaw && $0.usagePeerClass == startingClass }) { return nil }
-            // The primary-session floor already removed light/balanced tiers of either provider.
-            if let choice = forced.candidates.first(where: { startingClass != nil && $0.usagePeerClass == startingClass })
-                ?? forced.candidates.first(where: { $0.usagePeerClass == "strong" })
-                ?? forced.candidates.first
-            {
-                return AgentUsageBalancer.Decision(candidate: choice, reason: forced.reason)
+            let winningPools = Set(forced.candidates.map(\.quotaPoolID))
+            if winningPools.count == 1 {
+                // Already on the single dominant pool: keep the user's exact model untouched.
+                if winningPools.contains(startingPoolID) {
+                    advisor.recordDecision(from: target, to: target, reason: nil)
+                    return nil
+                }
+                let startingClass = input.selected.usagePeerClass
+                if let baseChoice = forced.candidates.first(where: { startingClass != nil && $0.usagePeerClass == startingClass })
+                    ?? forced.candidates.first(where: { $0.usagePeerClass == "strong" })
+                    ?? forced.candidates.first
+                {
+                    let effortMatched = builder.matchingEffortCandidate(
+                        for: baseChoice,
+                        requestedEffort: startingEffort,
+                        availability: availability
+                    ) ?? baseChoice
+                    advisor.recordDecision(from: target, to: effortMatched.target, reason: forced.reason)
+                    return AgentUsageBalancer.Decision(candidate: effortMatched, reason: forced.reason)
+                }
             }
         }
-        guard let input = builder.usageCandidates(basedOn: target, allowedProviders: allowed, availability: availability, surface: surface) else { return nil }
+
         let decision = advisor.choose(selected: input.selected, candidates: input.candidates, evidence: nil, configuration: configuration)
+        advisor.recordDecision(from: target, to: decision.candidate.target, reason: decision.reason)
         return decision.reason == nil ? nil : decision
     }
 }
