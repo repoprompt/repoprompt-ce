@@ -3715,7 +3715,8 @@ private extension AgentModeViewModel {
             activeAgentSessionID: activeSession?.activeAgentSessionID,
             activeRunID: activeSession?.runID,
             monitor: currentMonitorPillProps(),
-            reprompt: repromptPillProps()
+            reprompt: repromptPillProps(),
+            usageBalancing: usageBalancingPillProps(tabID: currentTabID)
         )
     }
 }
