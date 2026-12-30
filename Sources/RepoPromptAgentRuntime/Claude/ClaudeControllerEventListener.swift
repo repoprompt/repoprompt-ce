@@ -234,9 +234,16 @@ package final class ClaudeControllerEventListener {
         let installation = UUID()
         installationID = installation
         task = Task { [weak self] in
-            for await event in handle.stream {
-                guard let self, !Task.isCancelled, installationID == installation, isCurrent() else { return }
-                receive(event)
+            let coalescedEvents = AgentStreamEventCoalescer.batches(
+                of: handle.stream,
+                isCoalescable: AgentStreamEventCoalescer.isCoalescableNativeClaudeEvent,
+                merge: AgentStreamEventCoalescer.mergeNativeClaudeEvent
+            )
+            for await batch in coalescedEvents {
+                for event in batch {
+                    guard let self, !Task.isCancelled, installationID == installation, isCurrent() else { return }
+                    receive(event)
+                }
             }
             guard let self, !Task.isCancelled, installationID == installation, isCurrent() else { return }
             await onStreamEnd?(installation)

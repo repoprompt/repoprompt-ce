@@ -327,13 +327,20 @@ final class HeadlessAgentModeRunner {
                 session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
             }
 
-            for try await result in stream {
-                guard !Task.isCancelled else { break }
-                guard session.isCurrentRunAttempt(ownership, expectedRunID: runID) else {
-                    return .superseded
+            let coalescedResults = AgentStreamEventCoalescer.throwingBatches(
+                of: stream,
+                isCoalescable: AgentStreamEventCoalescer.isCoalescableAIStreamResult,
+                merge: AgentStreamEventCoalescer.mergeAIStreamResult
+            )
+            streamLoop: for try await batch in coalescedResults {
+                for result in batch {
+                    guard !Task.isCancelled else { break streamLoop }
+                    guard session.isCurrentRunAttempt(ownership, expectedRunID: runID) else {
+                        return .superseded
+                    }
+                    session.recordRunProgress(ownership: ownership, kind: .providerEvent, stage: .running)
+                    await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
                 }
-                session.recordRunProgress(ownership: ownership, kind: .providerEvent, stage: .running)
-                await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
             }
 
             guard session.runID == runID,

@@ -783,56 +783,63 @@ extension ACPIntegratedAgentModeRunner {
         if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
             session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
         }
-        for await event in events {
-            guard session.runID == runID,
-                  session.activeRunAttemptID == runAttemptID,
-                  let ingressOwner = session.activeRunOwnership,
-                  session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
-            else {
-                return .superseded
-            }
+        let coalescedEvents = AgentStreamEventCoalescer.batches(
+            of: events,
+            isCoalescable: AgentStreamEventCoalescer.isCoalescableNormalizedACPEvent,
+            merge: AgentStreamEventCoalescer.mergeNormalizedACPEvent
+        )
+        for await batch in coalescedEvents {
+            for event in batch {
+                guard session.runID == runID,
+                      session.activeRunAttemptID == runAttemptID,
+                      let ingressOwner = session.activeRunOwnership,
+                      session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
+                else {
+                    return .superseded
+                }
 
-            if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
-                session.recordRunProgress(ownership: ownership, kind: .providerEvent, stage: .running)
-            }
-            switch event {
-            case let .stream(result):
-                await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
-            case let .approvalRequested(request):
-                if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
-                    session.recordRunProgress(ownership: owner, kind: .interaction, stage: .waitingForInteraction)
+                if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
+                    session.recordRunProgress(ownership: ownership, kind: .providerEvent, stage: .running)
                 }
-                let previousHead = session.pendingApproval
-                session.enqueuePendingApproval(request)
-                session.runState = .waitingForApproval
-                if session.pendingApproval != previousHead {
-                    hooks.interactions.publishPendingApprovalChange(session)
-                }
-                setRunningStatus(nil, source: nil, session: session, urgent: true)
-            case let .approvalCancelled(requestID):
-                let previousHead = session.pendingApproval
-                guard session.removePendingApproval(requestID: requestID) != nil else { continue }
-                let wasWaitingForApproval = session.runState == .waitingForApproval
-                AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
-                if session.pendingApproval != previousHead {
-                    hooks.interactions.publishPendingApprovalChange(session)
-                }
-                if wasWaitingForApproval, session.runState == .running {
-                    setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-                } else {
-                    hooks.bindingObservation.updateBindings(session)
-                }
-            case let .terminal(state, errorText):
-                switch state {
-                case .completed:
-                    return .completed
-                case .cancelled:
-                    return .cancelled
-                case .failed:
-                    return .failed(errorText: errorText)
-                default:
-                    assertionFailure("ACP terminal event must carry a terminal run state")
-                    return .failed(errorText: errorText)
+                switch event {
+                case let .stream(result):
+                    await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
+                case let .approvalRequested(request):
+                    if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
+                        session.recordRunProgress(ownership: owner, kind: .interaction, stage: .waitingForInteraction)
+                    }
+                    let previousHead = session.pendingApproval
+                    session.enqueuePendingApproval(request)
+                    session.runState = .waitingForApproval
+                    if session.pendingApproval != previousHead {
+                        hooks.interactions.publishPendingApprovalChange(session)
+                    }
+                    setRunningStatus(nil, source: nil, session: session, urgent: true)
+                case let .approvalCancelled(requestID):
+                    let previousHead = session.pendingApproval
+                    guard session.removePendingApproval(requestID: requestID) != nil else { continue }
+                    let wasWaitingForApproval = session.runState == .waitingForApproval
+                    AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                    if session.pendingApproval != previousHead {
+                        hooks.interactions.publishPendingApprovalChange(session)
+                    }
+                    if wasWaitingForApproval, session.runState == .running {
+                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
+                    } else {
+                        hooks.bindingObservation.updateBindings(session)
+                    }
+                case let .terminal(state, errorText):
+                    switch state {
+                    case .completed:
+                        return .completed
+                    case .cancelled:
+                        return .cancelled
+                    case .failed:
+                        return .failed(errorText: errorText)
+                    default:
+                        assertionFailure("ACP terminal event must carry a terminal run state")
+                        return .failed(errorText: errorText)
+                    }
                 }
             }
         }

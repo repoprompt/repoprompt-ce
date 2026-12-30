@@ -997,22 +997,29 @@ extension CodexAgentModeCoordinator {
                         return
                     }
                     logCodex("[AgentModeVM] Event task: starting to iterate controller.events")
-                    for await event in controller.events {
-                        guard !Task.isCancelled else { break }
-                        // Guard against stale events from a previous run reaching a new session.
-                        guard session.runID == taskRunID else { break }
-                        guard let activeController = session.codexController,
-                              Self.sameCodexControllerInstance(activeController, controller)
-                        else {
-                            break
-                        }
-                        logCodex("[AgentModeVM] Event task: received event \(event)")
-                        await handleCodexNativeEvent(event, session: session, sourceController: controller, dispatchedOnEventTask: true)
-                        // Recovery may have replaced this controller; leave the retired stream.
-                        guard let activeController = session.codexController,
-                              Self.sameCodexControllerInstance(activeController, controller)
-                        else {
-                            break
+                    let coalescedEvents = AgentStreamEventCoalescer.batches(
+                        of: controller.events,
+                        isCoalescable: AgentStreamEventCoalescer.isCoalescableCodexEvent,
+                        merge: AgentStreamEventCoalescer.mergeCodexEvent
+                    )
+                    eventLoop: for await batch in coalescedEvents {
+                        for event in batch {
+                            guard !Task.isCancelled else { break eventLoop }
+                            // Guard against stale events from a previous run reaching a new session.
+                            guard session.runID == taskRunID else { break eventLoop }
+                            guard let activeController = session.codexController,
+                                  Self.sameCodexControllerInstance(activeController, controller)
+                            else {
+                                break eventLoop
+                            }
+                            logCodex("[AgentModeVM] Event task: received event \(event)")
+                            await handleCodexNativeEvent(event, session: session, sourceController: controller, dispatchedOnEventTask: true)
+                            // Recovery may have replaced this controller; leave the retired stream.
+                            guard let activeController = session.codexController,
+                                  Self.sameCodexControllerInstance(activeController, controller)
+                            else {
+                                break eventLoop
+                            }
                         }
                     }
                     logCodex("[AgentModeVM] Event task: events stream ended")
