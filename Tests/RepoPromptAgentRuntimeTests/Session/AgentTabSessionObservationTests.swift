@@ -1,10 +1,54 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
 @MainActor
 final class AgentTabSessionObservationTests: XCTestCase {
+    func testClaudeRecoveryTracksConversationChangesWithAnExistingHold() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        session.providerSessionID = "first"
+        session.oversight.claudeContextAutoWakeHold = ClaudeContextAutoWakeHold(
+            provider: .claudeCode,
+            failure: ClaudeTurnSizeFailure(kind: .inputContextRejected, source: .apiError, conversationID: "first"),
+            conversationID: "first"
+        )
+        var visible: [Bool] = []
+        let observation = session.observeBannerStateChanges { visible.append(session.activeClaudeContextAutoWakeHold != nil) }
+        defer { observation.cancel() }
+        session.providerSessionID = "second"
+        session.providerSessionID = "third"
+        session.providerSessionID = "first"
+        XCTAssertEqual(visible, [false, true])
+    }
+
+    func testSwitchInputsObserveNonemptyDraftEditsOnlyWhileSubscribed() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        session.composerState.draftText = "first"
+        var edits: [String] = []
+        var banners = 0
+        let observation = session.observeProviderSwitchInputs { edits.append(session.composerState.draftText) }
+        let recovery = session.observeBannerStateChanges { banners += 1 }
+        defer { recovery.cancel() }
+        session.composerState.draftText = "second"
+        observation.cancel()
+        session.composerState.draftText = "third"
+        XCTAssertEqual(edits, ["second"])
+        XCTAssertEqual(banners, 0)
+    }
+
+    func testSwitchInputsTrackEffortChangesWithoutDuplicateEvents() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        var emissions = 0
+        let observation = session.observeProviderSwitchInputs { emissions += 1 }
+        defer { observation.cancel() }
+        session.selectedReasoningEffortRaw = "high"
+        session.selectedReasoningEffortRaw = "high"
+        session.selectedClaudeEffortRaw = "low"
+        XCTAssertEqual(emissions, 2)
+    }
+
     func testCombinedObserverReceivesEachChangeOnceAndReadsSettledState() {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         var prompts: [String?] = []

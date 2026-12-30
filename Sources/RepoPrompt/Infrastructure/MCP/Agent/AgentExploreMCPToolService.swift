@@ -410,7 +410,7 @@ struct AgentExploreMCPToolService {
         var routedReasoningEffortRaw: String?
         var routerSelectedTarget = false
         do {
-            if let routed = try await context.agentModeVM.routeSubagentTargetIfEnabled(
+            if let decision = try await context.agentModeVM.routeSubagentDecisionIfEnabled(
                 task: message,
                 surface: .headless,
                 baseline: context.selection.agentRaw.flatMap { agent in
@@ -418,6 +418,7 @@ struct AgentExploreMCPToolService {
                 },
                 allowUsageBalance: context.selection.usageBalancingEligible
             ) {
+                let routed = decision.target
                 selection = AgentMCPSelectionResolver.ResolvedSelection(
                     agentRaw: routed.agentRaw,
                     modelRaw: routed.modelRaw,
@@ -425,7 +426,7 @@ struct AgentExploreMCPToolService {
                     modelParameterSelections: routed.modelParameters
                 )
                 routedReasoningEffortRaw = routed.reasoningEffortRaw
-                routerSelectedTarget = true
+                routerSelectedTarget = decision.routedByModelRouter
                 #if DEBUG
                     perfRecorder.event("modelRouter.subagent.selected", fields: [
                         "entryPoint": "agent_explore.start",

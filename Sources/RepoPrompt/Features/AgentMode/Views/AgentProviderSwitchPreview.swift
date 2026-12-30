@@ -55,6 +55,7 @@ private struct AgentProviderSwitchChrome: View {
         VStack(spacing: 0) {
             if let tabID, let session = viewModel.observedSession(for: tabID) {
                 let banners = viewModel.ui.sessionBanners.banners(for: tabID)
+                let _ = viewModel.providerSwitchPreview?.tabID == tabID ? viewModel.ui.sessionBanners.switchRevision(for: tabID) : nil
                 AgentProviderSwitchBanner(
                     viewModel: viewModel,
                     session: session,
@@ -62,7 +63,7 @@ private struct AgentProviderSwitchChrome: View {
                 )
                 if let overflow = banners?.claudeOverflow {
                     ClaudeOverflowRecoveryBanner(viewModel: viewModel, banner: overflow)
-                        .id(overflow.bindingToken)
+                        .id(overflow.target)
                 }
             }
         }
@@ -70,6 +71,7 @@ private struct AgentProviderSwitchChrome: View {
             get: {
                 guard let tabID, let session = viewModel.observedSession(for: tabID),
                       let preview = viewModel.providerSwitchPreview else { return false }
+                _ = viewModel.ui.sessionBanners.switchRevision(for: tabID)
                 return preview.matches(session)
             },
             set: { if !$0 { viewModel.cancelProviderSwitchPreview() } }
@@ -114,7 +116,9 @@ private struct ClaudeOverflowRecoveryBanner: View {
                     preparing = true
                     refused = false
                     Task { @MainActor in
-                        guard let session = viewModel.sessions[banner.tabID] else {
+                        guard let session = viewModel.sessions[banner.target.tabID],
+                              banner.target.matches(session)
+                        else {
                             refused = true
                             preparing = false
                             return
@@ -156,20 +160,26 @@ private struct AgentProviderSwitchBanner: View {
             .providerSwitchBannerStyle()
         }
         if let pendingHandover {
+            let _ = viewModel.ui.sessionBanners.switchRevision(for: session.tabID)
             VStack(alignment: .leading, spacing: 6) {
-                if let providerDisplayName = pendingHandover.unconfirmedProviderDisplayName {
+                if AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session) {
+                    let providerDisplayName = session.selectedAgent.displayName
                     Text("Switch not confirmed").font(.headline)
                     Text("\(providerDisplayName) may already have the handover.")
                     Text("Your last message may be included in the handover history, and the new provider may act on it.")
                 }
                 HStack {
                     Button("Review") {
+                        guard pendingHandover.target.matches(session),
+                              session.pendingHandoffRevision == pendingHandover.revision else { return }
                         viewModel.requestProviderSwitchBannerAction(for: session, discard: false)
                     }
                     Button("Discard handover") {
+                        guard pendingHandover.target.matches(session),
+                              session.pendingHandoffRevision == pendingHandover.revision else { return }
                         viewModel.requestProviderSwitchBannerAction(for: session, discard: true)
                     }
-                    .disabled(pendingHandover.discardDisabled)
+                    .disabled(viewModel.providerSwitchDiscardBlocker(session) != nil)
                 }
                 .disabled(viewModel.providerSwitchMutation != nil)
             }
@@ -222,6 +232,7 @@ struct AgentProviderSwitchPreview: View {
 
     var body: some View {
         if let preview = viewModel.providerSwitchPreview {
+            let _ = viewModel.ui.sessionBanners.switchRevision(for: preview.tabID)
             VStack(alignment: .leading, spacing: 14) {
                 Text("Switch to \(preview.destination.displayName) / \(viewModel.inputBarModelDisplayName(rawModel: preview.model, agentKind: preview.destination))")
                     .font(.headline)

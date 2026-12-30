@@ -210,6 +210,14 @@ package final class AgentTabSession {
     /// attachment setters notify state observers explicitly).
     package var composerState = AgentTabSessionComposerState() {
         didSet {
+            if let switchInputChanges,
+               oldValue.draftMutationGeneration != composerState.draftMutationGeneration
+               || oldValue.selectedWorkflow?.id != composerState.selectedWorkflow?.id
+               || oldValue.pendingFileAttachments != composerState.pendingFileAttachments
+               || oldValue.pendingTaggedFileAttachments != composerState.pendingTaggedFileAttachments
+            {
+                switchInputChanges.send(())
+            }
             if oldValue.hasDraft != composerState.hasDraft, !hasDraftIntake {
                 noteDraftOccupancyChanged()
             }
@@ -223,7 +231,13 @@ package final class AgentTabSession {
     /// Owned durable origin workflow and latest run-start metadata.
     package var runMetadata = AgentSessionRunMetadata()
     /// Owned volatile ACP model-parameter revision tracker.
-    package var acpModelParameterTracker = AgentACPModelParameterSelectionTracker()
+    package var acpModelParameterTracker = AgentACPModelParameterSelectionTracker() {
+        didSet {
+            if let switchInputChanges, oldValue.selections != acpModelParameterTracker.selections {
+                switchInputChanges.send(())
+            }
+        }
+    }
 
     package var ephemeralToolResultPayloadByItemID: [UUID: String] {
         get { ephemeralToolResultPayloads.payloadByItemID }
@@ -452,6 +466,8 @@ package final class AgentTabSession {
             if (oldValue == nil) != (activeComposerSubmitAttempt == nil) {
                 if activeComposerSubmitAttempt != nil || composerStartCancellation == nil { noteDraftOccupancyChanged() }
                 noteMonitorObservationInputsChanged()
+            } else if pendingHandoff.providerSwitchDelivery == .sending, oldValue?.id != activeComposerSubmitAttempt?.id {
+                emitMonitorObservationSignal()
             }
         }
     }
@@ -643,6 +659,9 @@ package final class AgentTabSession {
     }
 
     let sessionChanges = AgentRuntimeEventBroadcaster<SessionChange>()
+    /// Only a mounted provider switch needs per-edit invalidation. The observing
+    /// subscription owns the channel, so normal draft edits never broadcast.
+    weak var switchInputChanges: AgentRuntimeEventBroadcaster<Void>?
 
     func notifyAttachmentStateChanged() {
         notifyStateChanged()
@@ -674,6 +693,10 @@ package final class AgentTabSession {
                 || oldValue.autoWakeSnoozes != oversight.autoWakeSnoozes
             {
                 noteMonitorObservationInputsChanged()
+            } else if pendingHandoff.providerSwitchDelivery == .sending,
+                      oldValue.preparingHandoverWakeID != oversight.preparingHandoverWakeID
+            {
+                emitMonitorObservationSignal()
             }
             if oldValue.claudeContextAutoWakeHold != oversight.claudeContextAutoWakeHold {
                 notifyBannerStateChanged()
@@ -1290,9 +1313,19 @@ package final class AgentTabSession {
     /// Recompute an existing window immediately when its model or provider changes.
     private let reconcileContextWindowForIdentity: @MainActor (AgentTabSession) -> Void
 
-    package var selectedReasoningEffortRaw: String?
+    package var selectedReasoningEffortRaw: String? {
+        didSet {
+            if oldValue != selectedReasoningEffortRaw { switchInputChanges?.send(()) }
+        }
+    }
+
     /// Session-owned Claude effort; shared preferences only seed a missing selection.
-    package var selectedClaudeEffortRaw: String?
+    package var selectedClaudeEffortRaw: String? {
+        didSet {
+            if oldValue != selectedClaudeEffortRaw { switchInputChanges?.send(()) }
+        }
+    }
+
     package var persistedReasoningEffortRaw: String? {
         selectedAgent.usesClaudeTooling ? selectedClaudeEffortRaw : selectedReasoningEffortRaw
     }
@@ -1331,7 +1364,10 @@ package final class AgentTabSession {
             if providerSessionID != oldValue, selectedAgent == .claudeCode {
                 invalidateClaudeWakeUsage(includingWindow: true)
             }
-            if (providerSessionID == nil) != (oldValue == nil) {
+            let hold = oversight.claudeContextAutoWakeHold
+            if (providerSessionID == nil) != (oldValue == nil)
+                || hold?.blocks(provider: selectedAgent, conversationID: oldValue) != hold?.blocks(provider: selectedAgent, conversationID: providerSessionID)
+            {
                 notifyBannerStateChanged()
             }
         }

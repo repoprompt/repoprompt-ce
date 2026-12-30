@@ -12,10 +12,7 @@ package extension AgentSessionLinkDeliveryReadiness {
         if let ownership = proof.runOwnership {
             return session.isCurrentRunAttempt(ownership, expectedRunID: proof.runID)
         }
-        if let wakeID = proof.autoWakeID, let attempt = session.oversight.pendingAutoWake,
-           attempt.wakeID == wakeID, !attempt.isPeriodic, attempt.phase == .preparingDispatch,
-           attempt.physicalOutcome == .notAttempted
-        { return true }
+        if let wakeID = proof.autoWakeID, session.oversight.preparingHandoverWakeID == wakeID { return true }
         if let claimID = proof.composerAttemptID, session.activeComposerSubmitAttempt?.id == claimID { return true }
         if let inputID = proof.acceptedInputID {
             if session.hasLocalComposerCandidate(itemID: inputID, fence: proof.stopFence) { return true }

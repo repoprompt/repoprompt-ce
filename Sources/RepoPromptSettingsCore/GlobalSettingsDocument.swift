@@ -1183,6 +1183,9 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var claudeAccountUsageGrant: ClaudeAccountUsageGrant?
         package var claudeCLIUsageGrant: ClaudeCLIUsageGrant?
         package var claudeBalancingRefreshGrant: ClaudeCLIUsageGrant?
+        /// Explicit, UI-only opt-in allowing budgeted background `agy usage --json` checks
+        /// on active-app routing activity when Usage Balancing is enabled.
+        package var antigravityBalancingRefreshEnabled: Bool?
         package var providerConversationCleanupAction: String?
         package var restrictMCPAgentDiscoveryToRoleLabels: Bool?
         package var agentSessionHandoffInstructions: String?

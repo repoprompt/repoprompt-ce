@@ -323,6 +323,14 @@ package struct AgentSessionOversightState {
         pendingAutoWake != nil
     }
 
+    /// A reserved notification wake can carry a handover only before its
+    /// first physical attempt. A different preparing wake cannot stand in for it.
+    var preparingHandoverWakeID: UUID? {
+        guard let wake = pendingAutoWake, !wake.isPeriodic, wake.phase == .preparingDispatch,
+              wake.physicalOutcome == .notAttempted else { return nil }
+        return wake.wakeID
+    }
+
     /// Whether the reserved attempt currently owns the provider transport boundary.
     ///
     /// True in `.preparingDispatch`, `.cancelledBeforeDispatch`, and `.dispatching`. This is the

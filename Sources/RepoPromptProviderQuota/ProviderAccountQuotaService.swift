@@ -53,6 +53,7 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
     private let manualInterval: TimeInterval
     private let periodicReads: Bool
     private let manualOnly: Bool
+    private let allowsAdvisoryReads: Bool
     private let cachedRead: (@Sendable () async -> ProviderQuotaSnapshot?)?
     private var hydration: Task<ProviderQuotaSnapshot?, Never>?
     private var automaticConsumed = false
@@ -74,6 +75,7 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
         manualInterval: TimeInterval = 60,
         periodicReads: Bool = true,
         manualOnly: Bool = false,
+        allowsAdvisoryReads: Bool? = nil,
         cachedRead: (@Sendable () async -> ProviderQuotaSnapshot?)? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         read: @escaping Read
@@ -82,6 +84,7 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
         self.manualInterval = manualInterval
         self.periodicReads = periodicReads
         self.manualOnly = manualOnly
+        self.allowsAdvisoryReads = allowsAdvisoryReads ?? !manualOnly
         self.cachedRead = cachedRead
         self.now = now
         self.read = read
@@ -203,7 +206,7 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
     /// Activity-driven refresh, independent of the one-startup-read latch. Admission is
     /// durable and provided by the consumer; ordinary single-flight/backoff still wins.
     package func refreshForAdvisory(requestID: UUID = UUID(), admission: @Sendable () async -> Bool) async {
-        guard !manualOnly, enabled, !observers.isEmpty, inFlight == nil, advisoryAdmissionPending == nil,
+        guard allowsAdvisoryReads, enabled, !observers.isEmpty, inFlight == nil, advisoryAdmissionPending == nil,
               blockedUntil.map({ now() >= $0 }) ?? true,
               lastAttempt.map({ now().timeIntervalSince($0) >= automaticInterval }) ?? true else { return }
         let expected = generation
@@ -249,7 +252,7 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
         bypassStartupLatch: Bool = false,
         didStart: (@Sendable () async -> Void)? = nil
     ) async {
-        guard userInitiated || !manualOnly else { return }
+        guard userInitiated || !manualOnly || (advisoryRequestID != nil && allowsAdvisoryReads) else { return }
         await hydrateIfNeeded()
         guard enabled, !observers.isEmpty, !Task.isCancelled else { return }
         if !userInitiated, advisoryRequestID == nil, !bypassStartupLatch, !periodicReads, automaticConsumed { return }

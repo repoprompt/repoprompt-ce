@@ -814,14 +814,18 @@ struct AgentModeChatDetailView: View {
                 // The empty pane owns recovery actions when it has a qualified retry.
                 EmptyView()
             } else if let currentTabID,
-                      let restorationBanner = agentModeVM.ui.sessionBanners.banners(for: currentTabID)?.restoration
+                      let restorationBanner = agentModeVM.ui.sessionBanners.banners(for: currentTabID)?.restoration,
+                      let expectedSession = agentModeVM.observedSession(for: currentTabID),
+                      restorationBanner.target.matches(expectedSession)
             {
                 AgentSessionRestorationRecoveryView(
                     banner: restorationBanner,
+                    expectedSession: expectedSession,
                     viewModel: agentModeVM,
                     onRemove: {
-                        guard let session = agentModeVM.sessions[currentTabID] else { return }
-                        requestUnavailableTabRemoval(session)
+                        guard agentModeVM.sessions[currentTabID] === expectedSession,
+                              restorationBanner.target.matches(expectedSession) else { return }
+                        requestUnavailableTabRemoval(expectedSession)
                     }
                 )
             }
@@ -914,6 +918,7 @@ struct AgentModeChatDetailView: View {
 /// A failed restore must remain visible and recoverable without overwriting its original identity.
 private struct AgentSessionRestorationRecoveryView: View {
     let banner: AgentSessionBannerUIStore.RestorationBanner
+    let expectedSession: AgentTabSession
     let viewModel: AgentModeViewModel
     let onRemove: () -> Void
 
@@ -935,8 +940,11 @@ private struct AgentSessionRestorationRecoveryView: View {
                 Spacer(minLength: 8)
                 Menu("Recovery") {
                     Button("Retry Loading") {
-                        guard let expectedSession = viewModel.sessions[banner.tabID] else { return }
-                        Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
+                        Task {
+                            guard viewModel.sessions[banner.target.tabID] === expectedSession,
+                                  banner.target.matches(expectedSession) else { return }
+                            await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession)
+                        }
                     }
                     if banner.kind == .missingPayload {
                         Button("Close Tab…", action: onRemove)
@@ -952,8 +960,9 @@ private struct AgentSessionRestorationRecoveryView: View {
             .background(Color.orange.opacity(0.1), ignoresSafeAreaEdges: [])
         case .creationReadyToPersist:
             recoveryRow("Couldn’t save this chat.", actionTitle: "Retry Saving") {
-                guard let session = viewModel.sessions[banner.tabID],
-                      let handle = viewModel.captureSessionCreationRetry(for: session) else { return }
+                guard viewModel.sessions[banner.target.tabID] === expectedSession,
+                      banner.target.matches(expectedSession),
+                      let handle = viewModel.captureSessionCreationRetry(for: expectedSession) else { return }
                 Task { await viewModel.retrySessionInitialSave(handle) }
             }
         case let .creationFailed(message):

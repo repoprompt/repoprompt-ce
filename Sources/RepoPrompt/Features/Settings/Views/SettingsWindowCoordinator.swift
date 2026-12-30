@@ -39,6 +39,7 @@ final class SettingsWindowCoordinator: NSObject, NSWindowDelegate {
     enum AgentDecisionsSection: String, Equatable {
         case modelRouter
         case autoEffort
+        case usageBalancing
     }
 
     struct AgentDecisionsSectionRequest: Equatable {

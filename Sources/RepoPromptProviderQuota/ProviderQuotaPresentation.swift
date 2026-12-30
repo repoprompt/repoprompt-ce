@@ -152,6 +152,8 @@ package enum ProviderQuotaPresenter {
         switch bucket.scope {
         case let .nativeModelAlias(alias):
             return alias
+        case let .quotaGroup(group):
+            return group
         case .accountWide:
             // Only claim "all models" when the snapshot genuinely cannot resolve families.
             return coverage == .accountWideAggregateOnly ? "Plan usage (all models)" : "Plan usage"

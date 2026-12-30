@@ -402,19 +402,7 @@ extension AgentModeViewModel {
                 runtimeSessionStore.presentation.detach(attachment)
             }
             bannerObservationsBySessionID.removeValue(forKey: identity)?.cancel()
-            if sessions[tabID] == nil {
-                ui.sessionBanners.clear(tabID: tabID)
-            }
-        }
-        for session in sessions.values {
-            let identity = ObjectIdentifier(session)
-            if bannerObservationsBySessionID[identity] == nil {
-                bannerObservationsBySessionID[identity] = session.observeBannerStateChanges { [weak self, weak session] in
-                    guard let self, let session, sessions[session.tabID] === session else { return }
-                    syncSessionBannersUIState(for: session)
-                }
-            }
-            syncSessionBannersUIState(for: session)
+            ui.sessionBanners.clear(tabID: tabID)
         }
         guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation else { return }
         let host = runtimeHost
@@ -423,17 +411,20 @@ extension AgentModeViewModel {
     }
 
     func syncSessionBannersUIState(for session: TabSession) {
+        guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
+              sessions[session.tabID] === session else { return }
+        let target = AgentSessionBannerUIStore.Target(session)
         let restoration: AgentSessionBannerUIStore.RestorationBanner? = {
             let readiness = session.qualifiedRestorationReadiness
             guard !readiness.isAuthoritative else { return nil }
             if let terminalFailure = readiness.terminalFailure {
                 return .init(
-                    tabID: session.tabID,
+                    target: target,
                     kind: terminalFailure == .missingPayload ? .missingPayload : .restorationFailed
                 )
             }
             if readiness.isInterrupted {
-                return .init(tabID: session.tabID, kind: .restorationInterrupted)
+                return .init(target: target, kind: .restorationInterrupted)
             }
             guard let creation = session.creationState,
                   !session.isSavingInitialConfiguration,
@@ -443,37 +434,29 @@ extension AgentModeViewModel {
             case .preparing:
                 return nil
             case .readyToPersist:
-                return .init(tabID: session.tabID, kind: .creationReadyToPersist)
+                return .init(target: target, kind: .creationReadyToPersist)
             case let .failedBeforeConfiguration(message):
-                return .init(tabID: session.tabID, kind: .creationFailed(message))
+                return .init(target: target, kind: .creationFailed(message))
             }
         }()
 
         let providerSwitchHandover: AgentSessionBannerUIStore.ProviderSwitchHandover? = {
             guard session.pendingHandoff.providerSwitchDelivery != nil else { return nil }
-            let unconfirmedName = AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session)
-                ? session.selectedAgent.displayName
-                : nil
-            return .init(
-                unconfirmedProviderDisplayName: unconfirmedName,
-                discardDisabled: providerSwitchDiscardBlocker(session) != nil
-            )
+            return .init(target: target, revision: session.pendingHandoffRevision)
         }()
 
         let claudeOverflow: AgentSessionBannerUIStore.ClaudeOverflowBanner? = {
-            let bindingToken = session.currentRestorationBindingToken
             if session.pendingHandoff.awaitsLocalClaudeOverflowInput {
-                return .init(tabID: session.tabID, bindingToken: bindingToken, kind: .awaitsLocalInput)
+                return .init(target: target, kind: .awaitsLocalInput)
             }
             guard let hold = session.activeClaudeContextAutoWakeHold,
                   session.providerSessionID != nil
             else { return nil }
             if session.selfCompactState.active?.claudeOverflowHoldID == hold.id {
-                return .init(tabID: session.tabID, bindingToken: bindingToken, kind: .recoveringSelfCompact)
+                return .init(target: target, kind: .recoveringSelfCompact)
             }
             return .init(
-                tabID: session.tabID,
-                bindingToken: bindingToken,
+                target: target,
                 kind: .readyToContinueFresh(
                     holdID: hold.id,
                     actionDisabled: session.runState.isActive || session.selfCompactState.active != nil
@@ -482,7 +465,7 @@ extension AgentModeViewModel {
         }()
 
         ui.sessionBanners.update(
-            for: session.tabID,
+            for: session,
             banners: .init(
                 tabID: session.tabID,
                 restoration: restoration,
@@ -520,6 +503,13 @@ extension AgentModeViewModel {
                 workspaceOwner: sessionIndexOwner
             )
             let identity = ObjectIdentifier(session)
+            if bannerObservationsBySessionID[identity] == nil {
+                bannerObservationsBySessionID[identity] = session.observeBannerStateChanges { [weak self, weak session] in
+                    guard let self, let session, sessions[session.tabID] === session else { return }
+                    syncSessionBannersUIState(for: session)
+                }
+            }
+            syncSessionBannersUIState(for: session)
             if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {
                 guard let destination = sessionIndexOwner,
                       destination.workspaceID == activation.key.owner.workspaceID,
@@ -568,6 +558,7 @@ extension AgentModeViewModel {
             observation.cancel()
         }
         bannerObservationsBySessionID.removeAll()
+        ui.sessionBanners.clearAll()
     }
 
     func publishActiveAgentRunStartedAt(for tabID: UUID, session: TabSession?) {

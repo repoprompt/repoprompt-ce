@@ -391,7 +391,11 @@ final class CommandCenterComposerModel {
                     executionLocation: nil,
                     activeAgentSessionID: nil,
                     activeRunID: nil,
-                    monitor: .empty
+                    monitor: .empty,
+                    usageBalancing: vm?.usageBalancingPillProps(tabID: id) ?? .init(
+                        isOn: GlobalSettingsStore.shared.usageBalancingConfiguration().enabled,
+                        strategyTitle: GlobalSettingsStore.shared.usageBalancingConfiguration().preset.title
+                    )
                 ))
                 composerUI.update(props)
             }

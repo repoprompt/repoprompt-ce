@@ -108,7 +108,7 @@ package enum AntigravityCLIUsageRecord {
                 bucketID: bucketID,
                 displayLabel: group.label,
                 nativeModelAlias: nil,
-                scope: .unattributed,
+                scope: .quotaGroup(group.id),
                 reachedType: nil,
                 isReached: nil,
                 planType: nil,

@@ -3,7 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 extension AgentModeViewModel {
-    /// A fresh task uses the visible model as its starting choice when Jev is disabled/unavailable.
+    /// A fresh task uses the visible model as its starting choice when Model Router is disabled/unavailable.
     /// Runs entirely on attributed memory; acquisition is scheduled independently by the advisor.
     func localUsageDecision(
         basedOn target: AgentRoutingExecutableTarget,
@@ -25,12 +25,19 @@ extension AgentModeViewModel {
         let host = claim.canonicalHost
         let policy = taskRoutingPolicy(for: host)
         let baseline = executableTarget(for: session)
+        let baselineClaudeEffort = session.selectedClaudeEffortRaw
         let effectiveEffort: String? = switch session.selectedAgent {
         case .codexExec: (host?.codexCoordinator ?? codexCoordinator).effectiveCodexSelection(for: session).reasoningEffort
         case .claudeCode: (host?.claudeCoordinator ?? claudeCoordinator).currentClaudeEffortLevel(for: session).rawValue
+        case .antigravity: AntigravityModelSpecifier(raw: baseline.modelRaw).effortRaw
         default: baseline.reasoningEffortRaw
         }
-        let balancingBaseline = AgentRoutingExecutableTarget(agentRaw: baseline.agentRaw, modelRaw: baseline.modelRaw, reasoningEffortRaw: effectiveEffort, modelParameters: baseline.modelParameters)
+        let balancingBaseline = AgentRoutingExecutableTarget(
+            agentRaw: baseline.agentRaw,
+            modelRaw: baseline.modelRaw,
+            reasoningEffortRaw: effectiveEffort,
+            modelParameters: baseline.modelParameters
+        )
         guard freshTaskRoutingEligibility(session: session, text: text),
               claim.ownsInput(to: session),
               let decision = policy.localUsageDecision(basedOn: balancingBaseline, scope: .primarySession, surface: .general),
@@ -45,10 +52,13 @@ extension AgentModeViewModel {
         audit.usageBalancingProviderRaw = decision.candidate.target.agentRaw
         let result = await submitUserTurnAfterAutoEffort(text: text, claim: claim, session: session, destinationTabID: destinationTabID, routerAudit: audit, autoWorkflow: autoWorkflow, repromptedText: repromptedText)
         if result != .submitted, executableTarget(for: session) == decision.candidate.target {
-            restoreUsageStartingTarget(baseline, on: session)
+            restoreUsageStartingTarget(baseline, claudeEffortRaw: .some(baselineClaudeEffort), on: session)
         } else if result == .submitted {
             session.isDirty = true
             claim.scope.persistence.scheduleSave(for: session)
+            if currentTabID == session.tabID {
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
         }
         return result
     }
