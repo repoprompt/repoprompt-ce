@@ -1325,6 +1325,19 @@ import RepoPromptAgentRuntime
             let host: HostedCountingView
             let recorder: HostedRenderWitnessRecorder
 
+            /// Match the terminal barrier's preparation and binding update. A direct
+            /// refresh cancels pending work without publishing to the active reader
+            /// and unnecessarily constructs a display projection for every hidden tab.
+            @MainActor
+            func finishReplay(_ session: AgentTabSession) {
+                viewModel.streamRuntime.flushPendingAssistantDelta(session)
+                viewModel.streamRuntime.endActiveAssistantSegment(session)
+                session.runState = .completed
+                let scope = viewModel.runtimeSessionStore
+                scope.observation.prepareTerminalPublication(for: session)
+                scope.presentation.bindingChanged(session)
+            }
+
             @MainActor
             func commitHostedLayout() async {
                 await AgentM10DResponsivenessDiagnosticsTests.awaitMainRunLoopProbe()
@@ -2088,11 +2101,7 @@ import RepoPromptAgentRuntime
                 state.record(ReplayTick(index: index, target: arrival, arrival: arrival, payloads: [delta]))
                 harness.viewModel.streamRuntime.enqueueAssistantDelta(delta, session: session)
             }
-            harness.viewModel.streamRuntime.flushPendingAssistantDelta(session)
-            harness.viewModel.streamRuntime.endActiveAssistantSegment(session)
-            session.runState = .completed
-            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
-            harness.viewModel.syncTranscriptUIState()
+            harness.finishReplay(session)
             let final = await harness.awaitFinalWatermark(
                 itemID: session.items.last(where: { $0.kind == .assistant })?.id, sessionIndex: 0, deltaIndex: 2
             )
@@ -2360,11 +2369,7 @@ import RepoPromptAgentRuntime
                 await replayStream(harness: harness, sessions: [session], loopState: loopState, pacer: pacer)
 
                 // Terminal completion and durable save.
-                harness.viewModel.streamRuntime.flushPendingAssistantDelta(session)
-                harness.viewModel.streamRuntime.endActiveAssistantSegment(session)
-                session.runState = .completed
-                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
-                harness.viewModel.syncTranscriptUIState()
+                harness.finishReplay(session)
                 session.saveDebounceTask?.cancel()
                 await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSession.id)
 
@@ -2593,14 +2598,10 @@ import RepoPromptAgentRuntime
                 for (idx, session) in sessions.enumerated() {
                     XCTAssertEqual(session.runID, originalRunIDs[idx])
                     XCTAssertEqual(session.activeRunAttemptID, originalAttemptIDs[idx])
-                    harness.viewModel.streamRuntime.flushPendingAssistantDelta(session)
-                    harness.viewModel.streamRuntime.endActiveAssistantSegment(session)
-                    session.runState = .completed
-                    AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
+                    harness.finishReplay(session)
                     session.saveDebounceTask?.cancel()
                     await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSeedIDs[idx])
                 }
-                harness.viewModel.syncTranscriptUIState()
 
                 if exerciseLifetimeAndDelay {
                     saveDelay.armed = true
