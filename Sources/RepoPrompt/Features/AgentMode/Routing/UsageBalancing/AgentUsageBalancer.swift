@@ -142,6 +142,7 @@ final class AgentUsageBalancer {
         candidates: [AgentTaskRoutingCandidateBuilder.Candidate],
         configuration: AgentTaskRouterConfiguration,
         scope: AgentTaskRoutingScope,
+        selected: AgentTaskRoutingCandidateBuilder.Candidate? = nil,
         now: Date = Date()
     ) -> (candidates: [AgentTaskRoutingCandidateBuilder.Candidate], reason: String)? {
         let settings = configuration.usageBalancing
@@ -150,6 +151,7 @@ final class AgentUsageBalancer {
             options: candidates.map(Self.option),
             strategy: settings.preset.strategy,
             allowDominanceOverride: true,
+            selected: selected.map(Self.option),
             now: now,
             onRoutingActivity: onRoutingActivity ?? {}
         ) else { return nil }
@@ -180,6 +182,7 @@ final class AgentUsageBalancer {
                options: candidates.map(Self.option),
                strategy: settings.preset.strategy,
                allowDominanceOverride: true,
+               selected: Self.option(selected),
                now: now,
                onRoutingActivity: onRoutingActivity ?? {}
            )

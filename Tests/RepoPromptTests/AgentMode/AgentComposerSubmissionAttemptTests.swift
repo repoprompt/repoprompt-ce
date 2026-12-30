@@ -1157,6 +1157,13 @@ extension AgentComposerSubmissionAttemptTests {
         })
         let subagent = try XCTUnwrap(advisor.routerOverride(candidates: models, configuration: configuration, scope: .subagent))
         XCTAssertGreaterThanOrEqual(subagent.candidates.count, primary.candidates.count, "Subagents keep every Claude tier")
+        let unsupportedEffort = AgentRoutingExecutableTarget(
+            agentRaw: AgentProviderKind.codexExec.rawValue,
+            modelRaw: "gpt-6.1-sol",
+            reasoningEffortRaw: "provider-specific",
+            modelParameters: []
+        )
+        XCTAssertNil(viewModel.localUsageDecision(basedOn: unsupportedEffort, scope: .primarySession, surface: .general))
         XCTAssertTrue(viewModel.applyRoutingTarget(decision.candidate, to: session))
         let requests = await backend.requests
         XCTAssertTrue(requests.isEmpty)

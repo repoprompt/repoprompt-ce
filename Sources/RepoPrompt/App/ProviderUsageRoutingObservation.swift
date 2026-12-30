@@ -136,17 +136,22 @@ final class ProviderUsageRoutingObservation {
         codexLease = Task { [weak self, codex, accountID] in
             for await status in await codex.subscribe() {
                 guard !Task.isCancelled, let self else { return }
-                if case .loading = status { continue }
-                let value = Self.snapshot(status)
+                // A new transport may coalesce the sign-out event into a loading event.
+                // Check the service again after suspension before publishing an anonymous reading.
+                guard let value = Self.snapshot(status) else {
+                    advisor.update(nil, provider: AgentProviderKind.codexExec.rawValue)
+                    continue
+                }
                 let currentID = await accountID()
+                let latest = await codex.latestSnapshot()
                 guard !Task.isCancelled, active, settings.codexUsageQuotaEnabled() else { continue }
                 // The Codex quota service owns its non-agent app-server transport and already
                 // discards snapshots on sign-out or account switches. Requiring a non-nil managed
                 // `accountID` caused startup races and permanent drops when `account/read` omitted
                 // `accountId`. Fail closed only when both sides report conflicting non-nil IDs.
-                let attributed: Bool = if let value, value.accountKey.lineage == .codexFirstParty {
+                let attributed: Bool = if latest == value, value.accountKey.lineage == .codexFirstParty {
                     if let snapshotID = value.accountKey.opaqueAccountID, let currentID {
-                        snapshotID == currentID
+                        snapshotID.utf8.elementsEqual(currentID.utf8)
                     } else {
                         true
                     }

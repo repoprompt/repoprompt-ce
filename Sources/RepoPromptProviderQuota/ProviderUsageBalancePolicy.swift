@@ -45,8 +45,10 @@ package enum ProviderUsageBalancePolicy {
     ) -> Reading {
         guard let snapshot, snapshot.source != .claudeSDKEvent else { return Reading() }
         var value = Reading()
-        let snapshotAge = now.timeIntervalSince(snapshot.observedAt)
-        let snapshotShortFresh = snapshotAge >= 0 && snapshotAge <= shortWindowMaximumAge
+        func isCurrent(_ limit: ProviderQuotaLimitObservation) -> Bool {
+            let age = now.timeIntervalSince(limit.observedAt)
+            return age >= 0 && age <= shortWindowMaximumAge && (limit.resetsAt ?? .distantFuture) > now
+        }
         var applicableBuckets: [(bucket: ProviderQuotaBucket, isPrimaryPoolScope: Bool)] = []
         for bucket in snapshot.buckets {
             switch bucket.scope {
@@ -62,25 +64,19 @@ package enum ProviderUsageBalancePolicy {
                 continue
             }
         }
-        if snapshot.facets.ordinaryUsageAllowed == false,
-           snapshotShortFresh,
-           !isSnapshotLimitIdentifiablyElapsed(buckets: applicableBuckets.map(\.bucket), now: now)
-        {
+        if let limit = snapshot.ordinaryLimit, isCurrent(limit) {
             value.known = true
             value.blocked = true
             value.nearLimit = true
-            value.observedAt = snapshot.observedAt
+            value.observedAt = limit.observedAt
         }
         var sawUnavailableShortWindow = false
         for (bucket, isPrimaryPoolScope) in applicableBuckets {
-            if bucket.isReached == true,
-               snapshotShortFresh,
-               !isBucketLimitIdentifiablyElapsed(bucket, now: now)
-            {
+            if let limit = snapshot.bucketLimits[bucket.bucketID], isCurrent(limit) {
                 value.known = true
                 value.blocked = true
                 value.nearLimit = true
-                value.observedAt = maxDate(value.observedAt, snapshot.observedAt)
+                value.observedAt = maxDate(value.observedAt, limit.observedAt)
             }
             if let spendControl = bucket.spendControl,
                spendControl.isReached == true,
@@ -283,6 +279,8 @@ package enum ProviderUsageBalancePolicy {
     ) -> OverrideReason? {
         guard candidate.known, !candidate.blocked, !candidate.nearLimit else { return nil }
         if other.blocked || (other.known && other.nearLimit) { return .limit }
+        // Weekly pace alone cannot establish dominance while a shorter limit is unknown.
+        guard !candidate.shortWindowStale else { return nil }
         let expiringSoon = isExpiringSoon(candidate, thresholds: thresholds)
         guard other.known, let spare = candidate.weeklySparePace, let otherSpare = other.weeklySparePace else {
             return expiringSoon ? .expiring : nil
@@ -312,56 +310,6 @@ package enum ProviderUsageBalancePolicy {
                   let destination = score(peer, strategy: strategy, penalizeStaleShortWindow: true) else { return false }
             return destination - origin >= switchScoreHysteresis
         }
-    }
-
-    private static func isExhaustedWindow(_ window: ProviderQuotaWindow) -> Bool {
-        if window.isReached == true { return true }
-        if window.percent?.declaredUpperBound == 100,
-           let used = window.percent?.usedPercentIfDerivable,
-           used.isFinite, used >= 100
-        {
-            return true
-        }
-        return false
-    }
-
-    /// Returns `true` only when the window(s) that caused `bucket.isReached` can be positively
-    /// identified as having passed `resetsAt`. Ambiguous or windowless buckets stay blocked until stale.
-    private static func isBucketLimitIdentifiablyElapsed(
-        _ bucket: ProviderQuotaBucket,
-        now: Date
-    ) -> Bool {
-        guard !bucket.windows.isEmpty else { return false }
-        let exhaustedWindows = bucket.windows.filter(isExhaustedWindow)
-        if !exhaustedWindows.isEmpty {
-            return exhaustedWindows.allSatisfy { ($0.resetsAt ?? .distantFuture) <= now }
-        }
-        return bucket.windows.allSatisfy { ($0.resetsAt ?? .distantFuture) <= now }
-    }
-
-    /// Returns `true` only when `ordinaryUsageAllowed == false` can be attributed to exhausted
-    /// window(s) or spend control(s) whose reset times have all passed.
-    private static func isSnapshotLimitIdentifiablyElapsed(
-        buckets: [ProviderQuotaBucket],
-        now: Date
-    ) -> Bool {
-        guard !buckets.isEmpty else { return false }
-        if buckets.contains(where: { $0.isReached == true && !isBucketLimitIdentifiablyElapsed($0, now: now) }) {
-            return false
-        }
-        let reachedSpendControls = buckets.compactMap(\.spendControl).filter { $0.isReached == true }
-        if reachedSpendControls.contains(where: { ($0.resetsAt ?? .distantFuture) > now }) {
-            return false
-        }
-        let allWindows = buckets.flatMap(\.windows)
-        let exhaustedWindows = allWindows.filter(isExhaustedWindow)
-        if !exhaustedWindows.isEmpty {
-            return exhaustedWindows.allSatisfy { ($0.resetsAt ?? .distantFuture) <= now }
-        }
-        if !reachedSpendControls.isEmpty {
-            return true
-        }
-        return !allWindows.isEmpty && allWindows.allSatisfy { ($0.resetsAt ?? .distantFuture) <= now }
     }
 
     private static func maxDate(_ lhs: Date?, _ rhs: Date) -> Date {

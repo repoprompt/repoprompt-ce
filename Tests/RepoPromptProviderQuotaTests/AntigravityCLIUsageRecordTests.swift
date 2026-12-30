@@ -75,6 +75,15 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
         XCTAssertEqual(sections[0].rows.map(\.valueText), ["0% remaining", "25% remaining"])
     }
 
+    func testNonAgentLauncherPreservesDisplayWithoutAttributingQuota() throws {
+        let data = payload(#"{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.05}]}"#)
+        let manual = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: now, routable: false))
+        let shared = try XCTUnwrap(AntigravityCLIUsageRecord.snapshot(from: data, at: now))
+        XCTAssertEqual(manual.buckets.first?.windows, shared.buckets.first?.windows)
+        XCTAssertFalse(ProviderUsageBalancePolicy.reading(manual, now: now, quotaGroup: "gemini").known)
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(shared, now: now, quotaGroup: "gemini").nearLimit)
+    }
+
     func testSparseOrMalformedPayloadDoesNotInventPercentages() throws {
         let data = payload("""
         {"buckets":[

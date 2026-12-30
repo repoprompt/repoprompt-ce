@@ -144,7 +144,7 @@ package enum ProviderQuotaMerge {
             ordinaryUsageAllowed: delta.ordinaryUsageAllowed ?? previous?.facets.ordinaryUsageAllowed
         )
 
-        let snapshot = ProviderQuotaSnapshot(
+        var snapshot = ProviderQuotaSnapshot(
             accountKey: accountKey,
             buckets: buckets,
             facets: facets,
@@ -152,6 +152,15 @@ package enum ProviderQuotaMerge {
             coverage: mergeCoverage(previous: previous?.coverage, delta: delta.coverage),
             observedAt: max(delta.observedAt, previous?.observedAt ?? delta.observedAt)
         )
+        if let previous {
+            if delta.ordinaryUsageAllowed == nil {
+                snapshot.ordinaryLimit = previous.ordinaryLimit
+            }
+            let updated = Set(delta.buckets.filter { $0.isReached != nil }.map(\.bucketID))
+            for (id, limit) in previous.bucketLimits where !updated.contains(id) {
+                snapshot.bucketLimits[id] = limit
+            }
+        }
         return .merged(snapshot)
     }
 
