@@ -370,24 +370,10 @@ extension CodexAgentModeCoordinator {
         toolName: String,
         argsJSON: String?
     ) -> String {
-        let normalizedToolName = normalizedExternalToolName(toolName) ?? toolName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        let canonicalArgs: String = {
-            guard let trimmedArgs = argsJSON?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !trimmedArgs.isEmpty
-            else {
-                return ""
-            }
-            guard let data = trimmedArgs.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data),
-                  let pretty = JSONDictionaryHelpers.prettyJSONString(from: object, sortedKeys: true)
-            else {
-                return trimmedArgs
-            }
-            return pretty.trimmingCharacters(in: .whitespacesAndNewlines)
-        }()
-        return normalizedToolName + "\n" + canonicalArgs
+        CodexCommandExecutionReducer.canonicalNativeToolFallbackSignature(
+            toolName: toolName,
+            argsJSON: argsJSON
+        )
     }
 
     private static func matchingNativeToolLivenessKey(
