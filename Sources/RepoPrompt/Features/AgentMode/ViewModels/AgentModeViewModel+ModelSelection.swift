@@ -397,14 +397,99 @@ extension AgentModeViewModel {
 
     func synchronizeRunPresentationAttachments(previous: [UUID: TabSession]) {
         for (tabID, session) in previous where sessions[tabID] !== session {
-            if let attachment = runPresentationAttachments.removeValue(forKey: ObjectIdentifier(session)) {
+            let identity = ObjectIdentifier(session)
+            if let attachment = runPresentationAttachments.removeValue(forKey: identity) {
                 runtimeSessionStore.presentation.detach(attachment)
             }
+            bannerObservationsBySessionID.removeValue(forKey: identity)?.cancel()
+            if sessions[tabID] == nil {
+                ui.sessionBanners.clear(tabID: tabID)
+            }
+        }
+        for session in sessions.values {
+            let identity = ObjectIdentifier(session)
+            if bannerObservationsBySessionID[identity] == nil {
+                bannerObservationsBySessionID[identity] = session.observeBannerStateChanges { [weak self, weak session] in
+                    guard let self, let session, sessions[session.tabID] === session else { return }
+                    syncSessionBannersUIState(for: session)
+                }
+            }
+            syncSessionBannersUIState(for: session)
         }
         guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation else { return }
         let host = runtimeHost
         host.scope.installDetachedNotificationSink(routeID: host.routeID)
         attachRunPresentations(sessions.values.lazy.filter { previous[$0.tabID] !== $0 }, host: host)
+    }
+
+    func syncSessionBannersUIState(for session: TabSession) {
+        let restoration: AgentSessionBannerUIStore.RestorationBanner? = {
+            let readiness = session.qualifiedRestorationReadiness
+            guard !readiness.isAuthoritative else { return nil }
+            if let terminalFailure = readiness.terminalFailure {
+                return .init(
+                    tabID: session.tabID,
+                    kind: terminalFailure == .missingPayload ? .missingPayload : .restorationFailed
+                )
+            }
+            if readiness.isInterrupted {
+                return .init(tabID: session.tabID, kind: .restorationInterrupted)
+            }
+            guard let creation = session.creationState,
+                  !session.isSavingInitialConfiguration,
+                  session.composerStartCancellation == nil
+            else { return nil }
+            switch creation.phase {
+            case .preparing:
+                return nil
+            case .readyToPersist:
+                return .init(tabID: session.tabID, kind: .creationReadyToPersist)
+            case let .failedBeforeConfiguration(message):
+                return .init(tabID: session.tabID, kind: .creationFailed(message))
+            }
+        }()
+
+        let providerSwitchHandover: AgentSessionBannerUIStore.ProviderSwitchHandover? = {
+            guard session.pendingHandoff.providerSwitchDelivery != nil else { return nil }
+            let unconfirmedName = AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session)
+                ? session.selectedAgent.displayName
+                : nil
+            return .init(
+                unconfirmedProviderDisplayName: unconfirmedName,
+                discardDisabled: providerSwitchDiscardBlocker(session) != nil
+            )
+        }()
+
+        let claudeOverflow: AgentSessionBannerUIStore.ClaudeOverflowBanner? = {
+            let bindingToken = session.currentRestorationBindingToken
+            if session.pendingHandoff.awaitsLocalClaudeOverflowInput {
+                return .init(tabID: session.tabID, bindingToken: bindingToken, kind: .awaitsLocalInput)
+            }
+            guard let hold = session.activeClaudeContextAutoWakeHold,
+                  session.providerSessionID != nil
+            else { return nil }
+            if session.selfCompactState.active?.claudeOverflowHoldID == hold.id {
+                return .init(tabID: session.tabID, bindingToken: bindingToken, kind: .recoveringSelfCompact)
+            }
+            return .init(
+                tabID: session.tabID,
+                bindingToken: bindingToken,
+                kind: .readyToContinueFresh(
+                    holdID: hold.id,
+                    actionDisabled: session.runState.isActive || session.selfCompactState.active != nil
+                )
+            )
+        }()
+
+        ui.sessionBanners.update(
+            for: session.tabID,
+            banners: .init(
+                tabID: session.tabID,
+                restoration: restoration,
+                providerSwitchHandover: providerSwitchHandover,
+                claudeOverflow: claudeOverflow
+            )
+        )
     }
 
     /// A managed lane or saved writer can be installed directly in the host between
@@ -479,6 +564,10 @@ extension AgentModeViewModel {
             runtimeSessionStore.presentation.detach(attachment)
         }
         runPresentationAttachments.removeAll()
+        for observation in bannerObservationsBySessionID.values {
+            observation.cancel()
+        }
+        bannerObservationsBySessionID.removeAll()
     }
 
     func publishActiveAgentRunStartedAt(for tabID: UUID, session: TabSession?) {

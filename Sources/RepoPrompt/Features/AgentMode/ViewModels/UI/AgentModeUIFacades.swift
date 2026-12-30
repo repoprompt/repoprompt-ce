@@ -13,6 +13,7 @@ final class AgentModeUIFacades {
     let peerSessionIndex = AgentPeerSessionIndexObserver()
     let runningSessionTranscript = AgentRunningSessionTranscriptStore()
     let runInteraction = AgentRunInteractionUIStore()
+    let sessionBanners = AgentSessionBannerUIStore()
 
     /// Mounted views own the store. Its callbacks retain the window that owns this facade.
     private weak var cachedRootsSidebarStore: AgentWorkspaceRootsSidebarStore?
@@ -37,5 +38,6 @@ final class AgentModeUIFacades {
         sessionSidebar.perfRecorder = perfRecorder
         transcript.perfRecorder = perfRecorder
         runInteraction.perfRecorder = perfRecorder
+        sessionBanners.perfRecorder = perfRecorder
     }
 }

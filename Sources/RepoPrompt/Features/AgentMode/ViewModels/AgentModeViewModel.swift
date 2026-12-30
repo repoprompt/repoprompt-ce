@@ -509,6 +509,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     }
 
     @ObservationIgnored var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
+    @ObservationIgnored var bannerObservationsBySessionID: [ObjectIdentifier: AgentRuntimeSubscription] = [:]
     var sessions: [UUID: TabSession] {
         runtimeSessionStore.sessions
     }

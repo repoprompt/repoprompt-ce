@@ -1,5 +1,4 @@
 import Foundation
-import Observation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -13,13 +12,12 @@ import RepoPromptSettingsCore
 /// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
 /// Presentation observes this state through the existing session observation callbacks.
 @MainActor
-@Observable
 package final class AgentTabSession {
     package typealias SessionAction = @MainActor () -> Void
 
     package let tabID: UUID
-    @ObservationIgnored package let perfRecorder: any AgentModePerfRecording
-    @ObservationIgnored package var suppressSourceItemsChanged = false
+    package let perfRecorder: any AgentModePerfRecording
+    package var suppressSourceItemsChanged = false
 
     /// Canonical runtime source-item suffix. Coordinators and tests mutate this list,
     /// but it only retains the mutable full-detail working turns; older compacted
@@ -35,9 +33,9 @@ package final class AgentTabSession {
         }
     }
 
-    @ObservationIgnored package var localInputIndex = AgentSessionLinkRetainedLocalInputIndex()
-    @ObservationIgnored package var localInputCanonicalCommitPending = false
-    @ObservationIgnored package var localComposerCandidates: [UUID: LocalComposerCandidate] = [:]
+    package var localInputIndex = AgentSessionLinkRetainedLocalInputIndex()
+    package var localInputCanonicalCommitPending = false
+    package var localComposerCandidates: [UUID: LocalComposerCandidate] = [:]
 
     package typealias LocalComposerCandidate = AgentLocalComposerCandidate
 
@@ -167,10 +165,10 @@ package final class AgentTabSession {
     package private(set) var remoteTranscriptMutationRevision: UInt64 = 0
     /// Revision-keyed canonical transcript cache for overseen `agent_run` / `agent_manage`
     /// reads. Invalidated on every transcript write, even if the source items have not changed.
-    @ObservationIgnored package var cachedCanonicalLinkTranscript: (transcriptRevision: UInt64, canonical: AgentSessionLinkCanonicalTranscript)?
+    package var cachedCanonicalLinkTranscript: (transcriptRevision: UInt64, canonical: AgentSessionLinkCanonicalTranscript)?
     /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state.
     package var uiState = AgentTabSessionUIState()
-    @ObservationIgnored private var draftIntake: (binding: AgentPersistentSessionBindingIdentity?, generation: UInt64, count: Int)?
+    private var draftIntake: (binding: AgentPersistentSessionBindingIdentity?, generation: UInt64, count: Int)?
 
     package var hasDraftIntake: Bool {
         guard let draftIntake else { return false }
@@ -206,11 +204,11 @@ package final class AgentTabSession {
         }
     }
 
-    @ObservationIgnored package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
+    package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
 
-    /// Owned composer draft, workflow, and pending-attachment state (`@ObservationIgnored` so
-    /// keystrokes never trigger Observation invalidation; attachment setters notify explicitly).
-    @ObservationIgnored package var composerState = AgentTabSessionComposerState() {
+    /// Owned composer draft, workflow, and pending-attachment state (not broadcast on keystrokes;
+    /// attachment setters notify state observers explicitly).
+    package var composerState = AgentTabSessionComposerState() {
         didSet {
             if oldValue.hasDraft != composerState.hasDraft, !hasDraftIntake {
                 noteDraftOccupancyChanged()
@@ -219,7 +217,7 @@ package final class AgentTabSession {
     }
 
     /// Owned ephemeral raw tool-result payloads and per-item render revisions.
-    @ObservationIgnored package var ephemeralToolResultPayloads = AgentEphemeralToolResultPayloadStore()
+    package var ephemeralToolResultPayloads = AgentEphemeralToolResultPayloadStore()
     /// Owned context-window capacity and live usage vouching state machine.
     package var contextUsageState = AgentSessionContextUsageState()
     /// Owned durable origin workflow and latest run-start metadata.
@@ -274,6 +272,9 @@ package final class AgentTabSession {
             invalidateWriterState()
             onRunStateChanged?(self)
             notifyInteractionStateChanged()
+            if oldValue.isActive != runState.isActive {
+                notifyBannerStateChanged()
+            }
         }
     }
 
@@ -437,6 +438,9 @@ package final class AgentTabSession {
         didSet {
             if activeComposerSubmitAttempt == nil, oldValue != nil, composerStartCancellation == nil {
                 noteDraftOccupancyChanged()
+            }
+            if (oldValue == nil) != (composerStartCancellation == nil) {
+                notifyBannerStateChanged()
             }
         }
     }
@@ -605,8 +609,8 @@ package final class AgentTabSession {
         didSet { notifyInteractionStateChanged() }
     }
 
-    @ObservationIgnored package var codexHookReviewContinuation: CheckedContinuation<Void, Error>?
-    @ObservationIgnored package var codexHookGateCoalescedContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
+    package var codexHookReviewContinuation: CheckedContinuation<Void, Error>?
+    package var codexHookGateCoalescedContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
     package var codexHookGateGeneration: UInt64 = 0
     package var codexHookGateAttemptToken: UUID? {
         didSet { noteMonitorObservationInputsChanged() }
@@ -638,15 +642,9 @@ package final class AgentTabSession {
         didSet { notifyInteractionStateChanged() }
     }
 
-    private var attachmentStateRevision: UInt64 = 0
     let sessionChanges = AgentRuntimeEventBroadcaster<SessionChange>()
 
-    func trackAttachmentStateAccess() {
-        _ = attachmentStateRevision
-    }
-
     func notifyAttachmentStateChanged() {
-        attachmentStateRevision &+= 1
         notifyStateChanged()
     }
 
@@ -677,13 +675,16 @@ package final class AgentTabSession {
             {
                 noteMonitorObservationInputsChanged()
             }
+            if oldValue.claudeContextAutoWakeHold != oversight.claudeContextAutoWakeHold {
+                notifyBannerStateChanged()
+            }
         }
     }
 
     // Nonisolated deinit can cancel these Sendable handles without reading the
     // actor-bound observation state. Only oversight.didSet updates them.
-    @ObservationIgnored private var oversightSnoozeDeadlineTask: Task<Void, Never>?
-    @ObservationIgnored private var oversightPeriodicDeadlineTask: Task<Void, Never>?
+    private var oversightSnoozeDeadlineTask: Task<Void, Never>?
+    private var oversightPeriodicDeadlineTask: Task<Void, Never>?
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
         guard oversight.periodicIdleSince != nil,
@@ -701,9 +702,9 @@ package final class AgentTabSession {
         pendingAskUser != nil || pendingUserInputRequest != nil || pendingMCPElicitationRequest != nil
     }
 
-    @ObservationIgnored package var applyEditsApprovalSubscriptionID: UUID?
-    @ObservationIgnored package var applyEditsApprovalSubscriptionTask: Task<Void, Never>?
-    @ObservationIgnored package var worktreeMergeReviewWait: AgentWorktreeMergeReviewWait?
+    package var applyEditsApprovalSubscriptionID: UUID?
+    package var applyEditsApprovalSubscriptionTask: Task<Void, Never>?
+    package var worktreeMergeReviewWait: AgentWorktreeMergeReviewWait?
 
     /// External MCP control attachment. Its presence and effective task label determine whether this
     /// exact session may act as an oversight observer.
@@ -719,7 +720,7 @@ package final class AgentTabSession {
         }
     }
 
-    @ObservationIgnored package var mcpStateObservationCancellable: AgentRuntimeSubscription?
+    package var mcpStateObservationCancellable: AgentRuntimeSubscription?
     package var mcpControlCleanupTask: Task<Void, Never>?
     package var mcpControlActivationGeneration: UInt64 = 0
     private var mcpControlPreparationHolds: [UUID: AgentSessionRestorationBindingToken] = [:]
@@ -1262,6 +1263,7 @@ package final class AgentTabSession {
                     vouchedContextWindow = nil
                 }
                 reconcileContextWindowForIdentity(self)
+                notifyBannerStateChanged()
             }
         }
     }
@@ -1280,6 +1282,7 @@ package final class AgentTabSession {
                     vouchedContextWindow = nil
                 }
                 reconcileContextWindowForIdentity(self)
+                notifyBannerStateChanged()
             }
         }
     }
@@ -1327,6 +1330,9 @@ package final class AgentTabSession {
         didSet {
             if providerSessionID != oldValue, selectedAgent == .claudeCode {
                 invalidateClaudeWakeUsage(includingWindow: true)
+            }
+            if (providerSessionID == nil) != (oldValue == nil) {
+                notifyBannerStateChanged()
             }
         }
     }
@@ -1778,7 +1784,10 @@ package final class AgentTabSession {
     package private(set) var pendingHandoffRevision: UInt64 = 0
     package var pendingHandoff: AgentPendingHandoffState = .init() {
         didSet {
-            if oldValue != pendingHandoff { pendingHandoffRevision &+= 1 }
+            if oldValue != pendingHandoff {
+                pendingHandoffRevision &+= 1
+                notifyBannerStateChanged()
+            }
             if oldValue.executionLocationFailure != pendingHandoff.executionLocationFailure
                 || oldValue.providerSwitchDelivery != pendingHandoff.providerSwitchDelivery
                 || oldValue.providerSwitchDispatch != pendingHandoff.providerSwitchDispatch
@@ -1804,6 +1813,9 @@ package final class AgentTabSession {
                 selfCompactVerifiedWakeRequestID = nil
             }
             noteMonitorObservationInputsChanged()
+            if oldValue != selfCompactState {
+                notifyBannerStateChanged()
+            }
         }
     }
 
@@ -1859,7 +1871,14 @@ package final class AgentTabSession {
         return true
     }
 
-    package var bindingRestoration = AgentTabSessionRestorationState()
+    package var bindingRestoration = AgentTabSessionRestorationState() {
+        didSet {
+            if oldValue != bindingRestoration {
+                notifyBannerStateChanged()
+            }
+        }
+    }
+
     package var activeAgentSessionID: UUID? {
         persistentSessionBindingIdentity?.sessionID
     }
@@ -2098,7 +2117,12 @@ package final class AgentTabSession {
     package var unboundConversationOrigin: LocalConversationOrigin?
 
     package var activeCreationSaveOwnerID: UUID? {
-        didSet { notifyStateChanged() }
+        didSet {
+            notifyStateChanged()
+            if activeCreationSaveOwnerID != oldValue {
+                notifyBannerStateChanged()
+            }
+        }
     }
 
     /// The fresh writer owns an unbound tab until the first acknowledged transcript.
