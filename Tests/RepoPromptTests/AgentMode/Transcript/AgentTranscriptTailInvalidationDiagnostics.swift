@@ -164,6 +164,131 @@
             XCTAssertTrue(recreated.hasChoice(for: control))
         }
 
+        func testTranscriptWidthTracksTheNativeScrollerAcrossResizes() {
+            let scroll = NSScrollView()
+            scroll.borderType = .noBorder
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = false
+            for style in [NSScroller.Style.legacy, .overlay] {
+                scroll.scrollerStyle = style
+                for width in [1000, 600, 1200] {
+                    let size = CGSize(width: width, height: 650)
+                    scroll.setFrameSize(size)
+                    scroll.tile()
+                    let limit = AgentModeChatDetailView.transcriptWidthLimit(for: size, style: style)
+                    XCTAssertEqual(min(limit, size.width), scroll.contentSize.width, accuracy: 0.5)
+                }
+            }
+        }
+
+        func testLoadingPaneDoesNotRenderTheIncomingTranscriptBeforeItsOwnScrollViewMounts() async throws {
+            try await verifyLoadingPane(history: [.user("Show the reply")])
+        }
+
+        func testLoadingPaneKeepsHistoryLazyWhenTheLastReplyIsLarge() async throws {
+            try await verifyLoadingPane(history: Array(Self.items(turns: 60).dropLast()))
+        }
+
+        func testReturningToLargeReplyKeepsNativeTailThroughCompletion() async throws {
+            let history = (0 ..< 299).map { index in
+                AgentChatItem(
+                    id: Self.id(index), timestamp: Date(timeIntervalSince1970: 1_800_000_000 + Double(index)),
+                    kind: index.isMultiple(of: 2) ? .user : .assistant, text: "Short row \(index)", sequenceIndex: index
+                )
+            }
+            try await verifyLoadingPane(history: history, finishLargeReply: true)
+        }
+
+        private func verifyLoadingPane(history: [AgentChatItem], finishLargeReply: Bool = false) async throws {
+            let row = AgentChatItem.assistant(
+                String(repeating: "A single streaming paragraph. ", count: finishLargeReply ? 12800 : 640) + "MOUNTMARK-\(history.count)",
+                sequenceIndex: history.count, isStreaming: true
+            )
+            let recorder = Recorder()
+            var widths: [CGFloat] = []
+            AgentTranscriptTailRenderProbe.sink = { event in
+                recorder.receive(event)
+                if case let .native(.ensureLayout, _, view) = event,
+                   recorder.natives[ObjectIdentifier(view)]?.rowID == row.id,
+                   let width = view.textContainer?.containerSize.width
+                {
+                    widths.append(width)
+                }
+            }
+            let fixture = try await makeFixture(
+                turns: history.count(where: { $0.kind == .user }), recorder: recorder, mount: .uncompressed, sourceItems: history + [row]
+            )
+            defer {
+                fixture.window.contentView = nil
+                fixture.window.close()
+            }
+
+            // Keep the destination and its binding fixed. Stage the two publications separately
+            // so the loading scroll view really exists when the reader supplies the first rows.
+            let ready = fixture.store.snapshot
+            var loading = ready
+            loading.presentationRevision = ready.presentationRevision - 1
+            loading.presentation = .init(tabID: fixture.tabID, revision: loading.presentationRevision, bindingsHydrated: false)
+            loading.isHydrated = false
+            loading.panePresentation = .restoring
+            fixture.store.update(loading)
+            fixture.window.contentView = fixture.host
+            await Self.runLoopTurn()
+            fixture.host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(fixture.host.layouts, 0)
+            XCTAssertNil(recorder.counts[row.id]?["make"])
+
+            fixture.store.update(ready)
+            try await wait(fixture, seconds: 5, gate: "new reader's native reply") {
+                recorder.attached(row.id, window: fixture.window).contains { view in
+                    view.enclosingScrollView != nil && view.string.contains("MOUNTMARK")
+                }
+            }
+            await Self.runLoopTurn()
+            fixture.host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(recorder.attached(row.id, window: fixture.window).count, 1)
+            XCTAssertEqual(recorder.counts[row.id]?["make"], 1)
+            XCTAssertEqual(recorder.counts[row.id]?["replacement"], 1)
+            // This long row requires scrolling. A provisional full-width layout before
+            // the scroller appears would measure the whole response a second time.
+            let native = try XCTUnwrap(recorder.attached(row.id, window: fixture.window).first)
+            let scroll = try XCTUnwrap(native.enclosingScrollView)
+            XCTAssertGreaterThan(native.bounds.height, scroll.contentSize.height)
+            XCTAssertFalse(widths.isEmpty)
+            XCTAssertLessThanOrEqual(recorder.bodies.count, 10)
+            XCTAssertLessThanOrEqual(recorder.measuredRowCount, 10)
+            for width in widths {
+                XCTAssertEqual(width, native.bounds.width, accuracy: 0.5, "Unexpected intermediate layout \(widths)")
+            }
+
+            guard finishLargeReply else { return }
+            // Every prefix row is a single line. Even allowing a viewport per row, the
+            // estimate must never extrapolate the final reply's height to the prefix.
+            let ceiling = native.bounds.height + CGFloat(history.count + 1) * scroll.contentSize.height
+            let document = try XCTUnwrap(scroll.documentView)
+            XCTAssertLessThan(document.bounds.height, ceiling)
+
+            let range = NSRange(location: native.string.utf16.count - 16, length: 6)
+            native.setSelectedRange(range)
+            var finished = row
+            finished.isStreaming = false
+            let vm = fixture.state.agentModeViewModel
+            let session = vm.session(for: fixture.tabID)
+            session.runState = .completed
+            publishSourceItem(finished, in: fixture)
+            fixture.store.update(revealSnapshot(from: ready, source: history + [finished]))
+            try await wait(fixture, seconds: 5, gate: "terminal reply still visible") {
+                guard let viewport = RevealViewport(scrollView: scroll, window: fixture.window) else { return false }
+                return vm.ui.runInteraction.snapshot.runState == .completed && viewport.bottomGap <= 31
+                    && !native.visibleRect.isEmpty && recorder.attached(row.id, window: fixture.window).contains { $0 === native }
+            }
+            XCTAssertEqual(native.selectedRange(), range)
+            XCTAssertTrue(native.string.contains("MOUNTMARK"))
+            XCTAssertLessThan(document.bounds.height, ceiling)
+            XCTAssertEqual(recorder.counts[row.id]?["make"], 1)
+            XCTAssertLessThanOrEqual(recorder.bodies.count, 10)
+        }
+
         func testRevealWorkDoesNotGrowWithHistory() async throws {
             let history = Self.items(turns: 60)
             let tail = Array(history.suffix(history.count / 10))
@@ -1156,6 +1281,9 @@
             session.hasLoadedPersistedState = true
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             session.markCurrentBindingHydrated()
+            // Every mount hosts the chat detail, either directly or inside the sidebar
+            // layout. The offscreen window bypasses the normal mode-change callback.
+            vm.isAgentModeActive = true
             session.isTranscriptWindowExpanded = mount != .restored
             var source = sourceItems ?? Self.items(turns: turns)
             if workload == .shortNarration {

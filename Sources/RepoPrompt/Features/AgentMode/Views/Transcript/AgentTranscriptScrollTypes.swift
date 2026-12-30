@@ -149,6 +149,7 @@ struct AgentTranscriptRestoreSignal: Equatable {
     let tabID: UUID?
     let bindingsHydrated: Bool
     let presentationRevision: Int
+    var largeReplyID: UUID?
 }
 
 struct AgentTranscriptScrollMetrics: Equatable {
