@@ -1807,14 +1807,14 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
             + claudeOptions(base: "claude-sonnet-5-5", efforts: [.low, .medium, .high])
             + claudeOptions(base: "claude-haiku-4-5", efforts: [.low, .medium, .high])
         let agy = agyOptions()
-        return AgentTaskRoutingCandidateBuilder { provider, _ in
+        return AgentTaskRoutingCandidateBuilder(modelOptions: { provider, _ in
             switch provider {
             case .codexExec: codex
             case .claudeCode: claude
             case .antigravity: agy
             default: []
             }
-        }
+        })
     }
 
     private var allThreeAvailability: AgentModelCatalog.AvailabilityContext {

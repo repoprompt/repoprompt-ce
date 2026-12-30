@@ -792,7 +792,7 @@ extension ACPIntegratedAgentModeRunner {
         }
         let coalescedEvents = AgentStreamEventCoalescer.batches(
             of: events,
-            merge: AgentStreamEventCoalescer.mergeNormalizedACPEvent
+            merge: { @Sendable previous, next in AgentStreamEventCoalescer.mergeNormalizedACPEvent(&previous, next) }
         )
         for await batch in coalescedEvents {
             for event in batch {

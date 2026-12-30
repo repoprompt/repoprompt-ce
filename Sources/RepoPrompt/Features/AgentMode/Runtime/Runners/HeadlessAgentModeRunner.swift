@@ -329,7 +329,7 @@ final class HeadlessAgentModeRunner {
 
             let coalescedResults = AgentStreamEventCoalescer.throwingBatches(
                 of: stream,
-                merge: AgentStreamEventCoalescer.mergeAIStreamResult
+                merge: { @Sendable previous, next in AgentStreamEventCoalescer.mergeAIStreamResult(&previous, next) }
             )
             streamLoop: for try await batch in coalescedResults {
                 for result in batch {
