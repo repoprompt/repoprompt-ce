@@ -36,8 +36,9 @@ package final class AgentSessionMessageDelivery {
             self.record = record
         }
 
-        package static func workspaceContextChangedMessage(providerDisplayName: String) -> String {
-            "\(providerDisplayName) did not send this message because the workspace context changed during startup."
+        /// Workspace, permission and handoff refusals share this path, so the text names no cause.
+        package static func unsentStartupMessage(providerDisplayName: String) -> String {
+            "\(providerDisplayName) did not send this message because startup ended before it could be sent."
         }
 
         package func armPreWriteDelivery(stopFence: AgentRunStartStopFence) {
@@ -88,7 +89,7 @@ package final class AgentSessionMessageDelivery {
             if shouldRecover {
                 recoverNotDispatched(
                     for: session,
-                    message: Self.workspaceContextChangedMessage(providerDisplayName: providerDisplayName),
+                    message: Self.unsentStartupMessage(providerDisplayName: providerDisplayName),
                     unwrittenRunID: unwrittenRunID
                 )
             } else {

@@ -2107,7 +2107,9 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         // empty Antigravity providerSessionID, preserves attachment files, and restores draft + attachments.
         // Case 2: User already typed a new draft before refusal -> preserves user's new draft and
         // posts an explicit notDispatched recovery diagnostic instead of silently dropping the turn.
-        for userTypedNewDraft in [false, true] {
+        // Case 3: The refusal lands after the provider message was built from the staged handoff ->
+        // recovers exactly like case 1, and the resend still carries that handoff.
+        for (userTypedNewDraft, refusesAfterMessageBuild) in [(false, false), (true, false), (false, true)] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPPreWriteRecovery-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -2128,6 +2130,9 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             let session = try harness.makeBoundSession(agent: .antigravity)
             let origin = try harness.startCommand(for: session)
             let scope = origin.writer.scope
+            harness.pendingHandoffSendOutcome = { session, sent in scope.handoff.recordSendOutcome(for: session, didSend: sent) }
+            session.pendingHandoff.payload = "fork handoff"
+            session.pendingHandoff.isStagedForSend = true
 
             let imageURL = directory.appendingPathComponent("screenshot.png")
             try Data([0x89, 0x50, 0x4E, 0x47]).write(to: imageURL)
@@ -2188,12 +2193,17 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             runner.testAtStartupBoundary = { boundary in
                 // Trigger resource invalidation AFTER bootstrap() installed a fresh providerSessionID,
                 // right before prompt dispatch.
-                if boundary == .routingReleased {
+                if boundary == .routingReleased, !refusesAfterMessageBuild {
                     if userTypedNewDraft {
                         session.draftText = "User already typing something new"
                     }
                     resourcesCurrent = false
                 }
+            }
+            var reachedProof = false
+            harness.beforeProviderInputProof = {
+                reachedProof = true
+                resourcesCurrent = false
             }
 
             let prepared = await runner.prepareRun(
@@ -2213,6 +2223,11 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             await session.agentTask?.value
 
             XCTAssertTrue(provider.promptedMessages.isEmpty, "userTypedNewDraft=\(userTypedNewDraft)")
+            XCTAssertEqual(reachedProof, refusesAfterMessageBuild)
+            XCTAssertEqual(
+                scope.handoff.prependPendingHandoffIfNeeded("resend", session: session), "fork handoff\n\nresend",
+                "The restored message must keep its unsent handoff (refusesAfterMessageBuild=\(refusesAfterMessageBuild))"
+            )
             XCTAssertNil(
                 session.providerSessionID,
                 "Empty fresh Antigravity session ID must be cleared on pre-write refusal (userTypedNewDraft=\(userTypedNewDraft))"
@@ -2238,12 +2253,101 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
                 XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
                 XCTAssertEqual(
                     rejectedNotice,
-                    AgentSessionMessageDelivery.Receipt.workspaceContextChangedMessage(
+                    AgentSessionMessageDelivery.Receipt.unsentStartupMessage(
                         providerDisplayName: AgentProviderKind.antigravity.displayName
                     )
                 )
             }
             await controller.shutdown()
+        }
+    }
+
+    /// The provider answers `session/prompt` only when its turn ends. Local authorship and the
+    /// ordinary handoff must settle at the write, while provider-switch state keeps its own authority.
+    func testACPPromptWriteSettlesLocalInputAndHandoffWhileTheTurnIsStillOpen() async throws {
+        for (writes, isProviderSwitch) in [(true, false), (true, true), (false, false), (false, true)] {
+            let label = "writes=\(writes), isProviderSwitch=\(isProviderSwitch)"
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(
+                providerID: .antigravity, commandPath: script.path, environment: ["ACP_OVERLAP_FIRST_PROMPT": "hold"]
+            )
+            let request = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: directory.path,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil
+            )
+            let controller = try ACPAgentSessionController(
+                provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true
+            )
+            addTeardownBlock { await controller.shutdown() }
+            let harness = AgentSessionLinkRunnerHarness(
+                headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                workspacePath: directory.path
+            )
+            let session = try harness.makeBoundSession(agent: .antigravity)
+            let origin = try harness.startCommand(for: session)
+            let scope = origin.writer.scope
+            harness.pendingHandoffSendOutcome = { session, sent in scope.handoff.recordSendOutcome(for: session, didSend: sent) }
+            session.pendingHandoff.payload = "fork handoff"
+            session.pendingHandoff.isStagedForSend = true
+            if isProviderSwitch { session.pendingHandoff.providerSwitchDelivery = .sending }
+            let staged = session.pendingHandoff
+            let row = AgentChatItem.user("Local correction", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(row)
+            session.installLocalInputSeed(.init())
+            let candidate = try session.registerLocalComposerCandidate(
+                itemID: row.id, at: XCTUnwrap(session.items.firstIndex { $0.id == row.id })
+            )
+            var resourcesCurrent = true
+            var handoffAtProof: AgentPendingHandoffState?
+            harness.beforeProviderInputProof = {
+                handoffAtProof = session.pendingHandoff
+                resourcesCurrent = writes
+            }
+            let launch = try AgentProviderLaunchInput(
+                origin: origin, workspace: harness.workspace, bindings: [],
+                resourcesAreCurrent: { resourcesCurrent }, validateResources: { resourcesCurrent }
+            )
+            let runner = ACPIntegratedAgentModeRunner(
+                hooks: harness.hooks, terminalCommitBarrier: AgentRunTerminalCommitBarrier(), toolTrackingHooks: .noOp
+            )
+            let prepared = await runner.prepareRun(
+                tabID: session.tabID, session: session, origin: origin, providerLaunchInput: launch,
+                workspace: harness.workspace, initialUserMessage: row.text,
+                initialMessageForRun: "fork handoff\n\n" + row.text, attachments: [], runRequest: request,
+                makeLease: { harness.makeLease(runID: $0, tabID: session.tabID) },
+                localComposerCandidate: candidate, initialUserItemID: row.id
+            )
+            let resources = AgentRunProviderComposition(
+                headless: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                acp: { _, _ in provider }, controller: { _, _ in controller }
+            )
+            await resources.fulfill(prepared)
+            let task = try XCTUnwrap(session.agentTask, label)
+            if writes {
+                try await AsyncTestWait.waitUntil("held ACP prompt records its local input, \(label)", timeout: 15) {
+                    session.items.first { $0.id == row.id }?.userInputOrigin == .localComposer
+                }
+                XCTAssertEqual(session.runState, .running, "The provider has not answered the prompt, \(label)")
+                XCTAssertNil(session.lastTerminalCommitRevision, label)
+                XCTAssertEqual(provider.promptedMessages.count, 1, label)
+                XCTAssertEqual(session.localInputIndex.snapshot?.records.map(\.itemID), [row.id], label)
+                XCTAssertEqual(session.pendingHandoff, isProviderSwitch ? staged : .init(), label)
+                await harness.service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+            }
+            await task.value
+            XCTAssertEqual(handoffAtProof, staged, "A handoff is not sent before its write, \(label)")
+            XCTAssertEqual(session.runState, .cancelled, label)
+            if !writes {
+                XCTAssertTrue(provider.promptedMessages.isEmpty, label)
+                var retained = staged
+                if !isProviderSwitch { retained.isStagedForSend = false }
+                XCTAssertEqual(session.pendingHandoff, retained, label)
+            }
+            await controller.shutdown()
+            session.saveDebounceTask?.cancel()
         }
     }
 }

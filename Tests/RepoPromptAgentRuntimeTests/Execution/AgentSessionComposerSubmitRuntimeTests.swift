@@ -979,7 +979,7 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         XCTAssertTrue(recorder.hasTransferredPreWriteDelivery)
         XCTAssertNil(recorder.takePreWriteDelivery())
 
-        let refusal = AgentSessionMessageDelivery.Receipt.workspaceContextChangedMessage(
+        let refusal = AgentSessionMessageDelivery.Receipt.unsentStartupMessage(
             providerDisplayName: "Antigravity"
         )
         XCTAssertTrue(delivery.recoverNotDispatched(for: session, message: refusal, unwrittenRunID: runID))

@@ -70,14 +70,20 @@ extension ACPIntegratedAgentModeRunner {
         }
         let agentMessage = carry.exactNote
             ? AgentMessage(systemPrompt: "", userMessage: carry.text, resumeSessionID: session.providerSessionID)
-            : hooks.providerInput.buildHeadlessAgentMessage(
-                session,
-                carry.text,
-                runID,
-                attachments
-            )
-        if !carry.exactNote {
-            hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
+            : hooks.providerInput.buildHeadlessAgentMessage(session, carry.text, runID, attachments)
+        // Keep ordinary handoff staged until write is known; pre-write exits keep it for retry.
+        let handoff = carry.exactNote ? nil : ACPPendingHandoffSettlement { [weak session, hooks, payload = session.pendingHandoff.payload] sent in
+            guard let session, session.pendingHandoff.payload == payload else { return }
+            hooks.providerInput.recordPendingHandoffSendOutcome(session, sent)
+        }
+        defer {
+            if receipt.disposition(for: session) != .claimLost,
+               ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID) { handoff?.settle(sent: false) }
+        }
+        let confirmWritten: @MainActor @Sendable () -> Void = { [weak session] in
+            preWriteDelivery?.confirmWriteAttempted()
+            handoff?.settle(sent: true)
+            session?.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         }
         AgentSessionAttachmentRuntime.consumeUnlessQueued(attachments, session: session, reservationID: attachmentReservationID, startOutcome: startOutcome, hooks: hooks.attachments)
 
@@ -198,12 +204,12 @@ extension ACPIntegratedAgentModeRunner {
             } else {
                 []
             }
-            let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger, weak delivery = startOutcome?.acpInitialDelivery, preWriteDelivery] in
+            let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger, weak delivery = startOutcome?.acpInitialDelivery] in
                 // The transport calls this synchronously after writing the entire frame.
                 // Settle the receipt before a fast RPC error can finish the observation.
                 dispatchObservation?.confirmDispatch()
                 Task { @MainActor in
-                    preWriteDelivery?.confirmWriteAttempted()
+                    confirmWritten()
                     delivery?.finish()
                     guard let session, let activeLedger, session.acpSteeringAttemptLedger === activeLedger else { return }
                     activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
@@ -217,11 +223,11 @@ extension ACPIntegratedAgentModeRunner {
                     oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt,
                     maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge
                 )
-                preWriteDelivery?.confirmWriteAttempted()
+                confirmWritten()
             } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
                 // The successor's acceptance settles the written predecessor even without its own
                 // response. Publish its captured wake placement through the same acceptance seam.
-                preWriteDelivery?.confirmWriteAttempted()
+                confirmWritten()
                 acknowledge?()
                 log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
             } catch {
@@ -232,7 +238,7 @@ extension ACPIntegratedAgentModeRunner {
                     dispatchObservation?.confirmNotAttempted()
                     recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
                 } else {
-                    preWriteDelivery?.confirmWriteAttempted()
+                    confirmWritten()
                     dispatchObservation?.finish()
                     await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
                 }
@@ -987,5 +993,21 @@ extension ACPIntegratedAgentModeRunner {
                 }
             }
         ))
+    }
+}
+
+/// One-shot settlement for one prompt's ordinary handoff.
+@MainActor
+private final class ACPPendingHandoffSettlement {
+    private var record: ((Bool) -> Void)?
+
+    init(record: @escaping (Bool) -> Void) {
+        self.record = record
+    }
+
+    func settle(sent: Bool) {
+        let settle = record
+        record = nil
+        settle?(sent)
     }
 }
