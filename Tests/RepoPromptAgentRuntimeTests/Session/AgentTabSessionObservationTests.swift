@@ -1,12 +1,54 @@
 import Foundation
-import Observation
-import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
 @MainActor
 final class AgentTabSessionObservationTests: XCTestCase {
+    func testClaudeRecoveryTracksConversationChangesWithAnExistingHold() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        session.providerSessionID = "first"
+        session.oversight.claudeContextAutoWakeHold = ClaudeContextAutoWakeHold(
+            provider: .claudeCode,
+            failure: ClaudeTurnSizeFailure(kind: .inputContextRejected, source: .apiError, conversationID: "first"),
+            conversationID: "first"
+        )
+        var visible: [Bool] = []
+        let observation = session.observeBannerStateChanges { visible.append(session.activeClaudeContextAutoWakeHold != nil) }
+        defer { observation.cancel() }
+        session.providerSessionID = "second"
+        session.providerSessionID = "third"
+        session.providerSessionID = "first"
+        XCTAssertEqual(visible, [false, true])
+    }
+
+    func testSwitchInputsObserveNonemptyDraftEditsOnlyWhileSubscribed() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        session.composerState.draftText = "first"
+        var edits: [String] = []
+        var banners = 0
+        let observation = session.observeProviderSwitchInputs { edits.append(session.composerState.draftText) }
+        let recovery = session.observeBannerStateChanges { banners += 1 }
+        defer { recovery.cancel() }
+        session.composerState.draftText = "second"
+        observation.cancel()
+        session.composerState.draftText = "third"
+        XCTAssertEqual(edits, ["second"])
+        XCTAssertEqual(banners, 0)
+    }
+
+    func testSwitchInputsTrackEffortChangesWithoutDuplicateEvents() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        var emissions = 0
+        let observation = session.observeProviderSwitchInputs { emissions += 1 }
+        defer { observation.cancel() }
+        session.selectedReasoningEffortRaw = "high"
+        session.selectedReasoningEffortRaw = "high"
+        session.selectedClaudeEffortRaw = "low"
+        XCTAssertEqual(emissions, 2)
+    }
+
     func testCombinedObserverReceivesEachChangeOnceAndReadsSettledState() {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         var prompts: [String?] = []
@@ -84,7 +126,7 @@ final class AgentTabSessionObservationTests: XCTestCase {
         XCTAssertEqual(observations, [[item.id]])
     }
 
-    func testRebindingInvalidatesRecoveredAttachmentReadersAndPreservesTabFile() {
+    func testRebindingNotifiesRecoveredAttachmentStateChangeAndPreservesTabFile() {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let workspaceID = UUID()
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: workspaceID))
@@ -94,22 +136,43 @@ final class AgentTabSessionObservationTests: XCTestCase {
         session.pendingFileAttachments = [recovered, tab]
         session.pendingTaggedFileAttachments = [tag]
         session.composerState.recoveredQueue = [.init(text: "", attachments: [recovered], tags: [tag], workflow: nil)]
-        let files = OSAllocatedUnfairLock(initialState: 0)
-        let tags = OSAllocatedUnfairLock(initialState: 0)
-        withObservationTracking {
-            _ = session.pendingFileAttachments
-        } onChange: {
-            files.withLock { $0 += 1 }
-        }
-        withObservationTracking {
-            _ = session.pendingTaggedFileAttachments
-        } onChange: {
-            tags.withLock { $0 += 1 }
+        var stateChanges = 0
+        var bannerChanges = 0
+        let stateToken = session.observeStateChanges { stateChanges += 1 }
+        let bannerToken = session.observeBannerStateChanges { bannerChanges += 1 }
+        defer {
+            stateToken.cancel()
+            bannerToken.cancel()
         }
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: workspaceID))
         XCTAssertEqual(session.pendingFileAttachments, [tab])
         XCTAssertTrue(session.pendingTaggedFileAttachments.isEmpty)
-        XCTAssertEqual(files.withLock { $0 }, 1)
-        XCTAssertEqual(tags.withLock { $0 }, 1)
+        XCTAssertGreaterThanOrEqual(stateChanges, 1)
+        XCTAssertGreaterThanOrEqual(bannerChanges, 1)
+    }
+
+    func testBannerObserverFiresOnBannerTransitionsAndIgnoresHotStreamMutations() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        var bannerChanges = 0
+        let token = session.observeBannerStateChanges { bannerChanges += 1 }
+        defer { token.cancel() }
+
+        // Hot streaming/transcript/draft mutations must never notify banner observers.
+        session.draftText = "typing"
+        session.pendingAssistantDelta += "token"
+        session.appendItem(.assistant("streamed", sequenceIndex: 0))
+        XCTAssertEqual(bannerChanges, 0)
+
+        // Banner-relevant transitions notify cleanly.
+        session.pendingHandoff.awaitsLocalClaudeOverflowInput = true
+        XCTAssertEqual(bannerChanges, 1)
+        session.runState = .running
+        XCTAssertEqual(bannerChanges, 2)
+        session.runState = .completed
+        XCTAssertEqual(bannerChanges, 3)
+        session.providerSessionID = "claude-conv-1"
+        XCTAssertEqual(bannerChanges, 4)
+        session.providerSessionID = "claude-conv-2"
+        XCTAssertEqual(bannerChanges, 4, "Non-nil -> non-nil session ID update does not alter banner presence")
     }
 }

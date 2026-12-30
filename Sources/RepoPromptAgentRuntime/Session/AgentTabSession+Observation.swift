@@ -10,6 +10,7 @@ package extension AgentTabSession {
         static let items = Self(rawValue: 1 << 2)
         static let mcp = Self(rawValue: 1 << 3)
         static let attention = Self(rawValue: 1 << 4)
+        static let banner = Self(rawValue: 1 << 5)
 
         /// Readiness includes silent working-list replacements as well as runtime blockers.
         static let readiness: Self = [.monitor, .items]
@@ -35,6 +36,10 @@ package extension AgentTabSession {
 
     func notifyStateChanged() {
         sessionChanges.send(.presentation)
+    }
+
+    func notifyBannerStateChanged() {
+        sessionChanges.send(.banner)
     }
 
     func emitMonitorObservationSignal() {
@@ -79,6 +84,22 @@ package extension AgentTabSession {
 
     func observeStateChanges(_ handler: @escaping SessionAction) -> AgentRuntimeSubscription {
         observe(.presentation, handler)
+    }
+
+    func observeBannerStateChanges(_ handler: @escaping SessionAction) -> AgentRuntimeSubscription {
+        observe(.banner, handler)
+    }
+
+    /// Only an open preview needs to notice individual source revisions.
+    func observeProviderSwitchInputs(_ handler: @escaping SessionAction) -> AgentRuntimeSubscription {
+        let changes = switchInputChanges ?? AgentRuntimeEventBroadcaster<Void>()
+        switchInputChanges = changes
+        let inputs = changes.observe { _ in handler() }
+        let status = observe([.readiness, .presentation, .banner], handler)
+        return AgentRuntimeSubscription { [changes] in
+            withExtendedLifetime(changes) { inputs.cancel() }
+            status.cancel()
+        }
     }
 
     func observeMonitorReadinessChanges(

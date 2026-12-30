@@ -249,6 +249,9 @@ extension AgentModeViewModel {
         syncSidebarUIState()
         syncTranscriptUIState()
         syncRunInteractionUIState()
+        if let active = (tabID ?? currentTabID).flatMap({ sessions[$0] }) {
+            syncSessionBannersUIState(for: active)
+        }
     }
 
     func syncActiveUIState(tabID: UUID? = nil, invalidation: ActiveUIInvalidation) {

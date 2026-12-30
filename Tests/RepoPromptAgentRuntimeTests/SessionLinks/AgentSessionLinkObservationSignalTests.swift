@@ -1,6 +1,4 @@
 import Foundation
-import Observation
-import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -194,51 +192,35 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         XCTAssertEqual(count(), 5, "An unchanged restoration proof must not publish another wake")
     }
 
-    func testObservableSessionIsolatesDraftKeystrokesAndTracksAttachmentAndRunStateChanges() {
+    func testSessionBroadcasterIsolatesDraftKeystrokesAndTracksAttachmentAndRunStateChanges() {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
-        let draftInvalidations = OSAllocatedUnfairLock(initialState: 0)
-        withObservationTracking {
-            _ = session.draftText
-            _ = session.draftMutationGeneration
-        } onChange: {
-            draftInvalidations.withLock { $0 += 1 }
-        }
-
-        let runStateInvalidations = OSAllocatedUnfairLock(initialState: 0)
-        withObservationTracking {
-            _ = session.runState
-        } onChange: {
-            runStateInvalidations.withLock { $0 += 1 }
-        }
 
         var stateChanges = 0
+        var bannerChanges = 0
         let stateSub = session.observeStateChanges { stateChanges += 1 }
-        defer { stateSub.cancel() }
+        let bannerSub = session.observeBannerStateChanges { bannerChanges += 1 }
+        defer {
+            stateSub.cancel()
+            bannerSub.cancel()
+        }
 
-        // Draft keystrokes must emit neither Observation invalidations nor session state broadcasts.
+        // Draft keystrokes must emit neither state broadcasts nor banner notifications.
         session.draftText = "typing a prompt"
-        XCTAssertEqual(draftInvalidations.withLock { $0 }, 0)
-        XCTAssertEqual(runStateInvalidations.withLock { $0 }, 0)
         XCTAssertEqual(stateChanges, 0)
+        XCTAssertEqual(bannerChanges, 0)
 
         // Lifecycle-only monitor signal must not emit presentation state changes.
         session.emitMonitorObservationSignal()
         XCTAssertEqual(stateChanges, 0)
 
-        // Attachment notice updates trigger tracked attachment observation + state broadcasts.
-        let attachmentInvalidations = OSAllocatedUnfairLock(initialState: 0)
-        withObservationTracking {
-            _ = session.attachmentNotice
-        } onChange: {
-            attachmentInvalidations.withLock { $0 += 1 }
-        }
+        // Attachment notice updates emit presentation state broadcasts.
         session.attachmentNotice = (UUID(), "Attachment too large")
-        XCTAssertEqual(attachmentInvalidations.withLock { $0 }, 1)
         XCTAssertEqual(stateChanges, 1)
+        XCTAssertEqual(bannerChanges, 0)
 
         session.runState = .running
-        XCTAssertEqual(runStateInvalidations.withLock { $0 }, 1)
         XCTAssertEqual(stateChanges, 2)
+        XCTAssertEqual(bannerChanges, 1)
 
         // Initial readiness emission must notify only the newly added subscriber.
         var existingCount = 0

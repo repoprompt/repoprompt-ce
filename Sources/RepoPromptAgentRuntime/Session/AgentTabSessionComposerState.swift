@@ -125,7 +125,6 @@ package extension AgentTabSession {
     /// Transient import failures belong to the draft's binding, including when its tab is offscreen.
     var attachmentNotice: (id: UUID, message: String)? {
         get {
-            trackAttachmentStateAccess()
             guard let notice = composerState.attachmentNotice, notice.generation == bindingTransitionGeneration else { return nil }
             return (notice.id, notice.message)
         }
@@ -137,10 +136,7 @@ package extension AgentTabSession {
 
     /// Pending image attachments for the next user turn.
     var pendingFileAttachments: [AgentFileAttachment] {
-        get {
-            trackAttachmentStateAccess()
-            return composerState.pendingFileAttachments
-        }
+        get { composerState.pendingFileAttachments }
         set {
             composerState.pendingFileAttachments = newValue
             notifyAttachmentStateChanged()
@@ -149,10 +145,7 @@ package extension AgentTabSession {
 
     /// Pending tagged-file attachments for the next user turn.
     var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] {
-        get {
-            trackAttachmentStateAccess()
-            return composerState.pendingTaggedFileAttachments
-        }
+        get { composerState.pendingTaggedFileAttachments }
         set {
             composerState.pendingTaggedFileAttachments = newValue
             notifyAttachmentStateChanged()
