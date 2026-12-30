@@ -258,7 +258,12 @@ extension AgentSessionComposerSubmitRuntime {
         claim.cancellation.admitProducer()
         command.writer.scope.retainMessageEffect(for: session) { [self, host] in
             defer { claim.cancellation.releaseProducer() }
-            defer { session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained) }
+            var runnerOwnsComposerOrigin = false
+            defer {
+                if !runnerOwnsComposerOrigin {
+                    session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
+                }
+            }
             defer { finished?() }
             guard command.isCurrent, !claim.cancellation.isWithdrawn, stop.permitsStart(of: session) else {
                 receipt.settle(.notDispatched(cancelled))
@@ -272,9 +277,10 @@ extension AgentSessionComposerSubmitRuntime {
                 receipt.settle(.notDispatched(cancelled))
                 return
             }
-            _ = await launchCanonicalTurn(
+            let launch = await launchCanonicalTurn(
                 turn, host: host, stop: AgentRunStartStopFence(session: session), fallback: nil, receipt: receipt
             )
+            runnerOwnsComposerOrigin = launch.runnerOwnsComposerOrigin
         }
     }
 
@@ -285,6 +291,8 @@ extension AgentSessionComposerSubmitRuntime {
         var options = turn.options
         options.stopFence = stop
         let startup = AgentRunStartOutcomeRecorder()
+        receipt.armPreWriteDelivery(stopFence: stop)
+        startup.preWriteDelivery = receipt
         if turn.providerSwitchPreparation?.agent == .antigravity, let links = host.scope.linkExecution {
             startup.recoverUnwrittenProviderSwitch = { dispatchID in
                 await links.providerSwitchRecoverUnwrittenDispatch(
@@ -326,14 +334,19 @@ extension AgentSessionComposerSubmitRuntime {
         case nil:
             switch startup.outcome {
             case .accepted:
-                // ACP startup has taken the input. The late byte check may still prove no write.
-                if !recoversUnwrittenProviderSwitch { receipt.settle(.accepted) }
+                // Async runners (ACP, Claude) keep the receipt unsettled until the physical
+                // provider-write boundary so pre-write startup refusals can roll back or report.
+                if !recoversUnwrittenProviderSwitch, !startup.hasTransferredPreWriteDelivery {
+                    receipt.settle(.accepted)
+                }
             case let .startFailed(message):
                 receipt.settle(.notDispatched(message ?? "The provider could not start this message."))
             }
         }
-        // Stamping provenance here would change the exact row that an unwritten handover can still restore.
-        return (outcome, outcome == nil && recoversUnwrittenProviderSwitch && startup.outcome.didStart)
+        // Stamping provenance here would change the exact row that an unwritten handover or
+        // pre-write startup refusal can still restore.
+        let runnerOwnsPreWriteRecovery = recoversUnwrittenProviderSwitch || startup.hasTransferredPreWriteDelivery
+        return (outcome, outcome == nil && runnerOwnsPreWriteRecovery && startup.outcome.didStart)
     }
 
     #if DEBUG

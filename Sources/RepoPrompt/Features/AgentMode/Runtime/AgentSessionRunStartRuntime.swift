@@ -53,9 +53,8 @@ final class AgentSessionRunStartRuntime {
     ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
         var candidateTransferred = false
         defer {
-            // Run preparation has no rollback for ordinary non-Codex rows. An explicit retained
-            // startup refusal closes here; a launched runner owns acceptance/terminal settlement.
-            if !candidateTransferred {
+            // Direct canonical delivery must classify a rejection before stamping the row.
+            if !candidateTransferred, startOutcome?.submitterOwnsPreWriteDelivery != true {
                 session.settleLocalComposerOrigin(directStartOptions.localComposerCandidate, disposition: .retained)
             }
         }

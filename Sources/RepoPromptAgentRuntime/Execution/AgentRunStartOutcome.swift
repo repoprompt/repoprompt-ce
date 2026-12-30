@@ -335,6 +335,27 @@ package final class AgentRunStartOutcomeRecorder {
         didSet { hasRecordedOutcome = true }
     }
 
+    /// Transfers an unsettled `AgentSessionMessageDelivery.Receipt` into an async runner until
+    /// the runner crosses its physical provider-write boundary.
+    package var preWriteDelivery: AgentSessionMessageDelivery.Receipt?
+    package private(set) var transferredPreWriteDelivery: AgentSessionMessageDelivery.Receipt?
+    /// Before the physical runner takes this receipt the canonical submitter
+    /// still owns rollback. Stamping the row here would invalidate that proof.
+    package var submitterOwnsPreWriteDelivery: Bool {
+        preWriteDelivery != nil
+    }
+
+    package var hasTransferredPreWriteDelivery: Bool {
+        transferredPreWriteDelivery != nil
+    }
+
+    package func takePreWriteDelivery() -> AgentSessionMessageDelivery.Receipt? {
+        guard let delivery = preWriteDelivery else { return nil }
+        preWriteDelivery = nil
+        transferredPreWriteDelivery = delivery
+        return delivery
+    }
+
     package var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
     package var recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)?
 

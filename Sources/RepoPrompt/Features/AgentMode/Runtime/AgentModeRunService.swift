@@ -282,7 +282,7 @@ final class AgentModeRunService {
         }
         var candidateTransferred = false
         defer {
-            if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim {
+            if !candidateTransferred, startOutcome?.submitterOwnsPreWriteDelivery != true, origin.writer.session === session, origin.writer.ownsPersistentClaim {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
             }
         }

@@ -28,13 +28,14 @@ extension ACPIntegratedAgentModeRunner {
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         localComposerCandidate: UUID? = nil
     ) async -> TransientOperationResult {
+        let preWriteDelivery = startOutcome?.transferredPreWriteDelivery
         // Canonical resource IO precedes decoration/proof. The original writer, controller,
         // and attempt are checked again after the await; no resource await follows proof.
         guard await admitStartupTask(
             .providerInputPreparing, session: session, runID: runID, runAttemptID: runAttemptID,
             controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput,
             attachmentReservationID: attachmentReservationID, retainsController: retainsControllerOnRefusal,
-            dedicatedNoteID: dedicatedNoteID
+            dedicatedNoteID: dedicatedNoteID, preWriteDelivery: preWriteDelivery
         ) else { return .superseded }
         let antigravityPermissionAtDispatch: AgentProviderRuntimePermissionBinding? = runRequest.agentKind == .antigravity
             && runRequest.sessionModeID != nil ? antigravityPermission(session.permissionProfile) : nil
@@ -69,14 +70,22 @@ extension ACPIntegratedAgentModeRunner {
         }
         let agentMessage = carry.exactNote
             ? AgentMessage(systemPrompt: "", userMessage: carry.text, resumeSessionID: session.providerSessionID)
-            : hooks.providerInput.buildHeadlessAgentMessage(
-                session,
-                carry.text,
-                runID,
-                attachments
-            )
-        if !carry.exactNote {
-            hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
+            : hooks.providerInput.buildHeadlessAgentMessage(session, carry.text, runID, attachments)
+        // Keep ordinary handoff staged until write is known; pre-write exits keep it for retry.
+        let handoff = carry.exactNote ? nil : ACPPendingHandoffSettlement { [weak self, weak session, revision = session.pendingHandoffRevision] sent in
+            guard let self, let session, session.pendingHandoffRevision == revision,
+                  receipt.disposition(for: session) != .claimLost,
+                  ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID)
+            else { return }
+            hooks.providerInput.recordPendingHandoffSendOutcome(session, sent)
+        }
+        defer { handoff?.settle(sent: false) }
+        let confirmWritten: @MainActor @Sendable () -> Void = { [weak self, weak session] in
+            preWriteDelivery?.confirmWriteAttempted()
+            handoff?.settle(sent: true)
+            guard let self, let session, receipt.disposition(for: session) != .claimLost,
+                  ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID) else { return }
+            session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         }
         AgentSessionAttachmentRuntime.consumeUnlessQueued(attachments, session: session, reservationID: attachmentReservationID, startOutcome: startOutcome, hooks: hooks.attachments)
 
@@ -202,6 +211,7 @@ extension ACPIntegratedAgentModeRunner {
                 // Settle the receipt before a fast RPC error can finish the observation.
                 dispatchObservation?.confirmDispatch()
                 Task { @MainActor in
+                    confirmWritten()
                     delivery?.finish()
                     guard let session, let activeLedger, session.acpSteeringAttemptLedger === activeLedger else { return }
                     activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
@@ -215,9 +225,11 @@ extension ACPIntegratedAgentModeRunner {
                     oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt,
                     maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge
                 )
+                confirmWritten()
             } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
                 // The successor's acceptance settles the written predecessor even without its own
                 // response. Publish its captured wake placement through the same acceptance seam.
+                confirmWritten()
                 acknowledge?()
                 log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
             } catch {
@@ -228,6 +240,7 @@ extension ACPIntegratedAgentModeRunner {
                     dispatchObservation?.confirmNotAttempted()
                     recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
                 } else {
+                    confirmWritten()
                     dispatchObservation?.finish()
                     await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
                 }
@@ -243,16 +256,10 @@ extension ACPIntegratedAgentModeRunner {
         } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
             // An empty session loaded on retry would omit Antigravity's inline first-turn instructions.
             // Clear only the identity installed by this exact fresh attempt, before saving ready.
-            if let freshSessionID, session.providerSessionID == freshSessionID,
-               session.selectedAgent == .antigravity, session.acpController === controller,
-               isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
-               receipt.disposition(for: session) == .current
-            {
-                session.providerSessionID = nil
-                session.providerCleanupHandle = nil
-                session.isDirty = true
-                hooks.persistence.scheduleSave(session)
-                hooks.bindingObservation.updateBindings(session)
+            if session.selectedAgent == .antigravity {
+                clearUnwrittenFreshSessionIdentity(
+                    freshSessionID, session: session, runID: runID, runAttemptID: runAttemptID, controller: controller, receipt: receipt
+                )
             }
             if carriesSwitchHandover {
                 let recover = startOutcome?.recoverUnwrittenProviderSwitch
@@ -849,13 +856,14 @@ extension ACPIntegratedAgentModeRunner {
         lease: MCPBootstrapLease,
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         providerLaunchInput: AgentProviderLaunchInput?,
-        attachmentReservationID: UUID?
+        attachmentReservationID: UUID?,
+        preWriteDelivery: AgentSessionMessageDelivery.Receipt? = nil
     ) async {
         let outcome = await lease.acquireFailureOutcome
         guard await admitStartupTask(
             .acquireFailureOutcome, session: session, runID: runID, runAttemptID: runAttemptID,
             controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
-            retainsController: false
+            retainsController: false, preWriteDelivery: preWriteDelivery
         ), let ownership = session.activeRunOwnership,
         ownership.attemptID == runAttemptID else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
@@ -875,35 +883,48 @@ extension ACPIntegratedAgentModeRunner {
         )
     }
 
+    func clearUnwrittenFreshSessionIdentity(
+        _ freshSessionID: String?, session: AgentTabSession, runID: UUID, runAttemptID: UUID,
+        controller: ACPAgentSessionController, receipt: AgentSessionRuntimeStore.WriterReceipt
+    ) {
+        guard let freshSessionID, session.providerSessionID == freshSessionID, session.acpController === controller,
+              isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID), receipt.disposition(for: session) == .current
+        else { return }
+        session.providerSessionID = nil
+        session.providerCleanupHandle = nil
+        session.isDirty = true
+        hooks.persistence.scheduleSave(session)
+        hooks.bindingObservation.updateBindings(session)
+    }
+
     func settleTransientExecution(
-        _ classification: TransientExecutionClassification,
-        session: AgentTabSession,
-        runID: UUID,
-        runAttemptID: UUID,
-        controller: ACPAgentSessionController,
-        attachmentReservationID: UUID?
+        _ classification: TransientExecutionClassification, session: AgentTabSession, runID: UUID, runAttemptID: UUID,
+        controller: ACPAgentSessionController, attachmentReservationID: UUID?,
+        receipt: AgentSessionRuntimeStore.WriterReceipt, preWriteDelivery: AgentSessionMessageDelivery.Receipt? = nil,
+        agentKind: AgentProviderKind
     ) async {
         guard case let .terminal(outcome) = classification.report.result else { return }
         let terminalState: AgentSessionRunState = switch outcome.kind {
-        case .completed:
-            .completed
-        case .cancelled:
-            .cancelled
-        case .failed:
-            .failed
+        case .completed: .completed
+        case .cancelled: .cancelled
+        case .failed: .failed
         }
-        await finalize(
-            session: session,
-            runID: runID,
-            runAttemptID: runAttemptID,
-            controller: controller,
-            attachmentReservationID: attachmentReservationID,
-            terminalState: terminalState,
-            errorText: classification.errorText,
-            notifyTurnComplete: terminalState == .completed,
+        let shouldRecover = preWriteDelivery?.preparePreWriteRecovery(
+            for: session,
+            eligible: outcome.kind == .cancelled && classification.errorText == nil && receipt.disposition(for: session) == .current
+        ) == true
+        let revision = await finalize(
+            session: session, runID: runID, runAttemptID: runAttemptID, controller: controller,
+            attachmentReservationID: attachmentReservationID, terminalState: terminalState,
+            errorText: classification.errorText, notifyTurnComplete: terminalState == .completed,
             shouldShutdownController: terminalState != .completed && !classification.retainsController,
             retainsController: classification.retainsController,
-            attachmentDisposition: classification.attachmentDisposition
+            attachmentDisposition: shouldRecover ? .keepFiles : classification.attachmentDisposition
+        )
+        preWriteDelivery?.finishAfterFinalize(
+            for: session, shouldRecover: shouldRecover,
+            providerDisplayName: agentKind.displayName, unwrittenRunID: runID,
+            attemptID: runAttemptID, writer: receipt, revision: revision
         )
     }
 
@@ -919,14 +940,14 @@ extension ACPIntegratedAgentModeRunner {
         shouldShutdownController: Bool,
         retainsController: Bool = false,
         attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles
-    ) async {
+    ) async -> AgentRunTerminalCommitRevision? {
         let finalizeErrorDescription = errorText ?? "nil"
         log("finalize requested state=\(terminalState.rawValue) error=\(finalizeErrorDescription)", runID: runID)
         guard let ownership = session.activeRunOwnership,
               ownership.attemptID == runAttemptID
         else {
             log("finalize ignored; session no longer owns run", runID: runID)
-            return
+            return nil
         }
         // Drain already-enqueued MCP tool result callbacks while this attempt's tracker is still
         // current so retiring the tracker at terminal commit does not drop final tool results.
@@ -936,7 +957,7 @@ extension ACPIntegratedAgentModeRunner {
             await tracker.waitForPendingEventDeliveries()
             guard session.activeRunOwnership == ownership else {
                 log("finalize ignored after tracker drain; session no longer owns run", runID: runID)
-                return
+                return nil
             }
         }
         // Synchronously close the ACP steering attempt owner and settle unwritten same-attempt
@@ -944,7 +965,7 @@ extension ACPIntegratedAgentModeRunner {
         onACPSteeringTerminalCut?(session, ownership, controller, terminalState)
         let supportsSessionResume = terminalState == .completed && controller != nil
         let binding = hooks.bindTerminalSession(session)
-        await terminalCommitBarrier.commit(.init(
+        return await terminalCommitBarrier.commit(.init(
             binding: binding,
             ownership: ownership,
             expectedRunID: runID,
@@ -975,5 +996,21 @@ extension ACPIntegratedAgentModeRunner {
                 }
             }
         ))
+    }
+}
+
+/// One-shot settlement for one prompt's ordinary handoff.
+@MainActor
+private final class ACPPendingHandoffSettlement {
+    private var record: ((Bool) -> Void)?
+
+    init(record: @escaping (Bool) -> Void) {
+        self.record = record
+    }
+
+    func settle(sent: Bool) {
+        let settle = record
+        record = nil
+        settle?(sent)
     }
 }

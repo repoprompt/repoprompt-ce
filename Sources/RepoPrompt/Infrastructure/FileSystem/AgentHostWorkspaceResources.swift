@@ -209,9 +209,8 @@ struct AgentHostWorkspaceResources {
         do {
             return try await acquire(
                 workspaceID: original.document.workspaceID, rootIDs: rootIDs, authority: .canonical,
-                fileAccess: access, admits: {
-                    $0.document.fileURL == original.document.fileURL
-                        && $0.document.metadata.canonicalLoadableRepoPaths == paths
+                fileAccess: access, lineageScope: .workspacePlacement, admits: {
+                    $0.isInSameWorkspacePlacementLineage(as: original)
                 }
             )
         } catch {
@@ -228,7 +227,9 @@ struct AgentHostWorkspaceResources {
         rootIDs: [UUID],
         authority: SnapshotAuthority = .readOverlay
     ) async throws -> Lease {
-        try await acquire(workspaceID: identity.workspaceID, rootIDs: rootIDs, authority: authority) { snapshot in
+        try await acquire(
+            workspaceID: identity.workspaceID, rootIDs: rootIDs, authority: authority
+        ) { snapshot in
             snapshot.contexts.contains { $0.metadata.identity == identity && $0.health != .removed }
         }
     }
@@ -239,18 +240,20 @@ struct AgentHostWorkspaceResources {
         workspaceID: UUID,
         rootIDs: [UUID],
         authority: SnapshotAuthority = .canonical,
+        lineageScope: Lease.LineageScope = .workspace,
         matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
         admits: (DomainWorkspaceSnapshot) -> Bool
     ) async throws -> Lease {
         try await acquire(
             workspaceID: workspaceID, rootIDs: rootIDs, authority: authority,
-            fileAccess: .workspace, matchesSnapshot: matchesSnapshot, admits: admits
+            fileAccess: .workspace, lineageScope: lineageScope, matchesSnapshot: matchesSnapshot, admits: admits
         )
     }
 
     private func acquire(
         workspaceID: UUID, rootIDs: [UUID], authority: SnapshotAuthority,
         fileAccess: AgentWorkspaceFileAccess,
+        lineageScope: Lease.LineageScope = .workspace,
         matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
         admits: (DomainWorkspaceSnapshot) -> Bool
     ) async throws -> Lease {
@@ -281,7 +284,7 @@ struct AgentHostWorkspaceResources {
             try Task.checkCancellation()
             guard let after = await workspaceSnapshot(for: workspaceID, authority: authority),
                   after.health != .removed,
-                  after.isInSameExecutionLineage(as: snapshot), admits(after),
+                  lineageScope.matches(after, baseline: snapshot), admits(after),
                   matchesSnapshot?(snapshot, after) ?? true
             else { throw Failure.contextChanged }
             guard after.document.metadata.canonicalLoadableRepoPathSet == paths else { throw Failure.rootsChanged }
@@ -289,7 +292,7 @@ struct AgentHostWorkspaceResources {
             try Task.checkCancellation()
             return Lease(
                 resources: self, snapshot: after, snapshotAuthority: authority,
-                roots: requestedRoots, retention: retention, fileAccess: fileAccess
+                lineageScope: lineageScope, roots: requestedRoots, retention: retention, fileAccess: fileAccess
             )
         } catch {
             if let retention { await files.releaseRootRetention(retention) }
@@ -299,20 +302,40 @@ struct AgentHostWorkspaceResources {
 
     @MainActor
     final class Lease {
+        enum LineageScope: Equatable {
+            case workspace
+            case workspacePlacement
+            case context(UUID)
+
+            func matches(_ current: DomainWorkspaceSnapshot, baseline: DomainWorkspaceSnapshot) -> Bool {
+                switch self {
+                case .workspace:
+                    current.isInSameExecutionLineage(as: baseline)
+                case .workspacePlacement:
+                    current.isInSameWorkspacePlacementLineage(as: baseline)
+                case let .context(contextID):
+                    current.isInSameContextExecutionLineage(as: baseline, contextID: contextID)
+                }
+            }
+        }
+
         let resources: AgentHostWorkspaceResources
         let snapshot: DomainWorkspaceSnapshot
         let snapshotAuthority: SnapshotAuthority
+        let lineageScope: LineageScope
         let roots: [WorkspaceRootRef]
         let fileAccess: AgentWorkspaceFileAccess
         private let retention: WorkspaceFileContextStore.RootRetention?
         private let rootOwner: Lease?
         private(set) var isReleased = false
+        private var executionFence: DomainWorkspaceExecutionFence?
         private var isInvalidated = false
 
         fileprivate init(
             resources: AgentHostWorkspaceResources,
             snapshot: DomainWorkspaceSnapshot,
             snapshotAuthority: SnapshotAuthority,
+            lineageScope: LineageScope = .workspace,
             roots: [WorkspaceRootRef],
             retention: WorkspaceFileContextStore.RootRetention?,
             fileAccess: AgentWorkspaceFileAccess,
@@ -321,6 +344,7 @@ struct AgentHostWorkspaceResources {
             self.resources = resources
             self.snapshot = snapshot
             self.snapshotAuthority = snapshotAuthority
+            self.lineageScope = lineageScope
             self.roots = roots
             self.retention = retention
             self.fileAccess = fileAccess
@@ -331,6 +355,21 @@ struct AgentHostWorkspaceResources {
         /// document currency remains the domain authority's async check, never a local mirror.
         var rootsAreCurrent: Bool {
             !isReleased && (retention?.rootLifetimesAreCurrent ?? true) && (rootOwner?.rootsAreCurrent ?? true)
+        }
+
+        /// Startup leases alone carry a revocable canonical proof. It survives
+        /// unrelated edits and can be checked after provider proof without a hop.
+        var executionIsCurrent: Bool {
+            !isInvalidated && rootsAreCurrent && executionFence?.isCurrent != false
+        }
+
+        func captureExecutionFence(contextID: UUID?) async -> Bool {
+            guard snapshotAuthority == .canonical, executionFence == nil, executionIsCurrent,
+                  let fence = await resources.contexts?.executionFence(matching: snapshot, contextID: contextID),
+                  await retainedRootsAreCurrent(), executionFence == nil, fence.isCurrent, executionIsCurrent
+            else { return false }
+            executionFence = fence
+            return true
         }
 
         var projectPaths: [String] {
@@ -361,11 +400,22 @@ struct AgentHostWorkspaceResources {
         }
 
         func isCurrent(requiresExactSnapshot: Bool = false) async -> Bool {
+            await validateCurrent(lineageScope: lineageScope, requiresExactSnapshot: requiresExactSnapshot)
+        }
+
+        func isCurrent(forContext contextID: UUID, requiresExactSnapshot: Bool = false) async -> Bool {
+            await validateCurrent(lineageScope: .context(contextID), requiresExactSnapshot: requiresExactSnapshot)
+        }
+
+        private func validateCurrent(
+            lineageScope: LineageScope,
+            requiresExactSnapshot: Bool
+        ) async -> Bool {
             guard !isInvalidated, rootsAreCurrent,
                   let current = await resources.workspaceSnapshot(
                       for: snapshot.document.workspaceID, authority: snapshotAuthority
                   ),
-                  current.isInSameExecutionLineage(as: snapshot),
+                  lineageScope.matches(current, baseline: snapshot),
                   !requiresExactSnapshot || current == snapshot
             else {
                 isInvalidated = true
@@ -389,6 +439,7 @@ struct AgentHostWorkspaceResources {
         func capture(
             workspaceID: UUID,
             authority: SnapshotAuthority? = nil,
+            lineageScope: LineageScope = .workspace,
             matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
             admits: (DomainWorkspaceSnapshot) -> Bool
         ) async throws -> Lease {
@@ -404,7 +455,7 @@ struct AgentHostWorkspaceResources {
             else { throw Failure.rootsChanged }
             guard let after = await resources.workspaceSnapshot(for: workspaceID, authority: effectiveAuthority),
                   after.health != .removed,
-                  after.isInSameExecutionLineage(as: current), admits(after),
+                  lineageScope.matches(after, baseline: current), admits(after),
                   matchesSnapshot?(current, after) ?? true
             else { throw Failure.contextChanged }
             guard after.document.metadata.canonicalLoadableRepoPathSet == declaredPaths else {
@@ -414,7 +465,8 @@ struct AgentHostWorkspaceResources {
             guard rootsAreCurrent else { throw Failure.rootsChanged }
             return Lease(
                 resources: resources, snapshot: after, snapshotAuthority: effectiveAuthority,
-                roots: roots, retention: retention, fileAccess: fileAccess, rootOwner: rootOwner ?? self
+                lineageScope: lineageScope, roots: roots, retention: retention, fileAccess: fileAccess,
+                rootOwner: rootOwner ?? self
             )
         }
 
