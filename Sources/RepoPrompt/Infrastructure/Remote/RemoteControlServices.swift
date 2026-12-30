@@ -952,7 +952,7 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
                 supportsStartSelection: true,
                 supportsSessionConfiguration: true,
                 supportsAttachments: true,
-                supportsWorkspaceVoice: true
+                supportsWorkspaceVoice: true, supportsWorkspaceVoiceRecovery: true
             )
             return RemoteCatalogRecord(workflows: workflows, agents: agents, metadata: metadata)
         }
@@ -989,7 +989,7 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
             supportsStartSelection: true,
             supportsSessionConfiguration: true,
             supportsAttachments: true,
-            supportsWorkspaceVoice: true
+            supportsWorkspaceVoice: true, supportsWorkspaceVoiceRecovery: true
         )
         return RemoteCatalogRecord(workflows: workflows, agents: agents, metadata: metadata)
     }
