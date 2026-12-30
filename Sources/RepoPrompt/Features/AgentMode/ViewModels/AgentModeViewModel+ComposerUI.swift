@@ -220,14 +220,17 @@ extension AgentModeViewModel {
 
     func syncUsagePillIfChanged(for tabID: UUID? = nil) {
         let targetTabID = tabID ?? currentTabID
-        guard targetTabID == currentTabID,
-              usagePillInput(
-                  for: currentTabID.flatMap { sessions[$0] },
-                  currentTabID: currentTabID,
-                  isCurrentSubject: true
-              ) != ui.statusPills.snapshot.usagePill
-        else { return }
-        ui.statusPills.update(makeStatusPillsSnapshot())
+        guard targetTabID == currentTabID else { return }
+        var snapshot = ui.statusPills.snapshot
+        // The composer can switch before the rest of the pills rebind. During
+        // that gap neither the old nor the incoming account belongs on this row.
+        let input = snapshot.currentTabID == targetTabID
+            ? usagePillInput(for: targetTabID.flatMap { sessions[$0] }, currentTabID: targetTabID)
+            : nil
+        guard input != snapshot.usagePill else { return }
+        // Session-link projections must not query worktrees or rebuild unrelated pills.
+        snapshot.usagePill = input
+        ui.statusPills.update(snapshot)
     }
 
     func syncAllActiveUIState(tabID: UUID? = nil) {

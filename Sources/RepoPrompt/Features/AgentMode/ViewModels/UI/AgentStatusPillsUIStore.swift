@@ -23,9 +23,16 @@ struct AgentModelRouterPillProps: Equatable {
     let isAvailable: Bool
     let isRouting: Bool
     let disabledReason: String?
-    /// Usage balancing is independent of Jev; the router pill surfaces it as a badge.
     let routedModelDisplayName: String?
     var usageBalancing = false
+}
+
+struct AgentUsageBalancingPillProps: Equatable {
+    var isOn = false
+    var strategyTitle = ""
+    var movedModelDisplayName: String?
+    var lastReasonSummary: String?
+    var poolStatusSummary: String?
 }
 
 struct AgentAutoEffortPillProps: Equatable {
@@ -75,7 +82,7 @@ struct AgentUsagePillInput: Equatable {
               let target = ProviderQuotaSettingsTarget(agent: selectedAgent)
         else { return nil }
         let group: AntigravityUsageGroup? = target == .antigravity
-            ? AntigravityUsageGroup(modelRaw: selectedModelRaw)
+            ? AntigravityModelSpecifier(raw: selectedModelRaw).quotaGroup.flatMap(AntigravityUsageGroup.init(rawValue:))
             : nil
         return Self(target: target, antigravityGroup: group)
     }
@@ -126,6 +133,7 @@ struct AgentStatusPillsSnapshot: Equatable {
     var codexWindow: AgentCodexWindowProps?
     var keepAlive: AgentKeepAlivePillProps?
     var reprompt = AgentRepromptPillProps()
+    var usageBalancing = AgentUsageBalancingPillProps()
     var usagePill: AgentUsagePillInput?
 
     static let empty = AgentStatusPillsSnapshot(

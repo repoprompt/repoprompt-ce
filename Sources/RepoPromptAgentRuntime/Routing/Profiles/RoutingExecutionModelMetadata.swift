@@ -62,6 +62,9 @@ package struct RoutingExecutionEffort: Equatable {
 package struct RoutingExecutionModelMetadata: Equatable {
     package let provider: AgentProviderKind
     package let baseModelRaw: String
+    /// Exact advertised target raw value when `baseModelRaw` is a logical family base
+    /// (for example Antigravity `gemini-4-neon` backed by advertised `gemini-4-neon-high`).
+    package let baseTargetModelRaw: String?
     package let displayName: String
     package let isProviderDefault: Bool
     package let catalogOrder: Int
@@ -72,6 +75,7 @@ package struct RoutingExecutionModelMetadata: Equatable {
     package init(
         provider: AgentProviderKind,
         baseModelRaw: String,
+        baseTargetModelRaw: String? = nil,
         displayName: String,
         isProviderDefault: Bool,
         catalogOrder: Int,
@@ -81,6 +85,7 @@ package struct RoutingExecutionModelMetadata: Equatable {
     ) {
         self.provider = provider
         self.baseModelRaw = baseModelRaw
+        self.baseTargetModelRaw = baseTargetModelRaw
         self.displayName = displayName
         self.isProviderDefault = isProviderDefault
         self.catalogOrder = catalogOrder
@@ -90,6 +95,6 @@ package struct RoutingExecutionModelMetadata: Equatable {
     }
 
     package var baseTarget: AgentRoutingExecutableTarget {
-        .init(agentRaw: provider.rawValue, modelRaw: baseModelRaw, reasoningEffortRaw: nil, modelParameters: [])
+        .init(agentRaw: provider.rawValue, modelRaw: baseTargetModelRaw ?? baseModelRaw, reasoningEffortRaw: nil, modelParameters: [])
     }
 }

@@ -100,6 +100,96 @@ package enum BundledRoutingProfiles {
           "rubric": "Fable is Anthropic's most capable premium tier. Choose it for the hardest, highest-risk, or longest-horizon work where its extra capability justifies premium price.",
           "aliases": [],
           "matchers": []
+        },
+        {
+          "providerID": "antigravity",
+          "id": "gemini-4-carbon",
+          "utilityTier": "antigravity-carbon",
+          "summary": "Google Antigravity frontier Gemini reasoning family.",
+          "rubric": "Gemini Carbon is Antigravity's frontier Gemini tier for the hardest, highest-risk, or longest-horizon work.",
+          "aliases": [
+            "gemini-carbon"
+          ],
+          "matchers": [
+            {
+              "kind": "versionedPrefix",
+              "prefix": "gemini-4-carbon-"
+            }
+          ]
+        },
+        {
+          "providerID": "antigravity",
+          "id": "gemini-4-neon",
+          "utilityTier": "antigravity-neon",
+          "summary": "Google Antigravity flagship Gemini reasoning family for complex coding and agentic work.",
+          "rubric": "Gemini Neon is Antigravity's flagship Gemini tier for substantive coding, debugging, review, and agentic work.",
+          "aliases": [
+            "gemini-neon"
+          ],
+          "matchers": [
+            {
+              "kind": "versionedPrefix",
+              "prefix": "gemini-4-neon-"
+            }
+          ]
+        },
+        {
+          "providerID": "antigravity",
+          "id": "gemini-helium",
+          "utilityTier": "antigravity-helium",
+          "summary": "Google Antigravity fast, high-efficiency balanced Gemini family for focused execution.",
+          "rubric": "Gemini Helium is a fast balanced tier for clearly bounded, routine coding and parallel subagent execution.",
+          "aliases": [],
+          "matchers": [
+            {
+              "kind": "versionedPrefix",
+              "prefix": "gemini-helium-"
+            }
+          ]
+        },
+        {
+          "providerID": "antigravity",
+          "id": "gemini-4-hydrogen",
+          "utilityTier": "antigravity-hydrogen",
+          "summary": "Google Antigravity lightweight Gemini family for quick lookups and exploration.",
+          "rubric": "Gemini Hydrogen is a light tier meant for fast lookups and simple bounded tasks.",
+          "aliases": [
+            "gemini-hydrogen"
+          ],
+          "matchers": [
+            {
+              "kind": "versionedPrefix",
+              "prefix": "gemini-4-hydrogen-"
+            }
+          ]
+        },
+        {
+          "providerID": "antigravity",
+          "id": "claude-opus",
+          "utilityTier": "antigravity-claude-opus",
+          "summary": "Anthropic Claude Opus hosted on Google Antigravity's third-party quota pool.",
+          "rubric": "Claude Opus on Antigravity is a flagship model for complex coding and agentic work billed against Antigravity's third-party quota.",
+          "aliases": [],
+          "matchers": [
+            {
+              "kind": "versionedPrefix",
+              "prefix": "claude-opus-"
+            }
+          ]
+        },
+        {
+          "providerID": "antigravity",
+          "id": "claude-sonnet",
+          "utilityTier": "antigravity-claude-sonnet",
+          "summary": "Anthropic Claude Sonnet hosted on Google Antigravity's third-party quota pool.",
+          "rubric": "Claude Sonnet on Antigravity is a balanced tier for bounded routine work billed against Antigravity's third-party quota.",
+          "aliases": [],
+          "matchers": [
+            {
+              "kind": "versionedPrefix",
+              "prefix": "claude-sonnet-"
+            }
+          ]
         }
       ],
       "models": [

@@ -30,6 +30,7 @@ extension AgentModeViewModel {
             codexWindow: current && selectedAgent == .codexExec ? session.flatMap { AgentCodexWindowProps($0) } : nil,
             keepAlive: keepAlivePillProps(session: session, endpoint: monitor.endpoint),
             reprompt: current ? repromptPillProps() : .init(unavailableReason: "Open this session in its workspace to configure reprompt."),
+            usageBalancing: usageBalancingPillProps(tabID: currentTabID),
             usagePill: usagePillInput(for: session, currentTabID: currentTabID, isCurrentSubject: current)
         )
     }

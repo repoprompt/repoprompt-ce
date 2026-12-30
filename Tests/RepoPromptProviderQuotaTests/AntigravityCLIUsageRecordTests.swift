@@ -53,7 +53,7 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
         XCTAssertEqual(snapshot.coverage, .reportedBucketsOnly)
         XCTAssertEqual(snapshot.source, .providerRead(.antigravity))
         XCTAssertNil(snapshot.accountKey.opaqueAccountID)
-        XCTAssertEqual(snapshot.buckets.map(\.scope), [.unattributed, .unattributed, .unattributed])
+        XCTAssertEqual(snapshot.buckets.map(\.scope), [.quotaGroup("gemini"), .quotaGroup("3p"), .quotaGroup("gemini-argon-wtu")])
         let gemini = try XCTUnwrap(snapshot.buckets.first)
         let fiveHours = try XCTUnwrap(gemini.window(role: "gemini-5h"))
         let weekly = try XCTUnwrap(gemini.window(role: "gemini-weekly"))
@@ -105,17 +105,6 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
     }
 
     func testUsageGroupMappingMatchesSnapshotBucketsAndPreservesBalanceSafety() throws {
-        XCTAssertEqual(AntigravityUsageGroup(modelRaw: "gemini-4-neon-high"), .gemini)
-        XCTAssertEqual(AntigravityUsageGroup(modelRaw: "  GEMINI-PRO-ORCHESTRATOR "), .gemini)
-        XCTAssertEqual(AntigravityUsageGroup(modelRaw: "claude-opus-5-5-high"), .thirdParty)
-        XCTAssertEqual(AntigravityUsageGroup(modelRaw: "gpt-oss-120b"), .thirdParty)
-        XCTAssertNil(AntigravityUsageGroup(modelRaw: "gemini-4-argon-high"), "Argon stays neutral")
-        XCTAssertNil(AntigravityUsageGroup(modelRaw: "gemini-argon-wtu"))
-        XCTAssertNil(AntigravityUsageGroup(modelRaw: ""))
-        XCTAssertNil(AntigravityUsageGroup(modelRaw: "   "))
-        XCTAssertNil(AntigravityUsageGroup(modelRaw: "default"))
-        XCTAssertNil(AntigravityUsageGroup(modelRaw: "unknown-model"))
-
         let data = payload("""
         {"buckets":[
             {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.824},
@@ -129,10 +118,12 @@ final class AntigravityCLIUsageRecordTests: XCTestCase {
             AntigravityUsageGroup.gemini.bucketID,
             AntigravityUsageGroup.thirdParty.bucketID
         ])
-        XCTAssertEqual(snapshot.buckets.map(\.scope), [.unattributed, .unattributed])
+        XCTAssertEqual(snapshot.buckets.map(\.scope), [.quotaGroup("gemini"), .quotaGroup("3p")])
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(snapshot, now: now, quotaGroup: "gemini").known)
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(snapshot, now: now, quotaGroup: "3p").known)
         XCTAssertFalse(
             ProviderUsageBalancePolicy.reading(snapshot, now: now).known,
-            "Unattributed Antigravity CLI readings must stay invisible to usage-balancing policy"
+            "A group reading must not be treated as account-wide quota"
         )
     }
 }

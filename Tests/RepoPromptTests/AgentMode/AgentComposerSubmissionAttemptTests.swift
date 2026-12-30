@@ -368,6 +368,29 @@ extension AgentComposerSubmissionAttemptTests {
         )
     }
 
+    func testAntigravityUsagePillUsesOnlyUnambiguousNativeGroups() {
+        func projectedGroup(_ raw: String) -> AntigravityUsageGroup? {
+            AgentUsagePillInput.resolve(
+                hasLoadedSession: true,
+                hasAvailableAgentProviders: true,
+                isGlobalModelRouterControllingFreshTask: false,
+                selectedAgent: .antigravity,
+                isSelectedAgentAvailable: true,
+                selectedModelRaw: raw
+            )?.antigravityGroup
+        }
+        XCTAssertEqual(projectedGroup("gemini-4-neon-high"), .gemini)
+        XCTAssertEqual(projectedGroup("  GEMINI-PRO-ORCHESTRATOR "), .gemini)
+        XCTAssertEqual(projectedGroup("claude-opus-5-5-high"), .thirdParty)
+        XCTAssertEqual(projectedGroup("gpt-oss-120b"), .thirdParty)
+        XCTAssertNil(projectedGroup("gemini-4-argon-high"), "Argon stays neutral")
+        XCTAssertNil(projectedGroup("gemini-argon-wtu"))
+        XCTAssertNil(projectedGroup(""))
+        XCTAssertNil(projectedGroup("   "))
+        XCTAssertNil(projectedGroup("default"))
+        XCTAssertNil(projectedGroup("unknown-model"))
+    }
+
     func testUsagePillRequiresLoadedSessionAvailableProviderAndSelectedModel() {
         XCTAssertNil(AgentStatusPillsSnapshot.empty.usagePill, "Empty snapshot must not default to a provider pill")
         XCTAssertNil(AgentUsagePillInput.resolve(
@@ -483,6 +506,8 @@ extension AgentComposerSubmissionAttemptTests {
             )
 
             session.hasLoadedPersistedState = true
+            vm.syncComposerUIState()
+            XCTAssertNotNil(vm.ui.statusPills.snapshot.usagePill)
             vm.activeSessionLoadInProgressTabID = tabID
             XCTAssertNil(
                 vm.ui.statusPills.snapshot.usagePill,
@@ -495,7 +520,38 @@ extension AgentComposerSubmissionAttemptTests {
                 AgentUsagePillInput(target: .claude, antigravityGroup: nil),
                 "Published status pills must restore the usage pill once tab loading finishes"
             )
+
+            let nextTabID = UUID()
+            vm.syncUsagePillIfChanged(for: nextTabID)
+            XCTAssertNotNil(vm.ui.statusPills.snapshot.usagePill, "Background changes do not hide the current reading")
+            vm.test_setCurrentTabIDOverride(nextTabID)
+            vm.activeSessionLoadInProgressTabID = nextTabID
+            vm.syncComposerUIState(tabID: nextTabID)
+            XCTAssertEqual(vm.ui.statusPills.snapshot.currentTabID, tabID)
+            XCTAssertNil(vm.ui.statusPills.snapshot.usagePill, "Do not retain the old quota while the next tab loads")
+            vm.test_setCurrentTabIDOverride(tabID)
+            vm.activeSessionLoadInProgressTabID = nil
+            XCTAssertNotNil(vm.ui.statusPills.snapshot.usagePill, "Returning before the rebind restores the original reading")
         }
+    }
+
+    func testCommandCenterDraftRouterNeedsAReadyDestinationAndNoAttachments() async throws {
+        let backend = ComposerRoutingBackend(outcome: .selectLast, id: .jev, displayName: "Jev")
+        let (vm, store) = try await makeRoutingViewModel(backend: backend)
+        var draft = AgentComposerDraftState()
+        func routed(destination: Bool) -> Bool {
+            AgentComposerProjection.props(
+                vm: vm, subject: .draft(draft.id), draft: draft, hasWorkspaceDestination: destination
+            ).isGlobalModelRouterControllingFreshTask
+        }
+        store.setModelRouterEnabled(true)
+        XCTAssertFalse(routed(destination: false))
+        XCTAssertTrue(routed(destination: true))
+        draft.attachments = [.init(source: .localFile(path: "/tmp/draft.txt"), title: "draft.txt", fileName: "draft.txt")]
+        XCTAssertFalse(routed(destination: true))
+        draft.attachments = []
+        store.setModelRouterEnabled(false)
+        XCTAssertFalse(routed(destination: true))
     }
 
     func testUsagePillPublishesUpdatesAcrossModelDiscoveryBindingsAndRouterAttachments() async throws {
@@ -535,7 +591,10 @@ extension AgentComposerSubmissionAttemptTests {
             AgentUsagePillInput(target: .antigravity, antigravityGroup: .thirdParty)
         )
 
-        // 2b. Direct overseer model projection (publishSessionLinkModelConfiguration) also updates published group.
+        // Direct overseer model projection updates just the group on the existing snapshot.
+        #if DEBUG
+            let builds = vm.test_statusPillsSnapshotBuildCount
+        #endif
         session.selectedModelRaw = "gemini-4-neon-high"
         vm.publishSessionLinkModelConfiguration(
             session,
@@ -564,6 +623,12 @@ extension AgentComposerSubmissionAttemptTests {
             vm.ui.statusPills.snapshot.usagePill,
             AgentUsagePillInput(target: .antigravity, antigravityGroup: .thirdParty)
         )
+
+        #if DEBUG
+            XCTAssertEqual(vm.test_statusPillsSnapshotBuildCount, builds)
+            vm.refreshAvailableAgents()
+            XCTAssertEqual(vm.test_statusPillsSnapshotBuildCount, builds + 1)
+        #endif
 
         // 3. Adding and removing attachments while Model Router is on toggles pill visibility on published state.
         session.selectedAgent = .claudeCode
@@ -3977,6 +4042,7 @@ private extension AgentModeViewModel {
             activeRunID: activeSession?.runID,
             monitor: currentMonitorPillProps(),
             reprompt: repromptPillProps(),
+            usageBalancing: usageBalancingPillProps(tabID: currentTabID),
             usagePill: usagePillInput(for: activeSession, currentTabID: currentTabID, isCurrentSubject: true)
         )
     }

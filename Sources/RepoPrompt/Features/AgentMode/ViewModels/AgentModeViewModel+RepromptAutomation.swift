@@ -128,6 +128,7 @@ extension AgentModeViewModel {
         )
         guard runtime.isBackendReady(backendID),
               configuration.revision == speculation.routerConfiguration.revision,
+              configuration.usageBalancing == speculation.routerConfiguration.usageBalancing,
               backendID == speculation.routerConfiguration.selectedBackendID,
               liveMetadata == speculation.metadata,
               agentModelRoleDefaultReferences() == speculation.roleDefaults,

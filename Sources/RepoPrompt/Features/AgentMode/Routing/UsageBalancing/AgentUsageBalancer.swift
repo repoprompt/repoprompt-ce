@@ -1,4 +1,7 @@
 import Foundation
+import Observation
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptProviderQuota
 
 /// Three local policies; no Jev score, plan-size declaration, or task/token-cost inference.
@@ -26,9 +29,9 @@ enum AgentUsageBalancingPreset: String, CaseIterable, Identifiable {
 
     var explanation: String {
         switch self {
-        case .nearLimits: "Keep the starting model unless its plan is at least 90% used."
-        case .evenPace: "Shift work toward the plan with more unused weekly allowance relative to time until it resets."
-        case .expiringQuota: "Use spare weekly allowance that resets within a day; otherwise balance the weekly pace."
+        case .nearLimits: "Keep the starting model unless its quota pool is at least 90% used or exhausted."
+        case .evenPace: "Balance across Codex, Claude, and Antigravity using both 5-hour pressure and weekly spare pace."
+        case .expiringQuota: "Drain spare weekly allowance resetting within 48 hours first; otherwise balance evenly across pools."
         }
     }
 
@@ -47,50 +50,115 @@ enum AgentUsageBalancingPreset: String, CaseIterable, Identifiable {
 struct AgentUsageBalancingConfiguration: Equatable {
     var enabled = false
     var preset: AgentUsageBalancingPreset = .evenPace
-    /// When one plan's usage is critical, route only to that provider instead of mixing with Model Router.
+    /// When enabled alongside Model Router, narrow providers before Model Router chooses
+    /// whenever one quota pool is critical or clearly dominant.
     var overrideRouter = false
+    var revision: UInt64 = 0
 
     var overridesRouter: Bool {
         enabled && overrideRouter
     }
 }
 
+/// Human-readable summary of the latest balancing outcome for tooltips and Settings diagnostics.
+struct UsageBalancingDecisionSummary: Equatable {
+    let moved: Bool
+    let fromProviderRaw: String
+    let fromModelRaw: String
+    let toProviderRaw: String
+    let toModelRaw: String
+    let reason: String
+    let decidedAt: Date
+}
+
 /// Thin app adapter: maps routing candidates onto the provider-neutral `ProviderUsageBalancer`.
 @MainActor
+@Observable
 final class AgentUsageBalancer {
     struct Decision {
         let candidate: AgentTaskRoutingCandidateBuilder.Candidate
         let reason: String?
     }
 
-    private let core = ProviderUsageBalancer()
-    private(set) var revision: UInt64 = 0
+    static let diagnosticPools: [(label: String, provider: AgentProviderKind, quotaPoolID: String, quotaGroup: String?)] = [
+        ("Codex", .codexExec, AgentProviderKind.codexExec.rawValue, nil),
+        ("Claude", .claudeCode, AgentProviderKind.claudeCode.rawValue, nil),
+        ("Antigravity (Gemini)", .antigravity, "antigravity:gemini", "gemini"),
+        ("Antigravity (3rd-party)", .antigravity, "antigravity:3p", "3p")
+    ]
 
-    var onRoutingActivity: (() -> Void)?
+    @ObservationIgnored private let core = ProviderUsageBalancer()
+    private(set) var revision: UInt64 = 0
+    private(set) var lastDecision: UsageBalancingDecisionSummary?
+
+    @ObservationIgnored var onRoutingActivity: (() -> Void)?
 
     func update(_ snapshot: ProviderQuotaSnapshot?, provider: String) {
         if core.update(snapshot, provider: provider) { revision &+= 1 }
     }
 
     func clear() {
-        if core.clear() { revision &+= 1 }
+        if core.clear() {
+            revision &+= 1
+            lastDecision = nil
+        }
     }
 
-    /// Critical usage replaces mixed routing: only the dominant provider's usable candidates remain,
-    /// so Model Router chooses within it (or is skipped when one candidate remains).
+    func recordDecision(
+        from: AgentRoutingExecutableTarget,
+        to: AgentRoutingExecutableTarget,
+        reason: String?,
+        now: Date = Date()
+    ) {
+        let moved = from != to && reason != nil
+        lastDecision = UsageBalancingDecisionSummary(
+            moved: moved,
+            fromProviderRaw: from.agentRaw,
+            fromModelRaw: from.modelRaw,
+            toProviderRaw: to.agentRaw,
+            toModelRaw: to.modelRaw,
+            reason: reason ?? "kept_starting_choice",
+            decidedAt: now
+        )
+    }
+
+    /// Read-only live snapshot of every tracked quota pool for Settings UI and composer tooltips.
+    func poolDiagnostics(
+        strategy: ProviderUsageBalancePolicy.Strategy,
+        now: Date = Date()
+    ) -> [ProviderUsagePoolDiagnostic] {
+        core.poolDiagnostics(
+            pools: Self.diagnosticPools.map { ($0.provider.rawValue, $0.quotaPoolID, $0.quotaGroup) },
+            strategy: strategy,
+            now: now
+        )
+    }
+
+    /// Evaluates pool narrowing when quota pressure warrants excluding limited pools or
+    /// concentrating work onto a single dominant pool. Respects the active strategy:
+    /// - `.nearLimits` only excludes blocked/near-limit pools.
+    /// - `.evenPace` / `.expiringQuota` also allow single-pool dominance when `overridesRouter` is on.
     func routerOverride(
         candidates: [AgentTaskRoutingCandidateBuilder.Candidate],
         configuration: AgentTaskRouterConfiguration,
         scope: AgentTaskRoutingScope,
         now: Date = Date()
     ) -> (candidates: [AgentTaskRoutingCandidateBuilder.Candidate], reason: String)? {
-        guard configuration.usageBalancing.overridesRouter,
-              let forced = core.usageOverride(options: candidates.map(Self.option), now: now, onRoutingActivity: onRoutingActivity ?? {}) else { return nil }
+        let settings = configuration.usageBalancing
+        guard settings.overridesRouter else { return nil }
+        guard let forced = core.usageOverride(
+            options: candidates.map(Self.option),
+            strategy: settings.preset.strategy,
+            allowDominanceOverride: true,
+            now: now,
+            onRoutingActivity: onRoutingActivity ?? {}
+        ) else { return nil }
         let usable = forced.indices.map { candidates[$0] }
-        // Narrowing the provider must not lower the main session's tier: a single-provider list
-        // lets the router pick Haiku or Sonnet where mixed routing would choose Opus or Sol.
-        // With no strong/frontier model available, mixed routing stays in charge rather than downgrading.
-        let floored = scope == .primarySession ? usable.filter { Self.mainSessionPeerClasses.contains($0.usagePeerClass ?? "") } : usable
+        // Narrowing the pool must not lower the main session's tier: a narrowed list must
+        // keep strong/frontier models for primary sessions rather than downgrading to light/balanced.
+        let floored = scope == .primarySession
+            ? usable.filter { Self.mainSessionPeerClasses.contains($0.usagePeerClass ?? "") }
+            : usable
         return floored.isEmpty ? nil : (floored, Self.overrideReason(forced.reason))
     }
 
@@ -105,24 +173,50 @@ final class AgentUsageBalancer {
         now: Date = Date()
     ) -> Decision {
         let settings = configuration.usageBalancing
+        guard settings.enabled else { return Decision(candidate: selected, reason: nil) }
+        var effectiveCandidates = candidates
         if settings.overridesRouter,
-           let forced = core.usageOverride(options: candidates.map(Self.option), now: now, onRoutingActivity: onRoutingActivity ?? {})
+           let forced = core.usageOverride(
+               options: candidates.map(Self.option),
+               strategy: settings.preset.strategy,
+               allowDominanceOverride: true,
+               now: now,
+               onRoutingActivity: onRoutingActivity ?? {}
+           )
         {
             let usable = forced.indices.map { candidates[$0] }
-            if usable.contains(selected) { return Decision(candidate: selected, reason: nil) }
-            if let peer = usable.first(where: { $0.usagePeerClass == selected.usagePeerClass }) {
-                return Decision(candidate: peer, reason: Self.overrideReason(forced.reason))
+            let winningPools = Set(usable.map(\.quotaPoolID))
+            if winningPools.count == 1 {
+                if usable.contains(selected) { return Decision(candidate: selected, reason: nil) }
+                if let peer = usable.first(where: { $0.usagePeerClass == selected.usagePeerClass }) {
+                    return Decision(candidate: peer, reason: Self.overrideReason(forced.reason))
+                }
+            } else if !usable.isEmpty {
+                // 3+ pool limit exclusion retained multiple healthy pools: rank across them
+                // instead of early-returning or picking static catalog order.
+                effectiveCandidates = usable.contains(selected) ? usable : [selected] + usable
             }
         }
-        guard settings.enabled,
-              let index = core.preferredPeerIndex(
-                  selected: Self.option(selected),
-                  options: candidates.map(Self.option),
-                  strategy: settings.preset.strategy,
-                  now: now,
-                  onRoutingActivity: onRoutingActivity ?? {}
-              ) else { return Decision(candidate: selected, reason: nil) }
-        return Decision(candidate: candidates[index], reason: "usage_balance_\(settings.preset.rawValue)")
+        guard let index = core.preferredPeerIndex(
+            selected: Self.option(selected),
+            options: effectiveCandidates.map(Self.option),
+            strategy: settings.preset.strategy,
+            now: now,
+            onRoutingActivity: onRoutingActivity ?? {}
+        ) else { return Decision(candidate: selected, reason: nil) }
+        return Decision(candidate: effectiveCandidates[index], reason: "usage_balance_\(settings.preset.rawValue)")
+    }
+
+    static func humanReadableReason(_ reason: String) -> String {
+        switch reason {
+        case "usage_override_limit": "other quota pool near or at limit"
+        case "usage_override_expiring": "expiring weekly quota prioritized"
+        case "usage_override_lopsided": "much more spare weekly quota available"
+        case "usage_balance_nearLimits": "starting quota pool near or at limit"
+        case "usage_balance_evenPace": "better 5h/weekly quota headroom"
+        case "usage_balance_expiringQuota": "expiring weekly quota prioritized"
+        default: reason.replacingOccurrences(of: "_", with: " ")
+        }
     }
 
     private static func overrideReason(_ reason: ProviderUsageBalancePolicy.OverrideReason) -> String {
@@ -134,7 +228,9 @@ final class AgentUsageBalancer {
             provider: candidate.target.agentRaw,
             peerClass: candidate.usagePeerClass,
             modelAliases: candidate.usageModelAliases.union([candidate.target.modelRaw]),
-            isPaidFast: AgentTaskRoutingCandidateBuilder.isPaidFast(candidate.target)
+            isPaidFast: AgentTaskRoutingCandidateBuilder.isPaidFast(candidate.target),
+            quotaPoolID: candidate.quotaPoolID,
+            quotaGroup: candidate.quotaGroup
         )
     }
 }

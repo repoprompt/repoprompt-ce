@@ -87,7 +87,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
             if oldValue != activeSessionLoadInProgressTabID {
-                ui.statusPills.update(makeStatusPillsSnapshot())
+                syncUsagePillIfChanged()
             }
         }
     }
@@ -390,7 +390,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
                     reason: "selected_model_changed"
                 )
             }
-            syncComposerUIState()
+            syncComposerUIState(syncUsagePillIfChanged: false)
             ui.statusPills.update(makeStatusPillsSnapshot())
             syncRuntimeMetricsUIState()
             syncRunInteractionUIState()
@@ -402,7 +402,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
             guard selectedReasoningEffortRaw != oldValue, !isRestoringState else { return }
             events.sendStateChange()
             defer {
-                syncComposerUIState()
+                syncComposerUIState(syncUsagePillIfChanged: false)
                 ui.statusPills.update(makeStatusPillsSnapshot())
                 syncRunInteractionUIState()
             }
