@@ -10,6 +10,27 @@ import SwiftUI
 import XCTest
 
 final class AgentTranscriptActivationRepaintRemountPolicyTests: XCTestCase {
+    func testFinishingSameMeasuredReplyDoesNotDiscardItsScrollView() {
+        let tabID = UUID()
+        let replyID = UUID()
+        let old = AgentTranscriptRestoreSignal(tabID: tabID, bindingsHydrated: true, presentationRevision: 4, largeReplyID: replyID)
+        let measured = AgentTranscriptScrollMetrics(contentHeight: 72000, viewportHeight: 712)
+        func remount(_ id: UUID?, metrics: AgentTranscriptScrollMetrics) -> AgentTranscriptRehydrateRetryKey? {
+            AgentTranscriptActivationRepaintRemountPolicy.remountKey(
+                oldSignal: old,
+                newSignal: .init(tabID: tabID, bindingsHydrated: true, presentationRevision: 5, largeReplyID: id),
+                currentTabID: tabID,
+                rehydratePhase: .awaitingLayout(tabID: tabID, presentationRevision: 5, target: .liveBottom),
+                lastRemountKey: nil, remountCount: 1, layoutPassToken: 7, metrics: metrics
+            )
+        }
+
+        XCTAssertNil(remount(replyID, metrics: measured))
+        XCTAssertNotNil(remount(UUID(), metrics: measured))
+        XCTAssertNotNil(remount(nil, metrics: measured))
+        XCTAssertNotNil(remount(replyID, metrics: .init()))
+    }
+
     func testEnteredHydratedLiveBottomActivationProducesRemountKey() {
         let tabID = UUID()
         let key = AgentTranscriptActivationRepaintRemountPolicy.remountKey(

@@ -914,7 +914,8 @@ extension AgentModeChatDetailView {
         .init(
             tabID: transcriptPresentation.tabID,
             bindingsHydrated: transcriptPresentation.bindingsHydrated,
-            presentationRevision: transcriptPresentation.revision
+            presentationRevision: transcriptPresentation.revision,
+            largeReplyID: transcriptSnapshot.renderEntries?.largeUnsplitReplyID
         )
     }
 

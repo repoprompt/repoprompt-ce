@@ -82,7 +82,9 @@ enum AgentTranscriptActivationRepaintRemountPolicy {
         rehydratePhase: AgentTranscriptRehydrateRestorePhase,
         lastRemountKey: AgentTranscriptRehydrateRetryKey?,
         remountCount: Int,
-        layoutPassToken: UInt64
+        layoutPassToken: UInt64,
+        isStreaming: Bool = false,
+        metrics: AgentTranscriptScrollMetrics = .init()
     ) -> AgentTranscriptRehydrateRetryKey? {
         guard let currentTabID,
               newSignal.tabID == currentTabID,
@@ -96,6 +98,14 @@ enum AgentTranscriptActivationRepaintRemountPolicy {
         }
 
         let enteredTab = oldSignal.tabID != newSignal.tabID
+        if !enteredTab, oldSignal.bindingsHydrated {
+            // A long reply can finish before the bottom reveal settles. A second
+            // scroll mount would discard the measured row and its native selection.
+            let preservesMeasuredReply = oldSignal.largeReplyID != nil
+                && oldSignal.largeReplyID == newSignal.largeReplyID
+                && metrics.viewportHeight > 0 && metrics.contentHeight > metrics.viewportHeight
+            if isStreaming || preservesMeasuredReply { return nil }
+        }
         let becameHydrated = oldSignal.tabID == newSignal.tabID
             && !oldSignal.bindingsHydrated
             && newSignal.bindingsHydrated
