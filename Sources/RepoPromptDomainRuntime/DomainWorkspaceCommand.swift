@@ -99,6 +99,8 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable {
     package let operationID: UUID
     package let expectedCatalogRevision: UInt64?
     package let expectedWorkspaceRevision: UInt64?
+    /// Binds a tool-only save to the original working receipt, even across suspension.
+    package let expectedAgentToolOperationID: UUID?
     package let expectedContextRevision: UInt64?
     package let conflictRecoveryPolicy: DomainWorkspaceConflictRecoveryPolicy?
     package let origin: DomainCommandOrigin
@@ -108,6 +110,7 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable {
         operationID: UUID,
         expectedCatalogRevision: UInt64? = nil,
         expectedWorkspaceRevision: UInt64? = nil,
+        expectedAgentToolOperationID: UUID? = nil,
         expectedContextRevision: UInt64? = nil,
         conflictRecoveryPolicy: DomainWorkspaceConflictRecoveryPolicy? = nil,
         origin: DomainCommandOrigin,
@@ -116,6 +119,7 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable {
         self.operationID = operationID
         self.expectedCatalogRevision = expectedCatalogRevision
         self.expectedWorkspaceRevision = expectedWorkspaceRevision
+        self.expectedAgentToolOperationID = expectedAgentToolOperationID
         self.expectedContextRevision = expectedContextRevision
         self.conflictRecoveryPolicy = conflictRecoveryPolicy
         self.origin = origin
@@ -130,6 +134,9 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable {
             expectedContextRevision.map(String.init) ?? "nil",
             origin.fingerprintComponent
         ]
+        if let expectedAgentToolOperationID {
+            components.append("agent-tool-operation:\(expectedAgentToolOperationID.uuidString)")
+        }
         if let conflictRecoveryPolicy {
             components.append("conflict-recovery:\(conflictRecoveryPolicy.rawValue)")
         }

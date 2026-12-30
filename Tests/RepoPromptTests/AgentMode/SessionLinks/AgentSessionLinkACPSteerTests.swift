@@ -1390,15 +1390,19 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
     func testACPDiscoveryCannotStageHandoffAfterControllerTeardown() async throws {
         let fixture = try await makeFixture()
-        let entered = AgentSessionLinkStopSignal<Void>()
+        let entered = expectation(description: "ACP steering reached skill discovery")
+        let steeringDiscovery = BoxedTaskLocal(false)
         let release = AgentSessionLinkStopSignal<Void>()
         let catalog = fixture.viewModel.test_providerSwitchSkillCatalog
         catalog.markDirty()
         catalog.test_beforePublish = {
-            entered.finish(())
+            // The fixture also starts a catalog refresh. Hold both publications so
+            // startup cannot clear the dirty flag, but only the flush can trigger teardown.
+            if steeringDiscovery.get() { entered.fulfill() }
             await release.value()
         }
-        defer { release.finish(())
+        defer {
+            release.finish(())
             catalog.test_beforePublish = nil
         }
         fixture.session.pendingHandoff = .init(payload: "<forked_session>Retained ACP continuity</forked_session>", createdAt: Date())
@@ -1407,10 +1411,12 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )]
         fixture.session.pendingNonCodexUserInputTokenQueue = [11]
         let service = fixture.viewModel.test_initializeRunService()
-        let accepted = await service.submitQueuedACPSteeringIfSupported(session: fixture.session)
+        let accepted = await steeringDiscovery.withValue(true) {
+            await service.submitQueuedACPSteeringIfSupported(session: fixture.session)
+        }
         XCTAssertTrue(accepted)
         let flush = try XCTUnwrap(fixture.session.acpSteeringFlushTask)
-        await entered.value()
+        await fulfillment(of: [entered], timeout: 30)
         XCTAssertTrue(fixture.session.pendingACPSteeringInstructions.isEmpty)
         XCTAssertFalse(fixture.session.pendingHandoff.isStagedForSend)
         await fixture.session.teardownACPControllerIfPresent()

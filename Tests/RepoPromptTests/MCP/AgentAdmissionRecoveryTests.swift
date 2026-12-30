@@ -1106,6 +1106,145 @@ import XCTest
             XCTAssertEqual(after.document.contentDigest, update.resultingDigest)
         }
 
+        /// An agent host adds each file it reads to its tab selection as a working commit that no
+        /// window owns. A later top-level start must save that commit instead of refusing it.
+        func testAdmissionSavesWorkingStateWrittenOnlyByAgentTools() async throws {
+            let fixture = try await establishCleanActiveWorkspaceBaseline()
+            let workspaceID = fixture.workspaceA.id
+            try await commitAgentToolSelection(fixture, path: "/tmp/agent-read-1")
+            let written = try await commitAgentToolSelection(fixture, path: "/tmp/agent-read-2")
+            XCTAssertFalse(
+                fixture.manager.debugHasUnsavedWorkingPublication(workspaceID),
+                "The tool write is not this window's publication."
+            )
+
+            try await assertAdmissionPasses(fixture, workspaceID: workspaceID)
+
+            try await assertAgentToolRevisionSaved(fixture, written: written, path: "/tmp/agent-read-2")
+        }
+
+        func testAgentToolAdmissionRefreshesAfterAnotherWindowWinsTheSave() async throws {
+            let fixture = try await establishCleanActiveWorkspaceBaseline()
+            let id = fixture.workspaceA.id
+            let written = try await commitAgentToolSelection(fixture, path: "/tmp/peer-saved-tool-read")
+            let observed = await fixture.client.agentAdmissionSnapshot(id)
+            XCTAssertNotNil(observed.snapshot?.revisions.dirtyRevision)
+            let peer = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -885)
+            let saved = await peer.saveAgentToolWorkingRevision(workspaceID: id)
+            XCTAssertEqual(saved?.outcome.disposition, .applied)
+            XCTAssertEqual(saved?.revision, written.revisions.workingRevision)
+
+            // Admission already saw the dirty snapshot, but its first ownership
+            // check now has nothing to save. That check must return fresh evidence.
+            let result = await fixture.manager.saveAgentToolWorkingStateForAdmission(workspaceID: id, client: fixture.client)
+            XCTAssertNil(result.ownership)
+            XCTAssertEqual(result.refreshed?.diagnostic.admissionState, .clean)
+            XCTAssertEqual(result.refreshed?.snapshot?.revisions.savedRevision, written.revisions.workingRevision)
+        }
+
+        func testExternalChangeStopsToolSaveAfterOneAttemptAndBlocksLifecycleSuccess() async throws {
+            let fixture = try await establishCleanActiveWorkspaceBaseline()
+            let id = fixture.workspaceA.id
+            let written = try await commitAgentToolSelection(fixture, path: "/tmp/pending-tool-read")
+            var external = fixture.workspaceA
+            external.currentPromptText = "independent document edit"
+            let bytes = try JSONEncoder().encode(external)
+            try bytes.write(to: fixture.workspaceAURL, options: .atomic)
+            let before = await fixture.client.store.transitionDiagnostics(id)
+            let rejection = try await assertAdmissionRejectsDirtyCanonical(fixture, workspaceID: id)
+            XCTAssertEqual(
+                rejection.error.userInfo[WorkspaceManagerViewModel.agentAdmissionCanonicalOwnershipKey] as? String,
+                "agent_tool_save_failed"
+            )
+            XCTAssertEqual(
+                rejection.error.userInfo[WorkspaceManagerViewModel.agentAdmissionConvergenceFailureCategoryKey] as? String,
+                WorkspacePersistenceFailureCategory.authorityExternalConflict.rawValue
+            )
+            let after = await fixture.client.store.transitionDiagnostics(id)
+            XCTAssertEqual(
+                after.count(where: { $0.transition == .saveStarted }),
+                before.count(where: { $0.transition == .saveStarted }) + 1
+            )
+            let outcome = await fixture.manager.pollAndSaveStateWithOutcomeAsync(
+                workspaceID: id, source: .pollTimer, allowRetainedAgentAdmissionRecoveryRetry: false
+            )
+            guard case let .rejected(failure) = outcome else { return XCTFail("A failed tool save cannot authorize closing") }
+            XCTAssertEqual(failure.category, .authorityExternalConflict)
+            let current = await fixture.client.canonicalWorkspaceSnapshot(id)
+            XCTAssertEqual(current?.revisions, written.revisions)
+            XCTAssertEqual(try Data(contentsOf: fixture.workspaceAURL), bytes)
+        }
+
+        func testPollSavesWorkingStateWrittenOnlyByAgentTools() async throws {
+            for windowCount in [1, 2] {
+                let fixture = try await establishCleanActiveWorkspaceBaseline()
+                fixture.manager.pollTimerWindowCountOverrideForTesting = windowCount
+                let written = try await commitAgentToolSelection(fixture, path: "/tmp/agent-read")
+
+                await fixture.manager.debugPerformPollTimerSave()
+
+                try await assertAgentToolRevisionSaved(fixture, written: written, path: "/tmp/agent-read")
+            }
+        }
+
+        /// A child start's provisional tab can sit in the same unsaved state as tool writes. If that
+        /// start fails, its rollback must win whether the poll saved the tab before or after it.
+        func testFailedChildStartRollbackSurvivesAgentToolSave() async throws {
+            for savesBeforeRollback in [true, false] {
+                let fixture = try await establishCleanActiveWorkspaceBaseline()
+                try await commitAgentToolSelection(fixture, path: "/tmp/agent-read")
+                if savesBeforeRollback { await fixture.manager.debugPerformPollTimerSave() }
+                var ownedCommit: AgentAdmissionRecoveryWorkingCommit?
+
+                let result = await WorkspaceAgentAdmissionRecovery.recover(
+                    identity: fixture.identity, mutation: .removeTab, store: fixture.runtime.workspaceStore,
+                    origin: .appMCP(connectionID: UUID()), preservePendingWorkingChanges: true,
+                    decode: { try JSONDecoder().decode(WorkspaceModel.self, from: $0.documentBytes) },
+                    workingCommit: .init(
+                        read: { ownedCommit }, record: { ownedCommit = $0 }, forget: { ownedCommit = nil }
+                    ),
+                    projection: WorkspaceAgentAdmissionRecovery.independentProjection
+                )
+                guard case .recovered = result else { return XCTFail("Rollback failed: \(result)") }
+                await fixture.manager.debugPerformPollTimerSave()
+
+                let after = await fixture.client.canonicalWorkspaceSnapshot(fixture.workspaceA.id)
+                XCTAssertNil(try XCTUnwrap(after).revisions.dirtyRevision)
+                let saved = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                    at: fixture.workspaceAURL,
+                    scheduleNormalizationWriteback: false
+                )
+                XCTAssertFalse(saved.composeTabs.contains { $0.id == fixture.identity.tabID })
+                XCTAssertEqual(
+                    saved.composeTabs.first { $0.id == fixture.rightTab.id }?.selection.selectedPaths, ["/tmp/agent-read"]
+                )
+            }
+        }
+
+        /// A tool commit on top of another writer's unsaved edit carries that edit's bytes, so
+        /// saving it would persist an edit nobody asked to save.
+        func testAgentToolWriteOverForeignEditStaysFailClosed() async throws {
+            let fixture = try await establishCleanActiveWorkspaceBaseline()
+            let workspaceID = fixture.workspaceA.id
+            let foreignClient = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -887)
+            var foreign = try await canonicalModel(fixture)
+            foreign.currentPromptText = "foreign-unsaved-working-edit"
+            let edit = try await foreignClient.replaceWorking(
+                foreign,
+                fileURL: fixture.workspaceAURL,
+                expectedWorkspaceRevision: fixture.client.canonicalWorkspaceSnapshot(workspaceID)?.revisions.workingRevision
+            )
+            XCTAssertEqual(edit.disposition, .applied)
+            let written = try await commitAgentToolSelection(fixture, path: "/tmp/agent-read")
+
+            await fixture.manager.debugPerformPollTimerSave()
+            let rejection = try await assertAdmissionRejectsDirtyCanonical(fixture, workspaceID: workspaceID)
+
+            assertNotOwnedRejection(rejection, fixture: fixture, extra: ["foreign-unsaved-working-edit"])
+            let after = await fixture.client.canonicalWorkspaceSnapshot(workspaceID)
+            XCTAssertEqual(after?.revisions, written.revisions, "Neither poll nor admission may save a foreign edit.")
+        }
+
         func testOwnPublicationSupersededByForeignWriteNeverClobbersOnPollOrAdmission() async throws {
             let fixture = try await establishCleanActiveWorkspaceBaseline()
             let workspaceID = fixture.workspaceA.id
@@ -5740,6 +5879,60 @@ import XCTest
             try JSONEncoder().encode(entries).write(
                 to: storageRoot.appendingPathComponent("workspacesIndex.json"),
                 options: .atomic
+            )
+        }
+
+        /// The commit an agent host makes after a file read: one tab's selection, `.appMCP` origin.
+        @discardableResult
+        private func commitAgentToolSelection(
+            _ fixture: Fixture,
+            path: String,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async throws -> DomainWorkspaceSnapshot {
+            let store = fixture.runtime.workspaceStore
+            let beforeValue = await store.canonicalWorkspaceSnapshot(fixture.workspaceA.id)
+            let before = try XCTUnwrap(beforeValue, file: file, line: line)
+            var workspace = try await canonicalModel(fixture)
+            let index = try XCTUnwrap(
+                workspace.composeTabs.firstIndex { $0.id == fixture.rightTab.id }, file: file, line: line
+            )
+            workspace.composeTabs[index].selection = StoredSelection(selectedPaths: [path])
+            let context = try XCTUnwrap(
+                before.contexts.first { $0.metadata.identity.contextID == fixture.rightTab.id }, file: file, line: line
+            )
+            let outcome = try await store.replaceWorkingContext(
+                document: .decode(documentBytes: JSONEncoder().encode(workspace), fileURL: before.document.fileURL),
+                workspaceRevision: before.revisions.workingRevision,
+                contextRevision: context.revisions.workingRevision,
+                connectionID: UUID(),
+                validatesOrigin: { true }
+            )
+            XCTAssertEqual(outcome.disposition, .applied, outcome.diagnostic ?? "", file: file, line: line)
+            let written = try XCTUnwrap(outcome.workspace, file: file, line: line)
+            XCTAssertNotNil(written.revisions.dirtyRevision, file: file, line: line)
+            return written
+        }
+
+        private func assertAgentToolRevisionSaved(
+            _ fixture: Fixture,
+            written: DomainWorkspaceSnapshot,
+            path: String,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async throws {
+            let afterValue = await fixture.client.canonicalWorkspaceSnapshot(fixture.workspaceA.id)
+            let after = try XCTUnwrap(afterValue, file: file, line: line)
+            XCTAssertNil(after.revisions.dirtyRevision, file: file, line: line)
+            XCTAssertEqual(after.revisions.savedRevision, written.revisions.workingRevision, file: file, line: line)
+            XCTAssertEqual(after.document.contentDigest, written.document.contentDigest, file: file, line: line)
+            let saved = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                at: fixture.workspaceAURL,
+                scheduleNormalizationWriteback: false
+            )
+            XCTAssertEqual(
+                saved.composeTabs.first { $0.id == fixture.rightTab.id }?.selection.selectedPaths, [path],
+                file: file, line: line
             )
         }
 

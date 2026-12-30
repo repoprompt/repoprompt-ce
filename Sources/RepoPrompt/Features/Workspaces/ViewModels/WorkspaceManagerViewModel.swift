@@ -1264,11 +1264,15 @@ class WorkspaceManagerViewModel: WorkspaceManagerBookkeeping {
                 // Skip ordinary auto-save when multiple windows have the same workspace: a window's
                 // capture could overwrite a peer. Only finish this window's own interrupted save,
                 // which re-persists bytes it already committed and is pinned to that exact revision,
-                // so it can never overwrite a peer's newer state (#1089).
+                // so it can never overwrite a peer's newer state (#1089). State written only by
+                // agent tools belongs to no window and is saved under the same pin.
                 guard !agentAdmissionRecoveryOwnsWorkspace(activeWorkspaceID),
-                      needsOwnWorkingPublicationResolution(workspaceID: activeWorkspaceID),
                       workspace(withID: activeWorkspaceID)?.isEphemeral == false
                 else { return }
+                guard needsOwnWorkingPublicationResolution(workspaceID: activeWorkspaceID) else {
+                    _ = await saveAgentToolWorkingState(workspaceID: activeWorkspaceID, source: .pollTimer)
+                    return
+                }
                 let resolution = await resolveUnsavedWorkingPublication(
                     workspaceID: activeWorkspaceID,
                     source: .pollTimer
@@ -1278,6 +1282,8 @@ class WorkspaceManagerViewModel: WorkspaceManagerBookkeeping {
                     // landed follow the ordinary multi-window policy of not auto-saving.
                     let current = workingPublicationGenerationByWorkspaceID[activeWorkspaceID, default: 0]
                     markWorkingPublicationSaved(workspaceID: activeWorkspaceID, generation: current)
+                } else if case .notOwned = resolution {
+                    _ = await saveAgentToolWorkingState(workspaceID: activeWorkspaceID, source: .pollTimer)
                 }
                 return
             }
