@@ -79,7 +79,43 @@ package enum AgentSessionTranscriptRuntime {
         #else
             session.transcriptPerformanceSnapshot = .empty
         #endif
-        session.derivedTranscriptSyncState = preparedHydrationSyncState ?? syncState(for: session, projectionProtection: presentation.projectionProtection)
+        let resolvedSyncState = preparedHydrationSyncState ?? syncState(for: session, projectionProtection: presentation.projectionProtection)
+        session.derivedTranscriptSyncState = resolvedSyncState
+        session.displayProjectionSyncState = resolvedSyncState
+        session.displayProjectionTranscriptRevision = session.remoteTranscriptMutationRevision
+        return true
+    }
+
+    /// Installs canonical transcript maintenance (transcript, local input seed, counts, analytics,
+    /// and protection) without modifying or marking display projections as synchronized.
+    @discardableResult
+    package static func applyCanonical(
+        _ update: AgentCanonicalTranscriptUpdate,
+        sourceItems: [AgentChatItem]? = nil,
+        expectedSourceItemsRevision: Int? = nil,
+        to session: AgentTabSession
+    ) -> Bool {
+        let sourceItemsMatch: Bool = if let expectedSourceItemsRevision {
+            session.sourceItemsRevision == expectedSourceItemsRevision
+        } else {
+            sourceItems == nil || sourceItems == session.items
+        }
+        guard sourceItemsMatch else {
+            session.compactSummaryOnlyToolResultsAndAlignEphemeralPayloadMap()
+            return false
+        }
+        session.transcript = update.transcript
+        session.installLocalInputSeed(update.localInputSeed)
+        session.transcriptProjectionProtection = update.projectionProtection
+        session.transcriptCanonicalVisibleRowCount = update.canonicalVisibleRowCount
+        session.transcriptProjectionCounts = update.projectionCounts
+        session.transcriptAnalyticsSnapshot = update.analyticsSnapshot
+        #if DEBUG || EDIT_FLOW_PERF
+            session.transcriptPerformanceSnapshot = update.performanceSnapshot
+        #else
+            session.transcriptPerformanceSnapshot = .empty
+        #endif
+        session.derivedTranscriptSyncState = syncState(for: session, projectionProtection: update.projectionProtection)
         return true
     }
 }

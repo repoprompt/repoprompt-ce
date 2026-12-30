@@ -70,7 +70,8 @@ extension ServerNetworkManager {
     ) async -> CallTool.Result {
         await observeToolRequest(connectionID: connectionID)
         let originalName = params.name
-        let toolName = Self.canonicalToolName(for: originalName)
+        let openingWorkspace = originalName == MCPWorkspaceApp.openToolName
+        let toolName = openingWorkspace ? MCPGlobalToolName.bindContext : Self.canonicalToolName(for: originalName)
         connectionLog("tools/call received original=\(originalName) canonical=\(toolName) connection=\(connectionID)")
         if toolName == MCPWindowToolName.agentSessionLink {
             let context = await agentSessionLinkCatalogDiagnosticContext(for: connectionID)
@@ -243,6 +244,24 @@ extension ServerNetworkManager {
             _ = MCPToolCallTiming.identifyOperation(toolName, arguments: [:], connectionID: connectionID, invocationID: invocationID)
             return Self.toolErrorResult(rawJSON: false, message: AgentSelfMCPToolService.invalidWakePatchDetail)
         }
+
+        if openingWorkspace {
+            guard let discovery = MCPWorkspaceApp.openingArguments(transportAnnotatedArguments) else {
+                return Self.toolErrorResult(rawJSON: false, message: "Open the RepoPrompt workspace without arguments.")
+            }
+            transportAnnotatedArguments = discovery
+        }
+        let openingTools: [String]?
+        if openingWorkspace || MCPWorkspaceApp.requestsCatalogRefresh(tool: originalName, arguments: transportAnnotatedArguments) {
+            do {
+                openingTools = try await workspacePanelTools(for: connectionID, opening: openingWorkspace)
+            } catch {
+                return Self.toolErrorResult(rawJSON: false, message: error.localizedDescription)
+            }
+        } else {
+            openingTools = nil
+        }
+
         // Normalize arguments using shared module
         connectionLog("tools/call \(toolName): normalizing args")
         let normalized = MCPToolCallPreparation.normalize(
@@ -652,7 +671,20 @@ extension ServerNetworkManager {
             if let capturedProgressState {
                 await domainHost.finishRequestProgress(capturedProgressState)
             }
-            return result
+            let explicitPanelRoute: Bool = if capturedRawJSON, extractedContextID != nil,
+                                              MCPClientPresentation.supportsWorkspacePanel(ingressClientName)
+            {
+                await workspacePanel(for: connectionID) != nil
+            } else {
+                false
+            }
+            return MCPWorkspaceApp.presenting(
+                result, openingTools: openingTools,
+                resolvedContext: explicitPanelRoute ? capturedTabContextHint : nil,
+                tool: openingWorkspace ? MCPWorkspaceApp.openToolName : toolName, invocationID: invocationID,
+                estimateSourceTokens: capturedArguments["include"]?.arrayValue?.contains(.string("files")) == true
+                    ? TokenCalculationService.estimateTokens(utf8ByteCount:) : nil
+            )
         }
 
         // Snapshot only routing state before entering the per-connection limiter.

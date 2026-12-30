@@ -2185,6 +2185,93 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(legacyRows[2].detail?.resultJSON).contains("Answer\nTimed out"))
     }
 
+    func testLiveRevisionFollowsPendingQuestionVisibilityWithoutASourceEdit() {
+        let session = AgentTabSession(tabID: UUID())
+        let sessionID = UUID()
+        session.runState = .running
+        let call = AgentChatItem.toolCall(name: "ask_user", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 1)
+        session.setItemsSilently([.user("Choose", sequenceIndex: 0), call], reason: .testOverride)
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, buildDisplayProjection: false)
+        let tracker = RemoteTranscriptRevisionTracker()
+        let before = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        let original = tracker.observeLive(sessionID: sessionID, live: before)
+        XCTAssertTrue(before.transcript.allActivities.contains { $0.id == call.id })
+        let revision = session.sourceItemsRevision
+        let canonical = session.remoteTranscriptMutationRevision
+        session.pendingAskUser = AgentAskUserPendingState(interaction: .init(
+            id: UUID(), questions: [.init(id: "choice", question: "Which one?", options: [])]
+        ))
+        XCTAssertEqual(session.sourceItemsRevision, revision)
+        XCTAssertEqual(session.remoteTranscriptMutationRevision, canonical)
+        let pending = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        XCTAssertFalse(pending.transcript.allActivities.contains { $0.id == call.id })
+        XCTAssertEqual(pending.transcript.turns.first?.request?.text, "Choose")
+        XCTAssertEqual(tracker.observeLive(sessionID: sessionID, live: pending), original + 1)
+        XCTAssertEqual(tracker.observeLive(sessionID: sessionID, live: pending), original + 1)
+        session.pendingAskUser = nil
+        let restored = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        XCTAssertTrue(restored.transcript.allActivities.contains { $0.id == call.id })
+        XCTAssertEqual(tracker.observeLive(sessionID: sessionID, live: restored), original + 2)
+    }
+
+    func testLiveTranscriptRefusesDeletionAndBindingTransitionsAndRecoversAfterRollback() async throws {
+        let agentMode = AgentModeViewModel(
+            testWindowID: -995, testWorkspacePath: FileManager.default.currentDirectoryPath,
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("No provider is needed") },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            mcpServerEnabler: { true }
+        )
+        let tabID = UUID(), sessionID = UUID()
+        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: agentMode, tabID: tabID, name: "Remote owner")
+        let session = AgentModeViewModel.TabSession(tabID: tabID)
+        agentMode.test_installLiveSession(session)
+        let binding = try XCTUnwrap(agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
+        session.setItemsSilently([.user("Outgoing owner", sequenceIndex: 0)], reason: .testOverride)
+        let service = WindowRemoteReadService(contexts: [(agentMode, manager)])
+        @MainActor
+        func readPage() async throws -> RemoteTranscriptPageRecord {
+            try await service.transcript(
+                sessionID: sessionID, paging: .recentBackward(before: nil), limit: 20, includeDetails: false
+            )
+        }
+        @MainActor
+        func listedSession() -> AgentTabSession? {
+            AgentModeRemoteSessionQueryService.matchingLiveSession(
+                entryID: sessionID, tabID: tabID, liveByTabID: [tabID: session]
+            )
+        }
+        let page = try await readPage()
+        XCTAssertEqual(page.items.first?.text, "Outgoing owner")
+        XCTAssertTrue(listedSession() === session)
+
+        let stillOwned = try WindowRemoteReadService.attachedImageReadCheck(for: session, in: agentMode, sessionID: sessionID)
+        XCTAssertTrue(stillOwned())
+        let registry = AgentSessionDeletionRegistry.shared
+        do {
+            let token = try registry.beginDurableDeletion(sessionID: sessionID)
+            defer { registry.didFailDurableDeletion(token) }
+            XCTAssertFalse(stillOwned())
+            XCTAssertNil(listedSession())
+            _ = try await readPage()
+            XCTFail("The window must not supply rows during deletion")
+        } catch RemoteReadServiceError.sessionNotFound {}
+        let restored = try await readPage()
+        XCTAssertEqual(restored.items.first?.text, "Outgoing owner")
+        XCTAssertTrue(listedSession() === session)
+        XCTAssertTrue(stillOwned())
+
+        session.installPersistentSessionBinding(binding)
+        XCTAssertFalse(stillOwned(), "A new claim by the same object cannot complete an earlier image read")
+        XCTAssertTrue(listedSession() === session)
+        session.beginPersistentBindingTransition()
+        defer { session.installPersistentSessionBinding(binding) }
+        XCTAssertNil(listedSession())
+        do {
+            _ = try await readPage()
+            XCTFail("The outgoing window must not supply rows while its binding is changing")
+        } catch RemoteReadServiceError.sessionNotFound {}
+    }
+
     func testLiveTranscriptRecoversGitPreviewAfterToolResultCompaction() async throws {
         let diff = try await MCPGitToolProjection.makeDiffDTO(
             compare: "uncommitted",

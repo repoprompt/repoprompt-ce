@@ -1090,7 +1090,8 @@ extension AgentManageMCPToolService {
         reference: String,
         workspace: WorkspaceModel,
         targetWindow: WindowState,
-        agentModeVM: AgentModeViewModel
+        agentModeVM: AgentModeViewModel,
+        expectedWorkspace: Value? = nil
     ) async throws -> HandoffSessionInfo {
         let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let referenceUUID = UUID(uuidString: normalizedReference) else {
@@ -1119,6 +1120,10 @@ extension AgentManageMCPToolService {
             case .otherWindowPresented, .conflicting, .unavailable:
                 throw MCPError.invalidParams("The session has no available writer in this window.")
             }
+
+            try AgentMCPCanonicalSessionResolver.checkWorkspace(
+                expectedWorkspace, active: workspace.id, owner: writer?.identity.workspaceID ?? workspace.id
+            )
 
             // The local binding census collapses equal IDs. Count physical claims as well,
             // including duplicate copies of the same tab/session pair and stashed tabs.
@@ -1152,21 +1157,42 @@ extension AgentManageMCPToolService {
             } else {
                 liveName = AgentMCPCanonicalSessionResolver.displayName(for: writer)
             }
+            let sourceProviderID = session.selectedAgent.rawValue
+            let sourceModelRaw = session.selectedModelRaw
             guard session.permitsBoundOperationAndSave else {
                 throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The session transcript is unavailable.")
             }
+            let parentSessionID = session.parentSessionID
+            let agent = session.selectedAgent
+            let modelName = agentModeVM.modelDisplayName(rawModel: session.selectedModelRaw, agentKind: agent)
+            let host = agentModeVM.runtimeHost
+            // A clear or rehydration resets the sequence on the same writer. New streaming
+            // tokens in the captured conversation can safely arrive during an export.
+            let generation = session.hostMarkerSequenceGeneration
+            let transcript = await AgentSessionTranscriptRefreshRuntime.transcriptForExport(for: session)
+            try Task.checkCancellation()
+            // The window's adoption gates its own sessions. A detached writer belongs to
+            // another host, whose readiness is rechecked by admitCommand below.
+            guard !agentModeVM.hasPreparedForWindowClose, !agentModeVM.hasDetachedClosingPresentation,
+                  agentModeVM.runtimeHost === host, !isLocal || !agentModeVM.isAwaitingWorkspaceAdoption,
+                  session.hostMarkerSequenceGeneration == generation,
+                  try currentWriter()?.identity == writer.identity,
+                  case .success = writer.admitCommand()
+            else {
+                throw MCPError.invalidParams("The session changed while preparing its transcript.")
+            }
             return HandoffSessionInfo(
                 sessionID: referenceUUID,
-                parentSessionID: session.parentSessionID,
+                parentSessionID: parentSessionID,
                 name: liveName,
-                transcript: session.transcript,
+                transcript: transcript,
                 sourceTabID: isLocal ? session.tabID : nil,
+                sourceWorkspaceID: writer.identity.workspaceID,
+                sourceProviderID: sourceProviderID,
+                sourceModelRaw: sourceModelRaw,
                 sourceTabName: liveName,
-                sourceAgentName: session.selectedAgent.displayName,
-                sourceModelName: agentModeVM.modelDisplayName(
-                    rawModel: session.selectedModelRaw,
-                    agentKind: session.selectedAgent
-                ),
+                sourceAgentName: agent.displayName,
+                sourceModelName: modelName,
                 isLive: true
             )
         }
@@ -1198,6 +1224,9 @@ extension AgentManageMCPToolService {
             name: persisted.name,
             transcript: persisted.transcript ?? .empty,
             sourceTabID: nil,
+            sourceWorkspaceID: workspace.id,
+            sourceProviderID: persisted.agentKind,
+            sourceModelRaw: persisted.agentModel,
             sourceTabName: sourceTabName,
             sourceAgentName: agentName,
             sourceModelName: modelName,

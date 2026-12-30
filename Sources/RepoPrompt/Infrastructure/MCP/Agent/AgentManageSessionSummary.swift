@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPToolOutput
@@ -61,6 +62,127 @@ enum AgentManageSessionSummary {
             obj["is_mcp_originated"] = .bool(true)
         }
         return obj
+    }
+
+    static func inventory(
+        persisted: [AgentSessionMeta],
+        index: [UUID: AgentSessionIndexEntry],
+        normalizeSavedState: Bool,
+        isLive: (AgentSessionIndexEntry) -> Bool
+    ) -> [UUID: [String: Value]] {
+        var entriesByID: [UUID: [String: Value]] = [:]
+        entriesByID.reserveCapacity(max(persisted.count, index.count))
+        // Indexed rows supersede disk rows, except for a missing spawn parent.
+        // Avoid resolving provider parameters and formatting timestamps twice.
+        let indexedIDs = Set(index.values.map(\.id))
+        var parents: [UUID: UUID] = [:]
+        for meta in persisted {
+            if indexedIDs.contains(meta.id) {
+                parents[meta.id] = meta.parentSessionID
+                continue
+            }
+            entriesByID[meta.id] = object(
+                sessionID: meta.id,
+                name: meta.name,
+                lastModified: meta.lastModified,
+                itemCount: meta.itemCount,
+                agentRaw: meta.agentKind,
+                modelRaw: meta.agentModel,
+                stateRaw: normalizeSavedState ? AgentSessionRestoreSupport.coldRestoredLastRunStateRaw(meta.lastRunState) : meta.lastRunState,
+                isLive: false,
+                parentSessionID: meta.parentSessionID,
+                isMCPOriginated: meta.isMCPOriginated,
+                modelParameterSelections: meta.acpModelParameterSelections
+            )
+        }
+
+        for entry in index.values {
+            if let parent = entry.parentSessionID { parents[entry.id] = parent }
+            let live = isLive(entry)
+            let state = normalizeSavedState && !live
+                ? AgentSessionRestoreSupport.coldRestoredLastRunStateRaw(entry.lastRunStateRaw) : entry.lastRunStateRaw
+            entriesByID[entry.id] = object(
+                sessionID: entry.id,
+                name: entry.name,
+                lastModified: entry.savedAt,
+                itemCount: entry.itemCount,
+                agentRaw: entry.agentKindRaw,
+                modelRaw: entry.agentModelRaw,
+                stateRaw: state,
+                isLive: live,
+                parentSessionID: parents[entry.id],
+                isMCPOriginated: entry.isMCPOriginated,
+                modelParameterSelections: entry.acpModelParameterSelections
+            )
+        }
+        return entriesByID
+    }
+
+    static func overlayLiveSessions(
+        in entriesByID: inout [UUID: [String: Value]],
+        localScope: AgentSessionRuntimeStore.Scope,
+        workspaceID: UUID,
+        tabName: (UUID) -> String?,
+        detachedName: (AgentSessionRuntimeStore.Writer) -> String
+    ) {
+        for session in localScope.sessions.values {
+            guard let id = session.activeAgentSessionID else { continue }
+            entriesByID[id] = liveObject(
+                session, id: id, name: tabName(session.tabID) ?? "Agent Session", previous: entriesByID[id]
+            )
+        }
+
+        // Overlay live sessions owned by detached-retained canonical hosts for this workspace.
+        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts {
+            guard host.scope !== localScope,
+                  host.route.identity.kind == .independent,
+                  !host.route.isClosing,
+                  !host.scope.isRetiring,
+                  let activation = host.workspaceActivation,
+                  activation.isCurrent,
+                  activation.key.owner.workspaceID == workspaceID,
+                  activation.owns(scope: host.scope, route: host.route),
+                  !host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) })
+            else { continue }
+            for session in host.scope.sessions.values {
+                guard let activeSessionID = session.activeAgentSessionID,
+                      entriesByID[activeSessionID]?["is_live"]?.boolValue != true,
+                      case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                          workspaceID: workspaceID, sessionID: activeSessionID
+                      ),
+                      writer.scope === host.scope,
+                      writer.session === session
+                else { continue }
+                entriesByID[activeSessionID] = liveObject(
+                    session, id: activeSessionID, name: detachedName(writer),
+                    previous: entriesByID[activeSessionID]
+                )
+            }
+        }
+    }
+
+    private static func liveObject(
+        _ session: AgentTabSession,
+        id: UUID,
+        name: String,
+        previous: [String: Value]?
+    ) -> [String: Value] {
+        object(
+            sessionID: id,
+            name: name,
+            lastModified: session.lastActivityAt,
+            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
+            agentRaw: session.selectedAgent.rawValue,
+            modelRaw: session.selectedModelRaw,
+            stateRaw: session.runState.rawValue,
+            isLive: true,
+            // A loading carrier has no provenance yet. Keep its immutable spawn parent until
+            // a completed load supplies an authoritative parent (including nil).
+            parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID
+                : previous?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
+            isMCPOriginated: session.isMCPOriginated,
+            modelParameterSelections: session.acpModelParameterSelections
+        )
     }
 
     static func matchesState(object: [String: Value], filter: String) -> Bool {

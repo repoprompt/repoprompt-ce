@@ -542,14 +542,12 @@ extension WorkspaceCodemapBindingEngine {
               )
         else { return .superseded }
 
-        var manifestRecordsByPipeline: [CodeMapPipelineIdentity: [String: CodeMapRootManifestRecord]] = [:]
         for pipelineIdentity in candidatesByPipeline.keys {
-            guard let records = await loadGraphIndexManifestRecords(
+            guard await ensureGraphIndexManifestStage(
                 jobID: jobID,
                 rootEpoch: rootEpoch,
                 pipelineIdentity: pipelineIdentity
             ) else { return .cancelled }
-            manifestRecordsByPipeline[pipelineIdentity] = records
         }
 
         var resolvedByFileID: [UUID: GraphIndexCandidateResolution] = [:]
@@ -568,7 +566,9 @@ extension WorkspaceCodemapBindingEngine {
                 loadedRootRelativePath: candidate.identity.standardizedRelativePath,
                 prefix: gitCapability.repositoryRelativeLoadedRootPrefix
             ) else { return .superseded }
-            let record = manifestRecordsByPipeline[pipelineIdentity]?[repositoryRelativePath]
+            let record = graphIndexJobs[rootEpoch]?
+                .manifestStages[pipelineIdentity]?
+                .cachedRecordsByPath[repositoryRelativePath]
             if let record,
                let entry = graphIndexEntry(
                    candidate: candidate,
@@ -1246,14 +1246,12 @@ extension WorkspaceCodemapBindingEngine {
         pipelineIdentity: CodeMapPipelineIdentity,
         observedAuthority: CodeMapRootManifestAuthority
     ) -> [CodeMapRootManifestRecord]? {
-        guard var job = currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch),
-              var stage = job.manifestStages[pipelineIdentity],
+        guard let job = currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch),
+              let stage = job.manifestStages[pipelineIdentity],
               stage.wasVirginAtLoad,
               !stage.sealAuthorityRecoveryAttempted
         else { return nil }
         stage.sealAuthorityRecoveryAttempted = true
-        job.manifestStages[pipelineIdentity] = stage
-        graphIndexJobs[rootEpoch] = job
 
         guard case var .eligible(session)? = roots[rootEpoch],
               var pipeline = session.pipelines[pipelineIdentity],
@@ -1315,8 +1313,6 @@ extension WorkspaceCodemapBindingEngine {
         pipeline.git = gitPipeline
         session.pipelines[pipelineIdentity] = pipeline
         roots[rootEpoch] = .eligible(session)
-        job.manifestStages[pipelineIdentity] = stage
-        graphIndexJobs[rootEpoch] = job
         return restamped
     }
 
@@ -1327,7 +1323,7 @@ extension WorkspaceCodemapBindingEngine {
         degraded: Bool
     ) {
         guard var job = currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch),
-              var stage = job.manifestStages[pipelineIdentity]
+              let stage = job.manifestStages[pipelineIdentity]
         else { return }
         let releasedByteCount = stage.stagedByteCount
         graphIndexManifestStagedByteCount = graphIndexManifestStagedByteCount >= releasedByteCount
@@ -1339,26 +1335,23 @@ extension WorkspaceCodemapBindingEngine {
         stage.stagedRecordsByPath.removeAll(keepingCapacity: false)
         stage.stagedByteCount = 0
         stage.isDegraded = stage.isDegraded || degraded
-        job.manifestStages[pipelineIdentity] = stage
         graphIndexJobs[rootEpoch] = job
     }
 
-    func loadGraphIndexManifestRecords(
+    func ensureGraphIndexManifestStage(
         jobID: UUID,
         rootEpoch: WorkspaceCodemapRootEpoch,
         pipelineIdentity: CodeMapPipelineIdentity
-    ) async -> [String: CodeMapRootManifestRecord]? {
+    ) async -> Bool {
         guard let job = currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch),
               case let .eligible(session)? = roots[rootEpoch],
               let pipeline = session.pipelines[pipelineIdentity]
-        else { return nil }
+        else { return false }
         // A filesystem root has no manifest to load; every candidate resolves from current bytes.
-        guard let gitPipeline = pipeline.git else { return [:] }
+        guard let gitPipeline = pipeline.git else { return true }
         if let stage = job.manifestStages[pipelineIdentity] {
-            guard stage.namespace == gitPipeline.namespace,
-                  stage.pipelineSessionID == pipeline.id
-            else { return nil }
-            return stage.cachedRecordsByPath
+            return stage.namespace == gitPipeline.namespace &&
+                stage.pipelineSessionID == pipeline.id
         }
         incrementCounter(\.manifestLoads)
         #if DEBUG
@@ -1393,7 +1386,7 @@ extension WorkspaceCodemapBindingEngine {
                     )
                 }
             #endif
-            guard currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil else { return nil }
+            guard currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil else { return false }
             incrementCounter(\.graphIndexEnvelopeInvalid)
             emit(.graphIndexEnvelopeInvalid, rootEpoch: rootEpoch, graphIndexPhase: .loadingEnvelopes)
             return installGraphIndexManifestStage(
@@ -1423,7 +1416,7 @@ extension WorkspaceCodemapBindingEngine {
         #endif
         guard currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch) != nil,
               job.sessionID == session.id
-        else { return nil }
+        else { return false }
         switch load {
         case .miss:
             emit(.manifestLoadMiss, rootEpoch: rootEpoch)
@@ -1447,7 +1440,7 @@ extension WorkspaceCodemapBindingEngine {
                   currentSession.id == session.id,
                   var currentPipeline = currentSession.pipelines[pipelineIdentity],
                   currentPipeline.id == pipeline.id
-            else { return nil }
+            else { return false }
             _ = liftManifestAuthorityIfVirgin(
                 scope: PipelineScope(rootEpoch: rootEpoch, pipelineIdentity: pipelineIdentity),
                 observedAuthority: existingAuthority,
@@ -1477,7 +1470,7 @@ extension WorkspaceCodemapBindingEngine {
                   snapshot.authority == gitPipeline.authority
             else {
                 incrementCounter(\.graphIndexEnvelopeStale)
-                return [:]
+                return true
             }
             emit(.manifestLoadHit, rootEpoch: rootEpoch, numericValue: UInt64(snapshot.records.count))
             updateGraphIndexPipelineScope(
@@ -1504,12 +1497,12 @@ extension WorkspaceCodemapBindingEngine {
         records: [CodeMapRootManifestRecord],
         observedAuthority: CodeMapRootManifestAuthority?,
         isDegraded: Bool
-    ) -> [String: CodeMapRootManifestRecord]? {
+    ) -> Bool {
         guard var job = currentGraphIndexJob(jobID: jobID, rootEpoch: rootEpoch),
               case var .eligible(session)? = roots[rootEpoch],
               var pipeline = session.pipelines[pipelineIdentity],
               let gitPipeline = pipeline.git
-        else { return nil }
+        else { return false }
         if let observedAuthority {
             pipeline.git?.previouslyObservedManifestAuthority = observedAuthority
         }
@@ -1539,7 +1532,7 @@ extension WorkspaceCodemapBindingEngine {
         session.pipelines[pipelineIdentity] = pipeline
         roots[rootEpoch] = .eligible(session)
         graphIndexJobs[rootEpoch] = job
-        return cachedRecordsByPath
+        return true
     }
 
     func stageGraphIndexManifestRecords(
@@ -1553,17 +1546,14 @@ extension WorkspaceCodemapBindingEngine {
             rootEpoch: rootEpoch,
             pipelineIdentity: pipelineIdentity
         ) else { return false }
-        // Runs once per page. Move the job and its stage out of their containers so the
-        // root-sized cached/staged record tables are updated in place instead of copied.
-        guard var job = graphIndexJobs.removeValue(forKey: rootEpoch) else { return false }
-        defer { graphIndexJobs[rootEpoch] = job }
-        guard var stage = job.manifestStages.removeValue(forKey: pipelineIdentity) else { return false }
-        defer { job.manifestStages[pipelineIdentity] = stage }
+        guard var job = graphIndexJobs[rootEpoch],
+              let stage = job.manifestStages[pipelineIdentity]
+        else { return false }
         guard !stage.isDegraded else { return true }
 
         var projectedStageBytes = stage.stagedByteCount
         var projectedGlobalBytes = graphIndexManifestStagedByteCount
-        var projectedCachedCount = job.manifestStages.values.reduce(stage.cachedRecordsByPath.count) {
+        var projectedCachedCount = job.manifestStages.values.reduce(0) {
             addingSaturating($0, $1.cachedRecordsByPath.count)
         }
         for record in records {
@@ -1596,6 +1586,7 @@ extension WorkspaceCodemapBindingEngine {
                 stage.stagedByteCount = 0
                 stage.isDegraded = true
                 job.manifestSealState = .degraded
+                graphIndexJobs[rootEpoch] = job
                 return true
             }
             stage.cachedRecordsByPath[record.repositoryRelativePath] = record
@@ -1611,6 +1602,7 @@ extension WorkspaceCodemapBindingEngine {
             projectedStageBytes
         )
         graphIndexManifestStagedByteCount = projectedGlobalBytes
+        graphIndexJobs[rootEpoch] = job
         return true
     }
 

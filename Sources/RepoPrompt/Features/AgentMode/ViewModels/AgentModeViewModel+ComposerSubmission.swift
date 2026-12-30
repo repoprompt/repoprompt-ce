@@ -14,7 +14,7 @@ extension AgentModeViewModel {
                 }
                 return await executePresentedComposerSubmitAttempt(
                     text: text, claim: claim,
-                    createAndActivateSessionTab: (active || claim.foregroundDraftCarrier != nil) ? nil : { nil }
+                    createAndActivateSessionTab: (active || foregroundDraftCarriersByAttemptID[claim.receipt.attemptID] != nil) ? nil : { nil }
                 )
             })
         case let .rejected(rejection):
@@ -117,6 +117,7 @@ extension AgentModeViewModel {
     }
 
     func finishWithdrawnComposerSubmission(session: AgentTabSession, attemptID: UUID) {
+        foregroundDraftCarriersByAttemptID.removeValue(forKey: attemptID)
         guard let pending = ui.composer.pendingSubmissions[attemptID],
               pending.sourceTabID == session.tabID else { return }
         ui.composer.pendingSubmissions[attemptID] = nil

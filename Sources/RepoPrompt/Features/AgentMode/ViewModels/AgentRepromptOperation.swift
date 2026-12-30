@@ -13,6 +13,7 @@ final class AgentRepromptOperation {
     private let store: AgentRepromptUIStore
     private let service: AgentRepromptService?
     private let isCurrent: () -> Bool
+    private let executionContextIsCurrent: () -> Bool
     private let applyDraft: (String) -> UInt64?
     private let currentDraft: () -> String
     private let chooseEffort: (AIModel) async -> AIModel
@@ -34,6 +35,7 @@ final class AgentRepromptOperation {
     private(set) var usedOriginal = false
     private(set) var hadQuestions = false
     private(set) var autoSendConsumed = false
+    private(set) var requiresExecutionReview = false
     let mode: AgentRepromptMode
     var onStateChange: (() -> Void)?
     var observations = Set<AnyCancellable>()
@@ -65,7 +67,8 @@ final class AgentRepromptOperation {
         request: AgentRepromptRequest, model: AIModel?, service: AgentRepromptService?, store: AgentRepromptUIStore,
         initialDraft: String? = nil, mode: AgentRepromptMode = .review,
         currentDraft: @escaping () -> String, applyDraft: @escaping (String) -> UInt64?,
-        chooseEffort: @escaping (AIModel) async -> AIModel = { $0 }, isCurrent: @escaping () -> Bool
+        chooseEffort: @escaping (AIModel) async -> AIModel = { $0 },
+        executionContextIsCurrent: @escaping () -> Bool = { true }, isCurrent: @escaping () -> Bool
     ) {
         self.id = id
         self.sourceTabID = sourceTabID
@@ -81,6 +84,7 @@ final class AgentRepromptOperation {
         self.applyDraft = applyDraft
         self.chooseEffort = chooseEffort
         self.isCurrent = isCurrent
+        self.executionContextIsCurrent = executionContextIsCurrent
     }
 
     func start() {
@@ -123,6 +127,12 @@ final class AgentRepromptOperation {
         guard isCurrent() else {
             invalidate(reason: "The source composer or preparation context changed.")
             return false
+        }
+        if !requiresExecutionReview, !executionContextIsCurrent() {
+            // The rewrite still belongs to this draft. Dispatch now needs explicit consent.
+            requiresExecutionReview = true
+            autoSendRequest = nil
+            onEdit?()
         }
         return true
     }
@@ -286,12 +296,13 @@ final class AgentRepromptOperation {
 
     /// One terminal auto-send intent. Any clarification, edit, cancellation or stale generation fences it.
     func consumeAutoSend(_ request: AgentRepromptUIStore.AutoSendRequest) -> Bool {
-        guard request.operationID == id, request.tabID == sourceTabID, !autoSendConsumed else { return false }
+        guard request.operationID == id, request.tabID == sourceTabID, !autoSendConsumed,
+              validate(), !requiresExecutionReview else { return false }
         autoSendConsumed = true
         return mode == .sendAutomatically && !hadQuestions && !usedOriginal && !hasUserEdits && !Self.startsWithProviderCommand(expectedDraft) && phase == .completed
             && request.operationID == id && request.tabID == sourceTabID
             && request.text == expectedDraft && request.text == lastGeneratedText
-            && request.generation == expectedDraftGeneration && validate()
+            && request.generation == expectedDraftGeneration
     }
 
     static func startsWithProviderCommand(_ text: String) -> Bool {
@@ -302,7 +313,7 @@ final class AgentRepromptOperation {
         guard validate() else { return }
         setPhase(.completed)
         onComplete?(expectedDraft)
-        if mode == .sendAutomatically, !hadQuestions, !Self.startsWithProviderCommand(expectedDraft), !isClosed {
+        if mode == .sendAutomatically, !requiresExecutionReview, !hadQuestions, !Self.startsWithProviderCommand(expectedDraft), !isClosed {
             autoSendRequest = .init(operationID: id, tabID: sourceTabID, text: expectedDraft, generation: expectedDraftGeneration)
             scheduleAutoSend()
         }

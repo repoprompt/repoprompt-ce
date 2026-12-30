@@ -461,7 +461,7 @@ extension WorkspaceCodemapBindingEngine {
         var waiterWorkKeyByID: [UUID: ManifestWriterWorkKey] = [:]
     }
 
-    struct GraphIndexManifestStage {
+    final class GraphIndexManifestStage {
         let namespace: CodeMapRootManifestNamespace
         let pipelineSessionID: UUID
         var cachedRecordsByPath: [String: CodeMapRootManifestRecord]
@@ -470,6 +470,26 @@ extension WorkspaceCodemapBindingEngine {
         var isDegraded: Bool
         var sealAuthorityRecoveryAttempted: Bool
         let wasVirginAtLoad: Bool
+
+        init(
+            namespace: CodeMapRootManifestNamespace,
+            pipelineSessionID: UUID,
+            cachedRecordsByPath: [String: CodeMapRootManifestRecord],
+            stagedRecordsByPath: [String: CodeMapRootManifestRecord],
+            stagedByteCount: UInt64,
+            isDegraded: Bool,
+            sealAuthorityRecoveryAttempted: Bool,
+            wasVirginAtLoad: Bool
+        ) {
+            self.namespace = namespace
+            self.pipelineSessionID = pipelineSessionID
+            self.cachedRecordsByPath = cachedRecordsByPath
+            self.stagedRecordsByPath = stagedRecordsByPath
+            self.stagedByteCount = stagedByteCount
+            self.isDegraded = isDegraded
+            self.sealAuthorityRecoveryAttempted = sealAuthorityRecoveryAttempted
+            self.wasVirginAtLoad = wasVirginAtLoad
+        }
     }
 
     enum GraphIndexManifestSealState {

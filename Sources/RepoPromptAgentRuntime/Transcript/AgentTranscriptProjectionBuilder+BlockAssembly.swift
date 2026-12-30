@@ -147,11 +147,12 @@ extension AgentTranscriptProjectionBuilder {
             let buckets = context.activityReplyBuckets.isEmpty ? [] : contentBlocks.map { block in
                 block.activityIDs.first.flatMap { context.activityReplyBuckets[$0] } ?? 0
             }
-            var breaks = Array(buckets.indices.dropFirst().filter { buckets[$0 - 1] != buckets[$0] })
-            breaks.append(contentsOf: context.spanConclusionCuts.map(\.index).filter { $0 > 0 && $0 < contentBlocks.count })
-            breaks = Array(Set(breaks)).sorted()
-            if replyInfo != nil, !context.spanReplyIndices.isEmpty || !breaks.isEmpty {
-                let split = AgentTranscriptReplySplitPlan(leafCount: contentBlocks.count, replyIndices: context.spanReplyIndices, breakIndices: breaks)
+            if replyInfo != nil, let split = AgentTranscriptReplySplitPlan(
+                compactLeafCount: contentBlocks.count,
+                replyIndices: context.spanReplyIndices,
+                buckets: buckets,
+                conclusionCuts: context.spanConclusionCuts.map(\.index)
+            ) {
                 var emittedGroup = false
                 for segment in split.segments {
                     switch segment {

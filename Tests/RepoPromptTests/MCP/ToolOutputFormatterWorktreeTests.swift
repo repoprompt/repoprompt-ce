@@ -1,4 +1,5 @@
 import MCP
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptFileSystem
 import RepoPromptWorkspaceContext
@@ -1069,6 +1070,19 @@ final class AgentRunMCPSnapshotTruncationRoundTripTests: XCTestCase {
             from: .object(Self.snapshot(status: .completed, preview: "Short reply.").asObject())
         )
         XCTAssertNil(verbatim.latestAssistantPreviewTotalCharacters)
+    }
+
+    func testQueuedSteerReceiptCannotReportAnAlreadyCompletedPredecessorAsItsAnswer() throws {
+        let service = Self.makeService()
+        let previous = Self.snapshot(status: .completed, preview: "Previous answer")
+        for delivery in [AgentMCPInstructionDispatch.queuedFollowUp, .queuedClaudeInterrupt, .queuedACPInterrupt] {
+            let receipt = service.decoratedRunValue(snapshot: previous, delivery: delivery, isDispatchReceipt: true)
+            let object = try XCTUnwrap(receipt.objectValue)
+            XCTAssertEqual(object["_meta"]?.objectValue?["delivery"], .string(delivery.rawValue))
+            Self.assertNoAssistantText(object, delivery.rawValue)
+        }
+        let completed = service.decoratedRunValue(snapshot: previous, delivery: .queuedFollowUp)
+        XCTAssertEqual(completed.objectValue?["assistant_text"], .string("Previous answer"))
     }
 
     func testSuppressedPreviewDropsTruncationMetadata() async throws {

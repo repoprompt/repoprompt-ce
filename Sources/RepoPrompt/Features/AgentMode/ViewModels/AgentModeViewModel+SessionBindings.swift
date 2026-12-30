@@ -242,14 +242,14 @@ extension AgentModeViewModel {
     func makeSession(for tabID: UUID) -> TabSession {
         _ = persistenceRuntime
         _ = mcpRuntime
-        runtimeSessionStore.observation.coalescesDerivedRefresh = { [weak self] in
-            guard let self else { return false }
-            #if DEBUG
+        #if DEBUG
+            // Only headless test fixtures need immediate projections. Detached writers
+            // outlive their original window and continue coalescing canonical work.
+            runtimeSessionStore.observation.coalescesDerivedRefresh = { [weak self] in
+                guard let self else { return true }
                 return promptManager != nil || test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager
-            #else
-                return promptManager != nil
-            #endif
-        }
+            }
+        #endif
         let newSession = runtimeSessionStore.makeSession(tabID: tabID, perfRecorder: perfRecorder)
         // Initialize new session with current UI selection
         newSession.selectedAgent = selectedAgent

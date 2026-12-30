@@ -88,6 +88,11 @@ package actor AgentSessionDataService {
         case failed(String)
     }
 
+    struct CachedEncodedMetadataEntry {
+        let record: AgentSessionMetadataRecord
+        let jsonBytes: Data
+    }
+
     /// Owned exclusively by this actor. Discarding the state also revokes suspended work,
     /// even if the same folder is later bound to the original workspace again.
     final class MetadataIndexState {
@@ -104,6 +109,7 @@ package actor AgentSessionDataService {
         }
 
         var index: AgentSessionMetadataIndex?
+        var encodedEntriesByID: [UUID: CachedEncodedMetadataEntry] = [:]
         var read: Task<MetadataIndexDiskReadOutcome, Never>?
         var writing: Task<Void, Error>?
         var pending: Task<Void, Error>?
@@ -145,6 +151,7 @@ package actor AgentSessionDataService {
         var testBeforeMetadataIndexRead: (@Sendable () async -> Void)?
         var testBeforeMetadataIndexCommit: (@Sendable () async -> Void)?
         var metadataIndexWriteCountsByFolder: [URL: Int] = [:]
+        var metadataIndexRecordEncodeCountForTesting = 0
         var deletionTombstoneWaitersByURL: [URL: [CheckedContinuation<Void, Never>]] = [:]
         var workspaceRootOverrideForTesting: URL?
         var testMetadataPublicationWaitersByURL: [URL: [CheckedContinuation<Void, Never>]] = [:]

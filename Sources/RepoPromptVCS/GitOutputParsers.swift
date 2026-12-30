@@ -141,16 +141,44 @@ package enum GitOutputParsers {
         return result
     }
 
-    package static func parseGitBlobFilterDrivers(_ stdout: String) throws -> [String: String] {
+    package static func parseGitBlobCheckoutConfiguration(_ bytes: Data) throws -> GitBlobCheckoutConfiguration {
+        // A malformed filter must never turn valid core transform settings into an empty result.
+        guard bytes.last == 0, let stdout = String(data: bytes, encoding: .utf8) else {
+            throw GitBlobIdentityError.malformedGitOutput("invalid checkout configuration output")
+        }
+        var coreAutoCRLF: String?
+        var coreEOL: String?
         var drivers: [String: String] = [:]
         for record in stdout.split(separator: "\0", omittingEmptySubsequences: true) {
-            let value = String(record)
-            guard let separator = value.firstIndex(where: { $0 == "\n" || $0 == " " }) else {
-                throw GitBlobIdentityError.malformedGitOutput("invalid filter configuration record")
+            let entry = String(record)
+            let key: String
+            let rawValue: String?
+            // With --null, Git separates a key from its value with LF. A filter name may contain spaces.
+            if let separator = entry.firstIndex(of: "\n") {
+                key = String(entry[..<separator]).lowercased()
+                rawValue = String(entry[entry.index(after: separator)...])
+            } else {
+                key = entry.lowercased()
+                rawValue = nil
             }
-            drivers[String(value[..<separator]).lowercased()] = String(value[value.index(after: separator)...])
+            if key == "core.autocrlf" {
+                let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                coreAutoCRLF = normalized?.isEmpty == false ? normalized : nil
+            } else if key == "core.eol" {
+                let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                coreEOL = normalized?.isEmpty == false ? normalized : nil
+            } else if key.hasPrefix("filter.") {
+                guard let rawValue else {
+                    throw GitBlobIdentityError.malformedGitOutput("invalid filter configuration record")
+                }
+                drivers[key] = rawValue
+            }
         }
-        return drivers
+        return GitBlobCheckoutConfiguration(
+            coreAutoCRLF: coreAutoCRLF,
+            coreEOL: coreEOL,
+            filterDriverConfiguration: drivers
+        )
     }
 
     package static func parseGitBooleanConfig(_ rawValue: String?) throws -> Bool {

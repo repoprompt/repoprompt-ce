@@ -265,10 +265,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertNil(session.mcpControlContext)
         XCTAssertFalse(session.isMCPOriginated)
         XCTAssertNil(value.objectValue?["overseer"], "rich state is poll-only")
-        session.appendItem(AgentChatItem.assistant("visible fake-provider reply", sequenceIndex: session.nextSequenceIndex))
-        let logs = makeManageService(window: window)
-        let log = try await logs.execute(args: ["op": .string("get_log"), "session_id": .string(sessionID.uuidString)])
-        XCTAssertTrue(log.objectValue?["transcript_xml"]?.stringValue?.contains("visible fake-provider reply") == true)
+        try await assertExportsIncludePendingReply(in: window, session: session, sessionID: sessionID)
         let polled = try await service.execute(args: ["op": .string("poll"), "session_id": .string(sessionID.uuidString)])
         XCTAssertEqual(polled.objectValue?["overseer"]?.objectValue?["lane_count"], .int(1))
         await bridge.test_auditObserverEligibility()
@@ -278,6 +275,54 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertNil(session.mcpControlContext)
         let registered = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
         XCTAssertFalse(registered)
+    }
+
+    private func assertExportsIncludePendingReply(in window: WindowState, session: AgentTabSession, sessionID: UUID) async throws {
+        let persistence = window.agentModeViewModel.runtimeSessionStore.persistence
+        let debounce = persistence.debounce
+        let save = TestReleaseFence(name: "hold the autosave during export")
+        persistence.debounce = {
+            await save.enterAndWait()
+            try Task.checkCancellation()
+        }
+        defer {
+            persistence.debounce = debounce
+            save.release()
+        }
+        await session.derivedTranscriptRefreshTask?.value
+        let gate = TestReleaseFence(name: "live reply refresh")
+        AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+            await gate.enterAndWait()
+        }
+        defer {
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+            gate.release()
+        }
+        let reply = "visible fake-provider reply"
+        session.appendItem(AgentChatItem.assistant(reply, sequenceIndex: session.nextSequenceIndex))
+        guard await gate.waitUntilEntered(timeout: 3) else { return }
+        let refresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+        let revision = session.sourceItemsRevision
+        XCTAssertNotEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, revision)
+        let logs = makeManageService(window: window)
+        var finished = false
+        let exports = Task { @MainActor in
+            defer { finished = true }
+            for (op, field) in [("get_log", "transcript_xml"), ("extract_handoff", "handoff_xml")] {
+                let result = try await logs.execute(args: ["op": .string(op), "session_id": .string(sessionID.uuidString)])
+                let xml = try XCTUnwrap(result.objectValue?[field]?.stringValue)
+                XCTAssertTrue(xml.contains(reply), op)
+                XCTAssertEqual(session.sourceItemsRevision, revision)
+                XCTAssertNotEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, revision)
+                XCTAssertFalse(refresh.isCancelled)
+            }
+        }
+        defer { exports.cancel() }
+        try await AsyncTestWait.waitUntil("read live exports without waiting on display or save") { finished }
+        try await exports.value
+        gate.release()
+        await refresh.value
+        XCTAssertEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, revision)
     }
 
     func testDirectSendRequiresMatchingChannelAndRejectsUnregisteredConnections() async {
@@ -1085,6 +1130,79 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
     }
 
+    func testScopedSteerReceiptFollowsRenewedRegistrationOnTheSameActivation() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let sessionID = UUID()
+        let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
+        session.isMCPOriginated = true
+        session.runState = .completed
+        var service = makeService(window: window)
+        var recovered: AgentRunSessionStore.Registration?
+        service.testDispatchSteerInstruction = { _, _, _, vm in
+            let before = try XCTUnwrap(session.mcpControlContext)
+            // Simulate an expired terminal record without waiting for its retention period.
+            await AgentRunSessionStore.cleanup(registration: before.registration)
+            let prepared = await vm.mcpRuntime.prepareWaitTrackingForRunStart(session: session, stopFence: .init(session: session))
+            XCTAssertTrue(prepared)
+            let after = try XCTUnwrap(session.mcpControlContext)
+            XCTAssertEqual(after.activationID, before.activationID)
+            XCTAssertNotEqual(after.registration, before.registration)
+            recovered = after.registration
+            session.runState = .running
+            vm.publishMCPStateChange(for: session)
+            return .startedRun
+        }
+        let result = try await service.execute(args: [
+            "op": .string("steer"), "session_id": .string(sessionID.uuidString),
+            "expected_workspace_id": .string(workspaceID.uuidString), "message": .string("Resume"), "wait": .bool(false)
+        ])
+        XCTAssertEqual(result.objectValue?["status"], .string("running"))
+        XCTAssertEqual(try XCTUnwrap(recovered), session.mcpControlContext?.registration)
+        session.runState = .completed
+        await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+    }
+
+    func testScopedSteerReceiptDoesNotAdoptAReplacementRegistrationAfterDispatch() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let sessionID = UUID()
+        let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
+        session.isMCPOriginated = true
+        session.runState = .completed
+        var count = 0
+        var service = makeService(window: window)
+        service.testDispatchSteerInstruction = { _, _, _, _ in
+            count += 1
+            return .startedRun
+        }
+        service.testAfterSteerDispatchBeforeBookkeeping = { _ in
+            let first = try XCTUnwrap(session.mcpControlContext?.registration)
+            try await viewModel.mcpActivateControlContext(
+                forTabID: session.tabID,
+                sessionID: sessionID,
+                originatingConnectionID: UUID(),
+                startPending: true,
+                markSessionAsMCPOriginated: false,
+                requireInactiveRunState: true
+            )
+            XCTAssertNotEqual(try XCTUnwrap(session.mcpControlContext?.registration), first)
+        }
+        let result = try await service.execute(args: [
+            "op": .string("steer"), "session_id": .string(sessionID.uuidString),
+            "expected_workspace_id": .string(workspaceID.uuidString), "message": .string("Deliver once"), "wait": .bool(false)
+        ])
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(result.objectValue?["status"], .string("expired"))
+        XCTAssertNil(result.objectValue?["assistant_text"])
+        let replacement = try XCTUnwrap(session.mcpControlContext?.registration)
+        let current = await AgentRunSessionStore.currentRegistration(for: sessionID)
+        XCTAssertEqual(current, replacement)
+        await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+    }
+
     func testSteerUnknownSessionIDStillFailsWithoutCreatingRegistration() async throws {
         let window = try await makeWindow()
 
@@ -1251,12 +1369,23 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             await MainActor.run { callerCompletion.isWaiting }
         }
         let acceptedItems = session.items
-        let acceptedTranscript = session.transcript
+        let acceptedRevision = session.sourceItemsRevision
         let acceptedAudit = session.automationTurnAudit
         let acceptedQueue = session.pendingClaudeSteeringInstructions
         XCTAssertEqual(acceptedValue?.objectValue?["_meta"]?.objectValue?["delivery"], .string("queued_claude_interrupt"))
         XCTAssertEqual(acceptedQueue.count, 1)
-        XCTAssertEqual(session.items.last { $0.kind == .user }?.text, "accepted client task")
+        let request = try XCTUnwrap(acceptedItems.last { $0.kind == .user })
+        XCTAssertEqual(request.text, "accepted client task")
+        // Service acceptance precedes off-main transcript publication. Hold the caller until
+        // the canonical snapshot includes this exact request, even without a display reader.
+        try await AsyncTestWait.waitUntil("accepted steer published to the canonical transcript") {
+            await MainActor.run {
+                session.derivedTranscriptSyncState?.sourceItemsRevision == acceptedRevision
+                    && session.transcript.turns.last?.request?.id == request.id
+            }
+        }
+        let acceptedTranscript = session.transcript
+        XCTAssertEqual(acceptedTranscript.turns.last?.request?.id, request.id)
         task.cancel()
         callerCompletion.release()
         do {
@@ -1266,6 +1395,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             XCTAssertTrue(error is CancellationError)
         }
         XCTAssertEqual(session.items, acceptedItems)
+        XCTAssertEqual(session.sourceItemsRevision, acceptedRevision)
         XCTAssertEqual(session.transcript, acceptedTranscript)
         XCTAssertEqual(session.automationTurnAudit, acceptedAudit)
         XCTAssertEqual(session.pendingClaudeSteeringInstructions, acceptedQueue)

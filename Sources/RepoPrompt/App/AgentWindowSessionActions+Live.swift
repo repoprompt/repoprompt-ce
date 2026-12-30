@@ -148,10 +148,16 @@ enum AgentSharedSessionRouter {
                 } else if vm.ui.sharedSession.current?.sessionID != sessionID || vm.ui.sharedSession.current?.isCurrent() != true {
                     _ = vm.presentSharedSessionIfNeeded(tabID: route.tabID)
                 }
+                let wasActive = vm.isAgentModeActive
+                guard !Task.isCancelled, canNavigate(), window.workspaceManager.activeWorkspaceID == route.workspaceID,
+                      window.promptManager.activeComposeTabID == route.tabID,
+                      let projection = vm.ui.sharedSession.current, projection.tabID == route.tabID,
+                      projection.sessionID == sessionID, await projection.prepareForRoute()
+                else { return .tabUnavailable }
                 if !Task.isCancelled, canNavigate(), window.workspaceManager.activeWorkspaceID == route.workspaceID,
                    window.promptManager.activeComposeTabID == route.tabID,
-                   let projection = vm.ui.sharedSession.current, projection.tabID == route.tabID,
-                   projection.sessionID == sessionID, projection.isCurrent(), projection.transcript.snapshot != nil,
+                   !wasActive || vm.isAgentModeActive,
+                   vm.ui.sharedSession.current === projection, projection.isCurrent(), projection.transcript.snapshot != nil,
                    (route.interactionID == nil && (!projection.isRetainedSession || canReadRunningTranscript)) || projection.hasInteractiveRoute
                 {
                     window.finishAgentRoutePresentation(route)
@@ -191,7 +197,7 @@ extension AgentSessionCarrierResolver.RuntimeOwner {
     func cancelHumanRun(target: AgentRunCancelTarget) async -> Bool {
         let vm = location.window.agentModeViewModel
         guard !Task.isCancelled, SessionAdminWindows.isCurrent(self) else { return false }
-        guard target == AgentSharedTurnTarget(session).cancellation else { return false }
+        guard target == AgentSessionRuntimeStore.captureSharedTurnTarget(for: session).cancellation else { return false }
         return await vm.cancelAgentRun(target: target, completion: .terminalPublished)
     }
 }

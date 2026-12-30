@@ -1,0 +1,6 @@
+interface:
+  display_name: "Neon"
+  short_description: "Ask Google Neon through RepoPrompt CE"
+  default_prompt: "Use $neon to give a second opinion on the plan above."
+policy:
+  allow_implicit_invocation: false

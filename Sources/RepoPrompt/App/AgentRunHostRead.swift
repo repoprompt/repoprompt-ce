@@ -381,7 +381,8 @@ extension AgentRunHostAdmission {
                 snapshot: snap,
                 workflow: workflow,
                 delivery: delivery,
-                warning: args["timeout_seconds"] != nil ? "Ignoring timeout_seconds because wait=false; the steering instruction was accepted without waiting." : nil
+                warning: args["timeout_seconds"] != nil ? "Ignoring timeout_seconds because wait=false; the steering instruction was accepted without waiting." : nil,
+                isDispatchReceipt: true
             )
         }
 

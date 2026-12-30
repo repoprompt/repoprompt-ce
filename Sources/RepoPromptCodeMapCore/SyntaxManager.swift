@@ -3,8 +3,6 @@
 //  RepoPrompt
 //
 
-import RepoPromptCodeMapCore
-
 /// App-facing façade for the shared CodeMap syntax engine.
 ///
 /// Grammar ownership, query compilation, parsing, and extraction live in

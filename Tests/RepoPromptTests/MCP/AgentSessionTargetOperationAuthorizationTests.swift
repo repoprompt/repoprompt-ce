@@ -511,6 +511,46 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
     }
 
+    func testGetLogTailStartsAtLatestTurnWithoutChangingDefaultOrder() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let saved = AgentSession(
+            id: UUID(), workspaceID: workspace.id, name: "History",
+            transcript: AgentTranscriptIO.buildTranscript(
+                from: [
+                    .user("Initial task", sequenceIndex: 0), .assistant("First result", sequenceIndex: 1),
+                    .user("More context", sequenceIndex: 2), .assistant("Latest result", sequenceIndex: 3)
+                ],
+                terminalState: .completed
+            ),
+            agentKind: "claudeCode", agentModel: "opus"
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+        let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        var request: [String: Value] = ["op": .string("get_log"), "session_id": .string(saved.id.uuidString), "limit": .int(1)]
+        let first = try await admin.execute(args: request)
+        XCTAssertEqual(first.objectValue?["turn_offset"], .int(0))
+        XCTAssertTrue(first.objectValue?["transcript_xml"]?.stringValue?.contains("First result") == true)
+        request["tail"] = .bool(true)
+        request["expected_workspace_id"] = .string(workspace.id.uuidString)
+        let newest = try await admin.execute(args: request)
+        XCTAssertEqual(newest.objectValue?["workspace_id"], .string(workspace.id.uuidString))
+        XCTAssertEqual(newest.objectValue?["turn_offset"], .int(1))
+        XCTAssertEqual(newest.objectValue?["total_turns"], .int(2))
+        XCTAssertEqual(newest.objectValue?["agent"], .object(["id": .string("claudeCode"), "model": .string("opus")]))
+        let xml = try XCTUnwrap(newest.objectValue?["transcript_xml"]?.stringValue)
+        XCTAssertTrue(xml.contains("Latest result"))
+        XCTAssertFalse(xml.contains("First result"))
+        request["offset"] = .int(1)
+        do {
+            _ = try await admin.execute(args: request)
+            XCTFail("An ambiguous page request must fail.")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertTrue(message?.contains("tail or offset") == true)
+        }
+    }
+
     func testSavedTranscriptExportsNormalizeInterruptedTurnsWithoutRepairingStorage() async throws {
         let window = try await makeWindow(waitForInitialization: true)
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
@@ -525,23 +565,42 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             lastRunState: AgentSessionRunState.running.rawValue
         )
         let service = AgentSessionDataService.shared
+        // Finish the workspace's first index build before inserting the interrupted
+        // session. Otherwise sidebar startup can publish its own write during export.
+        _ = try await service.ensureAgentSessionsFolder(for: workspace)
+        let existingFolder = try await service.existingAgentSessionsFolder(for: workspace)
+        let folder = try XCTUnwrap(existingFolder)
+        _ = try await service.indexedAgentSessionMetadataRecords(for: workspace)
+        await service.test_waitForMetadataIndexReconciliation(forAgentSessionsFolder: folder)
+        let setupWrites = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
         let file = try await service.saveAgentSession(saved, for: workspace)
         let bytes = try Data(contentsOf: file)
         let raw = try JSONDecoder().decode(AgentSession.self, from: bytes)
         XCTAssertEqual(raw.transcript?.turns.last?.terminalState, .running)
-        let folder = file.deletingLastPathComponent()
+        let index = await service.metadataIndexFileURL(forAgentSessionsFolder: folder)
+        let indexBytes = try Data(contentsOf: index)
         let writes = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
+        XCTAssertGreaterThan(writes, setupWrites)
         let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
         let info = try await admin.resolveTranscript(
             reference: id.uuidString, workspace: workspace, targetWindow: window, agentModeVM: window.agentModeViewModel
         )
         XCTAssertFalse(info.isLive)
         XCTAssertEqual(info.transcript.turns.last?.terminalState, .cancelled)
+        let recent = try await admin.execute(args: [
+            "op": .string("list_sessions"), "library": .string("recent"), "query": .string(id.uuidString)
+        ])
+        XCTAssertEqual(try sessionIDs(in: recent), [id.uuidString])
+        XCTAssertEqual(recent.objectValue?["sessions"]?.arrayValue?.first?.objectValue?["state"], .string("idle"))
+        XCTAssertEqual(recent.objectValue?["active_count"], .int(0))
         for (op, field) in [("extract_handoff", "handoff_xml"), ("get_log", "transcript_xml")] {
             let reply = try await admin.execute(args: ["op": .string(op), "session_id": .string(id.uuidString)])
             XCTAssertTrue(reply.objectValue?[field]?.stringValue?.contains("Saved-only transcript") == true)
         }
         XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(try Data(contentsOf: index), indexBytes)
+        let pending = await service.test_pendingMetadataIndexUpdate(forAgentSessionsFolder: folder)
+        XCTAssertNil(pending)
         let writesAfter = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
         XCTAssertEqual(writesAfter, writes)
         guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id) else {
@@ -674,6 +733,62 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let allIDs = try await sessionIDs(in: administrative.execute(args: ["op": .string("list_sessions")]))
         XCTAssertTrue(allIDs.contains(child.uuidString))
         XCTAssertTrue(allIDs.contains(sibling.uuidString))
+    }
+
+    func testLibrarySearchOnlyForAdministrativeClientAndOnlyInTargetWorkspace() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let target = UUID()
+        try await persistSession(id: target, workspace: workspace, parentSessionID: callerSessionID)
+        try await persistSession(id: UUID(), workspace: workspace, parentSessionID: nil)
+        let request: [String: Value] = [
+            "op": .string("list_sessions"), "library": .string("recent"), "query": .string(target.uuidString)
+        ]
+        let scoped = makeManageService(window: window, callerSessionID: callerSessionID)
+        do {
+            _ = try await scoped.execute(args: request)
+            XCTFail("The library must not disclose administrative pin or grouping metadata to a child.")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertTrue(message?.contains("desktop connection") == true)
+        }
+        let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        let result = try await admin.execute(args: request)
+        let ids = try sessionIDs(in: result)
+        XCTAssertEqual(ids, [target.uuidString])
+        XCTAssertEqual(result.objectValue?["workspace_id"], .string(workspace.id.uuidString))
+        XCTAssertEqual(result.objectValue?["matching_count"], .int(1))
+    }
+
+    func testLibraryReadsCurrentPinsAfterMetadataLookup() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let tabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
+        let session = window.agentModeViewModel.session(for: tabID)
+        let id = try XCTUnwrap(window.agentModeViewModel.test_ensureSessionBoundToTab(session))
+        window.promptManager.setComposeTabPinned(false, for: tabID)
+        var admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        admin.testAfterListMetadata = {
+            window.promptManager.setComposeTabPinned(true, for: tabID)
+        }
+        let result = try await admin.execute(args: ["op": .string("list_sessions"), "library": .string("pinned")])
+        XCTAssertEqual(try sessionIDs(in: result), [id.uuidString])
+    }
+
+    func testLibraryRejectsOldIndexDuringWorkspaceActivationEvenBeforeReading() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let service = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        let store = window.agentModeViewModel.sessionIndexStore
+        _ = store.receiveWorkspaceSwitchNotification(workspace)
+        XCTAssertNotEqual(store.sessionIndexOwner, store.latestSessionIndexOwner)
+        do {
+            _ = try await service.execute(args: ["op": .string("list_sessions"), "library": .string("recent")])
+            XCTFail("Do not mix the previous activation's in-memory rows with a new index.")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertTrue(message?.contains("context changed") == true)
+        }
     }
 
     func testChildZeroDoesNotDescribeANonemptyWorkspaceAsEmpty() async throws {

@@ -34,11 +34,12 @@ final class AgentLaneUpdateDisplayAttributionTests: XCTestCase {
         session.fullTranscriptProjection.rowAnchorIndex[marker.id] = .activity(
             turnID: UUID(), spanID: UUID(), activityID: marker.id
         )
+        session.displayProjectionTranscriptRevision = session.remoteTranscriptMutationRevision
         XCTAssertFalse(session.liveItemIDs.contains(marker.id))
         XCTAssertFalse(session.appendAcceptedHostMarker(marker))
         XCTAssertTrue(session.items.isEmpty)
-        session.fullTranscriptProjection = .empty
-        XCTAssertFalse(session.containsHostMarkerID(marker.id))
+        session.transcript = .empty
+        XCTAssertFalse(session.containsHostMarkerID(marker.id), "A retired display anchor cannot outlive canonical retention")
     }
 
     // MARK: - Fixtures

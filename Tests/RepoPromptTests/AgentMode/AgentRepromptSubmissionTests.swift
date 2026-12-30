@@ -1504,6 +1504,136 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         }
     }
 
+    func testQueueingCompletedRewriteRetiresItsPreparation() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        let vm = fixture.viewModel
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.installRunID(UUID())
+        session.runState = .running
+        fixture.enableReprompt()
+        vm.selectWorkflow(AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "Inspect this"))
+        let gate = AgentRepromptStartGate()
+        defer { Task { await gate.release() } }
+        vm.repromptService = .init(transport: { _, _, publish in
+            try await publish("Partial")
+            _ = await gate.wait()
+            try await publish(" rewrite")
+        })
+        XCTAssertTrue(try fixture.begin(text: "First draft"))
+        try await AsyncTestWait.waitUntil("partial rewrite", timeout: 5) { session.draftText == "Partial" }
+        let operation = try XCTUnwrap(vm.repromptOperation)
+        guard case .refused = vm.enqueueComposerMessage(tabID: session.tabID) else {
+            return XCTFail("Queue accepted a partial rewrite")
+        }
+        XCTAssertTrue(vm.repromptOperation === operation)
+        XCTAssertEqual(operation.phase, .generating)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+
+        await gate.release()
+        try await ready(fixture)
+
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID), .queued)
+        XCTAssertNil(vm.repromptOperation)
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertTrue(try fixture.begin(text: "Second draft"))
+        XCTAssertEqual(vm.repromptOperation?.rawDraft, "Second draft")
+    }
+
+    func testChangingWorkflowDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        try await checkExecutionChangeDuringAutomaticReprompt { fixture in
+            let workflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "Inspect this")
+            fixture.viewModel.selectWorkflow(workflow)
+            XCTAssertEqual(fixture.session.selectedWorkflow, workflow)
+        }
+    }
+
+    func testChangingUsageBalancingDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        try await checkExecutionChangeDuringAutomaticReprompt { fixture in
+            let enabled = fixture.store.modelRouterConfiguration().usageBalancing.enabled
+            fixture.store.setUsageBalancingEnabled(!enabled)
+        }
+    }
+
+    func testChangingAutoWorkflowDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        try await checkExecutionChangeDuringAutomaticReprompt { fixture in
+            let enabled = fixture.store.autoWorkflowConfiguration().enabled
+            fixture.store.setAutoWorkflowEnabled(!enabled)
+        }
+    }
+
+    func testChangingClaudeEffortDuringAutomaticRepromptKeepsRewriteForReview() async throws {
+        try await checkExecutionChangeDuringAutomaticReprompt(
+            configureSession: { fixture in
+                fixture.session.selectedAgent = .claudeCode
+                fixture.session.selectedModelRaw = "claude-opus-5-5"
+                fixture.viewModel.applySessionToBindings(fixture.session)
+                fixture.viewModel.setClaudeEffortLevel(.medium)
+            },
+            change: { fixture in
+                fixture.viewModel.setClaudeEffortLevel(.high)
+            }
+        )
+    }
+
+    func testIdleSessionWithBusyRewriteReturnsNotEligibleWhenQueueing() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        let vm = fixture.viewModel
+        fixture.enableReprompt()
+        let gate = AgentRepromptStartGate()
+        defer { Task { await gate.release() } }
+        vm.repromptService = .init(transport: { _, _, publish in
+            try await publish("Partial")
+            _ = await gate.wait()
+            try await publish(" rewrite")
+        })
+        XCTAssertTrue(try fixture.begin(text: "First draft"))
+        try await AsyncTestWait.waitUntil("partial rewrite", timeout: 5) { session.draftText == "Partial" }
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID), .notEligible)
+        await gate.release()
+    }
+
+    private func checkExecutionChangeDuringAutomaticReprompt(
+        configureSession: (AgentRepromptTestFixture) -> Void = { _ in },
+        change: (AgentRepromptTestFixture) -> Void
+    ) async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        configureSession(fixture)
+        fixture.enableReprompt()
+        fixture.viewModel.setRepromptMode(.sendAutomatically)
+        let vm = fixture.viewModel
+        let gate = AgentRepromptStartGate()
+        defer { Task { await gate.release() } }
+        vm.repromptService = .init(transport: { _, _, publish in
+            try await publish("Partial")
+            _ = await gate.wait()
+            try await publish(" rewrite")
+        })
+
+        XCTAssertTrue(try fixture.begin(text: "Original"))
+        try await AsyncTestWait.waitUntil("partial rewrite", timeout: 5) { fixture.session.draftText == "Partial" }
+        let operation = try XCTUnwrap(vm.repromptOperation)
+        change(fixture)
+        vm.invalidateRepromptIfNeeded()
+        XCTAssertTrue(vm.repromptOperation === operation)
+        XCTAssertTrue(operation.requiresExecutionReview)
+
+        await gate.release()
+        try await AsyncTestWait.waitUntil("completed rewrite", timeout: 5) { operation.phase == .completed }
+        XCTAssertEqual(fixture.session.draftText, "Partial rewrite")
+        XCTAssertNil(vm.repromptUIStore.autoSendRequests[fixture.session.tabID])
+        XCTAssertFalse(try fixture.begin(text: fixture.session.draftText))
+        let claim = try fixture.claim(text: fixture.session.draftText, local: true)
+        defer { vm.releaseComposerSubmitClaim(claim) }
+        XCTAssertEqual(vm.repromptDispatchTexts[claim.attempt.id], "Partial rewrite")
+    }
+
     func testSwitchingSessionsDoesNotInterruptARewrite() async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }

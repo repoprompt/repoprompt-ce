@@ -209,21 +209,21 @@ enum CommandCenterConversationHost {
         return CommandCenterConversationModel.Source(
             isCurrent: isCurrent,
             snapshot: { limit in
-                guard isCurrent(), !session.terminalCommitInProgress else { return nil }
+                guard isCurrent() else { return nil }
+                let tail = AgentSessionRuntimeStore.readConversationTailSnapshot(for: session)
+                guard !tail.terminalCommitInProgress else { return nil }
                 let display = CommandCenterConversationRows.build(
-                    transcript: session.transcript, working: session.items,
+                    transcript: tail.transcript, working: tail.workingItems,
                     limit: limit
                 )
                 return .init(
                     windowID: window.windowID, workspaceID: owner.location.workspaceID,
-                    tabID: session.tabID, title: window.workspaceManager.workspace(withID: owner.location.workspaceID)?
-                        .composeTabs.first(where: { $0.id == session.tabID && $0.activeAgentSessionID == owner.location.sessionID })?.name ?? owner.location.tab.name,
-                    provider: "\(session.selectedAgent.displayName) · \(session.selectedModelRaw)",
-                    runState: session.runState.rawValue,
+                    tabID: tail.tabID, title: window.workspaceManager.workspace(withID: owner.location.workspaceID)?
+                        .composeTabs.first(where: { $0.id == tail.tabID && $0.activeAgentSessionID == owner.location.sessionID })?.name ?? owner.location.tab.name,
+                    provider: "\(tail.selectedAgent.displayName) · \(tail.selectedModelRaw)",
+                    runState: tail.runState.rawValue,
                     rows: display.rows, hasEarlierRows: display.hasEarlier,
-                    hasPendingInteraction: session.hasPendingQuestionUI || session.pendingApproval != nil
-                        || session.pendingPermissionsRequest != nil || session.pendingApplyEditsReview != nil
-                        || session.pendingWorktreeMergeReview != nil || session.pendingCodexHookReview != nil
+                    hasPendingInteraction: tail.hasPendingInteraction
                 )
             },
             observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }
@@ -282,21 +282,22 @@ enum CommandCenterConversationHost {
         return CommandCenterConversationModel.Source(
             isCurrent: isCurrent,
             snapshot: { limit in
-                guard isCurrent(), !session.terminalCommitInProgress else { return nil }
+                guard isCurrent(),
+                      let tail = writer.readConversationTailSnapshot(),
+                      !tail.terminalCommitInProgress
+                else { return nil }
                 let display = CommandCenterConversationRows.build(
-                    transcript: session.transcript, working: session.items,
+                    transcript: tail.transcript, working: tail.workingItems,
                     limit: limit
                 )
                 let title = AgentMCPCanonicalSessionResolver.displayName(for: writer, fallback: fallbackTitle)
                 return .init(
                     windowID: nil, workspaceID: workspaceID,
-                    tabID: session.tabID, title: title,
-                    provider: "\(session.selectedAgent.displayName) · \(session.selectedModelRaw)",
-                    runState: session.runState.rawValue,
+                    tabID: tail.tabID, title: title,
+                    provider: "\(tail.selectedAgent.displayName) · \(tail.selectedModelRaw)",
+                    runState: tail.runState.rawValue,
                     rows: display.rows, hasEarlierRows: display.hasEarlier,
-                    hasPendingInteraction: session.hasPendingQuestionUI || session.pendingApproval != nil
-                        || session.pendingPermissionsRequest != nil || session.pendingApplyEditsReview != nil
-                        || session.pendingWorktreeMergeReview != nil || session.pendingCodexHookReview != nil
+                    hasPendingInteraction: tail.hasPendingInteraction
                 )
             },
             observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }

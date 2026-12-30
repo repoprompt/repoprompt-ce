@@ -1608,7 +1608,8 @@ package actor CodeMapRootManifestStore {
         }
         let snapshot = try? CodeMapRootManifestCodec.decodeStored(
             data,
-            filenameDigest: name
+            filenameDigest: name,
+            prevalidatedChecksum: true
         )
         guard let snapshot, snapshot.namespace == namespace else {
             return (identity, nil, UInt64(identity.size))
@@ -2369,7 +2370,11 @@ package actor CodeMapRootManifestStore {
             #if DEBUG
                 debugScanDecodeCount += 1
             #endif
-            let snapshot = try CodeMapRootManifestCodec.decodeStored(data, filenameDigest: name)
+            let snapshot = try CodeMapRootManifestCodec.decodeStored(
+                data,
+                filenameDigest: name,
+                prevalidatedChecksum: true
+            )
             guard snapshot.namespace.shard == shardName,
                   snapshot.records.count <= policy.maximumRecordCountPerManifest
             else { return .corrupt }

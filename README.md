@@ -148,6 +148,9 @@ is unchanged and does not use the generated workspace.
   worktrees and `.worktreeinclude` local file copying.
 - **MCP server and CLI integration**: Connect external MCP-compatible tools and
   CLI agents to RepoPrompt CE's repository context and agent harness.
+- **[ChatGPT desktop plugin](docs/chatgpt-plugin.md)** lets you pick an open CE
+  tab, inspect Git changes and review selected source before sharing it in chat.
+  Install it from Settings → MCP Server → ChatGPT desktop.
 - **Multi-root workspaces**: Work across related repositories, packages, and
   documentation folders in one workspace.
 - **Reviewable handoffs**: Inspect and refine selected context before sending it

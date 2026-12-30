@@ -39,7 +39,7 @@ required_dirs=(
   "Sources/RepoPromptExecutable"
   "Sources/RepoPrompt/Features"
   "Sources/RepoPrompt/Infrastructure"
-  "Sources/RepoPromptFoundation/SyntaxParsing"
+  "Sources/RepoPromptCodeMapCore"
   "Sources/RepoPromptShared/MCP"
   "Sources/RepoPromptWorkspaceCore"
   "Sources/RepoPromptDomainRuntime"
@@ -779,10 +779,10 @@ fi
 # 4. Parser fixtures and sample parser inputs must not live in app source.
 print_matches \
   "parser fixture/test directory found under app syntax parsing source" \
-  find Sources/RepoPromptFoundation/SyntaxParsing -type d \( -iname '*fixture*' -o -iname '*test*' \) -print
+  find Sources/RepoPromptCodeMapCore -type d \( -iname '*fixture*' -o -iname '*test*' \) -print
 print_matches \
   "parser fixture-like sample input found under app syntax parsing source" \
-  find Sources/RepoPromptFoundation/SyntaxParsing -type f \( \
+  find Sources/RepoPromptCodeMapCore -type f \( \
     -iname '*fixture*' -o -iname '*test*' -o \
     -name '*.dart' -o -name '*.go' -o -name '*.java' -o -name '*.js' -o -name '*.jsx' -o \
     -name '*.py' -o -name '*.rb' -o -name '*.rs' -o -name '*.ts' -o -name '*.tsx' -o \
@@ -866,7 +866,7 @@ fi
 # The view model exposes a source-compatibility typealias for the same owner.
 agent_tab_session_source="Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift"
 agent_mode_types_source="Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+Types.swift"
-if ! grep -q -F 'final class AgentTabSession:' "$agent_tab_session_source"; then
+if ! grep -q -E '^[[:space:]]*package[[:space:]]+final[[:space:]]+class[[:space:]]+AgentTabSession[[:space:]]*[:{]' "$agent_tab_session_source"; then
   fail "required AgentTabSession runtime owner missing: $agent_tab_session_source"
 fi
 if ! grep -q -F 'typealias TabSession = AgentTabSession' "$agent_mode_types_source"; then
@@ -929,7 +929,10 @@ allowed_tracked_docs=(
   "docs/architecture/source-layout.md"
   "docs/architecture/workspace-colors.md"
   "docs/architecture/xcode-workspace.md"
+  "docs/chatgpt-plugin.md"
   "docs/designs/cross-restart-durability-root-search-cas-2026-06-25.md"
+  "docs/images/chatgpt-conversation.png"
+  "docs/images/chatgpt-workspaces.png"
   "docs/mcp-progress.md"
   "docs/migrations/swift-6-2-concurrency-migration-2026-07-18.md"
   "docs/migrations/swift-6-2-concurrency/migration-ledger.md"

@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import os
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import XCTest
 
@@ -1130,5 +1131,127 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
         XCTAssertEqual(outcome, .released)
         XCTAssertGreaterThanOrEqual(delegate.drainedWorktrees, 1)
+    }
+
+    func testLiveReadsValidateOnlyClaimedScopesAndRejectReacquisition() {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let other = store.makeScope()
+        let tabID = UUID(), sessionID = UUID(), workspaceID = UUID()
+        let session = scope.makeSession(tabID: tabID)
+        let binding = AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
+        session.installPersistentSessionBinding(binding)
+        scope.replaceSessions([tabID: session])
+        guard case let .unique(writer) = store.resolveWriter(workspaceID: workspaceID, sessionID: sessionID) else {
+            return XCTFail("Expected the original writer")
+        }
+        #if DEBUG
+            var visits = 0
+            store.test_onWriterScopeVisit = { visits += 1 }
+            XCTAssertNotNil(writer.readConversationTailSnapshot())
+            store.test_onWriterScopeVisit = nil
+            XCTAssertEqual(visits, 1, "Unrelated scopes must not be visited for each live read")
+        #endif
+        XCTAssertNil(writer.readSharedTurnTarget(forSubmission: true))
+        XCTAssertNotNil(writer.readSharedTurnTarget(), "Stop can still target the loading session")
+        let replica = other.makeSession(tabID: tabID)
+        replica.installPersistentSessionBinding(binding)
+        other.replaceSessions([tabID: replica])
+        XCTAssertNil(writer.readPeerReadiness())
+        XCTAssertNil(writer.readConversationTailSnapshot())
+        other.replaceSessions([:])
+        XCTAssertNotNil(writer.readPeerReadiness())
+
+        session.beginPersistentBindingTransition()
+        XCTAssertNil(writer.readLiveTranscriptState())
+        session.installPersistentSessionBinding(binding)
+        guard case let .unique(rebound) = store.resolveWriter(workspaceID: workspaceID, sessionID: sessionID) else {
+            return XCTFail("Expected the same session to own a new incarnation")
+        }
+        XCTAssertTrue(writer.session === rebound.session)
+        XCTAssertNotEqual(writer.identity, rebound.identity)
+        XCTAssertNil(writer.readLiveTranscriptState())
+        XCTAssertNotNil(rebound.readLiveTranscriptState())
+    }
+
+    func testWriterValueReadBoundaryProjectsSnapshotsTracksPendingMutationsAndFencesStaleOwners() throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        let session = scope.makeSession(tabID: UUID())
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        session.selectedAgent = .codexExec
+        session.selectedModelRaw = "gpt-5.4"
+        session.selectedReasoningEffortRaw = "high"
+        session.runState = .running
+        session.runningStatusText = "  Running tool  "
+        scope.replaceSessions([session.tabID: session])
+
+        guard case let .unique(writer) = store.resolveWriter(workspaceID: workspaceID, sessionID: sessionID) else {
+            return XCTFail("Expected unique writer")
+        }
+
+        // 1. Live transcript state reflects pending raw mutations even before derived sync completes.
+        session.appendItem(.init(kind: .user, text: "Inspect runtime", sequenceIndex: 0))
+        let liveBefore = try XCTUnwrap(writer.readLiveTranscriptState())
+        XCTAssertEqual(liveBefore.sessionID, sessionID)
+        XCTAssertEqual(liveBefore.workspaceID, workspaceID)
+        XCTAssertEqual(liveBefore.selectedAgent, .codexExec)
+        XCTAssertEqual(liveBefore.selectedModelRaw, "gpt-5.4")
+        XCTAssertEqual(liveBefore.transcript.turns.count, 1)
+        XCTAssertEqual(liveBefore.transcript.turns.first?.request?.text, "Inspect runtime")
+
+        session.appendItem(.init(kind: .assistant, text: "Streaming answer", sequenceIndex: 1, isStreaming: true))
+        let liveAfter = try XCTUnwrap(writer.readLiveTranscriptState())
+        XCTAssertNotEqual(liveAfter.mutationRevision, liveBefore.mutationRevision)
+        XCTAssertEqual(liveAfter.transcript.turns.first?.allActivities.last?.text, "Streaming answer")
+        XCTAssertTrue(liveBefore.transcript.allActivities.isEmpty, "The prior read must stay frozen")
+
+        // 2. Peer snapshot, shared turn target, ask-user draft, and conversation tail read cleanly.
+        let interactionID = UUID()
+        let question = AgentAskUserQuestion(id: "q1", question: "Proceed?", options: [])
+        let interaction = AgentAskUserInteraction(id: interactionID, questions: [question])
+        var pendingAskUser = AgentAskUserPendingState(interaction: interaction)
+        pendingAskUser.draftsByQuestionID["q1"] = AgentAskUserDraft(customResponse: "Yes")
+        session.pendingAskUser = pendingAskUser
+
+        let peer = try XCTUnwrap(writer.readPeerTranscriptSnapshot())
+        XCTAssertEqual(peer.identity, writer.identity)
+        XCTAssertEqual(peer.runState, .running)
+        XCTAssertEqual(peer.runningStatusText, "Running tool")
+        XCTAssertEqual(peer.selectedAgent, .codexExec)
+        XCTAssertEqual(peer.selectedModelRaw, "gpt-5.4")
+        XCTAssertEqual(peer.selectedReasoningEffortRaw, "high")
+        XCTAssertEqual(peer.pendingInteraction, .askUser(pendingAskUser))
+        XCTAssertEqual(writer.readPendingAskUser(), pendingAskUser)
+        XCTAssertEqual(writer.readSharedTurnTarget(forSubmission: true), peer.turnTarget)
+        XCTAssertTrue(AgentSessionRuntimeStore.permitsSubmission(peer.turnTarget, to: session))
+        XCTAssertEqual(writer.readSharedTurnTarget(), peer.turnTarget)
+        XCTAssertEqual(writer.readAskUserDraft(interactionID: interactionID, questionID: "q1")?.customResponse, "Yes")
+        XCTAssertNil(writer.readAskUserDraft(interactionID: interactionID, questionID: "unknown"))
+        XCTAssertNil(writer.readAskUserDraft(interactionID: UUID(), questionID: "q1"))
+
+        let tail = try XCTUnwrap(writer.readConversationTailSnapshot())
+        XCTAssertEqual(tail.tabID, session.tabID)
+        XCTAssertEqual(tail.runState, .running)
+        XCTAssertTrue(tail.hasPendingInteraction)
+        XCTAssertEqual(tail.workingItems.count, 2)
+
+        // Changing model invalidates the captured shared turn target.
+        session.selectedModelRaw = "gpt-5.3"
+        XCTAssertFalse(AgentSessionRuntimeStore.permitsSubmission(peer.turnTarget, to: session))
+
+        // 3. Stale writer fails closed across every value read method.
+        scope.replaceSessions([:])
+        XCTAssertNil(writer.readLiveTranscriptState())
+        XCTAssertNil(writer.readPeerReadiness())
+        XCTAssertNil(writer.readPeerTranscriptSnapshot())
+        XCTAssertNil(writer.readConversationTailSnapshot())
+        XCTAssertNil(writer.readSharedTurnTarget())
+        XCTAssertNil(writer.readAskUserDraft(interactionID: interactionID, questionID: "q1"))
+        XCTAssertNil(writer.readPendingAskUser())
     }
 }

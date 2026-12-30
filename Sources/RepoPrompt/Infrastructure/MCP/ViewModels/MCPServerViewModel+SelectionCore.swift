@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore

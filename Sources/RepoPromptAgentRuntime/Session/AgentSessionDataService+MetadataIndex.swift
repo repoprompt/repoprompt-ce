@@ -315,17 +315,21 @@ package extension AgentSessionDataService {
             if !published { unlinkat(directory, temporary, 0) }
         }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let cachedEncodedEntries = state.encodedEntriesByID
         let write = Task.detached(priority: .utility) {
-            let data = try JSONEncoder().encode(snapshot)
-            try handle.write(contentsOf: data)
+            let encoded = try Self.encodeMetadataIndexIncrementally(
+                snapshot,
+                cachedEntries: cachedEncodedEntries
+            )
+            try handle.write(contentsOf: encoded.data)
             try handle.close()
-            return data.count
+            return encoded
         }
+        let encodedResult = try await write.value
         #if DEBUG
-            let byteCount = try await write.value
+            let byteCount = encodedResult.data.count
+            metadataIndexRecordEncodeCountForTesting += encodedResult.encodedRecordCount
             await testBeforeMetadataIndexCommit?()
-        #else
-            _ = try await write.value
         #endif
         // No suspension between verifying the owner and the atomic rename.
         try requireCurrentIndex(state, key: key)
@@ -333,6 +337,7 @@ package extension AgentSessionDataService {
         guard renameat(directory, temporary, directory, destination.lastPathComponent) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        state.encodedEntriesByID = encodedResult.updatedCache
         published = true
         #if DEBUG
             metadataIndexWriteCountsByFolder[key, default: 0] += 1
@@ -1002,4 +1007,83 @@ package extension AgentSessionDataService {
         }
         return unresolved
     }
+
+    private struct IncrementalEncodedMetadataIndex {
+        let data: Data
+        let updatedCache: [UUID: CachedEncodedMetadataEntry]
+        let encodedRecordCount: Int
+    }
+
+    /// Re-encodes only metadata entries that changed since the previous write, reusing cached
+    /// UTF-8 JSON payloads for unchanged records while emitting schema-identical JSON.
+    private nonisolated static func encodeMetadataIndexIncrementally(
+        _ snapshot: AgentSessionMetadataIndex,
+        cachedEntries: [UUID: CachedEncodedMetadataEntry]
+    ) throws -> IncrementalEncodedMetadataIndex {
+        let encoder = JSONEncoder()
+        var entryPayloads: [Data] = []
+        entryPayloads.reserveCapacity(snapshot.entries.count)
+        var updatedCache: [UUID: CachedEncodedMetadataEntry] = [:]
+        updatedCache.reserveCapacity(snapshot.entries.count)
+        var encodedRecordCount = 0
+        var entriesTotalBytes = 0
+
+        for record in snapshot.entries {
+            let jsonBytes: Data
+            if let cached = cachedEntries[record.id], cached.record == record {
+                jsonBytes = cached.jsonBytes
+                updatedCache[record.id] = cached
+            } else {
+                jsonBytes = try encoder.encode(record)
+                updatedCache[record.id] = CachedEncodedMetadataEntry(record: record, jsonBytes: jsonBytes)
+                encodedRecordCount += 1
+            }
+            entryPayloads.append(jsonBytes)
+            entriesTotalBytes += jsonBytes.count
+        }
+
+        let generatedAtBytes = try encoder.encode(snapshot.generatedAt)
+        let lastReconciledAtBytes = try snapshot.lastReconciledAt.map { try encoder.encode($0) }
+        let quarantinedBytes = try encoder.encode(snapshot.quarantinedFiles)
+
+        let estimatedSize = 128
+            + generatedAtBytes.count
+            + (lastReconciledAtBytes?.count ?? 0)
+            + quarantinedBytes.count
+            + entriesTotalBytes
+            + max(0, entryPayloads.count - 1)
+
+        var data = Data()
+        data.reserveCapacity(estimatedSize)
+        data.append(contentsOf: "{\"schemaVersion\":".utf8)
+        data.append(contentsOf: String(snapshot.schemaVersion).utf8)
+        data.append(contentsOf: ",\"generatedAt\":".utf8)
+        data.append(generatedAtBytes)
+        if let lastReconciledAtBytes {
+            data.append(contentsOf: ",\"lastReconciledAt\":".utf8)
+            data.append(lastReconciledAtBytes)
+        }
+        data.append(contentsOf: ",\"entries\":[".utf8)
+        for index in entryPayloads.indices {
+            if index > 0 {
+                data.append(UInt8(ascii: ","))
+            }
+            data.append(entryPayloads[index])
+        }
+        data.append(contentsOf: "],\"quarantinedFiles\":".utf8)
+        data.append(quarantinedBytes)
+        data.append(UInt8(ascii: "}"))
+
+        return IncrementalEncodedMetadataIndex(
+            data: data,
+            updatedCache: updatedCache,
+            encodedRecordCount: encodedRecordCount
+        )
+    }
+
+    #if DEBUG
+        func metadataIndexRecordEncodeCountForTestingSnapshot() -> Int {
+            metadataIndexRecordEncodeCountForTesting
+        }
+    #endif
 }

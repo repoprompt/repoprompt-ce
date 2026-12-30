@@ -21,6 +21,28 @@ final class AgentSessionHostDrainTestOwner: AgentSessionDrainOwner {}
 
 @MainActor
 final class AgentSessionRuntimeStoreTests: XCTestCase {
+    func testPeerCapturesRowsAfterSynchronousDisplayCatchUp() throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        scope.observation.coalescesDerivedRefresh = { false }
+        let session = scope.makeSession(tabID: UUID())
+        let workspaceID = UUID(), sessionID = UUID()
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        scope.replaceSessions([session.tabID: session])
+        session.setItemsSilently([.user("Before the peer attached", sequenceIndex: 0)], reason: .testOverride)
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, buildDisplayProjection: false)
+        XCTAssertEqual(session.transcript.turns.first?.request?.text, "Before the peer attached")
+        XCTAssertTrue(session.workingTranscriptProjection.workingRows.isEmpty)
+        guard case let .unique(writer) = store.resolveWriter(workspaceID: workspaceID, sessionID: sessionID) else {
+            return XCTFail("Expected a unique peer writer")
+        }
+        let reader = AgentRunningSessionTranscript(writer: writer, title: "Peer")
+        XCTAssertNil(session.derivedTranscriptRefreshTask)
+        XCTAssertEqual(try XCTUnwrap(reader.snapshot).workingRows.map(\.text), ["Before the peer attached"])
+    }
+
     func testRunningTranscriptSheetObservesPresentationAndDismissalOfTheSameWriter() {
         let runtime = AgentSessionRuntimeStore()
         let scope = runtime.makeScope()

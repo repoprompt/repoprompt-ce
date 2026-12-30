@@ -1,0 +1,32 @@
+{
+  "name": "repoprompt-ce",
+  "version": "1.1.0",
+  "description": "Connect ChatGPT on this Mac to RepoPrompt CE's open projects, code context, Git changes, Oracle conversations and agent sessions.",
+  "author": { "name": "RepoPrompt CE contributors" },
+  "repository": "https://github.com/repoprompt/repoprompt-ce",
+  "license": "Apache-2.0",
+  "keywords": ["repoprompt", "rpce", "code", "context", "git", "oracle", "mcp", "opus", "neon"],
+  "requires_local_executor": true,
+  "skills": "./skills/",
+  "extensions": {
+    "com.openai": { "onboardingSkill": "./skills/setup/SKILL.md" }
+  },
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "RepoPrompt CE",
+    "shortDescription": "Browse sessions, review code and ask other models",
+    "longDescription": "Browse workspaces and pinned sessions. Search transcripts, review changes, prepare code context or send a task to an available CE model. Choose Opus, Neon or Ask Model for another perspective. Requires RepoPrompt CE on this Mac with MCP enabled. Tool results enter the conversation. Configured providers may charge for runs.",
+    "developerName": "RepoPrompt CE contributors",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "brandColor": "#C34C25",
+    "composerIcon": "./assets/repoprompt.png",
+    "logo": "./assets/repoprompt.png",
+    "websiteURL": "https://github.com/repoprompt/repoprompt-ce",
+    "defaultPrompt": [
+      "Open the RepoPrompt workspace and show my recent sessions.",
+      "Review my uncommitted changes, including the callers and tests they affect.",
+      "Which models can I use in this workspace?"
+    ]
+  }
+}

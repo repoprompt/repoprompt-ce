@@ -251,4 +251,59 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
             XCTAssertEqual(ids, expectedOrder)
         }
     }
+
+    func testIncrementalMetadataIndexEncodingReusesUnchangedEntriesAndRoundTrips() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentSessionIndexIncremental-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let workspace = AgentSessionWorkspaceDescriptor(
+            id: UUID(),
+            name: "Incremental Index",
+            customStoragePath: root
+        )
+        let service = AgentSessionDataService()
+        let baseDate = Date(timeIntervalSinceReferenceDate: 800_000_000)
+
+        var sessions = (0 ..< 10).map { offset in
+            AgentSession(
+                id: UUID(),
+                workspaceID: workspace.id,
+                name: "Session \(offset)",
+                savedAt: baseDate.addingTimeInterval(Double(offset * 10)),
+                itemCount: offset,
+                lastUserMessageAt: baseDate.addingTimeInterval(Double(offset * 10)),
+                autoEditEnabled: true
+            )
+        }
+        for session in sessions {
+            _ = try await service.saveAgentSession(session, for: workspace, preparation: .alreadyCanonicalTranscript)
+        }
+
+        let countAfterInitialSaves = await service.metadataIndexRecordEncodeCountForTestingSnapshot()
+        XCTAssertGreaterThan(countAfterInitialSaves, 0)
+
+        // Update only one session; incremental encoding must re-encode only that 1 record.
+        sessions[3].name = "Session 3 Updated"
+        sessions[3].itemCount = 42
+        sessions[3].savedAt = baseDate.addingTimeInterval(500)
+        _ = try await service.saveAgentSession(sessions[3], for: workspace, preparation: .alreadyCanonicalTranscript)
+
+        let countAfterSingleUpdate = await service.metadataIndexRecordEncodeCountForTestingSnapshot()
+        XCTAssertEqual(
+            countAfterSingleUpdate - countAfterInitialSaves,
+            1,
+            "Updating one session must re-encode only that single metadata record"
+        )
+
+        let folder = root.appendingPathComponent("AgentSessions", isDirectory: true)
+        let diskIndex = try JSONDecoder().decode(
+            AgentSessionMetadataIndex.self,
+            from: Data(contentsOf: folder.appendingPathComponent("AgentSessionIndex.json"))
+        )
+        XCTAssertEqual(diskIndex.entries.count, 10)
+        XCTAssertEqual(diskIndex.entries.first(where: { $0.id == sessions[3].id })?.name, "Session 3 Updated")
+        XCTAssertEqual(diskIndex.entries.first(where: { $0.id == sessions[3].id })?.itemCount, 42)
+        XCTAssertTrue(diskIndex.entries.isSortedForAgentSessionMetadataIndex())
+    }
 }

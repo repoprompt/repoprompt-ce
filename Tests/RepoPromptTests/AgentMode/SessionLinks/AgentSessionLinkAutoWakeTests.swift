@@ -2784,6 +2784,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             return
         }
         var remoteSubmission: Task<RemoteCommandResponse, Error>?
+        var hiddenRowID: UUID?
         defer { remoteSubmission?.cancel() }
         if linkedSend == nil {
             switch submission {
@@ -2804,7 +2805,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 )
                 agent.releaseComposerSubmitClaim(claim)
                 guard result == .submitted else { return XCTFail("Expected dispatch during transcript reconciliation: \(result)") }
-                XCTAssertFalse(session.items.contains { $0.id == hidden.id })
+                hiddenRowID = hidden.id
             case .remoteFollowUp:
                 let service = WindowRemoteAgentControlService(windowStatesManager: .shared)
                 remoteSubmission = Task {
@@ -2833,6 +2834,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let routingReceipt = try await routeScriptedHostProvider(session)
         try await gate.waitUntilEntered()
+        if submission == .composerWithHiddenRow {
+            // Startup mutates the save token. Reconcile the exact writer with the provider
+            // holding the accepted message, before it can produce its first reply.
+            let hiddenID = try XCTUnwrap(hiddenRowID)
+            try await host.scope.persistence.flushSaveRequired(writer: command.writer).get()
+            XCTAssertFalse(session.items.contains { $0.id == hiddenID })
+            XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == prompt })
+        }
         if submission != .composer {
             if let remoteSubmission {
                 let response = try await remoteSubmission.value
@@ -3031,13 +3040,22 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 installed[sibling.tabID] = sibling
                 host.scope.replaceSessions(installed)
                 let siblingWriter = try host.scope.admit(session: sibling).identity
-                let deletion = Task { try await AgentSessionDataService.shared.deleteAgentSession(id: sessionID, for: workspace) }
-                try await AsyncTestWait.waitUntil("commit deletion and capture the detached drain") {
-                    host.scope.sessionRemovalDrains[ObjectIdentifier(session)] != nil
+                // A completed drain removes itself from the registry. Capture this writer's
+                // drain after provider cancellation and before its terminal commit.
+                let execution = try XCTUnwrap(host.scope.execution)
+                let previous = execution.testBeforeCancellationCommit
+                var capturedDrain: AgentSessionHostDrainRuntime?
+                execution.testBeforeCancellationCommit = { current in
+                    if current === session {
+                        capturedDrain = host.scope.sessionRemovalDrains[ObjectIdentifier(current)]
+                        gate.release()
+                    }
+                    await previous?(current)
                 }
-                let drain = try XCTUnwrap(host.scope.sessionRemovalDrains[ObjectIdentifier(session)])
-                gate.release()
-                try await deletion.value
+                defer { execution.testBeforeCancellationCommit = previous }
+                try await AgentSessionDataService.shared.deleteAgentSession(id: sessionID, for: workspace)
+                let drain = try XCTUnwrap(capturedDrain)
+                XCTAssertEqual(drain.sessionRemoval, .deletion)
                 let acknowledgement = await drain.wait(until: ContinuousClock.now.advanced(by: .seconds(2)))
                 XCTAssertEqual(acknowledgement, .released)
                 XCTAssertEqual(session.runState, .cancelled)
@@ -6708,9 +6726,15 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             )
             var handoffResults: [Bool] = []
             harness.pendingHandoffSendOutcome = { _, sent in handoffResults.append(sent) }
-            var releaseMCP: CheckedContinuation<Bool, Never>?
+            // Signal entry directly. Stop cancels the send task, but the test must keep the
+            // original preparation suspended until the new ownership state is in place.
+            let enteredMCP = AgentSessionLinkStopSignal<Bool>()
+            let releaseMCP = AgentSessionLinkStopSignal<Bool>()
             let runner = CodexIntegratedAgentModeRunner(
-                mcpServerEnabler: { await withCheckedContinuation { releaseMCP = $0 } },
+                mcpServerEnabler: {
+                    enteredMCP.finish(true)
+                    return await releaseMCP.value()
+                },
                 codexCoordinator: fixture.viewModel.test_codexCoordinator, hooks: harness.hooks
             )
             // Only an admitted serial submission may send files on an existing attempt.
@@ -6727,13 +6751,18 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             }
             defer { if let ticket = fallback?.dispatchTicket { session.codexDispatchSerialGate.finish(ticket) } }
             let task = Task {
-                await runner.startRun(
+                defer { enteredMCP.finish(false) }
+                return await runner.startRun(
                     tabID: fixture.tabID, session: session, origin: origin,
                     initialMessageForRun: "preserve startup", attachments: [attachment], fallbackContext: fallback,
                     selfCompactDispatchID: noteID
                 )
             }
-            try await AsyncTestWait.waitUntil("Codex MCP preparation held") { releaseMCP != nil }
+            defer {
+                task.cancel()
+                releaseMCP.finish(false)
+            }
+            guard await enteredMCP.value() else { return XCTFail("Codex returned before MCP preparation: \(drift)") }
             let originalOwnership = try XCTUnwrap(session.activeRunOwnership)
             let originalTask = try XCTUnwrap(session.agentTask)
             let originalReservation = session.attachmentTurnState
@@ -6761,8 +6790,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, originalOwnership)
             }
             let dirty = session.isDirty
-            releaseMCP?.resume(returning: drift.hasPrefix("reacquire") || drift.hasPrefix("successor") || drift.hasPrefix("stop"))
-            releaseMCP = nil
+            releaseMCP.finish(drift.hasPrefix("reacquire") || drift.hasPrefix("successor") || drift.hasPrefix("stop"))
             let outcome = await task.value
             XCTAssertFalse(outcome.didSend, drift)
             XCTAssertNil(session.codexController, drift)

@@ -39,6 +39,12 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
+from build_speed_flags import (
+    FAST_DEV_ENV_KEYS,
+    fast_debug_build_args,
+    fast_dev_build_enabled,
+    recommended_swift_build_jobs,
+)
 from debug_app_process import ProcessIdentityError, matching_processes, terminate_matching_processes
 
 INDEX_SOURCE_FINGERPRINT = Path(".build/modularization/app-source-sha256.json")
@@ -52,12 +58,25 @@ def app_source_hashes(repo_root: Path) -> Dict[str, str]:
     }
 
 
-def job_builds_app_index(operation: str, args: Dict[str, Any]) -> bool:
+def job_builds_app_index(
+    operation: str,
+    args: Dict[str, Any],
+    env: Optional[Dict[str, str]] = None,
+) -> bool:
     if args.get("scratch") or (operation == "test" and args.get("module")):
         return False
-    return operation in {"build", "run", "test", "ci-build-tests", "install-debug-cli"} or (
+    builds_app = operation in {"build", "run", "test", "ci-build-tests", "install-debug-cli"} or (
         operation == "swift-build" and args.get("product") in {"RepoPrompt", "all"}
     ) or (operation == "package" and args.get("config") == "debug")
+    if not builds_app:
+        return False
+    if operation == "ci-build-tests":
+        return True
+    if env is not None and fast_dev_build_enabled(config="debug", env=env):
+        return "--disable-index-store" not in fast_debug_build_args(
+            config="debug", env=env, include_jobs=False
+        )
+    return True
 
 
 def save_app_index_fingerprint(repo_root: Path, before: Dict[str, str]) -> bool:
@@ -95,7 +114,7 @@ LOG_TAIL_MAX_BYTES = 64 * 1024
 LOG_TAIL_FRAGMENT_MAX_BYTES = 4 * 1024
 BUILD_CACHE_DIAGNOSTIC_MAX_ROWS = 12
 BUILD_CACHE_SCHEMA_VERSION = 1
-BUILD_CACHE_DEFAULT_LIMIT_BYTES = 4 * 1024 * 1024 * 1024
+BUILD_CACHE_DEFAULT_LIMIT_BYTES = 12 * 1024 * 1024 * 1024
 BUILD_CACHE_MAX_BEHIND_COMMITS = 100
 BUILD_CACHE_HISTORY_SCAN_SECONDS = 3
 BUILD_CACHE_RETENTION_SECONDS = 14 * 24 * 60 * 60
@@ -176,6 +195,7 @@ BUILD_CACHE_ENV_KEYS = (
     "SDKROOT",
     "SWIFT_EXEC",
     "SWIFTFLAGS",
+    *FAST_DEV_ENV_KEYS,
 )
 SUMMARY_VERSION = 2
 SUMMARY_SUCCESS_MAX_LINES = 25
@@ -1573,8 +1593,16 @@ class BuildCacheManager:
                     str(build_dir),
                     "-type",
                     "d",
+                    "(",
                     "-name",
                     "ModuleCache",
+                    "-o",
+                    "-name",
+                    "ModuleCache.noindex",
+                    "-o",
+                    "-name",
+                    "SDKStatCaches.noindex",
+                    ")",
                     "-prune",
                     "-exec",
                     "/bin/rm",
@@ -1633,6 +1661,45 @@ class BuildCacheManager:
         except (OSError, ValueError, OverflowError, RecursionError):
             return None
 
+    @staticmethod
+    def _pre_clone_retained_usage_bytes(build_dir: Path) -> Optional[int]:
+        """Bound the work and count only regular files retained by _sanitize_seed."""
+        excluded_top = {"xcode", "xcode-custom", "measure", "swiftbuild", ".conductor-cache-provenance.json"}
+        pruned = {"ModuleCache", "ModuleCache.noindex", "SDKStatCaches.noindex"}
+        deadline = time.monotonic() + BUILD_CACHE_CLONE_MIN_SECONDS
+        pending = [build_dir]
+        hardlinks = set()
+        total = 0
+        try:
+            while pending:
+                path = pending.pop()
+                if path.is_symlink() or time.monotonic() >= deadline:
+                    return None
+                with os.scandir(path) as children:
+                    for index, entry in enumerate(children):
+                        if index % 256 == 0 and time.monotonic() >= deadline:
+                            return None
+                        if path == build_dir and entry.name in excluded_top:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name not in pruned:
+                                pending.append(Path(entry.path))
+                            continue
+                        if entry.name.endswith(".log") or not entry.is_file(follow_symlinks=False):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        if info.st_nlink > 1:
+                            identity = (info.st_dev, info.st_ino)
+                            if identity in hardlinks:
+                                continue
+                            hardlinks.add(identity)
+                        total += info.st_blocks * 512
+        except OSError:
+            return None
+        return total
+
     def publish(self, context: BuildCacheContext) -> Dict[str, Any]:
         if not context.snapshot.payload:
             return {"state": "publicationSkipped", "reason": "compatibility key unavailable"}
@@ -1666,6 +1733,17 @@ class BuildCacheManager:
             if backoff is not None and backoff["generation"] == generation and backoff["limitBytes"] == limit:
                 return {"state": "publicationSkipped", "reason": "repeat oversized seed backoff",
                         "generation": generation, "sizeBytes": backoff["sizeBytes"], "limitBytes": limit}
+            if limit >= 64 * 1024 * 1024:
+                pre_size = self._pre_clone_retained_usage_bytes(build_dir)
+                if pre_size is not None and pre_size > limit:
+                    with contextlib.suppress(OSError, ValueError):
+                        if _path_identity(advisory) is None or owned_storage_file(advisory) is not None:
+                            _atomic_write_json(advisory, {
+                                "schemaVersion": 1, "generation": generation, "limitBytes": limit,
+                                "sizeBytes": pre_size, "observedAt": self._clock(),
+                            })
+                    return {"state": "publicationSkipped", "reason": "seed exceeds cache budget",
+                            "generation": generation, "sizeBytes": pre_size, "limitBytes": limit}
             next_generation = generation + 1
             temporary = key_dir / f"seed.tmp-{uuid.uuid4().hex}"
             previous = key_dir / f"seed.previous-{uuid.uuid4().hex}"
@@ -2005,6 +2083,10 @@ def default_global_heavy_slots() -> int:
     except (OSError, subprocess.CalledProcessError, ValueError):
         # Never opt into parallel heavy jobs when physical capacity is unknown.
         return 1
+    if physical <= 24 * 1024**3:
+        # On 16–24 GiB Macs, cap default heavy slots at 2 so concurrent builds
+        # never spawn 30+ swift-frontend processes into swap thrashing.
+        return max(1, min(2, physical // (8 * 1024**3)))
     return max(1, min(4, physical // (2 * HEAVY_RSS_UNIT_BYTES)))
 
 
@@ -2022,7 +2104,7 @@ def configured_global_heavy_slots(env: Optional[Dict[str, str]] = None) -> int:
 
 
 def heavy_job_class(operation: str, args: Dict[str, Any]) -> str:
-    if operation == "test" and args.get("module"):
+    if operation == "test" and args.get("module") and args["module"] != "RepoPromptTests":
         return f"module:{args['module']}"
     if operation == "provider-test":
         return "module:provider"
@@ -3998,6 +4080,8 @@ class OperationRegistry:
         "BUNDLE_ID",
     ]
     DEBUG_ENV_KEYS = [
+        "REPOPROMPT_DOCTOR_NO_CACHE",
+        "REPOPROMPT_DOCTOR_CACHE_DIR",
         "REPOPROMPT_DEBUG_APP_ROOT",
         "REPOPROMPT_DEBUG_APP_BUNDLE",
         "REPOPROMPT_DEBUG_CLI_INSTALL_PATH",
@@ -4027,8 +4111,10 @@ class OperationRegistry:
         "REPOPROMPT_CODEX_ARCH",
         "REPOPROMPT_CODEX_CACHE_ROOT",
         "REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS",
+        *FAST_DEV_ENV_KEYS,
     ]
     STYLE_ENV_KEYS = [
+        "SWIFTFORMAT_NO_CACHE",
         "GITHUB_ACTIONS",
         "CI",
         "HOMEBREW_NO_AUTO_UPDATE",
@@ -4154,7 +4240,10 @@ class OperationRegistry:
                 if measurement:
                     raise ConductorError("measurement builds need a single --product")
                 return self._internal_argv("swift_build_all", {}), lanes, cwd, env, effective_timeout
-            return ["swift", "build", "--product", str(product), *measurement], lanes, cwd, env, effective_timeout
+            fast_args = fast_debug_build_args(
+                config="debug", env=env, measurement_build=bool(measurement)
+            )
+            return ["swift", "build", "--product", str(product), *measurement, *fast_args], lanes, cwd, env, effective_timeout
         if operation == "build":
             return [script("package_app.sh"), "debug"], ["build", "debugArtifact"], cwd, env, effective_timeout
         if operation == "package":
@@ -4180,10 +4269,17 @@ class OperationRegistry:
                 argv.extend(f"--build-arg={value}" for value in measurement[2:])
             if args.get("module"):
                 argv.extend(["--module", str(args["module"])])
+                if heavy_job_class(operation, args).startswith("module:") and fast_dev_build_enabled(env=env):
+                    slots = configured_global_heavy_slots(env)
+                    env["REPOPROMPT_SWIFT_BUILD_JOBS"] = str(
+                        recommended_swift_build_jobs(env, concurrent_heavy_slots=slots)
+                    )
             if args.get("testProduct"):
                 argv.extend(["--test-product", str(args["testProduct"])])
             if args.get("filter"):
                 argv.extend(["--filter", str(args["filter"])])
+            if "jobs" in args:
+                argv.extend(["--jobs", str(args["jobs"])])
             return argv, ["build"], cwd, env, effective_timeout
         if operation == "provider-test":
             argv = ["swift", "test"]
@@ -5247,7 +5343,7 @@ class DaemonState:
                 global_heavy_slot = self._acquire_global_heavy_slot(job.ticket)
                 if global_heavy_slot is None:
                     return
-            if job_builds_app_index(job.operation, job.args):
+            if job_builds_app_index(job.operation, job.args, env=env):
                 app_index_source_before = app_source_hashes(self.paths.repo_root)
                 with contextlib.suppress(FileNotFoundError):
                     (self.paths.repo_root / INDEX_SOURCE_FINGERPRINT).unlink()
@@ -8707,8 +8803,13 @@ def operation_app_stop(repo_root: Path, args: Dict[str, Any]) -> int:
 
 
 def operation_swift_build_all(repo_root: Path) -> int:
+    fast_args = fast_debug_build_args(config="debug", env=os.environ)
     for product in ["RepoPrompt", "repoprompt-mcp"]:
-        code, _stdout, _stderr = run_operation_command(f"swift build --product {product}", ["swift", "build", "--product", product], repo_root)
+        code, _stdout, _stderr = run_operation_command(
+            f"swift build --product {product}",
+            ["swift", "build", "--product", product, *fast_args],
+            repo_root,
+        )
         if code != 0:
             return code
     return 0
@@ -9433,6 +9534,11 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
                 "--module",
                 help="build and run only this test target's closure with the Swift Build engine",
             )
+            parser.add_argument(
+                "--jobs",
+                type=int,
+                help="concurrent isolated suite workers for local multi-suite runs",
+            )
         parser.add_argument("--xctest-stall-seconds", type=float)
         parser.add_argument("--xctest-stall-wake-probe", action="store_true")
         if operation == "test":
@@ -9458,6 +9564,10 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
             if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*Tests", ns.module):
                 raise ConductorError("--module must name a test target, for example RepoPromptMCPCoreTests")
             args["module"] = ns.module
+        if getattr(ns, "jobs", None) is not None:
+            if ns.jobs < 1:
+                raise ConductorError("--jobs must be >= 1")
+            args["jobs"] = ns.jobs
         if ns.xctest_stall_seconds is not None:
             args["xctestStallSeconds"] = ns.xctest_stall_seconds
         if ns.xctest_stall_wake_probe:

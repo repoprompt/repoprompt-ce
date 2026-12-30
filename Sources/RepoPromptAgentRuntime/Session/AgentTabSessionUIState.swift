@@ -31,11 +31,13 @@ package struct AgentTabSessionUIState {
     package var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
     package var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
     package var pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+    package var derivedTranscriptRefreshReaders: AgentSessionPresentationRuntime.DisplayReaderSnapshot?
     package var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity?
     package var derivedTranscriptRefreshTask: Task<Void, Never>? {
         didSet {
             if derivedTranscriptRefreshTask == nil {
                 pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+                derivedTranscriptRefreshReaders = nil
                 derivedTranscriptRefreshMembership = nil
             }
         }
@@ -43,6 +45,8 @@ package struct AgentTabSessionUIState {
 
     package var derivedTranscriptRefreshGeneration: UInt64 = 0
     package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
+    package var displayProjectionSyncState: AgentDerivedTranscriptSyncState?
+    package var displayProjectionTranscriptRevision: UInt64?
 
     // MARK: - Transient Auto-Effort Feedback, Running Status & Streaming Display Buffers
 
@@ -70,6 +74,7 @@ package struct AgentTabSessionUIState {
     package fileprivate(set) var pendingAssistantDelta: String = ""
     package var pendingCodexAssistantScope: CodexItemScope?
     package var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
+    var assistantDeltaMembership: AgentSessionRuntimeStore.MembershipIdentity?
     package var assistantDeltaFlushTask: Task<Void, Never>?
     package var assistantDeltaTaskGeneration: UInt64 = 0
     package var assistantDeltaFlushGeneration: UInt64 = 0
@@ -89,6 +94,7 @@ package struct AgentTabSessionUIState {
         assistantDeltaFlushTask?.cancel()
         assistantDeltaFlushTask = nil
         pendingAssistantDelta = ""
+        assistantDeltaMembership = nil
         codexAssistantCache = nil
     }
 }
@@ -196,6 +202,11 @@ package extension AgentTabSession {
         set { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = newValue }
     }
 
+    var derivedTranscriptRefreshReaders: AgentSessionPresentationRuntime.DisplayReaderSnapshot? {
+        get { uiState.derivedTranscriptRefreshReaders }
+        set { uiState.derivedTranscriptRefreshReaders = newValue }
+    }
+
     var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity? {
         get { uiState.derivedTranscriptRefreshMembership }
         set { uiState.derivedTranscriptRefreshMembership = newValue }
@@ -214,6 +225,21 @@ package extension AgentTabSession {
     var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState? {
         get { uiState.derivedTranscriptSyncState }
         set { uiState.derivedTranscriptSyncState = newValue }
+    }
+
+    var displayProjectionSyncState: AgentDerivedTranscriptSyncState? {
+        get { uiState.displayProjectionSyncState }
+        set { uiState.displayProjectionSyncState = newValue }
+    }
+
+    /// The display can lag the canonical transcript even if the source revision did not move.
+    var displayProjectionMatchesTranscript: Bool {
+        displayProjectionTranscriptRevision == remoteTranscriptMutationRevision
+    }
+
+    var displayProjectionTranscriptRevision: UInt64? {
+        get { uiState.displayProjectionTranscriptRevision }
+        set { uiState.displayProjectionTranscriptRevision = newValue }
     }
 
     var autoEffortFeedback: AutoEffortTurnFeedback? {
@@ -311,6 +337,7 @@ package extension AgentTabSession {
         // Invalidate on any outside write, even a same-length replacement. Keep += in place.
         set {
             uiState.codexAssistantCache?.includingPending = nil
+            uiState.assistantDeltaMembership = nil
             uiState.pendingAssistantDelta = newValue
         }
         _modify {

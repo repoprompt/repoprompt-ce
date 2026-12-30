@@ -112,6 +112,8 @@ struct MCPSettingsView: View {
                 Divider()
                 quickSetupSection
                 Divider()
+                ChatGPTPluginSettingsView(fontPreset: fontPreset, isReady: vm.isRunning && vm.windowToolsEnabled)
+                Divider()
                 cliSection
                 Divider()
                 jsonConfigSection

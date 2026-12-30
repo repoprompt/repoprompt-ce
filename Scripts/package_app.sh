@@ -238,6 +238,15 @@ SWIFT_BUILD_ARGS=(-c "$CONF")
 if sentry_linking_enabled; then
     SWIFT_BUILD_ARGS+=(-debug-info-format dwarf)
 fi
+if (( ! IS_RELEASE )) && [[ -f "$CONTROL_PLANE_SCRIPTS_DIR/build_speed_flags.py" ]]; then
+    FAST_DEBUG_FLAG_ARGS=(debug-args --config "$CONF")
+    if sentry_linking_enabled; then
+        FAST_DEBUG_FLAG_ARGS+=(--sentry)
+    fi
+    while IFS= read -r flag_token; do
+        [[ -n "$flag_token" ]] && SWIFT_BUILD_ARGS+=("$flag_token")
+    done < <(python3 "$CONTROL_PLANE_SCRIPTS_DIR/build_speed_flags.py" "${FAST_DEBUG_FLAG_ARGS[@]}")
+fi
 PUBLIC_UNIVERSAL_RELEASE=0
 ARCHITECTURE_POLICY="matching"
 if (( IS_RELEASE )) && (( ! USE_LOCAL_SELF_SIGNED_RELEASE )); then

@@ -84,8 +84,8 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
 
         let changedOnDisk = try fixture.document("external-workspace")
         try changedOnDisk.documentBytes.write(to: candidate.fileURL, options: [.atomic])
-        let writeAfterMove = await restarted.replaceWorkingAgentCarrier(
-            document: try fixture.document("second-child"), workspaceRevision: dirty.workingRevision + 1,
+        let writeAfterMove = try await restarted.replaceWorkingAgentCarrier(
+            document: fixture.document("second-child"), workspaceRevision: dirty.workingRevision + 1,
             origin: .appMCP(connectionID: nil), operationID: UUID(), validatesOrigin: { true }
         )
         XCTAssertEqual(writeAfterMove.errorCode, .stateConflict)
@@ -535,8 +535,8 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             let autosave = Task { await authority.execute(save) }
             await fulfillment(of: [saving], timeout: 5)
 
-            // Observe admission while the real save is parked. No lock timeout or retry
-            // is needed to prove that the editor is waiting outside the file locks.
+            /// Observe admission while the real save is parked. No lock timeout or retry
+            /// is needed to prove that the editor is waiting outside the file locks.
             func submit(_ sessionID: UUID) async throws -> Task<DomainCommandOutcome, Never> {
                 let document = try fixture.document("working-secret", addingAgentSession: sessionID)
                 let edit = DomainWorkspaceCommandEnvelope(
@@ -806,6 +806,33 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             "Loading a lagged journal must reconcile savedRevision from the matching saved-revision sidecar"
         )
         XCTAssertEqual(healed.document.contentDigest, childDoc.contentDigest)
+    }
+
+    func testRestoringOnlyTheMissingWorkingPayloadHealsADegradedWorkspace() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let writer = fixture.authority()
+        let revisions = try await fixture.makeDirty(writer)
+        let before = await writer.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        let digest = try XCTUnwrap(before?.document.contentDigest)
+        let path = try DomainWorkingDocumentStore.relativePath(workspaceID: fixture.workspaceID, digest: digest)
+        let payload = fixture.runtimeRoot.appendingPathComponent(path)
+        let held = fixture.root.appendingPathComponent("held-payload")
+        try FileManager.default.moveItem(at: payload, to: held)
+
+        let restarted = fixture.authority()
+        let degraded = await restarted.readySnapshot()
+        XCTAssertEqual(degraded.workspaces.first?.health, .degradedReadOnly(reason: "working_document_decode_failed"))
+        _ = await restarted.reloadExternalChanges()
+
+        // Neither the saved workspace nor its journal changes when the missing bytes return.
+        try FileManager.default.moveItem(at: held, to: payload)
+        _ = await restarted.reloadExternalChanges()
+        let current = await restarted.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        let recovered = try XCTUnwrap(current)
+        XCTAssertEqual(recovered.health, .writable)
+        XCTAssertEqual(recovered.document.contentDigest, digest)
+        XCTAssertEqual(recovered.revisions, revisions)
     }
 
     func testLaggedJournalWithNewerSchemaStaysReadOnly() async throws {

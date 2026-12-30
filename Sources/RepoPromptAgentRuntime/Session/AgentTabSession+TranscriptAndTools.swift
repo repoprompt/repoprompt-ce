@@ -350,6 +350,15 @@ package extension AgentTabSession {
         case .persistedSessionHydration, .routeActivation, .clearedChat, .stressHarnessReset, .testOverride:
             .invalidate
         }
+        // Retire superseded work before notifying observers. A finishing off-main refresh
+        // already cleared its own task and must still publish the compacted result.
+        pendingSourceItemsMutationSummary = nil
+        pendingDerivedTranscriptRefreshReason = nil
+        if reason != .retentionCompaction || derivedTranscriptRefreshTask != nil {
+            derivedTranscriptRefreshGeneration &+= 1
+        }
+        derivedTranscriptRefreshTask?.cancel()
+        derivedTranscriptRefreshTask = nil
         commitSourceItems(
             items,
             dispatch: .silent,
@@ -357,11 +366,6 @@ package extension AgentTabSession {
             localInputIdentity: localInputIdentity,
             diagnosticContext: "setItemsSilently reason=\(reason.rawValue)"
         )
-        pendingSourceItemsMutationSummary = nil
-        pendingDerivedTranscriptRefreshReason = nil
-        derivedTranscriptRefreshGeneration &+= 1
-        derivedTranscriptRefreshTask?.cancel()
-        derivedTranscriptRefreshTask = nil
     }
 
     @discardableResult
@@ -490,6 +494,8 @@ package extension AgentTabSession {
         transcriptPerformanceSnapshot = .empty
         rawToolResultPayloadRenderRevisionByItemID = [:]
         derivedTranscriptSyncState = nil
+        displayProjectionSyncState = nil
+        displayProjectionTranscriptRevision = nil
     }
 
     func replaceItems(_ items: [AgentChatItem]) {
@@ -511,7 +517,15 @@ package extension AgentTabSession {
     /// A late acceptance can arrive after a marker moves from the live suffix into history.
     /// Let the transcript retire its identity with the last retained anchor.
     func containsHostMarkerID(_ id: UUID) -> Bool {
-        liveItemIDs.contains(id) || fullTranscriptProjection.rowAnchorIndex[id] != nil
+        if liveItemIDs.contains(id) { return true }
+        if displayProjectionMatchesTranscript {
+            return fullTranscriptProjection.rowAnchorIndex[id] != nil
+        }
+        return transcript.turns.contains { turn in
+            turn.request?.id == id || turn.responseSpans.contains { span in
+                span.activities.contains { $0.id == id }
+            }
+        }
     }
 
     @discardableResult
@@ -552,7 +566,7 @@ package extension AgentTabSession {
         nextSequenceIndex += 1
         let candidateItems = items + [newItem]
         if commitRepairedSourceItemsIfNeeded(candidateItems, diagnosticContext: "appendItem") {
-            if newItem.kind == .user {
+            if newItem.kind == .user, liveItemIDs.contains(newItem.id) {
                 hasSentFirstMessage = true
                 lastUserMessageAt = newItem.timestamp
             }
@@ -567,7 +581,8 @@ package extension AgentTabSession {
         reconcileIncrementalEphemeralPayload(previousItem: nil, updatedItem: newItem)
         appendToolCorrelationIndexes(for: newItem, at: appendedIndex)
         finishIncrementalSourceItemsMutation(.append(index: appendedIndex, itemKind: newItem.kind))
-        if newItem.kind == .user {
+        // An observer can synchronously withdraw this optimistic input during append.
+        if newItem.kind == .user, liveItemIDs.contains(newItem.id) {
             hasSentFirstMessage = true
             lastUserMessageAt = newItem.timestamp
         }
@@ -650,6 +665,17 @@ package extension AgentTabSession {
         return true
     }
 
+    /// A rebuilt working transcript preserves unmatched full turns. Only discard an exact
+    /// request that still has the empty response created during optimistic import.
+    func hasUnansweredTail(matching item: AgentChatItem) -> Bool {
+        guard item.kind == .user, let tail = transcript.turns.last, tail.retentionTier == .full,
+              tail.conclusionActivityID == nil, tail.request == AgentTranscriptRequestAnchor(from: item)
+        else { return false }
+        guard let span = tail.responseSpans.first else { return true }
+        return tail.responseSpans.count == 1 && span.activities.isEmpty && span.providerTurnID == nil
+            && span.collapsedSummary == nil
+    }
+
     @discardableResult
     func removeItem(at index: Int) -> AgentChatItem? {
         guard items.indices.contains(index) else { return nil }
@@ -669,6 +695,13 @@ package extension AgentTabSession {
         // A rolled-back optimistic user turn never became a retained local submission.
         // Keep provider-accepted evidence if a later UI cleanup removes its bubble.
         automationTurnAudit.removeAll { $0.turnID == removed.id && !$0.providerTurnAccepted }
+        if index == items.count, removed.kind == .user, removed.userInputOrigin == nil, !removed.hasNonLocalProvenance,
+           !automationTurnAudit.contains(where: { $0.turnID == removed.id && $0.providerTurnAccepted }),
+           transcript.turns.last?.recordedRequestReply != true, transcript.turns.last?.terminalState != .completed,
+           transcript.turns.last?.responseSpans.first?.runID == nil, hasUnansweredTail(matching: removed)
+        {
+            transcript.turns.removeLast()
+        }
         reconcileIncrementalEphemeralPayload(previousItem: removed, updatedItem: nil)
         rebuildToolCorrelationIndexes()
         finishIncrementalSourceItemsMutation(.remove(index: index, itemKind: removed.kind))

@@ -304,6 +304,7 @@ package extension ToolOutputFormatter {
             lines.append("- Interaction: **\(interactionKind)**")
         }
         let interactionID = object["interaction_id"]?.stringValue ?? interaction?["id"]?.stringValue
+        let isApproval = interaction?["kind"]?.stringValue == "approval"
         if let interactionID, !interactionID.isEmpty {
             lines.append("- Interaction ID: `\(interactionID)`")
         }
@@ -315,16 +316,20 @@ package extension ToolOutputFormatter {
            let sessionID, !sessionID.isEmpty
         {
             lines.append("")
-            if supportsRespondGuidance {
+            if supportsRespondGuidance, isApproval, let interaction {
+                if let nested = interaction["id"]?.stringValue, !nested.utf8.elementsEqual(interactionID.utf8) {
+                    lines.append("The pending approval has changed. Refresh the run before responding.")
+                } else if let nested = session?["id"]?.stringValue, !nested.utf8.elementsEqual(sessionID.utf8) {
+                    lines.append("The session has changed. Refresh the run before responding.")
+                } else {
+                    lines.append(contentsOf: formattedAgentRunApprovalRequestLines(
+                        interaction, sessionID: sessionID, interactionID: interactionID
+                    ))
+                }
+            } else if supportsRespondGuidance {
                 let kindRaw = interaction?["kind"]?.stringValue ?? ""
                 lines.append("### How to respond")
-                if kindRaw == "approval" {
-                    lines.append(
-                        "- Copyable response: `agent_run op=respond session_id=\"\(sessionID)\" interaction_id=\"\(interactionID)\" response=\"accept\"`"
-                    )
-                } else {
-                    lines.append("Use `agent_run` with `op=respond`, `session_id=\"\(sessionID)\"`, and `interaction_id=\"\(interactionID)\"`.")
-                }
+                lines.append("Use `agent_run` with `op=respond`, `session_id=\"\(sessionID)\"`, and `interaction_id=\"\(interactionID)\"`.")
                 switch kindRaw {
                 case "instruction":
                     lines.append("- Provide `response=\"<your instruction text>\"`")
@@ -336,20 +341,6 @@ package extension ToolOutputFormatter {
                         lines.append("- Allowed choices: \(labels.map { "`\($0)`" }.joined(separator: ", "))")
                     }
                     lines.append("- Provide `response=\"<answer>\"` or `response=\"skip\"` to skip.")
-                case "approval":
-                    let options = interaction?["options"]?.arrayValue ?? []
-                    let labels = options.compactMap { $0.objectValue?["label"]?.stringValue }
-                    let effectiveLabels = labels.isEmpty
-                        ? ["accept", "accept_for_session", "accept_with_amendment", "decline", "cancel"]
-                        : labels
-                    lines.append(
-                        "- Allowed response values: \(effectiveLabels.map { "`\($0)`" }.joined(separator: ", "))"
-                    )
-                    if effectiveLabels.contains("accept_with_amendment") {
-                        lines.append(
-                            "- For `response=\"accept_with_amendment\"`, also provide `amendment=\"<text>\"`."
-                        )
-                    }
                 case "user_input":
                     let fields = interaction?["fields"]?.arrayValue ?? []
                     if fields.count == 1 {
@@ -370,10 +361,9 @@ package extension ToolOutputFormatter {
                 lines.append("agent_explore does not support respond. Cancel this explore run or start a new explore run with clearer instructions.")
             }
         }
-        if let interactionPrompt, !interactionPrompt.isEmpty {
+        if !isApproval, let interactionPrompt, !interactionPrompt.isEmpty {
             lines.append("\n**Prompt**\n\n\(interactionPrompt)")
         }
-        lines.append(contentsOf: formattedAgentRunApprovalRequestLines(interaction))
         if let assistantText, !assistantText.isEmpty {
             let heading = isTerminal ? "Output" : "Preview"
             lines.append("\n**\(heading)**\n\n\(assistantText)")
@@ -385,29 +375,87 @@ package extension ToolOutputFormatter {
         return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
-    /// What an approval would allow. Without it the responder has to accept or decline blind.
-    private static func formattedAgentRunApprovalRequestLines(_ interaction: [String: Value]?) -> [String] {
-        guard interaction?["kind"]?.stringValue == "approval" else { return [] }
-        let details = (interaction?["details"]?.arrayValue ?? []).compactMap { detail -> String? in
-            guard let label = detail.objectValue?["label"]?.stringValue,
-                  let value = detail.objectValue?["value"]?.stringValue,
-                  !value.isEmpty
-            else {
-                return nil
-            }
-            guard detail.objectValue?["is_code"]?.boolValue == true else { return "- \(label): \(value)" }
-            // A fence longer than any backtick run inside keeps the whole value visible as code.
-            var fence = "```"
-            while value.contains(fence) {
-                fence += "`"
-            }
-            return "- \(label):\n\(fence)\n\(value)\n\(fence)"
+    /// Render the pending request before its response instructions. The runtime's
+    /// decision list is authoritative, including when a provider offers fewer actions.
+    private static func formattedAgentRunApprovalRequestLines(
+        _ interaction: [String: Value],
+        sessionID: String,
+        interactionID: String
+    ) -> [String] {
+        let title = interaction["title"]?.stringValue ?? ""
+        var lines = ["**Approval request**"]
+        if !title.isEmpty {
+            if isPlainApprovalText(title) { lines[0] = "**Approval request: \(title)**" }
+            else { lines.append("- Tool:\n" + approvalBlock(title)) }
         }
-        let title = interaction?["title"]?.stringValue ?? ""
-        let heading = title.isEmpty ? "**Approval request**" : "**Approval request: \(title)**"
-        // Providers can repeat the command among their own details.
-        var seen = Set<String>()
-        return details.isEmpty ? [] : ["\n\(heading)\n"] + details.filter { seen.insert($0).inserted }
+
+        // A command may also appear as raw ACP input, and the same working
+        // directory can be marked as code by the provider but not the host.
+        var seen = Set<[Data]>()
+        func append(label: String, value: String, code: Bool) {
+            guard !value.isEmpty else { return }
+            let key = label == "Input" ? "Command" : label
+            guard seen.insert([Data(key.utf8), Data(value.utf8)]).inserted else { return }
+            if !isPlainApprovalText(label) {
+                lines.append("- Detail:\n" + approvalBlock(label + "\n" + value))
+            } else if code || !isPlainApprovalText(value) {
+                lines.append("- \(label):\n" + approvalBlock(value))
+            } else {
+                lines.append("- \(label): \(value)")
+            }
+        }
+        for detail in interaction["details"]?.arrayValue ?? [] {
+            guard let item = detail.objectValue, let label = item["label"]?.stringValue,
+                  label != "Options", let value = item["value"]?.stringValue else { continue }
+            append(label: label, value: value, code: item["is_code"]?.boolValue == true)
+        }
+        if let prompt = interaction["prompt"]?.stringValue {
+            append(label: "Reason", value: prompt, code: false)
+        }
+
+        let decisions = ["accept", "accept_for_session", "accept_with_amendment", "decline", "cancel"]
+        let options = interaction["options"]?.arrayValue ?? []
+        let labels = options.compactMap { $0.objectValue?["label"]?.stringValue }
+        // Older snapshots carried only the interaction ID and kind.
+        let legacy = interaction["details"] == nil && options.isEmpty
+        let allowed = legacy ? decisions : decisions.filter(labels.contains)
+        lines.append("\n### How to respond")
+        guard !allowed.isEmpty else {
+            lines.append("No response values were advertised. Refresh the run before responding.")
+            return lines
+        }
+        if allowed.contains("accept") {
+            lines.append("- Copyable response: `agent_run op=respond session_id=\"\(sessionID)\" interaction_id=\"\(interactionID)\" response=\"accept\"`")
+        } else {
+            lines.append("Use `agent_run` with `op=respond`, `session_id=\"\(sessionID)\"`, and `interaction_id=\"\(interactionID)\"`.")
+        }
+        lines.append("- Allowed response values: \(allowed.map { "`\($0)`" }.joined(separator: ", "))")
+        if allowed.contains("accept_with_amendment") {
+            lines.append("- For `response=\"accept_with_amendment\"`, also provide `amendment=\"<text>\"`.")
+        }
+        return lines
+    }
+
+    private static func isPlainApprovalText(_ value: String) -> Bool {
+        !value.isEmpty && value.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || " .,-()/".unicodeScalars.contains($0)
+        }
+    }
+
+    /// Keep Markdown, terminal controls and invisible direction changes literal.
+    private static func approvalBlock(_ value: String) -> String {
+        var visible = ""
+        for scalar in value.unicodeScalars {
+            if scalar != "\n", scalar != "\t",
+               CharacterSet.controlCharacters.contains(scalar) || CharacterSet.newlines.contains(scalar)
+            {
+                visible += "\\u{\(String(scalar.value, radix: 16))}"
+            } else {
+                visible.unicodeScalars.append(scalar)
+            }
+        }
+        let fence = String(repeating: "`", count: AttachmentInlineText.fenceLength(for: visible))
+        return "\(fence)\n\(visible)\n\(fence)"
     }
 
     private static func agentRunWorktreeObjects(from object: [String: Value]) -> [[String: Value]] {

@@ -304,6 +304,74 @@ final class HistoryAnalyticsTests: XCTestCase {
         }
     }
 
+    func testScopedGetSessionDoesNotBroadenAnUnregisteredNameToTheGlobalInventory() async throws {
+        let fixture = try SelectedHistoryFixture(customLocation: false)
+        defer { fixture.remove() }
+        let record = makeRecord(id: UUID(), freshness: 1, itemCount: 1)
+        try fixture.writeIndex([record])
+        let enumeration = WorkspaceEnumerationProbe([fixture.location.directory])
+        let scanner = HistorySessionScanner(
+            applicationSupportRoot: fixture.root,
+            workspaceDirectoryProvider: { _ in enumeration.enumerate() },
+            workspaceLocations: .init(resolve: { _ in .notRegistered })
+        )
+        let reply = try await HistoryMCPToolService.execute(args: [
+            "op": .string("get_session"), "workspace": .string(fixture.location.name),
+            "session_id": .string(record.id.uuidString)
+        ], scanner: scanner)
+        guard case let .error(failure) = reply else { return XCTFail("An unregistered workspace cannot resolve a session") }
+        XCTAssertTrue(failure.error.contains("Cannot verify"))
+        XCTAssertEqual(enumeration.count, 0)
+    }
+
+    func testScopedGetSessionDistinguishesInvalidWorkspaceFromTransientDiscoveryFailure() async throws {
+        let fixture = try SelectedHistoryFixture()
+        defer { fixture.remove() }
+        let cases: [(HistoryWorkspaceSelection, String, Bool)] = [
+            (.ambiguous, fixture.location.name, false), (.notRegistered, fixture.location.workspaceID.uuidString, false),
+            (.notReady, fixture.location.name, true), (.unavailable, fixture.location.workspaceID.uuidString, true)
+        ]
+        for (selection, selector, retryable) in cases {
+            let scanner = fixture.scanner(owner: WorkspaceSelectionScript([selection]))
+            let reply = try await HistoryMCPToolService.execute(args: [
+                "op": .string("get_session"), "workspace": .string(selector), "session_id": .string(UUID().uuidString)
+            ], scanner: scanner)
+            guard case let .error(failure) = reply else { return XCTFail("Unresolved workspace exposed a session") }
+            XCTAssertEqual(failure.retryable, retryable)
+            XCTAssertEqual(failure.scanTruncated, true)
+            XCTAssertEqual(failure.scanDiagnostics?.first?.kind, .workspaceDiscovery)
+        }
+    }
+
+    func testScopedGetSessionHonorsOwnerAndRechecksWarmCache() async throws {
+        let fixture = try SelectedHistoryFixture(customLocation: true)
+        defer { fixture.remove() }
+        let record = makeRecord(id: UUID(), freshness: 1, itemCount: 1)
+        try fixture.writeIndex([record])
+        try JSONEncoder().encode(AgentSession(id: record.id, name: "Scoped read"))
+            .write(to: fixture.sessions.appendingPathComponent(record.filename))
+        let owner = WorkspaceSelectionScript([.matched(fixture.location)])
+        let scanner = fixture.scanner(owner: owner)
+        let query: [String: HistoryToolArgumentValue] = [
+            "op": .string("get_session"), "workspace": .string(fixture.location.workspaceID.uuidString),
+            "session_id": .string(record.id.uuidString)
+        ]
+        for _ in 0 ..< 2 {
+            let reply = try await HistoryMCPToolService.execute(args: query, scanner: scanner)
+            guard case let .getSession(page) = reply else { return XCTFail("Expected scoped page, got \(reply)") }
+            XCTAssertEqual(page.sessionID, record.id.uuidString)
+            XCTAssertEqual(page.sessionName, "Scoped read")
+        }
+        let reads = await scanner.transcriptDecodeCountForTesting
+        XCTAssertEqual(reads, 1)
+        try fixture.writeIndex([])
+        let denied = try await HistoryMCPToolService.execute(args: query, scanner: scanner)
+        guard case let .error(failure) = denied else { return XCTFail("A warm transcript cannot bypass the selected index") }
+        XCTAssertTrue(failure.error.contains("No verified session"))
+        let after = await scanner.transcriptDecodeCountForTesting
+        XCTAssertEqual(after, reads)
+    }
+
     func testOwnerSelectedReadBypassesCompletedGlobalCache() async throws {
         let fixture = try SelectedHistoryFixture(customLocation: false)
         defer { fixture.remove() }

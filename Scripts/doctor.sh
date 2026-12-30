@@ -94,18 +94,33 @@ else
 fi
 log "If codesign cannot access an identity, unlock the keychain first. For CI/signing reliability, configure the key partition list with apple-tool:,apple:,codesign:."
 log "Note: keychain partition-list setup helps codesign access signing keys; it does not bypass runtime Keychain item consent."
-phase "Compiling SwiftUI Liquid Glass probe"
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-cat > "$TMP/GlassProbe.swift" <<'SWIFT'
+phase "Compiling SwiftUI Liquid Glass & macro plugin probes"
+ARCH="$(uname -m)"
+SWIFT_VERSION_SIG="$(xcrun swiftc --version 2>/dev/null || true)"
+COMPILER_PATH="$(xcrun --find swiftc 2>/dev/null || true)"
+DOCTOR_PROBE_KEY="$(printf '%s\n' "$SWIFT_VERSION_SIG" "$COMPILER_PATH" "$SDK_PATH" "$SDK_VERSION" "$ARCH" \
+    "$(shasum -a 256 "$0")" | shasum -a 256 | awk '{print $1}')"
+DOCTOR_CACHE_DIR="${REPOPROMPT_DOCTOR_CACHE_DIR:-$HOME/Library/Caches/RepoPromptCE/doctor-probes}"
+DOCTOR_PROBE_STAMP="$DOCTOR_CACHE_DIR/$DOCTOR_PROBE_KEY.ok"
+allow_probe_cache=0
+if [[ -n "$SWIFT_VERSION_SIG" && -x "$COMPILER_PATH" && -n "$SDK_VERSION" && -n "$DOCTOR_PROBE_KEY" \
+      && "${REPOPROMPT_DOCTOR_NO_CACHE:-0}" != "1" && "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" ]]; then
+    allow_probe_cache=1
+fi
+if (( allow_probe_cache )) && [[ -f "$DOCTOR_PROBE_STAMP" && ! -L "$DOCTOR_PROBE_STAMP" \
+        && "$(cat "$DOCTOR_PROBE_STAMP" 2>/dev/null || true)" == "$SWIFT_VERSION_SIG" ]]; then
+    log "OK: cached toolchain SwiftUI Liquid Glass and macro plugin probes match ($SWIFT_VERSION_SIG)."
+else
+    TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+    cat > "$TMP/GlassProbe.swift" <<'SWIFT'
 import SwiftUI
 @available(macOS 26.0, *)
 private struct GlassProbe: View { var body: some View { Text("OK").glassEffect() } }
 SWIFT
-ARCH="$(uname -m)"
-run xcrun swiftc -typecheck -parse-as-library -target "${ARCH}-apple-macos14.0" "$TMP/GlassProbe.swift"
-log "OK: toolchain can compile SwiftUI Liquid Glass symbols."
-phase "Compiling Swift macro plugin probe"
-cat > "$TMP/MacroProbe.swift" <<'SWIFT'
+    run xcrun swiftc -typecheck -parse-as-library -target "${ARCH}-apple-macos14.0" "$TMP/GlassProbe.swift"
+    log "OK: toolchain can compile SwiftUI Liquid Glass symbols."
+    phase "Compiling Swift macro plugin probe"
+    cat > "$TMP/MacroProbe.swift" <<'SWIFT'
 import SwiftUI
 
 // Mirrors real RepoPrompt CE usage: `@Entry` (SwiftUIMacros) in an
@@ -121,11 +136,18 @@ extension EnvironmentValues {
     Text("OK")
 }
 SWIFT
-if ! xcrun swiftc -typecheck -parse-as-library -target "${ARCH}-apple-macos14.0" "$TMP/MacroProbe.swift" 2>"$TMP/MacroProbe.err"; then
-    (( quiet )) || cat "$TMP/MacroProbe.err" >&2
-    fail "Swift macro plugins unavailable (SwiftUIMacros / PreviewsMacros). RepoPrompt CE uses the @Entry and #Preview macros, whose plugins ship only with full Xcode.app — Command Line Tools alone cannot build it. Install Xcode 26 and select it: sudo xcode-select -s /Applications/Xcode.app"
+    if ! xcrun swiftc -typecheck -parse-as-library -target "${ARCH}-apple-macos14.0" "$TMP/MacroProbe.swift" 2>"$TMP/MacroProbe.err"; then
+        (( quiet )) || cat "$TMP/MacroProbe.err" >&2
+        fail "Swift macro plugins unavailable (SwiftUIMacros / PreviewsMacros). RepoPrompt CE uses the @Entry and #Preview macros, whose plugins ship only with full Xcode.app — Command Line Tools alone cannot build it. Install Xcode 26 and select it: sudo xcode-select -s /Applications/Xcode.app"
+    fi
+    log "OK: toolchain provides Swift macro plugins (@Entry, #Preview)."
+    if (( allow_probe_cache )) && mkdir -p "$DOCTOR_CACHE_DIR" 2>/dev/null \
+        && stamp="$(mktemp "$DOCTOR_CACHE_DIR/.probe.XXXXXXXX" 2>/dev/null)"; then
+        if ! { printf '%s\n' "$SWIFT_VERSION_SIG" > "$stamp" && mv -f "$stamp" "$DOCTOR_PROBE_STAMP"; }; then
+            rm -f "$stamp"
+        fi
+    fi
 fi
-log "OK: toolchain provides Swift macro plugins (@Entry, #Preview)."
 if (( install_debug_cli )); then
     phase "Installing debug CLI"
     run "$ROOT_DIR/Scripts/install_debug_cli.sh" install --build

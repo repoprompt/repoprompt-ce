@@ -14,11 +14,82 @@ struct WorkspaceCodemapGraphSizeAccounting: Hashable {
 import RepoPromptCodeMapCore
 
 struct WorkspaceCodemapGraphSnapshotNode: Hashable {
-    let fileID: UUID
-    let standardizedRelativePath: String
-    let requestGeneration: UInt64
-    let pathGeneration: UInt64
-    let contribution: CodeMapSelectionGraphContribution
+    private final class Storage: Sendable {
+        let fileID: UUID
+        let standardizedRelativePath: String
+        let requestGeneration: UInt64
+        let pathGeneration: UInt64
+        let contribution: CodeMapSelectionGraphContribution
+
+        init(
+            fileID: UUID,
+            standardizedRelativePath: String,
+            requestGeneration: UInt64,
+            pathGeneration: UInt64,
+            contribution: CodeMapSelectionGraphContribution
+        ) {
+            self.fileID = fileID
+            self.standardizedRelativePath = standardizedRelativePath
+            self.requestGeneration = requestGeneration
+            self.pathGeneration = pathGeneration
+            self.contribution = contribution
+        }
+    }
+
+    private let storage: Storage
+
+    var fileID: UUID {
+        storage.fileID
+    }
+
+    var standardizedRelativePath: String {
+        storage.standardizedRelativePath
+    }
+
+    var requestGeneration: UInt64 {
+        storage.requestGeneration
+    }
+
+    var pathGeneration: UInt64 {
+        storage.pathGeneration
+    }
+
+    var contribution: CodeMapSelectionGraphContribution {
+        storage.contribution
+    }
+
+    init(
+        fileID: UUID,
+        standardizedRelativePath: String,
+        requestGeneration: UInt64,
+        pathGeneration: UInt64,
+        contribution: CodeMapSelectionGraphContribution
+    ) {
+        storage = Storage(
+            fileID: fileID,
+            standardizedRelativePath: standardizedRelativePath,
+            requestGeneration: requestGeneration,
+            pathGeneration: pathGeneration,
+            contribution: contribution
+        )
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        if lhs.storage === rhs.storage { return true }
+        return lhs.storage.fileID == rhs.storage.fileID &&
+            lhs.storage.standardizedRelativePath == rhs.storage.standardizedRelativePath &&
+            lhs.storage.requestGeneration == rhs.storage.requestGeneration &&
+            lhs.storage.pathGeneration == rhs.storage.pathGeneration &&
+            lhs.storage.contribution == rhs.storage.contribution
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(storage.fileID)
+        hasher.combine(storage.standardizedRelativePath)
+        hasher.combine(storage.requestGeneration)
+        hasher.combine(storage.pathGeneration)
+        hasher.combine(storage.contribution)
+    }
 }
 
 struct WorkspaceCodemapGraphEdgeEvidence: Hashable {

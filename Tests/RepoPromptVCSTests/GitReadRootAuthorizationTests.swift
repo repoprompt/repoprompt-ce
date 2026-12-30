@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptVCS
 import XCTest
 
@@ -275,6 +276,84 @@ final class GitReadRootAuthorizationTests: XCTestCase {
             _ = try await resolver.resolveRepoRootToken("root@main", allRepos: [], visibleRoots: [VCSRepositoryRoot(name: "root", fullPath: root.path)], defaultRepo: repo)
             XCTFail("A tree selector must not grant unrelated metadata")
         } catch is GitRepoTargetResolverError {}
+    }
+
+    func testParseGitBlobCheckoutConfigurationSingleCommandFormat() throws {
+        XCTAssertThrowsError(try GitOutputParsers.parseGitBlobCheckoutConfiguration(Data()))
+        XCTAssertThrowsError(try GitOutputParsers.parseGitBlobCheckoutConfiguration(Data("core.eol\nlf".utf8)))
+        var malformed = Data("core.autocrlf\ntrue\0filter.lfs.clean\n".utf8)
+        malformed.append(contentsOf: [0xFF, 0])
+        XCTAssertThrowsError(try GitOutputParsers.parseGitBlobCheckoutConfiguration(malformed))
+
+        // Precedence order: later entries override earlier ones (system -> global -> local).
+        let combined = [
+            "core.autocrlf\ntrue",
+            "core.eol\ncrlf",
+            "filter.lfs.clean\ngit-lfs clean -- %f",
+            "filter.lfs.required\ntrue",
+            "filter.large files.clean\nclean -- %f",
+            "core.autocrlf\nINPUT",
+            "core.eol\nLF"
+        ].joined(separator: "\0") + "\0"
+        let parsed = try GitOutputParsers.parseGitBlobCheckoutConfiguration(Data(combined.utf8))
+        XCTAssertEqual(parsed.coreAutoCRLF, "input")
+        XCTAssertEqual(parsed.coreEOL, "lf")
+        XCTAssertEqual(parsed.filterDriverConfiguration["filter.lfs.clean"], "git-lfs clean -- %f")
+        XCTAssertEqual(parsed.filterDriverConfiguration["filter.lfs.required"], "true")
+        XCTAssertEqual(parsed.filterDriverConfiguration["filter.large files.clean"], "clean -- %f")
+
+        // Valueless filter records must still be rejected as malformed.
+        XCTAssertThrowsError(
+            try GitOutputParsers.parseGitBlobCheckoutConfiguration(Data("filter.lfs.clean\0".utf8))
+        )
+    }
+
+    func testCheckoutQueriesBatchValuesButRecheckOwnershipAfterIncludedPolicyChanges() async throws {
+        let base = try fixture()
+        let repo = base.appendingPathComponent("repo")
+        try directory(repo)
+        let globalConfig = base.appendingPathComponent("global.gitconfig")
+        let policy = base.appendingPathComponent("policy.gitconfig")
+        try write("[include]\n\tpath = policy.gitconfig\n", to: globalConfig)
+        try write("[safe]\n\tdirectory = \(repo.path)\n[core]\n\teol = lf\n", to: policy)
+        let environment = [
+            "HOME": base.path,
+            "GIT_CONFIG_GLOBAL": globalConfig.path,
+            "GIT_CONFIG_NOSYSTEM": "1"
+        ]
+        let initProcess = Process()
+        initProcess.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        initProcess.arguments = ["init", "-q", repo.path]
+        initProcess.environment = environment
+        try initProcess.run()
+        initProcess.waitUntilExit()
+        XCTAssertEqual(initProcess.terminationStatus, 0)
+
+        let commands = OSAllocatedUnfairLock(initialState: [[String]]())
+        let service = GitService(
+            processSpawner: { executablePath, arguments, environment, workingDirectoryPath in
+                commands.withLock { $0.append(arguments) }
+                return try GitService.defaultProcessSpawner(
+                    executablePath, arguments, environment, workingDirectoryPath
+                )
+            },
+            inheritedProcessEnvironment: environment
+        )
+
+        let before = try await service.gitBlobCheckoutConfiguration(at: repo)
+        XCTAssertEqual(before.coreEOL, "lf")
+        _ = try await service.gitBlobObjectFormat(at: repo)
+        // Changing only the included policy leaves the top-level config and the repository untouched.
+        try write("[safe]\n\tdirectory =\n[core]\n\teol = crlf\n", to: policy)
+        let after = try await service.gitBlobCheckoutConfiguration(at: repo)
+        XCTAssertEqual(after.coreEOL, "crlf")
+        _ = try await service.gitBlobObjectFormat(at: repo)
+
+        let calls = commands.withLock { $0 }
+        XCTAssertEqual(calls.count(where: { $0.contains("--absolute-git-dir") }), 4)
+        XCTAssertEqual(calls.count(where: { $0.contains("config") }), 2)
+        XCTAssertEqual(calls.count(where: { $0.contains("--get-regexp") }), 2)
+        XCTAssertEqual(calls.count(where: { $0.contains("--show-object-format") }), 2)
     }
 
     private func fixture() throws -> URL {
