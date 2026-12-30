@@ -139,7 +139,8 @@ package extension AgentSessionComposerSubmitRuntime {
         _ payload: CanonicalRollbackPayload,
         claim: AgentSessionComposerSubmitClaim,
         message: String,
-        releasedFiles: Bool = false
+        releasedFiles: Bool = false,
+        unwrittenRunID: UUID? = nil
     ) -> Bool {
         let owner = claim.scope
         let receipt = payload.publication
@@ -196,7 +197,14 @@ package extension AgentSessionComposerSubmitRuntime {
             guard ownsUnsentTail() else { return false }
             session.transcript.turns.removeLast()
         }
-        guard session.removeItem(at: index) != nil else { return false }
+        let originalTerminal = session.lastTerminalCommitRevision
+        guard session.removeItem(at: index, unwrittenRunID: unwrittenRunID) != nil else { return false }
+        guard owner.membership(of: session)?.identity == receipt.membership.identity else { return true }
+        if unwrittenRunID != nil, session.items.isEmpty, session.runState == .cancelled,
+           session.activeRunOwnership == nil, session.lastTerminalCommitRevision == originalTerminal
+        {
+            session.runState = .idle
+        }
         guard owner.membership(of: session)?.identity == receipt.membership.identity else { return true }
         claim.cancellation.didRemoveOptimisticInput(receipt.item, from: session)
         owner.presentation.requestUIRefresh(for: session, urgent: true)
@@ -209,12 +217,15 @@ package extension AgentSessionComposerSubmitRuntime {
         claim: AgentSessionComposerSubmitClaim,
         message: String,
         rejectedPresentation: ((String) -> Void)?,
-        releasedFiles: Bool = false
+        releasedFiles: Bool = false,
+        unwrittenRunID: UUID? = nil
     ) -> Bool {
         // Pending-start Stop has already recovered the input. A late receipt cannot
         // reattach files the user removed after Stop.
         if claim.cancellation.isWithdrawn { return true }
-        let restored = rollbackCanonicalPublication(payload, claim: claim, message: message, releasedFiles: releasedFiles)
+        let restored = rollbackCanonicalPublication(
+            payload, claim: claim, message: message, releasedFiles: releasedFiles, unwrittenRunID: unwrittenRunID
+        )
         let session = payload.publication.command.writer.session
         session.settleLocalComposerOrigin(payload.localComposerCandidate, disposition: restored ? .rolledBack : .retained)
         if restored {
@@ -298,10 +309,11 @@ package extension AgentSessionComposerSubmitRuntime {
                 )
                 return (payload: makePayload(accepted, stop), rollback: rollback)
             },
-            restore: { [self] prepared, message in
+            restoreWithRunID: { [self] prepared, message, unwrittenRunID in
                 restoreUnsentInput(
                     prepared.rollback, claim: claim, message: message,
-                    rejectedPresentation: rejectedPresentation, releasedFiles: releasedFiles
+                    rejectedPresentation: rejectedPresentation, releasedFiles: releasedFiles,
+                    unwrittenRunID: unwrittenRunID
                 )
             },
             record: { [self] prepared, kind, message in

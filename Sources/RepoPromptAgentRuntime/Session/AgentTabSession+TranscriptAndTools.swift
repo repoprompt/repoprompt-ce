@@ -677,7 +677,7 @@ package extension AgentTabSession {
     }
 
     @discardableResult
-    func removeItem(at index: Int) -> AgentChatItem? {
+    func removeItem(at index: Int, unwrittenRunID: UUID? = nil) -> AgentChatItem? {
         guard items.indices.contains(index) else { return nil }
         let removed = items[index]
         localInputIndex.remove(at: index, itemID: removed.id)
@@ -695,10 +695,12 @@ package extension AgentTabSession {
         // A rolled-back optimistic user turn never became a retained local submission.
         // Keep provider-accepted evidence if a later UI cleanup removes its bubble.
         automationTurnAudit.removeAll { $0.turnID == removed.id && !$0.providerTurnAccepted }
+        let tailRunID = transcript.turns.last?.responseSpans.first?.runID
+        let matchesUnwrittenTail = tailRunID == nil || (unwrittenRunID != nil && tailRunID == unwrittenRunID)
         if index == items.count, removed.kind == .user, removed.userInputOrigin == nil, !removed.hasNonLocalProvenance,
            !automationTurnAudit.contains(where: { $0.turnID == removed.id && $0.providerTurnAccepted }),
            transcript.turns.last?.recordedRequestReply != true, transcript.turns.last?.terminalState != .completed,
-           transcript.turns.last?.responseSpans.first?.runID == nil, hasUnansweredTail(matching: removed)
+           matchesUnwrittenTail, hasUnansweredTail(matching: removed)
         {
             transcript.turns.removeLast()
         }

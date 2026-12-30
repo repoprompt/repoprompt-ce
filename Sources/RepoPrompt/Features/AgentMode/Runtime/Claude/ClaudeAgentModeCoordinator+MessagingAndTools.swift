@@ -748,7 +748,7 @@ extension ClaudeAgentModeCoordinator {
                 let inputProof = await hostCapabilities.proveLocalInput(session, monitoring.claim)
                 guard inputResourcesAreCurrent() else {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
-                    return .failed(message: "The input resource generation changed before Claude dispatch.")
+                    return .superseded
                 }
                 guard !Task.isCancelled, intentIsCurrent(intent, for: session),
                       sessionOwnsClaudeController(controller, for: session)

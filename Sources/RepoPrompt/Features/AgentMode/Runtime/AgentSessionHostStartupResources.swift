@@ -89,7 +89,7 @@ final class AgentSessionHostStartupResources {
 
     /// Command admission never substitutes for the independent activation/resource receipt.
     var isCurrent: Bool {
-        !Task.isCancelled && lease.rootsAreCurrent && !settings.isReleased && route?.isClosing != true
+        !Task.isCancelled && lease.executionIsCurrent && !settings.isReleased && route?.isClosing != true
             && activationResourcesAreCurrent
             && !origin.writer.session.worktreeBindingTransitionInProgress
             && origin.writer.session.worktreeBindings == worktreeBindings
@@ -113,7 +113,7 @@ final class AgentSessionHostStartupResources {
         let resourcesAreCurrent: Bool = if let hostActivation {
             await hostActivation.validateExecutionInput(lease: lease, command: origin)
         } else {
-            await lease.isCurrent()
+            await lease.isCurrent(forContext: context.contextID)
         }
         return resourcesAreCurrent && isCurrent
     }

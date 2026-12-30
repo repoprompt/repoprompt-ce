@@ -187,7 +187,7 @@ final class ClaudeIntegratedAgentModeRunner {
         var reservedEvents = preparedEvents
         defer {
             if !handedToRunTask {
-                if receipt.disposition(for: session) != .claimLost {
+                if startOutcome?.submitterOwnsPreWriteDelivery != true, receipt.disposition(for: session) != .claimLost {
                     session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                 }
                 if let reservedEvents {
@@ -299,9 +299,11 @@ final class ClaudeIntegratedAgentModeRunner {
             ? initialUserItemID
             : nil
         let queuedDelivery = startOutcome?.installQueuedClaudeDelivery()
+        let preWriteDelivery = (queuedDelivery == nil && recordsHandoff) ? startOutcome?.takePreWriteDelivery() : nil
         session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
             var attempted = false
             defer { queuedDelivery?(attempted) }
+            defer { preWriteDelivery?.abandonPreWrite() }
             let dispatchObservation = providerLaunchInput?.dispatchObservation
             defer { dispatchObservation?.finish() }
             guard let session else { return }
@@ -330,7 +332,8 @@ final class ClaudeIntegratedAgentModeRunner {
                 providerLaunchInput: providerLaunchInput,
                 listener: listener, subscription: subscription, lease: lease, acquired: false,
                 attachmentReservationID: attachmentReservationID,
-                recordsHandoff: recordsHandoff
+                recordsHandoff: recordsHandoff,
+                preWriteDelivery: preWriteDelivery
             ) else { return }
             await withTaskCancellationHandler {
                 let acquired = await lease.acquire()
@@ -340,7 +343,8 @@ final class ClaudeIntegratedAgentModeRunner {
                         providerLaunchInput: providerLaunchInput,
                         listener: listener, subscription: subscription, lease: lease, acquired: true,
                         attachmentReservationID: attachmentReservationID,
-                        recordsHandoff: recordsHandoff
+                        recordsHandoff: recordsHandoff,
+                        preWriteDelivery: preWriteDelivery
                     ) else { return }
                 }
                 guard acquired else {
@@ -374,7 +378,8 @@ final class ClaudeIntegratedAgentModeRunner {
                     providerLaunchInput: providerLaunchInput,
                     listener: listener, subscription: subscription, lease: lease, acquired: true,
                     attachmentReservationID: attachmentReservationID,
-                    recordsHandoff: recordsHandoff
+                    recordsHandoff: recordsHandoff,
+                    preWriteDelivery: preWriteDelivery
                 ) else { return }
 
                 let providerName = session.selectedAgent.rawValue
@@ -398,7 +403,8 @@ final class ClaudeIntegratedAgentModeRunner {
                         providerLaunchInput: providerLaunchInput,
                         listener: listener, subscription: subscription, lease: lease, acquired: true,
                         attachmentReservationID: attachmentReservationID,
-                        recordsHandoff: recordsHandoff
+                        recordsHandoff: recordsHandoff,
+                        preWriteDelivery: preWriteDelivery
                     ) else {
                         startupRefused = true
                         await lease.providerInitializationCompleted(provider: providerName, outcome: "superseded")
@@ -425,8 +431,12 @@ final class ClaudeIntegratedAgentModeRunner {
                     )
                     queuedDelivery?(sendOutcome == .sent || attempted)
                     if sendOutcome == .sent {
+                        preWriteDelivery?.confirmWriteAttempted()
                         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                     } else {
+                        if attempted, sendOutcome != .superseded {
+                            preWriteDelivery?.confirmWriteAttempted()
+                        }
                         dispatchObservation?.finish()
                     }
                     if let dedicatedNoteID, sendOutcome != .sent {
@@ -511,6 +521,10 @@ final class ClaudeIntegratedAgentModeRunner {
                         for: session
                     ) {
                         if !isPeriodic, providerControlCommand == nil, selfCompactDispatchID == nil { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
+                        let shouldRecover = preWriteDelivery?.preparePreWriteRecovery(
+                            for: session,
+                            eligible: !attempted && !didSendToProvider && receipt.disposition(for: session) == .current
+                        ) == true
                         let revision = await self.finalize(
                             session: session,
                             runID: runID,
@@ -518,12 +532,19 @@ final class ClaudeIntegratedAgentModeRunner {
                             attachmentReservationID: attachmentReservationID,
                             terminalState: .cancelled,
                             errorText: nil,
-                            notifyTurnComplete: false
+                            notifyTurnComplete: false,
+                            attachmentDisposition: shouldRecover ? .keepFiles : .deleteFiles
                         )
                         if revision == nil {
                             await Self.cancelAttemptLease(lease, session: session, runID: runID)
                         }
+                        preWriteDelivery?.finishAfterFinalize(
+                            for: session, shouldRecover: shouldRecover,
+                            providerDisplayName: session.selectedAgent.displayName, unwrittenRunID: runID,
+                            attemptID: ownership.attemptID, writer: receipt, revision: revision
+                        )
                     } else {
+                        preWriteDelivery?.abandonPreWrite()
                         await Self.cancelAttemptLease(lease, session: session, runID: runID)
                     }
                 case let .terminal(outcome):
@@ -996,22 +1017,33 @@ final class ClaudeIntegratedAgentModeRunner {
         lease: MCPBootstrapLease,
         acquired: Bool,
         attachmentReservationID: UUID?,
-        recordsHandoff: Bool
+        recordsHandoff: Bool,
+        preWriteDelivery: AgentSessionMessageDelivery.Receipt? = nil
     ) async -> Bool {
         guard Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) else {
             listener.close(subscription, returningTail: false)
             if acquired { await lease.releaseGateForDeferredRouting() }
             return false
         }
-        guard receipt.disposition(for: session) != .current || providerLaunchInput?.isCurrent(for: session) == false else { return true }
+        let disposition = receipt.disposition(for: session)
+        guard disposition != .current || providerLaunchInput?.isCurrent(for: session) == false else { return true }
         listener.close(subscription, returningTail: true)
         if Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) {
             if recordsHandoff { hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
             if Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) {
-                await finalize(
+                let shouldRecover = preWriteDelivery?.preparePreWriteRecovery(
+                    for: session, eligible: disposition == .current
+                ) == true
+                let revision = await finalize(
                     session: session, runID: runID, ownership: ownership,
                     attachmentReservationID: attachmentReservationID, terminalState: .cancelled,
-                    errorText: nil, notifyTurnComplete: false
+                    errorText: nil, notifyTurnComplete: false,
+                    attachmentDisposition: shouldRecover ? .keepFiles : .deleteFiles
+                )
+                preWriteDelivery?.finishAfterFinalize(
+                    for: session, shouldRecover: shouldRecover,
+                    providerDisplayName: session.selectedAgent.displayName, unwrittenRunID: runID,
+                    attemptID: ownership.attemptID, writer: receipt, revision: revision
                 )
             }
         }
@@ -1051,6 +1083,7 @@ final class ClaudeIntegratedAgentModeRunner {
         errorText: String?,
         notifyTurnComplete: Bool,
         shouldShutdownSession: Bool = false,
+        attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles,
         sizeFailure: ClaudeTurnSizeFailure? = nil,
         overflowInput: ClaudeAgentModeCoordinator.OverflowInputEvidence? = nil,
         overflowTerminalInputID: UUID? = nil
@@ -1100,7 +1133,7 @@ final class ClaudeIntegratedAgentModeRunner {
             } ?? errorText,
             failureReason: sizeFailure?.failureReason,
             attachmentReservationID: attachmentReservationID,
-            attachmentDisposition: .deleteFiles,
+            attachmentDisposition: attachmentDisposition,
             finalizeNonCodexUsage: true,
             supportsFollowUp: true,
             notifyTurnComplete: notifyTurnComplete,

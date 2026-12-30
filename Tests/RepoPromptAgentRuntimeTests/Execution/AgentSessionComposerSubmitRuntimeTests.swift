@@ -924,4 +924,180 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         scope.submissions.recordInputDiagnostic(published.publication, outcome: .notDispatched, message: "Should be ignored.")
         XCTAssertEqual(session.items.count, 2)
     }
+
+    func testPreWriteDeliveryRecoversUnwrittenRunAndDropsEmptyCancelledTurn() throws {
+        let (scope, session, command) = boundFixture()
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+            return XCTFail("Expected claim")
+        }
+        defer { scope.submissions.release(claim) }
+
+        let runID = UUID()
+        var capturedReceipt: AgentSessionMessageDelivery.Receipt?
+        var rejectedMessage: String?
+        let row = AgentChatItem.user("First turn text", sequenceIndex: 0)
+        let stopFence = AgentRunStartStopFence(session: session)
+        let admission = scope.submissions.acceptCanonicalInputCore(
+            row: row,
+            claim: claim,
+            stopFence: stopFence,
+            registersLocalComposerOrigin: true,
+            consumesPreparedAttachments: true,
+            restorationDraftText: "First turn text",
+            workflowMutationGeneration: nil,
+            hostIsCurrent: { true },
+            makePayload: { published, _ in published.publication.item.id },
+            rejectedPresentation: { rejectedMessage = $0 },
+            enqueue: { _, _, _, _, receipt in
+                capturedReceipt = receipt
+                return nil
+            }
+        )
+        XCTAssertEqual(admission, .queued)
+        XCTAssertEqual(session.items.count, 1)
+
+        // Simulate a pre-write finalized cancelled turn with a runID on the empty response span.
+        let requestAnchor = AgentTranscriptRequestAnchor(from: row)
+        session.transcript.turns = [
+            AgentTranscriptTurn(
+                id: row.id,
+                request: requestAnchor,
+                responseSpans: [AgentTranscriptProviderResponseSpan(runID: runID, startedAt: row.timestamp)],
+                retentionTier: .full,
+                terminalState: .cancelled,
+                startedAt: row.timestamp
+            )
+        ]
+        session.runState = .cancelled
+
+        let recorder = AgentRunStartOutcomeRecorder()
+        let receipt = try XCTUnwrap(capturedReceipt)
+        receipt.armPreWriteDelivery(stopFence: stopFence)
+        recorder.preWriteDelivery = receipt
+        let delivery = try XCTUnwrap(recorder.takePreWriteDelivery())
+        XCTAssertTrue(recorder.hasTransferredPreWriteDelivery)
+        XCTAssertNil(recorder.takePreWriteDelivery())
+
+        let refusal = AgentSessionMessageDelivery.Receipt.unsentStartupMessage(
+            providerDisplayName: "Antigravity"
+        )
+        XCTAssertTrue(delivery.recoverNotDispatched(for: session, message: refusal, unwrittenRunID: runID))
+        XCTAssertTrue(session.items.isEmpty)
+        XCTAssertTrue(session.transcript.turns.isEmpty)
+        XCTAssertEqual(session.runState, .idle)
+        XCTAssertFalse(session.hasSentFirstMessage)
+        XCTAssertEqual(session.draftText, "First turn text")
+        XCTAssertEqual(rejectedMessage, refusal)
+    }
+
+    func testOnlyTheOriginalAcceptedTerminalCanRestoreAnUnwrittenMessage() throws {
+        enum Completion: CaseIterable { case refused, rejected, successor, accepted }
+        for completion in Completion.allCases {
+            let (scope, session, command) = boundFixture()
+            let writer = try XCTUnwrap(AgentSessionRuntimeStore.WriterReceipt(command))
+            let runID = UUID()
+            session.installRunID(runID)
+            let ownership = session.beginRunAttempt(source: "test.prewrite")
+            let revision = AgentRunTerminalCommitRevision(
+                commitID: UUID(), ownership: ownership, terminalState: .cancelled,
+                failureReason: nil, expectedRunID: runID, sourceItemsRevision: session.sourceItemsRevision,
+                assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+            )
+            var receipt: AgentSessionMessageDelivery.Receipt?
+            var restored: [UUID] = []
+            let admission = scope.messageDelivery.submit(
+                publicationFailure: "publication failed",
+                publish: { runID },
+                restoreWithRunID: { _, _, unwrittenID in
+                    if let unwrittenID { restored.append(unwrittenID) }
+                    return true
+                },
+                record: { _, _, _ in XCTFail("A stale callback must not write a diagnostic into another turn") },
+                enqueue: { _, pending in receipt = pending
+                    return nil
+                },
+                didEnqueue: { _ in }
+            )
+            XCTAssertEqual(admission, .queued)
+            let delivery = try XCTUnwrap(receipt)
+            delivery.armPreWriteDelivery(stopFence: AgentRunStartStopFence(session: session))
+            XCTAssertTrue(delivery.preparePreWriteRecovery(for: session, eligible: true))
+            XCTAssertTrue(session.endRunAttempt(ifCurrent: ownership, source: "test.prewrite"))
+            session.runLifecycle.stageTerminalRevision(revision)
+            session.runLifecycle.recordTerminalPublicationResult(
+                completion == .rejected ? .rejected(reason: "stale publication") : .accepted(successorEpoch: nil)
+            )
+            if completion == .successor { _ = session.beginRunAttempt(source: "test.successor") }
+            delivery.finishAfterFinalize(
+                for: session, shouldRecover: true, providerDisplayName: "Claude",
+                unwrittenRunID: runID, attemptID: ownership.attemptID, writer: writer,
+                revision: completion == .refused ? nil : revision
+            )
+            XCTAssertEqual(restored, completion == .accepted ? [runID] : [], String(describing: completion))
+            XCTAssertFalse(delivery.recoverNotDispatched(for: session, message: "late", unwrittenRunID: runID))
+        }
+    }
+
+    func testPreWriteDeliveryIgnoresRecoveryAfterWriteConfirmationOrExplicitStop() throws {
+        // 1. Confirming provider write seals the receipt irreversibly.
+        do {
+            let (scope, session, command) = boundFixture()
+            let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+            guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+                return XCTFail("Expected claim")
+            }
+            defer { scope.submissions.release(claim) }
+            var capturedReceipt: AgentSessionMessageDelivery.Receipt?
+            let row = AgentChatItem.user("Written turn", sequenceIndex: 0)
+            let stopFence = AgentRunStartStopFence(session: session)
+            let admission = scope.submissions.acceptCanonicalInputCore(
+                row: row, claim: claim, stopFence: stopFence,
+                registersLocalComposerOrigin: true, consumesPreparedAttachments: true,
+                restorationDraftText: "Written turn", workflowMutationGeneration: nil,
+                hostIsCurrent: { true }, makePayload: { published, _ in published.publication.item.id },
+                enqueue: { _, _, _, _, receipt in capturedReceipt = receipt
+                    return nil
+                }
+            )
+            XCTAssertEqual(admission, .queued)
+            let delivery = try XCTUnwrap(capturedReceipt)
+            delivery.armPreWriteDelivery(stopFence: stopFence)
+            delivery.confirmWriteAttempted()
+            XCTAssertFalse(delivery.recoverNotDispatched(for: session, message: "Should not recover", unwrittenRunID: UUID()))
+            XCTAssertEqual(session.items.count, 1)
+            XCTAssertTrue(session.draftText.isEmpty)
+        }
+
+        // 2. Explicit Stop prevents pre-write recovery and suppresses spurious diagnostics.
+        do {
+            let (scope, session, command) = boundFixture()
+            let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+            guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+                return XCTFail("Expected claim")
+            }
+            defer { scope.submissions.release(claim) }
+            var capturedReceipt: AgentSessionMessageDelivery.Receipt?
+            let row = AgentChatItem.user("Stopped turn", sequenceIndex: 0)
+            let stopFence = AgentRunStartStopFence(session: session)
+            let admission = scope.submissions.acceptCanonicalInputCore(
+                row: row, claim: claim, stopFence: stopFence,
+                registersLocalComposerOrigin: true, consumesPreparedAttachments: true,
+                restorationDraftText: "Stopped turn", workflowMutationGeneration: nil,
+                hostIsCurrent: { true }, makePayload: { published, _ in published.publication.item.id },
+                enqueue: { _, _, _, _, receipt in capturedReceipt = receipt
+                    return nil
+                }
+            )
+            XCTAssertEqual(admission, .queued)
+            let delivery = try XCTUnwrap(capturedReceipt)
+            delivery.armPreWriteDelivery(stopFence: stopFence)
+            session.stopState.invalidateScheduledStarts()
+            XCTAssertFalse(delivery.canRecoverPreWrite(for: session))
+            XCTAssertFalse(delivery.recoverNotDispatched(for: session, message: "Should not recover", unwrittenRunID: UUID()))
+            XCTAssertEqual(session.items.count, 1)
+            XCTAssertNil(session.items.last?.recoveryDiagnostic)
+        }
+    }
 }

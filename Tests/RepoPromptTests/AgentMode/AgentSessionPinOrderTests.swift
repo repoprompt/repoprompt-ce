@@ -1065,6 +1065,9 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             workspace = originalWorkspace
         }
 
+        // A send returning from provider proof cannot suspend again before
+        // handoff. It must see the revoked lineage even before validate resumes.
+        XCTAssertFalse(resources.isCurrent)
         await runGate.open()
         await pendingRun.value
 
@@ -1073,7 +1076,14 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         let stillValid = await resources.validate()
         XCTAssertFalse(stillValid, "A stale lease cannot become current again through matching bytes")
 
-        // 2. Fresh creation must also fail closed across an A -> B -> A' change-then-revert.
+        try await checkCreationRejectsRevertedEdit(foreground: false)
+    }
+
+    func testForegroundCarrierRejectsRevertedEditDuringFirstSend() async throws {
+        try await checkCreationRejectsRevertedEdit(foreground: true)
+    }
+
+    private func checkCreationRejectsRevertedEdit(foreground: Bool) async throws {
         let creationGate = PinRaceGate()
         let creationHarness = try await makeHarness(
             boundCanonicalCarrier: false,
@@ -1089,11 +1099,16 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             WorkspaceModel.self,
             from: creationOriginalSnapshot.document.documentBytes
         )
+        var draft = try XCTUnwrap(creationOriginalWorkspace.composeTabs.first { $0.id == creationHarness.tabID })
+        if foreground {
+            draft.isForegroundAgentDraft = true
+            creationHarness.session.initializeUnboundConversation(isForegroundDraft: true)
+        }
         let submission = try claimFreshSubmission(in: creationHarness)
         defer { _ = creationHarness.host.scope.submissions.release(submission) }
 
         let pendingCreation = Task {
-            try await creationHarness.host.prepareFreshCreation(submission: submission)
+            try await creationHarness.host.prepareFreshCreation(submission: submission, draftCarrier: foreground ? draft : nil)
         }
         await creationGate.waitUntilEntered()
 
@@ -1110,6 +1125,94 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             _ = try await pendingCreation.value
             XCTFail("Fresh creation must fail closed across an A -> B -> A' change-then-revert")
         } catch AgentHostWorkspaceResources.Failure.contextUnavailable {}
+    }
+
+    func testUnrelatedTabCreationAndEditsDuringFreshCreationAndRunStartSucceed() async throws {
+        // 1. Fresh creation for tab A succeeds when an unrelated tab B is created, bound to an
+        //    agent session, and edited concurrently in the same workspace.
+        let creationGate = PinRaceGate()
+        let creationHarness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            commandWillExecute: { envelope in
+                if case .replaceWorkingDocument = envelope.command {
+                    await creationGate.pauseOnce()
+                }
+            }
+        )
+        let submission = try claimFreshSubmission(in: creationHarness)
+        defer { _ = creationHarness.host.scope.submissions.release(submission) }
+
+        let pendingCreation = Task {
+            try await creationHarness.host.prepareFreshCreation(submission: submission)
+        }
+        await creationGate.waitUntilEntered()
+
+        try await mutateCanonicalWorkspace(in: creationHarness) { workspace in
+            var sibling = ComposeTabState(name: "Concurrent Agent Tab")
+            sibling.activeAgentSessionID = UUID()
+            sibling.promptText = "Unrelated sibling prompt"
+            workspace.composeTabs.append(sibling)
+            workspace.dateModified = Date().addingTimeInterval(3)
+        }
+
+        await creationGate.open()
+        let (createdCommand, _) = try await pendingCreation.value
+        XCTAssertEqual(createdCommand.writer.session.tabID, creationHarness.tabID)
+        XCTAssertNotNil(creationHarness.session.activeAgentSessionID)
+
+        // 2. Run start for tab A (e.g. during slow Antigravity ACP bootstrap) succeeds when
+        //    unrelated tabs are added, bound, edited, or removed in the same workspace.
+        let runHarness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try runHarness.host.scope.admit(session: runHarness.session)
+        let resources = try await runHarness.host.captureStartupResources(for: command)
+        let runGate = PinRaceGate()
+        var validations = 0
+        resources.test_beforeValidation = {
+            validations += 1
+            if validations == 1 {
+                await runGate.pauseOnce()
+            }
+        }
+        let environment = try runHarness.host.makeStartupEnvironment(resources: resources)
+        let outcome = AgentRunStartOutcomeRecorder()
+
+        let pendingRun = Task {
+            _ = await runHarness.host.scope.startup.start(
+                session: runHarness.session,
+                initialMessage: "First message during concurrent sibling activity",
+                startOutcome: outcome,
+                claudeCoordinator: runHarness.host.claudeCoordinator,
+                links: runHarness.links,
+                environment: environment
+            )
+        }
+        await runGate.waitUntilEntered()
+
+        let siblingTabID = UUID()
+        try await mutateCanonicalWorkspace(in: runHarness) { workspace in
+            var sibling = ComposeTabState(id: siblingTabID, name: "Delegated Child")
+            sibling.activeAgentSessionID = UUID()
+            sibling.promptText = "Delegated prompt"
+            workspace.composeTabs.append(sibling)
+        }
+        try await mutateCanonicalWorkspace(in: runHarness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == siblingTabID }))
+            workspace.composeTabs[index].promptText = "Updated sibling prompt"
+        }
+
+        await runGate.open()
+        await pendingRun.value
+        XCTAssertTrue(
+            outcome.outcome.didStart,
+            "Unrelated tab creation/edits in the same workspace must not abort an in-flight run start"
+        )
+        try await routeScriptedHostProvider(runHarness.session)
+        await runHarness.session.agentTask?.value
+
+        XCTAssertEqual(runHarness.provider.promptedMessages.count, 1)
+        XCTAssertTrue(
+            runHarness.provider.promptedMessages.first?.userMessage.contains("First message during concurrent sibling activity") == true
+        )
     }
 
     // MARK: - Helpers
@@ -1415,6 +1518,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
                     DomainContextSnapshot(
                         metadata: metadata,
                         revisions: revisions,
+                        executionRevision: executionRevision,
                         health: removedContextIndex == index ? .removed : workspaceHealth
                     )
                 }
@@ -1447,8 +1551,10 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
 
             // 1. Identical independently decoded snapshots stay in lineage without extracting context payloads.
             XCTAssertTrue(identicalCopy.isInSameExecutionLineage(as: baseline))
+            XCTAssertTrue(identicalCopy.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
             // 2. Presentation-only edits (color change) stay in lineage without extracting context payloads.
             XCTAssertTrue(presentationOnly.isInSameExecutionLineage(as: baseline))
+            XCTAssertTrue(presentationOnly.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
             let stats = DomainContextCacheDiagnosticsForTesting.stats()
             XCTAssertEqual(stats.payloadExtractions, 0)
             XCTAssertEqual(stats.digestTableExtractions, 0)
@@ -1456,13 +1562,19 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             // 3. Removed workspace or removed context MUST fail closed even when compared to itself.
             XCTAssertFalse(removedWorkspace.isInSameExecutionLineage(as: removedWorkspace))
             XCTAssertFalse(removedContext.isInSameExecutionLineage(as: removedContext))
+            XCTAssertFalse(removedContext.isInSameContextExecutionLineage(as: removedContext, contextID: tabIDs[1]))
+            XCTAssertTrue(removedContext.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
 
             // 4. Edit-then-revert (same bytes, advanced executionRevision) MUST fail closed.
             XCTAssertFalse(revertedAfterEdit.isInSameExecutionLineage(as: baseline))
+            XCTAssertFalse(revertedAfterEdit.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
 
             // 5. Regressed workingRevision or changed execution content MUST fail closed.
             XCTAssertFalse(regressedRevision.isInSameExecutionLineage(as: baseline))
             XCTAssertFalse(changedContentSameExecRev.isInSameExecutionLineage(as: baseline))
+            XCTAssertFalse(changedContentSameExecRev.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
+            // Unrelated tabIDs[1] stays in context execution lineage even when tabIDs[0]'s prompt changed.
+            XCTAssertTrue(changedContentSameExecRev.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[1]))
         }
     }
 #endif

@@ -104,11 +104,14 @@ extension AgentSessionRuntimeHost {
         }
         var insertion = try draftToInsert(in: baselineWorkspace, document: snapshot.document)
 
-        /// The originating unbound editor can survive another tab's canonical publication.
-        /// Only its exact ID is patched into the new document, after verifying placement.
-        func canRebase(on latest: DomainWorkspaceSnapshot) -> Bool {
-            guard draftCarrier != nil else { return latest.isInSameExecutionLineage(as: snapshot) }
-            return latest.health.acceptsMutations && latest.hasSamePlacement(as: snapshot)
+        /// A draft may be absent until its first autosave. Once present, every
+        /// attempted publication must still refer to the same unbroken tab.
+        func canRebase(on latest: DomainWorkspaceSnapshot, from baseline: DomainWorkspaceSnapshot) -> Bool {
+            guard latest.health.acceptsMutations else { return false }
+            if draftCarrier != nil {
+                return latest.isInSameTabOrPlacementLineage(as: baseline, contextID: session.tabID)
+            }
+            return latest.isInSameContextExecutionLineage(as: baseline, contextID: session.tabID)
         }
 
         // No suspension between allocation, binding installation, and creation admission. The
@@ -164,7 +167,7 @@ extension AgentSessionRuntimeHost {
                           workspaceID: workspaceID, contextID: session.tabID,
                           sinceWorkingRevision: snapshot.revisions.workingRevision
                       ),
-                      canRebase(on: latest)
+                      canRebase(on: latest, from: currentSnapshot)
                 else {
                     throw AgentHostWorkspaceResources.Failure.contextUnavailable
                 }
