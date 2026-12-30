@@ -287,7 +287,20 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     static let lastUsedAgentKey = "agentMode.lastUsedAgent"
     static let lastUsedModelsByAgentKey = "agentMode.lastUsedModelsByAgent"
 
-    var providerSwitchPreview: ProviderSwitchPreview?
+    var providerSwitchPreview: ProviderSwitchPreview? {
+        didSet {
+            guard oldValue?.id != providerSwitchPreview?.id else { return }
+            guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
+                  let preview = providerSwitchPreview,
+                  let session = sessions[preview.tabID], preview.matches(session)
+            else {
+                ui.sessionBanners.observePreview(nil)
+                return
+            }
+            ui.sessionBanners.observePreview(session)
+        }
+    }
+
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
         runtimeSessionStore.handoff.providerSwitchMutation
     }
@@ -512,6 +525,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
     }
 
     @ObservationIgnored var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
+    @ObservationIgnored var bannerObservationsBySessionID: [ObjectIdentifier: AgentRuntimeSubscription] = [:]
     var sessions: [UUID: TabSession] {
         runtimeSessionStore.sessions
     }

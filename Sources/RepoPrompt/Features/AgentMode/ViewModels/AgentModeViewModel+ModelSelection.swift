@@ -397,14 +397,82 @@ extension AgentModeViewModel {
 
     func synchronizeRunPresentationAttachments(previous: [UUID: TabSession]) {
         for (tabID, session) in previous where sessions[tabID] !== session {
-            if let attachment = runPresentationAttachments.removeValue(forKey: ObjectIdentifier(session)) {
+            let identity = ObjectIdentifier(session)
+            if let attachment = runPresentationAttachments.removeValue(forKey: identity) {
                 runtimeSessionStore.presentation.detach(attachment)
             }
+            bannerObservationsBySessionID.removeValue(forKey: identity)?.cancel()
+            ui.sessionBanners.clear(tabID: tabID)
         }
         guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation else { return }
         let host = runtimeHost
         host.scope.installDetachedNotificationSink(routeID: host.routeID)
         attachRunPresentations(sessions.values.lazy.filter { previous[$0.tabID] !== $0 }, host: host)
+    }
+
+    func syncSessionBannersUIState(for session: TabSession) {
+        guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
+              sessions[session.tabID] === session else { return }
+        let target = AgentSessionBannerUIStore.Target(session)
+        let restoration: AgentSessionBannerUIStore.RestorationBanner? = {
+            let readiness = session.qualifiedRestorationReadiness
+            guard !readiness.isAuthoritative else { return nil }
+            if let terminalFailure = readiness.terminalFailure {
+                return .init(
+                    target: target,
+                    kind: terminalFailure == .missingPayload ? .missingPayload : .restorationFailed
+                )
+            }
+            if readiness.isInterrupted {
+                return .init(target: target, kind: .restorationInterrupted)
+            }
+            guard let creation = session.creationState,
+                  !session.isSavingInitialConfiguration,
+                  session.composerStartCancellation == nil
+            else { return nil }
+            switch creation.phase {
+            case .preparing:
+                return nil
+            case .readyToPersist:
+                return .init(target: target, kind: .creationReadyToPersist)
+            case let .failedBeforeConfiguration(message):
+                return .init(target: target, kind: .creationFailed(message))
+            }
+        }()
+
+        let providerSwitchHandover: AgentSessionBannerUIStore.ProviderSwitchHandover? = {
+            guard session.pendingHandoff.providerSwitchDelivery != nil else { return nil }
+            return .init(target: target, revision: session.pendingHandoffRevision)
+        }()
+
+        let claudeOverflow: AgentSessionBannerUIStore.ClaudeOverflowBanner? = {
+            if session.pendingHandoff.awaitsLocalClaudeOverflowInput {
+                return .init(target: target, kind: .awaitsLocalInput)
+            }
+            guard let hold = session.activeClaudeContextAutoWakeHold,
+                  session.providerSessionID != nil
+            else { return nil }
+            if session.selfCompactState.active?.claudeOverflowHoldID == hold.id {
+                return .init(target: target, kind: .recoveringSelfCompact)
+            }
+            return .init(
+                target: target,
+                kind: .readyToContinueFresh(
+                    holdID: hold.id,
+                    actionDisabled: session.runState.isActive || session.selfCompactState.active != nil
+                )
+            )
+        }()
+
+        ui.sessionBanners.update(
+            for: session,
+            banners: .init(
+                tabID: session.tabID,
+                restoration: restoration,
+                providerSwitchHandover: providerSwitchHandover,
+                claudeOverflow: claudeOverflow
+            )
+        )
     }
 
     /// A managed lane or saved writer can be installed directly in the host between
@@ -435,6 +503,13 @@ extension AgentModeViewModel {
                 workspaceOwner: sessionIndexOwner
             )
             let identity = ObjectIdentifier(session)
+            if bannerObservationsBySessionID[identity] == nil {
+                bannerObservationsBySessionID[identity] = session.observeBannerStateChanges { [weak self, weak session] in
+                    guard let self, let session, sessions[session.tabID] === session else { return }
+                    syncSessionBannersUIState(for: session)
+                }
+            }
+            syncSessionBannersUIState(for: session)
             if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {
                 guard let destination = sessionIndexOwner,
                       destination.workspaceID == activation.key.owner.workspaceID,
@@ -479,6 +554,11 @@ extension AgentModeViewModel {
             runtimeSessionStore.presentation.detach(attachment)
         }
         runPresentationAttachments.removeAll()
+        for observation in bannerObservationsBySessionID.values {
+            observation.cancel()
+        }
+        bannerObservationsBySessionID.removeAll()
+        ui.sessionBanners.clearAll()
     }
 
     func publishActiveAgentRunStartedAt(for tabID: UUID, session: TabSession?) {

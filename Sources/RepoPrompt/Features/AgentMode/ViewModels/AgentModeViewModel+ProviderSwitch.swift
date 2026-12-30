@@ -341,14 +341,14 @@ extension AgentModeViewModel {
               session.pendingHandoff.providerSwitchDelivery != nil else { return nil }
         let binding = session.currentRestorationBindingToken
         let workspaceID = workspaceManager?.activeWorkspaceID
-        let handoff = session.pendingHandoff
+        let handoffRevision = session.pendingHandoffRevision
         let agent = session.selectedAgent
         let model = session.selectedModelRaw
         return Task { @MainActor [weak self] in
             guard let self, sessions[session.tabID] === session,
                   session.currentRestorationBindingToken == binding,
                   workspaceManager?.activeWorkspaceID == workspaceID,
-                  session.pendingHandoff == handoff else { return false }
+                  session.pendingHandoffRevision == handoffRevision else { return false }
             if discard { return await discardProviderSwitchHandover(tabID: session.tabID) }
             return await openProviderSwitchPreview(agent: agent, model: model, tabID: session.tabID) != nil
         }
@@ -443,8 +443,14 @@ extension AgentModeViewModel {
     }
 
     func providerSwitchDiscardBlocker(_ session: TabSession) -> String? {
-        let preview = captureProviderSwitchPreview(session, agent: session.selectedAgent, model: session.selectedModelRaw, source: nil, descriptor: nil)
-        return providerSwitchDiscardBlocker(preview)
+        // A banner needs live admission, not a full prompt, history and attachment
+        // preview. The action still validates the captured preview before applying.
+        guard sessions[session.tabID] === session,
+              session.pendingHandoff.providerSwitchDelivery != nil,
+              providerSwitchHasExactOwner(session)
+        else { return AgentSessionLinkSendFailure.providerHandoverNeedsReview.message }
+        guard providerSwitchMutation == nil else { return AgentSessionLinkSendFailure.targetBusy.message }
+        return providerSwitchTransitionBlocker(session, resolvingHandoff: session.pendingHandoff)
     }
 
     /// Discard clears only the exact local slot. Content/budget drift is irrelevant, but

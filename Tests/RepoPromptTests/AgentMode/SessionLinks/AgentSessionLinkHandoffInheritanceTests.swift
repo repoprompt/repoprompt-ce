@@ -2349,9 +2349,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertEqual(busy, .targetNotIdle, "An exact preparing wake is owned busy, not an orphan")
                 guard case .failure(.targetNotIdle) = await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "unrelated new input") else { return XCTFail("Concurrent input must see existing busy") }
                 let preparing = try XCTUnwrap(session.oversight.pendingAutoWake)
+                let banners = vm.ui.sessionBanners
+                let preparingRevision = banners.switchRevision(for: session.tabID)
                 session.oversight.pendingAutoWake = .init(wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: preparing.queueEpoch, queueRevision: 0, wakeFingerprint: preparing.wakeFingerprint, admissionBasis: preparing.admissionBasis, attemptedFingerprint: nil, physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil, stopFence: preparing.stopFence)
                 XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session), "An unrelated preparing wake cannot mask this proof's orphan state")
+                let orphanRevision = banners.switchRevision(for: session.tabID)
+                XCTAssertNotEqual(orphanRevision, preparingRevision)
                 session.oversight.pendingAutoWake = preparing
+                XCTAssertNotEqual(banners.switchRevision(for: session.tabID), orphanRevision)
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
                 release.finish(())
                 try await AsyncTestWait.waitUntil("wake reaches replaced transport after sending save") { started || session.oversight.pendingAutoWake == nil }
                 guard started else { return XCTFail("The owned wake must continue after its save") }
@@ -3348,9 +3354,44 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testHandoverBannerObservesTemporaryBlockersAndReleasesOnDetach() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let store = vm.ui.sessionBanners
+                try installSwitch(fixture)
+                let banner = try XCTUnwrap(store.banners(for: session.tabID)?.providerSwitchHandover)
+                XCTAssertTrue(banner.target.matches(session))
+                XCTAssertNil(vm.providerSwitchDiscardBlocker(session))
+                let revision = store.switchRevision(for: session.tabID)
+                session.isChangingExecutionLocation = true
+                XCTAssertNotEqual(store.switchRevision(for: session.tabID), revision)
+                XCTAssertNotNil(vm.providerSwitchDiscardBlocker(session))
+                session.isChangingExecutionLocation = false
+                XCTAssertNil(vm.providerSwitchDiscardBlocker(session))
+
+                vm.detachRunPresentation()
+                XCTAssertNil(store.banners(for: session.tabID))
+                let detachedRevision = store.switchRevision(for: session.tabID)
+                session.emitMonitorObservationSignal()
+                session.notifyBannerStateChanged()
+                XCTAssertEqual(store.switchRevision(for: session.tabID), detachedRevision)
+                XCTAssertNil(store.banners(for: session.tabID))
+            }
+        }
+
+        func testRecoveryTargetRejectsSameTabReplacementAndNewBindingGeneration() {
+            let session = AgentTabSession(tabID: UUID())
+            let target = AgentSessionBannerUIStore.Target(session)
+            XCTAssertTrue(target.matches(session))
+            XCTAssertFalse(target.matches(AgentTabSession(tabID: session.tabID)))
+            session.beginPersistentBindingTransition()
+            XCTAssertFalse(target.matches(session))
+        }
+
         func testDeferredBannerActionsRejectChangedObjectBindingWorkspaceOrSlot() async throws {
             for discard in [false, true] {
-                for drift in ["unchanged", "binding", "workspace", "slot", "object"] {
+                for drift in ["unchanged", "binding", "workspace", "slot", "restoredSlot", "object"] {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
@@ -3379,6 +3420,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             live = session
                             if drift == "binding" { session.testInstallPersistentSessionBinding(sessionID: UUID()) }
                             if drift == "workspace" { vm.workspaceManager = nil }
+                            if drift == "restoredSlot" {
+                                session.pendingHandoff = .init()
+                                session.pendingHandoff = clickedSlot
+                            }
                             if drift == "slot" || drift == "binding" {
                                 session.pendingHandoff = try .init(payload: switchCarrier(padding: 1), createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .sending)
                             }
@@ -3753,10 +3798,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertTrue(vm.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: .headlessRun(runID: originalRun)))
                 // A foreign successor is installed before the old publication arrives. No new
                 // ordinary admission is asserted here: this is the stale-owner transport fence.
+                let banners = vm.ui.sessionBanners
+                let carryingRevision = banners.switchRevision(for: session.tabID)
                 session.endRunAttempt(ifCurrent: original, source: "test.switch.foreignSuccessor")
                 let successorRun = UUID()
                 session.installRunID(successorRun)
                 let successor = session.beginRunAttempt(source: "test.switch.successor")
+                XCTAssertNotEqual(banners.switchRevision(for: session.tabID), carryingRevision)
                 XCTAssertNil(proof.associatingRun(successor))
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDispatch?.runOwnership, original)
                 XCTAssertFalse(session.pendingHandoff.isStagedForSend)

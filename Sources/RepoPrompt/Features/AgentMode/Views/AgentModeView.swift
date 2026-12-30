@@ -814,11 +814,19 @@ struct AgentModeChatDetailView: View {
                 // The empty pane owns recovery actions when it has a qualified retry.
                 EmptyView()
             } else if let currentTabID,
-                      let session = agentModeVM.sessions[currentTabID],
-                      !session.qualifiedRestorationReadiness.isAuthoritative
+                      let restorationBanner = agentModeVM.ui.sessionBanners.banners(for: currentTabID)?.restoration,
+                      let expectedSession = agentModeVM.observedSession(for: currentTabID),
+                      restorationBanner.target.matches(expectedSession)
             {
                 AgentSessionRestorationRecoveryView(
-                    session: session, viewModel: agentModeVM, onRemove: { requestUnavailableTabRemoval(session) }
+                    banner: restorationBanner,
+                    expectedSession: expectedSession,
+                    viewModel: agentModeVM,
+                    onRemove: {
+                        guard agentModeVM.sessions[currentTabID] === expectedSession,
+                              restorationBanner.target.matches(expectedSession) else { return }
+                        requestUnavailableTabRemoval(expectedSession)
+                    }
                 )
             }
             // Main content area with floating input bar
@@ -909,18 +917,20 @@ struct AgentModeChatDetailView: View {
 
 /// A failed restore must remain visible and recoverable without overwriting its original identity.
 private struct AgentSessionRestorationRecoveryView: View {
-    var session: AgentTabSession
+    let banner: AgentSessionBannerUIStore.RestorationBanner
+    let expectedSession: AgentTabSession
     let viewModel: AgentModeViewModel
     let onRemove: () -> Void
 
     var body: some View {
-        let terminalFailure = session.qualifiedRestorationReadiness.terminalFailure
-        if terminalFailure != nil || session.qualifiedRestorationReadiness.isInterrupted {
-            let recoveryMessage = if terminalFailure == .missingPayload {
+        switch banner.kind {
+        case .missingPayload, .restorationFailed, .restorationInterrupted:
+            let recoveryMessage = switch banner.kind {
+            case .missingPayload:
                 "This session's saved conversation is unavailable. Its identity has been preserved."
-            } else if terminalFailure != nil {
+            case .restorationFailed:
                 "This session could not be restored. Its saved data has not been replaced."
-            } else {
+            default:
                 "This session's restoration was interrupted. Its saved data has not been replaced."
             }
             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -930,10 +940,13 @@ private struct AgentSessionRestorationRecoveryView: View {
                 Spacer(minLength: 8)
                 Menu("Recovery") {
                     Button("Retry Loading") {
-                        let expectedSession = session
-                        Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
+                        Task {
+                            guard viewModel.sessions[banner.target.tabID] === expectedSession,
+                                  banner.target.matches(expectedSession) else { return }
+                            await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession)
+                        }
                     }
-                    if terminalFailure == .missingPayload {
+                    if banner.kind == .missingPayload {
                         Button("Close Tab…", action: onRemove)
                     }
                     Button("New Session") {
@@ -945,21 +958,16 @@ private struct AgentSessionRestorationRecoveryView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(Color.orange.opacity(0.1), ignoresSafeAreaEdges: [])
-        } else if let creation = session.creationState, !session.isSavingInitialConfiguration,
-                  session.composerStartCancellation == nil
-        {
-            switch creation.phase {
-            case .preparing:
-                EmptyView()
-            case .readyToPersist:
-                recoveryRow("Couldn’t save this chat.", actionTitle: "Retry Saving") {
-                    guard let handle = viewModel.captureSessionCreationRetry(for: session) else { return }
-                    Task { await viewModel.retrySessionInitialSave(handle) }
-                }
-            case let .failedBeforeConfiguration(message):
-                recoveryRow(message, actionTitle: "New Session") {
-                    Task { await viewModel.openNewAgentComposer() }
-                }
+        case .creationReadyToPersist:
+            recoveryRow("Couldn’t save this chat.", actionTitle: "Retry Saving") {
+                guard viewModel.sessions[banner.target.tabID] === expectedSession,
+                      banner.target.matches(expectedSession),
+                      let handle = viewModel.captureSessionCreationRetry(for: expectedSession) else { return }
+                Task { await viewModel.retrySessionInitialSave(handle) }
+            }
+        case let .creationFailed(message):
+            recoveryRow(message, actionTitle: "New Session") {
+                Task { await viewModel.openNewAgentComposer() }
             }
         }
     }

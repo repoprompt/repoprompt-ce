@@ -524,14 +524,15 @@ final class AgentSessionHandoffRuntime {
         if session.pendingSelfWorktreeRelocation != nil {
             return .hard("changing_execution_location")
         }
+        // Resolving this exact slot disregards only its own staleness. Avoid
+        // walking the entire transcript to construct a result we would discard.
+        let resolvesCurrent = resolvingHandoff == session.pendingHandoff
         var snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false,
-            ignoresComposerSubmissionInFlight: ownsComposerClaim
+            ignoresComposerSubmissionInFlight: ownsComposerClaim,
+            ignoresProviderSwitchStalenessAfterAcceptance: resolvesCurrent
         )
-        if let resolvingHandoff, session.pendingHandoff == resolvingHandoff {
-            snapshot.providerSwitchUnconfirmed = false
-            snapshot.providerHandoverNeedsReview = false
-        }
+        if resolvesCurrent { snapshot.providerSwitchUnconfirmed = false }
         let evaluation = AgentSessionLinkDeliveryReadiness.evaluate(snapshot: snapshot)
         if case let .blocked(reason) = evaluation {
             switch reason {
