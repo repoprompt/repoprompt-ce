@@ -1399,14 +1399,19 @@ import RepoPromptAgentRuntime
                 // Only the untimed control needs a stationary starting point. The timed
                 // cases must still expose scrolls that compete with an in-flight restore.
                 let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-                var previous: (scroll: ObjectIdentifier, visible: NSRect, document: NSRect)?
+                // A revision or layout pass can reassert the last row even when the
+                // clip and document rects stay unchanged throughout restoration.
+                var previous: (scroll: ObjectIdentifier, visible: NSRect, document: NSRect, revision: Int, layouts: Int)?
                 var changedAt = ContinuousClock.now
                 repeat {
                     await commitHostedLayout()
                     if let scroll = recorder.transcriptScrollView(in: window), let document = scroll.documentView,
                        !scroll.documentVisibleRect.isEmpty
                     {
-                        let viewport = (ObjectIdentifier(scroll), scroll.documentVisibleRect, document.bounds)
+                        let viewport = (
+                            ObjectIdentifier(scroll), scroll.documentVisibleRect, document.bounds,
+                            viewModel.activeTranscriptPresentationRevision, host.layoutCount
+                        )
                         if let previous, previous == viewport {
                             if changedAt.duration(to: .now) >= AgentModeChatDetailView.BottomReveal.deadline { return true }
                         } else {
@@ -2068,7 +2073,7 @@ import RepoPromptAgentRuntime
             XCTAssertNil(harness.composer(for: Self.companionTabID))
             let state = HarnessLoopState()
             for step in 0 ... 5 {
-                if step == 1 {
+                if step == 1 || step == 3 {
                     let settled = try await harness.awaitStableViewportForControl()
                     XCTAssertTrue(settled, "The control needs a stationary scrollable transcript")
                 }
