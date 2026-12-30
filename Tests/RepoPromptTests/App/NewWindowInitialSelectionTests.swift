@@ -1063,6 +1063,7 @@ import XCTest
                     var releasedWriter = false
                     defer {
                         if !releasedWriter {
+                            writer.session.waitingPrompt = nil
                             writer.session.clearPendingApprovals()
                             _ = writer.session.clearRunID(ifCurrent: runID)
                             writer.session.runState = .completed
@@ -1082,11 +1083,22 @@ import XCTest
                     let state = viewModel.sidebarRunState(for: row, in: running)
                     XCTAssertEqual(state, .running)
                     XCTAssertEqual(row.searchFieldSource.runState, .running)
-                    writer.session.runState = .waitingForUser
+                    // A late initial approval snapshot reconciles the writer before the sidebar
+                    // can consume its next change. Back the wait with a real prompt.
+                    writer.session.waitingPrompt = "Continue?"
+                    AgentSessionInteractionRuntime.reconcileInteractiveRunState(writer.session)
+                    let interactions = try XCTUnwrap(writer.scope.installedInteractions)
+                    interactions.applyApprovalSnapshot(
+                        .init(scope: interactions.approvalScope(for: writer.session), autoEditEnabled: writer.session.autoEditEnabled, pendingReview: nil),
+                        to: writer.session
+                    )
+                    XCTAssertEqual(writer.session.runState, .waitingForUser)
                     try await AsyncTestWait.waitUntil("a background writer requests attention") {
                         sidebarUI.snapshot.attentionRunStateByTabID[lane.id] == .waitingForUser
                     }
-                    writer.session.runState = .running
+                    writer.session.waitingPrompt = nil
+                    AgentSessionInteractionRuntime.reconcileInteractiveRunState(writer.session)
+                    XCTAssertEqual(writer.session.runState, .running)
                     try await AsyncTestWait.waitUntil("the resumed writer clears its badge") {
                         sidebarUI.snapshot.attentionRunStateByTabID[lane.id] == nil
                     }
