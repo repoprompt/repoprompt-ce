@@ -80,6 +80,13 @@ struct AgentTranscriptRenderEntries {
     private let lastBlockEntryStartIndex: Int
     private let lastBlockHasToolRows: Bool
 
+    var largeUnsplitReplyID: UUID? {
+        guard let tail = entries.last, tail.assistantChunk == nil, let item = tail.item,
+              item.kind == .assistant || item.kind == .assistantInline,
+              item.text.utf8.count >= MarkdownChunkPlanner.activationUTF8Bytes else { return nil }
+        return item.id
+    }
+
     @MainActor
     init(
         blocks: [AgentTranscriptRenderBlock],

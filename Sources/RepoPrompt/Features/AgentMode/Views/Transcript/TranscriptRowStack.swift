@@ -11,42 +11,56 @@ import SwiftUI
 /// A plain stack measures a short transcript exactly. Choose once per mounted window:
 /// replacing the stack while a reply streams would discard selection and row-local state.
 /// If a short window grows, keep its existing rows in place and only defer the overflow.
-/// A long history starts fully lazy so first reveal does not build an offscreen prefix.
+/// Long histories keep the prefix lazy. A very tall final reply can be measured
+/// separately so the lazy stack never uses it to estimate the entire history.
 struct TranscriptRowStack<Row: Identifiable, Content: View>: View {
     private let rows: [Row]
     private let spacing: CGFloat
     private let content: (Row) -> Content
     @State private var exactWindow: ExactWindow?
 
-    /// Keep a reference to a row away from both the changing tail and the
-    /// collapsed-history header. Loading older turns can prepend rows; it
-    /// should not replace the already mounted controls or selected text.
-    private struct ExactWindow {
-        let middle: Row.ID?
-        let offset: Int
+    /// Track a short window by its middle row, or just the oversized reply by
+    /// its own identity. Loading older turns can prepend rows without replacing
+    /// mounted controls or discarding the selection.
+    private enum ExactWindow {
+        case short(middle: Row.ID?, offset: Int)
+        case tail(id: Row.ID, index: Int)
 
-        init?(_ rows: [Row]) {
-            guard TranscriptRowStackPolicy.usesExactLayout(rowCount: rows.count) else { return nil }
-            offset = rows.count / 2
-            middle = rows.isEmpty ? nil : rows[offset].id
+        init?(_ rows: [Row], measureTail: Bool) {
+            if TranscriptRowStackPolicy.usesExactLayout(rowCount: rows.count) {
+                let offset = rows.count / 2
+                self = .short(middle: rows.isEmpty ? nil : rows[offset].id, offset: offset)
+            } else if measureTail, let last = rows.last {
+                self = .tail(id: last.id, index: rows.endIndex - 1)
+            } else {
+                return nil
+            }
         }
 
         func range(in rows: [Row]) -> Range<Int> {
-            let limit = TranscriptRowStackPolicy.exactLayoutRowLimit
-            guard rows.count > limit else { return rows.indices }
-            // Ordinary appends keep the same prefix and require no search.
-            guard let middle, rows[offset].id != middle,
-                  let moved = rows.lastIndex(where: { $0.id == middle }) else { return 0 ..< limit }
-            let lower = min(rows.count - limit, max(0, moved - offset))
-            return lower ..< lower + limit
+            switch self {
+            case let .tail(id, index):
+                // Keep this row in place as it settles or a following message arrives.
+                if rows.indices.contains(index), rows[index].id == id { return index ..< index + 1 }
+                guard let moved = rows.lastIndex(where: { $0.id == id }) else { return rows.endIndex ..< rows.endIndex }
+                return moved ..< moved + 1
+            case let .short(middle, offset):
+                let limit = TranscriptRowStackPolicy.exactLayoutRowLimit
+                guard rows.count > limit else { return rows.indices }
+                // Ordinary appends keep the same prefix and require no search.
+                guard let middle, rows[offset].id != middle,
+                      let moved = rows.lastIndex(where: { $0.id == middle }) else { return 0 ..< limit }
+                let lower = min(rows.count - limit, max(0, moved - offset))
+                return lower ..< lower + limit
+            }
         }
     }
 
-    init(rows: [Row], spacing: CGFloat, @ViewBuilder content: @escaping (Row) -> Content) {
+    init(rows: [Row], spacing: CGFloat, measureTail: Bool = false, @ViewBuilder content: @escaping (Row) -> Content) {
         self.rows = rows
         self.spacing = spacing
         self.content = content
-        _exactWindow = State(initialValue: ExactWindow(rows))
+        _exactWindow = State(initialValue: ExactWindow(rows, measureTail: measureTail))
     }
 
     var body: some View {

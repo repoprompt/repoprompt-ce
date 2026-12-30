@@ -49,7 +49,10 @@ extension AgentModeChatDetailView {
     }
 
     private func transcriptBottomRevealContent(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
-        versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+        versionedScrollableContent(proxy: proxy, viewport: geometry.size)
+            .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
+                transcriptScrollerStyle = NSScroller.preferredScrollerStyle
+            }
             .onChange(of: geometry.size, initial: true) { _, size in
                 scrollEngine.viewportSize = size
             }
@@ -327,23 +330,19 @@ extension AgentModeChatDetailView {
                 {
                     markSmoothPinnedSendLayoutMutation("presentationRevisionChangedWhileStreaming")
                 }
-                let isStreamingSameTabRevisionBump = oldSignal.tabID == newSignal.tabID
-                    && oldSignal.bindingsHydrated
-                    && newSignal.bindingsHydrated
-                    && runInteractionSnapshot.runState.isActive
                 let justMountedTranscriptScrollView = transcriptSnapshot.panePresentation == .transcript
                     && (oldSignal.tabID != newSignal.tabID || (!oldSignal.bindingsHydrated && newSignal.bindingsHydrated))
-                if !isStreamingSameTabRevisionBump,
-                   let remountKey = AgentTranscriptActivationRepaintRemountPolicy.remountKey(
-                       oldSignal: oldSignal,
-                       newSignal: newSignal,
-                       currentTabID: currentTabID,
-                       rehydratePhase: rehydrateRestorePhase,
-                       lastRemountKey: activationRepaintRemountKey,
-                       remountCount: activationRepaintRemountCount,
-                       layoutPassToken: rehydrateLayoutPassToken
-                   )
-                {
+                if let remountKey = AgentTranscriptActivationRepaintRemountPolicy.remountKey(
+                    oldSignal: oldSignal,
+                    newSignal: newSignal,
+                    currentTabID: currentTabID,
+                    rehydratePhase: rehydrateRestorePhase,
+                    lastRemountKey: activationRepaintRemountKey,
+                    remountCount: activationRepaintRemountCount,
+                    layoutPassToken: rehydrateLayoutPassToken,
+                    isStreaming: runInteractionSnapshot.runState.isActive,
+                    metrics: scrollMetrics
+                ) {
                     if #available(macOS 15.0, *), justMountedTranscriptScrollView {
                         // `TranscriptScrollMountID` (`tabID` + `hasTranscript`) already mounted a
                         // fresh ScrollView for this tab/hydration transition; record the key
@@ -464,11 +463,11 @@ extension AgentModeChatDetailView {
     }
 
     @ViewBuilder
-    func versionedScrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
+    func versionedScrollableContent(proxy: ScrollViewProxy, viewport: CGSize) -> some View {
         if #available(macOS 15.0, *) {
-            modernScrollableContent(proxy: proxy, viewportHeight: viewportHeight)
+            modernScrollableContent(proxy: proxy, viewport: viewport)
         } else {
-            scrollableContent(proxy: proxy, viewportHeight: viewportHeight)
+            scrollableContent(proxy: proxy, viewport: viewport)
         }
     }
 
@@ -604,13 +603,14 @@ extension AgentModeChatDetailView {
     }
 
     @available(macOS 15.0, *)
-    func modernScrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
+    func modernScrollableContent(proxy: ScrollViewProxy, viewport: CGSize) -> some View {
         let holdBottom = pendingBottomReveal?.request.scope == bottomRevealScope
             && AgentTranscriptRehydrateRestoreLayoutPolicy.holdsBottomDuringResize(
                 phase: rehydrateRestorePhase, requestToken: pendingBottomReveal?.restoreToken,
                 layoutPassToken: rehydrateLayoutPassToken, isUserScrolling: isUserInteractingWithScroll
             )
         // Keep the ScrollView identity stable across pinned/detached transitions.
+        let mount = bottomRevealScope.mount
         return ModernTranscriptScrollContainer(
             holdBottom: holdBottom,
             didChatChange: didChatChange,
@@ -629,9 +629,13 @@ extension AgentModeChatDetailView {
                 )
             }
         ) {
-            messageListContent(viewportHeight: viewportHeight, proxy: proxy)
+            // SwiftUI can evaluate the outgoing container's content before replacing its
+            // identity. Never build the new reader's rows inside the retiring loading view.
+            if mount == bottomRevealScope.mount {
+                messageListContent(viewport: viewport, proxy: proxy)
+            }
         }
-        .id(bottomRevealScope.mount)
+        .id(mount)
     }
 
     /// Single entry point for scroll reports coming back from the transcript scroll
@@ -708,9 +712,9 @@ extension AgentModeChatDetailView {
         }
     }
 
-    func scrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
+    func scrollableContent(proxy: ScrollViewProxy, viewport: CGSize) -> some View {
         ScrollView {
-            messageListContent(viewportHeight: viewportHeight, proxy: proxy)
+            messageListContent(viewport: viewport, proxy: proxy)
                 .background {
                     LegacyTranscriptScrollObserver {
                         scrollEngine.historyPrepend.userMoved()
@@ -727,11 +731,31 @@ extension AgentModeChatDetailView {
         }
     }
 
+    /// AppKit can offer the entire frame before it knows the document height.
+    /// Account for the legacy scroller up front so a long reply wraps at its final width.
+    static func transcriptWidthLimit(for viewport: CGSize, style: NSScroller.Style) -> CGFloat {
+        guard style == .legacy, viewport.width > 0, viewport.width.isFinite else { return .infinity }
+        let width = NSScrollView.contentSize(
+            forFrameSize: viewport, horizontalScrollerClass: nil, verticalScrollerClass: NSScroller.self,
+            borderType: .noBorder, controlSize: .regular, scrollerStyle: style
+        ).width
+        return width > 0 ? width : .infinity
+    }
+
     @ViewBuilder
     func messageListContent(
-        viewportHeight: CGFloat,
+        viewport: CGSize,
         proxy: ScrollViewProxy
     ) -> some View {
+        let snapshot = transcriptSnapshot
+        let hasRows = snapshot.panePresentation == .transcript
+        // Keep the native proposal for ordinary history so LazyVStack can estimate
+        // the visible range. Only a large unsplit reply needs a stable wrapping width.
+        let width: CGFloat = if hasRows, snapshot.renderEntries?.largeUnsplitReplyID != nil {
+            Self.transcriptWidthLimit(for: viewport, style: transcriptScrollerStyle)
+        } else {
+            .infinity
+        }
         let content = messagesStack()
             .background {
                 AgentTranscriptPendingSubmissionObserver(
@@ -750,9 +774,9 @@ extension AgentModeChatDetailView {
             }
             .padding()
             .frame(
-                maxWidth: .infinity,
-                minHeight: viewportHeight,
-                alignment: transcriptSnapshot.panePresentation == .transcript ? .topLeading : .center
+                maxWidth: width,
+                minHeight: viewport.height,
+                alignment: hasRows ? .topLeading : .center
             )
         #if DEBUG
             if stressHarness != nil {
@@ -1057,7 +1081,10 @@ extension AgentModeChatDetailView {
 
             interactionBlockerVisible: isInteractionBlockerVisible
         )
-        TranscriptRowStack(rows: transcriptSnapshot.renderEntries?.entries ?? [], spacing: 12) { entry in
+        let renderEntries = transcriptSnapshot.renderEntries
+        TranscriptRowStack(
+            rows: renderEntries?.entries ?? [], spacing: 12, measureTail: renderEntries?.largeUnsplitReplyID != nil
+        ) { entry in
             #if DEBUG
                 let _ = entry.isFirstInBlock ? AgentTranscriptTailRenderProbe.sink?(.block(entry.block.id)) : nil
             #endif

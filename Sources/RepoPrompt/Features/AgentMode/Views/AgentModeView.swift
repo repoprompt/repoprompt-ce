@@ -289,6 +289,7 @@ struct AgentModeChatDetailView: View {
     // MARK: - Consolidated Scroll State
 
     @State var scrollViewState = AgentTranscriptScrollViewState()
+    @State var transcriptScrollerStyle = NSScroller.preferredScrollerStyle
     @State var lastPresentedPendingSendByTab: [UUID: UUID] = [:]
     @StateObject var scrollEngine = AgentTranscriptScrollEngine()
 
