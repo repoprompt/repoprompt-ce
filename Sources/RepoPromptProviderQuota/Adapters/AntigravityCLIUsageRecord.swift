@@ -75,7 +75,7 @@ package enum AntigravityCLIUsageRecord {
         }
     }
 
-    package static func snapshot(from data: Data, at now: Date = Date()) -> ProviderQuotaSnapshot? {
+    package static func snapshot(from data: Data, at now: Date = Date(), routable: Bool = true) -> ProviderQuotaSnapshot? {
         guard data.count <= maximumBytes,
               let payload = try? JSONDecoder().decode(Payload.self, from: data),
               payload.status == "SUCCESS", payload.command.name == "usage" else { return nil }
@@ -108,7 +108,7 @@ package enum AntigravityCLIUsageRecord {
                 bucketID: bucketID,
                 displayLabel: group.label,
                 nativeModelAlias: nil,
-                scope: .quotaGroup(group.id),
+                scope: routable ? .quotaGroup(group.id) : .unattributed,
                 reachedType: nil,
                 isReached: nil,
                 planType: nil,

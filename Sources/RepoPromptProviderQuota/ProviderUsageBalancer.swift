@@ -157,6 +157,7 @@ package final class ProviderUsageBalancer: Sendable {
         options: [ProviderUsageModelOption],
         strategy: ProviderUsageBalancePolicy.Strategy = .evenPace,
         allowDominanceOverride: Bool = true,
+        selected: ProviderUsageModelOption? = nil,
         thresholds: ProviderUsageBalancePolicy.OverrideThresholds = .standard,
         now: Date = Date(),
         onRoutingActivity: () -> Void = {}
@@ -205,6 +206,12 @@ package final class ProviderUsageBalancer: Sendable {
                        )
                     {
                         return dominant
+                    }
+                    // A router can exclude a limited pool before choosing. A concrete starting
+                    // model should move for a limit only if that model itself is under pressure.
+                    if let selected {
+                        let origin = Self.reading(for: selected, snapshots: snapshots, now: now)
+                        guard origin.blocked || origin.nearLimit else { return nil }
                     }
                     let primaryProvider = options[chosenIndices[0]].provider
                     return (primaryProvider, .limit, chosenIndices)

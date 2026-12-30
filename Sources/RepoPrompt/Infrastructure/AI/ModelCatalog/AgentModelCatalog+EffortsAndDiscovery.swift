@@ -637,7 +637,9 @@ extension AgentModelCatalog {
         guard baseModel.hasPrefix(prefix), baseModel.hasSuffix(suffix) else { return nil }
         let versionEnd = baseModel.index(baseModel.endIndex, offsetBy: -suffix.count)
         let versionStart = baseModel.index(baseModel.startIndex, offsetBy: prefix.count)
+        guard versionStart < versionEnd else { return nil }
         let rawVersion = String(baseModel[versionStart ..< versionEnd])
+        guard ModelCatalogSemantics.isVersionToken(rawVersion) else { return nil }
         let components = rawVersion.split(separator: ".").compactMap { Int($0) }
         guard !components.isEmpty, components.count == rawVersion.split(separator: ".").count else { return nil }
         return components

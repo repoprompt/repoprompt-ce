@@ -66,25 +66,24 @@ package struct AntigravityModelSpecifier: Equatable {
     /// (such as orchestrators or unrecognized IDs) that must not be auto-substituted.
     package var usagePeerClass: String? {
         guard let lowered = baseModel?.lowercased() else { return nil }
-        if lowered.contains("orchestrator") {
-            return nil
-        }
         if lowered.hasPrefix("gemini-") {
-            if lowered.contains("argon") { return nil }
-            if lowered.contains("carbon") { return "frontier" }
-            if lowered.contains("neon") { return "strong" }
-            if lowered.contains("helium") { return "balanced" }
-            if lowered.contains("hydrogen") { return "light" }
-            return nil
+            let parts = lowered.split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 2 || (parts.count == 3 && ModelCatalogSemantics.isVersionToken(String(parts[1]))) else { return nil }
+            switch parts.last {
+            case "carbon": return "frontier"
+            case "neon": return "strong"
+            case "helium": return "balanced"
+            case "hydrogen": return "light"
+            default: return nil
+            }
         }
-        if lowered.hasPrefix("claude-") {
-            if lowered.contains("fable") || lowered.contains("mythos") { return "frontier" }
-            if lowered.contains("opus") { return "strong" }
-            if lowered.contains("sonnet") { return "balanced" }
-            if lowered.contains("haiku") { return "light" }
-            return nil
+        switch ModelCatalogSemantics.claudeFamily(of: lowered) {
+        case "fable", "mythos": return "frontier"
+        case "opus": return "strong"
+        case "sonnet": return "balanced"
+        case "haiku": return "light"
+        default: return nil
         }
-        return nil
     }
 }
 

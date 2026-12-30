@@ -300,6 +300,46 @@ package enum ProviderQuotaBucketScope: Equatable {
     case unattributed
 }
 
+/// Timing of a provider restriction, separate from unrelated snapshot updates.
+/// Sparse notifications must not refresh an earlier limit or move its reset forward.
+struct ProviderQuotaLimitObservation: Equatable {
+    let observedAt: Date
+    let resetsAt: Date?
+
+    private static func exhausted(_ window: ProviderQuotaWindow) -> Bool {
+        if window.isReached == true { return true }
+        guard window.percent?.declaredUpperBound == 100,
+              let used = window.percent?.usedPercentIfDerivable else { return false }
+        return used.isFinite && used >= 100
+    }
+
+    /// Missing deadlines are unknown. An ambiguous restriction must wait for every
+    /// potentially limiting window, whereas a known exhausted window pins its own reset.
+    private static func reset(_ windows: [ProviderQuotaWindow]) -> Date? {
+        let exhausted = windows.filter(Self.exhausted)
+        let limiting = exhausted.isEmpty ? windows : exhausted
+        guard limiting.allSatisfy({ $0.resetsAt != nil }) else { return nil }
+        return limiting.compactMap(\.resetsAt).max()
+    }
+
+    init(bucket: ProviderQuotaBucket, observedAt: Date) {
+        self.observedAt = observedAt
+        resetsAt = Self.reset(bucket.windows)
+    }
+
+    init(buckets: [ProviderQuotaBucket], observedAt: Date) {
+        self.observedAt = observedAt
+        var resets = buckets.filter { $0.isReached == true }.map { Self.reset($0.windows) }
+        let spending = buckets.compactMap(\.spendControl).filter { $0.isReached == true }
+        resets.append(contentsOf: spending.map(\.resetsAt))
+        let windows = buckets.flatMap(\.windows)
+        if spending.isEmpty || windows.contains(where: Self.exhausted) {
+            resets.append(Self.reset(windows))
+        }
+        resetsAt = resets.contains(nil) ? nil : resets.compactMap(\.self).max()
+    }
+}
+
 /// A provider-declared limit bucket (Codex `RateLimitSnapshot`).
 ///
 /// `credits`, `spendControl`, and `planType` are modelled here rather than at account level
@@ -420,6 +460,10 @@ package struct ProviderQuotaSnapshot: Equatable, CustomStringConvertible, Custom
     /// When the most recent contributing observation landed.
     package let observedAt: Date
 
+    // Keep only the original timing, never the previous snapshot or provider payload.
+    var ordinaryLimit: ProviderQuotaLimitObservation?
+    var bucketLimits: [ProviderQuotaBucketID: ProviderQuotaLimitObservation] = [:]
+
     package init(accountKey: ProviderAccountKey, buckets: [ProviderQuotaBucket], facets: ProviderQuotaFacets, source: ProviderQuotaSource, coverage: ProviderQuotaCoverage, observedAt: Date) {
         self.accountKey = accountKey
         self.buckets = buckets
@@ -427,6 +471,12 @@ package struct ProviderQuotaSnapshot: Equatable, CustomStringConvertible, Custom
         self.source = source
         self.coverage = coverage
         self.observedAt = observedAt
+        if facets.ordinaryUsageAllowed == false {
+            ordinaryLimit = ProviderQuotaLimitObservation(buckets: buckets, observedAt: observedAt)
+        }
+        for bucket in buckets where bucket.isReached == true {
+            bucketLimits[bucket.bucketID] = ProviderQuotaLimitObservation(bucket: bucket, observedAt: observedAt)
+        }
     }
 
     /// Staleness horizon when the provider declares no window duration. Conservative by

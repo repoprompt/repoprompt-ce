@@ -361,7 +361,7 @@ struct AgentTaskRoutingPolicy {
                surface: surface,
                enforceChoiceLimit: false
            ),
-           let forced = advisor.routerOverride(candidates: models, configuration: configuration, scope: scope)
+           let forced = advisor.routerOverride(candidates: models, configuration: configuration, scope: scope, selected: input.selected)
         {
             let winningPools = Set(forced.candidates.map(\.quotaPoolID))
             if winningPools.count == 1 {
@@ -370,16 +370,14 @@ struct AgentTaskRoutingPolicy {
                     advisor.recordDecision(from: target, to: target, reason: nil)
                     return nil
                 }
-                let startingClass = input.selected.usagePeerClass
-                if let baseChoice = forced.candidates.first(where: { startingClass != nil && $0.usagePeerClass == startingClass })
-                    ?? forced.candidates.first(where: { $0.usagePeerClass == "strong" })
-                    ?? forced.candidates.first
+                // Eliminate candidates that cannot honor explicit effort before choosing a tier.
+                let matches = forced.candidates.compactMap {
+                    builder.matchingEffortCandidate(for: $0, requestedEffort: startingEffort, availability: availability)
+                }
+                if let effortMatched = matches.first(where: { $0.usagePeerClass == input.selected.usagePeerClass })
+                    ?? matches.first(where: { $0.usagePeerClass == "strong" })
+                    ?? matches.first
                 {
-                    let effortMatched = builder.matchingEffortCandidate(
-                        for: baseChoice,
-                        requestedEffort: startingEffort,
-                        availability: availability
-                    ) ?? baseChoice
                     advisor.recordDecision(from: target, to: effortMatched.target, reason: forced.reason)
                     return AgentUsageBalancer.Decision(candidate: effortMatched, reason: forced.reason)
                 }

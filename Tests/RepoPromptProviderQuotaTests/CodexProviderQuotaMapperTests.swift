@@ -365,6 +365,46 @@ final class CodexProviderQuotaMapperTests: XCTestCase {
         XCTAssertEqual(delta.accountKey.opaqueAccountID, "acct-123")
     }
 
+    func testFreshNotificationsDoNotReviveExpiredAccountOrBucketLimits() throws {
+        let read = try XCTUnwrap(CodexProviderQuotaMapper.mapReadResponse(
+            object("""
+            {
+              "accountId":"acct-123","ordinaryUsageAllowed":false,
+              "rateLimits":{"limitId":"codex","rateLimitReachedType":"rate_limit_reached",
+                "primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1700000300},
+                "secondary":{"usedPercent":30,"windowDurationMins":10080,"resetsAt":1700432000}}
+            }
+            """),
+            fallbackAccountID: nil,
+            observedAt: observedAt
+        ))
+        guard case let .merged(snapshot) = ProviderQuotaMerge.apply(read, to: nil) else {
+            return XCTFail("Missing initial limits")
+        }
+        XCTAssertTrue(ProviderUsageBalancePolicy.reading(snapshot, now: observedAt + 240).blocked)
+        XCTAssertFalse(ProviderUsageBalancePolicy.reading(snapshot, now: observedAt + 360).blocked)
+        var current = snapshot
+        for id in ["other", "codex"] {
+            let update = try XCTUnwrap(CodexProviderQuotaMapper.mapUpdatedNotification(
+                params: jsonValues("""
+                {"rateLimits":{"limitId":"\(id)","primary":{"usedPercent":1,"windowDurationMins":300,"resetsAt":1700018360}}}
+                """),
+                fallbackAccountID: "acct-123",
+                observedAt: observedAt + 360
+            ))
+            guard case let .merged(next) = ProviderQuotaMerge.apply(update, to: current) else {
+                return XCTFail("Missing sparse update")
+            }
+            XCTAssertEqual(next.facets.ordinaryUsageAllowed, false)
+            XCTAssertEqual(next.buckets.first?.isReached, true)
+            let reading = ProviderUsageBalancePolicy.reading(next, now: observedAt + 360)
+            XCTAssertTrue(reading.known)
+            XCTAssertFalse(reading.blocked)
+            XCTAssertEqual(reading.worstUsedPercent, 30)
+            current = next
+        }
+    }
+
     func testNotificationMergesIntoExistingSnapshotWithoutDisturbingOtherBuckets() throws {
         let read = try XCTUnwrap(CodexProviderQuotaMapper.mapReadResponse(
             object("""

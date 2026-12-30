@@ -249,6 +249,33 @@ final class ProviderUsageBalancerTests: XCTestCase {
         XCTAssertEqual(choose(balancer, codex, [codex, claude, agyAccountOption]), agyAccountOption, "Among eligible destinations, fresh beats stale at equal weekly pace")
     }
 
+    func testLimitExclusionCannotDisplaceUnknownStartingPool() throws {
+        let balancer = ProviderUsageBalancer()
+        let options = [option("codex"), option("claude"), option("agy")]
+        try balancer.update(snapshot(95), provider: "claude")
+        try balancer.update(snapshot(10), provider: "agy")
+        for strategy in [ProviderUsageBalancePolicy.Strategy.nearLimits, .evenPace, .expiringQuota] {
+            let narrowed = balancer.usageOverride(options: options, strategy: strategy, now: instant)
+            XCTAssertEqual(narrowed?.indices, [2])
+            XCTAssertNil(balancer.usageOverride(options: options, strategy: strategy, selected: options[0], now: instant))
+            let limited = balancer.usageOverride(options: options, strategy: strategy, selected: options[1], now: instant)
+            XCTAssertEqual(limited?.indices, [2])
+        }
+    }
+
+    func testStaleShortWindowCannotWinForcedWeeklyOverride() throws {
+        let balancer = ProviderUsageBalancer()
+        let options = [option("codex"), option("claude")]
+        let stale = try combinedSnapshot(weeklyUsed: 30, weeklyResetIn: 86400, age: 46 * 60, shortUsed: 100, shortResetIn: 10800)
+        let recent = try combinedSnapshot(weeklyUsed: 25, weeklyResetIn: 302_400, age: 0, shortUsed: 0, shortResetIn: 18000)
+        balancer.update(stale, provider: "codex")
+        balancer.update(recent, provider: "claude")
+        XCTAssertNil(balancer.usageOverride(options: options, strategy: .evenPace, now: instant))
+        XCTAssertNil(balancer.usageOverride(options: options, strategy: .expiringQuota, now: instant))
+        try balancer.update(weeklySnapshot(30, resetIn: 86400), provider: "codex")
+        XCTAssertEqual(balancer.usageOverride(options: options, now: instant)?.indices, [0])
+    }
+
     func testLopsidedOverrideStillAppliesWhenThirdPoolUsageIsUnknown() throws {
         let balancer = ProviderUsageBalancer()
         let codex = option("codex")
