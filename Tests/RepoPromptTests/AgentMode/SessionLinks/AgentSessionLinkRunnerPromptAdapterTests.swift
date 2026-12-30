@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -545,6 +546,67 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         XCTAssertFalse(scheduler.hasPrompt(2))
         XCTAssertEqual(fixture.harness.restoredDraftTexts, ["local input"])
         XCTAssertTrue(session.pendingInstructions.isEmpty)
+    }
+
+    func testCancelledACPConsumerDiscardsBufferedApprovalAndCompletionWhileWriterRemainsCurrent() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let runID = UUID()
+        session.installRunID(runID)
+        let attempt = session.beginRunAttempt(source: "test.acp.cancelledIngress")
+        session.runState = .running
+        let warmup = TestReleaseFence(name: "ACP consumer occupied")
+        let projection = TestReleaseFence(name: "first result of buffered ACP batch")
+        defer { warmup.release()
+            projection.release()
+        }
+        var first = true
+        fixture.harness.beforeStreamProjection = {
+            if first {
+                first = false
+                await warmup.enterAndWait()
+            } else {
+                await projection.enterAndWait()
+            }
+        }
+        let runner = ACPIntegratedAgentModeRunner(
+            hooks: fixture.harness.hooks, terminalCommitBarrier: AgentRunTerminalCommitBarrier(), toolTrackingHooks: .noOp
+        )
+        // Keep the consumer in its warm-up hook until the pull *after* the
+        // terminal event. The next batch then necessarily contains all three.
+        let position = OSAllocatedUnfairLock(initialState: 0)
+        let events = AsyncStream<NormalizedAgentRuntimeEvent>(unfolding: {
+            let index = position.withLock { value in
+                value += 1
+                return value
+            }
+            switch index {
+            case 1: return .stream(.init(type: "content", text: "warmup"))
+            case 2:
+                await warmup.waitUntilEntered()
+                return .stream(.init(type: "content", text: "first"))
+            case 3:
+                return .approvalRequested(.init(
+                    requestID: .acp("pending"), method: "session/request_permission", kind: .commandExecution,
+                    threadID: "thread", turnID: "turn", itemID: "next"
+                ))
+            case 4: return .terminal(state: .completed, errorText: nil)
+            default:
+                warmup.release()
+                return nil
+            }
+        })
+        let consumer = Task { @MainActor in
+            await runner.consumeEvents(events, session: session, runID: runID, runAttemptID: attempt.attemptID)
+        }
+        await projection.waitUntilEntered()
+        consumer.cancel()
+        projection.release()
+        let outcome = await consumer.value
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertNil(session.pendingApproval)
+        XCTAssertEqual(session.runState, .running)
+        XCTAssertTrue(session.isCurrentRunAttemptForCurrentBinding(attempt))
     }
 
     func testAntigravityActiveSteeringRejectsOversizeMessageBeforeWriteAndRetainsNotice() async throws {

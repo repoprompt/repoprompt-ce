@@ -212,6 +212,7 @@ final class AgentSessionLinkRunnerHarness {
     private(set) var restoredDraftTexts: [String] = []
     private(set) var physicalNotAttemptedCount = 0
     private(set) var recoverUnwrittenProviderSwitchCount = 0
+    var beforeStreamProjection: (@MainActor () async -> Void)?
     var beforeProviderInputProof: (() async -> Void)?
     var providerInputReleaseOverride: (() -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext)?
     var pendingHandoffSendOutcome: ((AgentTabSession, Bool) -> Void)?
@@ -334,6 +335,7 @@ final class AgentSessionLinkRunnerHarness {
             ),
             transcript: .init(
                 handleHeadlessStreamResult: { result, session, runID, attemptID in
+                    await harnessBox?.beforeStreamProjection?()
                     if replayTranscript {
                         await (sessionLinkHost ?? harnessBox?.host)?.test_handleStreamResult(result, session: session, runID: runID, runAttemptID: attemptID)
                     }
