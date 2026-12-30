@@ -174,4 +174,27 @@ final class CodexStreamReducerTests: XCTestCase {
         XCTAssertTrue(session.codexAssistantRowIDByScope.isEmpty)
         XCTAssertNil(session.pendingCodexAssistantScope)
     }
+
+    @MainActor
+    func testApplyCodexReasoningDeltaNormalizesSummaryOncePerDelta() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        var normalizeCallCount = 0
+        let payload = CodexNativeSessionController.ReasoningDeltaPayload(
+            text: "**Inspecting files**\nChecking reducer",
+            kind: .summary,
+            itemID: "reason-1",
+            groupID: nil,
+            index: 0,
+            scope: nil
+        )
+
+        let result = session.applyCodexReasoningDelta(payload) { text in
+            normalizeCallCount += 1
+            return text
+        }
+
+        XCTAssertEqual(normalizeCallCount, 1, "Summary markdown must be normalized once per delta, not twice")
+        XCTAssertEqual(result.statusTitle, "Inspecting files")
+        XCTAssertTrue(result.didUpdateTranscript)
+    }
 }

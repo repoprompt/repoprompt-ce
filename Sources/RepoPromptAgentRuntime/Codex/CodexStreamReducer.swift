@@ -282,7 +282,7 @@ package extension AgentTabSession {
         case .text:
             segment.bodyMarkdown += payload.text
         }
-        if let title = CodexStreamTextReducer.latestReasoningSummaryTitle(from: segment.summaryMarkdown, normalize: normalize),
+        if let title = CodexStreamTextReducer.latestReasoningSummaryTitle(from: segment.summaryMarkdown),
            CodexStreamTextReducer.shouldUseReasoningSummaryAsStatus(title)
         {
             segment.statusTitle = title
@@ -331,7 +331,7 @@ package extension AgentTabSession {
             let previousRowID = segment.transcriptItemID
             segment.summaryMarkdown = summary
             segment.bodyMarkdown = content
-            if let title = CodexStreamTextReducer.latestReasoningSummaryTitle(from: summary, normalize: normalize),
+            if let title = CodexStreamTextReducer.latestReasoningSummaryTitle(from: summary),
                CodexStreamTextReducer.shouldUseReasoningSummaryAsStatus(title)
             {
                 segment.statusTitle = title
