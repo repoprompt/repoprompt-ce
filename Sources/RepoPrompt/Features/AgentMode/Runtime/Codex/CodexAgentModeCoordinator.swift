@@ -202,7 +202,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     let codexStallWatchdogProbeThreshold: TimeInterval
     let codexStallWatchdogRecoveryThreshold: TimeInterval
     let codexTransportClosedRecoveryGraceInterval: TimeInterval
-    static let maxMergedCommandRunningOutputCharacters: Int = 24000
     let codexIdleShutdownTasksByTabID = PerKeyTaskStore<UUID>()
     let codexStallWatchdogTasksByTabID = PerKeyTaskStore<UUID>()
     let codexTransportClosedFallbackTasksByTabID = PerKeyTaskStore<UUID>()
