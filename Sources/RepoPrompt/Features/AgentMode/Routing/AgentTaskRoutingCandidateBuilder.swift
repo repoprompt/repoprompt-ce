@@ -626,31 +626,35 @@ struct AgentTaskRoutingCandidateBuilder {
         let lowered = normalizedBase.lowercased()
         switch provider {
         case .codexExec:
-            if lowered.contains("astra") {
+            func isFamily(_ family: String) -> Bool {
+                AgentModelCatalog.codexVersionComponents(baseModel: lowered, family: family) != nil
+            }
+            if isFamily("astra") {
                 return .init(utilityTier: "gpt-6-astra", peerClass: "frontier", modelAliases: [baseModel], quotaPoolID: provider.rawValue, quotaGroup: nil)
             }
-            if lowered.contains("sol") || lowered.hasPrefix("gpt-5.4") && !lowered.contains("mini") {
+            if isFamily("sol") || lowered == "gpt-5.4" {
                 return .init(utilityTier: "gpt-sol", peerClass: "strong", modelAliases: [baseModel], quotaPoolID: provider.rawValue, quotaGroup: nil)
             }
-            if lowered.contains("terra") {
+            if isFamily("terra") {
                 return .init(utilityTier: "gpt-5.6-terra", peerClass: "balanced", modelAliases: [baseModel], quotaPoolID: provider.rawValue, quotaGroup: nil)
             }
-            if lowered.contains("luna") || lowered.contains("mini") {
+            if isFamily("luna") || isFamily("mini") {
                 return .init(utilityTier: "gpt-luna", peerClass: "light", modelAliases: [baseModel], quotaPoolID: provider.rawValue, quotaGroup: nil)
             }
             return nil
 
         case .claudeCode:
-            if lowered.contains("fable") || lowered.contains("mythos") {
+            guard let family = ModelCatalogSemantics.claudeFamily(of: lowered) else { return nil }
+            if family == "fable" || family == "mythos" {
                 return .init(utilityTier: "claude-fable", peerClass: "frontier", modelAliases: [baseModel, "fable"], quotaPoolID: provider.rawValue, quotaGroup: nil)
             }
-            if lowered.contains("opus") {
+            if family == "opus" {
                 return .init(utilityTier: "claude-opus", peerClass: "strong", modelAliases: [baseModel, "opus"], quotaPoolID: provider.rawValue, quotaGroup: nil)
             }
-            if lowered.contains("sonnet") {
+            if family == "sonnet" {
                 return .init(utilityTier: "claude-sonnet", peerClass: "balanced", modelAliases: [baseModel, "sonnet"], quotaPoolID: provider.rawValue, quotaGroup: nil)
             }
-            if lowered.contains("haiku") {
+            if family == "haiku" {
                 return .init(utilityTier: "claude-haiku", peerClass: "light", modelAliases: [baseModel, "haiku"], quotaPoolID: provider.rawValue, quotaGroup: nil)
             }
             return nil

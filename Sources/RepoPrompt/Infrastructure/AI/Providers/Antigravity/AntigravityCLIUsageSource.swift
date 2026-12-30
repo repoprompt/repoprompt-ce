@@ -20,16 +20,28 @@ enum AntigravityCLIUsageSource {
         guard context.userInitiated || allowAdvisoryRead else { throw ProviderQuotaReadError.needsConsent }
         try ProviderProcessLaunchPolicy.check()
         try Task.checkCancellation()
-        let environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)
-        guard let command = AntigravityCLILocator.installedCommand(environment: environment) else {
-            throw ProviderQuotaReadError.antigravityCLIUnavailable
+        // A login shell may put a different agy first. Always prefer the launcher
+        // Agent Mode actually uses, including for manual readings later seen by routing.
+        let command: String
+        let routable: Bool
+        if let installed = AntigravityCLILocator.installedCommand() {
+            command = installed
+            routable = true
+        } else {
+            guard context.userInitiated else { throw ProviderQuotaReadError.antigravityCLIUnavailable }
+            let environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)
+            guard let manual = AntigravityCLILocator.installedCommand(environment: environment) else {
+                throw ProviderQuotaReadError.antigravityCLIUnavailable
+            }
+            command = manual
+            routable = false
         }
         return try await read(using: CLIProcessConfiguration(
             command: command, shellLookupMode: .disabled, captureStderrTailBytes: 0
-        ))
+        ), routable: routable)
     }
 
-    static func read(using configuration: CLIProcessConfiguration) async throws -> ProviderQuotaSnapshot {
+    static func read(using configuration: CLIProcessConfiguration, routable: Bool = true) async throws -> ProviderQuotaSnapshot {
         do {
             let identity = try ExecutableFileIdentity.captureForTrustedPathLaunch(atPath: configuration.command)
             var config = configuration
@@ -42,7 +54,7 @@ enum AntigravityCLIUsageSource {
 
             try identity.validateForTrustedPathLaunch(atPath: identity.canonicalPath)
             let result = try await run(config, args: ["--log-file", "/dev/null", "usage", "--json"], timeout: 30)
-            guard let snapshot = AntigravityCLIUsageRecord.snapshot(from: result.stdout) else {
+            guard let snapshot = AntigravityCLIUsageRecord.snapshot(from: result.stdout, routable: routable) else {
                 throw ProviderQuotaReadError.antigravityUsageNotReported
             }
             return snapshot

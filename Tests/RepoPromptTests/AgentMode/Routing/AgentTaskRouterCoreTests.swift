@@ -1858,6 +1858,24 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         XCTAssertEqual(terraInput.candidates.first { $0.quotaPoolID == "antigravity:3p" }?.target.modelRaw, "claude-sonnet-5-5-high")
     }
 
+    func testSpecializedNamesAreNotClassifiedBySubstring() {
+        let builder = makeBuilder()
+        let allowed: Set<AgentProviderKind> = [.codexExec, .claudeCode, .antigravity]
+        func classification(_ provider: AgentProviderKind, _ raw: String) -> String? {
+            let target = AgentRoutingExecutableTarget(agentRaw: provider.rawValue, modelRaw: raw, reasoningEffortRaw: nil, modelParameters: [])
+            return builder.usageCandidates(basedOn: target, allowedProviders: allowed, availability: allThreeAvailability, surface: .general)?.selected.usagePeerClass
+        }
+        XCTAssertNil(classification(.codexExec, "gpt-5.4-nano"))
+        XCTAssertNil(classification(.codexExec, "gpt-sol"))
+        XCTAssertNil(classification(.codexExec, "gpt-7..2-sol"))
+        XCTAssertNil(classification(.codexExec, "custom-solver"))
+        XCTAssertNil(classification(.claudeCode, "claude-opus-orchestrator"))
+        XCTAssertNil(classification(.antigravity, "gemini-4-neon-custom"))
+        XCTAssertEqual(classification(.codexExec, "gpt-7.2-sol"), "strong")
+        XCTAssertEqual(classification(.claudeCode, "claude-sonnet-5-9"), "balanced")
+        XCTAssertEqual(classification(.antigravity, "gemini-4.5-neon"), "strong")
+    }
+
     func testAntigravityMetadataGroupsEffortsIntoExactAdvertisedTargets() throws {
         let builder = makeBuilder()
         let snapshot = builder.capture(allowedProviders: [.antigravity], availability: allThreeAvailability, surface: .general)
@@ -1913,6 +1931,19 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         XCTAssertTrue(store.antigravityBalancingRefreshEnabled())
         let reloaded = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json")))
         XCTAssertTrue(reloaded.antigravityBalancingRefreshEnabled())
+
+        let reloadedRouter = reloaded.modelRouterSettingsRevision
+        let reloadedUsage = reloaded.usageBalancingSettingsRevision
+        store.setUsageBalancingPreset(.nearLimits)
+        XCTAssertTrue(reloaded.reloadFromDisk())
+        XCTAssertEqual(reloaded.usageBalancingConfiguration().preset, .nearLimits)
+        XCTAssertGreaterThan(reloaded.usageBalancingSettingsRevision, reloadedUsage)
+        XCTAssertEqual(reloaded.modelRouterSettingsRevision, reloadedRouter)
+        let afterPreset = reloaded.usageBalancingSettingsRevision
+        store.updateModelRouterScalar(commit: true) { $0.enabled = true }
+        XCTAssertTrue(reloaded.reloadFromDisk())
+        XCTAssertGreaterThan(reloaded.modelRouterSettingsRevision, reloadedRouter)
+        XCTAssertEqual(reloaded.usageBalancingSettingsRevision, afterPreset)
     }
 
     func testCodexStartupAttributionAcceptsMissingAccountIDAndAntigravityEnforcesRuntimeParity() async throws {
@@ -1971,6 +2002,7 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         }
         XCTAssertTrue(obsParity.hasObserverDemand)
 
+        store.setCodexUsageQuotaEnabled(false)
         let advisorManaged = AgentUsageBalancer()
         let obsManaged = ProviderUsageRoutingObservation(
             settings: store,
@@ -1984,6 +2016,7 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
             budgetURL: directory.appendingPathComponent("claude-budget-2.json"),
             antigravityBudgetURL: directory.appendingPathComponent("agy-budget-2.json")
         )
+        XCTAssertFalse(obsManaged.hasObserverDemand, "An unrelated managed runtime cannot subscribe to CLI quota")
         XCTAssertFalse(advisorManaged.poolDiagnostics(strategy: .evenPace, now: now).first(where: { $0.quotaPoolID == "antigravity:gemini" })?.reading.known == true)
         withExtendedLifetime((obsParity, obsManaged)) {}
         await agyService.shutdown()
@@ -1992,7 +2025,7 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
     }
 }
 
-private final class StubCodexQuotaClient: CodexQuotaAppServerClient, @unchecked Sendable {
+private final class StubCodexQuotaClient: CodexQuotaAppServerClient, Sendable {
     private let now: Date
 
     init(now: Date) {

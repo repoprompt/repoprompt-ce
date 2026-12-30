@@ -2507,6 +2507,21 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
 
     // MARK: - Persistence
 
+    private func updateRoutingRevisions(afterLoadingFrom previous: GlobalScalarPreferences.ModelRouterSettings?) {
+        var before = previous ?? .init()
+        let current = scalarPreferences.modelRouter ?? .init()
+        if before.usageBalancingEnabled != current.usageBalancingEnabled
+            || before.usageBalancingPreset != current.usageBalancingPreset
+            || before.usageBalancingOverride != current.usageBalancingOverride
+        {
+            usageBalancingSettingsRevision &+= 1
+        }
+        before.usageBalancingEnabled = current.usageBalancingEnabled
+        before.usageBalancingPreset = current.usageBalancingPreset
+        before.usageBalancingOverride = current.usageBalancingOverride
+        if before != current { modelRouterSettingsRevision &+= 1 }
+    }
+
     private func load(notifyAgentModelsChanges: Bool = false) {
         let oldRouterSettings = scalarPreferences.modelRouter
         let oldAutoWorkflowEnabled = autoWorkflowEnabled()
@@ -2518,10 +2533,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             {
                 autoWorkflowSettingsRevision &+= 1
             }
-            if oldRouterSettings != scalarPreferences.modelRouter {
-                modelRouterSettingsRevision &+= 1
-                usageBalancingSettingsRevision &+= 1
-            }
+            updateRoutingRevisions(afterLoadingFrom: oldRouterSettings)
             if oldEnabled != autoEffortEnabled() || oldBackend != scalarPreferences.agentMode?.autoEffortBackendRawValue {
                 autoEffortSettingsRevision &+= 1
             }
@@ -2674,10 +2686,7 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
                 {
                     autoWorkflowSettingsRevision &+= 1
                 }
-                if oldRouterSettings != scalarPreferences.modelRouter {
-                    modelRouterSettingsRevision &+= 1
-                    usageBalancingSettingsRevision &+= 1
-                }
+                updateRoutingRevisions(afterLoadingFrom: oldRouterSettings)
                 if oldEnabled != autoEffortEnabled() || oldBackend != scalarPreferences.agentMode?.autoEffortBackendRawValue {
                     autoEffortSettingsRevision &+= 1
                 }

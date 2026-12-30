@@ -273,7 +273,16 @@ package enum ModelCatalogSemantics {
         return lower.capitalized
     }
 
-    private static func isVersionToken(_ value: String) -> Bool {
+    /// Only plain Claude families and numeric versions can be compared across
+    /// providers. Specialized suffixes and custom aliases are not ordinary peers.
+    package static func claudeFamily(of model: String) -> String? {
+        let parts = model.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count >= 2, parts.first == "claude", !parts[1].isEmpty,
+              parts.dropFirst(2).allSatisfy({ isVersionToken(String($0)) }) else { return nil }
+        return String(parts[1])
+    }
+
+    package static func isVersionToken(_ value: String) -> Bool {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         guard !parts.isEmpty else { return false }
         return parts.allSatisfy { part in
