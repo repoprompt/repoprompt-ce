@@ -2630,7 +2630,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let rootIDs = try XCTUnwrap(activation.catalogFileLease).roots.map(\.id)
         XCTAssertEqual(rootIDs.count, 1)
-        let resources = try await host.captureStartupResources(for: command)
+        var resources = try await host.captureStartupResources(for: command)
         let failedSaveDestination: URL?
         if failFinalSave {
             session.isDirty = true
@@ -2889,6 +2889,21 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             nil
         }
 
+        func finishHeldTool() async throws {
+            try await completeHeldTool?()
+            guard heldTool == .fileAction else { return }
+
+            // Creating the file changes this tab's selection. The original run still owns
+            // its roots, but a new launch must no longer accept the pre-create input.
+            XCTAssertFalse(resources.isCurrent)
+            let refreshed = try await host.captureStartupResources(for: command)
+            XCTAssertEqual(refreshed.context, resources.context)
+            XCTAssertEqual(refreshed.origin.identity, command.identity)
+            let input = try await refreshed.initialThreadInput(for: session)
+            XCTAssertTrue(try XCTUnwrap(input).selection.selectedPaths.contains(root.appendingPathComponent("scaffold.md").path))
+            resources = refreshed
+        }
+
         func assertOriginalAttempt() throws {
             XCTAssertEqual(try host.scope.admit(session: session).identity, command.identity)
             XCTAssertFalse(host.scope.isRetiring)
@@ -2978,7 +2993,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 let visible = await window.workspaceFilesViewModel.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
                 XCTAssertEqual(visible.map(\.standardizedFullPath), [otherRoot.standardizedFileURL.path])
             }
-            try await completeHeldTool?()
+            try await finishHeldTool()
             if otherRoot != nil {
                 let retained = await window.workspaceRuntimeRegistry?.runtime(for: workspace.id)
                 XCTAssertTrue(retained?.fileContextStore === rootLease.resources.files, "The running Agent still holds the original workspace runtime")
@@ -3013,7 +3028,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertFalse(host.scope.presentation.hasPresenter(for: session))
             XCTAssertFalse(AppDelegate.shouldTerminateAfterLastWindowClosed(isBackgrounded: false))
             try assertOriginalAttempt()
-            try await completeHeldTool?()
+            try await finishHeldTool()
             if let revocation = linkedSend {
                 let fence = AgentRunStartStopFence(session: session)
                 let revoke = Task { await revocation.bridge.revokeLink(linkID: revocation.reference.linkID, generation: revocation.reference.generation) }
