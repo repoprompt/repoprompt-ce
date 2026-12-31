@@ -1148,6 +1148,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
         @ObservationIgnored var test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager = false
         @ObservationIgnored var test_persistentBindingResolutionSnapshotBuildCount = 0
         @ObservationIgnored var test_persistentBindingClaimRowsVisited = 0
+        @ObservationIgnored var test_sidebarSessionRowsRequestCount = 0
         @ObservationIgnored var test_sidebarSessionRowsBuildCount = 0
         @ObservationIgnored var test_sidebarListProjectionBuildCount = 0
         @ObservationIgnored var test_archivedSidebarProjectionBuildCount = 0

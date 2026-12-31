@@ -329,26 +329,35 @@ extension AgentSessionLinkRuntimeBridge {
 
     /// UI-only empty inputs require a coherent catalog and fresh exact ownership. They are never
     /// published as agent inventories or consumed by authorization.
-    private func menuInputs(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkEndpointProjectionInputs? {
+    private func menuInputs(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        includeLocation: Bool = false
+    ) -> (inputs: DomainAgentSessionLinkEndpointProjectionInputs, candidate: AgentSessionLinkEndpointCandidate)? {
         #if DEBUG
             guard !test_menuCatalogUnavailable else { return nil }
         #endif
         guard !isFrozenForTermination, let catalog = menuCatalog,
-              host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil
+              let candidate = host?.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation)
         else { return nil }
-        if catalog.endpoints.contains(endpoint) { return catalog.inputs[endpoint] }
-        return DomainAgentSessionLinkEndpointProjectionInputs(
-            outbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
-            inbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
-            outboundTargetEndpoints: [:], inboundObserverEndpoints: [:],
-            activeOutboundObserverEndpoints: catalog.activeOutboundObserverEndpoints, notices: []
+        if catalog.endpoints.contains(endpoint) {
+            guard let inputs = catalog.inputs[endpoint] else { return nil }
+            return (inputs, candidate)
+        }
+        return (
+            DomainAgentSessionLinkEndpointProjectionInputs(
+                outbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
+                inbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
+                outboundTargetEndpoints: [:], inboundObserverEndpoints: [:],
+                activeOutboundObserverEndpoints: catalog.activeOutboundObserverEndpoints, notices: []
+            ),
+            candidate
         )
     }
 
     /// Fresh single-row choice construction at a menu tracking boundary, never during row rendering.
     func sidebarOversightMenu(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSidebarOversightMenuProps? {
-        guard let host, let inputs = menuInputs(for: endpoint),
-              let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: true)
+        guard let host,
+              let (inputs, candidate) = menuInputs(for: endpoint, includeLocation: true)
         else { return nil }
         let candidates = host.agentSessionLinkCandidates()
         let creatorID = host.agentSessionLinkLaneProvenance(for: endpoint)
@@ -391,8 +400,8 @@ extension AgentSessionLinkRuntimeBridge {
     /// Closed-row summary: O(exact linked peers), with the observer census built once per revision.
     /// Candidate-local invalidation also retires the census; actions still resolve live candidates.
     func sidebarOversightSummary(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSidebarOversightSummary? {
-        guard let host, let inputs = menuInputs(for: endpoint),
-              let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false)
+        guard let host,
+              let (inputs, candidate) = menuInputs(for: endpoint, includeLocation: false)
         else { return nil }
         let linked = Set(inputs.inboundObserverEndpoints.values)
         let targetReason = AgentSessionLinkEndpointEligibility.targetResolveFailure(for: candidate)?.uiMessage
@@ -405,18 +414,39 @@ extension AgentSessionLinkRuntimeBridge {
             }
         }
         let creatorID = host.agentSessionLinkLaneProvenance(for: endpoint)
-        let peerIDs = Set(inputs.inbound.items.map(\.observerSessionID)).union(inputs.outbound.items.map(\.targetSessionID)).union(creatorID.map { [$0] } ?? [])
-        let peers = host.agentSessionLinkCandidates(forSessionIDs: peerIDs, includeLocation: false).compactMapValues { $0.first }
+        var peerIDs: Set<UUID> = []
+        peerIDs.reserveCapacity(inputs.inbound.items.count + inputs.outbound.items.count + (creatorID == nil ? 0 : 1))
+        for item in inputs.inbound.items {
+            peerIDs.insert(item.observerSessionID)
+        }
+        for item in inputs.outbound.items {
+            peerIDs.insert(item.targetSessionID)
+        }
+        if let creatorID {
+            peerIDs.insert(creatorID)
+        }
+        let peersBySessionID = peerIDs.isEmpty
+            ? [:]
+            : host.agentSessionLinkCandidates(forSessionIDs: peerIDs, includeLocation: false)
         func name(_ exact: DomainAgentSessionLinkEndpointIdentity?, id: UUID, fallback: String?) -> String {
-            exact.flatMap { host.agentSessionLinkCandidate(for: $0, includeLocation: false)?.resolvedDisplayName }
-                ?? peers[id]?.resolvedDisplayName ?? fallback ?? AgentMonitorSessionIDFormatter.short(id)
+            if let exact {
+                if let matched = peersBySessionID[exact.sessionID]?.first(where: { $0.domainEndpoint == exact }) {
+                    return matched.resolvedDisplayName
+                }
+                if exact.sessionID != id,
+                   let resolved = host.agentSessionLinkCandidate(for: exact, includeLocation: false)?.resolvedDisplayName
+                {
+                    return resolved
+                }
+            }
+            return peersBySessionID[id]?.first?.resolvedDisplayName ?? fallback ?? AgentMonitorSessionIDFormatter.short(id)
         }
         return AgentSidebarOversightSummary(
             linkedObserverCount: linked.count, availableObserverCount: available,
             inboundObserverNames: inputs.inbound.items.map { name(inputs.inboundObserverEndpoints[$0.linkID], id: $0.observerSessionID, fallback: $0.displayName) },
             inboundObserverSessionIDs: inputs.inbound.items.map(\.observerSessionID),
             outboundTargetNames: inputs.outbound.items.map { name(inputs.outboundTargetEndpoints[$0.linkID], id: $0.targetSessionID, fallback: $0.displayName) },
-            createdByLabel: creatorID.flatMap { peers[$0]?.resolvedDisplayName ?? creatorNames.snapshot[$0] ?? host.agentSessionLinkLaneCreatorLabel(for: endpoint) },
+            createdByLabel: creatorID.flatMap { peersBySessionID[$0]?.first?.resolvedDisplayName ?? creatorNames.snapshot[$0] ?? host.agentSessionLinkLaneCreatorLabel(for: endpoint) },
             creatorSessionID: creatorID,
             targetIneligibleReason: targetReason,
             observerIneligibleReason: AgentSessionLinkEndpointEligibility.addDisabledReason(candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring)

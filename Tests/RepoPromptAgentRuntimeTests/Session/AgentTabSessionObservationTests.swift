@@ -6,6 +6,38 @@ import XCTest
 
 @MainActor
 final class AgentTabSessionObservationTests: XCTestCase {
+    func testLastUserInteractionDateCachesMissesAndInvalidatesOnSourceEdits() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        session.items = [AgentChatItem(timestamp: start, kind: .assistant, text: "hello")]
+        let scans = session.test_lastUserInteractionDateScanCount
+        XCTAssertNil(session.lastUserInteractionDate)
+        XCTAssertNil(session.lastUserInteractionDate)
+        XCTAssertEqual(session.test_lastUserInteractionDateScanCount, scans + 1)
+
+        let sent = start.addingTimeInterval(10)
+        session.appendItem(AgentChatItem(timestamp: sent, kind: .user, text: "follow up"))
+        XCTAssertEqual(session.lastUserInteractionDate, sent)
+        XCTAssertEqual(session.lastUserInteractionDate, sent)
+        XCTAssertEqual(session.test_lastUserInteractionDateScanCount, scans + 2)
+
+        // A completed ask_user result changes the date without changing the array length.
+        let answered = sent.addingTimeInterval(30)
+        var result = AgentChatItem(
+            timestamp: answered, kind: .toolResult, text: "", toolName: "ask_user",
+            toolInvocationID: UUID(), toolResultJSON: "{}", sequenceIndex: 2
+        )
+        session.appendItem(result)
+        XCTAssertEqual(session.lastUserInteractionDate, sent)
+        result.toolResultJSON = #"{"response":"yes"}"#
+        session.replaceItem(at: 2, with: result)
+        XCTAssertEqual(session.lastUserInteractionDate, answered)
+        XCTAssertEqual(session.lastUserInteractionDate, answered)
+        XCTAssertEqual(session.test_lastUserInteractionDateScanCount, scans + 4)
+        session.items = []
+        XCTAssertNil(session.lastUserInteractionDate)
+    }
+
     func testClaudeRecoveryTracksConversationChangesWithAnExistingHold() {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         session.providerSessionID = "first"

@@ -154,20 +154,20 @@ final class AgentSidebarActiveRowActions {
         #endif
         guard let agentModeVM, let sessionID = session.sessionID else { return .none }
         let creator = agentModeVM.agentSidebarLaneCreator(tabID: session.tabID, expectedSessionID: sessionID)
-        let role = agentModeVM.agentSidebarOversightRole(tabID: session.tabID, expectedSessionID: sessionID)
         let targetEndpoint = agentModeVM.agentSidebarOversightTargetEndpoint(
             tabID: session.tabID,
             expectedSessionID: sessionID
         )
+        let role = targetEndpoint.map { agentModeVM.agentSidebarOversightRole(for: $0) } ?? .none
         return AgentSidebarRowOversightFacts(
             role: role,
             // The row renders the summary only inside its role mark. The summary also carries
             // window-wide counts (available observers) that change for every row whenever any one
             // session's eligibility changes, so unmarked rows must not depend on it.
             summary: role.hasMark
-                ? Self.renderedSummary(
-                    agentModeVM.agentSidebarOversightSummary(tabID: session.tabID, expectedSessionID: sessionID)
-                )
+                ? targetEndpoint.flatMap {
+                    Self.renderedSummary(agentModeVM.agentSidebarOversightSummary(for: $0))
+                }
                 : nil,
             targetEndpoint: targetEndpoint,
             creatorSessionID: creator?.sessionID,

@@ -1927,6 +1927,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
         await fixture.bridge.test_settleMonitorProjectionRefresh()
         let discoveryReads = fixture.host.candidateReadCount
         let exactReads = fixture.host.exactCandidateReadCount
+        let peerBatches = fixture.host.uuidCandidateReadCount
         let visits = fixture.host.boundedCandidateVisits
         for (observer, target) in zip(observers, targets) {
             let summary = try XCTUnwrap(fixture.bridge.sidebarOversightSummary(for: target.domainEndpoint))
@@ -1935,17 +1936,22 @@ extension AgentSessionLinkRuntimeBridgeTests {
             XCTAssertEqual(summary.inboundObserverNames, [observer.resolvedDisplayName])
         }
         XCTAssertEqual(fixture.host.candidateReadCount, discoveryReads, "Closed rows never discover the population")
-        XCTAssertEqual(fixture.host.exactCandidateReadCount - exactReads, 1000, "250 shared observer reads plus three exact reads per row, not 62,500 observer reads")
-        XCTAssertEqual(fixture.host.boundedCandidateVisits - visits, 1250)
+        XCTAssertEqual(fixture.host.exactCandidateReadCount - exactReads, observers.count + targets.count, "One census plus one exact target read per row")
+        XCTAssertEqual(fixture.host.uuidCandidateReadCount - peerBatches, targets.count)
+        XCTAssertEqual(fixture.host.boundedCandidateVisits - visits, observers.count + 2 * targets.count)
         let reusedExactReads = fixture.host.exactCandidateReadCount
+        let reusedPeerBatches = fixture.host.uuidCandidateReadCount
         let reusedVisits = fixture.host.boundedCandidateVisits
-        for _ in 0 ..< 3 {
+        let repeats = 3
+        for _ in 0 ..< repeats {
             for target in targets {
                 XCTAssertEqual(fixture.bridge.sidebarOversightSummary(for: target.domainEndpoint)?.availableObserverCount, 249)
             }
         }
-        XCTAssertEqual(fixture.host.exactCandidateReadCount - reusedExactReads, 2250, "Unchanged renders do not rebuild the observer census")
-        XCTAssertEqual(fixture.host.boundedCandidateVisits - reusedVisits, 3000)
+        let rows = repeats * targets.count
+        XCTAssertEqual(fixture.host.exactCandidateReadCount - reusedExactReads, rows, "Unchanged renders reuse the observer census")
+        XCTAssertEqual(fixture.host.uuidCandidateReadCount - reusedPeerBatches, rows)
+        XCTAssertEqual(fixture.host.boundedCandidateVisits - reusedVisits, 2 * rows, "One target and its single linked peer per row")
         XCTAssertEqual(fixture.host.candidateReadCount, discoveryReads)
         XCTAssertEqual(fixture.bridge.sidebarOversightSummary(for: observers[0].domainEndpoint)?.availableObserverCount, 249, "Semantic self is excluded even for an outbound-only row")
 
