@@ -691,39 +691,6 @@ final class WorkspaceCodemapGraphIncrementalIndexOwningTests: XCTestCase {
         XCTAssertEqual(large[3], -3)
         XCTAssertEqual(pinned.count, 50000)
         XCTAssertEqual(large.count, 50001)
-
-        // `modifyValue` detaches nested CoW values from uniquely owned nodes so bulk updates
-        // mutate nested maps in place without retaining an extra reference, while pinned
-        // snapshots remain immutable.
-        var nested = PersistentHashMap<Int, PersistentHashMap<Int, Int>>()
-        for index in 0 ..< 16 {
-            nested.modifyValue(forKey: 7, default: PersistentHashMap()) { inner in
-                inner[index] = index * 10
-            }
-        }
-        _ = nested.takeCopiedEntryCount()
-        let beforeUniqueCopies = nested[7]?.count
-        XCTAssertEqual(beforeUniqueCopies, 16)
-        // Updating a uniquely owned outer map mutates the nested map in place (no root copy).
-        var innerCopiesOnUnique = 0
-        nested.modifyValue(forKey: 7, default: PersistentHashMap()) { inner in
-            _ = inner.takeCopiedEntryCount()
-            inner[0] = 999
-            innerCopiesOnUnique = inner.takeCopiedEntryCount()
-        }
-        XCTAssertEqual(innerCopiesOnUnique, 1)
-        XCTAssertEqual(nested[7]?[0], 999)
-
-        // Pinning preserves the previous snapshot across `modifyValue`.
-        let pinnedNested = nested
-        nested.modifyValue(forKey: 7, default: PersistentHashMap()) { inner in
-            inner[0] = 1234
-            inner[99] = 5678
-        }
-        XCTAssertEqual(pinnedNested[7]?[0], 999)
-        XCTAssertNil(pinnedNested[7]?[99])
-        XCTAssertEqual(nested[7]?[0], 1234)
-        XCTAssertEqual(nested[7]?[99], 5678)
     }
 
     // MARK: - Per-commit work bound

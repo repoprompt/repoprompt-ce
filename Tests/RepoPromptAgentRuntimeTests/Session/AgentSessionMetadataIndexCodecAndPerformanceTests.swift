@@ -319,8 +319,60 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
             AgentSessionMetadataIndex.self,
             from: Data(contentsOf: folder.appendingPathComponent("AgentSessionIndex.json"))
         )
+        let cachedIDs = await service.cachedEncodingIDs(in: folder)
+        XCTAssertEqual(cachedIDs, Set(postDeleteIndex.entries.map(\.id)))
         XCTAssertEqual(postDeleteIndex.entries.count, 9)
         XCTAssertNil(postDeleteIndex.entries.first(where: { $0.id == sessions[5].id }))
         XCTAssertTrue(postDeleteIndex.entries.isSortedForAgentSessionMetadataIndex())
+    }
+
+    func testDuplicateIndexRowsCannotHideADeletedEncoding() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DuplicateIndexRows-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspaceID = UUID()
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        func record(_ name: String) -> AgentSessionMetadataRecord {
+            let session = AgentSession(
+                id: UUID(), workspaceID: workspaceID, name: name, savedAt: now,
+                itemCount: 0, lastUserMessageAt: nil, autoEditEnabled: true
+            )
+            return AgentSessionMetadataRecord.record(
+                from: session,
+                fileURL: folder.appendingPathComponent("AgentSession-\(session.id).json"),
+                observedFileSize: nil, observedFileModificationDate: nil, lastIndexedAt: now
+            )
+        }
+        let keep = record("Retain 日本語")
+        let removed = record("Delete")
+        let initial = record("First deletion")
+        let index = AgentSessionMetadataIndex(
+            generatedAt: now, lastReconciledAt: now, entries: [keep, keep, removed, initial]
+        )
+        let file = folder.appendingPathComponent("AgentSessionIndex.json")
+        try JSONEncoder().encode(index).write(to: file)
+        let service = AgentSessionDataService()
+        try await service.pruneMetadataRecords(matching: { $0.id == initial.id }, folder: folder)
+        let warmKeys = await service.cachedEncodingIDs(in: folder)
+        XCTAssertEqual(warmKeys, [keep.id, removed.id])
+        let before = await service.metadataIndexRecordEncodeCountForTestingSnapshot()
+
+        // Both remaining rows hit the cache but refer to a single key.
+        try await service.pruneMetadataRecords(matching: { $0.id == removed.id }, folder: folder)
+        let remaining = await service.cachedEncodingIDs(in: folder)
+        let after = await service.metadataIndexRecordEncodeCountForTestingSnapshot()
+        XCTAssertEqual(remaining, [keep.id])
+        XCTAssertEqual(after, before)
+        let saved = try JSONDecoder().decode(AgentSessionMetadataIndex.self, from: Data(contentsOf: file))
+        XCTAssertEqual(saved.entries, [keep, keep])
+        XCTAssertEqual(saved.lastReconciledAt, now)
+    }
+}
+
+private extension AgentSessionDataService {
+    func cachedEncodingIDs(in folder: URL) -> Set<UUID> {
+        guard let state = metadataIndexStates[canonicalMetadataFolderKey(folder)] else { return [] }
+        return Set(state.encodedEntriesByID.keys)
     }
 }

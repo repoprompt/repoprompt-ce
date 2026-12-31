@@ -1027,21 +1027,17 @@ package extension AgentSessionDataService {
         if updatedCache.capacity < snapshot.entries.count {
             updatedCache.reserveCapacity(snapshot.entries.count)
         }
-        var matchedExistingCount = 0
+        // A disk index or rebuild can include multiple rows for one session. Preserve all
+        // rows on disk, but count distinct cache keys so a duplicate cannot mask a deletion.
+        var activeIDs = Set<UUID>(minimumCapacity: snapshot.entries.count)
         var encodedRecordCount = 0
         var entriesTotalBytes = 0
 
         for record in snapshot.entries {
+            activeIDs.insert(record.id)
             let jsonBytes: Data
-            if let cached = cachedEntries[record.id] {
-                matchedExistingCount += 1
-                if cached.record == record {
-                    jsonBytes = cached.jsonBytes
-                } else {
-                    jsonBytes = try encoder.encode(record)
-                    updatedCache[record.id] = CachedEncodedMetadataEntry(record: record, jsonBytes: jsonBytes)
-                    encodedRecordCount += 1
-                }
+            if let cached = updatedCache[record.id], cached.record == record {
+                jsonBytes = cached.jsonBytes
             } else {
                 jsonBytes = try encoder.encode(record)
                 updatedCache[record.id] = CachedEncodedMetadataEntry(record: record, jsonBytes: jsonBytes)
@@ -1050,8 +1046,7 @@ package extension AgentSessionDataService {
             entryPayloads.append(jsonBytes)
             entriesTotalBytes += jsonBytes.count
         }
-        if matchedExistingCount < cachedEntries.count {
-            let activeIDs = Set(snapshot.entries.map(\.id))
+        if activeIDs.count < updatedCache.count {
             updatedCache = updatedCache.filter { activeIDs.contains($0.key) }
         }
 
