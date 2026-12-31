@@ -62,7 +62,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let existingTranscript: AgentTranscript
         let remoteTranscriptMutationRevision: UInt64
         let previousCanonicalCounts: AgentTranscriptProjectionCounts?
-        let displayedFinalTurn: AgentTranscriptTurn?
+        let displayedPrefix: AgentTranscriptDisplayPrefix?
         let canonicalIsCurrent: Bool
         let viewportState: AgentTranscriptViewportState
         let projectionProtection: AgentTranscriptProjectionProtection
@@ -535,7 +535,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             $0.revision == session.remoteTranscriptMutationRevision ? $0 : nil
         }
         let canReusePreviousDisplayProjection = buildDisplayProjection
-            && (session.displayProjectionMatchesTranscript || canonical?.displayedFinalTurn != nil)
+            && (session.displayProjectionMatchesTranscript || canonical?.displayedPrefix != nil)
         return RefreshInput(
             tabID: session.tabID,
             reason: reason,
@@ -551,8 +551,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
             existingTranscript: existingTranscript,
             remoteTranscriptMutationRevision: session.remoteTranscriptMutationRevision,
             previousCanonicalCounts: canonical == nil ? nil : session.transcriptProjectionCounts,
-            displayedFinalTurn: !buildDisplayProjection && session.displayProjectionMatchesTranscript
-                ? existingTranscript.turns.last : canonical?.displayedFinalTurn,
+            displayedPrefix: !buildDisplayProjection && session.displayProjectionMatchesTranscript
+                ? AgentTranscriptDisplayPrefix(displayed: existingTranscript) : canonical?.displayedPrefix,
             canonicalIsCurrent: canonical != nil && canReuseDerivedTranscriptForSave(for: session, projectionProtection: projectionProtection),
             viewportState: viewportState,
             projectionProtection: projectionProtection,
@@ -842,7 +842,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 previousPerformanceSnapshot: previousPerformanceSnapshotForBuild,
                 trackedLocalInputIDs: input.trackedLocalInputIDs,
                 previousSanitizedTranscript: existingTranscript,
-                previousDisplayedFinalTurn: input.displayedFinalTurn,
+                previousDisplayedPrefix: input.displayedPrefix,
                 previousBaseProjection: input.canReusePreviousDisplayProjection ? input.baseTranscriptProjection : nil,
                 previousWorkingProjection: input.canReusePreviousDisplayProjection ? input.workingTranscriptProjection : nil,
                 previousArchivedSnapshot: input.canReusePreviousDisplayProjection ? input.archivedTranscriptSnapshot : nil,
@@ -868,7 +868,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 trackedLocalInputIDs: input.trackedLocalInputIDs,
                 previousSanitizedTranscript: existingTranscript,
                 previousCanonicalCounts: input.previousCanonicalCounts,
-                displayedFinalTurn: input.transcriptProjectionProtection == projectionProtection ? input.displayedFinalTurn : nil,
+                displayedPrefix: input.transcriptProjectionProtection == projectionProtection ? input.displayedPrefix : nil,
                 previousAnalyticsSnapshot: input.transcriptAnalyticsSnapshot,
                 projectionProtection: projectionProtection,
                 trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,

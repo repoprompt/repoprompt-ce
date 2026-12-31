@@ -27,11 +27,10 @@ package struct AgentTabSessionUIState {
         didSet { canonicalProjection = nil }
     }
 
-    /// A hidden update can leave the displayed prefix intact. Preserve its last turn for
-    /// removing old anchors on return, never an additional copy of the history.
+    /// A revision qualifies the counts and any surviving display prefix together.
     struct CanonicalProjection {
         let revision: UInt64
-        let displayedFinalTurn: AgentTranscriptTurn?
+        let displayedPrefix: AgentTranscriptDisplayPrefix?
     }
 
     var canonicalProjection: CanonicalProjection?

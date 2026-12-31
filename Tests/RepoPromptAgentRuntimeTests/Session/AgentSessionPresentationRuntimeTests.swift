@@ -645,6 +645,51 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         #endif
     }
 
+    func testNewTurnWhileHiddenReusesOnlyTheUnchangedFrozenPrefix() async throws {
+        let (scope, session) = makeLoadedWriter()
+        let reader = scope.presentation.observeTranscriptChanges(for: session) {}
+        var history: [AgentChatItem] = []
+        for index in 0 ..< 240 {
+            history.append(.user("Prompt \(index)", sequenceIndex: history.count))
+            history.append(.assistant("Reply \(index)", sequenceIndex: history.count))
+        }
+        session.replaceItems(history)
+        await session.derivedTranscriptRefreshTask?.value
+        let displayed = session.transcript
+        let oldPrefix = try XCTUnwrap(AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: displayed))
+        XCTAssertGreaterThan(oldPrefix, 0)
+        let builds = session.transcriptPerformanceSnapshot.projectionBuildCount
+        reader.cancel()
+
+        session.appendItem(.user("New question", sequenceIndex: session.nextSequenceIndex))
+        XCTAssertTrue(session.applyAssistantDelta("Hidden"))
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertTrue(session.applyAssistantDelta(" reply"))
+        await session.derivedTranscriptRefreshTask?.value
+        let canonical = session.transcript
+        XCTAssertEqual(canonical.turns.count, displayed.turns.count + 1)
+        XCTAssertEqual(session.transcriptPerformanceSnapshot.projectionBuildCount, builds)
+        XCTAssertFalse(session.displayProjectionMatchesTranscript)
+
+        let reopened = scope.presentation.observeTranscriptChanges(for: session) {}
+        defer { reopened.cancel() }
+        scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(for: session)
+        await session.derivedTranscriptRefreshTask?.value
+        let full = AgentTranscriptProjectionBuilder.buildWithCaches(
+            from: canonical, protection: session.transcriptProjectionProtection, turnCaches: [:], replyPresentation: true
+        ).projection
+        XCTAssertEqual(session.transcript, canonical)
+        XCTAssertEqual(session.baseTranscriptProjection, full)
+        XCTAssertEqual(session.workingTranscriptProjection, AgentTranscriptProjectionBuilder.workingProjection(from: full))
+        XCTAssertEqual(session.workingTranscriptProjection.workingRows.last?.text, "Hidden reply")
+        #if DEBUG
+            let reused = try XCTUnwrap(session.transcriptPerformanceSnapshot.lastProjectionReusedTurnCount)
+            XCTAssertGreaterThan(reused, 0)
+            XCTAssertEqual(Array(displayed.turns.prefix(reused)), Array(canonical.turns.prefix(reused)))
+            XCTAssertLessThanOrEqual(reused, try XCTUnwrap(AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: canonical)))
+        #endif
+    }
+
     func testHiddenPrefixEditRequiresAFreshProjectionEvenAfterMoreStreamingText() async {
         let (scope, session) = makeLoadedWriter()
         let reader = scope.presentation.observeTranscriptChanges(for: session) {}
