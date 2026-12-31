@@ -88,8 +88,8 @@ extension ClaudeAgentModeCoordinator {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
         }
         guard inputResourcesAreCurrent() else { return .failed(message: "The input resource generation changed before Claude dispatch.") }
-        cancelClaudeIdleShutdown(for: session.tabID)
         guard intentIsCurrent(intent, for: session) else { return .superseded }
+        cancelClaudeIdleShutdown(for: session.tabID)
         let isSelfNote = selfCompactDispatchID?.stage == .note
         let proactiveCompact = providerControlCommand?.claudeWakeCompaction
         let isCooperativeSteering = cooperativeSteering != nil
@@ -1222,9 +1222,9 @@ extension ClaudeAgentModeCoordinator {
     /// receipt. Withdraw its listener before shutdown so expected EOF cannot masquerade as
     /// a provider failure, clear the original run identity, or enqueue a successor save.
     func finishControllerForHostDrain(_ controller: any NativeAgentRuntimeControlling, session: AgentTabSession) async {
-        cancelClaudeIdleShutdown(for: session.tabID)
         let handler: ClaudeAgentToolTrackingHandler?
         if sessionOwnsClaudeController(controller, for: session) {
+            cancelClaudeIdleShutdown(for: session.tabID)
             if let listener = controllerListeners.removeValue(forKey: session.tabID) {
                 listener.isCurrent = { false }
                 listener.retire()

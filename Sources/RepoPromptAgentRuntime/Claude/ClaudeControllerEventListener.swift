@@ -326,18 +326,15 @@ package final class ClaudeControllerEventListener {
         expectedInstallation: UUID? = nil
     ) -> Bool {
         guard !batch.isEmpty else { return true }
-        guard isCurrent() else { return false }
+        let installation = expectedInstallation ?? installationID
+        guard !Task.isCancelled, installationID == installation, isCurrent() else { return false }
         for event in batch {
-            if let expectedInstallation, Task.isCancelled || installationID != expectedInstallation {
-                publishBusyIfChanged()
-                return false
-            }
+            // Appending to an attempt inbox is synchronous. Idle callbacks can retire
+            // the transport or rebind the session even on the main actor.
             let routedViaSubscription = subscription != nil
             applyEvent(event)
-            if !routedViaSubscription, !isCurrent() {
-                publishBusyIfChanged()
-                return false
-            }
+            guard !Task.isCancelled, installationID == installation,
+                  routedViaSubscription || isCurrent() else { return false }
         }
         publishBusyIfChanged()
         return true

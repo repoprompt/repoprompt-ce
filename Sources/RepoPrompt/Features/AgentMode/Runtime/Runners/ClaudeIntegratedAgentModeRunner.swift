@@ -1155,7 +1155,9 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
             }
         ))
-        if revision != nil, !shouldShutdownSession, session.claudeController != nil, !session.runState.isActive {
+        if let revision, revision == session.lastTerminalCommitRevision, session.runID == runID,
+           !shouldShutdownSession, !session.runState.isActive
+        {
             claudeCoordinator.scheduleClaudeIdleShutdownIfNeeded(
                 for: session,
                 reason: "turn-\(terminalState.rawValue)"

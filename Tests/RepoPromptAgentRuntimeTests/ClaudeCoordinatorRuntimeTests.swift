@@ -399,7 +399,7 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
     }
 
     @MainActor
-    func testControllerEventListenerReceiveBatchChecksCurrentOnceAndPublishesBusyOnce() async {
+    func testControllerEventListenerReceiveBatchChecksCurrentOnceAndPublishesBusyOnce() {
         var current = true
         var isCurrentChecks = 0
         var busyTransitions = 0
@@ -425,14 +425,6 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         XCTAssertEqual(busyTransitions, 1, "Subscribed batch must publish busy transitions once per batch")
         XCTAssertTrue(listener.isBusy)
 
-        var delivered: [NativeAgentRuntimeEvent] = []
-        for _ in 0 ..< 4 {
-            if case let .native(event) = await subscription.next() {
-                delivered.append(event)
-            }
-        }
-        XCTAssertEqual(delivered.count, 4)
-
         let secondBatchAccepted = listener.receiveBatch([
             .approvalCancelled(requestID: "req-4"),
             .turnCompleted(turnID: turnID, status: .completed)
@@ -447,7 +439,19 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         XCTAssertFalse(listener.receiveBatch([.approvalCancelled(requestID: "ignored")]))
         XCTAssertEqual(isCurrentChecks, 3)
 
-        // On the idle path, invalidation mid-batch stops subsequent events in the same batch.
+        let delivered = subscription.close().map { event -> String in
+            switch event {
+            case let .native(.providerTurnStarted(id)) where id == turnID: "started"
+            case let .native(.approvalCancelled(id)): id
+            case let .native(.turnCompleted(id, .completed)) where id == turnID: "completed"
+            default: "unexpected"
+            }
+        }
+        XCTAssertEqual(delivered, ["started", "req-1", "req-2", "req-3", "req-4", "completed"])
+    }
+
+    @MainActor
+    func testControllerEventBatchStopsWhenIdleCallbackInvalidatesOwnerOrInstallation() {
         var idleCurrent = true
         var receivedIdleErrors: [String] = []
         let idleListener = ClaudeControllerEventListener { idleCurrent }
@@ -459,6 +463,21 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
         }
         XCTAssertFalse(idleListener.receiveBatch([.error("first"), .error("second")]))
         XCTAssertEqual(receivedIdleErrors, ["first"])
+
+        let retired = ClaudeControllerEventListener { true }
+        var deliveries = 0
+        retired.onIdleEvent = { [weak retired] _ in
+            deliveries += 1
+            retired?.retire()
+        }
+        XCTAssertFalse(retired.receiveBatch([.error("withdraw"), .error("stale")]))
+        XCTAssertEqual(deliveries, 1)
+
+        var ownsTurn = true
+        let superseded = ClaudeControllerEventListener { ownsTurn }
+        superseded.onProviderTurn = { _ in ownsTurn = false }
+        superseded.onBusyChanged = { XCTFail("Stale listener published busy state") }
+        XCTAssertFalse(superseded.receiveBatch([.providerTurnStarted(turnID: UUID())]))
     }
 
     @MainActor

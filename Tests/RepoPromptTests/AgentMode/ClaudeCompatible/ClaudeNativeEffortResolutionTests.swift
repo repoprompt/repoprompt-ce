@@ -872,25 +872,24 @@ private actor IdleRetirementFakeController: NativeAgentRuntimeControlling {
     private var retirement = AgentIdleRetirement()
     private(set) var claimCount = 0
     private(set) var shutdownCount = 0
-    private var onClaim: (@Sendable () async -> Void)?
-    private var onShutdown: (@Sendable () -> Void)?
+    private(set) var shutdownWasCancelled = false
+    private(set) var resumedID: String?
+    private let claimFence: TestReleaseFence?
+    private let shutdownFence: TestReleaseFence?
+    private let onShutdown: (@Sendable () -> Void)?
     private var generation: UInt64 = 1
-    private var streamPair: (
-        stream: AsyncStream<NativeAgentRuntimeEvent>,
-        continuation: AsyncStream<NativeAgentRuntimeEvent>.Continuation
-    )
+    private var streamPair = AsyncStream<NativeAgentRuntimeEvent>.makeStream()
 
     init(
         resumeSessionID: String?,
-        onClaim: (@Sendable () async -> Void)? = nil,
+        claimFence: TestReleaseFence? = nil,
+        shutdownFence: TestReleaseFence? = nil,
         onShutdown: (@Sendable () -> Void)? = nil
     ) {
         self.resumeSessionID = resumeSessionID
-        self.onClaim = onClaim
+        self.claimFence = claimFence
+        self.shutdownFence = shutdownFence
         self.onShutdown = onShutdown
-        var continuation: AsyncStream<NativeAgentRuntimeEvent>.Continuation!
-        let stream = AsyncStream<NativeAgentRuntimeEvent> { continuation = $0 }
-        streamPair = (stream, continuation)
     }
 
     var events: AsyncStream<NativeAgentRuntimeEvent> {
@@ -906,17 +905,13 @@ private actor IdleRetirementFakeController: NativeAgentRuntimeControlling {
     func resetEventsStreamForNewRun() async {
         streamPair.continuation.finish()
         generation &+= 1
-        var continuation: AsyncStream<NativeAgentRuntimeEvent>.Continuation!
-        let stream = AsyncStream<NativeAgentRuntimeEvent> { continuation = $0 }
-        streamPair = (stream, continuation)
+        streamPair = AsyncStream<NativeAgentRuntimeEvent>.makeStream()
     }
 
     func claimIdleRetirement() async -> (claim: AgentIdleRetirement.Claim, sessionID: String?)? {
         claimCount += 1
         guard !hasTurnInFlight, let claim = retirement.claim() else { return nil }
-        if let onClaim {
-            await onClaim()
-        }
+        await claimFence?.enterAndWait()
         return (claim, resumeSessionID)
     }
 
@@ -930,7 +925,8 @@ private actor IdleRetirementFakeController: NativeAgentRuntimeControlling {
         effortLevel _: NativeAgentRuntimeEffortLevel?,
         systemPromptOverride _: String?
     ) async throws -> NativeAgentRuntimeSessionRef {
-        NativeAgentRuntimeSessionRef(sessionID: existingSessionID ?? resumeSessionID ?? "fake-session")
+        resumedID = existingSessionID
+        return NativeAgentRuntimeSessionRef(sessionID: existingSessionID ?? resumeSessionID ?? "fake-session")
     }
 
     func currentSessionRef() async -> NativeAgentRuntimeSessionRef {
@@ -949,6 +945,8 @@ private actor IdleRetirementFakeController: NativeAgentRuntimeControlling {
 
     func shutdown() async {
         shutdownCount += 1
+        await shutdownFence?.enterAndWait()
+        shutdownWasCancelled = Task.isCancelled
         hasActiveSession = false
         streamPair.continuation.finish()
         onShutdown?()
@@ -966,6 +964,8 @@ final class ClaudeIdleShutdownTests: XCTestCase {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         session.selectedAgent = .claudeCode
         session.hasLoadedPersistedState = true
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
         session.runState = .completed
         session.providerSessionID = providerSessionID
         session.installRunID(UUID())
@@ -973,28 +973,12 @@ final class ClaudeIdleShutdownTests: XCTestCase {
         return session
     }
 
-    private func waitUntil(
-        timeoutSeconds: TimeInterval = 2.0,
-        _ condition: @MainActor () async -> Bool
-    ) async -> Bool {
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeoutSeconds * 1000)))
-        while ContinuousClock.now < deadline {
-            if await condition() { return true }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        return await condition()
-    }
-
     func testIdleClaudeControllerWithResumeIDRetiresAndPreservesProviderSessionID() async {
-        let shutdownExpectation = expectation(description: "Idle Claude controller shut down")
-        let controller = IdleRetirementFakeController(
-            resumeSessionID: "claude-resume-123",
-            onShutdown: { shutdownExpectation.fulfill() }
-        )
+        let controller = IdleRetirementFakeController(resumeSessionID: "claude-resume-123")
         let coordinator = ClaudeAgentModeCoordinator(
             windowID: 1,
             workspacePathProvider: { _ in nil },
-            idleShutdownDelayNanos: 15_000_000
+            idleShutdownDelayNanos: 0
         )
         var saveCount = 0
         let capabilities = ClaudeAgentModeCoordinator.HostCapabilities(
@@ -1014,13 +998,12 @@ final class ClaudeIdleShutdownTests: XCTestCase {
         let session = makeIdleSession(controller: controller)
         _ = await coordinator.test_installEventListener(for: session)
 
-        coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "test-idle")
+        let scheduled = coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "test-idle")
         XCTAssertTrue(coordinator.idleShutdownScheduler.tasksByTabID.hasTask(for: session.tabID))
-
-        await fulfillment(of: [shutdownExpectation], timeout: 2.0)
-        let taskCleared = await waitUntil { !coordinator.idleShutdownScheduler.tasksByTabID.hasTask(for: session.tabID) }
-        XCTAssertTrue(taskCleared)
-
+        await scheduled?.value
+        XCTAssertFalse(coordinator.idleShutdownScheduler.tasksByTabID.hasTask(for: session.tabID))
+        let cancelled = await controller.shutdownWasCancelled
+        XCTAssertFalse(cancelled)
         let shutdownCount = await controller.shutdownCount
         XCTAssertEqual(shutdownCount, 1)
         XCTAssertNil(session.claudeController)
@@ -1031,66 +1014,145 @@ final class ClaudeIdleShutdownTests: XCTestCase {
     }
 
     func testIdleClaudeControllerWithoutResumeIDIsNotRetired() async {
-        let claimedExpectation = expectation(description: "claimIdleRetirement invoked")
-        let controller = IdleRetirementFakeController(
-            resumeSessionID: nil,
-            onClaim: { claimedExpectation.fulfill() }
-        )
         let coordinator = ClaudeAgentModeCoordinator(
-            windowID: 1,
-            workspacePathProvider: { _ in nil },
-            idleShutdownDelayNanos: 15_000_000
+            windowID: 1, workspacePathProvider: { _ in nil }, idleShutdownDelayNanos: 0
         )
-        let session = makeIdleSession(controller: controller, providerSessionID: nil)
-
-        coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "test-no-resume-id")
-        await fulfillment(of: [claimedExpectation], timeout: 2.0)
-        let taskCleared = await waitUntil { !coordinator.idleShutdownScheduler.tasksByTabID.hasTask(for: session.tabID) }
-        XCTAssertTrue(taskCleared)
-
-        let shutdownCount = await controller.shutdownCount
-        let canStillAdmitWork = await controller.admitConcurrentWork()
-        XCTAssertEqual(shutdownCount, 0)
-        XCTAssertTrue(session.claudeController === controller)
-        XCTAssertTrue(canStillAdmitWork, "Dropping an uncommitted idle claim must not block future work")
+        for storedID: String? in [nil, "rejected-resume"] {
+            let controller = IdleRetirementFakeController(resumeSessionID: nil)
+            let session = makeIdleSession(controller: controller, providerSessionID: storedID)
+            await coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "no-live-id")?.value
+            let claims = await controller.claimCount
+            let shutdowns = await controller.shutdownCount
+            let canStillAdmitWork = await controller.admitConcurrentWork()
+            XCTAssertEqual(claims, 1)
+            XCTAssertEqual(shutdowns, 0)
+            XCTAssertTrue(session.claudeController === controller)
+            XCTAssertTrue(canStillAdmitWork)
+        }
     }
 
     func testConcurrentWorkDuringClaimPreventsIdleShutdown() async {
-        let enteredClaim = expectation(description: "Entered claimIdleRetirement")
-        var resumeClaim: CheckedContinuation<Void, Never>?
-        let controller = IdleRetirementFakeController(
-            resumeSessionID: "claude-resume-race",
-            onClaim: {
-                enteredClaim.fulfill()
-                await withCheckedContinuation { continuation in
-                    Task { @MainActor in
-                        resumeClaim = continuation
-                    }
-                }
-            }
-        )
+        let fence = TestReleaseFence()
+        defer { fence.release() }
+        let controller = IdleRetirementFakeController(resumeSessionID: "claude-resume-race", claimFence: fence)
         let coordinator = ClaudeAgentModeCoordinator(
-            windowID: 1,
-            workspacePathProvider: { _ in nil },
-            idleShutdownDelayNanos: 15_000_000
+            windowID: 1, workspacePathProvider: { _ in nil }, idleShutdownDelayNanos: 0
         )
         let session = makeIdleSession(controller: controller)
+        let scheduled = coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "test-race")
+        guard await fence.waitUntilEntered() else { return }
 
-        coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "test-race")
-        await fulfillment(of: [enteredClaim], timeout: 2.0)
-        let continuationReady = await waitUntil { resumeClaim != nil }
-        XCTAssertTrue(continuationReady)
-
-        // Simulate new work reaching the provider before the idle task commits its claim.
         let admitted = await controller.admitConcurrentWork()
         XCTAssertTrue(admitted)
-        resumeClaim?.resume()
-
-        let taskCleared = await waitUntil { !coordinator.idleShutdownScheduler.tasksByTabID.hasTask(for: session.tabID) }
-        XCTAssertTrue(taskCleared)
+        fence.release()
+        await scheduled?.value
         let shutdownCount = await controller.shutdownCount
         XCTAssertEqual(shutdownCount, 0)
         XCTAssertTrue(session.claudeController === controller)
+    }
+
+    func testAcceptedSubmissionDuringIdleClaimKeepsItsRunAndController() async throws {
+        let fence = TestReleaseFence()
+        defer { fence.release() }
+        let controller = IdleRetirementFakeController(resumeSessionID: "active-claim", claimFence: fence)
+        let coordinator = ClaudeAgentModeCoordinator(
+            windowID: 1, workspacePathProvider: { _ in nil }, idleShutdownDelayNanos: 0
+        )
+        let session = makeIdleSession(controller: controller)
+        let scope = AgentSessionRuntimeStore().makeScope()
+        scope.replaceSessions([session.tabID: session])
+        defer { scope.replaceSessions([:]) }
+        let runID = try XCTUnwrap(session.runID)
+        let scheduled = coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "composer")
+        guard await fence.waitUntilEntered() else { return }
+        let id = try XCTUnwrap(session.activeAgentSessionID)
+        guard case let .unique(writer) = scope.resolveWriter(sessionID: id) else { return XCTFail("Missing writer") }
+        let command = try writer.admitCommand().get()
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        let attempt = AgentComposerSubmitAttempt(
+            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "follow up"
+        )
+        guard case let .claimed(claim) = scope.submissions.claim(attempt, command: command) else {
+            return XCTFail("Expected an accepted composer submission")
+        }
+        defer { scope.submissions.release(claim) }
+        fence.release()
+        await scheduled?.value
+        XCTAssertTrue(session.claudeController === controller)
+        XCTAssertEqual(session.runID, runID)
+        let shutdowns = await controller.shutdownCount
+        XCTAssertEqual(shutdowns, 0)
+    }
+
+    func testIdleDeadlineCannotClaimReplacementOrDetachSuccessorRun() async {
+        let coordinator = ClaudeAgentModeCoordinator(
+            windowID: 1, workspacePathProvider: { _ in nil }, idleShutdownDelayNanos: 0
+        )
+        let original = IdleRetirementFakeController(resumeSessionID: "old")
+        let session = makeIdleSession(controller: original)
+        let first = coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "original")
+        let fence = TestReleaseFence()
+        defer { fence.release() }
+        let replacement = IdleRetirementFakeController(resumeSessionID: "replacement")
+        session.claudeController = replacement
+        await first?.value
+        let claims = await replacement.claimCount
+        XCTAssertEqual(claims, 0)
+
+        let gated = IdleRetirementFakeController(resumeSessionID: "new-run", claimFence: fence)
+        session.claudeController = gated
+        let next = coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "replacement")
+        guard await fence.waitUntilEntered() else { return }
+        session.installRunID(UUID())
+        let successor = session.runID
+        fence.release()
+        await next?.value
+        XCTAssertTrue(session.claudeController === gated)
+        XCTAssertEqual(session.runID, successor)
+        XCTAssertNil(session.providerSessionID)
+    }
+
+    func testNextRunResumesOnlyAfterTheIdleProcessExits() async {
+        let fence = TestReleaseFence()
+        defer { fence.release() }
+        let original = IdleRetirementFakeController(resumeSessionID: "live-id", shutdownFence: fence)
+        let successor = IdleRetirementFakeController(resumeSessionID: nil)
+        let coordinator = ClaudeAgentModeCoordinator(
+            windowID: 1, workspacePathProvider: { _ in nil },
+            claudeControllerFactory: { _, _, _, _ in successor }, idleShutdownDelayNanos: 0
+        )
+        let session = makeIdleSession(controller: original)
+        let scope = AgentSessionRuntimeStore.shared.makeScope()
+        scope.replaceSessions([session.tabID: session])
+        defer { scope.replaceSessions([:]) }
+        let scheduled = coordinator.scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "join")
+        guard await fence.waitUntilEntered() else { return }
+        XCTAssertTrue(coordinator.hasPendingResumeTransfer(for: session))
+        XCTAssertNil(session.claudeController)
+        XCTAssertEqual(session.providerSessionID, "live-id")
+        let runID = AgentModeProcessRunIdentity.startFreshProcessRun(for: session)
+        session.runState = .running
+        let owner = session.beginRunAttempt(source: "test.resume-after-idle")
+        let launching = expectation(description: "Next run enters Claude startup")
+        let launch = Task { @MainActor in
+            launching.fulfill()
+            return await coordinator.test_ensureClaudeNativeSession(
+                session: session, intent: .runAttempt(ownership: owner, runID: runID)
+            )
+        }
+        await fulfillment(of: [launching], timeout: 5)
+        XCTAssertNil(session.claudeController, "Cannot start another process on the same conversation yet")
+        fence.release()
+        let result = await launch.value
+        await scheduled?.value
+        XCTAssertEqual(result, .ready)
+        XCTAssertTrue(session.claudeController === successor)
+        XCTAssertEqual(session.runID, runID)
+        XCTAssertFalse(coordinator.hasPendingResumeTransfer(for: session))
+        let resumedID = await successor.resumedID
+        XCTAssertEqual(resumedID, "live-id")
+        session.endRunAttempt(ifCurrent: owner, source: "test.resume-after-idle")
+        await coordinator.shutdownClaudeSession(session)
     }
 
     func testPendingApprovalActiveToolsAndChildWaitsBlockIdleShutdown() {
@@ -1145,7 +1207,7 @@ final class ClaudeIdleShutdownTests: XCTestCase {
         let coordinator = ClaudeAgentModeCoordinator(
             windowID: 1,
             workspacePathProvider: { _ in nil },
-            idleShutdownDelayNanos: 20_000_000
+            idleShutdownDelayNanos: 0
         )
         let session = makeIdleSession(controller: controller)
         guard let listener = await coordinator.test_installEventListener(for: session) else {
@@ -1182,7 +1244,7 @@ final class ClaudeIdleShutdownTests: XCTestCase {
             "Provider idle transition must reschedule idle shutdown"
         )
 
-        await fulfillment(of: [shutdownExpectation], timeout: 2.0)
+        await fulfillment(of: [shutdownExpectation], timeout: 5)
         let shutdownCount = await controller.shutdownCount
         XCTAssertEqual(shutdownCount, 1)
         XCTAssertNil(session.claudeController)

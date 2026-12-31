@@ -307,7 +307,8 @@ final class ClaudeAgentModeCoordinator {
         lifecycleState.cancelAndClearAll()
     }
 
-    func scheduleClaudeIdleShutdownIfNeeded(for session: AgentTabSession, reason: String) {
+    @discardableResult
+    func scheduleClaudeIdleShutdownIfNeeded(for session: AgentTabSession, reason: String) -> Task<Void, Never>? {
         idleShutdownScheduler.scheduleIfNeeded(for: session, reason: reason, coordinator: self)
     }
 
@@ -426,23 +427,21 @@ final class ClaudeAgentModeCoordinator {
         listener.routingCleanup = runID.flatMap(hostCapabilities.legacyRunRoutingCleanup)
         controllerListeners[session.tabID] = listener
         listener.onBusyChanged = { [weak self, weak session, weak listener] in
-            guard let self, let session, let listener else { return }
+            guard let self, let session, let listener,
+                  controllerListeners[session.tabID] === listener, listener.isCurrent() else { return }
             if listener.isBusy {
                 cancelClaudeIdleShutdown(for: session.tabID)
                 if session.activeRunOwnership == nil {
                     session.markClaudeProviderTurnPending()
                 }
-            } else if controllerListeners[session.tabID] === listener,
-                      session.activeRunOwnership == nil,
-                      !session.runState.isActive,
-                      session.claudeController != nil
-            {
+            } else if session.activeRunOwnership == nil, !session.runState.isActive {
                 scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "provider-idle")
             }
             hostCapabilities.requestUIRefresh(session, false)
         }
         listener.onProviderTurn = { [weak self, weak session, weak listener] id in
-            guard let self, let session, let listener else { return }
+            guard let self, let session, let listener,
+                  controllerListeners[session.tabID] === listener, listener.isCurrent() else { return }
             cancelClaudeIdleShutdown(for: session.tabID)
             let fence = AgentRunStartStopFence(session: session)
             if session.activeRunOwnership == nil {
@@ -550,7 +549,8 @@ final class ClaudeAgentModeCoordinator {
     }
 
     private func scheduleIdleFailure(_ session: AgentTabSession, listener: ClaudeControllerEventListener, error: String) {
-        guard listener.runtimeFailure == nil else { return }
+        guard listener.runtimeFailure == nil, controllerListeners[session.tabID] === listener else { return }
+        cancelClaudeIdleShutdown(for: session.tabID)
         listener.runtimeFailure = error
         let installation = listener.installationWitness
         Task { [weak self, weak session, weak listener] in
