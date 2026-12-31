@@ -305,5 +305,22 @@ final class AgentSessionMetadataIndexCodecAndPerformanceTests: XCTestCase {
         XCTAssertEqual(diskIndex.entries.first(where: { $0.id == sessions[3].id })?.name, "Session 3 Updated")
         XCTAssertEqual(diskIndex.entries.first(where: { $0.id == sessions[3].id })?.itemCount, 42)
         XCTAssertTrue(diskIndex.entries.isSortedForAgentSessionMetadataIndex())
+
+        // Deleting a session must prune the removed entry cleanly and leave remaining cached entries intact.
+        let countBeforeDelete = await service.metadataIndexRecordEncodeCountForTestingSnapshot()
+        try await service.deleteAgentSession(id: sessions[5].id, for: workspace)
+        let countAfterDelete = await service.metadataIndexRecordEncodeCountForTestingSnapshot()
+        XCTAssertEqual(
+            countAfterDelete - countBeforeDelete,
+            0,
+            "Deleting one session must reuse cached encodings for all remaining sessions"
+        )
+        let postDeleteIndex = try JSONDecoder().decode(
+            AgentSessionMetadataIndex.self,
+            from: Data(contentsOf: folder.appendingPathComponent("AgentSessionIndex.json"))
+        )
+        XCTAssertEqual(postDeleteIndex.entries.count, 9)
+        XCTAssertNil(postDeleteIndex.entries.first(where: { $0.id == sessions[5].id }))
+        XCTAssertTrue(postDeleteIndex.entries.isSortedForAgentSessionMetadataIndex())
     }
 }

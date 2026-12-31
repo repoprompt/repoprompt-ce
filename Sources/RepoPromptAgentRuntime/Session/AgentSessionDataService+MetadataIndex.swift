@@ -1023,16 +1023,25 @@ package extension AgentSessionDataService {
         let encoder = JSONEncoder()
         var entryPayloads: [Data] = []
         entryPayloads.reserveCapacity(snapshot.entries.count)
-        var updatedCache: [UUID: CachedEncodedMetadataEntry] = [:]
-        updatedCache.reserveCapacity(snapshot.entries.count)
+        var updatedCache = cachedEntries
+        if updatedCache.capacity < snapshot.entries.count {
+            updatedCache.reserveCapacity(snapshot.entries.count)
+        }
+        var matchedExistingCount = 0
         var encodedRecordCount = 0
         var entriesTotalBytes = 0
 
         for record in snapshot.entries {
             let jsonBytes: Data
-            if let cached = cachedEntries[record.id], cached.record == record {
-                jsonBytes = cached.jsonBytes
-                updatedCache[record.id] = cached
+            if let cached = cachedEntries[record.id] {
+                matchedExistingCount += 1
+                if cached.record == record {
+                    jsonBytes = cached.jsonBytes
+                } else {
+                    jsonBytes = try encoder.encode(record)
+                    updatedCache[record.id] = CachedEncodedMetadataEntry(record: record, jsonBytes: jsonBytes)
+                    encodedRecordCount += 1
+                }
             } else {
                 jsonBytes = try encoder.encode(record)
                 updatedCache[record.id] = CachedEncodedMetadataEntry(record: record, jsonBytes: jsonBytes)
@@ -1041,38 +1050,90 @@ package extension AgentSessionDataService {
             entryPayloads.append(jsonBytes)
             entriesTotalBytes += jsonBytes.count
         }
+        if matchedExistingCount < cachedEntries.count {
+            let activeIDs = Set(snapshot.entries.map(\.id))
+            updatedCache = updatedCache.filter { activeIDs.contains($0.key) }
+        }
 
+        let schemaPrefix = "{\"schemaVersion\":".utf8
+        let schemaVersionBytes = Array(String(snapshot.schemaVersion).utf8)
+        let generatedAtPrefix = ",\"generatedAt\":".utf8
         let generatedAtBytes = try encoder.encode(snapshot.generatedAt)
+        let lastReconciledAtPrefix = ",\"lastReconciledAt\":".utf8
         let lastReconciledAtBytes = try snapshot.lastReconciledAt.map { try encoder.encode($0) }
+        let entriesPrefix = ",\"entries\":[".utf8
+        let quarantinedPrefix = "],\"quarantinedFiles\":".utf8
         let quarantinedBytes = try encoder.encode(snapshot.quarantinedFiles)
 
-        let estimatedSize = 128
+        let exactSize = schemaPrefix.count
+            + schemaVersionBytes.count
+            + generatedAtPrefix.count
             + generatedAtBytes.count
-            + (lastReconciledAtBytes?.count ?? 0)
-            + quarantinedBytes.count
+            + (lastReconciledAtBytes.map { lastReconciledAtPrefix.count + $0.count } ?? 0)
+            + entriesPrefix.count
             + entriesTotalBytes
             + max(0, entryPayloads.count - 1)
+            + quarantinedPrefix.count
+            + quarantinedBytes.count
+            + 1
 
-        var data = Data()
-        data.reserveCapacity(estimatedSize)
-        data.append(contentsOf: "{\"schemaVersion\":".utf8)
-        data.append(contentsOf: String(snapshot.schemaVersion).utf8)
-        data.append(contentsOf: ",\"generatedAt\":".utf8)
-        data.append(generatedAtBytes)
-        if let lastReconciledAtBytes {
-            data.append(contentsOf: ",\"lastReconciledAt\":".utf8)
-            data.append(lastReconciledAtBytes)
-        }
-        data.append(contentsOf: ",\"entries\":[".utf8)
-        for index in entryPayloads.indices {
-            if index > 0 {
-                data.append(UInt8(ascii: ","))
+        var data = Data(count: exactSize)
+        data.withUnsafeMutableBytes { rawBuffer in
+            guard let destination = rawBuffer.baseAddress else { return }
+            var offset = 0
+
+            @inline(__always)
+            func writeUTF8(_ utf8: String.UTF8View) {
+                for byte in utf8 {
+                    destination.storeBytes(of: byte, toByteOffset: offset, as: UInt8.self)
+                    offset += 1
+                }
             }
-            data.append(entryPayloads[index])
+
+            @inline(__always)
+            func writeBytes(_ bytes: [UInt8]) {
+                guard !bytes.isEmpty else { return }
+                bytes.withUnsafeBytes { source in
+                    if let sourceBase = source.baseAddress {
+                        memcpy(destination.advanced(by: offset), sourceBase, bytes.count)
+                    }
+                }
+                offset += bytes.count
+            }
+
+            @inline(__always)
+            func writeData(_ chunk: Data) {
+                guard !chunk.isEmpty else { return }
+                chunk.withUnsafeBytes { source in
+                    if let sourceBase = source.baseAddress {
+                        memcpy(destination.advanced(by: offset), sourceBase, chunk.count)
+                    }
+                }
+                offset += chunk.count
+            }
+
+            writeUTF8(schemaPrefix)
+            writeBytes(schemaVersionBytes)
+            writeUTF8(generatedAtPrefix)
+            writeData(generatedAtBytes)
+            if let lastReconciledAtBytes {
+                writeUTF8(lastReconciledAtPrefix)
+                writeData(lastReconciledAtBytes)
+            }
+            writeUTF8(entriesPrefix)
+            for index in entryPayloads.indices {
+                if index > 0 {
+                    destination.storeBytes(of: UInt8(ascii: ","), toByteOffset: offset, as: UInt8.self)
+                    offset += 1
+                }
+                writeData(entryPayloads[index])
+            }
+            writeUTF8(quarantinedPrefix)
+            writeData(quarantinedBytes)
+            destination.storeBytes(of: UInt8(ascii: "}"), toByteOffset: offset, as: UInt8.self)
+            offset += 1
+            precondition(offset == exactSize)
         }
-        data.append(contentsOf: "],\"quarantinedFiles\":".utf8)
-        data.append(quarantinedBytes)
-        data.append(UInt8(ascii: "}"))
 
         return IncrementalEncodedMetadataIndex(
             data: data,
