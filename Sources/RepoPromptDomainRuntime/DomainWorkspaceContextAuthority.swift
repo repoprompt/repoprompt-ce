@@ -564,6 +564,7 @@ actor DomainWorkspaceContextAuthority {
     /// never persist ephemeral/test workspaces. A later command invalidates the overlay.
     private var readRegistrations: [UUID: DomainWorkspaceSnapshot] = [:]
     private var unavailableWorkspaces: [UUID: DomainPersistenceBootstrap.UnavailableWorkspace] = [:]
+    private var unchangedReloadStamps: [UUID: DomainWorkspaceReloadStamp] = [:]
     private var deletedWorkspaceIDs: Set<UUID> = []
     private var globalOperations = BoundedDomainOperationIndex(capacity: maximumGlobalOperations)
     private var health: DomainAuthorityHealth = .writable
@@ -774,6 +775,7 @@ actor DomainWorkspaceContextAuthority {
 
     @discardableResult
     private func removeCanonicalRecord(_ id: UUID) -> WorkspaceRecord? {
+        unchangedReloadStamps.removeValue(forKey: id)
         invalidateCanonicalPublication(for: id)
         executionFences.removeValue(forKey: id)?.values.forEach { $0.invalidate() }
         guard let previous = records.removeValue(forKey: id) else { return nil }
@@ -1223,6 +1225,7 @@ actor DomainWorkspaceContextAuthority {
         updateWorkspaceLocationIndex(previous: current, next: replacement)
         if current?.document != replacement.document { invalidateCanonicalPublication(for: workspaceID) }
         revokeChangedExecutionFences(previous: current, next: replacement)
+        unchangedReloadStamps.removeValue(forKey: workspaceID)
         records[workspaceID] = replacement
     }
 
@@ -1883,6 +1886,24 @@ actor DomainWorkspaceContextAuthority {
         )
     }
 
+    /// Apply a recovery read only after the caller revalidates the actor state
+    /// it observed before suspending. A nil stamp clears any stale proof.
+    private func recoveredWorkspace(
+        _ result: DomainWorkspaceReloadResult,
+        for id: UUID
+    ) -> DomainPersistenceBootstrap.Workspace? {
+        switch result {
+        case .unchanged:
+            return nil
+        case let .unavailable(stamp):
+            unchangedReloadStamps[id] = stamp
+        case let .loaded(workspace, stamp):
+            if workspace.health.acceptsMutations { return workspace }
+            unchangedReloadStamps[id] = stamp
+        }
+        return nil
+    }
+
     func reloadExternalChanges() async -> DomainExternalReloadActivity {
         await bootstrap()
         guard !Task.isCancelled else { return .recoveryPending }
@@ -1947,6 +1968,7 @@ actor DomainWorkspaceContextAuthority {
             }
             for unavailable in durableCatalog.unavailableWorkspaces {
                 guard records[unavailable.workspaceID] == nil else { continue }
+                unchangedReloadStamps.removeValue(forKey: unavailable.workspaceID)
                 unavailableWorkspaces[unavailable.workspaceID] = unavailable
                 recoveryPending = true
             }
@@ -1987,13 +2009,14 @@ actor DomainWorkspaceContextAuthority {
             $0.uuidString < $1.uuidString
         }) {
             guard let unavailable = unavailableWorkspaces[workspaceID] else { continue }
-            let recovered = await persistence.reloadWorkspace(
+            let reloadResult = await persistence.reloadWorkspaceIfChanged(
                 workspaceID: workspaceID,
-                fileURL: unavailable.fileURL
+                fileURL: unavailable.fileURL,
+                unchangedStamp: unchangedReloadStamps[workspaceID]
             )
-            guard unavailableWorkspaces[workspaceID]?.fileMetadata == unavailable.fileMetadata,
-                  let recovered,
-                  recovered.health.acceptsMutations
+            guard !Task.isCancelled else { return .recoveryPending }
+            guard unavailableWorkspaces[workspaceID] == unavailable, records[workspaceID] == nil,
+                  let recovered = recoveredWorkspace(reloadResult, for: workspaceID)
             else {
                 recoveryPending = true
                 continue
@@ -2020,12 +2043,18 @@ actor DomainWorkspaceContextAuthority {
                 // sidecar state is repaired. Saved-file-scoped ("external_*") degradation is
                 // recovered by the metadata probe below instead, so a journal-backed reload
                 // cannot flip health back to writable while the saved document is still bad.
-                let recovered = await persistence.reloadWorkspace(
+                let reloadResult = await persistence.reloadWorkspaceIfChanged(
                     workspaceID: workspaceID,
-                    fileURL: current.document.fileURL
+                    fileURL: current.document.fileURL,
+                    unchangedStamp: unchangedReloadStamps[workspaceID]
                 )
-                guard records[workspaceID]?.revisions == current.revisions else { continue }
-                if let recovered, recovered.health.acceptsMutations {
+                guard !Task.isCancelled else { return .recoveryPending }
+                guard let live = records[workspaceID],
+                      live.executionRevision == current.executionRevision,
+                      live.revisions == current.revisions, live.health == current.health,
+                      live.document.fileURL == current.document.fileURL
+                else { continue }
+                if let recovered = recoveredWorkspace(reloadResult, for: workspaceID) {
                     current = makeRecord(from: recovered)
                     installRecordPreservingDiagnostics(current)
                     readRegistrations.removeValue(forKey: workspaceID)

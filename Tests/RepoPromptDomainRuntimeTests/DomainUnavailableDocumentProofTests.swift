@@ -450,6 +450,105 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
             XCTAssertFalse(result, raw)
         }
     }
+
+    func testReloadDoesNotCacheTransientJournalReadFailure() async throws {
+        try XCTSkipIf(geteuid() == 0, "Root can read mode 000 files")
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let document = try await fixture.seedDocument()
+        let journal = fixture.journal(document)
+        let persistence = fixture.persistence()
+        XCTAssertEqual(chmod(journal.path, 0), 0)
+        defer { _ = chmod(journal.path, 0o600) }
+
+        let unreadable = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: document.workspaceID, fileURL: document.fileURL, unchangedStamp: nil
+        )
+        guard case let .loaded(degraded, stamp) = unreadable else {
+            return XCTFail("The valid saved document should allow degraded reads")
+        }
+        XCTAssertEqual(degraded.health, .degradedReadOnly(reason: "working_journal_decode_failed"))
+        XCTAssertNil(stamp, "An I/O error is not evidence that decoding the same bytes will fail")
+
+        XCTAssertEqual(chmod(journal.path, 0o600), 0)
+        let recovered = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: document.workspaceID, fileURL: document.fileURL, unchangedStamp: stamp
+        )
+        XCTAssertEqual(recovered.workspace?.health, .writable)
+        XCTAssertEqual(recovered.workspace?.document.contentDigest, document.contentDigest)
+    }
+
+    func testReloadSkipsStableCorruptJournalAndDetectsJournalOnlyRepair() async throws {
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let document = try await fixture.seedDocument()
+        let journal = fixture.journal(document)
+        let original = try Data(contentsOf: journal)
+        let persistence = fixture.persistence()
+        try Data("bad journal".utf8).write(to: journal)
+
+        let broken = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: document.workspaceID, fileURL: document.fileURL, unchangedStamp: nil
+        )
+        guard case let .loaded(degraded, stamp?) = broken else {
+            return XCTFail("A malformed journal should allow a stable read-only result")
+        }
+        XCTAssertEqual(degraded.health, .degradedReadOnly(reason: "working_journal_decode_failed"))
+        let unchanged = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: document.workspaceID, fileURL: document.fileURL, unchangedStamp: stamp
+        )
+        guard case .unchanged = unchanged else { return XCTFail("Repeated a deterministic decode failure") }
+
+        try original.write(to: journal, options: .atomic)
+        let repaired = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: document.workspaceID, fileURL: document.fileURL, unchangedStamp: stamp
+        )
+        XCTAssertEqual(repaired.workspace?.health, .writable)
+        XCTAssertEqual(repaired.workspace?.document.contentDigest, document.contentDigest)
+    }
+
+    func testReloadWorkspaceIfChangedSkipsRedecodeWhenUnchangedAndRecoversOnFileRepair() async throws {
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let missing = try await fixture.seedMissing()
+        let persistence = fixture.persistence()
+
+        let first = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: missing.workspaceID,
+            fileURL: missing.fileURL,
+            unchangedStamp: nil
+        )
+        guard case let .unavailable(stamp?) = first else {
+            return XCTFail("Expected unavailable workspace with reload stamp, got \(first)")
+        }
+
+        // Repeating the poll with unchanged files on disk must short-circuit before decoding the journal.
+        let repeatPoll = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: missing.workspaceID,
+            fileURL: missing.fileURL,
+            unchangedStamp: stamp
+        )
+        guard case .unchanged = repeatPoll else {
+            return XCTFail("Expected .unchanged when workspace/journal/revision metadata did not change")
+        }
+
+        // Restoring the missing workspace document invalidates the stamp and recovers immediately.
+        try FileManager.default.createDirectory(
+            at: missing.fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try missing.documentBytes.write(to: missing.fileURL)
+        let recovered = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: missing.workspaceID,
+            fileURL: missing.fileURL,
+            unchangedStamp: stamp
+        )
+        guard case let .loaded(workspace, _) = recovered else {
+            return XCTFail("Expected restored workspace to reload after file repair, got \(recovered)")
+        }
+        XCTAssertTrue(workspace.health.acceptsMutations)
+        XCTAssertEqual(workspace.document.workspaceID, missing.workspaceID)
+    }
 }
 
 private struct ProofFixture {
@@ -521,10 +620,15 @@ private struct ProofFixture {
         )
     }
 
-    func seedMissing() async throws -> DomainWorkspaceDocument {
+    func seedDocument() async throws -> DomainWorkspaceDocument {
         let document = try document()
         let created = await store().execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(document)))
         XCTAssertEqual(created.disposition, .applied)
+        return document
+    }
+
+    func seedMissing() async throws -> DomainWorkspaceDocument {
+        let document = try await seedDocument()
         try FileManager.default.removeItem(at: document.fileURL.deletingLastPathComponent())
         return document
     }

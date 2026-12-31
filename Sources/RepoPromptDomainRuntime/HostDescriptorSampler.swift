@@ -8,6 +8,7 @@ final class HostDescriptorSampler: @unchecked Sendable {
     static let shared = HostDescriptorSampler()
     private let lock = NSLock()
     private var previousCount: Int?
+    private var buffer: [proc_fdinfo] = []
     private static let maximumCount = 65536
 
     func sample(query: Query = { buffer, size in
@@ -20,8 +21,12 @@ final class HostDescriptorSampler: @unchecked Sendable {
             // An extra entry distinguishes a complete, unchanged count from truncation.
             var count = min(Self.maximumCount, Int(estimateBytes) / stride + 1)
             while true {
-                var buffer = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
-                let bytes = buffer.withUnsafeMutableBytes { query($0.baseAddress, Int32($0.count)) }
+                if buffer.count < count {
+                    buffer.append(contentsOf: repeatElement(proc_fdinfo(), count: count - buffer.count))
+                }
+                let bytes = buffer.withUnsafeMutableBytes { raw in
+                    query(raw.baseAddress, Int32(count * stride))
+                }
                 guard bytes > 0, Int(bytes) % stride == 0 else { return previousCount }
                 if Int(bytes) < count * stride {
                     previousCount = Int(bytes) / stride
