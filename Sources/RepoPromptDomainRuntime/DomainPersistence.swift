@@ -155,20 +155,43 @@ struct DomainFileMetadata: Codable, Equatable, Sendable {
     )
 }
 
-struct DomainWorkspaceReloadStamp: Equatable, Sendable {
+struct DomainWorkspaceReloadStamp: Equatable {
+    /// An I/O error is not proof of absence. Include ctime so a repair that
+    /// preserves size and mtime (or only changes permissions) still invalidates.
+    fileprivate struct File: Equatable {
+        let metadata: DomainFileMetadata
+        let changeNanoseconds: Int64
+
+        init?(at url: URL) {
+            var info = Darwin.stat()
+            guard stat(url.path, &info) == 0 else {
+                guard errno == ENOENT else { return nil }
+                metadata = .missing
+                changeNanoseconds = 0
+                return
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else { return nil }
+            metadata = DomainFileMetadata(observing: info)
+            changeNanoseconds = Int64(info.st_ctimespec.tv_sec) &* 1_000_000_000 &+ Int64(info.st_ctimespec.tv_nsec)
+        }
+    }
+
+    let workspaceID: UUID
     let fileURL: URL
-    let fileMetadata: DomainFileMetadata
-    let journalMetadata: DomainFileMetadata
-    let revisionMetadata: DomainFileMetadata
+    fileprivate let document: File
+    fileprivate let journal: File
+    fileprivate let revision: File
 }
 
 enum DomainWorkspaceReloadResult {
     case unchanged
-    case loaded(
-        workspace: DomainPersistenceBootstrap.Workspace,
-        unchangedStamp: DomainWorkspaceReloadStamp?
-    )
+    case loaded(workspace: DomainPersistenceBootstrap.Workspace, unchangedStamp: DomainWorkspaceReloadStamp?)
     case unavailable(unchangedStamp: DomainWorkspaceReloadStamp?)
+
+    var workspace: DomainPersistenceBootstrap.Workspace? {
+        if case let .loaded(workspace, _) = self { return workspace }
+        return nil
+    }
 }
 
 enum DomainExternalDocumentProbe {
@@ -1170,22 +1193,6 @@ package struct DomainPersistenceCoordinator {
         }
     }
 
-    func reloadWorkspace(
-        workspaceID: UUID,
-        fileURL: URL
-    ) async -> DomainPersistenceBootstrap.Workspace? {
-        switch await reloadWorkspaceIfChanged(
-            workspaceID: workspaceID,
-            fileURL: fileURL,
-            unchangedStamp: nil
-        ) {
-        case let .loaded(workspace, _):
-            workspace
-        case .unchanged, .unavailable:
-            nil
-        }
-    }
-
     func reloadWorkspaceIfChanged(
         workspaceID: UUID,
         fileURL: URL,
@@ -1195,16 +1202,9 @@ package struct DomainPersistenceCoordinator {
             return try await DomainBlockingIO.run { cancellation in
                 try cancellation.check()
                 let worker = blockingWorker(cancellation)
-                let stamp = worker.workspaceReloadStamp(workspaceID: workspaceID, fileURL: fileURL)
-                if let unchangedStamp, unchangedStamp == stamp {
-                    return .unchanged
-                }
-                guard let loaded = worker.loadWorkspace(workspaceID: workspaceID, fileURL: fileURL) else {
-                    return .unavailable(unchangedStamp: stamp)
-                }
-                let cacheableStamp: DomainWorkspaceReloadStamp? =
-                    loaded.degradedReason == "working_document_decode_failed" ? nil : stamp
-                return .loaded(workspace: loaded.workspace, unchangedStamp: cacheableStamp)
+                return worker.loadWorkspace(
+                    workspaceID: workspaceID, fileURL: fileURL, mode: .recovery(unchangedStamp)
+                )
             }
         } catch {
             return .unavailable(unchangedStamp: nil)
@@ -1405,7 +1405,7 @@ package struct DomainPersistenceCoordinator {
         }
         guard let catalogData = try? Data(contentsOf: catalogURL) else {
             return DomainPersistenceWorkspaceRefresh(
-                workspace: loadWorkspace(workspaceID: workspaceID, fileURL: fallbackFileURL)?.workspace,
+                workspace: loadWorkspace(workspaceID: workspaceID, fileURL: fallbackFileURL).workspace,
                 workspaceIsDeleted: false,
                 health: .writable,
                 catalogRevision: 0
@@ -1442,7 +1442,7 @@ package struct DomainPersistenceCoordinator {
         }
         let fileURL = matchingEntries.first?.fileURL ?? fallbackFileURL
         return DomainPersistenceWorkspaceRefresh(
-            workspace: isDeleted ? nil : loadWorkspace(workspaceID: workspaceID, fileURL: fileURL)?.workspace,
+            workspace: isDeleted ? nil : loadWorkspace(workspaceID: workspaceID, fileURL: fileURL).workspace,
             workspaceIsDeleted: isDeleted,
             health: .writable,
             catalogRevision: catalog.revision
@@ -1528,22 +1528,21 @@ package struct DomainPersistenceCoordinator {
         )
         let loadEntry: @Sendable (Int) -> Void = { index in
             let entry = uniqueEntries[index]
-            let outcome: BootstrapEntryOutcome
-            if duplicateWorkspaceIDs.contains(entry.workspaceID) {
-                outcome = .unavailable(.init(
+            let outcome: BootstrapEntryOutcome = if duplicateWorkspaceIDs.contains(entry.workspaceID) {
+                .unavailable(.init(
                     workspaceID: entry.workspaceID,
                     fileURL: entry.fileURL,
                     reason: "duplicate_workspace_catalog_id",
-                    fileMetadata: self.fileMetadata(at: entry.fileURL)
+                    fileMetadata: fileMetadata(at: entry.fileURL)
                 ))
-            } else if let result = self.loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL) {
-                outcome = .loaded(result.workspace)
+            } else if let result = loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL).workspace {
+                .loaded(result)
             } else {
-                outcome = .unavailable(.init(
+                .unavailable(.init(
                     workspaceID: entry.workspaceID,
                     fileURL: entry.fileURL,
                     reason: "workspace_document_unavailable",
-                    fileMetadata: self.fileMetadata(at: entry.fileURL)
+                    fileMetadata: fileMetadata(at: entry.fileURL)
                 ))
             }
             outcomes.withLock { $0[index] = outcome }
@@ -1591,9 +1590,9 @@ package struct DomainPersistenceCoordinator {
                   !deletedIDs.contains(workspaceID),
                   case let .success(journal?) = loadJournal(workspaceID: workspaceID),
                   journal.version <= DomainWorkingJournal.schemaVersion,
-                  let result = loadWorkspace(workspaceID: workspaceID, fileURL: journal.fileURL)
+                  let result = loadWorkspace(workspaceID: workspaceID, fileURL: journal.fileURL).workspace
             else { continue }
-            loaded.append(result.workspace)
+            loaded.append(result)
             loadedIDs.insert(workspaceID)
         }
 
@@ -1704,9 +1703,9 @@ package struct DomainPersistenceCoordinator {
                 nextCacheEntries.append(cached)
             } else {
                 cacheNeedsRewrite = true
-                if let loaded = loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL) {
-                    summaryEntries.append(makeCatalogEntry(from: loaded.workspace))
-                    if let refreshedCacheEntry = makeCatalogCacheEntry(from: loaded.workspace) {
+                if let loaded = loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL).workspace {
+                    summaryEntries.append(makeCatalogEntry(from: loaded))
+                    if let refreshedCacheEntry = makeCatalogCacheEntry(from: loaded) {
                         nextCacheEntries.append(refreshedCacheEntry)
                     }
                 } else {
@@ -1725,11 +1724,11 @@ package struct DomainPersistenceCoordinator {
                   !deletedIDs.contains(workspaceID),
                   case let .success(journal?) = loadJournal(workspaceID: workspaceID),
                   journal.version <= DomainWorkingJournal.schemaVersion,
-                  let loaded = loadWorkspace(workspaceID: workspaceID, fileURL: journal.fileURL)
+                  let loaded = loadWorkspace(workspaceID: workspaceID, fileURL: journal.fileURL).workspace
             else { continue }
             seenIDs.insert(workspaceID)
-            summaryEntries.append(makeCatalogEntry(from: loaded.workspace))
-            if let refreshedCacheEntry = makeCatalogCacheEntry(from: loaded.workspace) {
+            summaryEntries.append(makeCatalogEntry(from: loaded))
+            if let refreshedCacheEntry = makeCatalogCacheEntry(from: loaded) {
                 nextCacheEntries.append(refreshedCacheEntry)
             }
             cacheNeedsRewrite = true
@@ -1917,29 +1916,42 @@ package struct DomainPersistenceCoordinator {
         }
     }
 
-    func workspaceReloadStamp(
-        workspaceID: UUID,
-        fileURL: URL
-    ) -> DomainWorkspaceReloadStamp {
-        DomainWorkspaceReloadStamp(
-            fileURL: fileURL,
-            fileMetadata: fileMetadata(at: fileURL),
-            journalMetadata: fileMetadata(at: journalURL(workspaceID)),
-            revisionMetadata: fileMetadata(at: revisionURL(workspaceID))
+    private enum WorkspaceLoadMode: Equatable {
+        case full
+        case recovery(DomainWorkspaceReloadStamp?)
+        case underLock
+    }
+
+    private func workspaceReloadStamp(workspaceID: UUID, fileURL: URL) -> DomainWorkspaceReloadStamp? {
+        guard let document = DomainWorkspaceReloadStamp.File(at: fileURL),
+              let journal = DomainWorkspaceReloadStamp.File(at: journalURL(workspaceID)),
+              let revision = DomainWorkspaceReloadStamp.File(at: revisionURL(workspaceID))
+        else { return nil }
+        return DomainWorkspaceReloadStamp(
+            workspaceID: workspaceID, fileURL: fileURL, document: document, journal: journal, revision: revision
         )
     }
 
     private func loadWorkspace(
         workspaceID: UUID,
         fileURL: URL,
-        readingUnderLock: Bool = false
-    ) -> (workspace: DomainPersistenceBootstrap.Workspace, degradedReason: String?)? {
-        do { try validateMetadata(fileURL) } catch { return nil }
-        // Associate a read with the files it observed, never with replacements written
-        // between this read and a later catalog cache rebuild.
-        let observedMetadata = fileMetadata(at: fileURL)
-        let observedJournalMetadata = fileMetadata(at: journalURL(workspaceID))
+        mode: WorkspaceLoadMode = .full
+    ) -> DomainWorkspaceReloadResult {
+        do { try validateMetadata(fileURL) } catch { return .unavailable(unchangedStamp: nil) }
+        let stamp: DomainWorkspaceReloadStamp?
+        if case let .recovery(previous) = mode {
+            stamp = workspaceReloadStamp(workspaceID: workspaceID, fileURL: fileURL)
+            if let previous, stamp == previous { return .unchanged }
+        } else {
+            stamp = nil
+        }
+        // Associate reads with their original files, never with later replacements.
+        let observedMetadata = stamp?.document.metadata ?? fileMetadata(at: fileURL)
+        let observedJournalMetadata = stamp?.journal.metadata ?? fileMetadata(at: journalURL(workspaceID))
         let savedBytes = try? Data(contentsOf: fileURL)
+        // Only deterministic failures may skip a future read. An existing file
+        // that failed to open can become readable again without a write.
+        let stableInput = savedBytes != nil || !observedMetadata.exists ? stamp : nil
         let savedBytesDigest = savedBytes.map(DomainContentDigest.sha256)
         let savedDocument = savedBytes.flatMap {
             decodeWorkspaceDocument(
@@ -1958,16 +1970,17 @@ package struct DomainPersistenceCoordinator {
         }
         func degradedSavedWorkspace(
             reason: String,
-            journal: DomainWorkingJournal? = nil
-        ) -> (workspace: DomainPersistenceBootstrap.Workspace, degradedReason: String?)? {
-            guard let savedDocument else { return nil }
+            journal: DomainWorkingJournal? = nil,
+            unchangedStamp: DomainWorkspaceReloadStamp? = nil
+        ) -> DomainWorkspaceReloadResult {
+            guard let savedDocument else { return .unavailable(unchangedStamp: unchangedStamp) }
             let savedRevision = journal?.revisions.savedRevision ?? 0
             let revisions = DomainRevisionState(
                 workingRevision: savedRevision,
                 savedRevision: savedRevision,
                 dirtyRevision: nil
             )
-            return (.init(
+            return .loaded(workspace: .init(
                 document: savedDocument,
                 savedDigest: savedDocument.contentDigest,
                 revisions: revisions,
@@ -1979,7 +1992,7 @@ package struct DomainPersistenceCoordinator {
                 health: .degradedReadOnly(reason: reason),
                 fileMetadata: observedMetadata,
                 journalMetadata: observedJournalMetadata
-            ), reason)
+            ), unchangedStamp: unchangedStamp)
         }
 
         switch loadJournal(workspaceID: workspaceID) {
@@ -1987,13 +2000,13 @@ package struct DomainPersistenceCoordinator {
             guard journal.workspaceID == workspaceID,
                   journal.fileURL.standardizedFileURL == fileURL.standardizedFileURL
             else {
-                return degradedSavedWorkspace(reason: "working_journal_identity_mismatch")
+                return degradedSavedWorkspace(reason: "working_journal_identity_mismatch", unchangedStamp: stableInput)
             }
             guard journal.version <= DomainWorkingJournal.schemaVersion else {
-                return degradedSavedWorkspace(reason: "future_working_journal")
+                return degradedSavedWorkspace(reason: "future_working_journal", unchangedStamp: stableInput)
             }
             if let recovered = resolvedPendingSave(journal, expectedWorkspaceID: workspaceID) {
-                return (.init(
+                return .loaded(workspace: .init(
                     document: recovered.document,
                     savedDigest: recovered.journal.savedDigest,
                     revisions: recovered.journal.revisions,
@@ -2003,7 +2016,7 @@ package struct DomainPersistenceCoordinator {
                     health: .writable,
                     fileMetadata: trustedMetadata(matching: recovered.journal.savedDigest),
                     journalMetadata: observedJournalMetadata
-                ), nil)
+                ), unchangedStamp: nil)
             }
             if journal.hasWorkingDocument {
                 guard let working = try? workingDocuments.read(journal),
@@ -2017,23 +2030,25 @@ package struct DomainPersistenceCoordinator {
                     // A writer can replace the journal and unlink its previous
                     // payload between these reads. Reopen the pair under the
                     // workspace lock only when the journal actually changed.
-                    if !readingUnderLock, journal.workingDocumentDigest != nil,
+                    if mode != .underLock, journal.workingDocumentDigest != nil,
                        observedJournalMetadata != fileMetadata(at: journalURL(workspaceID))
                     {
                         do {
                             return try withLock(at: lockURL(workspaceID), shared: true) {
-                                loadWorkspace(workspaceID: workspaceID, fileURL: fileURL, readingUnderLock: true)
+                                loadWorkspace(workspaceID: workspaceID, fileURL: fileURL, mode: .underLock)
                             }
                         } catch {
                             return degradedSavedWorkspace(reason: "working_journal_refresh_failed", journal: journal)
                         }
                     }
+                    // The external working payload can be repaired independently
+                    // of all three files, including when the saved document is absent.
                     return degradedSavedWorkspace(
                         reason: "working_document_decode_failed",
                         journal: journal
                     )
                 }
-                return (.init(
+                return .loaded(workspace: .init(
                     document: document,
                     savedDigest: journal.savedDigest,
                     revisions: journal.revisions,
@@ -2044,10 +2059,10 @@ package struct DomainPersistenceCoordinator {
                     fileMetadata: trustedMetadata(matching: journal.savedDigest),
                     journalMetadata: observedJournalMetadata,
                     workingDocumentStamp: working.stamp
-                ), nil)
+                ), unchangedStamp: nil)
             }
-            guard let savedDocument else { return nil }
-            return (.init(
+            guard let savedDocument else { return .unavailable(unchangedStamp: stableInput) }
+            return .loaded(workspace: .init(
                 document: savedDocument,
                 savedDigest: journal.savedDigest,
                 revisions: journal.revisions,
@@ -2057,11 +2072,13 @@ package struct DomainPersistenceCoordinator {
                 health: .writable,
                 fileMetadata: trustedMetadata(matching: journal.savedDigest),
                 journalMetadata: observedJournalMetadata
-            ), nil)
+            ), unchangedStamp: nil)
         case .success(nil):
-            guard let savedDocument else { return nil }
+            guard let savedDocument else {
+                return .unavailable(unchangedStamp: observedJournalMetadata.exists ? nil : stableInput)
+            }
             let revisions = loadSavedRevision(workspaceID: workspaceID, digest: savedDocument.contentDigest)
-            return (.init(
+            return .loaded(workspace: .init(
                 document: savedDocument,
                 savedDigest: savedDocument.contentDigest,
                 revisions: revisions,
@@ -2073,9 +2090,17 @@ package struct DomainPersistenceCoordinator {
                 health: .writable,
                 fileMetadata: observedMetadata,
                 journalMetadata: observedJournalMetadata
-            ), nil)
-        case .failure:
-            return degradedSavedWorkspace(reason: "working_journal_decode_failed")
+            ), unchangedStamp: nil)
+        case let .failure(error):
+            // Decode errors describe the bytes. Read failures can clear without
+            // any metadata change and must always be retried.
+            let reusable = switch error {
+            case is DecodingError, DomainPersistenceError.corruptJournal: true
+            default: false
+            }
+            return degradedSavedWorkspace(
+                reason: "working_journal_decode_failed", unchangedStamp: reusable ? stableInput : nil
+            )
         }
     }
 

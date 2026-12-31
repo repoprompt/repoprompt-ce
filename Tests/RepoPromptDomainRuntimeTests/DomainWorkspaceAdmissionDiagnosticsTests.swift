@@ -1017,6 +1017,14 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
     }
 
     func testRestoringOnlyTheMissingWorkingPayloadHealsADegradedWorkspace() async throws {
+        try await verifyWorkingPayloadRecovery(removeSavedDocument: false)
+    }
+
+    func testRestoringOnlyTheWorkingPayloadRecoversAnUnavailableWorkspace() async throws {
+        try await verifyWorkingPayloadRecovery(removeSavedDocument: true)
+    }
+
+    private func verifyWorkingPayloadRecovery(removeSavedDocument: Bool) async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let writer = fixture.authority()
@@ -1028,9 +1036,16 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         let held = fixture.root.appendingPathComponent("held-payload")
         try FileManager.default.moveItem(at: payload, to: held)
 
+        let savedURL = try XCTUnwrap(before?.document.fileURL)
+        if removeSavedDocument { try FileManager.default.removeItem(at: savedURL) }
         let restarted = fixture.authority()
         let degraded = await restarted.readySnapshot()
-        XCTAssertEqual(degraded.workspaces.first?.health, .degradedReadOnly(reason: "working_document_decode_failed"))
+        if removeSavedDocument {
+            XCTAssertTrue(degraded.workspaces.isEmpty)
+            XCTAssertEqual(degraded.unavailableWorkspaceIDs, [fixture.workspaceID])
+        } else {
+            XCTAssertEqual(degraded.workspaces.first?.health, .degradedReadOnly(reason: "working_document_decode_failed"))
+        }
         _ = await restarted.reloadExternalChanges()
 
         // Neither the saved workspace nor its journal changes when the missing bytes return.
@@ -1041,6 +1056,7 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(recovered.health, .writable)
         XCTAssertEqual(recovered.document.contentDigest, digest)
         XCTAssertEqual(recovered.revisions, revisions)
+        XCTAssertEqual(FileManager.default.fileExists(atPath: savedURL.path), !removeSavedDocument)
     }
 
     func testLaggedJournalWithNewerSchemaStaysReadOnly() async throws {

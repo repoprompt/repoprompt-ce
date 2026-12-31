@@ -240,12 +240,10 @@ final class HostResourceMonitor: @unchecked Sendable {
         )
     }
 
-    private static let cachedPerformanceCores: Int = {
+    private static let cachedPerformanceCores: Int? = {
         var performanceCores: Int32 = 0
         var size = MemoryLayout<Int32>.size
-        if sysctlbyname("hw.perflevel0.logicalcpu", &performanceCores, &size, nil, 0) != 0 {
-            performanceCores = Int32(clamping: ProcessInfo.processInfo.activeProcessorCount)
-        }
+        guard sysctlbyname("hw.perflevel0.logicalcpu", &performanceCores, &size, nil, 0) == 0 else { return nil }
         return max(1, Int(performanceCores))
     }()
 
@@ -258,6 +256,7 @@ final class HostResourceMonitor: @unchecked Sendable {
         growth: UInt64 = 0
     ) -> HostResourceSample {
         let info = ProcessInfo.processInfo
+        let logicalCores = info.activeProcessorCount
         var descriptors = rlimit()
         let limit = getrlimit(RLIMIT_NOFILE, &descriptors) == 0 ? Int(clamping: descriptors.rlim_cur) : 256
         let thermal: HostResourceSample.Pressure = switch info.thermalState {
@@ -267,7 +266,7 @@ final class HostResourceMonitor: @unchecked Sendable {
         @unknown default: .warning
         }
         return HostResourceSample(
-            logicalCores: info.activeProcessorCount, performanceCores: cachedPerformanceCores,
+            logicalCores: logicalCores, performanceCores: cachedPerformanceCores ?? max(1, logicalCores),
             memoryBytes: cachedPhysicalMemory, memoryPressure: memoryPressure,
             thermalPressure: unpressured ? .normal : thermal, descriptorLimit: limit,
             openDescriptors: unpressured ? 0 : HostDescriptorSampler.shared.sample(),

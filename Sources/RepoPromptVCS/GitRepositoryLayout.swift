@@ -307,51 +307,28 @@ public enum GitRepositoryLayoutResolver {
     ) -> GitRepositoryLayout? {
         guard isMetadataFileWithinCanonicalRoots(root, canonicalRoots: canonicalRoots) else { return nil }
         let dotGit = root.appendingPathComponent(".git")
-        guard let isDirectory = Self.statEntryIsDirectory(atPath: dotGit.path) else { return nil }
-        if isDirectory {
-            guard isMetadataFileWithinCanonicalRoots(dotGit, canonicalRoots: canonicalRoots) else { return nil }
-            let commonFile = dotGit.appendingPathComponent("commondir")
-            let commonDir: URL
-            if Self.statEntryExists(atPath: commonFile.path) {
-                guard isMetadataFileWithinCanonicalRoots(commonFile, canonicalRoots: canonicalRoots),
-                      let parsedCommonDir = readMetadataPath(at: commonFile, relativeTo: dotGit),
-                      isMetadataFileWithinCanonicalRoots(parsedCommonDir, canonicalRoots: canonicalRoots)
-                else { return nil }
-                commonDir = parsedCommonDir
-            } else {
-                commonDir = dotGit
-            }
-            return GitRepositoryLayout(
-                workTreeRoot: root,
-                dotGitPath: dotGit,
-                gitDir: dotGit,
-                commonDir: commonDir,
-                isWorktree: false
-            )
-        }
-        guard isMetadataFileWithinCanonicalRoots(dotGit, canonicalRoots: canonicalRoots),
-              let gitDir = parseGitFile(at: dotGit, relativeTo: root)
+        guard let isDirectory = statEntryIsDirectory(atPath: dotGit.path),
+              isMetadataFileWithinCanonicalRoots(dotGit, canonicalRoots: canonicalRoots)
         else { return nil }
-        guard Self.statEntryIsDirectory(atPath: gitDir.path) == true else { return nil }
 
-        if isMetadataFileWithinCanonicalRoots(gitDir, canonicalRoots: canonicalRoots) {
-            let commonFile = gitDir.appendingPathComponent("commondir")
-            let commonDir: URL
-            if Self.statEntryExists(atPath: commonFile.path) {
-                guard isMetadataFileWithinCanonicalRoots(commonFile, canonicalRoots: canonicalRoots),
-                      let parsedCommonDir = readMetadataPath(at: commonFile, relativeTo: gitDir),
-                      isMetadataFileWithinCanonicalRoots(parsedCommonDir, canonicalRoots: canonicalRoots)
-                else { return nil }
-                commonDir = parsedCommonDir
-            } else {
-                commonDir = gitDir
-            }
+        let gitDir: URL
+        if isDirectory {
+            gitDir = dotGit
+        } else {
+            guard let target = parseGitFile(at: dotGit, relativeTo: root),
+                  statEntryIsDirectory(atPath: target.path) == true
+            else { return nil }
+            gitDir = target
+        }
+
+        if isDirectory || isMetadataFileWithinCanonicalRoots(gitDir, canonicalRoots: canonicalRoots) {
+            guard let commonDir = scopedCommonDirectory(for: gitDir, canonicalRoots: canonicalRoots) else { return nil }
             return GitRepositoryLayout(
                 workTreeRoot: root,
                 dotGitPath: dotGit,
                 gitDir: gitDir,
                 commonDir: commonDir,
-                isWorktree: true
+                isWorktree: !isDirectory
             )
         }
 
@@ -390,13 +367,17 @@ public enum GitRepositoryLayoutResolver {
         return (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR)
     }
 
-    private static func statEntryExists(atPath path: String) -> Bool {
-        #if canImport(Darwin)
-            var info = Darwin.stat()
-        #else
-            var info = Glibc.stat()
-        #endif
-        return stat(path, &info) == 0
+    private static func scopedCommonDirectory(for gitDir: URL, canonicalRoots: [String]) -> URL? {
+        let file = gitDir.appendingPathComponent("commondir")
+        // Only an absent entry implies the default. A broken link or read
+        // failure must not silently select a different metadata directory.
+        var info = stat()
+        guard lstat(file.path, &info) == 0 else { return errno == ENOENT ? gitDir : nil }
+        guard isMetadataFileWithinCanonicalRoots(file, canonicalRoots: canonicalRoots),
+              let commonDir = readMetadataPath(at: file, relativeTo: gitDir),
+              isMetadataFileWithinCanonicalRoots(commonDir, canonicalRoots: canonicalRoots)
+        else { return nil }
+        return commonDir
     }
 
     private static func canonicalPath(_ url: URL) -> String {

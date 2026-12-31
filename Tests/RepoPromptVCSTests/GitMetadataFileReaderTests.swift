@@ -45,6 +45,25 @@ final class GitMetadataFileReaderTests: XCTestCase {
         XCTAssertThrowsError(try VCSMetadataFileReader.utf8Text(of: invalidUTF8))
     }
 
+    func testScopedResolverDistinguishesAnAbsentCommonDirFileFromABrokenLink() throws {
+        for usesGitFile in [false, true] {
+            let root = try fixture()
+            let dotGit = root.appendingPathComponent(".git")
+            let directory = usesGitFile ? root.appendingPathComponent("metadata") : dotGit
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if usesGitFile { try Data("gitdir: metadata\n".utf8).write(to: dotGit) }
+            let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolveForRead(atWorkTreeRoot: root, authorizedRoots: [root]))
+            XCTAssertEqual(layout.commonDir.standardizedFileURL.path, directory.standardizedFileURL.path)
+            XCTAssertEqual(layout.isWorktree, usesGitFile)
+
+            try FileManager.default.createSymbolicLink(
+                at: directory.appendingPathComponent("commondir"),
+                withDestinationURL: directory.appendingPathComponent("missing")
+            )
+            XCTAssertNil(GitRepositoryLayoutResolver.resolveForRead(atWorkTreeRoot: root, authorizedRoots: [root]))
+        }
+    }
+
     func testScopedResolverRejectsFIFOMetadataWithoutWaitingForAWriter() throws {
         for name in ["normal-commondir", "gitfile", "linked-commondir", "linked-backpointer"] {
             let base = try fixture()

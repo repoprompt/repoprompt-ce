@@ -775,6 +775,7 @@ actor DomainWorkspaceContextAuthority {
 
     @discardableResult
     private func removeCanonicalRecord(_ id: UUID) -> WorkspaceRecord? {
+        unchangedReloadStamps.removeValue(forKey: id)
         invalidateCanonicalPublication(for: id)
         executionFences.removeValue(forKey: id)?.values.forEach { $0.invalidate() }
         guard let previous = records.removeValue(forKey: id) else { return nil }
@@ -1224,6 +1225,7 @@ actor DomainWorkspaceContextAuthority {
         updateWorkspaceLocationIndex(previous: current, next: replacement)
         if current?.document != replacement.document { invalidateCanonicalPublication(for: workspaceID) }
         revokeChangedExecutionFences(previous: current, next: replacement)
+        unchangedReloadStamps.removeValue(forKey: workspaceID)
         records[workspaceID] = replacement
     }
 
@@ -1884,6 +1886,24 @@ actor DomainWorkspaceContextAuthority {
         )
     }
 
+    /// Apply a recovery read only after the caller revalidates the actor state
+    /// it observed before suspending. A nil stamp clears any stale proof.
+    private func recoveredWorkspace(
+        _ result: DomainWorkspaceReloadResult,
+        for id: UUID
+    ) -> DomainPersistenceBootstrap.Workspace? {
+        switch result {
+        case .unchanged:
+            return nil
+        case let .unavailable(stamp):
+            unchangedReloadStamps[id] = stamp
+        case let .loaded(workspace, stamp):
+            if workspace.health.acceptsMutations { return workspace }
+            unchangedReloadStamps[id] = stamp
+        }
+        return nil
+    }
+
     func reloadExternalChanges() async -> DomainExternalReloadActivity {
         await bootstrap()
         guard !Task.isCancelled else { return .recoveryPending }
@@ -1933,7 +1953,6 @@ actor DomainWorkspaceContextAuthority {
                 $0.uuidString < $1.uuidString
             }) {
                 unavailableWorkspaces.removeValue(forKey: workspaceID)
-                unchangedReloadStamps.removeValue(forKey: workspaceID)
                 if removeCanonicalRecord(workspaceID) != nil {
                     readRegistrations.removeValue(forKey: workspaceID)
                     changed = true
@@ -1949,6 +1968,7 @@ actor DomainWorkspaceContextAuthority {
             }
             for unavailable in durableCatalog.unavailableWorkspaces {
                 guard records[unavailable.workspaceID] == nil else { continue }
+                unchangedReloadStamps.removeValue(forKey: unavailable.workspaceID)
                 unavailableWorkspaces[unavailable.workspaceID] = unavailable
                 recoveryPending = true
             }
@@ -1994,38 +2014,25 @@ actor DomainWorkspaceContextAuthority {
                 fileURL: unavailable.fileURL,
                 unchangedStamp: unchangedReloadStamps[workspaceID]
             )
-            guard unavailableWorkspaces[workspaceID]?.fileMetadata == unavailable.fileMetadata else {
+            guard !Task.isCancelled else { return .recoveryPending }
+            guard unavailableWorkspaces[workspaceID] == unavailable, records[workspaceID] == nil,
+                  let recovered = recoveredWorkspace(reloadResult, for: workspaceID)
+            else {
                 recoveryPending = true
                 continue
             }
-            switch reloadResult {
-            case .unchanged:
-                recoveryPending = true
-                continue
-            case let .unavailable(stamp):
-                unchangedReloadStamps[workspaceID] = stamp
-                recoveryPending = true
-                continue
-            case let .loaded(recovered, stamp):
-                guard recovered.health.acceptsMutations else {
-                    unchangedReloadStamps[workspaceID] = stamp
-                    recoveryPending = true
-                    continue
-                }
-                unchangedReloadStamps.removeValue(forKey: workspaceID)
-                installRecordPreservingDiagnostics(makeRecord(from: recovered))
-                readRegistrations.removeValue(forKey: workspaceID)
-                unavailableWorkspaces.removeValue(forKey: workspaceID)
-                changed = true
-                publish(
-                    kind: .externalReloaded,
-                    workspaceID: workspaceID,
-                    contextID: nil,
-                    operationID: nil,
-                    revisions: recovered.revisions,
-                    diagnostic: "workspace_document_recovered"
-                )
-            }
+            installRecordPreservingDiagnostics(makeRecord(from: recovered))
+            readRegistrations.removeValue(forKey: workspaceID)
+            unavailableWorkspaces.removeValue(forKey: workspaceID)
+            changed = true
+            publish(
+                kind: .externalReloaded,
+                workspaceID: workspaceID,
+                contextID: nil,
+                operationID: nil,
+                revisions: recovered.revisions,
+                diagnostic: "workspace_document_recovered"
+            )
         }
 
         for workspaceID in records.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
@@ -2041,35 +2048,28 @@ actor DomainWorkspaceContextAuthority {
                     fileURL: current.document.fileURL,
                     unchangedStamp: unchangedReloadStamps[workspaceID]
                 )
-                guard records[workspaceID]?.revisions == current.revisions else { continue }
-                switch reloadResult {
-                case .unchanged:
+                guard !Task.isCancelled else { return .recoveryPending }
+                guard let live = records[workspaceID],
+                      live.executionRevision == current.executionRevision,
+                      live.revisions == current.revisions, live.health == current.health,
+                      live.document.fileURL == current.document.fileURL
+                else { continue }
+                if let recovered = recoveredWorkspace(reloadResult, for: workspaceID) {
+                    current = makeRecord(from: recovered)
+                    installRecordPreservingDiagnostics(current)
+                    readRegistrations.removeValue(forKey: workspaceID)
+                    changed = true
+                    publish(
+                        kind: .externalReloaded,
+                        workspaceID: workspaceID,
+                        contextID: nil,
+                        operationID: nil,
+                        revisions: current.revisions,
+                        diagnostic: "workspace_persistence_recovered"
+                    )
+                } else {
                     recoveryPending = true
                     continue
-                case let .unavailable(stamp):
-                    unchangedReloadStamps[workspaceID] = stamp
-                    recoveryPending = true
-                    continue
-                case let .loaded(recovered, stamp):
-                    if recovered.health.acceptsMutations {
-                        unchangedReloadStamps.removeValue(forKey: workspaceID)
-                        current = makeRecord(from: recovered)
-                        installRecordPreservingDiagnostics(current)
-                        readRegistrations.removeValue(forKey: workspaceID)
-                        changed = true
-                        publish(
-                            kind: .externalReloaded,
-                            workspaceID: workspaceID,
-                            contextID: nil,
-                            operationID: nil,
-                            revisions: current.revisions,
-                            diagnostic: "workspace_persistence_recovered"
-                        )
-                    } else {
-                        unchangedReloadStamps[workspaceID] = stamp
-                        recoveryPending = true
-                        continue
-                    }
                 }
             }
 
