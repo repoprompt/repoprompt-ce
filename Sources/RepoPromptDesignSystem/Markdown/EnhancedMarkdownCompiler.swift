@@ -31,14 +31,28 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
     private static let maxTextTableRowsForInlineLayout = 300
     private static let maxTextTableCharactersForInlineLayout = 50000
 
-    // Internal state for list depth
+    // Internal state for list depth and compiled structural metadata
     private var currentListDepth: Int = 0
     private var currentListTracker: OrderedListMarkerGenerator? // For ordered lists
     private var cachedBaseFont: NSFont?
     private var cachedBaseColor: NSColor?
     private var cachedDefaultAttributes: [NSAttributedString.Key: Any]?
+    private(set) var containsTextTables = false
+    private(set) var containsCodeBlocks = false
+    private(set) var containsInlineCode = false
+
+    var compiledMetadata: MarkdownAttributedMetadata {
+        MarkdownAttributedMetadata(
+            containsTextTables: containsTextTables,
+            containsCodeBlocks: containsCodeBlocks,
+            containsInlineCode: containsInlineCode
+        )
+    }
 
     mutating func attributedString(from markup: Markdown.Markup) -> NSAttributedString {
+        containsTextTables = false
+        containsCodeBlocks = false
+        containsInlineCode = false
         let resolvedBaseFont = useMonospaced ?
             NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) :
             NSFont.systemFont(ofSize: fontSize, weight: .regular).rounded()
@@ -196,6 +210,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
     // MARK: - Code Block ----------------------------------------------------
 
     mutating func visitCodeBlock(_ codeBlock: Markdown.CodeBlock) -> NSAttributedString {
+        containsCodeBlocks = true
         // ⓵  Raw source (trim trailing line-feed that the parser keeps)
         let code = codeBlock.code.hasSuffix("\n")
             ? String(codeBlock.code.dropLast())
@@ -851,7 +866,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         headerRowCount = min(headerRowCount, rows.count)
     }
 
-    private func renderTextTable(
+    private mutating func renderTextTable(
         _ rows: [[NSAttributedString]],
         headerRowCount: Int,
         table sourceTable: Markdown.Table,
@@ -879,6 +894,9 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
             result.append(NSAttributedString(string: "\n", attributes: bodyAttributes))
         }
 
+        if !rows.isEmpty, columnCount > 0 {
+            containsTextTables = true
+        }
         for (rowIndex, row) in rows.enumerated() {
             let isHeaderRow = rowIndex < headerRowCount
             for columnIndex in 0 ..< columnCount {

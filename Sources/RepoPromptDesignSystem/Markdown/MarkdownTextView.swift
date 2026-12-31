@@ -248,29 +248,45 @@ final class MarkdownCompiledAttributionCache {
     static let shared = MarkdownCompiledAttributionCache()
 
     private struct Entry {
-        let attributedString: NSAttributedString
+        let payload: MarkdownAttributedPayload
         let utf16Cost: Int
         var accessSequence: UInt64
     }
 
     private let maxEntries = 128
     private let maxTotalUTF16Units = 2_000_000
-    private let maxSingleEntryUTF8Bytes = 256_000
+    private let maxSingleEntryUTF8Bytes = 512_000
 
     private var entries: [MarkdownRenderSignature: Entry] = [:]
     private var totalUTF16Units = 0
     private var accessCounter: UInt64 = 0
 
     func lookup(_ signature: MarkdownRenderSignature) -> NSAttributedString? {
+        lookupPayload(signature)?.cachedMaterializedString
+    }
+
+    func lookupPayload(_ signature: MarkdownRenderSignature) -> MarkdownAttributedPayload? {
         guard var entry = entries[signature] else { return nil }
         accessCounter &+= 1
         entry.accessSequence = accessCounter
         entries[signature] = entry
-        return entry.attributedString
+        return entry.payload
     }
 
     func store(_ attributedString: NSAttributedString, for signature: MarkdownRenderSignature) {
-        guard !signature.text.isEmpty, signature.text.utf8.count <= maxSingleEntryUTF8Bytes else { return }
+        storePayload(
+            MarkdownAttributedPayload(attributedString: attributedString, metadata: .plain),
+            for: signature
+        )
+    }
+
+    func storePayload(_ payload: MarkdownAttributedPayload, for signature: MarkdownRenderSignature) {
+        guard !signature.text.isEmpty,
+              signature.text.utf8.count <= maxSingleEntryUTF8Bytes,
+              let attributedString = payload.cachedMaterializedString
+        else {
+            return
+        }
         let cost = attributedString.length
         guard cost > 0, cost <= maxTotalUTF16Units else { return }
         if let existing = entries[signature] {
@@ -278,7 +294,7 @@ final class MarkdownCompiledAttributionCache {
         }
         accessCounter &+= 1
         entries[signature] = Entry(
-            attributedString: attributedString,
+            payload: payload,
             utf16Cost: cost,
             accessSequence: accessCounter
         )
@@ -351,7 +367,7 @@ package enum MarkdownChunkPlanner {
     /// Reference definitions can change the meaning of earlier paragraphs. Keep a single document
     /// whenever the source can contain a definition, including definitions within nested blocks.
     fileprivate static func hasIndependentParagraphs(_ text: String) -> Bool {
-        text.range(of: "]:", options: .literal) == nil
+        !MarkdownPlainTextFastPath.containsReferenceDefinitionMarkerUTF8(text)
     }
 
     package static func computeFrozenEndOffsets(
@@ -786,7 +802,7 @@ package struct MarkdownTextView: View, Equatable {
     @Environment(\.markdownFileLinkOpener) private var markdownFileLinkOpener
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
-    @State private var attributedText: NSAttributedString?
+    @State private var renderedPayload: MarkdownAttributedPayload?
     @State private var compileTask: Task<Void, Never>?
     @State private var inFlightSignature: MarkdownRenderSignature?
     @State private var latestRequestedSignature: MarkdownRenderSignature?
@@ -875,7 +891,7 @@ package struct MarkdownTextView: View, Equatable {
 
     private var markdownContent: some View {
         AttributedTextView(
-            attributedString: displayAttributedString,
+            payload: displayPayload,
             isEditable: false,
             allowsTextSelection: allowInteraction,
             linkOpener: markdownFileLinkOpener
@@ -907,25 +923,35 @@ package struct MarkdownTextView: View, Equatable {
     }
 
     /// Upper UTF-8 size bound for synchronous inline compilation into `MarkdownCompiledAttributionCache`
-    /// during `displayAttributedString`, eliminating the stale-frame + async-hop double layout pass
+    /// during `displayPayload`, eliminating the stale-frame + async-hop double layout pass
     /// for bounded streaming tail chunks and ordinary replies while keeping oversized unchunkable
     /// blocks off `@MainActor`.
     private static let inlineCompileMaxUTF8Bytes = 10000
 
-    private var displayAttributedString: NSAttributedString {
+    private var displayPayload: MarkdownAttributedPayload {
         let signature = renderRequestContext.signature
-        if lastPublishedSignature == signature, let compiled = attributedText {
+        if lastPublishedSignature == signature, let compiled = renderedPayload {
             return compiled
         }
-        if let cached = MarkdownCompiledAttributionCache.shared.lookup(signature) {
+        // Keep streaming coalesced updates on the last published payload inside `body` so
+        // `scheduleMarkdownCompile` enforces `MarkdownStreamingCompilePolicy` and delivers
+        // O(delta) appends without rebuilding a full `NSAttributedString` on every render pass.
+        if renderCadence == .streamingCoalesced,
+           let compiled = renderedPayload,
+           let lastPublishedSignature,
+           signature.isAppendOnlyRelative(to: lastPublishedSignature)
+        {
+            return compiled
+        }
+        if let cached = MarkdownCompiledAttributionCache.shared.lookupPayload(signature) {
             return cached
         }
         if windowIsPresentationVisible, signature.text.utf8.count <= Self.inlineCompileMaxUTF8Bytes {
-            let compiled = Self.compileAttributedStringOffMainActor(for: signature).value
-            MarkdownCompiledAttributionCache.shared.store(compiled, for: signature)
-            return compiled
+            let payload = Self.compilePayloadOffMainActor(for: signature)
+            MarkdownCompiledAttributionCache.shared.storePayload(payload, for: signature)
+            return payload
         }
-        if let compiled = attributedText, let lastPublishedSignature,
+        if let compiled = renderedPayload, let lastPublishedSignature,
            signature.isAppendOnlyRelative(to: lastPublishedSignature)
         {
             return compiled
@@ -934,10 +960,13 @@ package struct MarkdownTextView: View, Equatable {
             NSFont.monospacedSystemFont(ofSize: CGFloat(fontPreset.rawValue), weight: .regular) :
             NSFont.systemFont(ofSize: CGFloat(fontPreset.rawValue))
         let color = forceTextColor.map { NSColor($0) } ?? NSColor.textColor
-        return NSAttributedString(string: text, attributes: [
-            .font: font,
-            .foregroundColor: color
-        ])
+        return MarkdownAttributedPayload(
+            attributedString: NSAttributedString(string: text, attributes: [
+                .font: font,
+                .foregroundColor: color
+            ]),
+            metadata: .plain
+        )
     }
 
     private func updateMarkdownRenderingLifecycle(now: Date = Date()) {
@@ -958,17 +987,20 @@ package struct MarkdownTextView: View, Equatable {
             return
         }
 
-        if let cached = MarkdownCompiledAttributionCache.shared.lookup(context.signature) {
-            if compileTask != nil {
-                cancelPendingCompile()
-            }
-            // Small/cached chunks were already delivered synchronously by `displayAttributedString`;
-            // avoid mutating `@State` here so SwiftUI does not schedule a redundant second layout pass.
-            if context.signature.text.utf8.count > Self.inlineCompileMaxUTF8Bytes,
-               lastPublishedSignature != context.signature
-            {
+        if lastPublishedSignature == context.signature, renderedPayload != nil {
+            cancelPendingCompile()
+            latestRequestedSignature = context.signature
+            return
+        }
+
+        // Don't hash every growing prefix in the cache or parse large replies on MainActor.
+        // A plain append still goes through the streaming cadence and the normal byte-prefix check.
+        let mayAppend = context.cadence == .streamingCoalesced && renderedPayload?.isPlainParagraph == true
+        if !mayAppend, let cached = MarkdownCompiledAttributionCache.shared.lookupPayload(context.signature) {
+            cancelPendingCompile()
+            if context.cadence == .streamingCoalesced || context.signature.text.utf8.count > Self.inlineCompileMaxUTF8Bytes {
                 latestRequestedSignature = context.signature
-                attributedText = cached
+                renderedPayload = cached
                 lastPublishedSignature = context.signature
                 lastPublishedAt = now
             }
@@ -984,7 +1016,7 @@ package struct MarkdownTextView: View, Equatable {
 
         let decision = MarkdownStreamingCompilePolicy.decision(
             cadence: context.cadence,
-            hasCompiledText: attributedText != nil,
+            hasCompiledText: renderedPayload != nil,
             lastPublishedSignature: lastPublishedSignature,
             requestedSignature: context.signature,
             lastPublishedAt: lastPublishedAt,
@@ -997,26 +1029,42 @@ package struct MarkdownTextView: View, Equatable {
         case .skip:
             return
         case .compileNow:
+            if mayAppend, publishPlainAppend(to: context.signature, now: now) { return }
             enqueueCompile(for: context.signature, after: nil)
         case let .compileAfter(delay):
             enqueueCompile(for: context.signature, after: delay)
         }
     }
 
-    private final class SendableAttributedStringBox: @unchecked Sendable {
-        let value: NSAttributedString
+    private func publishPlainAppend(to signature: MarkdownRenderSignature, now: Date) -> Bool {
+        guard let previous = lastPublishedSignature, let parent = renderedPayload,
+              parent.isPlainParagraph, signature.isAppendOnlyRelative(to: previous),
+              signature.text.utf8.count - previous.text.utf8.count <= Self.inlineCompileMaxUTF8Bytes,
+              let delta = MarkdownPlainTextFastPath.compilePlainAppendDelta(
+                  previousText: previous.text,
+                  fullText: signature.text,
+                  signature: signature
+              )
+        else { return false }
 
-        init(_ value: NSAttributedString) {
-            self.value = value
-        }
+        cancelPendingCompile()
+        renderedPayload = MarkdownAttributedPayload(
+            incrementalParentID: parent.id,
+            baseUTF16Length: delta.baseUTF16Length,
+            suffix: delta.suffix,
+            fullPlainSignature: signature
+        )
+        lastPublishedSignature = signature
+        lastPublishedAt = now
+        return true
     }
 
     private actor MarkdownCompileWorker {
         static let shared = MarkdownCompileWorker()
 
-        func compile(_ signature: MarkdownRenderSignature) -> SendableAttributedStringBox? {
+        func compile(_ signature: MarkdownRenderSignature) -> MarkdownAttributedPayload? {
             guard !Task.isCancelled else { return nil }
-            return MarkdownTextView.compileAttributedStringOffMainActor(for: signature)
+            return MarkdownTextView.compilePayloadOffMainActor(for: signature)
         }
     }
 
@@ -1033,6 +1081,7 @@ package struct MarkdownTextView: View, Equatable {
 
             guard !Task.isCancelled, latestRequestID == requestID, latestRequestedSignature == signature else { return }
 
+            if delay != nil, publishPlainAppend(to: signature, now: Date()) { return }
             inFlightSignature = signature
             await compileMarkdown(for: signature, requestID: requestID)
         }
@@ -1045,7 +1094,7 @@ package struct MarkdownTextView: View, Equatable {
     }
 
     private func clearSingleRendererRenderState() {
-        guard attributedText != nil
+        guard renderedPayload != nil
             || compileTask != nil
             || latestRequestedSignature != nil
             || lastPublishedSignature != nil
@@ -1054,21 +1103,21 @@ package struct MarkdownTextView: View, Equatable {
             return
         }
         cancelPendingCompile()
-        attributedText = nil
+        renderedPayload = nil
         latestRequestedSignature = nil
         lastPublishedSignature = nil
         lastPublishedAt = nil
     }
 
     private func compileMarkdown(for signature: MarkdownRenderSignature, requestID: Int) async {
-        let result: NSAttributedString
-        if let cached = MarkdownCompiledAttributionCache.shared.lookup(signature) {
+        let result: MarkdownAttributedPayload
+        if let cached = MarkdownCompiledAttributionCache.shared.lookupPayload(signature) {
             result = cached
         } else {
-            guard let compiledBox = await MarkdownCompileWorker.shared.compile(signature),
+            guard let compiledPayload = await MarkdownCompileWorker.shared.compile(signature),
                   !Task.isCancelled else { return }
-            result = compiledBox.value
-            MarkdownCompiledAttributionCache.shared.store(result, for: signature)
+            result = compiledPayload
+            MarkdownCompiledAttributionCache.shared.storePayload(result, for: signature)
         }
 
         guard !Task.isCancelled, latestRequestID == requestID,
@@ -1077,7 +1126,7 @@ package struct MarkdownTextView: View, Equatable {
         inFlightSignature = nil
         compileTask = nil
         guard latest.isAppendOnlyRelative(to: signature) else { return }
-        attributedText = result
+        renderedPayload = result
         lastPublishedSignature = signature
         lastPublishedAt = Date()
 
@@ -1088,9 +1137,18 @@ package struct MarkdownTextView: View, Equatable {
         }
     }
 
-    private nonisolated static func compileAttributedStringOffMainActor(
+    private nonisolated static func compilePayloadOffMainActor(
         for signature: MarkdownRenderSignature
-    ) -> SendableAttributedStringBox {
+    ) -> MarkdownAttributedPayload {
+        if !signature.preservesTrailingParagraphBreak,
+           MarkdownPlainTextFastPath.isPlainParagraph(signature.text)
+        {
+            return MarkdownAttributedPayload(
+                attributedString: MarkdownPlainTextFastPath.compilePlainParagraph(for: signature),
+                metadata: .plain,
+                isPlainParagraph: true
+            )
+        }
         let document = Document(parsing: signature.text)
         var compiler = EnhancedMarkdownCompiler()
         compiler.fontSize = signature.fontSize
@@ -1108,7 +1166,10 @@ package struct MarkdownTextView: View, Equatable {
                 preserveLinkColor: true
             )
         }
-        return SendableAttributedStringBox(NSAttributedString(attributedString: compiled))
+        return MarkdownAttributedPayload(
+            attributedString: NSAttributedString(attributedString: compiled),
+            metadata: compiler.compiledMetadata
+        )
     }
 
     private nonisolated static func applyTextColor(
