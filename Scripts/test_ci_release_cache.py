@@ -44,10 +44,14 @@ class ReleaseCacheTests(unittest.TestCase):
 
     def test_cache_key_failures_are_not_masked_and_signed_releases_stay_clean(self):
         workflows = Path(__file__).resolve().parent.parent / '.github/workflows'
-        for name in ('ci.yml', 'release-candidate.yml'):
+        for name, expected_regex in (
+            ('ci.yml', '[[ "$key" =~ ^swiftpm-ci-debug-v1-[0-9a-f]{64}$ ]]'),
+            ('ci-integration-products.yml', '[[ "$key" =~ ^swiftpm-ci-debug-v1-[0-9a-f]{64}$ ]]'),
+            ('release-candidate.yml', '[[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]'),
+        ):
             workflow = (workflows / name).read_text()
             self.assertNotIn('echo "key=$(', workflow)
-            self.assertIn('[[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]', workflow)
+            self.assertIn(expected_regex, workflow)
         for name in ('main-tip.yml', 'release.yml'):
             workflow = (workflows / name).read_text()
             self.assertNotIn('actions/cache/', workflow)
@@ -111,6 +115,42 @@ class ReleaseCacheTests(unittest.TestCase):
             (root / 'Package.resolved').unlink()
             with self.assertRaises(FileNotFoundError):
                 cache.key(root, root, False, toolchain)
+
+    def test_ci_debug_scope_ignores_non_compiler_tooling_and_tracks_build_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('Package.swift', 'Package.resolved', *cache.POLICY_FILES, *cache.CI_DEBUG_POLICY_FILES,
+                         'Vendor/Local/Package.swift', 'Packages/Provider/Package.swift',
+                         'Packages/Provider/Package.resolved', 'Scripts/patches/dependency.patch'):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+            toolchain = {'architecture': 'arm64', 'xcode': '26', 'swift': '6.2',
+                         'sdk_path': '/sdk', 'sdk_version': '26', 'image_version': '1'}
+            debug_key = cache.key(root, root, False, toolchain, scope='ci-debug')
+            release_key = cache.key(root, root, False, toolchain, scope='release')
+            self.assertTrue(debug_key.startswith('swiftpm-ci-debug-v1-'))
+            self.assertTrue(release_key.startswith('swiftpm-release-v2-'))
+            self.assertNotEqual(debug_key, release_key)
+
+            # Edits to conductor/release scripts or workflow YAML must not bust the CI debug build cache.
+            for non_compiler_file in ('Scripts/conductor.py', 'Scripts/release.sh', '.github/workflows/ci.yml'):
+                path = root / non_compiler_file
+                previous = path.read_text()
+                path.write_text(previous + '\n# edit\n')
+                with self.subTest(unchanged_for=non_compiler_file):
+                    self.assertEqual(debug_key, cache.key(root, root, False, toolchain, scope='ci-debug'))
+                path.write_text(previous)
+
+            # Edits to manifests, Sparkle checksums, or modularization_ci_build.py must bust the CI debug key.
+            for compiler_file in ('Package.swift', 'Package.resolved', 'Scripts/modularization_ci_build.py',
+                                  'Vendor/Sparkle/SHA256SUMS'):
+                path = root / compiler_file
+                previous = path.read_text()
+                path.write_text(previous + '\n# edit\n')
+                with self.subTest(changed_for=compiler_file):
+                    self.assertNotEqual(debug_key, cache.key(root, root, False, toolchain, scope='ci-debug'))
+                path.write_text(previous)
 
 
 if __name__ == '__main__':

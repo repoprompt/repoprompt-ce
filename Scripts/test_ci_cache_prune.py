@@ -28,8 +28,8 @@ def _entry(
     }
 
 
-def _build_key(family: str, fingerprint: str, commit: str) -> str:
-    return f"{family}-v1-swiftpm-release-v2-{fingerprint * 64}-{commit * 40}"
+def _build_key(family: str, fingerprint: str, commit: str, *, scope: str = "release-v2") -> str:
+    return f"{family}-v1-swiftpm-{scope}-{fingerprint * 64}-{commit * 40}"
 
 
 class CICachePruneTests(unittest.TestCase):
@@ -43,14 +43,17 @@ class CICachePruneTests(unittest.TestCase):
             _entry(4, _build_key(sentry, "c", "2"), "2026-12-07T02:30:00Z"),
             _entry(5, _build_key(sentry, "c", "3"), "2026-12-07T03:20:00Z"),
             _entry(6, _build_key(root, "a", "2"), "2026-12-07T02:10:00Z", version="e" * 64),
+            # New ci-debug-v1 scope keys are pruned independently per restore prefix.
+            _entry(8, _build_key(root, "d", "1", scope="ci-debug-v1"), "2026-12-07T01:00:00Z"),
+            _entry(9, _build_key(root, "d", "2", scope="ci-debug-v1"), "2026-12-07T04:00:00Z"),
             # A paginated listing can surface the same cache after page boundaries shift.
             _entry(2, _build_key(root, "a", "2"), "2026-12-07T02:00:00Z"),
             # A different ref never supersedes a main seed, regardless of cache age.
             _entry(7, _build_key(root, "a", "4"), "2026-12-07T04:00:00Z", ref="refs/pull/2017/merge"),
         ]
         kept, to_delete = prune.plan_pruning(caches)
-        self.assertEqual([c["id"] for c in kept], [5, 3, 6, 2])
-        self.assertEqual([c["id"] for c in to_delete], [4, 1])
+        self.assertEqual([c["id"] for c in kept], [9, 5, 3, 6, 2])
+        self.assertEqual([c["id"] for c in to_delete], [4, 8, 1])
 
     def test_never_deletes_dependencies_legacy_or_unrecognized_keys(self) -> None:
         caches = [
