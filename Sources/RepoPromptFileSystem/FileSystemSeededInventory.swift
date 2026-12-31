@@ -382,6 +382,73 @@ package final class FileSystemVisitedInventory {
         fileprivate let integrityFailed: Bool
     }
 
+    package struct PathIterator: IteratorProtocol {
+        fileprivate enum Storage {
+            case ordinary(Set<String>.Iterator)
+            case seeded(reader: FileSystemSeededInventorySnapshotReader, owner: FileSystemVisitedInventory)
+            case empty
+        }
+
+        private var storage: Storage
+
+        fileprivate init(_ storage: Storage) {
+            self.storage = storage
+        }
+
+        package mutating func next() -> String? {
+            switch storage {
+            case var .ordinary(iterator):
+                let next = iterator.next()
+                storage = .ordinary(iterator)
+                return next
+            case let .seeded(reader, owner):
+                do {
+                    return try reader.next()?.relativePath
+                } catch {
+                    owner.integrityFailed = true
+                    storage = .empty
+                    return nil
+                }
+            case .empty:
+                return nil
+            }
+        }
+    }
+
+    package struct ItemIterator: IteratorProtocol {
+        fileprivate enum Storage {
+            case ordinary(Dictionary<String, Bool>.Iterator)
+            case seeded(reader: FileSystemSeededInventorySnapshotReader, owner: FileSystemVisitedInventory)
+            case empty
+        }
+
+        private var storage: Storage
+
+        fileprivate init(_ storage: Storage) {
+            self.storage = storage
+        }
+
+        package mutating func next() -> (key: String, value: Bool)? {
+            switch storage {
+            case var .ordinary(iterator):
+                let next = iterator.next()
+                storage = .ordinary(iterator)
+                return next
+            case let .seeded(reader, owner):
+                do {
+                    guard let record = try reader.next() else { return nil }
+                    return (record.relativePath, record.isDirectory)
+                } catch {
+                    owner.integrityFailed = true
+                    storage = .empty
+                    return nil
+                }
+            case .empty:
+                return nil
+            }
+        }
+    }
+
     package final class Paths: Sequence {
         package typealias Element = String
 
@@ -391,7 +458,7 @@ package final class FileSystemVisitedInventory {
             self.storage = storage
         }
 
-        package func makeIterator() -> AnyIterator<String> {
+        package func makeIterator() -> PathIterator {
             storage.makePathIterator()
         }
 
@@ -421,7 +488,7 @@ package final class FileSystemVisitedInventory {
             self.storage = storage
         }
 
-        package func makeIterator() -> AnyIterator<Element> {
+        package func makeIterator() -> ItemIterator {
             storage.makeItemIterator()
         }
 
@@ -441,8 +508,8 @@ package final class FileSystemVisitedInventory {
             storage.removeItem(relativePath: path)
         }
 
-        package var keys: AnySequence<String> {
-            AnySequence(storage.makePathIterator())
+        package var keys: Paths {
+            storage.paths
         }
     }
 
@@ -524,7 +591,7 @@ package final class FileSystemVisitedInventory {
         package func materializedStateForTesting() -> (paths: Set<String>, items: [String: Bool]) {
             var paths = Set<String>()
             var items: [String: Bool] = [:]
-            let iterator = makeItemIterator()
+            var iterator = makeItemIterator()
             while let item = iterator.next() {
                 paths.insert(item.key)
                 items[item.key] = item.value
@@ -586,38 +653,35 @@ package final class FileSystemVisitedInventory {
         return previous
     }
 
-    private func makePathIterator() -> AnyIterator<String> {
-        guard seededManifest != nil else {
-            var iterator = ordinaryPaths.makeIterator()
-            return AnyIterator { iterator.next() }
-        }
-        let iterator = makeItemIterator()
-        return AnyIterator { iterator.next()?.key }
-    }
-
-    private func makeItemIterator() -> AnyIterator<(key: String, value: Bool)> {
+    private func makePathIterator() -> PathIterator {
         guard let seededManifest else {
-            var iterator = ordinaryItems.makeIterator()
-            return AnyIterator { iterator.next() }
+            return PathIterator(.ordinary(ordinaryPaths.makeIterator()))
         }
         do {
             let snapshot = try FileSystemSeededInventorySnapshot(
                 manifest: seededManifest,
                 changes: seededChanges.snapshot()
             )
-            let reader = try snapshot.makeReader()
-            return AnyIterator { [weak self] in
-                do {
-                    guard let record = try reader.next() else { return nil }
-                    return (record.relativePath, record.isDirectory)
-                } catch {
-                    self?.integrityFailed = true
-                    return nil
-                }
-            }
+            return try PathIterator(.seeded(reader: snapshot.makeReader(), owner: self))
         } catch {
             integrityFailed = true
-            return AnyIterator { nil }
+            return PathIterator(.empty)
+        }
+    }
+
+    private func makeItemIterator() -> ItemIterator {
+        guard let seededManifest else {
+            return ItemIterator(.ordinary(ordinaryItems.makeIterator()))
+        }
+        do {
+            let snapshot = try FileSystemSeededInventorySnapshot(
+                manifest: seededManifest,
+                changes: seededChanges.snapshot()
+            )
+            return try ItemIterator(.seeded(reader: snapshot.makeReader(), owner: self))
+        } catch {
+            integrityFailed = true
+            return ItemIterator(.empty)
         }
     }
 }

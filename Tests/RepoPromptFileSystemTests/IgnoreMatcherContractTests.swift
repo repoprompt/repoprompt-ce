@@ -43,6 +43,72 @@ final class IgnoreMatcherContractTests: XCTestCase {
         XCTAssertTrue(second.rules.snapshot().isIgnored(relativePath: "second.txt", isDirectory: false))
         XCTAssertNotEqual(first.globalIgnoreDefaultsDigest, second.globalIgnoreDefaultsDigest)
     }
+
+    func testDirectoryOnlyPatternsMatchInPlaceAcrossASCIIAndUTF8Ancestors() {
+        let compiled = GitignoreCompiler.compile(content: """
+        build/
+        /dist/
+        cache/**/
+        フォルダ/
+        !build/keep.txt
+        """)
+
+        // Unanchored directory-only matches directory and descendants, never a file of the same name.
+        XCTAssertEqual(compiled.outcome(for: "build", isDirectory: true), .ignore)
+        XCTAssertEqual(compiled.outcome(for: "build", isDirectory: false), .noMatch)
+        XCTAssertEqual(compiled.outcome(for: "pkg/build/output.o", isDirectory: false), .ignore)
+        XCTAssertEqual(compiled.outcome(for: "pkg/build", isDirectory: false), .noMatch)
+
+        // Anchored directory-only matches only at root prefix.
+        XCTAssertEqual(compiled.outcome(for: "dist", isDirectory: true), .ignore)
+        XCTAssertEqual(compiled.outcome(for: "dist/app.js", isDirectory: false), .ignore)
+        XCTAssertEqual(compiled.outcome(for: "dist_extra/app.js", isDirectory: false), .noMatch)
+        XCTAssertEqual(compiled.outcome(for: "nested/dist/app.js", isDirectory: false), .noMatch)
+
+        // Trailing /** directory-only pattern matches nested ancestors and base directory.
+        XCTAssertEqual(compiled.outcome(for: "cache", isDirectory: true), .ignore)
+        XCTAssertEqual(compiled.outcome(for: "cache/a/b/c.bin", isDirectory: false), .ignore)
+
+        // Multibyte UTF-8 directory component boundary.
+        XCTAssertEqual(compiled.outcome(for: "src/フォルダ/ファイル.txt", isDirectory: false), .ignore)
+        XCTAssertEqual(compiled.outcome(for: "src/フォルダ", isDirectory: false), .noMatch)
+        XCTAssertEqual(compiled.outcome(for: "src/フォルダ", isDirectory: true), .ignore)
+
+        // Negation overrides directory ignore for the explicit file path.
+        XCTAssertEqual(compiled.outcome(for: "build/keep.txt", isDirectory: false), .allow)
+    }
+
+    func testVisitedInventoryConcreteIteratorsMatchOrdinaryAndSeededStorage() throws {
+        let inventory = FileSystemVisitedInventory()
+        inventory.installOrdinary(
+            paths: ["a/file.swift", "a", "b.txt"],
+            items: ["a/file.swift": false, "a": true, "b.txt": false]
+        )
+        XCTAssertEqual(Set(inventory.paths), ["a", "a/file.swift", "b.txt"])
+        XCTAssertEqual(Set(inventory.items.keys), ["a", "a/file.swift", "b.txt"])
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: Array(inventory.items)), [
+            "a": true,
+            "a/file.swift": false,
+            "b.txt": false
+        ])
+
+        let manifest = try FileSystemSeededInventoryManifest.makeForTesting(records: [
+            FileSystemSeededInventoryRecord(relativePath: "dir", isDirectory: true),
+            FileSystemSeededInventoryRecord(relativePath: "dir/old.swift", isDirectory: false),
+            FileSystemSeededInventoryRecord(relativePath: "keep.md", isDirectory: false)
+        ])
+        inventory.installSeeded(manifest: manifest)
+        inventory.items["dir/added.swift"] = false
+        _ = inventory.items.removeValue(forKey: "dir/old.swift")
+
+        XCTAssertEqual(Array(inventory.paths), ["dir", "dir/added.swift", "keep.md"])
+        XCTAssertEqual(Array(inventory.items.keys), ["dir", "dir/added.swift", "keep.md"])
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: Array(inventory.items)), [
+            "dir": true,
+            "dir/added.swift": false,
+            "keep.md": false
+        ])
+    }
 }
 
 private final class LockedDefaults: @unchecked Sendable {
