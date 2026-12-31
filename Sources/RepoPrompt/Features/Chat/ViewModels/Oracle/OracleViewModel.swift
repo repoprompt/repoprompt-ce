@@ -26,14 +26,8 @@ final class OracleViewModel {
                 sessionMessageStructureRevision &+= 1
             }
         }
-        didSet {
-            if !isBatchLoadingMessages, !isSessionStreaming(currentSessionID) {
-                messagesDidChange.send()
-            }
-        }
     }
 
-    private let messagesDidChange = PassthroughSubject<Void, Never>()
     private let inputTextChanges = PassthroughSubject<String, Never>()
     private(set) var streamingSessions: Set<UUID> = []
     let transcriptChanges = PassthroughSubject<UUID, Never>()
@@ -79,9 +73,6 @@ final class OracleViewModel {
             inputTextChanges.send(inputText)
         }
     }
-
-    // NEW: flag to mute costly token recalcs while we bulk-append messages
-    @ObservationIgnored var isBatchLoadingMessages = false
 
     // NEW: Skip the *first* autosave that occurs right after a workspace
     //       switch creates its implicit "New Chat".
@@ -139,8 +130,6 @@ final class OracleViewModel {
 
     /// Token tracking for UI
     private(set) var tokenDisplayText: String = ""
-    // NEW: live estimate for the *next* user prompt
-    private(set) var upcomingInputTokenText: String = ""
 
     @MainActor
     func syncMCPGlobalsForCurrentSession() {
@@ -172,61 +161,8 @@ final class OracleViewModel {
         }
     }
 
-    @MainActor
-    func updateUpcomingInputTokenText() {
-        // Cancel any previous run
-        upcomingTokenEstimateTask?.cancel()
-
-        // Quick snapshot
-        let inputTextSnap = inputText
-        let promptTextTokensSnap = TokenCalculationService.estimateTokens(for: promptViewModel.promptText)
-        let duplicateFactorSnap = promptViewModel.duplicateUserInstructionsAtTop ? 2 : 1
-
-        // Capture conversation entries on the MainActor so we avoid hops later
-        let entriesSnap = currentSessionID.map { buildConversationEntries(for: $0) } ?? []
-
-        let task = Task.detached { [weak self, entriesSnap] in
-            guard let self else { return }
-
-            // Use chat preset's configuration for accurate token count
-            let basePromptTokensSnap = await promptViewModel.calculateTokensForChatContext()
-
-            // History tokens (only the portion that will be re-sent)
-            let historyTokens = entriesSnap.reduce(0) {
-                $0 + TokenCalculationService.estimateTokens(for: $1.content)
-            }
-
-            // User input
-            let inputTokens = TokenCalculationService.estimateTokens(for: inputTextSnap)
-
-            // Base prompt minus duplicated user-instruction section(s)
-            var basePrompt = basePromptTokensSnap
-            basePrompt -= promptTextTokensSnap * duplicateFactorSnap
-            basePrompt = max(basePrompt, 0)
-
-            // Grand total
-            let total = basePrompt + historyTokens + inputTokens
-
-            func fmt(_ n: Int) -> String {
-                let k = Double(n) / 1000
-                return k.truncatingRemainder(dividingBy: 1) == 0
-                    ? String(format: "%.0f", k)
-                    : String(format: "%.1f", k)
-            }
-            let display = "Next msg: ~\(fmt(total))k tokens"
-
-            await MainActor.run {
-                self.upcomingInputTokenText = display
-                // done
-                self.upcomingTokenEstimateTask = nil
-            }
-        }
-        upcomingTokenEstimateTask = task
-    }
-
     // NEW: keep references to background calculations so we can cancel them
     @ObservationIgnored var latestTokenCountsTask: Task<Void, Never>?
-    @ObservationIgnored var upcomingTokenEstimateTask: Task<Void, Never>?
     struct TrackedAutosave {
         let sessionID: UUID
         let task: Task<Void, Never>
@@ -911,32 +847,11 @@ final class OracleViewModel {
 
         if let id = workspaceManager.activeWorkspaceID { hydrateActiveOracleTurns(workspaceID: id) }
 
-        // Debounced input listener – cancels previous attempts automatically
+        // Debounced input listener
         inputTextChanges
             .debounce(for: .milliseconds(200), scheduler: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self else { return }
-                updateUpcomingInputTokenText()
-                self.promptViewModel.MarkDirty()
-            }
-            .store(in: &cancellables)
-
-        // Refresh estimate when promptVM finishes heavy token recomputation
-        promptViewModel.tokenCalculationCompletedPublisher
-            .sink { [weak self] _ in
-                self?.updateUpcomingInputTokenText()
-            }
-            .store(in: &cancellables)
-
-        // Re-calculate estimate whenever chat history changes
-        messagesDidChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                // Skip updates during bulk-load or while streaming.
-                if !isBatchLoadingMessages, !isSessionStreaming(currentSessionID) {
-                    updateUpcomingInputTokenText()
-                }
+                self?.promptViewModel.MarkDirty()
             }
             .store(in: &cancellables)
 
@@ -951,9 +866,6 @@ final class OracleViewModel {
                     await self?.handleActiveComposeTabChanged(tabID: tabID)
                 }
             }
-
-        // Initial value
-        updateUpcomingInputTokenText()
 
         // Setup workspace switch callback
         self.workspaceManager.addWorkspaceDidSwitchListener(label: "chat") { [weak self] newWS in
@@ -1042,7 +954,6 @@ final class OracleViewModel {
 
         // Cancel background token calculation tasks
         latestTokenCountsTask?.cancel()
-        upcomingTokenEstimateTask?.cancel()
 
         // Cancel active retry task
         activeRetryTask?.cancel()

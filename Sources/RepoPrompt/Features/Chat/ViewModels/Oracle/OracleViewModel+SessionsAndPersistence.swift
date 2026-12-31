@@ -887,7 +887,6 @@ extension OracleViewModel {
         currentSessionID = id
         setDisplayedSession(id)
         updateLatestTokenCounts()
-        updateUpcomingInputTokenText()
         guard sessionSwitchGeneration == switchGeneration else { return }
         await workspaceManager.restoreChatSessionState(resolvedSession, restoreSelection: false)
         guard sessionSwitchGeneration == switchGeneration else { return }
@@ -970,8 +969,6 @@ extension OracleViewModel {
 
     @MainActor
     func dropMessagesSafely() {
-        isBatchLoadingMessages = true
-        defer { isBatchLoadingMessages = false }
         let messageIds = Set(messages.map(\.id))
         clearMessagesGradually()
         for id in messageIds {
@@ -1053,8 +1050,7 @@ extension OracleViewModel {
         let shouldAffectDisplayed = session.id == currentSessionID
         if shouldAffectDisplayed, contextBuilderScope == nil {
             // Scoped background loads stage their replacement until the post-await guard, so
-            // expiry during parsing cannot leave an empty displayed transcript or loading flag.
-            isBatchLoadingMessages = true
+            // expiry during parsing cannot leave an empty displayed transcript.
             clearMessagesGradually()
         }
 
@@ -1074,15 +1070,10 @@ extension OracleViewModel {
 
         guard contextBuilderScope?.isLive != false else { return }
         installSessionMessages(parsedMessages.compactMap(\.self), for: session.id, shouldAffectDisplayed: shouldAffectDisplayed)
-        // Batch finished – re-enable token updates and do a single refresh
         if shouldAffectDisplayed {
-            isBatchLoadingMessages = false
             updateLatestTokenCounts()
-            updateUpcomingInputTokenText()
             await workspaceManager.restoreChatSessionState(session, restoreSelection: false)
         }
-
-        // (updateUpcomingInputTokenText already called above)
     }
 
     func installSessionMessages(_ replacement: [AIChatMessage], for sessionID: UUID, shouldAffectDisplayed: Bool) {

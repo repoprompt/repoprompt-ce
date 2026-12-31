@@ -459,4 +459,24 @@ final class ProviderQuotaPresentationTests: XCTestCase {
             "Secondary"
         )
     }
+
+    func testResetTextMatchesSameDayAndMultiDayDateFormatterOutput() {
+        let reference = Calendar.current.startOfDay(for: now).addingTimeInterval(9 * 3600)
+        let sameDayReset = reference.addingTimeInterval(2 * 3600 + 15 * 60)
+        let multiDayReset = reference.addingTimeInterval(48 * 3600 + 3 * 3600 + 45 * 60)
+
+        let expectedSameDay = DateFormatter()
+        expectedSameDay.dateFormat = "HH:mm"
+        let expectedMultiDay = DateFormatter()
+        expectedMultiDay.dateFormat = "MMM d 'at' HH:mm"
+
+        XCTAssertEqual(
+            ProviderQuotaPresenter.resetText(sameDayReset, now: reference),
+            expectedSameDay.string(from: sameDayReset)
+        )
+        XCTAssertEqual(
+            ProviderQuotaPresenter.resetText(multiDayReset, now: reference),
+            expectedMultiDay.string(from: multiDayReset)
+        )
+    }
 }

@@ -102,13 +102,24 @@ final class RemoteGatewayController: NSObject {
     @ObservationIgnored private var pairingExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var lastPublishedSnapshot: RemoteSnapshot?
     @ObservationIgnored private var lastIdleInputs: IdlePollInputs?
+    @ObservationIgnored private var cachedIndexedOwners: (
+        generation: UInt64,
+        stamps: [IndexedWindowStamp],
+        owners: [UUID: IdlePollInputs.IndexedOwner]
+    )?
+    @ObservationIgnored private var indexedOwnersGeneration: UInt64 = 0
     @ObservationIgnored private var deferredIdleRefresh = false
     @ObservationIgnored private var detachedChangeDuringPublication = false
     #if DEBUG
         @ObservationIgnored private(set) var test_snapshotBuildCount = 0
+        @ObservationIgnored private(set) var test_indexedOwnersBuildCount = 0
         @ObservationIgnored var test_beforeLiveSnapshot: (() async -> Void)?
         @ObservationIgnored var test_afterLiveSnapshot: (() -> Void)?
         @ObservationIgnored var test_baselineReaderWaiting: (() -> Void)?
+
+        var test_hasCurrentIndexedGeneration: Bool {
+            lastIdleInputs != nil && lastIdleInputs?.indexedGeneration == cachedIndexedOwners?.generation
+        }
     #endif
 
     @ObservationIgnored private lazy var requestRouter = RemoteGatewayRequestRouter(services: makeRoutingServices())
@@ -301,6 +312,7 @@ final class RemoteGatewayController: NSObject {
         finishLivePublication()
         lastPublishedSnapshot = nil
         lastIdleInputs = nil
+        cachedIndexedOwners = nil
         deferredIdleRefresh = false
         detachedChangeDuringPublication = false
         irohGeneration &+= 1
@@ -682,6 +694,7 @@ final class RemoteGatewayController: NSObject {
         struct Run: Equatable {
             let owner: ObjectIdentifier
             let sessionID: UUID?
+            let canSupplyIndexedState: Bool
             let state: AgentSessionRunState
             let startedAt: Date?
 
@@ -689,6 +702,10 @@ final class RemoteGatewayController: NSObject {
             init(_ session: AgentTabSession) {
                 owner = ObjectIdentifier(session)
                 sessionID = session.activeAgentSessionID
+                // Binding and deletion can change independently of run state and index revisions.
+                canSupplyIndexedState = sessionID.map {
+                    AgentModeRemoteSessionQueryService.canSupplyIndexedState(session, sessionID: $0)
+                } ?? false
                 state = session.runState
                 startedAt = session.activeAgentRunStartedAt
             }
@@ -709,7 +726,15 @@ final class RemoteGatewayController: NSObject {
         let authorization: RemoteAuthorizationState
         let windows: [Window]
         let indexed: [UUID: IndexedOwner]
+        let indexedGeneration: UInt64
         let detached: [UUID: Run]
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.authorization == rhs.authorization
+                && lhs.windows == rhs.windows
+                && lhs.detached == rhs.detached
+                && (lhs.indexedGeneration == rhs.indexedGeneration || lhs.indexed == rhs.indexed)
+        }
 
         /// A different owner may have won during the asynchronous query even if the
         /// same window won before and after it. Only cache a matching projection.
@@ -726,24 +751,66 @@ final class RemoteGatewayController: NSObject {
         }
     }
 
+    private struct IndexedWindowStamp: Equatable {
+        let windowID: Int
+        let workspaceID: UUID?
+        let revisionScope: UUID
+        let sessionIndexRevision: UInt64
+        let live: [UUID: IdlePollInputs.Run]
+    }
+
     private var mayDeferIdlePoll: Bool {
         irohDiagnostics.peers.isEmpty && pairingCode == nil
     }
 
-    private func idlePollInputs() -> IdlePollInputs {
-        let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        let writers = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+    private func idlePollInputs(
+        windows: [WindowState]? = nil,
+        detached: [RemoteDetachedCanonicalHostResolver.ResolvedWriter]? = nil
+    ) -> IdlePollInputs {
+        let windows = windows ?? (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
+        let writers = detached ?? RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        var windowModels: [IdlePollInputs.Window] = []
+        windowModels.reserveCapacity(windows.count)
+        var windowStamps: [IndexedWindowStamp] = []
+        windowStamps.reserveCapacity(windows.count)
+        for window in windows {
+            let agent = window.agentModeViewModel
+            let workspaceID = agent.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID
+            let live = agent.sessions.mapValues { IdlePollInputs.Run($0) }
+            windowModels.append(IdlePollInputs.Window(
+                windowID: window.windowID,
+                workspaceID: workspaceID,
+                live: live
+            ))
+            windowStamps.append(IndexedWindowStamp(
+                windowID: window.windowID,
+                workspaceID: workspaceID,
+                revisionScope: agent.sessionIndexStore.revisionScope,
+                sessionIndexRevision: agent.sessionIndexStore.rawSessionIndexRevision,
+                live: live
+            ))
+        }
+        let indexed: [UUID: IdlePollInputs.IndexedOwner]
+        let indexedGeneration: UInt64
+        if let cached = cachedIndexedOwners, cached.stamps == windowStamps {
+            indexed = cached.owners
+            indexedGeneration = cached.generation
+        } else {
+            let rebuilt = indexedOwners(in: windows)
+            indexedOwnersGeneration &+= 1
+            let generation = indexedOwnersGeneration
+            cachedIndexedOwners = (generation, windowStamps, rebuilt)
+            #if DEBUG
+                test_indexedOwnersBuildCount += 1
+            #endif
+            indexed = rebuilt
+            indexedGeneration = generation
+        }
         return IdlePollInputs(
             authorization: authorizationState,
-            windows: windows.map { window in
-                let agent = window.agentModeViewModel
-                return IdlePollInputs.Window(
-                    windowID: window.windowID,
-                    workspaceID: agent.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID,
-                    live: agent.sessions.mapValues { IdlePollInputs.Run($0) }
-                )
-            },
-            indexed: indexedOwners(in: windows),
+            windows: windowModels,
+            indexed: indexed,
+            indexedGeneration: indexedGeneration,
             detached: Dictionary(uniqueKeysWithValues: writers.map { ($0.sessionID, IdlePollInputs.Run($0.session)) })
         )
     }
@@ -751,11 +818,37 @@ final class RemoteGatewayController: NSObject {
     /// Selects the same window per session as `AgentModeRemoteSessionQueryService`:
     /// the latest save or active-run start wins, and the earlier window wins a tie.
     private func indexedOwners(in windows: [WindowState]) -> [UUID: IdlePollInputs.IndexedOwner] {
-        var owners: [UUID: IdlePollInputs.IndexedOwner] = [:]
-        var updatedAt: [UUID: Date] = [:]
-        for window in windows {
+        let activeWindows = windows.filter { window in
+            window.agentModeViewModel.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID != nil
+        }
+        guard !activeWindows.isEmpty else { return [:] }
+        if activeWindows.count == 1, let window = activeWindows.first {
             let agent = window.agentModeViewModel
-            guard agent.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID != nil else { continue }
+            let live = agent.sessions
+            var owners: [UUID: IdlePollInputs.IndexedOwner] = [:]
+            owners.reserveCapacity(agent.sessionIndex.count)
+            for entry in agent.sessionIndex.values {
+                let session = AgentModeRemoteSessionQueryService.matchingLiveSession(
+                    entryID: entry.id,
+                    tabID: entry.tabID,
+                    liveByTabID: live
+                )
+                owners[entry.id] = IdlePollInputs.IndexedOwner(
+                    windowID: window.windowID,
+                    tabID: entry.tabID,
+                    runState: AgentModeRemoteSessionQueryService.indexedRunState(for: entry, live: session)
+                )
+            }
+            return owners
+        }
+
+        let estimatedCapacity = activeWindows.reduce(0) { max($0, $1.agentModeViewModel.sessionIndex.count) }
+        var owners: [UUID: IdlePollInputs.IndexedOwner] = [:]
+        owners.reserveCapacity(estimatedCapacity)
+        var updatedAt: [UUID: Date] = [:]
+        updatedAt.reserveCapacity(estimatedCapacity)
+        for window in activeWindows {
+            let agent = window.agentModeViewModel
             let live = agent.sessions
             for entry in agent.sessionIndex.values {
                 let session = AgentModeRemoteSessionQueryService.matchingLiveSession(
@@ -867,11 +960,18 @@ final class RemoteGatewayController: NSObject {
     private func publishLiveStateChangesPass(bypassRunningCheck: Bool, timerPoll: Bool) async {
         guard bypassRunningCheck || isRunning else { return }
         let generation = irohGeneration
-        syncDetachedSessionObservations(bypassRunningCheck: bypassRunningCheck)
-        let inputs = timerPoll && mayDeferIdlePoll ? idlePollInputs() : nil
+        let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
+        let detached = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        syncDetachedSessionObservations(detached: detached, bypassRunningCheck: bypassRunningCheck)
+        let inputs = timerPoll && mayDeferIdlePoll
+            ? idlePollInputs(windows: windows, detached: detached)
+            : nil
         if let inputs, inputs == lastIdleInputs, let previous = lastPublishedSnapshot {
             // A live tab is not necessarily the indexed owner. Reuse the same
             // authoritative sleep decision that the preceding projection made.
+            // A save can advance the generation without changing the selected owners.
+            // Adopt it so subsequent polls can skip the full dictionary comparison.
+            lastIdleInputs = inputs
             availabilityController.update(snapshot: previous)
             deferredIdleRefresh = true
             return
@@ -887,7 +987,10 @@ final class RemoteGatewayController: NSObject {
         availabilityController.update(snapshot: current)
         // Building the snapshot suspends. Reuse its sleep decision only if the inputs
         // it was keyed by still held when it finished.
-        let settledInputs = inputs.flatMap { $0 == idlePollInputs() && $0.matchesRunStates(in: current) ? $0 : nil }
+        let settledInputs = inputs.flatMap { captured in
+            let latest = idlePollInputs()
+            return captured == latest && latest.matchesRunStates(in: current) ? latest : nil
+        }
         guard let previous = lastPublishedSnapshot else {
             lastPublishedSnapshot = current
             committedPass = publicationPass
@@ -1059,13 +1162,14 @@ final class RemoteGatewayController: NSObject {
             || old.isLive != current.isLive
     }
 
-    private func syncDetachedSessionObservations(bypassRunningCheck: Bool = false) {
+    private func syncDetachedSessionObservations(
+        detached: [RemoteDetachedCanonicalHostResolver.ResolvedWriter],
+        bypassRunningCheck: Bool = false
+    ) {
         guard bypassRunningCheck || isRunning else {
             detachedSessionObservations.removeAll()
             return
         }
-        let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        let detached = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
         let activeIDs = Set(detached.map { ObjectIdentifier($0.session) })
         detachedSessionObservations = detachedSessionObservations.filter { activeIDs.contains($0.key) }
         for resolved in detached {

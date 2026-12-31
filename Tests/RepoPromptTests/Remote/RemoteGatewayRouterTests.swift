@@ -1150,6 +1150,25 @@ final class RemoteIrohSecurityTests: XCTestCase {
         }
     }
 
+    func testDefaultAuthorityReflectsRestrictionsWrittenOutsideTheGateway() throws {
+        let suiteName = "RemoteIrohSecurityTests.externalAuthority." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let gateway = RemoteGatewayController(pairingManager: makeManager(clock: TestClock(Date())), defaults: defaults)
+        defer { gateway.stop() }
+
+        let key = "RepoPrompt.remote.defaultAuthority"
+        gateway.defaultAuthority = .danger
+        XCTAssertTrue(gateway.authorizationState.allows(.control))
+        defaults.set(RemoteAuthorityLevel.observe.rawValue, forKey: key)
+        XCTAssertFalse(gateway.authorizationState.allows(.control))
+
+        gateway.defaultAuthority = .control
+        XCTAssertTrue(gateway.authorizationState.allows(.control))
+        defaults.removeObject(forKey: key)
+        XCTAssertFalse(gateway.authorizationState.allows(.control))
+    }
+
     func testDefaultAuthorityNotifiesReadersOnDowngradeAndPersistsTheRestriction() throws {
         let suiteName = "RemoteIrohSecurityTests.authority." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -1841,6 +1860,80 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
         await gateway.test_publishLiveStateChanges(timerPoll: true)
         XCTAssertEqual(gateway.test_snapshotBuildCount, 2, "Only a matching snapshot can be reused")
+    }
+
+    func testIdlePollInvalidatesLiveOwnerDuringRebindingAndDeletionWithoutAnIndexWrite() async throws {
+        let window = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let agent = window.agentModeViewModel
+        let sessionID = UUID()
+        let session = try installIndexedSession(sessionID: sessionID, runState: .running, in: agent)
+        defer { session.runState = .idle }
+        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+        indexSession(sessionID, tabID: session.tabID, savedAt: Date(), runState: .completed, in: agent)
+        let revision = agent.sessionIndexStore.rawSessionIndexRevision
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+
+        // A live owner masks the persisted completed state only while it can supply a run.
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        session.beginPersistentBindingTransition()
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        session.installPersistentSessionBinding(binding)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        let registry = AgentSessionDeletionRegistry.shared
+        do {
+            let token = try registry.beginDurableDeletion(sessionID: sessionID)
+            defer { registry.didFailDurableDeletion(token) }
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+            XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertTrue(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        XCTAssertEqual(agent.sessionIndexStore.rawSessionIndexRevision, revision)
+    }
+
+    func testIdlePollReusesCachedIndexedOwnersWhenSessionIndexIsUnchanged() async throws {
+        let window = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let agent = window.agentModeViewModel
+        let sessionID = UUID()
+        let session = try installIndexedSession(sessionID: sessionID, runState: .running, in: agent)
+        defer { session.runState = .idle }
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertEqual(gateway.test_indexedOwnersBuildCount, 1)
+
+        // Repeated idle polls with no sessionIndex or live-session mutation must reuse
+        // cached indexed owners in O(windows) without re-scanning sessionIndex.
+        for _ in 0 ..< 4 {
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+        }
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertEqual(gateway.test_indexedOwnersBuildCount, 1)
+
+        // A sessionIndex mutation invalidates the cached scan while still skipping
+        // a full snapshot rebuild when the resolved owner and run state are unchanged.
+        indexSession(sessionID, tabID: session.tabID, savedAt: Date().addingTimeInterval(5), runState: .running, in: agent)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertEqual(gateway.test_indexedOwnersBuildCount, 2)
+
+        XCTAssertTrue(gateway.test_hasCurrentIndexedGeneration, "Do not compare all indexed owners again on every poll")
+
+        // Subsequent unchanged polls reuse the refreshed cache again.
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertEqual(gateway.test_indexedOwnersBuildCount, 2)
     }
 
     private func installIndexedSession(
