@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // SEARCH-HELPER: quota presentation, usage remaining text, reset time, stale wording
 //
@@ -293,15 +294,38 @@ package enum ProviderQuotaPresenter {
         return String(format: "%.1f", rounded)
     }
 
+    private final class ResetDateFormatterCache: @unchecked Sendable {
+        let sameDay: DateFormatter
+        let multiDay: DateFormatter
+
+        init() {
+            let sameDay = DateFormatter()
+            sameDay.dateFormat = "HH:mm"
+            self.sameDay = sameDay
+
+            let multiDay = DateFormatter()
+            multiDay.dateFormat = "MMM d 'at' HH:mm"
+            self.multiDay = multiDay
+        }
+    }
+
+    private static let resetFormatters = OSAllocatedUnfairLock(initialState: ResetDateFormatterCache())
+
     package static func resetText(_ resetsAt: Date, now: Date) -> String {
         let calendar = Calendar.current
-        let formatter = DateFormatter()
-        if calendar.isDate(resetsAt, inSameDayAs: now) {
-            formatter.dateFormat = "HH:mm"
+        let isSameDay = calendar.isDate(resetsAt, inSameDayAs: now)
+        let currentLocale = Locale.current
+        let currentTimeZone = TimeZone.current
+        return resetFormatters.withLock { cache in
+            let formatter = isSameDay ? cache.sameDay : cache.multiDay
+            if formatter.locale != currentLocale {
+                formatter.locale = currentLocale
+            }
+            if formatter.timeZone != currentTimeZone {
+                formatter.timeZone = currentTimeZone
+            }
             return formatter.string(from: resetsAt)
         }
-        formatter.dateFormat = "MMM d 'at' HH:mm"
-        return formatter.string(from: resetsAt)
     }
 
     package static func relativeAge(from: Date, to: Date) -> String {

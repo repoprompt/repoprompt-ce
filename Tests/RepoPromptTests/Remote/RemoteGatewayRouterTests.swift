@@ -1843,6 +1843,42 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         XCTAssertEqual(gateway.test_snapshotBuildCount, 2, "Only a matching snapshot can be reused")
     }
 
+    func testIdlePollReusesCachedIndexedOwnersWhenSessionIndexIsUnchanged() async throws {
+        let window = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let agent = window.agentModeViewModel
+        let sessionID = UUID()
+        let session = try installIndexedSession(sessionID: sessionID, runState: .running, in: agent)
+        defer { session.runState = .idle }
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertEqual(gateway.test_indexedOwnersBuildCount, 1)
+
+        // Repeated idle polls with no sessionIndex or live-session mutation must reuse
+        // cached indexed owners in O(windows) without re-scanning sessionIndex.
+        for _ in 0 ..< 4 {
+            await gateway.test_publishLiveStateChanges(timerPoll: true)
+        }
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertEqual(gateway.test_indexedOwnersBuildCount, 1)
+
+        // A sessionIndex mutation invalidates the cached scan while still skipping
+        // a full snapshot rebuild when the resolved owner and run state are unchanged.
+        indexSession(sessionID, tabID: session.tabID, savedAt: Date().addingTimeInterval(5), runState: .running, in: agent)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertEqual(gateway.test_indexedOwnersBuildCount, 2)
+
+        // Subsequent unchanged polls reuse the refreshed cache again.
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        XCTAssertEqual(gateway.test_indexedOwnersBuildCount, 2)
+    }
+
     private func installIndexedSession(
         sessionID: UUID,
         runState: AgentSessionRunState,

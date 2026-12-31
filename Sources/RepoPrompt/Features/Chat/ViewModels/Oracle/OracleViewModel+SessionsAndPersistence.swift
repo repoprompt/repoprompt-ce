@@ -887,7 +887,6 @@ extension OracleViewModel {
         currentSessionID = id
         setDisplayedSession(id)
         updateLatestTokenCounts()
-        updateUpcomingInputTokenText()
         guard sessionSwitchGeneration == switchGeneration else { return }
         await workspaceManager.restoreChatSessionState(resolvedSession, restoreSelection: false)
         guard sessionSwitchGeneration == switchGeneration else { return }
@@ -1078,11 +1077,8 @@ extension OracleViewModel {
         if shouldAffectDisplayed {
             isBatchLoadingMessages = false
             updateLatestTokenCounts()
-            updateUpcomingInputTokenText()
             await workspaceManager.restoreChatSessionState(session, restoreSelection: false)
         }
-
-        // (updateUpcomingInputTokenText already called above)
     }
 
     func installSessionMessages(_ replacement: [AIChatMessage], for sessionID: UUID, shouldAffectDisplayed: Bool) {

@@ -496,6 +496,12 @@ final class AgentWorkspaceSessionIndexStore {
         return sessionIndex
     }
 
+    /// Monotonic revision of raw `sessionIndex` mutations (independent of owner validation),
+    /// allowing readers such as `RemoteGatewayController` to detect unchanged index dictionaries in O(1).
+    var rawSessionIndexRevision: UInt64 {
+        sessionIndexRevision
+    }
+
     /// Monotonic revision for `ownerValidatedSessionIndex`, returning `0` whenever the
     /// validated dictionary is empty or unowned. Enables O(1) sidebar fingerprinting
     /// without retaining or deep-comparing thousands of `AgentSessionIndexEntry` values.
