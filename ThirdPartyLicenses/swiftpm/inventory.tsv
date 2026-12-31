@@ -1,5 +1,4 @@
 async-http-client	1.30.1	https://github.com/swift-server/async-http-client.git	async-http-client/
-eventsource	1.4.1	https://github.com/mattt/eventsource.git	eventsource/
 jsonschema	1.3.0	https://github.com/loopwork-ai/JSONSchema.git	jsonschema/
 keyboardshortcuts	2.3.0	https://github.com/sindresorhus/KeyboardShortcuts.git	keyboardshortcuts/
 networkimage	6.0.1	https://github.com/gonzalezreal/NetworkImage	networkimage/
@@ -26,7 +25,7 @@ swift-nio-http2	1.43.0	https://github.com/apple/swift-nio-http2.git	swift-nio-ht
 swift-nio-ssl	2.37.0	https://github.com/apple/swift-nio-ssl.git	swift-nio-ssl/
 swift-nio-transport-services	1.28.0	https://github.com/apple/swift-nio-transport-services.git	swift-nio-transport-services/
 swift-numerics	1.1.1	https://github.com/apple/swift-numerics.git	swift-numerics/
-swift-sdk	1b8ca21c560e7678023e524d9a666220e7d7194c	https://github.com/repoprompt/swift-sdk.git	swift-sdk/
+swift-sdk	3bf0dd12e9a908b96627c916e1dcaf4697e7f963	https://github.com/repoprompt/swift-sdk.git	swift-sdk/
 swift-service-context	1.3.0	https://github.com/apple/swift-service-context.git	swift-service-context/
 swift-service-lifecycle	2.8.0	https://github.com/swift-server/swift-service-lifecycle.git	swift-service-lifecycle/
 swift-system	1.6.4	https://github.com/apple/swift-system.git	swift-system/
