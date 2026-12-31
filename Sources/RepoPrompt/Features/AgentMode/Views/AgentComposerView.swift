@@ -728,9 +728,9 @@ struct AgentComposerView: View, Equatable {
                 },
                 onCommandReturn: repromptViewModel == nil ? nil : repromptAgain,
                 commandReturnMatcher: { LocalKeyboardShortcut.matches($0, .repromptDraft) },
-                onQueueReturn: triggerAlternateFollowUpFromEditor,
+                onQueueReturn: { triggerFollowUpShortcut(.alternate) },
                 queueReturnMatcher: { LocalKeyboardShortcut.matches($0, .queueMessage) },
-                onTabQueue: queueComposerMessageFromEditor,
+                onTabQueue: { triggerFollowUpShortcut(.tab) },
                 focusRestoreRequest: composerFocusRestoreRequest,
                 focusActivationRequest: composerFocusActivationRequest,
                 nativeEditor: nativeComposerEditor,
@@ -744,7 +744,8 @@ struct AgentComposerView: View, Equatable {
             .overlay(
                 AgentComposerPlaceholderOverlay(
                     basePlaceholder: placeholderText,
-                    canQueueWhileRunning: props.canQueueWhileRunning,
+                    canQueueWhileRunning: props.canQueueWhileRunning && actions.submitDraft == nil,
+                    canSteerWhileRunning: props.canSteerWhileRunning,
                     font: fontPreset.standardFont
                 )
                 .opacity(isInputEmpty ? 1 : 0)
@@ -883,41 +884,35 @@ struct AgentComposerView: View, Equatable {
         .hoverTooltip("This session is controlled by an MCP agent")
     }
 
-    func queueComposerMessageFromEditor() -> Bool {
-        guard let target = renderedSubmitTarget, !isSubmissionPending else { return false }
-        let tabID = target.tabID
-        let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))
-        guard native?.hasMarkedText != true else { return true }
-        let liveText = native?.text ?? localInputText
-        setLocalInputText(liveText)
-        actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        return queueComposerSnapshot(target, text: liveText, onlyForFollowUp: false)
-    }
-
-    private func triggerAlternateFollowUpFromEditor() -> Bool {
-        guard props.canQueueWhileRunning else { return false }
-        switch globalSettings.agentFollowUpBehavior() {
-        case .steer:
-            return queueComposerMessageFromEditor()
+    private func triggerFollowUpShortcut(_ key: AgentComposerProps.FollowUpKey) -> Bool {
+        guard actions.submitDraft == nil,
+              let action = props.followUpAction(
+                  for: key, behavior: globalSettings.agentFollowUpBehavior(), shortcutsEnabled: LocalKeyboardShortcut.isEnabled
+              ) else { return false }
+        retireUnownedSubmissionLatch()
+        guard let target = renderedSubmitTarget, !isSubmissionPending,
+              let native = nativeComposerEditor.snapshot(matching: AnyHashable(target.tabID)), !native.hasMarkedText else { return false }
+        let hasText = !native.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        switch action {
         case .queue:
-            return steerComposerMessageFromEditor()
+            guard hasText || hasPendingAttachments || props.hasSelectedWorkflow else { return false }
+            setLocalInputText(native.text)
+            actions.storeDraft(target.tabID, native.text, acknowledgedDraftRestorationSequenceByTab[target.tabID] ?? 0)
+            return queueComposerSnapshot(target, text: native.text, intent: .explicit)
+        case .steer:
+            guard hasText || hasPendingAttachments else { return false }
+            guard actions.canSteerMessage(target) else {
+                showSteeringUnsupportedNotice("This turn can’t be steered right now. Press Return to queue the message.")
+                return true
+            }
+            submitMessage(rawDraftSnapshot: native.text, restoreFocus: true, trigger: .steerOverride)
+            return true
         }
     }
 
-    private func steerComposerMessageFromEditor() -> Bool {
-        guard !isSubmissionPending,
-              let tabID = currentTabID,
-              let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID)),
-              !native.hasMarkedText else { return false }
-        let trimmed = native.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || hasPendingAttachments else { return false }
-        submitMessage(rawDraftSnapshot: native.text, restoreFocus: true, manual: false)
-        return true
-    }
-
-    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, onlyForFollowUp: Bool) -> Bool {
+    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, intent: AgentComposerActions.QueueIntent) -> Bool {
         let revision = submissionLatch.inputRevision
-        switch actions.queueMessage(target, text, onlyForFollowUp) {
+        switch actions.queueMessage(target, text, intent) {
         case .queued:
             if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
                 setLocalInputText("", isExternalUpdate: true)
@@ -971,6 +966,7 @@ private struct AgentComposerPendingInteractionObserver: View {
 private struct AgentComposerPlaceholderOverlay: View {
     let basePlaceholder: String
     let canQueueWhileRunning: Bool
+    let canSteerWhileRunning: Bool
     let font: Font
     private let globalSettings = GlobalSettingsStore.shared
     private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
@@ -979,13 +975,18 @@ private struct AgentComposerPlaceholderOverlay: View {
         guard canQueueWhileRunning, basePlaceholder == "Send a message..." else {
             return basePlaceholder
         }
+        let behavior = globalSettings.agentFollowUpBehavior()
+        guard shortcutDisplay.shortcutsEnabled else {
+            return behavior == .queue ? "Queue follow-up…" : basePlaceholder
+        }
         let alternateKey = shortcutDisplay.localLabel(for: .queueMessage)
-        switch globalSettings.agentFollowUpBehavior() {
+        switch behavior {
         case .steer:
             let queueHint = alternateKey.isEmpty ? "Tab" : "Tab or \(alternateKey)"
-            return "Steer active run… (\(queueHint) to queue)"
+            let action = canSteerWhileRunning ? "Steer active run" : "Send follow-up"
+            return "\(action)… (\(queueHint) to queue)"
         case .queue:
-            if alternateKey.isEmpty {
+            if alternateKey.isEmpty || !canSteerWhileRunning {
                 return "Queue follow-up…"
             }
             return "Queue follow-up… (\(alternateKey) to steer)"

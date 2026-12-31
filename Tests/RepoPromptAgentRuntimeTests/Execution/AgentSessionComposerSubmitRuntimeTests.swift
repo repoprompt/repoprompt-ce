@@ -31,6 +31,31 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         )
     }
 
+    func testExplicitSteerRequiresTheSameAttemptAndLiveProviderRoute() throws {
+        let (scope, session, command) = boundFixture()
+        let runID = UUID()
+        session.installRunID(runID)
+        session.beginRunAttempt(source: "composer-steer")
+        session.runState = .running
+        let attemptID = try XCTUnwrap(session.activeRunAttemptID)
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        let steer = AgentComposerSubmitAttempt(
+            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "steer", requiresActiveSteering: true
+        )
+        func route(approval: Bool = false, images: Bool = false) -> AgentSessionInputRouting {
+            .init(
+                provider: .cursor, state: .running, hasContinuation: false, hasImages: images,
+                hasApproval: approval, acpPromptAvailable: true
+            )
+        }
+        XCTAssertTrue(steer.permitsDelivery(runID: runID, runAttemptID: attemptID, routing: route()))
+        XCTAssertFalse(steer.permitsDelivery(runID: UUID(), runAttemptID: attemptID, routing: route()))
+        XCTAssertFalse(steer.permitsDelivery(runID: runID, runAttemptID: UUID(), routing: route()))
+        XCTAssertFalse(steer.permitsDelivery(runID: runID, runAttemptID: attemptID, routing: route(approval: true)))
+        XCTAssertFalse(steer.permitsDelivery(runID: runID, runAttemptID: attemptID, routing: route(images: true)))
+        XCTAssertTrue(attempt(target).permitsDelivery(runID: UUID(), runAttemptID: UUID(), routing: route(approval: true)))
+    }
+
     func testAdmittedComposerIgnoresPresenterDepartureAndStillHonorsStop() throws {
         let (scope, session, command) = boundFixture()
         let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))

@@ -966,15 +966,20 @@ private struct AgentFollowUpBehaviorDescription: View {
     private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     private var summaryText: String {
+        guard shortcutDisplay.shortcutsEnabled else {
+            return behavior == .queue
+                ? "Return queues a follow-up. Enable keyboard shortcuts to use Tab or the alternate action."
+                : "Return sends immediately when steering is available. Enable keyboard shortcuts to queue with Tab."
+        }
         let alternateKey = shortcutDisplay.localLabel(for: .queueMessage)
         switch behavior {
         case .steer:
             let alternate = alternateKey.isEmpty ? "Tab" : "Tab or \(alternateKey)"
-            return "Return sends immediately to steer the active turn. Press \(alternate) to queue a follow-up instead."
+            return "Return steers the active turn when supported. Press \(alternate) to queue a follow-up instead."
         case .queue:
             let alternate = alternateKey.isEmpty
-                ? "Use Send now on a queued item to steer immediately."
-                : "Press \(alternateKey) (or Send now on a queued item) to steer immediately."
+                ? "Use Send now on a queued item to steer when supported."
+                : "Press \(alternateKey) (or Send now on a queued item) to steer when supported."
             return "Return queues your message until the current turn finishes. \(alternate)"
         }
     }

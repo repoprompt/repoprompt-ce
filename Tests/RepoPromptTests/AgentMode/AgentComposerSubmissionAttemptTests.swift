@@ -1740,6 +1740,12 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
     private let lock = NSLock()
     private var models: [String?] = []
     private var submissions: [Submission] = []
+    private let rejectSteerWithSuccessor: Bool
+
+    init(rejectSteerWithSuccessor: Bool = false) {
+        self.rejectSteerWithSuccessor = rejectSteerWithSuccessor
+    }
+
     private var active = false
     private let stream = AsyncStream<CodexNativeSessionController.Event>.makeStream()
     var hasActiveThread: Bool {
@@ -1764,6 +1770,12 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt {
         lock.withLock { submissions.append(.init(text: text, attachments: attachments, expectedTurnID: expectedTurnID)) }
+        if rejectSteerWithSuccessor {
+            throw CodexTurnSteerError.expectedTurnMismatch(
+                expectedTurnID: expectedTurnID, actualTurnID: "new-turn",
+                failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+            )
+        }
         return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
     }
 
@@ -3385,8 +3397,29 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, cancelBeforeWrite: true)
     }
 
+    func testExplicitSteerRestoresDraftIfApprovalArrivesBehindTheCodexDispatchGate() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: false, steer: .approval)
+    }
+
+    func testExplicitSteerDoesNotQueueAfterCodexLosesItsTurnIdentity() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: false, steer: .lostTurn)
+    }
+
+    func testExplicitSteerDoesNotRetryOrQueueAfterCodexReportsASuccessorTurn() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: false, steer: .successor)
+    }
+
+    func testExplicitSteerReachesTheIntendedCodexTurnOnce() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: false, steer: .accepted)
+    }
+
+    private enum ExplicitSteerCase {
+        case accepted, approval, lostTurn, successor
+    }
+
     private func assertCanonicalMidTurnCodexDispatch(
-        withAttachment: Bool, bootstrapReady: Bool = true, cancelDuringSetup: Bool = false, cancelBeforeWrite: Bool = false
+        withAttachment: Bool, bootstrapReady: Bool = true, cancelDuringSetup: Bool = false, cancelBeforeWrite: Bool = false,
+        steer: ExplicitSteerCase? = nil
     ) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CanonicalMidTurnCodexPositive-\(UUID().uuidString)", isDirectory: true)
@@ -3494,7 +3527,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                 return false
             })
         }
-        let controller = ComposerRoutingCodexController()
+        let controller = ComposerRoutingCodexController(rejectSteerWithSuccessor: steer == .successor)
         _ = try await controller.startOrResume(existing: nil, baseInstructions: "", model: "gpt-5.4", reasoningEffort: nil, serviceTier: nil)
         session.codexController = controller
         session.codexConversationID = "row1-thread-1"
@@ -3554,6 +3587,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let predecessorTicket = serialGate.issueTicket()
         defer { serialGate.finish(predecessorTicket) }
         let secondPrompt = "Second mid-turn input"
+        if steer != nil { agent.storeDraftText(for: sourceTab.id, secondPrompt) }
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("canonical Codex Row 1 publishes submit target") {
             presentedTarget = agent.makeComposerSubmitTarget(tabID: sourceTab.id, session: session)
@@ -3561,7 +3595,8 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         }
         let target = try XCTUnwrap(presentedTarget)
         let attempt = AgentComposerSubmitAttempt(
-            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: secondPrompt
+            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: secondPrompt,
+            requiresActiveSteering: steer != nil
         )
         guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
             return XCTFail("Canonical Codex composer failed to claim Row 1 second input")
@@ -3580,6 +3615,9 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             session.appendItem(.assistant("Active turn is streaming", sequenceIndex: session.nextSequenceIndex))
         }
 
+        if steer != nil { XCTAssertEqual(session.draftText, "") }
+        if steer == .approval { session.runState = .waitingForApproval }
+        if steer == .lostTurn { session.codexAuthoritativeActiveTurn = nil }
         // Join the queued producer before checking the complete set of physical dispatches.
         let drainTicket = serialGate.issueTicket()
         var drained = false
@@ -3594,6 +3632,15 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         serialGate.finish(predecessorTicket)
         try await AsyncTestWait.waitUntil("queued second input producer drains", timeout: 5) { drained }
         await drain.value
+        if let steer, steer != .accepted {
+            let attemptedTurnIDs = controller.submittedTurns.map(\.expectedTurnID)
+            XCTAssertEqual(attemptedTurnIDs, steer == .successor ? ["row1-active-turn"] : [])
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertEqual(session.draftText, secondPrompt)
+            XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == secondPrompt })
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+            return
+        }
         if !bootstrapReady || cancelBeforeWrite {
             XCTAssertEqual(observerCancellations, cancelBeforeWrite ? 1 : 0)
             XCTAssertEqual(bootstrapAttempts, bootstrapReady ? 0 : 1)

@@ -40,7 +40,7 @@ extension AgentModeViewModel {
 
     /// Mouse Send and Return share this preparation boundary; dispatch still requires a fresh claim.
     /// A second explicit send accepts the visible draft in every phase, including failure and clarification.
-    func prepareRepromptForComposerSend(target: AgentComposerSubmitTarget, text: String) -> Bool {
+    func prepareRepromptForComposerSend(target: AgentComposerSubmitTarget, text: String, allowsNewRewrite: Bool = true) -> Bool {
         guard let session = sessions[target.tabID], currentTabID == target.tabID,
               makeComposerSubmitTarget(tabID: target.tabID, session: session) == target,
               session.draftText == text else { return true }
@@ -54,7 +54,9 @@ extension AgentModeViewModel {
             keepRepromptRewrite(tabID: target.tabID)
             return false
         }
-        return beginComposerReprompt(target: target, text: text)
+        // An explicit steer accepts the visible draft. Starting a fresh rewrite here
+        // would let auto-send acquire a new target after the original turn ends.
+        return allowsNewRewrite && beginComposerReprompt(target: target, text: text)
     }
 
     /// Returns true when this Send is preparation (or is blocked by an unfinished preparation).
@@ -90,7 +92,7 @@ extension AgentModeViewModel {
         guard let session = sessions[target.tabID], currentTabID == target.tabID,
               makeComposerSubmitTarget(tabID: target.tabID, session: session) == target else { return true }
         // Without a resolved model a preparation can only fail. Ordinary Return sends the draft
-        // as typed (the pill already shows why Re-prompt is unavailable); explicit Cmd-Return still
+        // as typed (the pill already shows why Re-prompt is unavailable); explicit Re-prompt still
         // reports the failure. No other model is substituted, so a saved choice is never overridden.
         let resolution = repromptModelResolution(session: session)
         if !forceReview {
@@ -267,7 +269,7 @@ extension AgentModeViewModel {
         }
     }
 
-    /// Cmd-Return is local, explicit Review preparation even when the pill is off.
+    /// Re-prompt draft again is local, explicit Review preparation even when the pill is off.
     /// Pending interactive reviews retain ownership of their existing keyboard shortcuts.
     @discardableResult
     func requestComposerRepromptAgain(target: AgentComposerSubmitTarget, text: String) -> Bool {

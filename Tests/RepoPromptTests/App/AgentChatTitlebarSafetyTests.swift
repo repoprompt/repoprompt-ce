@@ -2488,6 +2488,22 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         XCTAssertEqual(KeyboardShortcuts.getShortcut(for: name), name.defaultShortcut)
     }
 
+    func testNewComposerReturnDefaultsYieldToSavedKeypadBindings() {
+        let assigned = KeyboardShortcuts.Name("existing-return-\(UUID())")
+        let raw = "new-return-\(UUID())"
+        defer {
+            KeyboardShortcuts.setShortcut(nil, for: assigned)
+            KeyboardShortcuts.setShortcut(nil, for: .init(raw))
+        }
+        let recorded = KeyboardShortcuts.Shortcut(carbonKeyCode: kVK_ANSI_KeypadEnter, carbonModifiers: cmdKey | shiftKey)
+        KeyboardShortcuts.setShortcut(recorded, for: assigned)
+        XCTAssertTrue(LocalKeyboardShortcut.sameBinding(recorded, .init(.return, modifiers: [.command, .shift])))
+        let added = KeyboardShortcuts.Name.sessionAction(raw, default: .init(.return, modifiers: [.command, .shift]))
+        XCTAssertNil(KeyboardShortcuts.getShortcut(for: added))
+        XCTAssertEqual(KeyboardShortcuts.getShortcut(for: assigned), recorded)
+        XCTAssertFalse(LocalKeyboardShortcut.sameBinding(recorded, .init(.return, modifiers: .command)))
+    }
+
     func testNewDefaultsYieldToSavedCustomAssignmentsAndPreserveExplicitClears() {
         let existing = KeyboardShortcuts.Name("shortcut-test-existing-\(UUID())")
         let raw = "shortcut-test-new-\(UUID())"

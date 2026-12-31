@@ -169,7 +169,8 @@ extension AgentModeViewModel {
             expectedRunAttemptID: expectedRunAttemptID,
             expectedSubmissionToken: resolvedSession.composerSubmissionToken,
             expectedInitialStartLocation: expectedInitialStartLocation,
-            expectedWriterIdentity: writerIdentity
+            expectedWriterIdentity: writerIdentity,
+            expectedCodexTurn: resolvedSession.selectedAgent == .codexExec ? resolvedSession.codexAuthoritativeActiveTurn : nil
         )
     }
 

@@ -34,5 +34,9 @@ final class AgentFollowUpBehaviorPersistenceTests: XCTestCase {
         try file.save(futureDoc)
         let unknownValueStore = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: file.fileURL))
         XCTAssertEqual(unknownValueStore.agentFollowUpBehavior(), .steer)
+        unknownValueStore.setClaudeWakeCompactionThresholdPercent(75)
+        let saved = try XCTUnwrap(file.load().scalarPreferences?.agentMode)
+        XCTAssertEqual(saved.claudeWakeCompactionThresholdPercent, 75)
+        XCTAssertEqual(saved.agentFollowUpBehavior, "future-mode", "Editing a different preference must preserve future values")
     }
 }

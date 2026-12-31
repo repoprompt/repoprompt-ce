@@ -809,6 +809,7 @@ struct CustomTextField: NSViewRepresentable {
         textView.commandReturnMatcher = nil
         textView.queueReturnHandler = nil
         textView.queueReturnMatcher = nil
+        textView.tabQueueHandler = nil
         textView.hasActiveOverlayProvider = nil
         textView.readOnlyReturnHandler = nil
         textView.beginUserEditingHandler = nil

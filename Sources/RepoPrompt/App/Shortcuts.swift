@@ -40,11 +40,11 @@ extension KeyboardShortcuts.Name {
 
     // MARK: - Composer-local commands
 
-    // These were fixed keys before becoming configurable, so they keep their defaults unconditionally.
+    // New combinations yield to saved bindings. Preserve recorded assignments and explicit clears.
     // They are matched by the focused view, never registered with Carbon; see `LocalKeyboardShortcut`.
 
     /// Re-prompt the composer draft again (default ⇧⌘↩; pairs with ⇧⌘O).
-    static let repromptDraft = Self("repromptDraft", default: .init(.return, modifiers: [.command, .shift]))
+    static let repromptDraft = sessionAction("repromptDraft", default: .init(.return, modifiers: [.command, .shift]))
     /// Send the original text while a Re-prompt is shown (formerly fixed ⇧⌘O).
     static let repromptSendOriginal = Self("repromptSendOriginal", default: .init(.o, modifiers: [.command, .shift]))
     /// Trigger the opposite follow-up action while a run is active (Queue ↔ Steer; default ⌘↩).
@@ -89,7 +89,8 @@ extension KeyboardShortcuts.Name {
             guard key.hasPrefix(prefix),
                   let name = Self(rawValue: String(key.dropFirst(prefix.count)))
             else { return false }
-            return name.rawValue != rawValue && KeyboardShortcuts.getShortcut(for: name) == shortcut
+            guard name.rawValue != rawValue, let assigned = KeyboardShortcuts.getShortcut(for: name) else { return false }
+            return LocalKeyboardShortcut.sameBinding(assigned, shortcut)
         }
         let name = Self(rawValue, default: shortcut)
         if occupied { KeyboardShortcuts.setShortcut(nil, for: name) }

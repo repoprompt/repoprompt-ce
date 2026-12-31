@@ -485,11 +485,18 @@ extension AgentModeViewModel {
             scheduledProviderSwitchSubmission?(task)
             return .submitted // Existing sync ingress means scheduled; claimed/MCP callers await it.
         }
-        if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: canonicalHost?.scope.linkExecution ?? linkExecutionRuntime) {
+        // Preparation can suspend. Do not retarget an explicit steer to a successor
+        // or turn it into a hidden follow-up if approval is now required.
+        let links = canonicalHost?.scope.linkExecution ?? linkExecutionRuntime
+        let composerAttempt = providerSwitchClaim?.attempt
+        if composerAttempt?.permitsDelivery(to: session, links: links, hasImages: !attachmentsToSend.isEmpty) == false {
+            return .blocked(message: Self.staleComposerSubmitTargetMessage)
+        }
+        if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: links) {
             return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
         }
         if !canonicalLocalDispatch, !taggedFilesToSend.isEmpty,
-           (canonicalHost?.scope.linkExecution ?? linkExecutionRuntime).inputRouting(for: session, hasImages: !attachmentsToSend.isEmpty).composer == .followUp
+           links.inputRouting(for: session, hasImages: !attachmentsToSend.isEmpty).composer == .followUp
         {
             return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
         }
@@ -761,7 +768,8 @@ extension AgentModeViewModel {
                 origin: codexAttemptID.map(TabSession.CodexFallbackOrigin.mcp) ?? .manual,
                 dispatchTicket: dispatchTicket,
                 stopFence: producerStopFence,
-                isLocalUserInput: isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
+                isLocalUserInput: isLocalComposerInput && managedTurn == nil && codexAttemptID == nil,
+                requiredSteerTurn: composerAttempt?.requiresActiveSteering == true ? composerAttempt?.target.expectedCodexTurn : nil
             )
             // The exact run a managed steer was classified to steer. If it settles before dispatch,
             // the steer is withdrawn rather than becoming a new turn outside the durable idle path.
@@ -805,6 +813,7 @@ extension AgentModeViewModel {
                 // must not receive direction the grant never covered, and a run that settled in
                 // between must not be restarted from here. Either refusal withdraws the row below.
                 let dispatchIsCurrent = preparedTurnIsCurrent() && producerStopFence.permitsStart(of: session)
+                    && composerAttempt?.permitsDelivery(to: session, links: links, hasImages: !attachmentsToSend.isEmpty) != false
                     && managedTurn.map { turn in
                         let currentEndpoint = originalHost.workspaceActivation != nil
                             ? originalScope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID)

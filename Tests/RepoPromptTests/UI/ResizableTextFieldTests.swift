@@ -541,12 +541,14 @@ final class ResizableTextFieldTests: XCTestCase {
 
     func testTabQueueShortcutRespectsActiveIdleOverlayIMEAndModifiers() throws {
         var tabQueueCalls = 0
-        var isRunning = true
+        var props = AgentComposerProps.empty
+        props.canQueueWhileRunning = true
+        var shortcutsEnabled = true
         var overlayActive = false
         let fixture = try ResizableTextFieldHostingFixture(
             initialText: "follow up",
             onTabQueue: {
-                guard isRunning else { return false }
+                guard props.followUpAction(for: .tab, behavior: .steer, shortcutsEnabled: shortcutsEnabled) == .queue else { return false }
                 tabQueueCalls += 1
                 return true
             }
@@ -576,7 +578,11 @@ final class ResizableTextFieldTests: XCTestCase {
         fixture.completeMarkedText()
 
         // Idle fallthrough: handler returns false so AppKit handles Tab normally on press and repeat.
-        isRunning = false
+        shortcutsEnabled = false
+        try fixture.sendTab()
+        XCTAssertEqual(tabQueueCalls, 1, "Tab must honor the master switch")
+        shortcutsEnabled = true
+        props.canQueueWhileRunning = false
         let textBeforeIdleTab = fixture.textView.string
         fixture.textView.setSelectedRange(NSRange(location: textBeforeIdleTab.utf16.count, length: 0))
         try fixture.sendTab()
@@ -587,6 +593,10 @@ final class ResizableTextFieldTests: XCTestCase {
             textBeforeIdleTab + "\t\t",
             "Idle Tab initial press and key repeat must both fall through to AppKit"
         )
+        let retained = fixture.textView
+        XCTAssertNotNil(retained.tabQueueHandler)
+        fixture.tearDown()
+        XCTAssertNil(retained.tabQueueHandler, "Dismantled editors must release their composer")
     }
 
     func testNativeSnapshotTracksVisibleTextAndCompositionForTheRenderedIdentity() throws {

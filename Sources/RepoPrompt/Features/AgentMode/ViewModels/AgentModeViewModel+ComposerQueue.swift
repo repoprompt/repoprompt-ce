@@ -32,19 +32,32 @@ extension AgentModeViewModel {
         return rewrite?.isBusy != true && rewrite != .clarifying && draftRuntime.canEditQueue(for: session)
     }
 
+    /// A reply to a waiting provider belongs to its continuation, not a later turn.
+    func isComposerFollowUp(for session: TabSession) -> Bool {
+        guard session.runState.isActive else { return false }
+        guard session.runState == .waitingForUser else { return true }
+        return runtimeSessionStore.linkExecution?.inputRouting(
+            for: session, hasImages: !session.pendingFileAttachments.isEmpty
+        ).composer == .followUp
+    }
+
     func canQueueComposerMessage(for session: TabSession) -> Bool {
-        guard canEditQueue(session), session.runState.isActive else { return false }
-        if session.runState == .waitingForUser {
-            guard runtimeSessionStore.linkExecution?.inputRouting(
-                for: session, hasImages: !session.pendingFileAttachments.isEmpty
-            ).composer == .followUp else { return false }
-        }
+        guard canEditQueue(session), isComposerFollowUp(for: session) else { return false }
         if session.selectedAgent == .codexExec {
             return !session.isCodexComputerUseArmed && session.codexControllerFeatureState?.computerUseEnabled != true
                 && !codexCoordinator.isCodexCompactionInFlight(session: session)
         }
         return session.selectedAgent.usesClaudeNativeRuntime
             || (session.selectedAgent.acpProviderID != nil && session.acpController != nil)
+    }
+
+    /// An explicit Steer must not fall through to an uneditable, provider-only follow-up.
+    func canSteerComposerMessage(for session: TabSession) -> Bool {
+        guard session.runID != nil, canQueueComposerMessage(for: session),
+              !runtimeSessionStore.continuation.hasPendingStarts(for: session),
+              let links = runtimeSessionStore.linkExecution else { return false }
+        if session.selectedAgent == .codexExec, codexCoordinator.steerableTurn(for: session) == nil { return false }
+        return links.inputRouting(for: session, hasImages: !session.pendingFileAttachments.isEmpty).supportsExplicitSteering
     }
 
     func canPromoteQueuedComposerMessage(for session: TabSession) -> Bool {
