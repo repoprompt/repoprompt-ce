@@ -40,6 +40,29 @@ public struct GitPattern: Sendable {
     /// Conservative metadata used to avoid full wildcard matching when a path
     /// cannot possibly match this pattern.
     package let prefilter: GitPatternPrefilter
+
+    /// Precomputed base pattern when `pattern` ends with `"/**"` (non-empty),
+    /// avoiding repeated `String(pat.pattern.dropLast(3))` allocations on the hot path.
+    package let trailingDoubleStarBasePattern: String?
+
+    package init(
+        pattern: String,
+        isNegation: Bool,
+        directoryOnly: Bool,
+        absolute: Bool,
+        prefilter: GitPatternPrefilter
+    ) {
+        self.pattern = pattern
+        self.isNegation = isNegation
+        self.directoryOnly = directoryOnly
+        self.absolute = absolute
+        self.prefilter = prefilter
+        if pattern.hasSuffix("/**"), pattern.count > 3 {
+            trailingDoubleStarBasePattern = String(pattern.dropLast(3))
+        } else {
+            trailingDoubleStarBasePattern = nil
+        }
+    }
 }
 
 package enum GitPatternPrefilter: Equatable {
@@ -281,24 +304,67 @@ public struct CompiledIgnoreRules: Sendable {
             let lastCandidateIndex = isDirectory ? components.count - 1 : components.count - 2
             guard lastCandidateIndex >= 0 else { return false }
 
-            for i in 0 ... lastCandidateIndex {
-                let directoryComps = Array(components[0 ... i])
-                let directoryPath = directoryComps.joined(separator: "/")
-                if matchesTrailingDoubleStarBase(path: directoryPath, components: directoryComps, isDirectory: true, pat: pat) {
-                    return true
+            // Reuse a single stack-allocated NUL-terminated UTF-8 buffer and temporarily
+            // terminate each ancestor prefix in place to avoid O(depth) Array + joined String copies.
+            let utf8 = path.utf8
+            let byteCount = utf8.count
+            return withUnsafeTemporaryAllocation(of: CChar.self, capacity: byteCount + 1) { buffer in
+                var writeIndex = 0
+                for byte in utf8 {
+                    buffer[writeIndex] = CChar(bitPattern: byte)
+                    writeIndex += 1
                 }
-                if matchesScopedPattern(path: directoryPath, components: directoryComps, pattern: pat.pattern, absolute: pat.absolute) {
-                    return true
+                buffer[byteCount] = 0
+                guard let pathBase = buffer.baseAddress else { return false }
+
+                let matchCString: (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Bool = pat.absolute
+                    ? { isMatch(repo_gitignore_match_anchored($0, $1)) }
+                    : { isMatch(repo_gitignore_match_anywhere($0, $1)) }
+
+                return pat.pattern.withCString { patC in
+                    if let basePattern = pat.trailingDoubleStarBasePattern {
+                        return basePattern.withCString { basePatC in
+                            var prefixLen = 0
+                            for i in 0 ... lastCandidateIndex {
+                                if i > 0 { prefixLen += 1 }
+                                prefixLen += components[i].utf8.count
+                                let saved = buffer[prefixLen]
+                                buffer[prefixLen] = 0
+                                #if DEBUG
+                                    IgnoreDebugMetricsRecorder.recordTrailingDoubleStarBaseCheck()
+                                #endif
+                                let matched = matchCString(basePatC, pathBase) || matchCString(patC, pathBase)
+                                buffer[prefixLen] = saved
+                                if matched {
+                                    return true
+                                }
+                            }
+                            return false
+                        }
+                    }
+
+                    var prefixLen = 0
+                    for i in 0 ... lastCandidateIndex {
+                        if i > 0 { prefixLen += 1 }
+                        prefixLen += components[i].utf8.count
+                        let saved = buffer[prefixLen]
+                        buffer[prefixLen] = 0
+                        let matched = matchCString(patC, pathBase)
+                        buffer[prefixLen] = saved
+                        if matched {
+                            return true
+                        }
+                    }
+                    return false
                 }
             }
-            return false
         }
 
         // Regular patterns ------------------------------------------------------
-        if matchesTrailingDoubleStarBase(path: path, components: components, isDirectory: isDirectory, pat: pat) {
+        if matchesTrailingDoubleStarBase(path: path, isDirectory: isDirectory, pat: pat) {
             return true
         }
-        return matchesScopedPattern(path: path, components: components, pattern: pat.pattern, absolute: pat.absolute)
+        return matchesScopedPattern(path: path, pattern: pat.pattern, absolute: pat.absolute)
     }
 
     private func prefilterMayMatch(
@@ -318,30 +384,40 @@ public struct CompiledIgnoreRules: Sendable {
             return components.prefix(count).contains { $0 == name }
         case let .anchoredLiteralPath(literalPath):
             guard !literalPath.isEmpty else { return true }
-            return path == literalPath || path.hasPrefix(literalPath + "/")
+            return Self.pathMatchesOrHasDirectoryPrefix(path, prefix: literalPath)
         case let .anchoredDirectoryPrefix(directoryPath):
             guard !directoryPath.isEmpty else { return true }
-            return path == directoryPath || path.hasPrefix(directoryPath + "/")
+            return Self.pathMatchesOrHasDirectoryPrefix(path, prefix: directoryPath)
         case let .basenameSuffix(suffix):
             return components.contains { $0.hasSuffix(suffix) }
         }
+    }
+
+    @inline(__always)
+    private static func pathMatchesOrHasDirectoryPrefix(_ path: String, prefix: String) -> Bool {
+        let pathUTF8 = path.utf8
+        let prefixUTF8 = prefix.utf8
+        guard pathUTF8.count >= prefixUTF8.count else { return false }
+        if pathUTF8.count == prefixUTF8.count {
+            return pathUTF8.elementsEqual(prefixUTF8)
+        }
+        let boundary = pathUTF8.index(pathUTF8.startIndex, offsetBy: prefixUTF8.count)
+        return pathUTF8[boundary] == 0x2F && pathUTF8[..<boundary].elementsEqual(prefixUTF8)
     }
 
     private func directoryCandidateComponentCount(components: [Substring], isDirectory: Bool) -> Int {
         isDirectory ? components.count : max(components.count - 1, 0)
     }
 
-    private func matchesTrailingDoubleStarBase(path: String, components: [Substring], isDirectory: Bool, pat: GitPattern) -> Bool {
-        guard isDirectory, pat.pattern.hasSuffix("/**") else { return false }
-        let basePattern = String(pat.pattern.dropLast(3))
-        guard !basePattern.isEmpty else { return false }
+    private func matchesTrailingDoubleStarBase(path: String, isDirectory: Bool, pat: GitPattern) -> Bool {
+        guard isDirectory, let basePattern = pat.trailingDoubleStarBasePattern else { return false }
         #if DEBUG
             IgnoreDebugMetricsRecorder.recordTrailingDoubleStarBaseCheck()
         #endif
-        return matchesScopedPattern(path: path, components: components, pattern: basePattern, absolute: pat.absolute)
+        return matchesScopedPattern(path: path, pattern: basePattern, absolute: pat.absolute)
     }
 
-    private func matchesScopedPattern(path: String, components: [Substring], pattern: String, absolute: Bool) -> Bool {
+    private func matchesScopedPattern(path: String, pattern: String, absolute: Bool) -> Bool {
         absolute
             ? matchesPathAnchored(path, pattern)
             : matchesPathAnywhere(path, pattern)

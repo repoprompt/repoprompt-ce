@@ -628,6 +628,41 @@ private extension NSLock {
             XCTAssertEqual(decoded.authority, fixture.authority)
         }
 
+        func testManifestKeysPreserveDistinctCanonicalBytesForEquivalentUnicode() async throws {
+            let fixture = try await makeFixture()
+            func namespace(_ prefix: String) throws -> CodeMapRootManifestNamespace {
+                try CodeMapRootManifestNamespace(
+                    repositoryNamespace: fixture.namespace.repositoryNamespace,
+                    worktreeIdentity: fixture.namespace.worktreeIdentity,
+                    repositoryRelativeLoadedRootPrefix: prefix, objectFormat: .sha1,
+                    pipelineIdentity: fixture.namespace.pipelineIdentity,
+                    repositoryBindingEpoch: "repository", worktreeBindingEpoch: "worktree"
+                )
+            }
+            func authority(_ generation: String) throws -> CodeMapRootManifestAuthority {
+                try CodeMapRootManifestAuthority(
+                    authorityGeneration: 1, repositoryBindingEpoch: "repository", worktreeBindingEpoch: "worktree",
+                    layoutGeneration: generation, indexGeneration: "index", checkoutConfigurationGeneration: "checkout",
+                    attributeGeneration: "attributes", sparseGeneration: "sparse", metadataGeneration: "metadata"
+                )
+            }
+            let composed = "Caf\u{e9}"
+            let decomposed = "Cafe\u{301}"
+            let first = try namespace(composed)
+            let second = try namespace(decomposed)
+            XCTAssertNotEqual(first.storageDigestHex, second.storageDigestHex)
+            XCTAssertEqual(Set([first, second]).count, 2)
+            for key in [first, second] {
+                XCTAssertEqual(try CodeMapRootManifestNamespace(canonicalBytes: key.canonicalBytes), key)
+                let expected = try CodeMapSHA256Digest(bytes: Data(SHA256.hash(data: key.canonicalBytes)))
+                XCTAssertEqual(key.storageDigestHex, expected.lowercaseHex)
+            }
+            let a = try authority(composed)
+            let b = try authority(decomposed)
+            XCTAssertNotEqual(a.digest, b.digest)
+            XCTAssertEqual(Set([a, b]).count, 2)
+        }
+
         func testManifestRejectsNonAdjacentEquivalentPathsInByteOrder() async throws {
             let paths = ["Cafe\u{301}.swift", "Cafz.swift", "Caf\u{e9}.swift"]
             let fixture = try await makeFixture(paths: paths)

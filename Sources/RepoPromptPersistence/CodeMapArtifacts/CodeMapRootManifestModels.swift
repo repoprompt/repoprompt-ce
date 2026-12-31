@@ -51,6 +51,7 @@ package struct CodeMapRootManifestNamespace: Hashable {
     package let pipelineIdentity: CodeMapPipelineIdentity
     package let repositoryBindingEpoch: String
     package let worktreeBindingEpoch: String
+    package let storageDigestHex: String
 
     package init(
         repositoryNamespace: GitBlobRepositoryNamespace,
@@ -85,9 +86,21 @@ package struct CodeMapRootManifestNamespace: Hashable {
         self.pipelineIdentity = pipelineIdentity
         self.repositoryBindingEpoch = repositoryBindingEpoch
         self.worktreeBindingEpoch = worktreeBindingEpoch
-        guard canonicalBytes.count <= Self.maximumCanonicalByteCount else {
+        let encoded = Self.encodeCanonicalBytes(
+            repositoryNamespace: repositoryNamespace,
+            worktreeIdentity: worktreeIdentity,
+            repositoryRelativeLoadedRootPrefix: repositoryRelativeLoadedRootPrefix,
+            objectFormat: objectFormat,
+            schemaVersion: schemaVersion,
+            policyVersion: policyVersion,
+            pipelineIdentity: pipelineIdentity,
+            repositoryBindingEpoch: repositoryBindingEpoch,
+            worktreeBindingEpoch: worktreeBindingEpoch
+        )
+        guard encoded.count <= Self.maximumCanonicalByteCount else {
             throw CodeMapRootManifestModelError.inputTooLarge
         }
+        storageDigestHex = Data(SHA256.hash(data: encoded)).lowercaseHex
     }
 
     package init(canonicalBytes: Data) throws {
@@ -133,7 +146,40 @@ package struct CodeMapRootManifestNamespace: Hashable {
     }
 
     package var canonicalBytes: Data {
-        var writer = CodeMapRootManifestWriter()
+        Self.encodeCanonicalBytes(
+            repositoryNamespace: repositoryNamespace,
+            worktreeIdentity: worktreeIdentity,
+            repositoryRelativeLoadedRootPrefix: repositoryRelativeLoadedRootPrefix,
+            objectFormat: objectFormat,
+            schemaVersion: schemaVersion,
+            policyVersion: policyVersion,
+            pipelineIdentity: pipelineIdentity,
+            repositoryBindingEpoch: repositoryBindingEpoch,
+            worktreeBindingEpoch: worktreeBindingEpoch
+        )
+    }
+
+    private static func encodeCanonicalBytes(
+        repositoryNamespace: GitBlobRepositoryNamespace,
+        worktreeIdentity: String,
+        repositoryRelativeLoadedRootPrefix: String,
+        objectFormat: GitObjectFormat,
+        schemaVersion: UInt32,
+        policyVersion: UInt32,
+        pipelineIdentity: CodeMapPipelineIdentity,
+        repositoryBindingEpoch: String,
+        worktreeBindingEpoch: String
+    ) -> Data {
+        let pipelineBytes = pipelineIdentity.canonicalBytes
+        let capacity = Self.domain.utf8.count
+            + GitBlobRepositoryNamespace.encodedByteCount
+            + 4 + worktreeIdentity.utf8.count
+            + 4 + repositoryRelativeLoadedRootPrefix.utf8.count
+            + 1 + 4 + 4
+            + 4 + pipelineBytes.count
+            + 4 + repositoryBindingEpoch.utf8.count
+            + 4 + worktreeBindingEpoch.utf8.count
+        var writer = CodeMapRootManifestWriter(capacity: capacity)
         writer.append(Data(Self.domain.utf8))
         writer.append(repositoryNamespace.rawValue.canonicalHexData)
         writer.appendString(worktreeIdentity)
@@ -141,14 +187,10 @@ package struct CodeMapRootManifestNamespace: Hashable {
         writer.append(objectFormat.manifestTag)
         writer.append(schemaVersion)
         writer.append(policyVersion)
-        writer.appendLengthPrefixed(pipelineIdentity.canonicalBytes)
+        writer.appendLengthPrefixed(pipelineBytes)
         writer.appendString(repositoryBindingEpoch)
         writer.appendString(worktreeBindingEpoch)
         return writer.data
-    }
-
-    package var storageDigestHex: String {
-        Data(SHA256.hash(data: canonicalBytes)).lowercaseHex
     }
 
     package var shard: String {
@@ -227,6 +269,9 @@ package struct CodeMapRootManifestAuthority: Hashable {
     package let attributeGeneration: String
     package let sparseGeneration: String
     package let metadataGeneration: String
+    /// Precomputed SHA-256 digest of `canonicalBytes`. Stored once on init because
+    /// `CodeMapRootManifestRecord.decodeCanonical` reads `authority.digest` for every record.
+    package let digest: CodeMapSHA256Digest
 
     package init(
         authorityGeneration: UInt64,
@@ -239,18 +284,15 @@ package struct CodeMapRootManifestAuthority: Hashable {
         sparseGeneration: String,
         metadataGeneration: String
     ) throws {
-        let values = [
-            repositoryBindingEpoch,
-            worktreeBindingEpoch,
-            layoutGeneration,
-            indexGeneration,
-            checkoutConfigurationGeneration,
-            attributeGeneration,
-            sparseGeneration,
-            metadataGeneration
-        ]
         guard authorityGeneration > 0,
-              values.allSatisfy(CodeMapRootManifestNamespace.isBoundedAuthorityString)
+              CodeMapRootManifestNamespace.isBoundedAuthorityString(repositoryBindingEpoch),
+              CodeMapRootManifestNamespace.isBoundedAuthorityString(worktreeBindingEpoch),
+              CodeMapRootManifestNamespace.isBoundedAuthorityString(layoutGeneration),
+              CodeMapRootManifestNamespace.isBoundedAuthorityString(indexGeneration),
+              CodeMapRootManifestNamespace.isBoundedAuthorityString(checkoutConfigurationGeneration),
+              CodeMapRootManifestNamespace.isBoundedAuthorityString(attributeGeneration),
+              CodeMapRootManifestNamespace.isBoundedAuthorityString(sparseGeneration),
+              CodeMapRootManifestNamespace.isBoundedAuthorityString(metadataGeneration)
         else {
             throw CodeMapRootManifestModelError.invalidAuthority
         }
@@ -263,6 +305,18 @@ package struct CodeMapRootManifestAuthority: Hashable {
         self.attributeGeneration = attributeGeneration
         self.sparseGeneration = sparseGeneration
         self.metadataGeneration = metadataGeneration
+        let encoded = Self.encodeCanonicalBytes(
+            authorityGeneration: authorityGeneration,
+            repositoryBindingEpoch: repositoryBindingEpoch,
+            worktreeBindingEpoch: worktreeBindingEpoch,
+            layoutGeneration: layoutGeneration,
+            indexGeneration: indexGeneration,
+            checkoutConfigurationGeneration: checkoutConfigurationGeneration,
+            attributeGeneration: attributeGeneration,
+            sparseGeneration: sparseGeneration,
+            metadataGeneration: metadataGeneration
+        )
+        digest = try CodeMapSHA256Digest(bytes: Data(SHA256.hash(data: encoded)))
     }
 
     fileprivate init(canonicalBytes: Data) throws {
@@ -287,7 +341,41 @@ package struct CodeMapRootManifestAuthority: Hashable {
     }
 
     fileprivate var canonicalBytes: Data {
-        var writer = CodeMapRootManifestWriter()
+        Self.encodeCanonicalBytes(
+            authorityGeneration: authorityGeneration,
+            repositoryBindingEpoch: repositoryBindingEpoch,
+            worktreeBindingEpoch: worktreeBindingEpoch,
+            layoutGeneration: layoutGeneration,
+            indexGeneration: indexGeneration,
+            checkoutConfigurationGeneration: checkoutConfigurationGeneration,
+            attributeGeneration: attributeGeneration,
+            sparseGeneration: sparseGeneration,
+            metadataGeneration: metadataGeneration
+        )
+    }
+
+    private static func encodeCanonicalBytes(
+        authorityGeneration: UInt64,
+        repositoryBindingEpoch: String,
+        worktreeBindingEpoch: String,
+        layoutGeneration: String,
+        indexGeneration: String,
+        checkoutConfigurationGeneration: String,
+        attributeGeneration: String,
+        sparseGeneration: String,
+        metadataGeneration: String
+    ) -> Data {
+        let capacity = Self.domain.utf8.count
+            + 8
+            + 4 + repositoryBindingEpoch.utf8.count
+            + 4 + worktreeBindingEpoch.utf8.count
+            + 4 + layoutGeneration.utf8.count
+            + 4 + indexGeneration.utf8.count
+            + 4 + checkoutConfigurationGeneration.utf8.count
+            + 4 + attributeGeneration.utf8.count
+            + 4 + sparseGeneration.utf8.count
+            + 4 + metadataGeneration.utf8.count
+        var writer = CodeMapRootManifestWriter(capacity: capacity)
         writer.append(Data(Self.domain.utf8))
         writer.append(authorityGeneration)
         writer.appendString(repositoryBindingEpoch)
@@ -299,10 +387,6 @@ package struct CodeMapRootManifestAuthority: Hashable {
         writer.appendString(sparseGeneration)
         writer.appendString(metadataGeneration)
         return writer.data
-    }
-
-    package var digest: CodeMapSHA256Digest {
-        try! CodeMapSHA256Digest(bytes: Data(SHA256.hash(data: canonicalBytes)))
     }
 }
 
@@ -1047,7 +1131,15 @@ private extension GitObjectFormat {
 }
 
 private struct CodeMapRootManifestWriter {
-    private(set) var data = Data()
+    private(set) var data: Data
+
+    init(capacity: Int = 0) {
+        var data = Data()
+        if capacity > 0 {
+            data.reserveCapacity(capacity)
+        }
+        self.data = data
+    }
 
     mutating func append(_ value: UInt8) {
         data.append(value)
@@ -1103,13 +1195,25 @@ private struct CodeMapRootManifestReader {
     }
 
     mutating func readUInt32() throws -> UInt32 {
-        let bytes = try readData(count: 4)
-        return bytes.reduce(into: UInt32(0)) { $0 = ($0 << 8) | UInt32($1) }
+        guard data.count - offset >= 4 else { throw CodeMapRootManifestModelError.corruptRecord }
+        let base = data.startIndex + offset
+        let b0 = UInt32(data[base])
+        let b1 = UInt32(data[base + 1])
+        let b2 = UInt32(data[base + 2])
+        let b3 = UInt32(data[base + 3])
+        offset += 4
+        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
     }
 
     mutating func readUInt64() throws -> UInt64 {
-        let bytes = try readData(count: 8)
-        return bytes.reduce(into: UInt64(0)) { $0 = ($0 << 8) | UInt64($1) }
+        guard data.count - offset >= 8 else { throw CodeMapRootManifestModelError.corruptRecord }
+        let base = data.startIndex + offset
+        var value: UInt64 = 0
+        for i in 0 ..< 8 {
+            value = (value << 8) | UInt64(data[base + i])
+        }
+        offset += 8
+        return value
     }
 
     mutating func readData(count: Int) throws -> Data {
