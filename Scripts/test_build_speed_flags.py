@@ -443,5 +443,212 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
                     self.assertEqual(initial.key, reconstructed.key)
 
 
+class CrossWorktreeDependencySeedTests(unittest.TestCase):
+    @staticmethod
+    def _populate_resolved_build(repo: Path) -> None:
+        build = repo / ".build"
+        (repo / "Package.swift").write_text("// manifest\n")
+        (repo / "Package.resolved").write_text('{"pins": [{"identity": "swift-log"}], "version": 3}\n')
+        (repo / "Vendor/Sparkle/Sparkle.xcframework").mkdir(parents=True)
+        (build / "repositories/swift-log-abc123/objects").mkdir(parents=True)
+        (build / "artifacts/repoprompt-remote/Iroh.xcframework").mkdir(parents=True)
+        git_dir = build / "checkouts/swift-log/.git"
+        (git_dir / "objects/info").mkdir(parents=True)
+        cfg = git_dir / "config"
+        cfg.write_text(f'[remote "origin"]\n\turl = {repo}/.build/repositories/swift-log-abc123\n')
+        os.chmod(cfg, 0o444)
+        alt = git_dir / "objects/info/alternates"
+        alt.write_text(f"{repo}/.build/repositories/swift-log-abc123/objects\n")
+        os.chmod(alt, 0o444)
+        ws = {
+            "version": 7,
+            "object": {
+                "artifacts": [
+                    {"path": f"{repo}/.build/artifacts/repoprompt-remote/Iroh.xcframework"},
+                    {"path": f"{repo}/Vendor/Sparkle/Sparkle.xcframework"},
+                ],
+                "dependencies": [{"subpath": "swift-log"}],
+            },
+        }
+        (build / "workspace-state.json").write_text(json.dumps(ws, indent=2))
+
+    @staticmethod
+    def _copy_clone(src: Path, dst: Path) -> bool:
+        import shutil
+        shutil.copytree(src, dst)
+        return True
+
+    def test_cross_worktree_dependency_seed_publishes_relocates_and_quarantines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache_root = root / "cache"
+            repo_a = root / "worktree-a"
+            repo_b = root / "worktree-b"
+            repo_c = root / "worktree-c"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            repo_c.mkdir()
+            self._populate_resolved_build(repo_a)
+
+            probe = lambda: {"swiftVersion": "6.4.4", "sdkBuild": "26A1"}
+            mgr_a = conductor.BuildCacheManager(
+                repo_a, store_root=cache_root, probe_provider=probe, clone_runner=self._copy_clone
+            )
+            ctx_a = mgr_a.prepare("swift-build", {"product": "RepoPrompt"}, {})
+            self.assertIsNotNone(ctx_a)
+            self.assertEqual(ctx_a.status["state"], "warmLocal")
+
+            pub = mgr_a.publish_dependency_seed(ctx_a)
+            self.assertEqual(pub["state"], "published")
+            dep_key = pub["key"]
+            # Repeat publish hits the shared-lock fast path without re-cloning.
+            repeat = mgr_a.publish_dependency_seed(ctx_a)
+            self.assertEqual(repeat["state"], "alreadyPublished")
+            self.assertEqual(repeat["key"], dep_key)
+
+            # Brand-new cold worktree B with same Package.resolved gets seededDependencies.
+            (repo_b / "Package.swift").write_text("// manifest with different targets\n")
+            (repo_b / "Package.resolved").write_text((repo_a / "Package.resolved").read_text())
+            (repo_b / "Vendor/Sparkle/Sparkle.xcframework").mkdir(parents=True)
+            mgr_b = conductor.BuildCacheManager(
+                repo_b, store_root=cache_root, probe_provider=probe, clone_runner=self._copy_clone
+            )
+            ctx_b = mgr_b.prepare(
+                "test",
+                {"module": "RepoPromptFoundationTests"},
+                {"REPOPROMPT_DEFAULT_BUILD_SYSTEM": "swiftbuild"},
+            )
+            self.assertIsNotNone(ctx_b)
+            self.assertTrue(ctx_b.seeded)
+            self.assertEqual(ctx_b.seed_key, dep_key)
+            self.assertEqual(ctx_b.status["state"], "seededDependencies")
+            self.assertEqual(ctx_b.status["dependencyKey"], dep_key)
+
+            # Verify workspace-state.json and read-only git metadata were relocated to repo_b.
+            relocated_ws = json.loads((repo_b / ".build/workspace-state.json").read_text())
+            self.assertEqual(
+                [a["path"] for a in relocated_ws["object"]["artifacts"]],
+                [
+                    f"{repo_b}/.build/artifacts/repoprompt-remote/Iroh.xcframework",
+                    f"{repo_b}/Vendor/Sparkle/Sparkle.xcframework",
+                ],
+            )
+            cfg_b = repo_b / ".build/checkouts/swift-log/.git/config"
+            alt_b = repo_b / ".build/checkouts/swift-log/.git/objects/info/alternates"
+            self.assertIn(f"{repo_b}/.build/repositories/swift-log-abc123", cfg_b.read_text())
+            self.assertNotIn(str(repo_a), cfg_b.read_text())
+            self.assertEqual(alt_b.read_text().strip(), f"{repo_b}/.build/repositories/swift-log-abc123/objects")
+            self.assertEqual(cfg_b.lstat().st_mode & 0o777, 0o444)
+
+            # Missing local vendored XCFramework in repo_c refuses relocation and stays coldMiss.
+            (repo_c / "Package.swift").write_text("// manifest\n")
+            (repo_c / "Package.resolved").write_text((repo_a / "Package.resolved").read_text())
+            mgr_c = conductor.BuildCacheManager(
+                repo_c, store_root=cache_root, probe_provider=probe, clone_runner=self._copy_clone
+            )
+            ctx_c = mgr_c.prepare("swift-build", {"product": "RepoPrompt"}, {})
+            self.assertIsNotNone(ctx_c)
+            self.assertFalse(ctx_c.seeded)
+            self.assertEqual(ctx_c.status["state"], "coldMiss")
+            self.assertFalse((repo_c / ".build").exists())
+
+            # Different Package.resolved produces a different dependency key and misses cleanly.
+            (repo_c / "Vendor/Sparkle/Sparkle.xcframework").mkdir(parents=True)
+            (repo_c / "Package.resolved").write_text('{"pins": [{"identity": "other"}], "version": 3}\n')
+            ctx_c2 = mgr_c.prepare("swift-build", {"product": "RepoPrompt"}, {})
+            self.assertFalse(ctx_c2.seeded)
+            self.assertEqual(ctx_c2.status["state"], "coldMiss")
+
+            # Two confirmed failures quarantine the dependency seed.
+            provenance = json.loads((repo_b / ".build/.conductor-cache-provenance.json").read_text())
+            self.assertEqual(provenance["seedKind"], "dependencies")
+            first_fail = mgr_b.confirm_seeded_failure(dep_key, provenance)
+            self.assertEqual(first_fail, {"suspectCount": 1, "quarantined": False})
+            second_fail = mgr_b.confirm_seeded_failure(dep_key, provenance)
+            self.assertEqual(second_fail, {"suspectCount": 2, "quarantined": True})
+            self.assertFalse((cache_root / "deps-v1" / dep_key / "seed").exists())
+
+    def test_dependency_cache_retention_evicts_oldest_over_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache_root = root / "cache"
+            repo = root / "repo"
+            repo.mkdir()
+            self._populate_resolved_build(repo)
+            now_box = [1000.0]
+            probe = lambda: {"swiftVersion": "6.4.4", "sdkBuild": "26A1"}
+            mgr = conductor.BuildCacheManager(
+                repo,
+                store_root=cache_root,
+                probe_provider=probe,
+                clone_runner=self._copy_clone,
+                clock=lambda: now_box[0],
+                env={"REPOPROMPT_DEV_BUILD_CACHE_DEPS_LIMIT_BYTES": str(1024 * 1024)},
+            )
+            ctx1 = mgr.prepare("swift-build", {"product": "RepoPrompt"}, {})
+            pub1 = mgr.publish_dependency_seed(ctx1)
+            self.assertEqual(pub1["state"], "published")
+
+            now_box[0] = 2000.0
+            (repo / "Package.resolved").write_text('{"pins": [{"identity": "swift-log-v2"}], "version": 3}\n')
+            ctx2 = mgr.prepare("swift-build", {"product": "RepoPrompt"}, {})
+            pub2 = mgr.publish_dependency_seed(ctx2)
+            self.assertEqual(pub2["state"], "published")
+
+            # Tighten budget to hold only one seed and enforce retention.
+            mgr_tight = conductor.BuildCacheManager(
+                repo,
+                store_root=cache_root,
+                probe_provider=probe,
+                clone_runner=self._copy_clone,
+                clock=lambda: now_box[0],
+                env={"REPOPROMPT_DEV_BUILD_CACHE_DEPS_LIMIT_BYTES": str(pub2["sizeBytes"])},
+            )
+            ret = mgr_tight.enforce_retention()
+            self.assertEqual(ret["dependencyCache"]["evictedKeys"], [pub1["key"]])
+            self.assertFalse((cache_root / "deps-v1" / pub1["key"] / "seed").exists())
+            self.assertTrue((cache_root / "deps-v1" / pub2["key"] / "seed").is_dir())
+
+    def test_run_module_tests_touches_conductor_build_receipt_only_after_build_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Tests/CoreTests").mkdir(parents=True)
+            (root / "Tests/CoreTests/CoreTests.swift").write_text("import XCTest\n")
+            bundle = root / ".build/out/Products/Debug/CoreTests.xctest"
+            bundle.mkdir(parents=True)
+            receipt_ok = root / "receipt-ok"
+            seen_envs: list[dict[str, str]] = []
+
+            def fake_exec(cmd, _cwd, env):
+                seen_envs.append(dict(env))
+                return 0 if cmd[0] == "swift" else 1
+
+            with mock.patch.dict(os.environ, {"REPOPROMPT_CONDUCTOR_TEST_BUILD_RECEIPT": str(receipt_ok)}):
+                rc = runner.run_module_tests(
+                    swift_binary="swift",
+                    cwd=root,
+                    module="CoreTests",
+                    executor=fake_exec,
+                    bundle_locator=lambda _s, _c, _m: bundle,
+                    lister=lambda _b, _e: ["CoreTests.Suite/testOne"],
+                    xctest_binary=lambda: ("/x/xctest",),
+                )
+            self.assertEqual(rc, 1)
+            self.assertTrue(receipt_ok.is_file())
+            self.assertNotIn("REPOPROMPT_CONDUCTOR_TEST_BUILD_RECEIPT", seen_envs[0])
+
+            receipt_fail = root / "receipt-fail"
+            with mock.patch.dict(os.environ, {"REPOPROMPT_CONDUCTOR_TEST_BUILD_RECEIPT": str(receipt_fail)}):
+                rc_fail = runner.run_module_tests(
+                    swift_binary="swift",
+                    cwd=root,
+                    module="CoreTests",
+                    executor=lambda _cmd, _cwd, _env: 1,
+                    bundle_locator=lambda _s, _c, _m: bundle,
+                )
+            self.assertEqual(rc_fail, 1)
+            self.assertFalse(receipt_fail.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
