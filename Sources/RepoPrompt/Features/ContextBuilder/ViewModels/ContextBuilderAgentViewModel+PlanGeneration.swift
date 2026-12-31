@@ -588,12 +588,14 @@ extension ContextBuilderAgentViewModel {
                 await runTestHooks?.afterOracleArtifactReservationReleased?(generation)
             #endif
             try requireCurrentOracleRun(session: session, generation: generation)
+            let actions = await OracleConversationHistory.buildForegroundGroupActions(document: completion.terminalDocument)
+            try requireCurrentOracleRun(session: session, generation: generation)
             let reply = try session.completeOracleGroupReply(
                 groupReply,
                 generation: generation,
                 originWorkspaceID: originWorkspaceID,
                 mode: mode
-            )
+            ).withActions(actions.isEmpty ? nil : actions)
             clearPendingBackgroundPlanUIRefresh(for: tabID)
             applyPlanPreview(to: session)
             updateRuntimeBindings(from: session)
@@ -815,12 +817,20 @@ extension ContextBuilderAgentViewModel {
                 throw CancellationError()
             }
 
+            let actions = await OracleConversationHistory.verifiedStandaloneRowActions(
+                chatID: createdSession.id, queryID: queryId, response: responseText,
+                workspace: workspaceManager?.workspaces.first { $0.id == originWorkspaceID }, tabID: tabID,
+                agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, chatData: oracleViewModel.chatData
+            )
+            guard session.isBackgroundPlanGenerating else { throw CancellationError() }
+
             let reply = ChatSendReply(
                 chatId: createdSession.id,
                 shortId: createdSession.shortID,
                 mode: modeName,
                 response: responseText,
-                errors: nil
+                errors: nil,
+                actions: actions
             )
 
             session.isBackgroundPlanGenerating = false

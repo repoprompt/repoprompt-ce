@@ -416,4 +416,66 @@ final class ContextBuilderOracleResultTests: XCTestCase {
             partialResponse: partialResponse
         )
     }
+
+    func testContextBuilderRequestRejectsMisplacedPageAndLiftsReplyActionsOnceToRoot() throws {
+        XCTAssertThrowsError(try MCPContextBuilderRequest([
+            "instructions": .string("Plan this"),
+            "response_type": .string("plan"),
+            "page": .object([:])
+        ]))
+
+        let chatID = UUID()
+        let locator = OracleLogPage.makeAppStandaloneRowLocator(
+            chatID: chatID, rowID: UUID(), role: .assistant, text: "Plan body"
+        )
+        let action = OracleLogPage.ActionEntry(
+            index: .row(0),
+            role: .assistant,
+            source: .text,
+            totalBytes: 9,
+            nextActionArguments: [
+                "op": .string("read"),
+                "chat_id": .string(chatID.uuidString),
+                "page": .object(["id": .string(locator.rawValue), "offset": .int(0)])
+            ]
+        ).toValue()
+
+        // Transient actions are excluded from ChatSendReply Codable encoding
+        let reply = ChatSendReply(
+            chatId: chatID, shortId: "short-cb", mode: "plan",
+            response: "Plan body", errors: nil, actions: [action]
+        )
+        let encodedReply = try JSONEncoder().encode(reply)
+        let decodedReply = try JSONDecoder().decode(ChatSendReply.self, from: encodedReply)
+        XCTAssertNil(decodedReply.actions)
+
+        // Plan & review actions lift once to root without duplication inside nested plan/review objects
+        for isReview in [false, true] {
+            let toolResult = ContextBuilderToolResult(
+                tabID: UUID().uuidString,
+                status: "completed",
+                prompt: "Prompt",
+                fileCount: 1,
+                totalTokens: 100,
+                userTotalTokens: nil,
+                tokenNote: nil,
+                tokenBudget: nil,
+                promptMode: isReview ? "review" : "plan",
+                agent: nil,
+                model: nil,
+                planningModel: nil,
+                selection: "Sources/A.swift",
+                responseType: isReview ? "review" : "plan",
+                plan: isReview ? nil : reply,
+                review: isReview ? reply : nil,
+                followUpHint: nil,
+                oracleExportPath: nil,
+                oracleExportInstruction: nil
+            )
+            let mcpObj = try XCTUnwrap(toolResult.toMCPValue().objectValue)
+            XCTAssertEqual(mcpObj["actions"]?.arrayValue?.count, 1)
+            let nested = try XCTUnwrap(mcpObj[isReview ? "review" : "plan"]?.objectValue)
+            XCTAssertNil(nested["actions"])
+        }
+    }
 }

@@ -620,4 +620,66 @@ final class AgentWorktreePlacementPolicyTests: XCTestCase {
             XCTAssertFalse(plan.createRequest.allowExternalPath)
         }
     }
+
+    func testOracleLogPagingVisibilityFollowsExploreHidingDisabledStateAndRouteProjection() throws {
+        // Explore role hides oracle_chat_log
+        XCTAssertFalse(
+            AgentModeMCPToolAdvertisementPolicy.shouldAdvertise(
+                toolName: MCPWindowToolName.oracleChatLog,
+                taskLabelKind: .explore
+            )
+        )
+        XCTAssertTrue(
+            AgentModeMCPToolAdvertisementPolicy.shouldAdvertise(
+                toolName: MCPWindowToolName.oracleChatLog,
+                taskLabelKind: .pair
+            )
+        )
+
+        let canonical = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definitions.first(where: { $0.name == MCPWindowToolName.oracleChatLog }))
+
+        // Route projection omitting `page` strips `page` from projected schema
+        let noPageRoute = MCPRouteToolSupport.restricted(
+            supportedToolNames: [MCPWindowToolName.oracleChatLog],
+            projections: [
+                MCPWindowToolName.oracleChatLog: .init(
+                    operations: ["read"],
+                    allowedParameters: ["op", "chat_id", "limit", "include_user"]
+                )
+            ]
+        )
+        let projectedNoPage = noPageRoute.project(canonical)
+        XCTAssertNil(projectedNoPage.inputSchema.objectValue?["properties"]?.objectValue?["page"])
+
+        // Route projection allowing only `read` + `page` keeps `page` and restricts `op` enum to `read`
+        let readOnlyRoute = MCPRouteToolSupport.restricted(
+            supportedToolNames: [MCPWindowToolName.oracleChatLog],
+            projections: [
+                MCPWindowToolName.oracleChatLog: .init(
+                    operations: ["read"],
+                    allowedParameters: ["op", "chat_id", "limit", "include_user", "page"]
+                )
+            ]
+        )
+        let projectedReadOnly = readOnlyRoute.project(canonical)
+        XCTAssertNotNil(projectedReadOnly.inputSchema.objectValue?["properties"]?.objectValue?["page"])
+        let opEnum = projectedReadOnly.inputSchema.objectValue?["properties"]?.objectValue?["op"]?.objectValue?["enum"]?.arrayValue?.compactMap(\.stringValue)
+        XCTAssertEqual(opEnum, ["read"])
+
+        // Action filtering strips disallowed ops while keeping allowed ops and unrelated payload fields
+        let payload: Value = .object([
+            "chat_id": .string("c1"),
+            "response": .string("body"),
+            "actions": .array([
+                .object(["row": .int(0), "next_action": .object(["tool": .string("oracle_chat_log"), "arguments": .object(["op": .string("read")])])]),
+                .object(["row": .int(1), "next_action": .object(["tool": .string("oracle_chat_log"), "arguments": .object(["op": .string("collect")])])])
+            ])
+        ])
+        let readOnlyFiltered = OracleLogPage.filterActions(in: payload, allowOperation: { $0 == "read" })
+        XCTAssertEqual(readOnlyFiltered.objectValue?["actions"]?.arrayValue?.count, 1)
+        XCTAssertEqual(readOnlyFiltered.objectValue?["response"]?.stringValue, "body")
+        let stripped = OracleLogPage.stripActions(from: payload)
+        XCTAssertNil(stripped.objectValue?["actions"])
+        XCTAssertEqual(stripped.objectValue?["response"]?.stringValue, "body")
+    }
 }

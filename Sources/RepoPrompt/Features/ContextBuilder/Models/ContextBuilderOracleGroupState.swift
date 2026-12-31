@@ -337,7 +337,7 @@ enum ContextBuilderOracleGroupProgressProjection {
 }
 
 extension ContextBuilderOracleGroupReply {
-    func chatReply(primarySessionID: UUID, mode: String) -> ChatSendReply {
+    func chatReply(primarySessionID: UUID, mode: String, actions: [Value]? = nil) -> ChatSendReply {
         let errors = orderedResults.compactMap { result in
             result.error.map {
                 "\(OracleRosterContract.displayLabel(laneIndex: result.laneIndex)) \(result.status.rawValue): \($0.message)"
@@ -349,7 +349,8 @@ extension ContextBuilderOracleGroupReply {
             mode: mode,
             response: result.primary.status == .completed ? result.primary.response : nil,
             errors: errors.isEmpty ? nil : errors,
-            oracleGroup: self
+            oracleGroup: self,
+            actions: actions
         )
     }
 }

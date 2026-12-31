@@ -62,8 +62,11 @@ extension AgentSessionRuntimeHost {
                 var logArgs = args
                 logArgs.removeValue(forKey: "op")
                 try MCPOracleToolService.validateChatLog(logArgs)
-                let chat = try await history.lookup(logArgs["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines))
-                result = .object(OracleConversationHistory.log(chat, args: logArgs, tabID: origin.tab.id))
+                result = try await .object(history.readLog(
+                    args: logArgs,
+                    store: AppDomainRuntimeComposition.shared.oracleConversationStore,
+                    revalidate: { try await origin.requireCurrent() }
+                ))
             }
             try await origin.requireCurrent()
             return result

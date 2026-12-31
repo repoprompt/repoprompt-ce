@@ -522,13 +522,17 @@ actor ChatDataService {
                     continuation.resume(returning: .notFound)
                     return
                 }
-                guard let row = chat.messages.first(where: { $0.id == turnID }) else {
+                let matches = chat.messages.filter { $0.id == turnID }
+                if matches.isEmpty {
                     let recorded = chat.pendingStandaloneOracleTurnIDs?.contains(turnID) == true
                     continuation.resume(returning: recorded ? .interrupted : .notFound)
                     return
                 }
-                if row.isUser { continuation.resume(returning: .notFound) }
-                else if row.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continuation.resume(returning: .interrupted) }
+                guard matches.count == 1, let row = matches.first, !row.isUser else {
+                    continuation.resume(returning: .notFound)
+                    return
+                }
+                if row.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continuation.resume(returning: .interrupted) }
                 else { continuation.resume(returning: .saved(row.rawText)) }
             }
         }

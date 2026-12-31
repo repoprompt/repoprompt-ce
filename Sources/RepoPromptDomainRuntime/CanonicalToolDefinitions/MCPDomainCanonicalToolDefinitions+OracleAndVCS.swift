@@ -96,7 +96,7 @@ extension MCPDomainCanonicalToolDefinitions {
         description: """
         Read recent Oracle conversation messages to recover context during agent mode.
 
-        Returns the tail of an Oracle chat as lightweight `{ role, text }` objects. Available only during agent mode runs. In app-backed Agent Mode, only legacy reads of chats created by the current Agent run are allowed; chats from an earlier run (for example before Stop, Clear chat, or an app relaunch) are refused. The direct headless backend does not apply this run limit.
+        Returns the tail of an Oracle chat as lightweight `{ role, text }` objects. Available only during agent mode runs. In app-backed Agent Mode, `op="read"` (including `page:{}` discovery and `page:{id,offset,max_bytes?}` byte paging) works only for chats created by the current Agent run; chats from an earlier run (for example before Stop, Clear chat, or an app relaunch) are refused. The direct headless backend does not apply this run limit.
 
         **Parameters**:
         - `chat_id` (optional): Target a specific Oracle chat (short ID or UUID). Omit to read the most recent one.

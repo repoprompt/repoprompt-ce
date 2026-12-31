@@ -53,7 +53,7 @@
     "AgentSessionInteractionRuntime": 2707,
     "AgentSessionLinkExecutionRuntime": 8877,
     "AgentSessionLinkRuntimeBridge": 8531,
-    "AgentSessionRuntimeHost": 3009,
+    "AgentSessionRuntimeHost": 3010,
     "CLIProvidersSettingsView": 3091,
     "ClaudeAgentModeCoordinator": 2931,
     "CodexAgentModeCoordinator": 12717,

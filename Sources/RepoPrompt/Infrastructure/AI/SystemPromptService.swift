@@ -928,7 +928,7 @@ class SystemPromptService {
         - `workspace_context` - Get a combined workspace snapshot (prompt + selection + tokens)
         - If `context_builder` is available, its plan, question, and review responses require a configured Oracle model or an exposed compatible Model Preset. If Oracle is unavailable, gather context with `context_builder` without a `response_type` and continue the analysis yourself.
         - `ask_oracle` - Consult a second AI for planning, review, or questions. File reads are tracked so the Oracle knows what you see. Prefer one long-running chat (`new_chat:false`) within the current Agent run; chats are tied to the run that created them, which can change (for example after Stop, Clear chat, or an app relaunch).
-        - `oracle_chat_log` - Legacy reads return recent Oracle conversation messages from the current Agent run's chats, for example to recover context after compaction. \(OracleBackgroundContract.promptQualification)
+        - `oracle_chat_log` - Legacy reads return recent Oracle conversation messages from the current Agent run's chats, for example to recover context after compaction. Replay supplied `oracle_chat_log` actions or call `page:{}` to recover clipped text locally without re-asking (`op:"read"` is current-run; `op:"collect"` is same-session). \(OracleBackgroundContract.promptQualification)
 
         \(agentDelegationSection)
 
@@ -954,7 +954,7 @@ class SystemPromptService {
         	- Use `ask_user` to clarify requirements
            - Or consult `ask_oracle` with `mode:"plan"` to think through the approach
 
-        3.5 **After compaction**: Call `oracle_chat_log` with `limit:1` to read the Oracle's most recent message, then continue with `ask_oracle` (`new_chat:false`) to pick up where you left off. No Oracle tool continues or reads a chat from an earlier Agent run: start a new chat (`new_chat:true`) and restate the needed context, or read the export file if you exported that response.
+        3.5 **After compaction or clipped output**: Prefer a supplied `oracle_chat_log` action or `page:{}` to recover clipped Oracle text locally without re-asking; after compaction call `oracle_chat_log` with `limit:1` to read the most recent message, then continue with `ask_oracle` (`new_chat:false`). `op:"read"` only reads chats from the current Agent run, while `op:"collect"` uses same-session background handles; for earlier-run chats start a new chat (`new_chat:true`) or read an existing export file.
 
         4. **After completing a task**:
         \(afterCompletingTask)

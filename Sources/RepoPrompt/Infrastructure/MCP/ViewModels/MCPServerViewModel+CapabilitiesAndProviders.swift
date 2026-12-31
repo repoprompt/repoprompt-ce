@@ -658,7 +658,7 @@ extension MCPServerViewModel {
             executeOracleChatLog: { [weak self, service = self.service, windowID = routeResources.identity.routeID] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing oracle_chat_log") }
                 let invocationContext = try service.captureInvocationContext(toolName: MCPWindowToolName.oracleChatLog, expectedWindowID: windowID)
-                return try await oracleToolService(route: routeResources).executeOracleChatLog(args: args, invocationContext: invocationContext)
+                return try await oracleToolService(route: routeResources, invocation: invocationContext).executeOracleChatLog(args: args, invocationContext: invocationContext)
             },
             executeAgentExplore: { [weak self] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing agent_explore") }

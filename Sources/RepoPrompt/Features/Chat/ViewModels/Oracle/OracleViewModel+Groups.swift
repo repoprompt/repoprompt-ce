@@ -77,13 +77,15 @@ extension OracleViewModel {
             singleFallback: .executeSingleMCPValue
         ) {
         case let .singleMCPValue(value):
-            value
+            return value
         case let .groupedCompletion(completion, reconciliationGuidance):
-            OracleConversationExecution.oracleGroupValue(
+            let actions = await OracleConversationHistory.buildForegroundGroupActions(document: completion.terminalDocument)
+            return OracleConversationExecution.oracleGroupValue(
                 completion.result,
                 mode: completion.terminalDocument.turns.last?.input.mode.rawValue ?? "chat",
                 tabContext: tabContext,
-                reconciliationGuidance: reconciliationGuidance
+                reconciliationGuidance: reconciliationGuidance,
+                actions: actions.isEmpty ? nil : actions
             )
         }
     }

@@ -99,6 +99,7 @@ struct MCPPhysicalOracleToolService {
             agentModeSessionID: owner.agentSessionID,
             agentModeRunID: owner.runID
         )
+        try await requireLiveReply()
         return .object(result)
     }
 
@@ -822,10 +823,33 @@ extension MCPPhysicalOracleToolService {
     var backgroundControl: OracleBackgroundControl {
         .init(store: oracleVM.oracleConversationStore, projectionMatches: backgroundProjectionMatches, querySnapshot: { query, caller in
             let live = await oracleVM.backgroundOracleQuerySnapshot(query)
-            // A presenter may already have hydrated the committed reply without a local finalization event.
             if live.0 != nil || live.1?.isFinalized == false { return .init(outcome: live.0, finalized: live.1?.isFinalized == true, text: live.1?.content) }
             guard let history = backgroundHistory(for: caller) else { return .init(outcome: nil, finalized: false, text: nil) }
             return await history.querySnapshot(query)
+        }, scopedQuerySnapshot: { context, caller in
+            guard context.query.sessionID == context.member.memberID.rawValue else {
+                return .init(outcome: nil, finalized: false, text: nil)
+            }
+            if let index = try? oracleVM.validatedOracleProjectionIndex(
+                member: context.member, group: context.group,
+                workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID
+            ) {
+                let projection = oracleVM.sessions[index]
+                guard projection.agentModeSessionID == context.provenance.agentSessionID,
+                      projection.agentModeRunID == context.provenance.agentRunID
+                else { return .init(outcome: nil, finalized: false, text: nil) }
+            }
+            let live = await oracleVM.backgroundOracleQuerySnapshot(context.query)
+            if live.0 != nil {
+                return .init(outcome: live.0, finalized: live.1?.isFinalized == true, text: live.1?.content)
+            }
+            if live.1?.isFinalized == false {
+                return .init(outcome: nil, finalized: false, text: nil)
+            }
+            guard let history = backgroundHistory(for: caller) else {
+                return .init(outcome: nil, finalized: false, text: nil)
+            }
+            return await history.querySnapshot(context)
         }, recoverStandalone: { handle, caller in
             guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return .notFound }
             return await oracleVM.chatData.recoverStandaloneTurn(

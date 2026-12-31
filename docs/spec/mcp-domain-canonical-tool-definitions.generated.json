@@ -1048,7 +1048,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : true
       },
-      "description" : "Read recent Oracle conversation messages to recover context during agent mode.\n\nReturns the tail of an Oracle chat as lightweight `{ role, text }` objects. Available only during agent mode runs. In app-backed Agent Mode, only legacy reads of chats created by the current Agent run are allowed; chats from an earlier run (for example before Stop, Clear chat, or an app relaunch) are refused. The direct headless backend does not apply this run limit.\n\n**Parameters**:\n- `chat_id` (optional): Target a specific Oracle chat (short ID or UUID). Omit to read the most recent one.\n- `limit` (optional): Number of messages to return (default: 8, range: 1–50)\n- `include_user` (optional): Include your own messages in output (default: false)\n\nop=\"collect\" is nonblocking: no IDs lists this process; use saved IDs after restart. Single calls need full chat_id UUID and oracle_turn_id; grouped selectors are unchanged.",
+      "description" : "Read recent Oracle conversation messages to recover context during agent mode.\n\nReturns the tail of an Oracle chat as lightweight `{ role, text }` objects. Available only during agent mode runs. In app-backed Agent Mode, `op=\"read\"` (including `page:{}` discovery and `page:{id,offset,max_bytes?}` byte paging) works only for chats created by the current Agent run; chats from an earlier run (for example before Stop, Clear chat, or an app relaunch) are refused. The direct headless backend does not apply this run limit.\n\n**Parameters**:\n- `chat_id` (optional): Target a specific Oracle chat (short ID or UUID). Omit to read the most recent one.\n- `limit` (optional): Number of messages to return (default: 8, range: 1–50)\n- `include_user` (optional): Include your own messages in output (default: false)\n\nop=\"collect\" is nonblocking: no IDs lists this process; use saved IDs after restart. Single calls need full chat_id UUID and oracle_turn_id; grouped selectors are unchanged. Optional `page`: pass `{}` to discover recoverable sources, or `{id, offset, max_bytes?}` (4–6144 bytes, default 6144) to replay an exact UTF-8 byte slice locally; `op=\"read\"` supports paging in app-backed Agent Mode (current run) and direct headless, while `op=\"collect\"` paging requires app-backed handles.",
       "inputSchema" : {
         "properties" : {
           "chat_id" : {
@@ -1082,6 +1082,26 @@
           "oracle_turn_id" : {
             "format" : "uuid",
             "type" : "string"
+          },
+          "page" : {
+            "additionalProperties" : false,
+            "description" : "Optional local byte paging: pass {} to discover recoverable sources, or {id, offset, max_bytes?} to read one UTF-8 byte slice (4–6144 bytes, default 6144).",
+            "properties" : {
+              "id" : {
+                "maxLength" : 256,
+                "type" : "string"
+              },
+              "max_bytes" : {
+                "maximum" : 6144,
+                "minimum" : 4,
+                "type" : "integer"
+              },
+              "offset" : {
+                "minimum" : 0,
+                "type" : "integer"
+              }
+            },
+            "type" : "object"
           }
         },
         "type" : "object"

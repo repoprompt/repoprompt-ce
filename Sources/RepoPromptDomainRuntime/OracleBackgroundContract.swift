@@ -6,7 +6,7 @@ import RepoPromptShared
 package enum OracleBackgroundContract {
     package static let startDescription = "background=true starts Oracle work across turns. Stop cancels it. Collect with oracle_chat_log op=\"collect\". No background export."
     package static let cancelDescription = "op=\"cancel\" needs oracle_turn_id and oracle_group_id (group) or full chat_id UUID (single)."
-    package static let collectDescription = "op=\"collect\" is nonblocking: no IDs lists this process; use saved IDs after restart. Single calls need full chat_id UUID and oracle_turn_id; grouped selectors are unchanged."
+    package static let collectDescription = "op=\"collect\" is nonblocking: no IDs lists this process; use saved IDs after restart. Single calls need full chat_id UUID and oracle_turn_id; grouped selectors are unchanged. Optional `page`: pass `{}` to discover recoverable sources, or `{id, offset, max_bytes?}` (4–6144 bytes, default 6144) to replay an exact UTF-8 byte slice locally; `op=\"read\"` supports paging in app-backed Agent Mode (current run) and direct headless, while `op=\"collect\"` paging requires app-backed handles."
     package static let recoveryGuidance = "Collect without IDs after compaction; after restart use saved IDs."
     package static let promptQualification = "Background calls belong to this Agent session; collect or cancel them across turns."
 
@@ -34,6 +34,7 @@ package enum OracleBackgroundContract {
         } else if tool == MCPWindowToolName.oracleChatLog {
             properties["op"] = .object(["type": .string("string"), "enum": .array([.string("read"), .string("collect")]), "default": .string("read")])
             properties["include_finished"] = .object(["type": .string("boolean"), "default": .bool(true)])
+            properties["page"] = OracleLogPage.schemaProperty()
         } else { return input }
         schema["properties"] = .object(properties)
         return .object(schema)
@@ -97,6 +98,13 @@ package enum OracleBackgroundContract {
             let background = try boolean(arguments, "background", default: false)
             if op == "cancel" || background {
                 throw MCPError.invalidParams(ResultCode.unsupported.message)
+            }
+            if arguments["page"] != nil {
+                throw MCPError.invalidParams("page is only supported on oracle_chat_log.")
+            }
+        } else if tool == MCPWindowToolName.oracleSend || tool == MCPWindowToolName.contextBuilder {
+            if arguments["page"] != nil {
+                throw MCPError.invalidParams("page is only supported on oracle_chat_log.")
             }
         } else if tool == MCPWindowToolName.oracleChatLog, try operation(arguments, read: true) == "collect" {
             throw MCPError.invalidParams(ResultCode.unsupported.message)
