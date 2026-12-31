@@ -155,6 +155,22 @@ struct DomainFileMetadata: Codable, Equatable, Sendable {
     )
 }
 
+struct DomainWorkspaceReloadStamp: Equatable, Sendable {
+    let fileURL: URL
+    let fileMetadata: DomainFileMetadata
+    let journalMetadata: DomainFileMetadata
+    let revisionMetadata: DomainFileMetadata
+}
+
+enum DomainWorkspaceReloadResult {
+    case unchanged
+    case loaded(
+        workspace: DomainPersistenceBootstrap.Workspace,
+        unchangedStamp: DomainWorkspaceReloadStamp?
+    )
+    case unavailable(unchangedStamp: DomainWorkspaceReloadStamp?)
+}
+
 enum DomainExternalDocumentProbe {
     case unchanged(DomainFileMetadata)
     case changed(DomainWorkspaceDocument, DomainFileMetadata)
@@ -1158,16 +1174,40 @@ package struct DomainPersistenceCoordinator {
         workspaceID: UUID,
         fileURL: URL
     ) async -> DomainPersistenceBootstrap.Workspace? {
+        switch await reloadWorkspaceIfChanged(
+            workspaceID: workspaceID,
+            fileURL: fileURL,
+            unchangedStamp: nil
+        ) {
+        case let .loaded(workspace, _):
+            workspace
+        case .unchanged, .unavailable:
+            nil
+        }
+    }
+
+    func reloadWorkspaceIfChanged(
+        workspaceID: UUID,
+        fileURL: URL,
+        unchangedStamp: DomainWorkspaceReloadStamp?
+    ) async -> DomainWorkspaceReloadResult {
         do {
             return try await DomainBlockingIO.run { cancellation in
                 try cancellation.check()
-                return blockingWorker(cancellation).loadWorkspace(
-                    workspaceID: workspaceID,
-                    fileURL: fileURL
-                )?.workspace
+                let worker = blockingWorker(cancellation)
+                let stamp = worker.workspaceReloadStamp(workspaceID: workspaceID, fileURL: fileURL)
+                if let unchangedStamp, unchangedStamp == stamp {
+                    return .unchanged
+                }
+                guard let loaded = worker.loadWorkspace(workspaceID: workspaceID, fileURL: fileURL) else {
+                    return .unavailable(unchangedStamp: stamp)
+                }
+                let cacheableStamp: DomainWorkspaceReloadStamp? =
+                    loaded.degradedReason == "working_document_decode_failed" ? nil : stamp
+                return .loaded(workspace: loaded.workspace, unchangedStamp: cacheableStamp)
             }
         } catch {
-            return nil
+            return .unavailable(unchangedStamp: nil)
         }
     }
 
@@ -1875,6 +1915,18 @@ package struct DomainPersistenceCoordinator {
                 .appendingPathComponent("workspace.json")
             return RuntimeWorkspaceCatalog.Entry(workspaceID: entry.id, fileURL: fileURL)
         }
+    }
+
+    func workspaceReloadStamp(
+        workspaceID: UUID,
+        fileURL: URL
+    ) -> DomainWorkspaceReloadStamp {
+        DomainWorkspaceReloadStamp(
+            fileURL: fileURL,
+            fileMetadata: fileMetadata(at: fileURL),
+            journalMetadata: fileMetadata(at: journalURL(workspaceID)),
+            revisionMetadata: fileMetadata(at: revisionURL(workspaceID))
+        )
     }
 
     private func loadWorkspace(

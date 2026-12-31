@@ -564,6 +564,7 @@ actor DomainWorkspaceContextAuthority {
     /// never persist ephemeral/test workspaces. A later command invalidates the overlay.
     private var readRegistrations: [UUID: DomainWorkspaceSnapshot] = [:]
     private var unavailableWorkspaces: [UUID: DomainPersistenceBootstrap.UnavailableWorkspace] = [:]
+    private var unchangedReloadStamps: [UUID: DomainWorkspaceReloadStamp] = [:]
     private var deletedWorkspaceIDs: Set<UUID> = []
     private var globalOperations = BoundedDomainOperationIndex(capacity: maximumGlobalOperations)
     private var health: DomainAuthorityHealth = .writable
@@ -1932,6 +1933,7 @@ actor DomainWorkspaceContextAuthority {
                 $0.uuidString < $1.uuidString
             }) {
                 unavailableWorkspaces.removeValue(forKey: workspaceID)
+                unchangedReloadStamps.removeValue(forKey: workspaceID)
                 if removeCanonicalRecord(workspaceID) != nil {
                     readRegistrations.removeValue(forKey: workspaceID)
                     changed = true
@@ -1987,29 +1989,43 @@ actor DomainWorkspaceContextAuthority {
             $0.uuidString < $1.uuidString
         }) {
             guard let unavailable = unavailableWorkspaces[workspaceID] else { continue }
-            let recovered = await persistence.reloadWorkspace(
+            let reloadResult = await persistence.reloadWorkspaceIfChanged(
                 workspaceID: workspaceID,
-                fileURL: unavailable.fileURL
+                fileURL: unavailable.fileURL,
+                unchangedStamp: unchangedReloadStamps[workspaceID]
             )
-            guard unavailableWorkspaces[workspaceID]?.fileMetadata == unavailable.fileMetadata,
-                  let recovered,
-                  recovered.health.acceptsMutations
-            else {
+            guard unavailableWorkspaces[workspaceID]?.fileMetadata == unavailable.fileMetadata else {
                 recoveryPending = true
                 continue
             }
-            installRecordPreservingDiagnostics(makeRecord(from: recovered))
-            readRegistrations.removeValue(forKey: workspaceID)
-            unavailableWorkspaces.removeValue(forKey: workspaceID)
-            changed = true
-            publish(
-                kind: .externalReloaded,
-                workspaceID: workspaceID,
-                contextID: nil,
-                operationID: nil,
-                revisions: recovered.revisions,
-                diagnostic: "workspace_document_recovered"
-            )
+            switch reloadResult {
+            case .unchanged:
+                recoveryPending = true
+                continue
+            case let .unavailable(stamp):
+                unchangedReloadStamps[workspaceID] = stamp
+                recoveryPending = true
+                continue
+            case let .loaded(recovered, stamp):
+                guard recovered.health.acceptsMutations else {
+                    unchangedReloadStamps[workspaceID] = stamp
+                    recoveryPending = true
+                    continue
+                }
+                unchangedReloadStamps.removeValue(forKey: workspaceID)
+                installRecordPreservingDiagnostics(makeRecord(from: recovered))
+                readRegistrations.removeValue(forKey: workspaceID)
+                unavailableWorkspaces.removeValue(forKey: workspaceID)
+                changed = true
+                publish(
+                    kind: .externalReloaded,
+                    workspaceID: workspaceID,
+                    contextID: nil,
+                    operationID: nil,
+                    revisions: recovered.revisions,
+                    diagnostic: "workspace_document_recovered"
+                )
+            }
         }
 
         for workspaceID in records.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
@@ -2020,27 +2036,40 @@ actor DomainWorkspaceContextAuthority {
                 // sidecar state is repaired. Saved-file-scoped ("external_*") degradation is
                 // recovered by the metadata probe below instead, so a journal-backed reload
                 // cannot flip health back to writable while the saved document is still bad.
-                let recovered = await persistence.reloadWorkspace(
+                let reloadResult = await persistence.reloadWorkspaceIfChanged(
                     workspaceID: workspaceID,
-                    fileURL: current.document.fileURL
+                    fileURL: current.document.fileURL,
+                    unchangedStamp: unchangedReloadStamps[workspaceID]
                 )
                 guard records[workspaceID]?.revisions == current.revisions else { continue }
-                if let recovered, recovered.health.acceptsMutations {
-                    current = makeRecord(from: recovered)
-                    installRecordPreservingDiagnostics(current)
-                    readRegistrations.removeValue(forKey: workspaceID)
-                    changed = true
-                    publish(
-                        kind: .externalReloaded,
-                        workspaceID: workspaceID,
-                        contextID: nil,
-                        operationID: nil,
-                        revisions: current.revisions,
-                        diagnostic: "workspace_persistence_recovered"
-                    )
-                } else {
+                switch reloadResult {
+                case .unchanged:
                     recoveryPending = true
                     continue
+                case let .unavailable(stamp):
+                    unchangedReloadStamps[workspaceID] = stamp
+                    recoveryPending = true
+                    continue
+                case let .loaded(recovered, stamp):
+                    if recovered.health.acceptsMutations {
+                        unchangedReloadStamps.removeValue(forKey: workspaceID)
+                        current = makeRecord(from: recovered)
+                        installRecordPreservingDiagnostics(current)
+                        readRegistrations.removeValue(forKey: workspaceID)
+                        changed = true
+                        publish(
+                            kind: .externalReloaded,
+                            workspaceID: workspaceID,
+                            contextID: nil,
+                            operationID: nil,
+                            revisions: current.revisions,
+                            diagnostic: "workspace_persistence_recovered"
+                        )
+                    } else {
+                        unchangedReloadStamps[workspaceID] = stamp
+                        recoveryPending = true
+                        continue
+                    }
                 }
             }
 

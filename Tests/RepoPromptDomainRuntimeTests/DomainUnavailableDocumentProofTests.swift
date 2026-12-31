@@ -450,6 +450,49 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
             XCTAssertFalse(result, raw)
         }
     }
+
+    func testReloadWorkspaceIfChangedSkipsRedecodeWhenUnchangedAndRecoversOnFileRepair() async throws {
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let missing = try await fixture.seedMissing()
+        let persistence = fixture.persistence()
+
+        let first = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: missing.workspaceID,
+            fileURL: missing.fileURL,
+            unchangedStamp: nil
+        )
+        guard case let .unavailable(stamp?) = first else {
+            return XCTFail("Expected unavailable workspace with reload stamp, got \(first)")
+        }
+
+        // Repeating the poll with unchanged files on disk must short-circuit before decoding the journal.
+        let repeatPoll = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: missing.workspaceID,
+            fileURL: missing.fileURL,
+            unchangedStamp: stamp
+        )
+        guard case .unchanged = repeatPoll else {
+            return XCTFail("Expected .unchanged when workspace/journal/revision metadata did not change")
+        }
+
+        // Restoring the missing workspace document invalidates the stamp and recovers immediately.
+        try FileManager.default.createDirectory(
+            at: missing.fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try missing.documentBytes.write(to: missing.fileURL)
+        let recovered = await persistence.reloadWorkspaceIfChanged(
+            workspaceID: missing.workspaceID,
+            fileURL: missing.fileURL,
+            unchangedStamp: stamp
+        )
+        guard case let .loaded(workspace, _) = recovered else {
+            return XCTFail("Expected restored workspace to reload after file repair, got \(recovered)")
+        }
+        XCTAssertTrue(workspace.health.acceptsMutations)
+        XCTAssertEqual(workspace.document.workspaceID, missing.workspaceID)
+    }
 }
 
 private struct ProofFixture {
