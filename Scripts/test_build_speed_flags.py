@@ -44,7 +44,9 @@ class BuildSpeedFlagsTests(unittest.TestCase):
             env={"REPOPROMPT_SWIFT_BUILD_JOBS": "5"},
         )
         self.assertIn("--disable-index-store", args)
-        self.assertIn("-gline-tables-only", args)
+        self.assertIn("-debug-info-format", args)
+        self.assertIn("none", args)
+        self.assertNotIn("-gline-tables-only", args)
         self.assertIn("--disable-dead-strip", args)
         self.assertNotIn("-no_deduplicate", args)
         self.assertEqual(args[-2:], ["-j", "5"])
@@ -55,13 +57,19 @@ class BuildSpeedFlagsTests(unittest.TestCase):
         )
         self.assertNotIn("--disable-index-store", with_idx)
 
-        no_dbg = speed.fast_debug_build_args(
+        line_tables = speed.fast_debug_build_args(
             config="debug",
-            env={"REPOPROMPT_DEBUG_INFO_MODE": "none", "REPOPROMPT_SWIFT_BUILD_JOBS": "4"},
+            env={"REPOPROMPT_DEBUG_INFO_MODE": "line-tables", "REPOPROMPT_SWIFT_BUILD_JOBS": "4"},
         )
-        self.assertIn("-debug-info-format", no_dbg)
-        self.assertIn("none", no_dbg)
-        self.assertNotIn("-gline-tables-only", no_dbg)
+        self.assertIn("-gline-tables-only", line_tables)
+        self.assertNotIn("-debug-info-format", line_tables)
+
+        full_dbg = speed.fast_debug_build_args(
+            config="debug",
+            env={"REPOPROMPT_FULL_DEBUG_INFO": "1", "REPOPROMPT_SWIFT_BUILD_JOBS": "4"},
+        )
+        self.assertNotIn("-debug-info-format", full_dbg)
+        self.assertNotIn("-gline-tables-only", full_dbg)
 
         sentry = speed.fast_debug_build_args(
             config="debug",
@@ -119,13 +127,30 @@ class BuildSpeedFlagsTests(unittest.TestCase):
             (outside / "external.dat").write_bytes(os.urandom(8192))
             (root / "symlink").symlink_to(outside)
             for rel in ("swiftbuild", "xcode", "out/ModuleCache", "other/ModuleCache.noindex",
-                        "out/scratch/SDKStatCaches.noindex", "measure", "xcode-custom"):
+                        "out/scratch/SDKStatCaches.noindex", "measure", "xcode-custom",
+                        "out/Products/Debug/RepoPrompt.dSYM",
+                        "out/Products/Debug/RepoPromptTests.xctest/Contents/MacOS/RepoPromptTests.dSYM"):
                 path = root / rel
                 path.mkdir(parents=True)
                 (path / "discarded").write_bytes(os.urandom(8192))
             (retained.parent / "build.log").write_bytes(os.urandom(8192))
+            inputs = [
+                root / "checkouts/SDK/Resources/Debug/Imported.dSYM/keep",
+                root / "artifacts/SDK/Vendor.xcframework/Products/Debug/SDK.framework.dSYM/keep",
+                root / "repositories/Vendor.dSYM/keep",
+            ]
+            for resource in inputs:
+                resource.parent.mkdir(parents=True)
+                resource.write_bytes(os.urandom(8192))
             estimate = conductor.BuildCacheManager._pre_clone_retained_usage_bytes
-            self.assertEqual(estimate(root), retained.stat().st_blocks * 512)
+            expected = sum(item.stat().st_blocks * 512 for item in [retained, *inputs])
+            self.assertEqual(estimate(root), expected)
+            conductor.BuildCacheManager._sanitize_seed(root)
+            self.assertFalse((root / "out/Products/Debug/RepoPrompt.dSYM").exists())
+            self.assertFalse((root / "out/Products/Debug/RepoPromptTests.xctest/Contents/MacOS/RepoPromptTests.dSYM").exists())
+            self.assertTrue(retained.is_file())
+            self.assertTrue(all(item.is_file() for item in inputs))
+            self.assertEqual(estimate(root), expected)
             with mock.patch.object(conductor.os, "scandir", side_effect=PermissionError):
                 self.assertIsNone(estimate(root))
 
@@ -190,9 +215,15 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
             (root / "Scripts/modularization/modules.json").write_text(json.dumps(catalog))
             (root / "Tests/CoreTests").mkdir(parents=True)
             (root / "Tests/RepoPromptTests").mkdir(parents=True)
-            (root / "Tests/CoreTests/FeatureTests.swift").write_text("final class FeatureTests {}\n")
-            (root / "Tests/RepoPromptTests/AlphaAppTests.swift").write_text("final class AlphaAppTests {}\n")
-            (root / "Tests/RepoPromptTests/BetaAppTests.swift").write_text("final class BetaAppTests {}\n")
+            (root / "Tests/CoreTests/FeatureTests.swift").write_text(
+                "final class FeatureTests { func testFeature() {} }\n"
+            )
+            (root / "Tests/RepoPromptTests/AlphaAppTests.swift").write_text(
+                "final class AlphaAppTests { func testOne() {} func testTwo() {} }\n"
+            )
+            (root / "Tests/RepoPromptTests/BetaAppTests.swift").write_text(
+                "final class BetaAppTests { func testBetaOnly() {} }\n"
+            )
 
             self.assertIsNone(target.resolve(root, "AlphaAppTests", include_app_tests=False))
             self.assertEqual(target.resolve(root, "AlphaAppTests", include_app_tests=True), "RepoPromptTests")
@@ -204,13 +235,64 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
                 target.resolve(root, "AlphaAppTests|BetaAppTests", include_app_tests=True),
                 "RepoPromptTests",
             )
+            self.assertEqual(
+                target.resolve(root, "RepoPromptTests.(AlphaAppTests|BetaAppTests)", include_app_tests=True),
+                "RepoPromptTests",
+            )
+            self.assertEqual(
+                target.resolve(root, "RepoPromptTests.AlphaAppTests/test(One|Two)", include_app_tests=True),
+                "RepoPromptTests",
+            )
+            self.assertEqual(
+                target.resolve(root, "AlphaAppTests/test(One|Two)|BetaAppTests", include_app_tests=True),
+                "RepoPromptTests",
+            )
+            self.assertEqual(
+                target.resolve(root, "testOne|testBetaOnly", include_app_tests=True),
+                "RepoPromptTests",
+            )
+            self.assertEqual(
+                target.resolve(root, "RepoPromptTests.(AlphaAppTests)|/(testBetaOnly)", include_app_tests=True),
+                "RepoPromptTests",
+            )
+            # Non-portable regex syntax must stay off --module so run_module_tests never rejects it.
+            self.assertIsNone(
+                target.resolve(root, "RepoPromptTests.AlphaAppTests/test{1,2}", include_app_tests=True)
+            )
             self.assertIsNone(
                 target.resolve(root, "FeatureTests|AlphaAppTests", include_app_tests=True)
+            )
+            self.assertIsNone(
+                target.resolve(root, "testFeature|testOne", include_app_tests=True)
             )
 
             (root / "Tests/CoreTests/DomainAlphaAppTests.swift").write_text("final class DomainAlphaAppTests {}\n")
             self.assertIsNone(target.resolve(root, "AlphaAppTests", include_app_tests=True))
             self.assertIsNone(target.resolve(root, "AlphaAppTests|BetaAppTests", include_app_tests=True))
+            # Anchored or exclusive target qualifier still routes cleanly even when suite substring collides.
+            self.assertEqual(
+                target.resolve(root, "RepoPromptTests.(AlphaAppTests|BetaAppTests)", include_app_tests=True),
+                "RepoPromptTests",
+            )
+            # A wildcard dot may consume the slash before a method on another module's suite.
+            # Swift allows comments and escaped identifiers between a declaration and its name.
+            for declaration in ('class `FakeRepoPromptTests`', 'class /* suite */ FakeRepoPromptTests'):
+                (root / "Tests/CoreTests/Collision.swift").write_text(
+                    f"final {declaration}: XCTestCase {{ func testShadow() {{}} }}\n"
+                )
+                self.assertIsNone(
+                    target.resolve(root, "RepoPromptTests.(AlphaAppTests|testShadow)", include_app_tests=True),
+                    declaration,
+                )
+            # If another target declares a type containing the target name, unanchored prefix falls back safely.
+            (root / "Tests/CoreTests/Collision.swift").write_text("final class FakeRepoPromptTestsHelper {}\n")
+            self.assertIsNone(
+                target.resolve(root, "RepoPromptTests.(AlphaAppTests|BetaAppTests)", include_app_tests=True)
+            )
+            self.assertEqual(
+                target.resolve(root, r"^RepoPromptTests\.(AlphaAppTests|BetaAppTests)", include_app_tests=True),
+                "RepoPromptTests",
+            )
 
     def test_direct_xctest_supports_swiftbuild_per_target_bundles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -232,7 +314,7 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
             cmd = runner.direct_xctest_command(
                 swift_binary="swift",
                 cwd=root,
-                test_filter=r"^RepoPromptTests\.AppTests",
+                test_filter=r"^RepoPromptTests\.(AppTests|OtherTests)",
                 environment={"HOME": "/sandbox"},
                 lister=lister,
                 bundle_discovery=lambda _s, _c: discovered,
@@ -292,6 +374,73 @@ class RoutingAndDirectMultiBundleTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"REPOPROMPT_LOCAL_TEST_JOBS": "1"}):
                 env_seq = dev_test.command("RepoPromptFoundationTests", None, None)
                 self.assertNotIn("--jobs", env_seq)
+
+    def test_single_bundle_local_tests_run_multiple_suites_in_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / ".build/out/Products/Debug/RepoPromptTests.xctest"
+            bundle.mkdir(parents=True)
+            executed: list[tuple[str, ...]] = []
+
+            def fake_executor(cmd, _cwd, _env):
+                executed.append(tuple(cmd))
+                return 0
+
+            with (
+                mock.patch.object(
+                    runner,
+                    "direct_xctest_bundle_invocations",
+                    return_value=[
+                        (
+                            bundle,
+                            ["RepoPromptTests.AlphaTests/testA", "RepoPromptTests.AlphaTests/testB", "RepoPromptTests.BetaTests"],
+                            ("/x/xctest", "-XCTest",
+                             "RepoPromptTests.AlphaTests/testA,RepoPromptTests.AlphaTests/testB,RepoPromptTests.BetaTests",
+                             str(bundle)),
+                        )
+                    ],
+                ),
+                mock.patch.object(runner, "xctest_binary_path", return_value=("/x/xctest",)),
+                mock.patch.dict(os.environ, {"CI": ""}, clear=False),
+            ):
+                rc = runner.run_local_tests(
+                    swift_binary="swift",
+                    cwd=root,
+                    test_filter="AlphaTests/test(A|B)|BetaTests",
+                    executor=fake_executor,
+                    jobs=2,
+                )
+            self.assertEqual(rc, 0)
+            xctest_calls = [cmd for cmd in executed if cmd and cmd[0] == "/x/xctest"]
+            self.assertEqual(len(xctest_calls), 2)
+            self.assertEqual(
+                {cmd[2] for cmd in xctest_calls},
+                {"RepoPromptTests.AlphaTests/testA,RepoPromptTests.AlphaTests/testB", "RepoPromptTests.BetaTests"},
+            )
+
+    def test_build_cache_snapshot_keys_on_effective_fast_debug_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "Package.swift").write_text("// manifest\n")
+            (repo / "Package.resolved").write_text("{}\n")
+            manager = conductor.BuildCacheManager(
+                repo,
+                store_root=Path(tmp) / "cache",
+                probe_provider=lambda: {"swiftVersion": "6.4"},
+                startup_hygiene=False,
+            )
+            default_snap = manager.snapshot("debug", {})
+            line_tables_snap = manager.snapshot("debug", {"REPOPROMPT_DEBUG_INFO_MODE": "line-tables"})
+            self.assertIn("-debug-info-format", default_snap.payload["fastDebugFlags"])
+            self.assertIn("-gline-tables-only", line_tables_snap.payload["fastDebugFlags"])
+            self.assertNotEqual(default_snap.key, line_tables_snap.key)
+            for key in ("CI", "GITHUB_ACTIONS"):
+                with self.subTest(key=key):
+                    initial = manager.snapshot("debug", {key: "true"})
+                    self.assertEqual(initial.payload["fastDebugFlags"], [])
+                    reconstructed = manager.snapshot("debug", initial.payload["environment"])
+                    self.assertEqual(initial.key, reconstructed.key)
 
 
 if __name__ == "__main__":
