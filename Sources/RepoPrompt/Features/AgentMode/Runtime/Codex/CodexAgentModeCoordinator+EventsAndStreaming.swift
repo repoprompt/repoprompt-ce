@@ -264,15 +264,15 @@ extension CodexAgentModeCoordinator {
             } catch {
                 return
             }
-            guard session.assistantDeltaTaskGeneration == taskGeneration,
-                  session.flushPendingCodexAssistantDeltaState()
-            else { return }
-            session.assistantDeltaFlushGeneration &+= 1
-            self?.presentationRuntime.assistantDeltaApplied(
-                session,
-                sourceItemsRevision: session.sourceItemsRevision,
-                flushGeneration: session.assistantDeltaFlushGeneration
-            )
+            await session.deliverTimedAssistantDelta(generation: taskGeneration) {
+                guard !Task.isCancelled, session.flushPendingCodexAssistantDeltaState() else { return }
+                session.assistantDeltaFlushGeneration &+= 1
+                self?.presentationRuntime.assistantDeltaApplied(
+                    session,
+                    sourceItemsRevision: session.sourceItemsRevision,
+                    flushGeneration: session.assistantDeltaFlushGeneration
+                )
+            }
         }
     }
 

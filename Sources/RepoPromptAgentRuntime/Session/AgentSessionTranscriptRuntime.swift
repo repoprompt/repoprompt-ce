@@ -109,6 +109,10 @@ package enum AgentSessionTranscriptRuntime {
         session.transcriptProjectionProtection = update.projectionProtection
         session.transcriptCanonicalVisibleRowCount = update.canonicalVisibleRowCount
         session.transcriptProjectionCounts = update.projectionCounts
+        session.uiState.canonicalProjection = .init(
+            revision: session.remoteTranscriptMutationRevision,
+            displayedFinalTurn: update.displayedFinalTurn
+        )
         session.transcriptAnalyticsSnapshot = update.analyticsSnapshot
         #if DEBUG || EDIT_FLOW_PERF
             session.transcriptPerformanceSnapshot = update.performanceSnapshot

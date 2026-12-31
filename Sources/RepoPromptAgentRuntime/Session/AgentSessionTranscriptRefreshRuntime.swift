@@ -61,6 +61,9 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let hasPendingAskUser: Bool
         let existingTranscript: AgentTranscript
         let remoteTranscriptMutationRevision: UInt64
+        let previousCanonicalCounts: AgentTranscriptProjectionCounts?
+        let displayedFinalTurn: AgentTranscriptTurn?
+        let canonicalIsCurrent: Bool
         let viewportState: AgentTranscriptViewportState
         let projectionProtection: AgentTranscriptProjectionProtection
         let pendingMutationSummary: AgentPendingSourceItemsMutationSummary?
@@ -528,7 +531,11 @@ package enum AgentSessionTranscriptRefreshRuntime {
             for: existingTranscript,
             viewportState: viewportState
         )
-        let canReusePreviousDisplayProjection = buildDisplayProjection && session.displayProjectionMatchesTranscript
+        let canonical = session.uiState.canonicalProjection.flatMap {
+            $0.revision == session.remoteTranscriptMutationRevision ? $0 : nil
+        }
+        let canReusePreviousDisplayProjection = buildDisplayProjection
+            && (session.displayProjectionMatchesTranscript || canonical?.displayedFinalTurn != nil)
         return RefreshInput(
             tabID: session.tabID,
             reason: reason,
@@ -543,6 +550,10 @@ package enum AgentSessionTranscriptRefreshRuntime {
             hasPendingAskUser: session.pendingAskUser != nil,
             existingTranscript: existingTranscript,
             remoteTranscriptMutationRevision: session.remoteTranscriptMutationRevision,
+            previousCanonicalCounts: canonical == nil ? nil : session.transcriptProjectionCounts,
+            displayedFinalTurn: !buildDisplayProjection && session.displayProjectionMatchesTranscript
+                ? existingTranscript.turns.last : canonical?.displayedFinalTurn,
+            canonicalIsCurrent: canonical != nil && canReuseDerivedTranscriptForSave(for: session, projectionProtection: projectionProtection),
             viewportState: viewportState,
             projectionProtection: projectionProtection,
             pendingMutationSummary: reason == .liveMutation ? session.pendingSourceItemsMutationSummary : nil,
@@ -556,7 +567,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             archivedTranscriptSnapshot: canReusePreviousDisplayProjection ? session.archivedTranscriptSnapshot : .empty,
             transcriptAnalyticsSnapshot: session.transcriptAnalyticsSnapshot,
             turnProjectionCaches: canReusePreviousDisplayProjection ? session.turnProjectionCaches : [:],
-            transcriptProjectionProtection: canReusePreviousDisplayProjection ? session.transcriptProjectionProtection : .none,
+            transcriptProjectionProtection: session.transcriptProjectionProtection,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             previousPerformanceSnapshot: session.transcriptPerformanceSnapshot
         )
@@ -664,10 +675,20 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let importedTranscript: AgentTranscript
         var trustedIncrementalFinalTurnStartSequenceIndex: Int?
         var trustedEqualPrefixTurnCount: Int?
-        if reason == .liveMutation,
-           !input.hasPendingAskUser,
-           let mutationSummary = pendingMutationSummary,
-           mutationSummary.allowsIncrementalFinalTurnRebuild
+        if reason == .liveMutation, input.buildDisplayProjection, input.canonicalIsCurrent,
+           pendingMutationSummary == nil, !input.hasPendingAskUser
+        {
+            // A reader arrived after canonical maintenance settled. The canonical input is
+            // already current, even though its display projection has yet to catch up.
+            importedTranscript = existingTranscript
+            trustedEqualPrefixTurnCount = existingTranscript.turns.count
+            #if DEBUG || EDIT_FLOW_PERF
+                performanceSnapshot.lastIncrementalImportDurationMS = nil
+            #endif
+        } else if reason == .liveMutation,
+                  !input.hasPendingAskUser,
+                  let mutationSummary = pendingMutationSummary,
+                  mutationSummary.allowsIncrementalFinalTurnRebuild
         {
             #if DEBUG || EDIT_FLOW_PERF
                 let incrementalImportStartedAt = CFAbsoluteTimeGetCurrent()
@@ -821,6 +842,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 previousPerformanceSnapshot: previousPerformanceSnapshotForBuild,
                 trackedLocalInputIDs: input.trackedLocalInputIDs,
                 previousSanitizedTranscript: existingTranscript,
+                previousDisplayedFinalTurn: input.displayedFinalTurn,
                 previousBaseProjection: input.canReusePreviousDisplayProjection ? input.baseTranscriptProjection : nil,
                 previousWorkingProjection: input.canReusePreviousDisplayProjection ? input.workingTranscriptProjection : nil,
                 previousArchivedSnapshot: input.canReusePreviousDisplayProjection ? input.archivedTranscriptSnapshot : nil,
@@ -845,6 +867,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 previousPerformanceSnapshot: previousPerformanceSnapshotForBuild,
                 trackedLocalInputIDs: input.trackedLocalInputIDs,
                 previousSanitizedTranscript: existingTranscript,
+                previousCanonicalCounts: input.previousCanonicalCounts,
+                displayedFinalTurn: input.transcriptProjectionProtection == projectionProtection ? input.displayedFinalTurn : nil,
                 previousAnalyticsSnapshot: input.transcriptAnalyticsSnapshot,
                 projectionProtection: projectionProtection,
                 trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,

@@ -200,6 +200,71 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             try await verifyLiveRefresh(overlaps: 2)
         }
 
+        func testTimedDeltaLetsOverlappingRefreshPublishBeforeFlushingAgain() async throws {
+            try await verifyTimedFlushDuringRetry(explicitFlush: false)
+        }
+
+        func testExplicitFlushDuringRetryRetiresTheTimerBeforeTheNextBatch() async throws {
+            try await verifyTimedFlushDuringRetry(explicitFlush: true)
+        }
+
+        private func verifyTimedFlushDuringRetry(explicitFlush: Bool) async throws {
+            let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+            let session = scope.makeSession(tabID: UUID())
+            scope.replaceSessions([session.tabID: session])
+            let attempts = OSAllocatedUnfairLock(initialState: 0)
+            let retry = AsyncStream<Void>.makeStream()
+            let timerFired = AsyncStream<Void>.makeStream()
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { isMain in
+                XCTAssertFalse(isMain)
+                let pass = attempts.withLock { count in
+                    count += 1
+                    return count
+                }
+                if pass == 1 {
+                    await MainActor.run { XCTAssertTrue(session.applyAssistantDelta("first")) }
+                } else if pass == 2 {
+                    retry.continuation.yield()
+                    for await _ in timerFired.stream {}
+                    if explicitFlush {
+                        await MainActor.run {
+                            session.flushPendingAssistantDelta(in: scope, presentation: scope.presentation)
+                            session.pendingAssistantDelta = " third"
+                        }
+                    }
+                }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+            session.appendItem(.user("Explain", sequenceIndex: 0))
+            let refresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+            let timer = Task { @MainActor in
+                for await _ in retry.stream {
+                    session.pendingAssistantDelta = " second"
+                    let generation = session.assistantDeltaTaskGeneration
+                    // Signal while holding the main actor. The retry cannot commit before
+                    // the timer actually suspends, so an immediate flush fails the check.
+                    timerFired.continuation.finish()
+                    await session.deliverTimedAssistantDelta(generation: generation) {
+                        XCTAssertEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, session.sourceItemsRevision)
+                        XCTAssertFalse(explicitFlush, "An expired timer must not flush a successor batch")
+                        XCTAssertEqual(session.transcript.turns.last?.responseSpans.last?.activities.last?.id, session.items.last?.id)
+                        session.flushPendingAssistantDelta(in: scope, presentation: scope.presentation)
+                    }
+                    return
+                }
+                XCTFail("Expected a retry for the overlapping delta")
+            }
+            await refresh.value
+            retry.continuation.finish()
+            await timer.value
+            await session.derivedTranscriptRefreshTask?.value
+            XCTAssertEqual(session.items.last?.text, "first second")
+            XCTAssertEqual(session.assistantDeltaFlushGeneration, 1)
+            XCTAssertEqual(session.pendingAssistantDelta, explicitFlush ? " third" : "")
+            XCTAssertEqual(attempts.withLock { $0 }, explicitFlush ? 2 : 3)
+            XCTAssertEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, session.sourceItemsRevision)
+        }
+
         private func verifyLiveRefresh(overlaps: Int) async throws {
             let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
             let scope = store.makeScope()

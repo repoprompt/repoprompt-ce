@@ -275,13 +275,44 @@ package enum AgentTranscriptProjectionBuilder {
         package let updatedTurnCaches: [UUID: AgentTranscriptTurnProjectionCache]
     }
 
-    /// O(1) incremental projection update when only the final `.full` turn mutated without
-    /// changing its standalone tool count (so preceding turns' detailed tool tail limits and
-    /// all archived blocks/rows are mathematically invariant).
+    /// The newest full turn takes its share first. If its tool count and frozen cap are
+    /// unchanged, no older turn can gain or lose detail. Both incremental paths rely on this.
+    private static func stableFinalTurnBudget(
+        from transcript: AgentTranscript,
+        previous: AgentTranscript,
+        displayedFinalTurn: AgentTranscriptTurn? = nil
+    ) -> (AgentTranscriptTurn, AgentTranscriptTurn, Int)? {
+        guard transcript.turns.count == previous.turns.count,
+              let old = displayedFinalTurn ?? previous.turns.last,
+              let new = transcript.turns.last,
+              old.id == new.id, old.retentionTier == .full, new.retentionTier == .full
+        else { return nil }
+        let tools = standaloneToolBlockCount(for: new)
+        let frozen = normalizedFrozenDetailedToolTailLimit(for: new)
+        guard standaloneToolBlockCount(for: old) == tools,
+              normalizedFrozenDetailedToolTailLimit(for: old) == frozen else { return nil }
+        return (old, new, min(frozen ?? tools, globalDetailedToolTailLimit))
+    }
+
+    /// The sanitizer certifies the prefix. A full final turn contributes to both counts,
+    /// including when all preceding turns have already been archived.
+    static func finalFullTurnRowDelta(
+        from transcript: AgentTranscript, previous: AgentTranscript, reusedTurnCount: Int
+    ) -> Int? {
+        guard reusedTurnCount > 0, reusedTurnCount >= transcript.turns.count - 1,
+              let (old, new, limit) = stableFinalTurnBudget(from: transcript, previous: previous)
+        else { return nil }
+        return fullTurnVisibleRowCount(for: new, detailedToolTailLimit: limit, replyPresentation: true)
+            - fullTurnVisibleRowCount(for: old, detailedToolTailLimit: limit, replyPresentation: true)
+    }
+
+    /// Update only a changed full final turn. Its previous aliases must come from the
+    /// displayed turn, which can predate several hidden canonical updates.
     package static func buildUpdatingFinalFullTurn(
         from transcript: AgentTranscript,
         previousTranscript: AgentTranscript,
         previousBaseProjection: AgentTranscriptProjection,
+        displayedFinalTurn: AgentTranscriptTurn? = nil,
         previousWorkingProjection: AgentTranscriptProjection,
         previousProtection: AgentTranscriptProjectionProtection,
         protection: AgentTranscriptProjectionProtection,
@@ -290,30 +321,15 @@ package enum AgentTranscriptProjectionBuilder {
         replyPresentation: Bool = true
     ) -> FinalFullTurnProjectionUpdateResult? {
         guard protection == previousProtection,
-              transcript.turns.count == previousTranscript.turns.count,
-              !transcript.turns.isEmpty,
-              let previousFinal = previousTranscript.turns.last,
-              let currentFinal = transcript.turns.last,
-              previousFinal.id == currentFinal.id,
-              previousFinal.retentionTier == .full,
-              currentFinal.retentionTier == .full
-        else {
-            return nil
-        }
-        guard standaloneToolBlockCount(for: previousFinal)
-            == standaloneToolBlockCount(for: currentFinal),
-            normalizedFrozenDetailedToolTailLimit(for: previousFinal)
-            == normalizedFrozenDetailedToolTailLimit(for: currentFinal)
-        else {
-            return nil
-        }
+              let (previousFinal, currentFinal, finalTailLimit) = stableFinalTurnBudget(
+                  from: transcript, previous: previousTranscript, displayedFinalTurn: displayedFinalTurn
+              )
+        else { return nil }
 
         let buildContext = AgentTranscriptProjectionBuildContext(
             processingContext: context ?? AgentToolResultProcessingContext(),
             replyPresentation: replyPresentation
         )
-        let tailLimits = detailedToolTailLimits(for: transcript)
-        let finalTailLimit = tailLimits[currentFinal.id] ?? 0
         let newFinalBlocks = blocksForTurn(
             currentFinal,
             archived: false,
@@ -1310,5 +1326,14 @@ package enum AgentTranscriptProjectionBuilder {
             }
         }
         return false
+    }
+}
+
+extension AgentTranscriptProjectionCounts {
+    func adjustingFullTurn(by delta: Int) -> Self {
+        .init(
+            canonicalVisibleRowCount: canonicalVisibleRowCount + delta,
+            defaultPresentedRowCount: defaultPresentedRowCount + delta
+        )
     }
 }

@@ -67,6 +67,7 @@ package struct AgentBuiltTranscriptPresentation {
 /// retention compaction, local-input tracking, counts, and analytics stay exact with zero
 /// display-only projection work.
 package struct AgentCanonicalTranscriptUpdate {
+    let displayedFinalTurn: AgentTranscriptTurn?
     package let localInputSeed: AgentSessionLinkRetainedLocalInputIndex.Seed
     package let transcript: AgentTranscript
     package let projectionProtection: AgentTranscriptProjectionProtection
@@ -84,12 +85,14 @@ package struct AgentCanonicalTranscriptUpdate {
         projectionCounts: AgentTranscriptProjectionCounts,
         analyticsSnapshot: AgentTranscriptAnalyticsSnapshot,
         sanitizedActivityCount: Int,
+        displayedFinalTurn: AgentTranscriptTurn? = nil,
         performanceSnapshot: AgentTranscriptPerformanceSnapshot
     ) {
         self.localInputSeed = localInputSeed
         self.transcript = transcript
         self.projectionProtection = projectionProtection
         self.canonicalVisibleRowCount = canonicalVisibleRowCount
+        self.displayedFinalTurn = displayedFinalTurn
         self.projectionCounts = projectionCounts
         self.analyticsSnapshot = analyticsSnapshot
         self.sanitizedActivityCount = sanitizedActivityCount
@@ -328,6 +331,8 @@ package enum AgentSessionTranscriptBuilder {
         previousPerformanceSnapshot: AgentTranscriptPerformanceSnapshot,
         trackedLocalInputIDs: Set<UUID> = [],
         previousSanitizedTranscript: AgentTranscript? = nil,
+        previousCanonicalCounts: AgentTranscriptProjectionCounts? = nil,
+        displayedFinalTurn: AgentTranscriptTurn? = nil,
         previousAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot? = nil,
         projectionProtection: AgentTranscriptProjectionProtection = .none,
         trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
@@ -350,7 +355,16 @@ package enum AgentSessionTranscriptBuilder {
             trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
             trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
         )
-        let projectionCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: core.sanitizedTranscript, replyPresentation: true)
+        let rowDelta = previousSanitizedTranscript.flatMap {
+            AgentTranscriptProjectionBuilder.finalFullTurnRowDelta(
+                from: core.sanitizedTranscript, previous: $0, reusedTurnCount: core.sanitizeReusedTurnCount
+            )
+        }
+        let projectionCounts: AgentTranscriptProjectionCounts = if let previousCanonicalCounts, let rowDelta {
+            previousCanonicalCounts.adjustingFullTurn(by: rowDelta)
+        } else {
+            AgentTranscriptProjectionBuilder.projectionCounts(for: core.sanitizedTranscript, replyPresentation: true)
+        }
         let canonicalVisibleRowCount = projectionCounts.canonicalVisibleRowCount
         #if DEBUG || EDIT_FLOW_PERF
             core.performanceSnapshot.lastPayloadCaptureDurationMS = core.payloadCaptureDurationMS
@@ -390,6 +404,7 @@ package enum AgentSessionTranscriptBuilder {
             projectionCounts: projectionCounts,
             analyticsSnapshot: core.analyticsSnapshot,
             sanitizedActivityCount: core.sanitizedActivityCount,
+            displayedFinalTurn: rowDelta == nil ? nil : displayedFinalTurn,
             performanceSnapshot: core.performanceSnapshot
         )
     }
@@ -403,6 +418,7 @@ package enum AgentSessionTranscriptBuilder {
         previousPerformanceSnapshot: AgentTranscriptPerformanceSnapshot,
         trackedLocalInputIDs: Set<UUID> = [],
         previousSanitizedTranscript: AgentTranscript? = nil,
+        previousDisplayedFinalTurn: AgentTranscriptTurn? = nil,
         previousBaseProjection: AgentTranscriptProjection? = nil,
         previousWorkingProjection: AgentTranscriptProjection? = nil,
         previousArchivedSnapshot: AgentArchivedTranscriptSnapshot? = nil,
@@ -445,13 +461,18 @@ package enum AgentSessionTranscriptBuilder {
         let sanitizeDurationMS = core.sanitizeDurationMS
         let sanitizedTranscript = core.sanitizedTranscript
         let sanitizeReusedTurnCount = core.sanitizeReusedTurnCount
+        // The sanitizer compares canonical revisions. The displayed final turn can
+        // lag behind even when the entire canonical transcript is unchanged.
+        let displayedPrefixCount = previousDisplayedFinalTurn == nil
+            ? sanitizeReusedTurnCount
+            : min(sanitizeReusedTurnCount, max(0, (previousSanitizedTranscript?.turns.count ?? 0) - 1))
         let sanitizedActivityCount = core.sanitizedActivityCount
         var performanceSnapshot = core.performanceSnapshot
         func rebuildProjection() -> AgentTranscriptProjectionBuildResult {
             AgentTranscriptProjectionBuilder.buildWithCaches(
                 from: sanitizedTranscript,
                 protection: projectionProtection,
-                turnCaches: previousTurnProjectionCaches,
+                turnCaches: previousDisplayedFinalTurn == nil ? previousTurnProjectionCaches : [:],
                 context: processingContext,
                 replyPresentation: true
             )
@@ -463,12 +484,13 @@ package enum AgentSessionTranscriptBuilder {
            let previousSanitizedTranscript,
            let previousBaseProjection,
            let previousWorkingProjection,
-           sanitizeReusedTurnCount > 0,
-           sanitizeReusedTurnCount == sanitizedTranscript.turns.count - 1,
+           displayedPrefixCount > 0,
+           displayedPrefixCount == sanitizedTranscript.turns.count - 1,
            let fastUpdate = AgentTranscriptProjectionBuilder.buildUpdatingFinalFullTurn(
                from: sanitizedTranscript,
                previousTranscript: previousSanitizedTranscript,
                previousBaseProjection: previousBaseProjection,
+               displayedFinalTurn: previousDisplayedFinalTurn,
                previousWorkingProjection: previousWorkingProjection,
                previousProtection: previousProjectionProtection,
                protection: projectionProtection,
@@ -483,12 +505,13 @@ package enum AgentSessionTranscriptBuilder {
             #if DEBUG || EDIT_FLOW_PERF
                 performanceSnapshot.projectionReuseAttemptCount += 1
                 performanceSnapshot.projectionReuseSuccessCount += 1
-                performanceSnapshot.lastProjectionReusedTurnCount = sanitizeReusedTurnCount
+                performanceSnapshot.lastProjectionReusedTurnCount = displayedPrefixCount
             #endif
         } else {
             fastWorkingProjection = nil
             let projectionReusableTurnCount = AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: sanitizedTranscript) ?? 0
-            if projectionReusableTurnCount > 0,
+            // Only the final-turn path can remove anchors from a lagging display.
+            if previousDisplayedFinalTurn == nil, projectionReusableTurnCount > 0,
                let previousSanitizedTranscript,
                !previousSanitizedTranscript.turns.isEmpty,
                let previousBaseProjection

@@ -23,7 +23,18 @@ package struct AgentTabSessionUIState {
     package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty
     package var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
     package var transcriptCanonicalVisibleRowCount: Int = 0
-    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero
+    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero {
+        didSet { canonicalProjection = nil }
+    }
+
+    /// A hidden update can leave the displayed prefix intact. Preserve its last turn for
+    /// removing old anchors on return, never an additional copy of the history.
+    struct CanonicalProjection {
+        let revision: UInt64
+        let displayedFinalTurn: AgentTranscriptTurn?
+    }
+
+    var canonicalProjection: CanonicalProjection?
     package var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
     package var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot = .empty
     package var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] = [:]
@@ -33,8 +44,10 @@ package struct AgentTabSessionUIState {
     package var pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
     package var derivedTranscriptRefreshReaders: AgentSessionPresentationRuntime.DisplayReaderSnapshot?
     package var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity?
+    var isRetryingLiveTranscriptRefresh = false
     package var derivedTranscriptRefreshTask: Task<Void, Never>? {
         didSet {
+            isRetryingLiveTranscriptRefresh = false
             if derivedTranscriptRefreshTask == nil {
                 pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
                 derivedTranscriptRefreshReaders = nil
