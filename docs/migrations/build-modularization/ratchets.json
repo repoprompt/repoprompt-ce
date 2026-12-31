@@ -39,7 +39,7 @@
     "tests_app_target_swift_files": 345,
     "tests_app_target_swift_lines": 331759,
     "tests_sleep_calls": 59,
-    "tests_testable_import_app_files": 329
+    "tests_testable_import_app_files": 348
   },
   "declaration_type_family_ceiling_threshold": 2500,
   "mega_protocol_max_requirements": 15,

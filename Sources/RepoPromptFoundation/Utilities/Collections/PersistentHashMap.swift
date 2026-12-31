@@ -11,63 +11,100 @@ import Foundation
 /// callers can account for the real work of an update (see `takeCopiedEntryCount()`). It is
 /// bookkeeping only and does not participate in equality or hashing.
 package struct PersistentHashMap<Key: Hashable, Value> {
-    fileprivate enum Entry {
+    /// Package clients specialize the inlinable operations, but must never obtain a mutable
+    /// node reference. Every mutation has to go through the map's uniqueness checks.
+    @usableFromInline
+    enum Entry {
         case pair(key: Key, value: Value, hash: Int)
         case child(Node)
-        /// Transient placeholder while a child is detached for in-place mutation.
+        /// Transient placeholder while a child or value is detached for in-place mutation.
         case vacant
     }
 
-    fileprivate final class Node {
+    @usableFromInline
+    final class Node {
+        @usableFromInline
         var bitmap: UInt32
+        @usableFromInline
         var entries: ContiguousArray<Entry>
         /// Collision nodes sit below the last hash level and hold unindexed pairs whose full
         /// hashes are equal.
+        @usableFromInline
         let isCollision: Bool
 
+        @inlinable
         init(bitmap: UInt32 = 0, entries: ContiguousArray<Entry> = [], isCollision: Bool = false) {
             self.bitmap = bitmap
             self.entries = entries
             self.isCollision = isCollision
         }
 
+        @inlinable
         func copy() -> Node {
             Node(bitmap: bitmap, entries: entries, isCollision: isCollision)
         }
 
+        @inlinable
         func copyWithInserted(_ entry: Entry, at position: Int, bitmapBit: UInt32) -> Node {
-            var next = ContiguousArray<Entry>()
-            next.reserveCapacity(entries.count + 1)
-            next.append(contentsOf: entries[..<position])
-            next.append(entry)
-            next.append(contentsOf: entries[position...])
+            let existingCount = entries.count
+            let next = ContiguousArray<Entry>(unsafeUninitializedCapacity: existingCount + 1) { buffer, initializedCount in
+                entries.withUnsafeBufferPointer { source in
+                    if let srcBase = source.baseAddress, let dstBase = buffer.baseAddress {
+                        for index in 0 ..< position {
+                            dstBase.advanced(by: index).initialize(to: srcBase[index])
+                        }
+                        dstBase.advanced(by: position).initialize(to: entry)
+                        for index in position ..< existingCount {
+                            dstBase.advanced(by: index + 1).initialize(to: srcBase[index])
+                        }
+                    } else if let dstBase = buffer.baseAddress {
+                        dstBase.initialize(to: entry)
+                    }
+                }
+                initializedCount = existingCount + 1
+            }
             return Node(bitmap: bitmap | bitmapBit, entries: next, isCollision: isCollision)
         }
 
+        @inlinable
         func copyReplacing(at position: Int, with entry: Entry) -> Node {
-            var next = ContiguousArray<Entry>()
-            next.reserveCapacity(entries.count)
-            next.append(contentsOf: entries[..<position])
-            next.append(entry)
-            next.append(contentsOf: entries[(position + 1)...])
+            var next = entries
+            next[position] = entry
             return Node(bitmap: bitmap, entries: next, isCollision: isCollision)
         }
     }
 
-    private static var bitsPerLevel: Int {
+    @inlinable
+    static var bitsPerLevel: Int {
         5
     }
 
-    private var root: Node?
-    package private(set) var count = 0
-    package private(set) var copiedEntryCount = 0
+    @usableFromInline
+    var root: Node?
+    @usableFromInline
+    var _count = 0
+    @usableFromInline
+    var _copiedEntryCount = 0
 
-    package init() {}
-
-    package var isEmpty: Bool {
-        count == 0
+    @inlinable
+    package var count: Int {
+        _count
     }
 
+    @inlinable
+    package var copiedEntryCount: Int {
+        _copiedEntryCount
+    }
+
+    @inlinable
+    package init() {}
+
+    @inlinable
+    package var isEmpty: Bool {
+        _count == 0
+    }
+
+    @inlinable
     package subscript(key: Key) -> Value? {
         get { lookup(key, hash: key.hashValue) }
         set {
@@ -79,17 +116,20 @@ package struct PersistentHashMap<Key: Hashable, Value> {
         }
     }
 
+    @inlinable
     package subscript(key: Key, default defaultValue: @autoclosure () -> Value) -> Value {
         get { self[key] ?? defaultValue() }
         set { updateValue(newValue, forKey: key) }
     }
 
     /// Returns and resets the copied/shifted entry count accumulated by mutations.
+    @inlinable
     package mutating func takeCopiedEntryCount() -> Int {
-        defer { copiedEntryCount = 0 }
-        return copiedEntryCount
+        defer { _copiedEntryCount = 0 }
+        return _copiedEntryCount
     }
 
+    @inlinable
     @discardableResult
     package mutating func updateValue(_ value: Value, forKey key: Key) -> Value? {
         let hash = key.hashValue
@@ -99,11 +139,39 @@ package struct PersistentHashMap<Key: Hashable, Value> {
             root = Node()
         }
         previous = Self.insert(into: &root!, key: key, value: value, hash: hash, shift: 0, copies: &copies)
-        copiedEntryCount += copies
-        if previous == nil { count += 1 }
+        _copiedEntryCount += copies
+        if previous == nil { _count += 1 }
         return previous
     }
 
+    /// Mutates the value for `key` (inserting `defaultValue()` if absent) in a single trie
+    /// traversal, detaching the existing value from a uniquely owned node so nested CoW
+    /// collections mutate in place without retaining an extra reference inside the parent node.
+    @inlinable
+    package mutating func modifyValue(
+        forKey key: Key,
+        default defaultValue: @autoclosure () -> Value,
+        _ body: (inout Value) -> Void
+    ) {
+        let hash = key.hashValue
+        var copies = 0
+        if root == nil {
+            root = Node()
+        }
+        let inserted = Self.modify(
+            in: &root!,
+            key: key,
+            hash: hash,
+            shift: 0,
+            copies: &copies,
+            defaultValue: defaultValue,
+            body: body
+        )
+        _copiedEntryCount += copies
+        if inserted { _count += 1 }
+    }
+
+    @inlinable
     @discardableResult
     package mutating func removeValue(forKey key: Key) -> Value? {
         let hash = key.hashValue
@@ -111,19 +179,21 @@ package struct PersistentHashMap<Key: Hashable, Value> {
         guard let previous = lookup(key, hash: hash), root != nil else { return nil }
         var copies = 0
         Self.remove(from: &root!, key: key, hash: hash, shift: 0, copies: &copies)
-        copiedEntryCount += copies
-        count -= 1
-        if count == 0 { root = nil }
+        _copiedEntryCount += copies
+        _count -= 1
+        if _count == 0 { root = nil }
         return previous
     }
 
     // MARK: - Trie operations
 
-    private static func slot(_ hash: Int, _ shift: Int) -> UInt32 {
+    @inlinable
+    static func slot(_ hash: Int, _ shift: Int) -> UInt32 {
         UInt32(truncatingIfNeeded: (UInt(bitPattern: hash) >> UInt(shift)) & 31)
     }
 
-    private func lookup(_ key: Key, hash: Int) -> Value? {
+    @inlinable
+    func lookup(_ key: Key, hash: Int) -> Value? {
         var node = root
         var shift = 0
         while let current = node {
@@ -149,13 +219,15 @@ package struct PersistentHashMap<Key: Hashable, Value> {
         return nil
     }
 
-    private static func ensureUnique(_ node: inout Node, copies: inout Int) {
+    @inlinable
+    static func ensureUnique(_ node: inout Node, copies: inout Int) {
         guard !isKnownUniquelyReferenced(&node) else { return }
         node = node.copy()
         copies += node.entries.count
     }
 
-    private static func insert(
+    @inlinable
+    static func insert(
         into node: inout Node,
         key: Key,
         value: Value,
@@ -240,7 +312,112 @@ package struct PersistentHashMap<Key: Hashable, Value> {
         }
     }
 
-    private static func makeNode(
+    @inlinable
+    static func modify(
+        in node: inout Node,
+        key: Key,
+        hash: Int,
+        shift: Int,
+        copies: inout Int,
+        defaultValue: () -> Value,
+        body: (inout Value) -> Void
+    ) -> Bool {
+        let isUnique = isKnownUniquelyReferenced(&node)
+        if node.isCollision {
+            if !isUnique {
+                node = node.copy()
+                copies += node.entries.count
+            }
+            for index in node.entries.indices {
+                guard case .pair(let existingKey, var existingValue, _) = node.entries[index],
+                      existingKey == key
+                else { continue }
+                node.entries[index] = .vacant
+                body(&existingValue)
+                node.entries[index] = .pair(key: key, value: existingValue, hash: hash)
+                copies += 1
+                return false
+            }
+            var created = defaultValue()
+            body(&created)
+            node.entries.append(.pair(key: key, value: created, hash: hash))
+            copies += 1
+            return true
+        }
+        let bit = UInt32(1) << slot(hash, shift)
+        let position = (node.bitmap & (bit &- 1)).nonzeroBitCount
+        guard node.bitmap & bit != 0 else {
+            var created = defaultValue()
+            body(&created)
+            let entry = Entry.pair(key: key, value: created, hash: hash)
+            if isUnique {
+                node.entries.insert(entry, at: position)
+                node.bitmap |= bit
+                copies += node.entries.count - position
+            } else {
+                let priorCount = node.entries.count
+                node = node.copyWithInserted(entry, at: position, bitmapBit: bit)
+                copies += priorCount + (node.entries.count - position)
+            }
+            return true
+        }
+        switch node.entries[position] {
+        case .pair(let existingKey, var existingValue, let existingHash):
+            if existingHash == hash, existingKey == key {
+                if isUnique {
+                    node.entries[position] = .vacant
+                    body(&existingValue)
+                    node.entries[position] = .pair(key: key, value: existingValue, hash: hash)
+                    copies += 1
+                } else {
+                    body(&existingValue)
+                    copies += node.entries.count + 1
+                    node = node.copyReplacing(at: position, with: .pair(key: key, value: existingValue, hash: hash))
+                }
+                return false
+            }
+            var created = defaultValue()
+            body(&created)
+            let replacement = Entry.child(makeNode(
+                .pair(key: existingKey, value: existingValue, hash: existingHash),
+                hash: existingHash,
+                .pair(key: key, value: created, hash: hash),
+                hash: hash,
+                shift: shift + bitsPerLevel
+            ))
+            if isUnique {
+                node.entries[position] = replacement
+                copies += 2
+            } else {
+                copies += node.entries.count + 2
+                node = node.copyReplacing(at: position, with: replacement)
+            }
+            return true
+        case var .child(child):
+            if isUnique {
+                node.entries[position] = .vacant
+            } else {
+                copies += node.entries.count
+                node = node.copyReplacing(at: position, with: .vacant)
+            }
+            let inserted = modify(
+                in: &child,
+                key: key,
+                hash: hash,
+                shift: shift + bitsPerLevel,
+                copies: &copies,
+                defaultValue: defaultValue,
+                body: body
+            )
+            node.entries[position] = .child(child)
+            return inserted
+        case .vacant:
+            preconditionFailure("Persistent hash map nodes never retain vacant entries.")
+        }
+    }
+
+    @inlinable
+    static func makeNode(
         _ first: Entry,
         hash firstHash: Int,
         _ second: Entry,
@@ -263,7 +440,8 @@ package struct PersistentHashMap<Key: Hashable, Value> {
     }
 
     /// Removes a key known to be present.
-    private static func remove(
+    @inlinable
+    static func remove(
         from node: inout Node,
         key: Key,
         hash: Int,
@@ -310,8 +488,15 @@ package struct PersistentHashMap<Key: Hashable, Value> {
 
 extension PersistentHashMap: Sequence {
     package struct Iterator: IteratorProtocol {
-        fileprivate var stack: [(node: Node, index: Int)]
+        @usableFromInline
+        var stack: [(node: Node, index: Int)]
 
+        @inlinable
+        init(stack: [(node: Node, index: Int)]) {
+            self.stack = stack
+        }
+
+        @inlinable
         package mutating func next() -> (key: Key, value: Value)? {
             while let top = stack.last {
                 guard top.index < top.node.entries.count else {
@@ -332,34 +517,40 @@ extension PersistentHashMap: Sequence {
         }
     }
 
+    @inlinable
     package func makeIterator() -> Iterator {
         Iterator(stack: root.map { [(node: $0, index: 0)] } ?? [])
     }
 
+    @inlinable
     package var underestimatedCount: Int {
         count
     }
 
+    @inlinable
     package var keys: LazyMapSequence<Self, Key> {
         lazy.map(\.key)
     }
 
+    @inlinable
     package var values: LazyMapSequence<Self, Value> {
         lazy.map(\.value)
     }
 }
 
 extension PersistentHashMap: ExpressibleByDictionaryLiteral {
+    @inlinable
     package init(dictionaryLiteral elements: (Key, Value)...) {
         self.init()
         for (key, value) in elements {
             updateValue(value, forKey: key)
         }
-        copiedEntryCount = 0
+        _copiedEntryCount = 0
     }
 }
 
 extension PersistentHashMap: Equatable where Value: Equatable {
+    @inlinable
     package static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.count == rhs.count else { return false }
         if lhs.root === rhs.root { return true }
@@ -368,6 +559,7 @@ extension PersistentHashMap: Equatable where Value: Equatable {
 }
 
 extension PersistentHashMap: Hashable where Value: Hashable {
+    @inlinable
     package func hash(into hasher: inout Hasher) {
         // Order-independent: iteration order depends on the trie layout, not on contents.
         var combined = 0
@@ -388,48 +580,59 @@ extension PersistentHashMap: @unchecked Sendable where Key: Sendable, Value: Sen
 
 /// A persistent hash set with structural sharing; see `PersistentHashMap`.
 package struct PersistentHashSet<Element: Hashable> {
-    private var storage = PersistentHashMap<Element, Bool>()
+    @usableFromInline
+    var storage = PersistentHashMap<Element, Bool>()
 
+    @inlinable
     package init() {}
 
+    @inlinable
     package var count: Int {
         storage.count
     }
 
+    @inlinable
     package var isEmpty: Bool {
         storage.isEmpty
     }
 
+    @inlinable
     package func contains(_ element: Element) -> Bool {
         storage[element] != nil
     }
 
+    @inlinable
     @discardableResult
     package mutating func insert(_ element: Element) -> Bool {
         storage.updateValue(true, forKey: element) == nil
     }
 
+    @inlinable
     @discardableResult
     package mutating func remove(_ element: Element) -> Element? {
         storage.removeValue(forKey: element) == nil ? nil : element
     }
 
+    @inlinable
     package mutating func takeCopiedEntryCount() -> Int {
         storage.takeCopiedEntryCount()
     }
 }
 
 extension PersistentHashSet: Sequence {
+    @inlinable
     package func makeIterator() -> LazyMapSequence<PersistentHashMap<Element, Bool>, Element>.Iterator {
         storage.keys.makeIterator()
     }
 
+    @inlinable
     package var underestimatedCount: Int {
         count
     }
 }
 
 extension PersistentHashSet: ExpressibleByArrayLiteral {
+    @inlinable
     package init(arrayLiteral elements: Element...) {
         self.init()
         for element in elements {

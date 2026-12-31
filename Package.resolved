@@ -1,5 +1,5 @@
 {
-  "originHash" : "cadbb38a359afdb4c2036c4a2b8e3b5be231b103126cbad2a93ce782fca96b3c",
+  "originHash" : "9be22cb2c711d108d1e14dfcb40f8f030e808ce536f566488929d59e38370e5b",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -8,15 +8,6 @@
       "state" : {
         "revision" : "c464bf94eac4273cad7424307a5dc7e44e361905",
         "version" : "1.30.1"
-      }
-    },
-    {
-      "identity" : "eventsource",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/mattt/eventsource.git",
-      "state" : {
-        "revision" : "a3a85a85214caf642abaa96ae664e4c772a59f6e",
-        "version" : "1.4.1"
       }
     },
     {
@@ -257,7 +248,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/repoprompt/swift-sdk.git",
       "state" : {
-        "revision" : "1b8ca21c560e7678023e524d9a666220e7d7194c"
+        "revision" : "3bf0dd12e9a908b96627c916e1dcaf4697e7f963"
       }
     },
     {

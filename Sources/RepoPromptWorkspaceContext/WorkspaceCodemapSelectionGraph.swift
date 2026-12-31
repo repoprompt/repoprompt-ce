@@ -1479,13 +1479,13 @@ package actor WorkspaceCodemapSelectionGraph {
         }
         for (target, insertedEvidence) in insertedEvidenceByTarget {
             guard !Task.isCancelled else { return .cancelled }
-            var bySource = reverse[target] ?? PersistentHashMap()
-            for evidence in insertedEvidence {
-                bySource[evidence.sourceFileID] = evidence
+            reverse.modifyValue(forKey: target, default: PersistentHashMap()) { bySource in
+                for evidence in insertedEvidence {
+                    bySource[evidence.sourceFileID] = evidence
+                }
+                copies &+= UInt64(bySource.takeCopiedEntryCount())
             }
             visits &+= UInt64(insertedEvidence.count)
-            copies &+= UInt64(bySource.takeCopiedEntryCount())
-            reverse[target] = bySource
         }
 
         // Price the diff. Node, slot, and posting deltas come from the changed IDs and names only.
