@@ -2356,8 +2356,9 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
     }
 
     func testFormerlyFixedComposerKeysKeepTheirDefaultsAndNewWorkflowDefaultsFollowConventions() {
-        XCTAssertEqual(KeyboardShortcuts.Name.repromptDraft.defaultShortcut, .init(.return, modifiers: .command))
+        XCTAssertEqual(KeyboardShortcuts.Name.repromptDraft.defaultShortcut, .init(.return, modifiers: [.command, .shift]))
         XCTAssertEqual(KeyboardShortcuts.Name.repromptSendOriginal.defaultShortcut, .init(.o, modifiers: [.command, .shift]))
+        XCTAssertEqual(KeyboardShortcuts.Name.queueMessage.defaultShortcut, .init(.return, modifiers: .command))
         XCTAssertEqual(KeyboardShortcuts.Name.stopAgentRun.defaultShortcut, .init(.period, modifiers: .command))
         XCTAssertEqual(KeyboardShortcuts.Name.focusAgentComposer.defaultShortcut, .init(.l, modifiers: .command))
         XCTAssertEqual(KeyboardShortcuts.Name.reopenStashedAgentSession.defaultShortcut, .init(.t, modifiers: [.command, .shift]))
@@ -2375,16 +2376,24 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
             ))
         }
         let original = KeyboardShortcuts.getShortcut(for: .repromptDraft)
-        defer { KeyboardShortcuts.setShortcut(original, for: .repromptDraft) }
+        let originalQueue = KeyboardShortcuts.getShortcut(for: .queueMessage)
+        defer {
+            KeyboardShortcuts.setShortcut(original, for: .repromptDraft)
+            KeyboardShortcuts.setShortcut(originalQueue, for: .queueMessage)
+        }
 
         KeyboardShortcuts.reset(.repromptDraft)
-        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), .repromptDraft))
-        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_KeypadEnter, .command), .repromptDraft), "Keypad Enter keeps working")
-        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, [.command, .shift]), .repromptDraft))
+        KeyboardShortcuts.reset(.queueMessage)
+        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_Return, [.command, .shift]), .repromptDraft))
+        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_KeypadEnter, [.command, .shift]), .repromptDraft), "Keypad Enter keeps working")
+        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), .repromptDraft))
         XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, []), .repromptDraft))
+        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), .queueMessage))
+        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_KeypadEnter, .command), .queueMessage), "Keypad Enter keeps working for follow-up override")
+        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, [.command, .shift]), .queueMessage))
 
         KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.command, .option]), for: .repromptDraft)
-        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), .repromptDraft))
+        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, [.command, .shift]), .repromptDraft))
         XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_R, [.command, .option], "r"), .repromptDraft))
 
         let recordedKeypadEnter = KeyboardShortcuts.Shortcut(carbonKeyCode: kVK_ANSI_KeypadEnter, carbonModifiers: cmdKey)
@@ -2392,7 +2401,7 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), recordedKeypadEnter))
 
         KeyboardShortcuts.setShortcut(nil, for: .repromptDraft)
-        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), .repromptDraft))
+        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, [.command, .shift]), .repromptDraft))
         XCTAssertNil(LocalKeyboardShortcut.swiftUIShortcut(for: .repromptDraft))
 
         let originalSend = KeyboardShortcuts.getShortcut(for: .repromptSendOriginal)

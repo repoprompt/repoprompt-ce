@@ -55,6 +55,7 @@ enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
 /// status so users can spot missing configuration without leaving Overview.
 ///
 /// SEARCH-HELPER: Agent Mode Overview, Agent Mode Behavior, Agent Chats,
+/// Follow-up Behavior, Queue Messages, Steer While Running,
 /// Show MCP-created chats, Compose tabs without Agent sessions, Safe Managed summary, Oracle Model summary,
 /// Context Builder summary, Agent Role Defaults summary, CLI provider status,
 /// Direct-Agent Permissions deep link, Sub-Agent Permissions deep link
@@ -207,6 +208,8 @@ struct AgentModeGeneralSettingsView: View {
 
             subAgentSupervisionCard
 
+            followUpBehaviorCard
+
             providersLinkRow
 
             usageLimitsCard
@@ -305,6 +308,45 @@ struct AgentModeGeneralSettingsView: View {
             Spacer(minLength: fontPreset.scaledClamped(10, max: 14))
         }
         .padding(.vertical, fontPreset.scaledClamped(6, max: 10))
+    }
+
+    // MARK: - Follow-up behavior
+
+    private var followUpBehaviorCard: some View {
+        HStack(alignment: .top, spacing: fontPreset.scaledClamped(12, max: 18)) {
+            Image(systemName: "arrow.turn.down.right")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 17))
+                .frame(width: fontPreset.scaledClamped(22, max: 30), alignment: .center)
+                .foregroundColor(.accentColor)
+
+            VStack(alignment: .leading, spacing: fontPreset.scaledClamped(6, max: 10)) {
+                Text("Follow-up Behavior")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
+
+                Picker("While agent is running", selection: followUpBehaviorBinding) {
+                    Text("Steer").tag(AgentFollowUpBehavior.steer)
+                    Text("Queue").tag(AgentFollowUpBehavior.queue)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 220)
+                .accessibilityLabel("Follow-up behavior while agent is running")
+
+                AgentFollowUpBehaviorDescription(
+                    behavior: globalSettings.agentFollowUpBehavior(),
+                    font: fontPreset.swiftUIFont(sizeAtNormal: 12)
+                )
+            }
+
+            Spacer(minLength: fontPreset.scaledClamped(10, max: 14))
+        }
+        .padding(.vertical, fontPreset.scaledClamped(6, max: 10))
+    }
+
+    private var followUpBehaviorBinding: Binding<AgentFollowUpBehavior> {
+        Binding(
+            get: { globalSettings.agentFollowUpBehavior() },
+            set: { globalSettings.setAgentFollowUpBehavior($0) }
+        )
     }
 
     // MARK: - Provider cleanup
@@ -915,5 +957,32 @@ struct AgentModeGeneralSettingsView: View {
         }
         .buttonStyle(.plain)
         .disabled(onNavigate == nil)
+    }
+}
+
+private struct AgentFollowUpBehaviorDescription: View {
+    let behavior: AgentFollowUpBehavior
+    let font: Font
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+
+    private var summaryText: String {
+        let alternateKey = shortcutDisplay.localLabel(for: .queueMessage)
+        switch behavior {
+        case .steer:
+            let alternate = alternateKey.isEmpty ? "Tab" : "Tab or \(alternateKey)"
+            return "Return sends immediately to steer the active turn. Press \(alternate) to queue a follow-up instead."
+        case .queue:
+            let alternate = alternateKey.isEmpty
+                ? "Use Send now on a queued item to steer immediately."
+                : "Press \(alternateKey) (or Send now on a queued item) to steer immediately."
+            return "Return queues your message until the current turn finishes. \(alternate)"
+        }
+    }
+
+    var body: some View {
+        Text(summaryText)
+            .font(font)
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

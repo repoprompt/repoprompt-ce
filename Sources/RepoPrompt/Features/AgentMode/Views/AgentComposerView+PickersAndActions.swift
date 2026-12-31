@@ -876,9 +876,21 @@ extension AgentComposerView {
         return repromptViewModel.requestComposerRepromptAgain(target: target, text: localInputText)
     }
 
+    private var shouldQueueOnReturn: Bool {
+        props.canQueueWhileRunning
+            && globalSettings.agentFollowUpBehavior() == .queue
+            && actions.submitDraft == nil
+            && repromptPresentation == nil
+            && props.stagedSlashCommand == nil
+    }
+
     func sendMessage() {
         guard let tabID = currentTabID,
               let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID)), !native.hasMarkedText else { return }
+        if shouldQueueOnReturn {
+            _ = queueComposerMessageFromEditor()
+            return
+        }
         submitMessage(rawDraftSnapshot: native.text, restoreFocus: true, manual: true)
     }
 

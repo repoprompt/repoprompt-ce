@@ -57,8 +57,9 @@ Clear or reassign **Application → New workspace window**, then record Cmd-N fo
 | Reopen last stashed session | Shift-Cmd-T | Browser "reopen closed tab"; pairs with Cmd-W, which stashes. |
 | Next session needing attention | Shift-Cmd-A | Slack-style "all unreads". Walks unpaged, uncollapsed sidebar order, wrapping. |
 | Reset font size | Cmd-0 | macOS "Actual Size". |
-| Re-prompt draft again | Cmd-Return | Unchanged former fixed key. |
+| Re-prompt draft again | Shift-Cmd-Return | Pairs with Shift-Cmd-O and frees Cmd-Return for composer follow-up Queue/Steer override. |
 | Send original (Re-prompt) | Shift-Cmd-O | Unchanged former fixed key. |
+| Alternate follow-up while running | Cmd-Return | Flips between Queue and Steer for one message while an Agent run is active (Tab also queues). |
 
 The workflow defaults use `sessionAction`, so they yield to saved assignments on upgrade like the 2026-10-26 session defaults. The two Re-prompt keys keep their defaults unconditionally because they are not new behavior.
 
