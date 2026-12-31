@@ -20,14 +20,43 @@ package enum IgnoreRulePolicy {
     }
 
     package func repositoryRelativeComponents(appending components: [Substring]) -> [Substring] {
-        guard case let .gitRoot(prefix) = self, !prefix.value.isEmpty else { return components }
-        let suffix = components.isEmpty ? "" : "/" + components.joined(separator: "/")
-        return (prefix.value + suffix).split(separator: "/")
+        MatchRoot(self).repositoryRelativeComponents(appending: components)
     }
 
     package func repositoryRelativePath(appending path: String) -> String {
-        guard case let .gitRoot(prefix) = self, !prefix.value.isEmpty else { return path }
-        return path.isEmpty ? prefix.value : prefix.value + "/" + path
+        Self.repositoryRelativePath(prefix: rootPrefix, appending: path)
+    }
+
+    private var rootPrefix: String {
+        guard case let .gitRoot(prefix) = self else { return "" }
+        return prefix.value
+    }
+
+    private static func repositoryRelativePath(prefix: String, appending path: String) -> String {
+        guard !prefix.isEmpty else { return path }
+        return path.isEmpty ? prefix : prefix + "/" + path
+    }
+
+    /// Resolve once for the live matcher, its clones and their immutable snapshots.
+    fileprivate struct MatchRoot {
+        let enforcesGitIgnoreFloor: Bool
+        private let prefix: String
+        private let prefixComponents: [Substring]
+
+        init(_ policy: IgnoreRulePolicy) {
+            enforcesGitIgnoreFloor = policy.enforcesGitIgnoreFloor
+            prefix = policy.rootPrefix
+            prefixComponents = prefix.split(separator: "/")
+        }
+
+        func repositoryRelativeComponents(appending components: [Substring]) -> [Substring] {
+            // Joining and re-splitting can absorb a slash into a leading combining mark.
+            prefixComponents.isEmpty ? components : prefixComponents + components
+        }
+
+        func repositoryRelativePath(appending path: String) -> String {
+            IgnoreRulePolicy.repositoryRelativePath(prefix: prefix, appending: path)
+        }
     }
 }
 
@@ -89,7 +118,7 @@ package final class IgnoreRules {
     /// Tail of the linked chain (highest priority layer)
     private var tail: RulesNode
     private var cachedSnapshot: IgnoreRulesSnapshot?
-    private let policy: IgnoreRulePolicy
+    private let policy: IgnoreRulePolicy.MatchRoot
     package let respectGitignore: Bool
 
     // MARK: - Initialisers
@@ -101,11 +130,11 @@ package final class IgnoreRules {
         case .nonGitRoot: IgnoreRules.nonGitBaseNode
         case .gitRoot: IgnoreRules.baseNode
         }
-        self.policy = policy
+        self.policy = IgnoreRulePolicy.MatchRoot(policy)
     }
 
     /// Private designated initialiser used by `clone()` to share the same chain.
-    private init(tail: RulesNode, policy: IgnoreRulePolicy, respectGitignore: Bool) {
+    private init(tail: RulesNode, policy: IgnoreRulePolicy.MatchRoot, respectGitignore: Bool) {
         self.respectGitignore = respectGitignore
         self.tail = tail
         self.policy = policy
@@ -195,10 +224,9 @@ package final class IgnoreRules {
             IgnoreDebugMetricsRecorder.recordTraversalRequiresCheck()
         #endif
         let repositoryPath = policy.repositoryRelativePath(appending: path)
-        let components = repositoryPath.split(separator: "/")
         let gitRejected = policy.enforcesGitIgnoreFloor
             && matchOutcome(
-                relativePathComponents: components,
+                relativePathComponents: policy.repositoryRelativeComponents(appending: path.split(separator: "/")),
                 isDirectory: true,
                 authority: .mandatoryGit
             ) == .ignore
@@ -312,7 +340,7 @@ package struct IgnoreRulesSnapshot {
     fileprivate let layers: [CompiledIgnoreRules]
     fileprivate let gitLayers: [CompiledIgnoreRules]
     fileprivate let secondaryLayers: [CompiledIgnoreRules]
-    private let policy: IgnoreRulePolicy
+    private let policy: IgnoreRulePolicy.MatchRoot
     private let hasNegative: Bool
     private let traversalPrefixes: Set<String>
     private let traversalPatterns: Set<NegationTraversalPattern>
@@ -320,11 +348,15 @@ package struct IgnoreRulesSnapshot {
     private let gitTraversalPatterns: Set<NegationTraversalPattern>
     package let traversalDiagnostics: NegationTraversalDiagnostics
 
+    package var mayRequireTraversal: Bool {
+        !traversalPrefixes.isEmpty || !traversalPatterns.isEmpty
+    }
+
     fileprivate init(
         layers: [CompiledIgnoreRules],
         gitLayers: [CompiledIgnoreRules],
         secondaryLayers: [CompiledIgnoreRules],
-        policy: IgnoreRulePolicy,
+        policy: IgnoreRulePolicy.MatchRoot,
         hasNegative: Bool,
         traversalPrefixes: Set<String>,
         traversalPatterns: Set<NegationTraversalPattern>,
@@ -403,7 +435,7 @@ package struct IgnoreRulesSnapshot {
         let gitRejected = policy.enforcesGitIgnoreFloor
             && Self.matchOutcome(
                 in: gitLayers,
-                relativePathComponents: repositoryPath.split(separator: "/"),
+                relativePathComponents: policy.repositoryRelativeComponents(appending: path.split(separator: "/")),
                 isDirectory: true
             ) == .ignore
         let prefixes = gitRejected ? gitTraversalPrefixes : traversalPrefixes
