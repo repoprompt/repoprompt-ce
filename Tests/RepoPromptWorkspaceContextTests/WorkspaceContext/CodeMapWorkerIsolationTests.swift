@@ -700,9 +700,19 @@ final class CodeMapWorkerIsolationTests: XCTestCase {
             }
         }
 
-        let postCancelAccounting = await coordinator.accounting()
+        // Removing the queued flight resumes a throwing continuation. Each waiter
+        // increments its counter only when resolve() runs again on the actor.
+        // Keep both build gates shut until both cancellations have been observed.
+        let deadline = ContinuousClock.now + Self.hangGuardTimeout
+        var postCancelAccounting = await coordinator.accounting()
+        while postCancelAccounting.counters.waiterCancellations < 2, ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            await Task.yield()
+            postCancelAccounting = await coordinator.accounting()
+        }
         XCTAssertEqual(postCancelAccounting.queuedBuildCount, 1)
-        XCTAssertGreaterThanOrEqual(postCancelAccounting.counters.waiterCancellations, 2)
+        XCTAssertEqual(postCancelAccounting.waiterCount, 2, "Only Root B may retain waiters")
+        XCTAssertEqual(postCancelAccounting.counters.waiterCancellations, 2)
 
         for ticket in [ticketB1, ticketB2] {
             let status = await store.codemapArtifactDemandStatus(ticket)
