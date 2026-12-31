@@ -19,11 +19,16 @@ package final class AgentTabSession {
     package let perfRecorder: any AgentModePerfRecording
     package var suppressSourceItemsChanged = false
 
+    /// Cached result of `AgentTranscriptIO.lastUserInteractionDate(in: items)`.
+    /// Invalidated on every `items` mutation so sidebar sorting stays O(1) for unchanged sessions.
+    private var cachedLastUserInteractionDate: Date??
+
     /// Canonical runtime source-item suffix. Coordinators and tests mutate this list,
     /// but it only retains the mutable full-detail working turns; older compacted
     /// history lives in `transcript` and should not be rehydrated back into this array.
     package var items: [AgentChatItem] = [] {
         didSet {
+            cachedLastUserInteractionDate = nil
             guard !suppressSourceItemsChanged else { return }
             repairStoredSourceItemsIfNeeded(diagnosticContext: "items.didSet")
             rebuildSourceItemDerivedState()
@@ -31,6 +36,18 @@ package final class AgentTabSession {
             onSourceItemsChanged?(self, .structural)
             notifySourceItemsCommitted()
         }
+    }
+
+    package var lastUserInteractionDate: Date? {
+        if let cached = cachedLastUserInteractionDate {
+            return cached
+        }
+        #if DEBUG
+            test_lastUserInteractionDateScanCount &+= 1
+        #endif
+        let computed = AgentTranscriptIO.lastUserInteractionDate(in: items)
+        cachedLastUserInteractionDate = .some(computed)
+        return computed
     }
 
     package var localInputIndex = AgentSessionLinkRetainedLocalInputIndex()
@@ -275,6 +292,7 @@ package final class AgentTabSession {
     /// Presentation only.
     package var onBindingTransitionSettled: ((AgentTabSession) -> Void)?
     #if DEBUG
+        package private(set) var test_lastUserInteractionDateScanCount = 0
         package var test_incrementalRetentionCompactionCount = 0
         package var test_fullRetentionPayloadMapScannedItemCount = 0
     #endif

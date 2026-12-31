@@ -944,6 +944,37 @@ final class AgentSidebarTabFilterTests: XCTestCase {
         XCTAssertTrue(projection(viewModel, tabs: [tab]).filteredSessions.isEmpty)
     }
 
+    func testSidebarCollapseAllStateRequestsCanonicalRowsOnceEvenWithAWarmCache() {
+        let viewModel = makeViewModel()
+        let tabs = pinnedThreadTabs()
+        installSessions(for: tabs, on: viewModel, childParent: id(101))
+        viewModel.ui.sessionSidebar.setSidebarTab(.all)
+
+        let builds = viewModel.test_sidebarSessionRowsBuildCount
+        let requests = viewModel.test_sidebarSessionRowsRequestCount
+        XCTAssertEqual(collapseState(viewModel, tabs: tabs), .canCollapse)
+        XCTAssertEqual(viewModel.test_sidebarSessionRowsRequestCount, requests + 1)
+        XCTAssertEqual(viewModel.test_sidebarSessionRowsBuildCount, builds + 1)
+        XCTAssertEqual(collapseState(viewModel, tabs: tabs), .canCollapse)
+        XCTAssertEqual(viewModel.test_sidebarSessionRowsRequestCount, requests + 2)
+        XCTAssertEqual(viewModel.test_sidebarSessionRowsBuildCount, builds + 1)
+        XCTAssertEqual(collapseState(viewModel, tabs: tabs, search: "Parent"), .unavailable)
+        XCTAssertEqual(viewModel.test_sidebarSessionRowsRequestCount, requests + 2)
+    }
+
+    func testSidebarCollapseAllRejectsOutgoingWorkspaceTabsDuringSwitch() {
+        let viewModel = makeViewModel()
+        let tabs = pinnedThreadTabs()
+        installSessions(for: tabs, on: viewModel, childParent: id(101))
+        viewModel.ui.sessionSidebar.setSidebarTab(.all)
+        let snapshot = PromptViewModel.SidebarWorkspaceSnapshot(
+            workspaceID: id(500), composeTabs: tabs, stashedTabs: []
+        )
+        XCTAssertEqual(collapseState(viewModel, tabs: snapshot.matching(workspaceID: id(500))?.composeTabs ?? []), .canCollapse)
+        XCTAssertEqual(collapseState(viewModel, tabs: snapshot.matching(workspaceID: id(501))?.composeTabs ?? []), .unavailable)
+        XCTAssertNil(snapshot.matching(workspaceID: nil))
+    }
+
     /// A parent with one pinned child, so the Pinned tab shows a two-row thread.
     private func pinnedThreadTabs() -> [ComposeTabState] {
         [

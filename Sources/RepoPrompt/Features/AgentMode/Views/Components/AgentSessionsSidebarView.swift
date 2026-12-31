@@ -202,6 +202,7 @@ struct AgentModeSessionsSidebarView: View {
                 agentModeVM: agentModeVM,
                 sidebarUI: sidebarUI,
                 promptManager: promptManager,
+                activeWorkspaceID: activeWorkspaceID,
                 currentTabID: currentTabID
             )
             AgentModeTitlebarNewSessionButton(action: onNewSession)
@@ -215,18 +216,30 @@ struct AgentModeSessionsSidebarView: View {
     #endif
 }
 
+extension PromptViewModel.SidebarWorkspaceSnapshot {
+    /// A workspace switch can publish its ID before the matching tabs arrive.
+    func matching(workspaceID: UUID?) -> Self? {
+        self.workspaceID == workspaceID ? self : nil
+    }
+}
+
 @MainActor
 private struct AgentSidebarCollapseAllToolbarButton: View {
     let agentModeVM: AgentModeViewModel
     let sidebarUI: AgentSessionSidebarUIStore
     let promptManager: PromptViewModel
+    let activeWorkspaceID: UUID?
     let currentTabID: UUID?
+
+    private var visibleTabs: [ComposeTabState] {
+        promptManager.sidebarWorkspaceSnapshot?.matching(workspaceID: activeWorkspaceID)?.composeTabs ?? []
+    }
 
     var body: some View {
         let searchText = sidebarUI.snapshot.searchText
         AgentSidebarCollapseAllButton(
             state: agentModeVM.sidebarCollapseAllState(
-                for: promptManager.currentComposeTabs,
+                for: visibleTabs,
                 currentTabID: currentTabID,
                 searchText: searchText,
                 diagnosticSource: "collapseAllButton.body"
@@ -238,7 +251,8 @@ private struct AgentSidebarCollapseAllToolbarButton: View {
     }
 
     private func toggleAllThreads() {
-        let tabs = promptManager.currentComposeTabs
+        let tabs = visibleTabs
+        guard !tabs.isEmpty else { return }
         withAnimation(.easeInOut(duration: 0.15)) {
             switch agentModeVM.sidebarCollapseAllState(
                 for: tabs,
@@ -957,9 +971,7 @@ struct AgentModeSessionsListView: View, Equatable {
         // then re-render just those rows without rebuilding row identity or row-local state.
         let _ = sessionLinkProjectionRevision
         let sidebarSnapshot = sidebarUI.snapshot
-        let activeWorkspaceSnapshot = workspaceSnapshot.flatMap { snapshot in
-            activeWorkspaceID == snapshot.workspaceID ? snapshot : nil
-        }
+        let activeWorkspaceSnapshot = workspaceSnapshot?.matching(workspaceID: activeWorkspaceID)
         let snapshot = agentModeVM.sidebarListProjection(
             workspaceID: activeWorkspaceSnapshot?.workspaceID,
             composeTabs: activeWorkspaceSnapshot?.composeTabs ?? [],

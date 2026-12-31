@@ -418,6 +418,7 @@ package enum AgentSessionLinkTextRedactor {
 
     /// Redacts secrets, then normalizes home-directory paths.
     package static func redact(_ text: String, homeDirectory: String = NSHomeDirectory()) -> String {
+        guard !text.isEmpty else { return text }
         var result = text
         for rule in rules {
             result = rule.regex.stringByReplacingMatches(
@@ -426,7 +427,8 @@ package enum AgentSessionLinkTextRedactor {
                 withTemplate: rule.template
             )
         }
-        if let pemBlockRegex, let pemEndRegex,
+        if result.contains("-----END "),
+           let pemBlockRegex, let pemEndRegex,
            let lastEnd = pemEndRegex.matches(
                in: result, range: NSRange(result.startIndex..., in: result)
            ).last
@@ -450,17 +452,26 @@ package enum AgentSessionLinkTextRedactor {
     /// skipped when it is identical to the bare form.
     package static func normalizeHomePaths(_ text: String, homeDirectory: String = NSHomeDirectory()) -> String {
         let trimmedHome = homeDirectory.hasSuffix("/") ? String(homeDirectory.dropLast()) : homeDirectory
-        guard trimmedHome.count > 1 else { return text }
-        var spellings = ["file://\(trimmedHome)", trimmedHome]
-        if let encoded = trimmedHome.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-           encoded != trimmedHome
-        {
-            // Scheme-qualified forms first, so `file://` is consumed before its bare path prefix is.
-            spellings = ["file://\(encoded)", "file://\(trimmedHome)", encoded, trimmedHome]
-        }
+        guard trimmedHome.count > 1, !text.isEmpty else { return text }
+        let encoded = trimmedHome.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+        let distinctEncoded = encoded != trimmedHome ? encoded : nil
+        let containsBare = text.contains(trimmedHome)
+        let containsEncoded = distinctEncoded.map { text.contains($0) } ?? false
+        guard containsBare || containsEncoded else { return text }
+
         var result = text
-        for spelling in spellings {
-            result = result.replacingOccurrences(of: spelling, with: "~")
+        if let distinctEncoded, containsEncoded {
+            result = result.replacingOccurrences(of: "file://\(distinctEncoded)", with: "~")
+            if containsBare {
+                result = result.replacingOccurrences(of: "file://\(trimmedHome)", with: "~")
+            }
+            result = result.replacingOccurrences(of: distinctEncoded, with: "~")
+            if containsBare {
+                result = result.replacingOccurrences(of: trimmedHome, with: "~")
+            }
+        } else {
+            result = result.replacingOccurrences(of: "file://\(trimmedHome)", with: "~")
+            result = result.replacingOccurrences(of: trimmedHome, with: "~")
         }
         return result
     }

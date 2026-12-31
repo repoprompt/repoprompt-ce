@@ -467,7 +467,6 @@ extension AgentModeViewModel {
         #if DEBUG
             let startMS = perfRecorder.timestampMSIfEnabled()
         #endif
-        let source = diagnosticSource ?? "unknown"
         let trimmedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let keys: [AgentSidebarThreadKey]
         let state: SidebarCollapseAllState
@@ -478,17 +477,17 @@ extension AgentModeViewModel {
             keys = []
             state = .unavailable
         } else if trimmedSearch.isEmpty {
+            let canonicalRows = sidebarSessions(for: tabs)
             keys = collapsibleSidebarThreadKeys(
-                for: tabs,
+                in: canonicalRows,
                 currentTabID: currentTabID,
-                searchText: searchText,
-                diagnosticSource: source
+                searchText: searchText
             )
             if keys.isEmpty {
                 state = .unavailable
             } else {
                 let collapsedThreadKeys = effectiveCollapsedSidebarThreadKeys(
-                    in: sidebarSessions(for: tabs),
+                    in: canonicalRows,
                     searchText: searchText
                 )
                 let allCollapsed = keys.allSatisfy { collapsedThreadKeys.contains($0) }
@@ -506,7 +505,7 @@ extension AgentModeViewModel {
                     "currentTabID": perfRecorder.shortID(currentTabID),
                     "keyCount": String(keys.count),
                     "searchActive": String(!trimmedSearch.isEmpty),
-                    "source": source,
+                    "source": diagnosticSource ?? "unknown",
                     "state": String(describing: state)
                 ]
             )

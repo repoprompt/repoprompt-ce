@@ -1122,4 +1122,28 @@ final class AgentSessionLinkTranscriptSanitizerTests: XCTestCase {
         XCTAssertEqual(second.items.map(\.text), ["finally"])
         XCTAssertFalse(second.hasMore)
     }
+
+    func testRedactorFastPathsPreservePEMAndPercentEncodedHomeNormalization() {
+        XCTAssertEqual(AgentSessionLinkTextRedactor.redact("", homeDirectory: home), "")
+        XCTAssertEqual(AgentSessionLinkTextRedactor.redact("Fix build error", homeDirectory: home), "Fix build error")
+
+        let spacedHome = "/Users/Jane Doe"
+        XCTAssertEqual(
+            AgentSessionLinkTextRedactor.normalizeHomePaths(
+                "Opened file:///Users/Jane%20Doe/repo and /Users/Jane Doe/file.swift",
+                homeDirectory: spacedHome
+            ),
+            "Opened ~/repo and ~/file.swift"
+        )
+        XCTAssertEqual(
+            AgentSessionLinkTextRedactor.normalizeHomePaths("No home path here", homeDirectory: spacedHome),
+            "No home path here"
+        )
+
+        let pem = "prefix -----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY----- suffix"
+        XCTAssertEqual(
+            AgentSessionLinkTextRedactor.redact(pem, homeDirectory: home),
+            "prefix \(AgentSessionLinkTextRedactor.placeholder) suffix"
+        )
+    }
 }
