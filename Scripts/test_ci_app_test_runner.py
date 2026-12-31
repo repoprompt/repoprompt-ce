@@ -1028,7 +1028,21 @@ class ModuleExecutionTests(unittest.TestCase):
         })
         self.assertEqual(argv[2:], ["--local", "--module", "RepoPromptMCPCoreTests", "--filter", "X"])
         self.assertEqual(lanes, ["build"])
-        self.assertFalse(conductor.BuildCacheManager.eligible("test", {"module": "RepoPromptMCPCoreTests"}))
+        selectors = {k: os.environ[k] for k in ("PATH", "DEVELOPER_DIR", "TOOLCHAINS") if k in os.environ}
+        self.assertFalse(
+            conductor.BuildCacheManager.eligible(
+                "test",
+                {"module": "RepoPromptMCPCoreTests"},
+                env={**selectors, "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "native"},
+            )
+        )
+        self.assertTrue(
+            conductor.BuildCacheManager.eligible(
+                "test",
+                {"module": "RepoPromptMCPCoreTests"},
+                env={**selectors, "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "swiftbuild"},
+            )
+        )
         self.assertTrue(conductor.BuildCacheManager.eligible("test", {}))
 
     def test_conductor_measurement_builds_use_a_separate_scratch_path(self) -> None:

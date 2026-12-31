@@ -1312,6 +1312,9 @@ def run_module_tests(
     both always run, and the run fails if either fails. Anything that could make selection
     differ from SwiftPM's fails closed instead of silently running fewer tests.
     """
+    # Consume conductor's private receipt before any SwiftPM subprocess: manifest
+    # caching keys on the environment, so a unique attempt path must not reach it.
+    receipt = os.environ.pop("REPOPROMPT_CONDUCTOR_TEST_BUILD_RECEIPT", None)
     if not MODULE_TEST_TARGET_PATTERN.match(module):
         print(f"::error::--module must name a test target (got {module!r})")
         return 2
@@ -1331,6 +1334,9 @@ def run_module_tests(
         return 2
     environment = dict(os.environ)
     resolved_scratch = module_scratch_path(swift_binary, environment)
+    if receipt:
+        with contextlib.suppress(OSError):
+            Path(receipt).with_suffix(".started").touch()
     status = executor(
         module_build_command(swift_binary, module, env=environment, scratch_path=resolved_scratch),
         cwd,
@@ -1338,6 +1344,9 @@ def run_module_tests(
     )
     if status != 0:
         return status
+    if receipt:
+        with contextlib.suppress(OSError):
+            Path(receipt).touch()
     bundle = (
         module_bundle_path(swift_binary, cwd, module, env=environment, scratch_path=resolved_scratch)
         if bundle_locator is module_bundle_path else bundle_locator(swift_binary, cwd, module)
