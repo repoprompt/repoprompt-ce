@@ -155,8 +155,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          key="$(python3 Scripts/ci_release_cache.py --sentry 0)"
-          [[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]
+          key="$(python3 Scripts/ci_release_cache.py --scope ci-debug --sentry 0)"
+          [[ "$key" =~ ^swiftpm-ci-debug-v1-[0-9a-f]{64}$ ]]
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Restore SwiftPM dependencies and provider support cache

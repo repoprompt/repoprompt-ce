@@ -45,8 +45,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          key="$(python3 Scripts/ci_release_cache.py --sentry 1)"
-          [[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]
+          key="$(python3 Scripts/ci_release_cache.py --scope ci-debug --sentry 1)"
+          [[ "$key" =~ ^swiftpm-ci-debug-v1-[0-9a-f]{64}$ ]]
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
       # Restore only git mirrors/checkouts seeded on main, never compiled products
