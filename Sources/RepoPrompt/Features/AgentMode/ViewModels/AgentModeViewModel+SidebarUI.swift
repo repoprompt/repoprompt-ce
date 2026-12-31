@@ -467,7 +467,6 @@ extension AgentModeViewModel {
         #if DEBUG
             let startMS = perfRecorder.timestampMSIfEnabled()
         #endif
-        let source = diagnosticSource ?? "unknown"
         let trimmedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let keys: [AgentSidebarThreadKey]
         let state: SidebarCollapseAllState
@@ -506,7 +505,7 @@ extension AgentModeViewModel {
                     "currentTabID": perfRecorder.shortID(currentTabID),
                     "keyCount": String(keys.count),
                     "searchActive": String(!trimmedSearch.isEmpty),
-                    "source": source,
+                    "source": diagnosticSource ?? "unknown",
                     "state": String(describing: state)
                 ]
             )

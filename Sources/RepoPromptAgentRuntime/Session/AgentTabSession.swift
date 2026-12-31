@@ -42,6 +42,9 @@ package final class AgentTabSession {
         if let cached = cachedLastUserInteractionDate {
             return cached
         }
+        #if DEBUG
+            test_lastUserInteractionDateScanCount &+= 1
+        #endif
         let computed = AgentTranscriptIO.lastUserInteractionDate(in: items)
         cachedLastUserInteractionDate = .some(computed)
         return computed
@@ -289,6 +292,7 @@ package final class AgentTabSession {
     /// Presentation only.
     package var onBindingTransitionSettled: ((AgentTabSession) -> Void)?
     #if DEBUG
+        package private(set) var test_lastUserInteractionDateScanCount = 0
         package var test_incrementalRetentionCompactionCount = 0
         package var test_fullRetentionPayloadMapScannedItemCount = 0
     #endif

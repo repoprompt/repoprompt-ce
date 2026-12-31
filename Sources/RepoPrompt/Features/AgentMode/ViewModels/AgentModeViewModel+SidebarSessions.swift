@@ -444,7 +444,10 @@ extension AgentModeViewModel {
     /// Session-linked sidebar data source for runtime behavior and navigation.
     /// Include foreground Agent drafts alongside bound sessions, keeping ordinary compose tabs hidden.
     func sidebarSessions(for tabs: [ComposeTabState]) -> [SidebarSession] {
-        buildSidebarSessions(
+        #if DEBUG
+            test_sidebarSessionRowsRequestCount &+= 1
+        #endif
+        return buildSidebarSessions(
             for: tabs,
             workspaceID: workspaceManager?.activeWorkspaceID,
             includeComposeTabsWithoutAgentSessions: false
