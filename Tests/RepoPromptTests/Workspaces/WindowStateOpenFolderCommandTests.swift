@@ -1844,6 +1844,10 @@ import XCTest
         func testAuthorityBackedActivationRejectsWorkspaceAbsentFromCanonicalCatalog() async throws {
             let runtime = try await makeDomainRuntime()
             let window = await makeWindow(domainRuntime: runtime)
+            // Let the initial catalog settle, then prevent a later projection from
+            // removing the deliberately local-only workspace during activation.
+            await window.awaitWorkspaceRoutingReadiness()
+            await window.joinDomainWorkspaceBridgeForTesting()
             let folder = try makeFolder(named: "UnownedLiveSupplementActivation")
             let workspace = WorkspaceModel(
                 name: "Unowned Live Supplement",
@@ -1860,6 +1864,7 @@ import XCTest
             let routingSnapshot = await window.workspaceManager.workspaceRoutingCatalogSnapshot()
             let routingCatalog = try XCTUnwrap(routingSnapshot)
             XCTAssertFalse(routingCatalog.contains { $0.id == workspace.id })
+            XCTAssertNotNil(window.workspaceManager.workspace(withID: workspace.id))
 
             let switchResult = await window.workspaceManager.switchWorkspace(
                 to: workspace,
@@ -1870,7 +1875,7 @@ import XCTest
             guard case let .blocked(reason) = switchResult else {
                 return XCTFail("Expected an authority-absent persistent workspace to be rejected")
             }
-            XCTAssertTrue(reason.contains("could not be verified for activation"))
+            XCTAssertTrue(reason.contains("could not be verified for activation"), reason)
             XCTAssertNotEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
         }
 
