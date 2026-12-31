@@ -18,7 +18,8 @@ package enum BareURLLinkifier {
     private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
     package static func containsHTTPHTTPSURLSignal(in text: String) -> Bool {
-        text.range(of: "http://", options: [.caseInsensitive]) != nil ||
+        guard text.utf8.contains(0x3A) else { return false }
+        return text.range(of: "http://", options: [.caseInsensitive]) != nil ||
             text.range(of: "https://", options: [.caseInsensitive]) != nil
     }
 
@@ -31,6 +32,9 @@ package enum BareURLLinkifier {
         policy: BareURLLinkificationPolicy,
         suppressLinksTouchingEndBoundary: Bool = false
     ) -> NSAttributedString {
+        guard policy.isEnabled, !text.isEmpty, containsHTTPHTTPSURLSignal(in: text) else {
+            return NSAttributedString(string: text, attributes: attributes)
+        }
         let result = NSMutableAttributedString(string: text, attributes: attributes)
         applyLinks(
             to: result,
@@ -46,9 +50,10 @@ package enum BareURLLinkifier {
         suppressLinksTouchingEndBoundary: Bool = false
     ) {
         guard policy.isEnabled, attributedString.length > 0 else { return }
+        let text = attributedString.string
+        guard containsHTTPHTTPSURLSignal(in: text) else { return }
         guard let detector = linkDetector else { return }
 
-        let text = attributedString.string
         let fullRange = NSRange(location: 0, length: (text as NSString).length)
         detector.enumerateMatches(in: text, options: [], range: fullRange) { result, _, _ in
             guard let result,

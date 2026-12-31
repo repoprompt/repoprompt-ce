@@ -408,4 +408,163 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
         child.drawsAsynchronously = true
         XCTAssertTrue(child.drawsAsynchronously)
     }
+
+    func testPlainTextFastPathMatchesEnhancedMarkdownCompilerBitForBit() throws {
+        let signatures: [MarkdownRenderSignature] = [
+            MarkdownRenderSignature(
+                text: "[S0-D0000] " + String(repeating: "x", count: 116) + "\n[S0-D0001] " + String(repeating: "x", count: 116) + "\n",
+                fontSize: 13,
+                forceTextColor: nil,
+                useMonospaced: false,
+                bareURLLinkificationPolicy: .httpHTTPSOnly
+            ),
+            MarkdownRenderSignature(
+                text: "Plain ASCII prose with [brackets] and numbers 123, commas, and periods.\nSecond line without markdown.",
+                fontSize: 14,
+                forceTextColor: .red,
+                useMonospaced: false,
+                bareURLLinkificationPolicy: .httpHTTPSOnly
+            ),
+            MarkdownRenderSignature(
+                text: "Monospaced plain line one\nMonospaced plain line two\n",
+                fontSize: 12,
+                forceTextColor: nil,
+                useMonospaced: true,
+                bareURLLinkificationPolicy: .disabled
+            )
+        ]
+
+        for sig in signatures {
+            XCTAssertTrue(MarkdownPlainTextFastPath.isPlainParagraph(sig.text))
+            let fast = MarkdownPlainTextFastPath.compilePlainParagraph(for: sig)
+            var compiler = EnhancedMarkdownCompiler()
+            compiler.fontSize = sig.fontSize
+            compiler.forceTextColor = sig.forceTextColor
+            compiler.useMonospaced = sig.useMonospaced
+            compiler.bareURLLinkificationPolicy = sig.bareURLLinkificationPolicy
+            let full = compiler.attributedString(from: Document(parsing: sig.text))
+            XCTAssertTrue(fast.isEqual(to: full), "Fast path must match EnhancedMarkdownCompiler bit-for-bit")
+            XCTAssertEqual(fast.length, MarkdownPlainTextFastPath.compiledPlainUTF16Length(for: sig.text))
+        }
+
+        // Incremental append sequence across single-newline deltas must match full compilation bit-for-bit.
+        var accumulated = ""
+        let mutableResult = NSMutableAttributedString()
+        for index in 0 ..< 25 {
+            let delta = String(format: "[S0-D%04d] ", index) + String(repeating: "x", count: 116) + "\n"
+            let next = accumulated + delta
+            let sig = MarkdownRenderSignature(
+                text: next,
+                fontSize: 13,
+                forceTextColor: nil,
+                useMonospaced: false,
+                bareURLLinkificationPolicy: .httpHTTPSOnly
+            )
+            if accumulated.isEmpty {
+                XCTAssertTrue(MarkdownPlainTextFastPath.isPlainParagraph(next))
+                mutableResult.setAttributedString(MarkdownPlainTextFastPath.compilePlainParagraph(for: sig))
+            } else {
+                let appendDelta = try XCTUnwrap(
+                    MarkdownPlainTextFastPath.compilePlainAppendDelta(
+                        previousText: accumulated,
+                        fullText: next,
+                        signature: sig
+                    )
+                )
+                XCTAssertEqual(appendDelta.baseUTF16Length, mutableResult.length)
+                mutableResult.append(appendDelta.suffix)
+            }
+            accumulated = next
+        }
+        var fullCompiler = EnhancedMarkdownCompiler()
+        fullCompiler.fontSize = 13
+        fullCompiler.bareURLLinkificationPolicy = .httpHTTPSOnly
+        let fullCompiled = fullCompiler.attributedString(from: Document(parsing: accumulated))
+        XCTAssertTrue(mutableResult.isEqual(to: fullCompiled))
+        XCTAssertEqual(fullCompiler.compiledMetadata, .plain)
+
+        // Markdown syntax, blank lines, links, leading/trailing spaces, and non-ASCII must be rejected.
+        let nonPlainInputs = [
+            "Paragraph one\n\nParagraph two",
+            "Hello **bold** world",
+            "Inline `code` span",
+            "Visit https://example.com today",
+            "Link [label](url)",
+            "Ref [label][ref]",
+            "# Heading line",
+            "- list item",
+            "1. ordered item",
+            " Leading space line",
+            "Trailing space ",
+            "Line with trailing space \nNext line",
+            "Pipe | table",
+            "Entity &amp; value",
+            "Unicode caf\u{00E9}"
+        ]
+        for sample in nonPlainInputs {
+            XCTAssertFalse(
+                MarkdownPlainTextFastPath.isPlainParagraph(sample),
+                "Expected non-plain markdown to fall back to full parser: \(sample)"
+            )
+        }
+        // Appending `(` after trailing `]` must be rejected by incremental check.
+        XCTAssertFalse(
+            MarkdownPlainTextFastPath.canAppendPlainSuffix(toPreviousText: "See [link]", fullText: "See [link](https://x)")
+        )
+    }
+
+    func testAttributedTextViewIncrementalAppendMutatesStorageInPlaceAndPreservesMetadata() throws {
+        let tv = CodeBlockTextView.makeTextKit1(containerWidth: 600)
+        let coordinator = MarkdownTextViewCoordinator()
+        let firstText = "[S0-D0000] alpha\n"
+        let firstSig = MarkdownRenderSignature(
+            text: firstText, fontSize: 13, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .httpHTTPSOnly
+        )
+        let firstPayload = MarkdownAttributedPayload(
+            attributedString: MarkdownPlainTextFastPath.compilePlainParagraph(for: firstSig),
+            metadata: .plain
+        )
+        let firstView = AttributedTextView(payload: firstPayload, isEditable: false, allowsTextSelection: true)
+        firstView.updateTextView(tv, coordinator: coordinator, presentationVisible: true)
+        XCTAssertEqual(tv.string, "[S0-D0000] alpha")
+
+        let secondText = firstText + "[S0-D0001] beta\n"
+        let secondSig = MarkdownRenderSignature(
+            text: secondText, fontSize: 13, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .httpHTTPSOnly
+        )
+        let delta = try XCTUnwrap(
+            MarkdownPlainTextFastPath.compilePlainAppendDelta(
+                previousText: firstText,
+                fullText: secondText,
+                signature: secondSig
+            )
+        )
+        let secondPayload = MarkdownAttributedPayload(
+            incrementalParentID: ObjectIdentifier(firstPayload),
+            baseUTF16Length: delta.baseUTF16Length,
+            suffix: delta.suffix,
+            fullPlainSignature: secondSig
+        )
+        let secondView = AttributedTextView(payload: secondPayload, isEditable: false, allowsTextSelection: true)
+        secondView.updateTextView(tv, coordinator: coordinator, presentationVisible: true)
+        XCTAssertEqual(tv.string, "[S0-D0000] alpha [S0-D0001] beta")
+
+        // A fresh CodeBlockTextView (e.g. after a tab switch) with no matching parent falls back
+        // to materializing the complete plain paragraph cleanly.
+        let freshTV = CodeBlockTextView.makeTextKit1(containerWidth: 600)
+        secondView.updateTextView(freshTV, coordinator: coordinator, presentationVisible: true)
+        XCTAssertEqual(freshTV.string, "[S0-D0000] alpha [S0-D0001] beta")
+    }
+
+    func testEnhancedMarkdownCompilerReportsCodeBlockAndTableMetadata() {
+        var codeCompiler = EnhancedMarkdownCompiler()
+        _ = codeCompiler.attributedString(from: Document(parsing: "```swift\nlet x = 1\n```"))
+        XCTAssertTrue(codeCompiler.compiledMetadata.containsCodeBlocks)
+        XCTAssertFalse(codeCompiler.compiledMetadata.containsTextTables)
+
+        var tableCompiler = EnhancedMarkdownCompiler()
+        _ = tableCompiler.attributedString(from: Document(parsing: "| A | B |\n| - | - |\n| 1 | 2 |"))
+        XCTAssertFalse(tableCompiler.compiledMetadata.containsCodeBlocks)
+        XCTAssertTrue(tableCompiler.compiledMetadata.containsTextTables)
+    }
 }

@@ -110,6 +110,14 @@ package final class CodeBlockTextView: NSTextView {
     /// Keep the source attributes for prefix checks after TextKit normalizes storage.
     fileprivate var lastReadOnlyInput: NSAttributedString?
 
+    /// Identity of the last `MarkdownAttributedPayload` installed into `textStorage`
+    /// for O(1) repeat skips and O(delta) incremental streaming appends.
+    fileprivate var lastInstalledPayloadID: ObjectIdentifier?
+
+    /// Compiler-supplied attribute presence flags allowing `CodeBlockTextView` to skip
+    /// O(N) storage scans during sizing and drawing when no tables or code blocks exist.
+    fileprivate var knownMetadata: MarkdownAttributedMetadata?
+
     private static let plainTextLayoutHeightAllowance: CGFloat = 2
     private static let textTableLayoutHeightAllowance: CGFloat = 4
 
@@ -280,6 +288,9 @@ package final class CodeBlockTextView: NSTextView {
     }
 
     private func containsTextTableBlocks() -> Bool {
+        if let knownMetadata {
+            return knownMetadata.containsTextTables
+        }
         if let cachedTextTablePresence,
            cachedTextTablePresence.version == contentVersion
         {
@@ -309,22 +320,51 @@ package final class CodeBlockTextView: NSTextView {
         #if DEBUG
             AgentTranscriptTailRenderProbe.sink?(.native(.draw, nil, self))
         #endif
-        // Draw code block backgrounds first, then inline code chips
-        drawCodeBlockBackgrounds()
-        drawInlineCodeBackgrounds()
+        // Draw code block backgrounds first, then inline code chips (skipping in O(1) when absent).
+        if knownMetadata?.containsCodeBlocks != false {
+            drawCodeBlockBackgrounds(in: dirtyRect)
+        }
+        if knownMetadata?.containsInlineCode != false {
+            drawInlineCodeBackgrounds(in: dirtyRect)
+        }
 
         // Then draw the text
         super.draw(dirtyRect)
     }
 
-    /// Draws rounded-rect backgrounds behind inline code spans (backtick text).
-    private func drawInlineCodeBackgrounds() {
+    private func visibleCharacterRange(for dirtyRect: NSRect) -> NSRange? {
         guard let storage = textStorage,
               let layoutManager,
-              let container = textContainer else { return }
+              let container = textContainer,
+              storage.length > 0
+        else {
+            return nil
+        }
+        var containerRect = dirtyRect
+        containerRect.origin.x -= textContainerOrigin.x
+        containerRect.origin.y -= textContainerOrigin.y
+        // Expand vertically slightly so code-block background padding around border lines stays covered.
+        containerRect = containerRect.insetBy(dx: -16, dy: -16)
+        let glyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: container)
+        guard glyphRange.length > 0 else { return nil }
+        let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        let clampedLocation = max(0, min(charRange.location, storage.length))
+        let clampedLength = min(charRange.length, storage.length - clampedLocation)
+        guard clampedLength > 0 else { return nil }
+        return NSRange(location: clampedLocation, length: clampedLength)
+    }
 
-        let full = NSRange(location: 0, length: storage.length)
-        storage.enumerateAttribute(.inlineCode, in: full) { value, range, _ in
+    /// Draws rounded-rect backgrounds behind inline code spans (backtick text).
+    private func drawInlineCodeBackgrounds(in dirtyRect: NSRect) {
+        guard let storage = textStorage,
+              let layoutManager,
+              let container = textContainer,
+              let scanRange = visibleCharacterRange(for: dirtyRect)
+        else {
+            return
+        }
+
+        storage.enumerateAttribute(.inlineCode, in: scanRange) { value, range, _ in
             guard value != nil else { return }
 
             layoutManager.ensureLayout(for: container)
@@ -364,20 +404,27 @@ package final class CodeBlockTextView: NSTextView {
         }
     }
 
-    private func drawCodeBlockBackgrounds() {
+    private func drawCodeBlockBackgrounds(in dirtyRect: NSRect) {
         guard let storage = textStorage,
               let layoutManager,
-              let container = textContainer else { return }
+              let container = textContainer,
+              let scanRange = visibleCharacterRange(for: dirtyRect)
+        else {
+            return
+        }
 
-        let full = NSRange(location: 0, length: storage.length)
-        storage.enumerateAttribute(.codeBlockSource, in: full) { value, range, _ in
+        storage.enumerateAttribute(.codeBlockSource, in: scanRange) { value, range, _ in
             guard value != nil else { return }
+
+            // Expand to the full code-block attribute run so top/bottom rounded corners stay intact.
+            var fullBlockRange = range
+            _ = storage.attribute(.codeBlockSource, at: range.location, longestEffectiveRange: &fullBlockRange, in: NSRange(location: 0, length: storage.length))
 
             // Ensure layout is current
             layoutManager.ensureLayout(for: container)
 
             // Get the union of line fragment rects (includes empty lines)
-            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: fullBlockRange, actualCharacterRange: nil)
             var unionLineRect = NSRect.null
             layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { lineRect, _, _, _, _ in
                 unionLineRect = unionLineRect.union(lineRect)
@@ -572,7 +619,8 @@ struct AttributedTextView: NSViewRepresentable {
     #if DEBUG
         @Environment(\.agentTranscriptProbeRowID) private var probeRowID
     #endif
-    let attributedString: NSAttributedString
+    let attributedString: NSAttributedString?
+    let payload: MarkdownAttributedPayload?
     let isEditable: Bool
     let allowsTextSelection: Bool
     let linkOpener: MarkdownFileLinkOpener?
@@ -586,6 +634,22 @@ struct AttributedTextView: NSViewRepresentable {
         fallbackMeasurementWidth: CGFloat? = nil
     ) {
         self.attributedString = attributedString
+        payload = nil
+        self.isEditable = isEditable
+        self.allowsTextSelection = allowsTextSelection
+        self.linkOpener = linkOpener
+        self.fallbackMeasurementWidth = fallbackMeasurementWidth
+    }
+
+    init(
+        payload: MarkdownAttributedPayload,
+        isEditable: Bool,
+        allowsTextSelection: Bool,
+        linkOpener: MarkdownFileLinkOpener? = nil,
+        fallbackMeasurementWidth: CGFloat? = nil
+    ) {
+        attributedString = payload.cachedMaterializedString
+        self.payload = payload
         self.isEditable = isEditable
         self.allowsTextSelection = allowsTextSelection
         self.linkOpener = linkOpener
@@ -624,6 +688,8 @@ struct AttributedTextView: NSViewRepresentable {
         coordinator.opener = linkOpener
         if isEditable || textView.isEditable {
             textView.lastReadOnlyInput = nil
+            textView.lastInstalledPayloadID = nil
+            textView.knownMetadata = nil
         }
         if presentationVisible || isEditable {
             updateContent(in: textView)
@@ -653,15 +719,63 @@ struct AttributedTextView: NSViewRepresentable {
     }
 
     private var reusableInput: NSAttributedString? {
-        guard !isEditable, !(attributedString is NSMutableAttributedString) else { return nil }
+        guard !isEditable, let attributedString, !(attributedString is NSMutableAttributedString) else { return nil }
         return attributedString
     }
 
     private func updateContent(in textView: CodeBlockTextView) {
+        guard let storage = textView.textStorage else { return }
+
+        if let payload, !isEditable {
+            let payloadID = ObjectIdentifier(payload)
+            if textView.lastInstalledPayloadID == payloadID {
+                return
+            }
+            if let parentID = payload.incrementalParentID,
+               textView.lastInstalledPayloadID == parentID,
+               let suffix = payload.incrementalSuffix,
+               storage.length == payload.incrementalBaseUTF16Length
+            {
+                #if DEBUG
+                    AgentTranscriptTailRenderProbe.sink?(.native(.replacement, probeRowID, textView))
+                #endif
+                let previousSelection = textView.selectedRange()
+                let shouldScrollSelectionToVisible = TextViewSelectionRestorePolicy
+                    .shouldScrollSelectionToVisibleAfterAttributedReplacement(
+                        isEditable: isEditable,
+                        wasFirstResponder: textView.window?.firstResponder === textView
+                    )
+                if suffix.length > 0 {
+                    storage.append(suffix)
+                }
+                textView.restoreSelectionCandidate(previousSelection, scrollToVisible: shouldScrollSelectionToVisible)
+                textView.lastInstalledPayloadID = payloadID
+                textView.lastReadOnlyInput = nil
+                textView.knownMetadata = payload.metadata
+                textView.incrementContentVersion()
+                return
+            }
+        }
+
+        let resolvedAttributedString = attributedString ?? payload?.materializeFullAttributedString() ?? NSAttributedString()
         let previousInput = textView.lastReadOnlyInput
-        guard previousInput !== attributedString, let storage = textView.textStorage else { return }
-        defer { textView.lastReadOnlyInput = reusableInput }
-        guard !storage.isEqual(to: attributedString) else { return }
+        guard previousInput !== resolvedAttributedString else {
+            if let payload, !isEditable {
+                textView.lastInstalledPayloadID = ObjectIdentifier(payload)
+                textView.knownMetadata = payload.metadata
+            }
+            return
+        }
+        defer {
+            textView.lastReadOnlyInput = (!isEditable && !(resolvedAttributedString is NSMutableAttributedString))
+                ? resolvedAttributedString
+                : nil
+            textView.lastInstalledPayloadID = payload.map(ObjectIdentifier.init)
+            textView.knownMetadata = payload?.metadata
+        }
+        if storage.length == resolvedAttributedString.length, storage.isEqual(to: resolvedAttributedString) {
+            return
+        }
 
         #if DEBUG
             AgentTranscriptTailRenderProbe.sink?(.native(.replacement, probeRowID, textView))
@@ -674,15 +788,15 @@ struct AttributedTextView: NSViewRepresentable {
             )
         let existingLength = storage.length
         let previousContent = previousInput ?? storage
-        if !isEditable, existingLength > 0, existingLength < attributedString.length,
+        if !isEditable, existingLength > 0, existingLength < resolvedAttributedString.length,
            previousContent.length == existingLength,
-           previousContent.isEqual(to: attributedString.attributedSubstring(from: NSRange(location: 0, length: existingLength)))
+           previousContent.isEqual(to: resolvedAttributedString.attributedSubstring(from: NSRange(location: 0, length: existingLength)))
         {
             // Keep TextKit's existing layout for streaming updates with an unchanged prefix.
-            let suffix = NSRange(location: existingLength, length: attributedString.length - existingLength)
-            storage.append(attributedString.attributedSubstring(from: suffix))
+            let suffix = NSRange(location: existingLength, length: resolvedAttributedString.length - existingLength)
+            storage.append(resolvedAttributedString.attributedSubstring(from: suffix))
         } else {
-            storage.setAttributedString(attributedString)
+            storage.setAttributedString(resolvedAttributedString)
         }
         textView.restoreSelectionCandidate(previousSelection, scrollToVisible: shouldScrollSelectionToVisible)
         textView.incrementContentVersion()
