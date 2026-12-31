@@ -37,11 +37,12 @@ package struct CodeMapSelectionGraphContribution: Hashable {
         self.artifactKey = artifactKey
         sortedUniqueDefinitions = definitions
         sortedUniqueReferences = references
-        contributionDigest = Self.digest(
+        let digest = Self.canonicalDigest(
             artifactKeyCanonicalBytes: artifactKeyCanonicalBytes ?? artifactKey.canonicalBytes,
             definitions: definitions,
             references: references
         )
+        contributionDigest = try! CodeMapSHA256Digest(bytes: Data(digest))
     }
 
     /// Verifies in O(N) with zero `Set`/sorting allocations that `names` is already NFC-normalized,
@@ -71,14 +72,11 @@ package struct CodeMapSelectionGraphContribution: Hashable {
         definitions: [String],
         references: [String]
     ) -> Bool {
-        var hasher = CodeMapSelectionGraphContributionCanonicalHasher()
-        hasher.appendString(digestDomain)
-        hasher.append(currentSchemaVersion)
-        hasher.append(currentPolicyVersion)
-        hasher.appendData(artifactKeyCanonicalBytes)
-        hasher.appendStrings(definitions)
-        hasher.appendStrings(references)
-        let computed = hasher.finalizeDigest()
+        let computed = canonicalDigest(
+            artifactKeyCanonicalBytes: artifactKeyCanonicalBytes,
+            definitions: definitions,
+            references: references
+        )
         return computed.withUnsafeBytes { lhs in
             expectedDigest.bytes.withUnsafeBytes { rhs in
                 lhs.count == rhs.count && lhs.elementsEqual(rhs)
@@ -106,11 +104,11 @@ package struct CodeMapSelectionGraphContribution: Hashable {
         }
     }
 
-    private static func digest(
+    private static func canonicalDigest(
         artifactKeyCanonicalBytes: Data,
         definitions: [String],
         references: [String]
-    ) -> CodeMapSHA256Digest {
+    ) -> SHA256.Digest {
         var hasher = CodeMapSelectionGraphContributionCanonicalHasher()
         hasher.appendString(digestDomain)
         hasher.append(currentSchemaVersion)
@@ -118,7 +116,7 @@ package struct CodeMapSelectionGraphContribution: Hashable {
         hasher.appendData(artifactKeyCanonicalBytes)
         hasher.appendStrings(definitions)
         hasher.appendStrings(references)
-        return try! CodeMapSHA256Digest(bytes: hasher.finalize())
+        return hasher.finalize()
     }
 }
 
@@ -155,11 +153,7 @@ private struct CodeMapSelectionGraphContributionCanonicalHasher {
         }
     }
 
-    func finalizeDigest() -> SHA256.Digest {
+    func finalize() -> SHA256.Digest {
         hasher.finalize()
-    }
-
-    func finalize() -> Data {
-        Data(hasher.finalize())
     }
 }

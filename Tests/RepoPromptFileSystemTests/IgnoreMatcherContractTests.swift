@@ -25,6 +25,27 @@ final class IgnoreMatcherContractTests: XCTestCase {
         XCTAssertTrue(rules.isIgnored(relativePath: "later.txt", isDirectory: false))
     }
 
+    func testGitSubrootKeepsLeadingCombiningMarkInItsOwnComponent() {
+        let policy = IgnoreRulePolicy.gitRoot(repositoryRelativeRootPrefix: IgnoreRootPrefix(value: "sub"))
+        let rules = IgnoreRules(policy: policy)
+        rules.addCompiledLayer(GitignoreCompiler.compile(content: "sub/\n"), authority: .mandatoryGit)
+        // Rejoining these components before splitting would combine the mark with the slash.
+        let name = "\u{301}a.swift"
+        let components = policy.repositoryRelativeComponents(appending: [name[...]])
+        XCTAssertEqual(components.map(String.init), ["sub", name])
+        XCTAssertTrue(rules.isIgnored(relativePath: name, isDirectory: false))
+        XCTAssertTrue(rules.snapshot().isIgnored(relativePath: name, isDirectory: false))
+    }
+
+    func testOwnedEventPathSurvivesMutationOfCallbackString() throws {
+        let path = "/tmp/作業/ファイル-\u{1F4C1}.swift"
+        let source = try XCTUnwrap(CFStringCreateMutableCopy(kCFAllocatorDefault, 0, path as CFString))
+        let copy = try XCTUnwrap(FileSystemService.deepCopyEventPath(source))
+        CFStringAppend(source, ".changed" as CFString)
+        XCTAssertEqual(source as String, path + ".changed")
+        XCTAssertEqual(copy, path)
+    }
+
     func testInjectedDefaultsAreReadAgainOnRebuild() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -160,15 +181,18 @@ final class IgnoreMatcherContractTests: XCTestCase {
                 "Fast path, standardizing fallback, explicit overrides, and negation traversal must all agree"
             )
 
-            // Ignore control file (case-insensitive, with or without trailing slash) invalidates and passes through.
-            let controlPayload = FSEventCallbackPayload(entries: [
-                FSEventCallbackEntry(path: "\(root)/sub/.GITIGNORE/", flags: fileFlag, id: 8),
-                FSEventCallbackEntry(path: "\(root)/.build/should-not-filter.o", flags: fileFlag, id: 9)
-            ])
-            let controlResult = filter.filter(controlPayload)
-            XCTAssertEqual(controlResult.filteredEntryCount, 0)
-            XCTAssertEqual(controlResult.payload?.entries.map(\.id), [8, 9])
-            XCTAssertFalse(filter.snapshotForTesting().isValid)
+            for control in [".GITIGNORE/", ".Repo_Ignore", ".CURSORIGNORE"] {
+                filter.install(rules.snapshot(), generation: filter.currentGeneration())
+                XCTAssertTrue(filter.snapshotForTesting().isValid)
+                let controlPayload = FSEventCallbackPayload(entries: [
+                    FSEventCallbackEntry(path: "\(root)/.build/should-not-filter.o", flags: fileFlag, id: 8),
+                    FSEventCallbackEntry(path: "\(root)/sub/\(control)", flags: fileFlag, id: 9)
+                ])
+                let controlResult = filter.filter(controlPayload)
+                XCTAssertEqual(controlResult.filteredEntryCount, 0, control)
+                XCTAssertEqual(controlResult.payload?.entries.map(\.id), [8, 9], control)
+                XCTAssertFalse(filter.snapshotForTesting().isValid, control)
+            }
         }
     #endif
 }

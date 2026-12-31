@@ -916,7 +916,7 @@ private extension NSLock {
             }
         }
 
-        func testSelectionGraphContributionCanonicalVerificationAndManifestCodecDecode() async throws {
+        func testSelectionGraphContributionRequiresCanonicalNamesAndMatchingDigest() async throws {
             // Canonical name validation: NFC, unique, strict UTF-8 order.
             XCTAssertTrue(CodeMapSelectionGraphContribution.isCanonicalSortedUnique([]))
             XCTAssertTrue(CodeMapSelectionGraphContribution.isCanonicalSortedUnique(["Alpha", "Beta", "caf\u{00E9}"]))
@@ -924,7 +924,7 @@ private extension NSLock {
             XCTAssertFalse(CodeMapSelectionGraphContribution.isCanonicalSortedUnique(["Alpha", "Alpha"]))
             XCTAssertFalse(CodeMapSelectionGraphContribution.isCanonicalSortedUnique(["cafe\u{0301}"]))
 
-            let fixture = try await makeFixture(recordCount: 2)
+            let fixture = try await makeFixture(recordCount: 1)
             let sampleKey = try XCTUnwrap(fixture.records.first?.artifactKey)
             let contribution = CodeMapSelectionGraphContribution(
                 artifactKey: sampleKey,
@@ -947,9 +947,16 @@ private extension NSLock {
                     references: contribution.sortedUniqueReferences
                 )
             )
+        }
 
-            // Manifest encode + decode roundtrip exercises zero-copy readString, consumeMatchingBytes,
-            // and direct canonical contribution digest verification.
+        func testManifestReadsSlicedDataAndChecksAuthorityForSymbolRecords() async throws {
+            let artifact = CodeMapSyntaxArtifact(
+                imports: [],
+                classes: [ClassInfo(name: "Cafe\u{301}", methods: [], properties: [])],
+                functions: [], enums: [], globalVars: [], macros: [],
+                referencedTypes: ["Zed", "Alpha", "Alpha"]
+            )
+            let fixture = try await makeFixture(paths: ["A.swift", "作業.swift"], artifact: artifact)
             let snapshot = try CodeMapRootManifestSnapshot(
                 namespace: fixture.namespace,
                 authority: fixture.authority,
@@ -958,20 +965,35 @@ private extension NSLock {
                 records: fixture.records
             )
             let encoded = try CodeMapRootManifestCodec.encode(snapshot: snapshot)
+            let slice = (Data([0xFF]) + encoded).dropFirst()
+            XCTAssertNotEqual(slice.startIndex, 0)
+            let namespaceSlice = (Data([0xFF]) + fixture.namespace.canonicalBytes).dropFirst()
+            XCTAssertEqual(try CodeMapRootManifestNamespace(canonicalBytes: namespaceSlice), fixture.namespace)
             let decoded = try CodeMapRootManifestCodec.decode(
-                encoded,
+                slice,
                 expectedNamespace: fixture.namespace,
                 filenameDigest: fixture.namespace.storageDigestHex
             )
             XCTAssertEqual(decoded, snapshot)
+            let envelope = try XCTUnwrap(decoded.records.first?.contributionEnvelope)
+            XCTAssertEqual(envelope.sortedUniqueDefinitions, ["Caf\u{E9}"])
+            XCTAssertEqual(envelope.sortedUniqueReferences, ["Alpha", "Zed"])
 
-            // Lazy non-ASCII canonical-duplicate detection in CodeMapRootManifestSnapshot.init.
-            let nfcPath = "caf\u{00E9}.swift"
-            let nfdPath = "cafe\u{0301}.swift"
-            let orderedPaths = [nfdPath, "caff.swift", nfcPath]
-            XCTAssertTrue(nfdPath.utf8.lexicographicallyPrecedes("caff.swift".utf8))
-            XCTAssertTrue("caff.swift".utf8.lexicographicallyPrecedes(nfcPath.utf8))
-            let duplicateFixture = try await makeFixture(paths: orderedPaths)
+            // The last record ends with its authority digest. Recompute the outer checksum
+            // so only the per-record authority comparison can reject the changed byte.
+            var changed = Data(encoded.dropLast(CodeMapSHA256Digest.byteCount))
+            changed[changed.index(before: changed.endIndex)] ^= 1
+            changed.append(contentsOf: SHA256.hash(data: changed))
+            XCTAssertThrowsError(try CodeMapRootManifestCodec.decodeStored(
+                changed, filenameDigest: fixture.namespace.storageDigestHex
+            )) { error in
+                XCTAssertEqual(error as? CodeMapRootManifestDecodeFailure, .authorityValidation)
+            }
+        }
+
+        func testManifestChecksFirstUnicodePathAgainstEarlierASCIIPaths() async throws {
+            // The Kelvin sign is canonically equivalent to K even though it sorts after L.
+            let duplicateFixture = try await makeFixture(paths: ["K.swift", "L.swift", "\u{212A}.swift"])
             XCTAssertThrowsError(
                 try CodeMapRootManifestSnapshot(
                     namespace: duplicateFixture.namespace,
@@ -1018,7 +1040,9 @@ private extension NSLock {
             }
         }
 
-        private func makeFixture(recordCount: Int = 0, paths: [String]? = nil) async throws -> Fixture {
+        private func makeFixture(
+            recordCount: Int = 0, paths: [String]? = nil, artifact: CodeMapSyntaxArtifact? = nil
+        ) async throws -> Fixture {
             let base = FileManager.default.temporaryDirectory
                 .appendingPathComponent("manifest-target-cache-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(
@@ -1051,7 +1075,8 @@ private extension NSLock {
                 rawByteCount: 1, pipelineIdentity: pipeline
             )
             let artifacts = try CodeMapArtifactStore(rootURL: root)
-            _ = try await artifacts.insert(key: key, deterministicOutcome: .readyNoSymbols)
+            let outcome: CodeMapSyntaxArtifactOutcome = artifact.map { .ready($0) } ?? .readyNoSymbols
+            _ = try await artifacts.insert(key: key, deterministicOutcome: outcome)
             guard case let .hit(_, handle) = try await artifacts.lookup(key: key) else {
                 throw CodeMapArtifactFileStoreError.integrityCollision
             }
@@ -1062,7 +1087,8 @@ private extension NSLock {
                 ),
                 artifactKey: key, casHandle: handle
             )
-            let contribution = CodeMapSelectionGraphContribution(artifactKey: key, definitions: [], references: [])
+            let contribution = artifact.map { CodeMapSelectionGraphContribution(artifactKey: key, artifact: $0) }
+                ?? CodeMapSelectionGraphContribution(artifactKey: key, definitions: [], references: [])
             let records = try (0 ..< (paths?.count ?? recordCount)).map { index in
                 try CodeMapRootManifestRecord.verifiedClean(
                     namespace: namespace, repositoryRelativePath: paths?[index] ?? String(format: "File%06d.swift", index),

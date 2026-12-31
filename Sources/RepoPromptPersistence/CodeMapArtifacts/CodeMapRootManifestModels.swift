@@ -878,30 +878,25 @@ package struct CodeMapRootManifestSnapshot: Hashable {
             throw CodeMapRootManifestModelError.invalidAuthority
         }
         if records.count > 1 {
-            // Byte order alone cannot exclude canonically equivalent non-ASCII String keys
-            // (which can be separated in UTF-8 order). Pure-ASCII paths in strict UTF-8 order
-            // are already canonically unique, so allocate the Set lazily only if non-ASCII appears.
-            var seenPaths: Set<String>?
+            // Byte order proves uniqueness for ASCII paths. The first non-ASCII path can
+            // compare equal to an earlier ASCII path (e.g. Kelvin sign and K), so index
+            // that prefix once and keep mutating the same set for the rest of the scan.
+            var seenPaths = Set<String>()
             for (index, record) in records.enumerated() {
                 let path = record.repositoryRelativePath
                 guard index == 0 || records[index - 1].repositoryRelativePath.utf8.lexicographicallyPrecedes(path.utf8)
                 else {
                     throw CodeMapRootManifestModelError.invalidOrdering
                 }
-                if seenPaths != nil || !path.utf8.allSatisfy({ $0 < 0x80 }) {
-                    var set: Set<String>
-                    if let existing = seenPaths {
-                        set = existing
-                    } else {
-                        set = Set<String>(minimumCapacity: records.count)
-                        for priorIndex in 0 ..< index {
-                            set.insert(records[priorIndex].repositoryRelativePath)
-                        }
+                if seenPaths.isEmpty {
+                    if path.utf8.allSatisfy({ $0 < 0x80 }) { continue }
+                    seenPaths.reserveCapacity(records.count)
+                    for prior in records[..<index] {
+                        seenPaths.insert(prior.repositoryRelativePath)
                     }
-                    guard set.insert(path).inserted else {
-                        throw CodeMapRootManifestModelError.invalidOrdering
-                    }
-                    seenPaths = set
+                }
+                guard seenPaths.insert(path).inserted else {
+                    throw CodeMapRootManifestModelError.invalidOrdering
                 }
             }
         }
@@ -1204,7 +1199,7 @@ private struct CodeMapRootManifestReader {
     mutating func readUInt8() throws -> UInt8 {
         guard offset < data.count else { throw CodeMapRootManifestModelError.corruptRecord }
         defer { offset += 1 }
-        return data[offset]
+        return data[data.startIndex + offset]
     }
 
     mutating func readUInt32() throws -> UInt32 {

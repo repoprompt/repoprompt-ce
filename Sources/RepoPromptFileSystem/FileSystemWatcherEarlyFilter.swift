@@ -127,8 +127,8 @@ package final class FileSystemWatcherEarlyFilter: @unchecked Sendable {
         guard isFile != isDirectory, !isSymlink else { return false }
 
         let relativeSubpath: Substring
-        if let fastRelative = Self.fastRelativeSubpathIfCanonical(entry.path, rootPrefix: rootPrefix) {
-            relativeSubpath = fastRelative
+        if entry.path.hasPrefix(rootPrefix), FileSystemService.eventPathIsSafeForRawPrefixMapping(entry.path) {
+            relativeSubpath = entry.path.dropFirst(rootPrefix.count)
         } else {
             let standardizedPath = (entry.path as NSString).standardizingPath
             guard standardizedPath.hasPrefix(rootPrefix) else { return false }
@@ -160,38 +160,6 @@ package final class FileSystemWatcherEarlyFilter: @unchecked Sendable {
             }
         }
         return false
-    }
-
-    /// Returns the relative subpath without ObjC `NSString.standardizingPath` bridging when `path`
-    /// already starts with the pre-standardized `rootPrefix` and its suffix contains no empty,
-    /// `.`, or `..` segments or trailing slash.
-    private static func fastRelativeSubpathIfCanonical(_ path: String, rootPrefix: String) -> Substring? {
-        guard path.hasPrefix(rootPrefix) else { return nil }
-        let suffix = path.dropFirst(rootPrefix.count)
-        let utf8 = suffix.utf8
-        guard !utf8.isEmpty else { return nil }
-        let slash = UInt8(ascii: "/")
-        let dot = UInt8(ascii: ".")
-        var segmentLength = 0
-        var dotCount = 0
-        for byte in utf8 {
-            if byte == slash {
-                if segmentLength == 0 || (segmentLength <= 2 && dotCount == segmentLength) {
-                    return nil
-                }
-                segmentLength = 0
-                dotCount = 0
-            } else {
-                if byte == dot {
-                    dotCount += 1
-                }
-                segmentLength += 1
-            }
-        }
-        guard segmentLength > 0, !(segmentLength <= 2 && dotCount == segmentLength) else {
-            return nil
-        }
-        return suffix
     }
 
     private static func isIgnoreControlPath(_ path: String) -> Bool {
