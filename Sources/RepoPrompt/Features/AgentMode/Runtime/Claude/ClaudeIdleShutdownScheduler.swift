@@ -10,7 +10,7 @@ import RepoPromptAgentRuntime
 /// `providerSessionID` are never torn down.
 @MainActor
 final class ClaudeIdleShutdownScheduler {
-    static let defaultDelayNanos: UInt64 = 300_000_000_000
+    nonisolated static let defaultDelayNanos: UInt64 = 300_000_000_000
 
     private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "ClaudeIdleLifecycle")
 
