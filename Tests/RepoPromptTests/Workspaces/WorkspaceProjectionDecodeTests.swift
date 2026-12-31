@@ -1207,7 +1207,28 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             }
             XCTAssertEqual(journaled?.composeTabs.first?.name, Self.draftMarker)
             XCTAssertTrue(journaled?.composeTabs.contains { $0.name == "Peer tab" } ?? false)
-            try await Task.sleep(nanoseconds: 1_000_000_000)
+
+            // Seeing the working bytes in the authority doesn't mean this window
+            // has consumed the commit. Exercise a later catalog projection before
+            // retrying the save, which deliberately refuses a stale write baseline.
+            await manager.debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: fixture.workspaceID)
+            let catalog = await fixture.runtime.workspaceStore.snapshot()
+            let caughtUp = await fixture.bridge.waitUntilProjected(through: catalog.publicationSequence, timeout: .seconds(10))
+            XCTAssertTrue(caughtUp, "The bridge must consume the working commit without an explicit reload")
+            let merged = try XCTUnwrap(catalog.workspaces.first { $0.document.workspaceID == fixture.workspaceID })
+            let baseline = try XCTUnwrap(manager.fullDocumentWriteBaseline(workspaceID: fixture.workspaceID))
+            XCTAssertEqual(baseline.contentDigest, merged.document.contentDigest)
+            XCTAssertEqual(baseline.workingRevision, merged.revisions.workingRevision)
+            let generation = fixture.bridge.projectionObservationStateForTesting.generation
+            let refreshed = await fixture.bridge.refreshForAgentAdmission()
+            XCTAssertTrue(refreshed)
+            let projection = await DomainWorkspaceProjectionObserver(bridge: fixture.bridge).waitForProjection(
+                afterGeneration: generation, through: catalog.publicationSequence, requireCatalogApplication: true,
+                timeout: .seconds(10)
+            )
+            _ = try XCTUnwrap(projection, "Expected the merged draft to survive a subsequent catalog application")
+            XCTAssertNotNil(manager.fullDocumentWriteBaseline(workspaceID: fixture.workspaceID))
+            XCTAssertEqual(manager.recoveryBackupBlocks[fixture.workspaceID]?.phase, .saved)
             XCTAssertEqual(
                 manager.workspace(withID: fixture.workspaceID)?.composeTabs.first?.name, Self.draftMarker,
                 "A later projection never replaces the held draft"
