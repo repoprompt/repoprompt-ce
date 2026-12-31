@@ -757,9 +757,17 @@ extension AgentModeViewModel {
         guard let endpoint = agentSidebarOversightTargetEndpoint(
             tabID: tabID,
             expectedSessionID: expectedSessionID
-        ),
-            let props = monitorPillProps(for: endpoint),
-            props.endpoint == endpoint
+        ) else {
+            return .none
+        }
+        return agentSidebarOversightRole(for: endpoint)
+    }
+
+    func agentSidebarOversightRole(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionOversightRole {
+        guard let props = monitorPillProps(for: endpoint),
+              props.endpoint == endpoint
         else {
             return .none
         }
@@ -790,8 +798,15 @@ extension AgentModeViewModel {
 
     func agentSidebarOversightSummary(tabID: UUID, expectedSessionID: UUID?) -> AgentSidebarOversightSummary? {
         guard let expectedSessionID,
-              let endpoint = agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: expectedSessionID),
-              var summary = AgentSessionLinkRuntimeBridge.shared.sidebarOversightSummary(for: endpoint)
+              let endpoint = agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: expectedSessionID)
+        else { return nil }
+        return agentSidebarOversightSummary(for: endpoint)
+    }
+
+    func agentSidebarOversightSummary(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSidebarOversightSummary? {
+        guard var summary = AgentSessionLinkRuntimeBridge.shared.sidebarOversightSummary(for: endpoint)
         else { return nil }
         summary.observerIneligibleReason = agentSessionLinkPersistencePresentation.addBlockerMessage ?? summary.observerIneligibleReason
         return summary
@@ -1159,7 +1174,8 @@ extension AgentModeViewModel {
             tabID: tabID,
             sessionID: sessionID,
             tabName: tabName,
-            isWindowClosing: false
+            isWindowClosing: false,
+            includeLocation: false
         ),
             AgentSessionCopyIDPolicy.isOfferable(candidate)
         else {

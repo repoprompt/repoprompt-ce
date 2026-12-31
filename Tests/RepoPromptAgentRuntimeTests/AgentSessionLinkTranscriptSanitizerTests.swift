@@ -1122,4 +1122,60 @@ final class AgentSessionLinkTranscriptSanitizerTests: XCTestCase {
         XCTAssertEqual(second.items.map(\.text), ["finally"])
         XCTAssertFalse(second.hasMore)
     }
+
+    @MainActor
+    func testAgentTabSessionLastUserInteractionDateCachesAndInvalidatesOnItemsMutation() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        XCTAssertNil(session.lastUserInteractionDate)
+
+        let firstUserTime = Date(timeIntervalSince1970: 1_700_000_000)
+        let user1 = AgentChatItem(timestamp: firstUserTime, kind: .user, text: "hello", sequenceIndex: 0)
+        session.items = [user1]
+        XCTAssertEqual(session.lastUserInteractionDate, firstUserTime)
+        XCTAssertEqual(session.lastUserInteractionDate, firstUserTime)
+
+        // Appending an assistant reply leaves the cached interaction timestamp intact.
+        let assistant = AgentChatItem(
+            timestamp: firstUserTime.addingTimeInterval(10),
+            kind: .assistant,
+            text: "reply",
+            sequenceIndex: 1
+        )
+        session.appendItem(assistant)
+        XCTAssertEqual(session.lastUserInteractionDate, firstUserTime)
+
+        // Appending a newer user message invalidates the cache and advances the timestamp.
+        let secondUserTime = firstUserTime.addingTimeInterval(60)
+        let user2 = AgentChatItem(timestamp: secondUserTime, kind: .user, text: "follow up", sequenceIndex: 2)
+        session.appendItem(user2)
+        XCTAssertEqual(session.lastUserInteractionDate, secondUserTime)
+
+        // Clearing items invalidates the cache back to nil.
+        session.items = []
+        XCTAssertNil(session.lastUserInteractionDate)
+    }
+
+    func testRedactorFastPathsPreservePEMAndPercentEncodedHomeNormalization() {
+        XCTAssertEqual(AgentSessionLinkTextRedactor.redact("", homeDirectory: home), "")
+        XCTAssertEqual(AgentSessionLinkTextRedactor.redact("Fix build error", homeDirectory: home), "Fix build error")
+
+        let spacedHome = "/Users/Jane Doe"
+        XCTAssertEqual(
+            AgentSessionLinkTextRedactor.normalizeHomePaths(
+                "Opened file:///Users/Jane%20Doe/repo and /Users/Jane Doe/file.swift",
+                homeDirectory: spacedHome
+            ),
+            "Opened ~/repo and ~/file.swift"
+        )
+        XCTAssertEqual(
+            AgentSessionLinkTextRedactor.normalizeHomePaths("No home path here", homeDirectory: spacedHome),
+            "No home path here"
+        )
+
+        let pem = "prefix -----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY----- suffix"
+        XCTAssertEqual(
+            AgentSessionLinkTextRedactor.redact(pem, homeDirectory: home),
+            "prefix \(AgentSessionLinkTextRedactor.placeholder) suffix"
+        )
+    }
 }

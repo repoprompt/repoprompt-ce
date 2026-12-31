@@ -478,17 +478,17 @@ extension AgentModeViewModel {
             keys = []
             state = .unavailable
         } else if trimmedSearch.isEmpty {
+            let canonicalRows = sidebarSessions(for: tabs)
             keys = collapsibleSidebarThreadKeys(
-                for: tabs,
+                in: canonicalRows,
                 currentTabID: currentTabID,
-                searchText: searchText,
-                diagnosticSource: source
+                searchText: searchText
             )
             if keys.isEmpty {
                 state = .unavailable
             } else {
                 let collapsedThreadKeys = effectiveCollapsedSidebarThreadKeys(
-                    in: sidebarSessions(for: tabs),
+                    in: canonicalRows,
                     searchText: searchText
                 )
                 let allCollapsed = keys.allSatisfy { collapsedThreadKeys.contains($0) }

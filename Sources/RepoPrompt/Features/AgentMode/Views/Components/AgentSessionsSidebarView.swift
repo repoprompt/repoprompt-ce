@@ -224,9 +224,10 @@ private struct AgentSidebarCollapseAllToolbarButton: View {
 
     var body: some View {
         let searchText = sidebarUI.snapshot.searchText
+        let tabs = promptManager.sidebarWorkspaceSnapshot?.composeTabs ?? promptManager.currentComposeTabs
         AgentSidebarCollapseAllButton(
             state: agentModeVM.sidebarCollapseAllState(
-                for: promptManager.currentComposeTabs,
+                for: tabs,
                 currentTabID: currentTabID,
                 searchText: searchText,
                 diagnosticSource: "collapseAllButton.body"

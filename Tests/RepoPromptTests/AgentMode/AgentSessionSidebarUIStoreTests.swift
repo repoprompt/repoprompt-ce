@@ -944,6 +944,27 @@ final class AgentSidebarTabFilterTests: XCTestCase {
         XCTAssertTrue(projection(viewModel, tabs: [tab]).filteredSessions.isEmpty)
     }
 
+    func testSidebarCollapseAllStateBuildsCanonicalRowsAtMostOnce() {
+        let viewModel = makeViewModel()
+        let tabs = pinnedThreadTabs()
+        installSessions(for: tabs, on: viewModel, childParent: id(101))
+        viewModel.ui.sessionSidebar.setSidebarTab(.all)
+
+        let before = viewModel.test_sidebarSessionRowsBuildCount
+        XCTAssertEqual(collapseState(viewModel, tabs: tabs), .canCollapse)
+        XCTAssertEqual(
+            viewModel.test_sidebarSessionRowsBuildCount,
+            before + 1,
+            "sidebarCollapseAllState must compute canonical sidebar rows at most once per miss"
+        )
+        XCTAssertEqual(collapseState(viewModel, tabs: tabs), .canCollapse)
+        XCTAssertEqual(
+            viewModel.test_sidebarSessionRowsBuildCount,
+            before + 1,
+            "Repeated sidebarCollapseAllState calls with unchanged inputs must reuse cached rows"
+        )
+    }
+
     /// A parent with one pinned child, so the Pinned tab shows a two-row thread.
     private func pinnedThreadTabs() -> [ComposeTabState] {
         [

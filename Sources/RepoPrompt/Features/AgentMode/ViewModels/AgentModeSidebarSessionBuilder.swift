@@ -839,13 +839,14 @@ struct AgentModeSidebarSessionBuilder {
         liveSession: TabSession?,
         indexEntry: AgentSessionIndexEntry?
     ) -> Date? {
-        [
-            liveSession?.lastUserMessageAt,
-            liveSession.flatMap { AgentTranscriptIO.lastUserInteractionDate(in: $0.items) },
-            indexEntry?.lastUserMessageAt
-        ]
-        .compactMap(\.self)
-        .max()
+        var latest = liveSession?.lastUserMessageAt
+        if let interactionDate = liveSession?.lastUserInteractionDate {
+            latest = latest.map { max($0, interactionDate) } ?? interactionDate
+        }
+        if let entryDate = indexEntry?.lastUserMessageAt {
+            latest = latest.map { max($0, entryDate) } ?? entryDate
+        }
+        return latest
     }
 
     private static func freshestDate(_ lhs: Date?, _ rhs: Date?) -> Date? {

@@ -12,7 +12,7 @@ extension AgentModeViewModel {
             if let lastUserMessageAt = session.lastUserMessageAt {
                 return lastUserMessageAt
             }
-            if let computed = AgentTranscriptIO.lastUserInteractionDate(in: session.items) {
+            if let computed = session.lastUserInteractionDate {
                 return computed
             }
         }
@@ -592,8 +592,21 @@ extension AgentModeViewModel {
         diagnosticSource _: String? = nil
     ) -> [AgentSidebarThreadKey] {
         guard searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-        let canonicalRows = sidebarSessions(for: tabs)
-        guard !canonicalRows.isEmpty else { return [] }
+        return collapsibleSidebarThreadKeys(
+            in: sidebarSessions(for: tabs),
+            currentTabID: currentTabID,
+            searchText: searchText
+        )
+    }
+
+    func collapsibleSidebarThreadKeys(
+        in canonicalRows: [SidebarSession],
+        currentTabID: UUID?,
+        searchText: String
+    ) -> [AgentSidebarThreadKey] {
+        guard searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !canonicalRows.isEmpty
+        else { return [] }
         let tab = ui.sessionSidebar.snapshot.sidebarTab
         if tab == .overseers {
             return sidebarOverseerPresentation(
