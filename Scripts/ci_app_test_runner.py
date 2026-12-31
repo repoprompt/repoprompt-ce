@@ -864,6 +864,41 @@ def select_xctest_specifiers(specifiers: Sequence[str], test_filter: str | None)
     return selectors
 
 
+def _split_top_level_pipes(pattern: str) -> list[str] | None:
+    """Split a regex on top-level `|` outside `(...)`, `[...]`, and escapes."""
+    branches: list[str] = []
+    start = 0
+    depth = 0
+    in_class = False
+    index = 0
+    while index < len(pattern):
+        ch = pattern[index]
+        if ch == "\\":
+            if index + 1 >= len(pattern):
+                return None
+            index += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return None
+            depth -= 1
+        elif ch == "|" and depth == 0:
+            branches.append(pattern[start:index])
+            start = index + 1
+        index += 1
+    if depth != 0 or in_class:
+        return None
+    branches.append(pattern[start:])
+    return branches
+
+
 def _candidate_target_bundles(
     discovered: Mapping[str, Path],
     test_filter: str | None,
@@ -872,14 +907,22 @@ def _candidate_target_bundles(
     items = sorted(discovered.items())
     if not test_filter:
         return items
+    branches = _split_top_level_pipes(test_filter)
+    if not branches:
+        return items
     # A SwiftPM filter is an unanchored regex. Only a literal target qualifier at
-    # the start of every alternative proves that other bundles cannot match.
+    # the start of every top-level alternative proves that other bundles cannot match.
     targets = set()
-    for branch in test_filter.split("|"):
-        match = re.match(r"^\^([A-Za-z_][A-Za-z_0-9]*Tests)\\\.(?![?*{])", branch)
+    for branch in branches:
+        match = re.match(r"^\^([A-Za-z_][A-Za-z_0-9]*Tests)(?:\\\.|\.)(?![?*{])", branch)
         if not match or match.group(1) not in discovered:
             return items
-        targets.add(match.group(1))
+        target = match.group(1)
+        if not branch.startswith(f"^{target}\\.") and any(
+            other != target and other.startswith(target) for other in discovered
+        ):
+            return items
+        targets.add(target)
     return [(name, path) for name, path in items if name in targets]
 
 
@@ -930,12 +973,26 @@ def direct_xctest_bundle_invocations(
             return []
         return [(package_bundle, selectors, (*binary, "-XCTest", ",".join(selectors), str(package_bundle)))]
 
-    invocations: list[tuple[Path, list[str], tuple[str, ...]]] = []
+    candidates = _candidate_target_bundles(discovered, test_filter)
     product_environments: dict[Path, dict[str, str]] = {}
-    for _name, bundle in _candidate_target_bundles(discovered, test_filter):
+    for _name, bundle in candidates:
         if bundle.parent not in product_environments:
             product_environments[bundle.parent] = module_runtime_environment(bundle, environment, root, scratch_path)
-        specifiers = lister(bundle, product_environments[bundle.parent])
+
+    if len(candidates) > 1:
+        max_workers = min(6, len(candidates))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            listed = list(
+                pool.map(
+                    lambda item: (item[1], lister(item[1], product_environments[item[1].parent])),
+                    candidates,
+                )
+            )
+    else:
+        listed = [(bundle, lister(bundle, product_environments[bundle.parent])) for _name, bundle in candidates]
+
+    invocations: list[tuple[Path, list[str], tuple[str, ...]]] = []
+    for bundle, specifiers in listed:
         if specifiers is None:
             return None
         selectors = select_xctest_specifiers(specifiers, test_filter)
@@ -1084,6 +1141,29 @@ def run_local_tests(
         if command == ():
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' and executor is execute_command else 0
+        if (
+            multi_invocations is not None
+            and len(multi_invocations) == 1
+            and jobs > 1
+            and os.environ.get('CI') != 'true'
+        ):
+            bundle, selectors, _argv = multi_invocations[0]
+            if all(sel != "All" for sel in selectors) and len(selectors) > 1:
+                xctest_env = {**run_env, "SWIFT_TESTING_ENABLED": "0"}
+                return run_selected_suites(
+                    selectors,
+                    swift_binary=swift_binary,
+                    cwd=cwd,
+                    bundle_selection=BundleSelection(
+                        package_bundle=bundle,
+                        target_bundles={},
+                        xctest_binary=xctest_binary_path(),
+                    ),
+                    sandbox_root=sandbox_root,
+                    executor=executor,
+                    jobs=jobs,
+                    base_environment=xctest_env,
+                )
         if (
             multi_invocations is not None
             and len(multi_invocations) > 1

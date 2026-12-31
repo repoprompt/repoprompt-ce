@@ -1274,6 +1274,7 @@ class BuildCacheManager:
             "toolchain": toolchain,
             "configuration": configuration,
             "environment": {key: job_env.get(key) for key in BUILD_CACHE_ENV_KEYS},
+            "fastDebugFlags": fast_debug_build_args(config=configuration, env=job_env, include_jobs=False),
             "manifests": self._manifest_hashes(),
             # SwiftPM's database and derived products embed absolute checkout paths.
             "checkoutPath": str(self.repo_root),
@@ -1602,6 +1603,9 @@ class BuildCacheManager:
                     "-o",
                     "-name",
                     "SDKStatCaches.noindex",
+                    "-o",
+                    "-name",
+                    "*.dSYM",
                     ")",
                     "-prune",
                     "-exec",
@@ -1682,7 +1686,7 @@ class BuildCacheManager:
                         if path == build_dir and entry.name in excluded_top:
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.name not in pruned:
+                            if entry.name not in pruned and not entry.name.endswith(".dSYM"):
                                 pending.append(Path(entry.path))
                             continue
                         if entry.name.endswith(".log") or not entry.is_file(follow_symlinks=False):

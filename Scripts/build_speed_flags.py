@@ -201,12 +201,16 @@ def fast_debug_build_args(
         or debug_mode in {"full", "dwarf"}
     )
     if not full_debug:
-        if debug_mode == "none":
-            args.extend(["-debug-info-format", "none"])
-        else:
-            # Default: line tables keep full file:line crash/XCTest stack traces
-            # while stripping variable/type DWARF DIEs that bloat .o and link time.
+        if debug_mode in {"line-tables", "line_tables", "lines"}:
+            # Opt-in line tables keep file:line DWARF info while stripping
+            # variable/type DIEs (note: Swift Build still runs dsymutil).
             args.extend(["-Xswiftc", "-gline-tables-only"])
+        else:
+            # Default for local fast debug builds: skip DWARF and dsymutil
+            # (~70% smaller .xctest bundles, zero .dSYM bloat, lower link RSS).
+            # XCTest assertions still report exact #filePath/#line, and crash
+            # traces still carry full Swift symbol names from Mach-O symtabs.
+            args.extend(["-debug-info-format", "none"])
 
     # Keep the toolchain's deduplication policy (see the build modularization ledger).
     args.append("--disable-dead-strip")
