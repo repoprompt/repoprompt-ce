@@ -183,6 +183,8 @@ def measurement_build_args(repo_root: Path, args: Dict[str, Any]) -> List[str]:
 BUILD_CACHE_ELIGIBLE_OPERATIONS = {"swift-build", "build", "package", "test", "install-debug-cli"}
 BUILD_CACHE_ENV_KEYS = (
     "ARCHS",
+    "CI",
+    "GITHUB_ACTIONS",
     "CC",
     "CXX",
     "DEVELOPER_DIR",
@@ -197,6 +199,7 @@ BUILD_CACHE_ENV_KEYS = (
     "SWIFTFLAGS",
     *FAST_DEV_ENV_KEYS,
 )
+BUILD_CACHE_PACKAGE_INPUTS = ("artifacts", "checkouts", "repositories")
 SUMMARY_VERSION = 2
 SUMMARY_SUCCESS_MAX_LINES = 25
 SUMMARY_FAILURE_MAX_LINES = 100
@@ -1274,6 +1277,7 @@ class BuildCacheManager:
             "toolchain": toolchain,
             "configuration": configuration,
             "environment": {key: job_env.get(key) for key in BUILD_CACHE_ENV_KEYS},
+            "fastDebugFlags": fast_debug_build_args(config=configuration, env=job_env, include_jobs=False),
             "manifests": self._manifest_hashes(),
             # SwiftPM's database and derived products embed absolute checkout paths.
             "checkoutPath": str(self.repo_root),
@@ -1590,7 +1594,7 @@ class BuildCacheManager:
             (
                 [
                     "/usr/bin/find",
-                    str(build_dir),
+                    ".",
                     "-type",
                     "d",
                     "(",
@@ -1602,6 +1606,14 @@ class BuildCacheManager:
                     "-o",
                     "-name",
                     "SDKStatCaches.noindex",
+                    "-o",
+                    # Strip generated products only. Package checkouts and binary
+                    # artifacts can ship their own symbol bundles as build inputs.
+                    "(",
+                    "-path",
+                    "./*/Products/*.dSYM",
+                    *(arg for root in BUILD_CACHE_PACKAGE_INPUTS for arg in ("!", "-path", f"./{root}/*")),
+                    ")",
                     ")",
                     "-prune",
                     "-exec",
@@ -1613,12 +1625,13 @@ class BuildCacheManager:
                 "could not exclude path-bound module caches from immutable build-cache seed",
             ),
             (
-                ["/usr/bin/find", str(build_dir), "-type", "f", "-name", "*.log", "-delete"],
+                ["/usr/bin/find", ".", "-type", "f", "-name", "*.log", "-delete"],
                 "could not exclude logs from immutable build-cache seed",
             ),
         ):
             completed = subprocess.run(
                 command,
+                cwd=build_dir,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1682,6 +1695,10 @@ class BuildCacheManager:
                         if path == build_dir and entry.name in excluded_top:
                             continue
                         if entry.is_dir(follow_symlinks=False):
+                            if entry.name.endswith(".dSYM"):
+                                parts = path.relative_to(build_dir).parts
+                                if parts and parts[0] not in BUILD_CACHE_PACKAGE_INPUTS and "Products" in parts[1:]:
+                                    continue
                             if entry.name not in pruned:
                                 pending.append(Path(entry.path))
                             continue
