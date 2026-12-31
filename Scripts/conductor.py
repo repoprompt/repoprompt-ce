@@ -21,6 +21,7 @@ import itertools
 import json
 import math
 import os
+import plistlib
 import queue
 import re
 import selectors
@@ -38,11 +39,13 @@ import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from xml.parsers.expat import ExpatError
 
 from build_speed_flags import (
     FAST_DEV_ENV_KEYS,
     fast_debug_build_args,
     fast_dev_build_enabled,
+    module_scratch_path,
     recommended_swift_build_jobs,
 )
 from debug_app_process import ProcessIdentityError, matching_processes, terminate_matching_processes
@@ -114,7 +117,10 @@ LOG_TAIL_MAX_BYTES = 64 * 1024
 LOG_TAIL_FRAGMENT_MAX_BYTES = 4 * 1024
 BUILD_CACHE_DIAGNOSTIC_MAX_ROWS = 12
 BUILD_CACHE_SCHEMA_VERSION = 1
+BUILD_CACHE_DEPS_SCHEMA_VERSION = 1
 BUILD_CACHE_DEFAULT_LIMIT_BYTES = 12 * 1024 * 1024 * 1024
+BUILD_CACHE_DEPS_DEFAULT_LIMIT_BYTES = 12 * 1024 * 1024 * 1024
+BUILD_CACHE_DEPS_SUBDIRS = ("repositories", "checkouts", "artifacts")
 BUILD_CACHE_MAX_BEHIND_COMMITS = 100
 BUILD_CACHE_HISTORY_SCAN_SECONDS = 3
 BUILD_CACHE_RETENTION_SECONDS = 14 * 24 * 60 * 60
@@ -1013,6 +1019,8 @@ class BuildCacheContext:
     seeded: bool
     status: Dict[str, Any]
     outcome_path: Optional[Path] = None
+    seed_key: Optional[str] = None
+    dependency_installation: Optional[str] = None
 
 
 def _durable_unlink(path: Path) -> None:
@@ -1093,8 +1101,10 @@ class BuildCacheManager:
         requested_root = store_root or (Path(override).expanduser() if override else default_conductor_root() / "BuildCache")
         self.cache_root = requested_root.resolve()
         self.store_root = self.cache_root / "checkout-v2"
+        self.deps_root = self.cache_root / "deps-v1"
         self._retention_scope_valid = store_root is not None or bool(override) or self.cache_root == requested_root
         self.locks_dir = self.store_root / "locks"
+        self.deps_locks_dir = self.deps_root / "locks"
         self.repo_locks_dir = self.cache_root / "locks"
         self._probe_provider = probe_provider or self._probe_toolchain
         self._clone_runner = clone_runner or self._clone_cow
@@ -1113,6 +1123,8 @@ class BuildCacheManager:
         ensure_private_dir(self.store_root.parent)
         ensure_private_dir(self.store_root)
         ensure_private_dir(self.locks_dir)
+        ensure_private_dir(self.deps_root)
+        ensure_private_dir(self.deps_locks_dir)
         ensure_private_dir(self.repo_locks_dir)
 
     @staticmethod
@@ -1169,32 +1181,36 @@ class BuildCacheManager:
         removed = 0
         restored_previous = 0
         skipped_locked = 0
-        for key_dir in self.store_root.iterdir():
-            if not key_dir.is_dir() or key_dir.is_symlink() or not re.fullmatch(r"[0-9a-f]{64}", key_dir.name):
+        for namespace_root, is_deps in ((self.store_root, False), (self.deps_root, True)):
+            if not namespace_root.is_dir() or namespace_root.is_symlink():
                 continue
-            try:
-                with self.key_lock(key_dir.name, exclusive=True, nonblocking=True):
-                    candidates = [child for child in key_dir.iterdir() if self._is_store_temporary_name(child.name)]
-                    seed = key_dir / "seed"
-                    meta = self._meta(key_dir.name) or {}
-                    seed_valid = bool(meta and self._validate_seed_at(key_dir.name, meta, seed))
-                    if not seed_valid and meta:
-                        for previous in sorted(
-                            (child for child in candidates if child.name.startswith("seed.previous-")),
-                            key=lambda child: child.name,
-                        ):
-                            if self._validate_seed_at(key_dir.name, meta, previous):
-                                if seed.exists() or seed.is_symlink():
-                                    self._remove_owned_temporary(seed)
-                                os.replace(previous, seed)
-                                candidates.remove(previous)
-                                restored_previous += 1
-                                break
-                    for child in candidates:
-                        self._remove_owned_temporary(child)
-                        removed += 1
-            except BlockingIOError:
-                skipped_locked += 1
+            for key_dir in namespace_root.iterdir():
+                if not key_dir.is_dir() or key_dir.is_symlink() or not re.fullmatch(r"[0-9a-f]{64}", key_dir.name):
+                    continue
+                try:
+                    with self._key_lock_at(key_dir, exclusive=True, nonblocking=True):
+                        candidates = [child for child in key_dir.iterdir() if self._is_store_temporary_name(child.name)]
+                        seed = key_dir / "seed"
+                        meta = self._read_json_file(key_dir / "meta.json") or {}
+                        validator = self._validate_dep_seed_at if is_deps else self._validate_seed_at
+                        seed_valid = bool(meta and validator(key_dir.name, meta, seed))
+                        if not seed_valid and meta:
+                            for previous in sorted(
+                                (child for child in candidates if child.name.startswith("seed.previous-")),
+                                key=lambda child: child.name,
+                            ):
+                                if validator(key_dir.name, meta, previous):
+                                    if seed.exists() or seed.is_symlink():
+                                        self._remove_owned_temporary(seed)
+                                    os.replace(previous, seed)
+                                    candidates.remove(previous)
+                                    restored_previous += 1
+                                    break
+                        for child in candidates:
+                            self._remove_owned_temporary(child)
+                            removed += 1
+                except BlockingIOError:
+                    skipped_locked += 1
         return {
             "removed": removed,
             "restoredPrevious": restored_previous,
@@ -1208,10 +1224,19 @@ class BuildCacheManager:
         return "debug"
 
     @staticmethod
-    def eligible(operation: str, args: Dict[str, Any]) -> bool:
-        # Module-scoped tests build in their own Swift Build scratch path, not the seeded `.build`.
-        if operation == "test" and args.get("module"):
+    def eligible(operation: str, args: Dict[str, Any], env: Optional[Dict[str, str]] = None) -> bool:
+        # Module-scoped tests use the primary `.build` on Swift 6.4+ (`swiftbuild` default),
+        # but stay in an isolated `.build/swiftbuild` scratch path on older native toolchains.
+        # Probes run in the daemon. Never seed root .build for a client that
+        # might select another toolchain or a different module scratch path.
+        if env is not None and (
+            env.get("PATH", os.defpath) != os.environ.get("PATH", os.defpath)
+            or any(env.get(k) != os.environ.get(k) for k in ("DEVELOPER_DIR", "TOOLCHAINS"))
+        ):
             return False
+        if operation == "test" and args.get("module"):
+            if module_scratch_path(env=env) is not None:
+                return False
         # Measurement builds use `.build/measure/<label>`, not the seeded `.build`.
         if args.get("scratch"):
             return False
@@ -1286,10 +1311,35 @@ class BuildCacheManager:
         toolchain_signature = hashlib.sha256(json_dumps(toolchain).encode("utf-8")).hexdigest()
         return BuildCacheSnapshot(hashlib.sha256(encoded).hexdigest(), payload, toolchain_signature)
 
+    def dependency_snapshot(self, toolchain: Dict[str, Any]) -> Optional[BuildCacheSnapshot]:
+        """Checkout-path-independent key for SwiftPM resolved dependencies and binary artifacts."""
+        resolved = self.repo_root / "Package.resolved"
+        if not resolved.is_file() or resolved.is_symlink():
+            return None
+        swift_version = toolchain.get("swiftVersion")
+        if not isinstance(swift_version, str) or not swift_version:
+            return None
+        payload: Dict[str, Any] = {
+            "schemaVersion": BUILD_CACHE_DEPS_SCHEMA_VERSION,
+            "swiftVersion": swift_version,
+            "packageResolvedSha256": hashlib.sha256(resolved.read_bytes()).hexdigest(),
+        }
+        encoded = json_dumps(payload).encode("utf-8")
+        toolchain_signature = hashlib.sha256(json_dumps(toolchain).encode("utf-8")).hexdigest()
+        return BuildCacheSnapshot(hashlib.sha256(encoded).hexdigest(), payload, toolchain_signature)
+
     def _key_dir(self, key: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{64}", key):
             raise ConductorError("invalid build-cache key")
         return self.store_root / key
+
+    def _dep_key_dir(self, key: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise ConductorError("invalid build-cache dependency key")
+        return self.deps_root / key
+
+    def dep_key_lock(self, key: str, *, exclusive: bool, nonblocking: bool = False):
+        return self._key_lock_at(self._dep_key_dir(key), exclusive=exclusive, nonblocking=nonblocking)
 
     def key_lock(self, key: str, *, exclusive: bool, nonblocking: bool = False):
         return self._key_lock_at(self._key_dir(key), exclusive=exclusive, nonblocking=nonblocking)
@@ -1432,6 +1482,365 @@ class BuildCacheManager:
     def _validate_seed(self, key: str, meta: Dict[str, Any]) -> bool:
         return self._validate_seed_at(key, meta, self._key_dir(key) / "seed")
 
+    @staticmethod
+    def _pinned_checkout(checkout: Path, revision: str) -> bool:
+        # Only on first publication, after cloning. SwiftPM can keep a locally
+        # edited source tree at the same revision recorded in workspace-state.
+        try:
+            status = subprocess.run(
+                ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+                 "--porcelain=v2", "--branch", "--untracked-files=all", "--ignored"],
+                cwd=checkout, env={
+                    "PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "",
+                },
+                capture_output=True, timeout=15.0, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return (status.returncode == 0 and status.stdout.splitlines() == [
+            f"# branch.oid {revision}".encode(), b"# branch.head (detached)",
+        ])
+
+    @staticmethod
+    def _xcframework_complete(root: Path) -> bool:
+        # A successful module build may not have linked every package. Only share
+        # an extracted XCFramework if all slices declared by its plist survived.
+        info = root / "Info.plist"
+        if not info.is_file() or info.resolve(strict=True) != info:
+            return False
+        libraries = plistlib.loads(info.read_bytes())["AvailableLibraries"]
+        if not isinstance(libraries, list) or not libraries:
+            return False
+        for library in libraries:
+            identifier = library["LibraryIdentifier"]
+            if not identifier or Path(identifier).name != identifier or identifier == "..":
+                return False
+            folder = root / identifier
+            for key in ("LibraryPath", "BinaryPath", "HeadersPath"):
+                if key == "HeadersPath" and key not in library:
+                    continue
+                relative = Path(library[key])
+                if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+                    return False
+                path = (folder / relative).resolve(strict=True)
+                if not path.is_relative_to(folder):
+                    return False
+                if key == "BinaryPath" and (not path.is_file() or not path.stat().st_size):
+                    return False
+                if key == "HeadersPath" and not path.is_dir():
+                    return False
+        return True
+
+    def _dependency_layout_valid(self, build: Path, source: Path, resolved: bytes, *, publishing: bool) -> bool:
+        """Share only SwiftPM's ordinary, fully pinned source-control layout."""
+        try:
+            workspace = (build / "workspace-state.json")
+            if workspace.is_symlink() or not workspace.is_file():
+                return False
+            state = json.loads(workspace.read_bytes())
+            obj = state["object"]
+            if state["version"] != 7 or obj.get("prebuilts"):
+                return False
+            pins = json.loads(resolved)["pins"]
+            pinned = {pin["identity"]: pin for pin in pins}
+            remaining = dict(pinned)
+            if not pins or len(remaining) != len(pins):
+                return False
+            checkouts = build / "checkouts"
+            subpaths = set()
+            repositories = set()
+            for dep in obj["dependencies"]:
+                ref = dep["packageRef"]
+                pin = remaining.pop(ref["identity"])
+                subpath = dep["subpath"]
+                revision = pin["state"]["revision"]
+                if (dep.get("basedOn") is not None or dep["state"]["name"] != "sourceControlCheckout"
+                        or ref["kind"] != "remoteSourceControl" or pin["kind"] != ref["kind"]
+                        or pin["location"] != ref["location"] or not re.fullmatch(r"[0-9a-f]{40,64}", revision)
+                        or dep["state"]["checkoutState"]["revision"] != revision
+                        or subpath in ("", ".", "..") or Path(subpath).name != subpath or subpath in subpaths):
+                    return False
+                subpaths.add(subpath)
+                checkout = checkouts / subpath
+                git_dir = checkout / ".git"
+                config = git_dir / "config"
+                alternates = git_dir / "objects/info/alternates"
+                # Resolve every ancestor, including checkout and objects/info, before
+                # any metadata rewrite. A linked development checkout stays local.
+                if any(p.resolve(strict=True) != p or not p.is_file() for p in (config, alternates)):
+                    return False
+                relative = Path(alternates.read_text().strip()).relative_to(source / ".build/repositories")
+                if (len(relative.parts) != 2 or relative.name != "objects" or ".." in relative.parts
+                        or str(source / ".build/repositories" / relative.parent) not in config.read_text()):
+                    return False
+                objects = build / "repositories" / relative
+                if not objects.is_dir() or objects.resolve(strict=True) != objects:
+                    return False
+                repositories.add(relative.parts[0])
+                if publishing and not self._pinned_checkout(checkout, revision):
+                    return False
+            if (remaining or {p.name for p in checkouts.iterdir()} != subpaths
+                    or {p.name for p in (build / "repositories").iterdir()} != repositories):
+                return False
+            for entry in obj["artifacts"]:
+                path = Path(entry["path"])
+                if ".." in path.parts:
+                    return False
+                if entry["source"]["type"] == "remote":
+                    ref = entry["packageRef"]
+                    pin = pinned[ref["identity"]]
+                    relative = path.relative_to(source / ".build/artifacts")
+                    if (pin["kind"] != ref["kind"] or pin["location"] != ref["location"]
+                            or not re.fullmatch(r"[0-9a-f]{64}", entry["source"]["checksum"])
+                            or "xcframework" not in entry["kind"] or path.suffix != ".xcframework"
+                            or len(relative.parts) != 3 or relative.parts[:2] != (ref["identity"], entry["targetName"])
+                            or not self._xcframework_complete(build / "artifacts" / relative)):
+                        return False
+                elif entry["source"]["type"] == "local" and entry["packageRef"]["kind"] == "root":
+                    path.relative_to(source / "Vendor")
+                else:
+                    return False
+            return True
+        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError, OSError, plistlib.InvalidFileException, ExpatError):
+            # An unrecognized workspace is a cold miss. SwiftPM owns resolution.
+            return False
+
+    def _validate_dep_seed_at(self, key: str, meta: Dict[str, Any], seed: Path) -> bool:
+        if not private_retention_directory(seed):
+            return False
+        marker = read_storage_record(seed / ".generation.json")
+        build = seed / ".build"
+        source_root = meta.get("sourceRepoRoot")
+        if not (
+            marker
+            and marker.get("key") == key
+            and marker.get("generation") == meta.get("generation")
+            and marker.get("seedKind") == "dependencies"
+            and meta.get("seedKind") == "dependencies" and meta.get("key") == key
+            and meta.get("schemaVersion") == BUILD_CACHE_DEPS_SCHEMA_VERSION
+            and meta.get("workspaceSHA256") == marker.get("workspaceSHA256")
+            and source_root == marker.get("sourceRepoRoot")
+            and isinstance(source_root, str)
+            and bool(source_root)
+            and Path(source_root).is_absolute()
+            and build.is_dir()
+            and not build.is_symlink()
+        ):
+            return False
+        ws = build / "workspace-state.json"
+        if not ws.is_file() or ws.is_symlink():
+            return False
+        if hashlib.sha256(ws.read_bytes()).hexdigest() != meta.get("workspaceSHA256"):
+            return False
+        return all((build / sub).is_dir() and not (build / sub).is_symlink() for sub in BUILD_CACHE_DEPS_SUBDIRS)
+
+    def _validate_dep_seed(self, key: str, meta: Dict[str, Any]) -> bool:
+        return self._validate_dep_seed_at(key, meta, self._dep_key_dir(key) / "seed")
+
+    @staticmethod
+    def _rewrite_path_prefix_in_json(obj: Any, old_prefix: str, new_prefix: str) -> Any:
+        if isinstance(obj, str):
+            if obj == old_prefix:
+                return new_prefix
+            if obj.startswith(old_prefix + "/"):
+                return new_prefix + obj[len(old_prefix):]
+            return obj
+        if isinstance(obj, list):
+            return [BuildCacheManager._rewrite_path_prefix_in_json(item, old_prefix, new_prefix) for item in obj]
+        if isinstance(obj, dict):
+            return {k: BuildCacheManager._rewrite_path_prefix_in_json(v, old_prefix, new_prefix) for k, v in obj.items()}
+        return obj
+
+    @staticmethod
+    def _rewrite_file_preserving_mode(path: Path, old_prefix: str, new_prefix: str) -> None:
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise OSError("dependency metadata is not an ordinary local file")
+        text = path.read_text(encoding="utf-8")
+        updated = text.replace(old_prefix + "/", new_prefix + "/")
+        if updated == text:
+            return
+        orig_mode = stat.S_IMODE(path.lstat().st_mode)
+        parent = path.parent
+        parent_mode = stat.S_IMODE(parent.lstat().st_mode)
+        restored_parent = False
+        if not (parent_mode & stat.S_IWUSR):
+            os.chmod(parent, parent_mode | stat.S_IWUSR)
+            restored_parent = True
+        tmp = parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp.write_text(updated, encoding="utf-8")
+            os.chmod(tmp, orig_mode)
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+            if restored_parent:
+                os.chmod(parent, parent_mode)
+
+    @classmethod
+    def _relocate_dependency_build(cls, dest_build: Path, source_repo_root: str, dest_repo_root: str) -> bool:
+        """Rewrite checkout-bound paths in workspace-state.json and checkout git metadata."""
+        old_prefix = source_repo_root.rstrip("/")
+        new_prefix = dest_repo_root.rstrip("/")
+        ws_path = dest_build / "workspace-state.json"
+        try:
+            ws_data = json.loads(ws_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(ws_data, dict) or not isinstance(ws_data.get("object"), dict):
+            return False
+        if old_prefix != new_prefix:
+            ws_data = cls._rewrite_path_prefix_in_json(ws_data, old_prefix, new_prefix)
+        # Verify every relocated artifact path under the destination checkout exists on disk
+        # (including local vendored XCFrameworks such as Vendor/Sparkle/Sparkle.xcframework).
+        artifacts = ws_data["object"].get("artifacts")
+        if isinstance(artifacts, list):
+            for entry in artifacts:
+                if not isinstance(entry, dict):
+                    continue
+                ref = entry.get("packageRef")
+                if isinstance(ref, dict) and ref.get("kind") == "root":
+                    ref.update(location=new_prefix, identity=Path(new_prefix).name.lower(), name=Path(new_prefix).name)
+                art_path = entry.get("path")
+                if isinstance(art_path, str) and art_path.startswith(new_prefix + "/"):
+                    rel_art = Path(art_path[len(new_prefix) + 1:])
+                    candidate = (
+                        dest_build / rel_art.relative_to(".build")
+                        if rel_art.parts and rel_art.parts[0] == ".build"
+                        else Path(new_prefix) / rel_art
+                    )
+                    if not candidate.exists():
+                        return False
+        try:
+            _atomic_write_json(ws_path, ws_data)
+            if old_prefix != new_prefix:
+                checkouts_dir = dest_build / "checkouts"
+                if checkouts_dir.is_dir() and not checkouts_dir.is_symlink():
+                    for checkout in checkouts_dir.iterdir():
+                        git_dir = checkout / ".git"
+                        if not git_dir.is_dir() or git_dir.resolve(strict=True) != git_dir:
+                            return False
+                        for rel in ("config", "objects/info/alternates"):
+                            cls._rewrite_file_preserving_mode(git_dir / rel, old_prefix, new_prefix)
+        except OSError:
+            return False
+        return True
+
+    @staticmethod
+    def _matches_lock(snapshot: BuildCacheSnapshot, dependency: BuildCacheSnapshot) -> bool:
+        return any(row["path"] == "Package.resolved" and row["sha256"] == dependency.payload["packageResolvedSha256"]
+                   for row in snapshot.payload.get("manifests", ()))
+
+    def _pinned_lock(self, dependency: BuildCacheSnapshot) -> Optional[bytes]:
+        # Read once and retain exactly the pins for this key throughout validation.
+        lock = self.repo_root / "Package.resolved"
+        if lock.is_symlink() or not lock.is_file():
+            return None
+        data = lock.read_bytes()
+        return data if hashlib.sha256(data).hexdigest() == dependency.payload["packageResolvedSha256"] else None
+
+    def _retire_invalid_dependency_seed(self, key: str, expected: Dict[str, Any], resolved: bytes) -> None:
+        # A partial local copy or a changed destination lockfile must not evict
+        # another worktree's usable generation. Recheck the shared tree itself.
+        with self.dep_key_lock(key, exclusive=True):
+            directory = self._dep_key_dir(key)
+            shared = directory / "seed" / ".build"
+            if (self._read_json_file(directory / "meta.json") == expected
+                    and self._validate_dep_seed(key, expected)
+                    and not self._dependency_layout_valid(
+                        shared, Path(expected["sourceRepoRoot"]), resolved, publishing=False,
+                    )):
+                temporary = directory / f"seed.tmp-{uuid.uuid4().hex}"
+                os.replace(directory / "seed", temporary)
+                self._remove_owned_temporary(temporary)
+
+    def _prepare_dependency_seed_locked(
+        self,
+        context: BuildCacheContext,
+        build_dir: Path,
+        snapshot: BuildCacheSnapshot,
+    ) -> bool:
+        """Fallback for cold checkouts: CoW-clone resolved dependencies & artifacts across worktrees."""
+        toolchain = snapshot.payload.get("toolchain")
+        if not isinstance(toolchain, dict):
+            return False
+        dep_snap = self.dependency_snapshot(toolchain)
+        if (dep_snap is None or not self._matches_lock(snapshot, dep_snap)
+                or not self._retention_scope_valid or not self._deps_retention_limit_bytes()):
+            return False
+        dep_key = dep_snap.key
+        dep_dir = self._dep_key_dir(dep_key)
+        with self.dep_key_lock(dep_key, exclusive=False):
+            meta = self._read_json_file(dep_dir / "meta.json") or {}
+            dep_generation = int(meta.get("generation") or 0)
+            valid = self._validate_dep_seed(dep_key, meta) if meta else False
+        if not valid:
+            return False
+        resolved = self._pinned_lock(dep_snap)
+        if resolved is None:
+            return False
+        temporary = self.repo_root / f".build.seed-tmp-{uuid.uuid4().hex}"
+        started = self._monotonic()
+        try:
+            with self.dep_key_lock(dep_key, exclusive=False):
+                refreshed = self._read_json_file(dep_dir / "meta.json") or {}
+                if int(refreshed.get("generation") or 0) != dep_generation or not self._validate_dep_seed(dep_key, refreshed):
+                    return False
+                cloned = self._clone_runner(dep_dir / "seed" / ".build", temporary)
+            if not cloned:
+                return False
+            source = Path(refreshed["sourceRepoRoot"])
+            if not self._dependency_layout_valid(temporary, source, resolved, publishing=False):
+                self._retire_invalid_dependency_seed(dep_key, refreshed, resolved)
+                return False
+            if not self._relocate_dependency_build(temporary, str(source), str(self.repo_root)):
+                return False
+            if snapshot.payload["manifests"] != self._manifest_hashes():
+                return False
+            if build_dir.exists() or build_dir.is_symlink():
+                context.status["state"] = "localBuildAppeared"
+                return False
+            installation = uuid.uuid4().hex
+            provenance = {
+                "schemaVersion": BUILD_CACHE_SCHEMA_VERSION,
+                "seedKind": "dependencies",
+                "installation": installation,
+                "key": dep_key,
+                "generation": dep_generation,
+                "seedPath": str(dep_dir / "seed"),
+                "clonedAt": self._clock(),
+            }
+            _atomic_write_json(temporary / ".conductor-cache-provenance.json", provenance)
+            os.replace(temporary, build_dir)
+            temporary = None
+            duration = max(0.0, self._monotonic() - started)
+            context.seeded = True
+            context.seed_key = dep_key
+            context.dependency_installation = installation
+            context.status.update(
+                {
+                    "state": "seededDependencies",
+                    "seeded": True,
+                    "dependencyKey": dep_key,
+                    "dependencyGeneration": dep_generation,
+                    "cloneSeconds": duration,
+                }
+            )
+            try:
+                with self.dep_key_lock(dep_key, exclusive=True):
+                    touched = self._read_json_file(dep_dir / "meta.json") or {}
+                    if int(touched.get("generation") or 0) == dep_generation:
+                        touched["lastUsedAt"] = self._clock()
+                        _atomic_write_json(dep_dir / "meta.json", touched)
+            except Exception as exc:
+                context.status["advisoryFailure"] = str(exc)[:500]
+            return True
+        finally:
+            if temporary is not None and temporary.exists() and not temporary.is_symlink():
+                shutil.rmtree(temporary, ignore_errors=True)
+
     def _quarantine_seed(self, key: str, reason: str, expected_meta: Dict[str, Any]) -> None:
         with self.key_lock(key, exclusive=True):
             key_dir = self._key_dir(key)
@@ -1474,7 +1883,7 @@ class BuildCacheManager:
 
     def prepare(self, operation: str, args: Dict[str, Any], job_env: Dict[str, str]) -> Optional[BuildCacheContext]:
         if (
-            not self.eligible(operation, args)
+            not self.eligible(operation, args, env=job_env)
             or self.env.get("REPOPROMPT_DEV_BUILD_CACHE_DISABLE") == "1"
             or any(job_env.get(key) for key in OperationRegistry.REMOTE_NETWORKING_ENV_KEYS)
             or not (self.repo_root / "Package.swift").is_file()
@@ -1527,8 +1936,9 @@ class BuildCacheManager:
                     if _path_identity(seed) is not None:
                         self._quarantine_seed(snapshot.key, "seed generation or shape did not match metadata", meta)
                         context.status["state"] = "corruptSeedCold"
-                    return context
+                        return context
                 if not valid_seed:
+                    self._prepare_dependency_seed_locked(context, build_dir, snapshot)
                     return context
                 temporary = self.repo_root / f".build.seed-tmp-{uuid.uuid4().hex}"
                 started = self._monotonic()
@@ -1836,13 +2246,217 @@ class BuildCacheManager:
             retention = {"error": str(exc)[:500]}
         return {"state": "published", "key": key, "generation": next_generation, "sizeBytes": size, "retention": retention}
 
+    def _deps_retention_limit_bytes(self) -> int:
+        try:
+            return max(0, int(self.env.get("REPOPROMPT_DEV_BUILD_CACHE_DEPS_LIMIT_BYTES") or BUILD_CACHE_DEPS_DEFAULT_LIMIT_BYTES))
+        except ValueError:
+            return BUILD_CACHE_DEPS_DEFAULT_LIMIT_BYTES
+
+    def publish_dependency_seed(self, context: BuildCacheContext) -> Dict[str, Any]:
+        """Publish a checkout-path-independent dependency/artifact seed once per Package.resolved."""
+        if not context.snapshot.payload:
+            return {"state": "publicationSkipped", "reason": "compatibility key unavailable"}
+        toolchain = context.snapshot.payload.get("toolchain")
+        if not isinstance(toolchain, dict):
+            return {"state": "publicationSkipped", "reason": "toolchain metadata unavailable"}
+        dep_snap = self.dependency_snapshot(toolchain)
+        if dep_snap is None or not self._matches_lock(context.snapshot, dep_snap):
+            return {"state": "publicationSkipped", "reason": "Package.resolved missing or changed during build"}
+        if not self._retention_scope_valid or self._deps_retention_limit_bytes() <= 0:
+            return {"state": "publicationSkipped", "reason": "dependency cache disabled"}
+        build_dir = self.repo_root / ".build"
+        ws_path = build_dir / "workspace-state.json"
+        if (
+            not build_dir.is_dir()
+            or build_dir.is_symlink()
+            or not ws_path.is_file()
+            or ws_path.is_symlink()
+            or not all((build_dir / sub).is_dir() and not (build_dir / sub).is_symlink() for sub in BUILD_CACHE_DEPS_SUBDIRS)
+        ):
+            return {"state": "publicationSkipped", "reason": "resolved dependency tree unavailable"}
+        self._ensure_store_dirs()
+        dep_key = dep_snap.key
+        dep_dir = self._dep_key_dir(dep_key)
+        # Fast path: skip immediately under shared lock when this Package.resolved is already seeded.
+        with self.dep_key_lock(dep_key, exclusive=False):
+            existing = self._read_json_file(dep_dir / "meta.json") or {}
+            if existing and self._validate_dep_seed(dep_key, existing):
+                return {"state": "alreadyPublished", "key": dep_key, "generation": int(existing.get("generation") or 0)}
+        with self.dep_key_lock(dep_key, exclusive=True):
+            ensure_private_dir(dep_dir)
+            existing = self._read_json_file(dep_dir / "meta.json") or {}
+            if existing and self._validate_dep_seed(dep_key, existing):
+                return {"state": "alreadyPublished", "key": dep_key, "generation": int(existing.get("generation") or 0)}
+            generation = int(existing.get("generation") or 0)
+            provenance = self._read_json_file(build_dir / ".conductor-cache-provenance.json") or {}
+            if provenance.get("seedKind") == "dependencies":
+                # Never bring back a retired generation from an in-flight clone.
+                # A verified cold retry creates a new build without this marker.
+                return {"state": "publicationSkipped", "reason": "dependency seed was retired"}
+            resolved = self._pinned_lock(dep_snap)
+            if (resolved is None or context.snapshot.payload["manifests"] != self._manifest_hashes()
+                    or not self._dependency_layout_valid(build_dir, self.repo_root, resolved, publishing=False)):
+                return {"state": "publicationSkipped", "reason": "inconsistent SwiftPM dependency layout"}
+            limit = self._deps_retention_limit_bytes()
+            if sum(self._disk_usage_bytes(build_dir / sub) for sub in BUILD_CACHE_DEPS_SUBDIRS) > limit:
+                return {"state": "publicationSkipped", "reason": "dependency tree exceeds cache budget"}
+            next_generation = generation + 1
+            temporary = dep_dir / f"seed.tmp-{uuid.uuid4().hex}"
+            previous = dep_dir / f"seed.previous-{uuid.uuid4().hex}"
+            seed = dep_dir / "seed"
+            swapped = False
+            publication_committed = False
+            try:
+                ensure_private_dir(temporary)
+                staged_build = temporary / ".build"
+                ensure_private_dir(staged_build)
+                for sub in BUILD_CACHE_DEPS_SUBDIRS:
+                    if not self._clone_runner(build_dir / sub, staged_build / sub):
+                        return {"state": "publicationSkipped", "reason": f"COW dependency clone failed for {sub}"}
+                staged_state = staged_build / "workspace-state.json"
+                shutil.copy2(ws_path, staged_state)
+                if not self._dependency_layout_valid(staged_build, self.repo_root, resolved, publishing=True):
+                    return {"state": "publicationSkipped", "reason": "unconfirmed SwiftPM checkout or artifact"}
+                workspace_digest = hashlib.sha256(staged_state.read_bytes()).hexdigest()
+                _atomic_write_json(
+                    temporary / ".generation.json",
+                    {"key": dep_key, "generation": next_generation, "seedKind": "dependencies",
+                     "workspaceSHA256": workspace_digest, "sourceRepoRoot": str(self.repo_root)},
+                )
+                size = self._disk_usage_bytes(staged_build)
+                if size > limit:
+                    return {
+                        "state": "publicationSkipped",
+                        "reason": "dependency seed exceeds cache budget",
+                        "sizeBytes": size,
+                        "limitBytes": limit,
+                    }
+                meta = {
+                    "schemaVersion": BUILD_CACHE_DEPS_SCHEMA_VERSION,
+                    "seedKind": "dependencies",
+                    "key": dep_key,
+                    "generation": next_generation,
+                    "workspaceSHA256": workspace_digest,
+                    "toolchainSignature": dep_snap.toolchain_signature,
+                    "compatibility": dep_snap.payload,
+                    "sourceRepoRoot": str(self.repo_root),
+                    "publishedAt": self._clock(),
+                    "lastUsedAt": self._clock(),
+                    "sizeBytes": size,
+                    "suspectCount": 0,
+                }
+                current = self.snapshot(context.snapshot.payload["configuration"], context.snapshot.payload["environment"])
+                if current.key != context.snapshot.key:
+                    return {"state": "publicationSkipped", "reason": "compatibility key changed during publication"}
+                if seed.exists():
+                    os.replace(seed, previous)
+                os.replace(temporary, seed)
+                swapped = True
+                _atomic_write_json(dep_dir / "meta.json", meta)
+                publication_committed = True
+            except Exception:
+                if swapped:
+                    if previous.exists():
+                        with contextlib.suppress(Exception):
+                            self._remove_owned_temporary(seed)
+                            os.replace(previous, seed)
+                    else:
+                        with contextlib.suppress(OSError):
+                            self._remove_owned_temporary(seed)
+                elif previous.exists() and not seed.exists():
+                    with contextlib.suppress(OSError):
+                        os.replace(previous, seed)
+                raise
+            finally:
+                if temporary.exists():
+                    with contextlib.suppress(OSError):
+                        self._remove_owned_temporary(temporary)
+                if publication_committed and previous.exists():
+                    with contextlib.suppress(OSError):
+                        self._remove_owned_temporary(previous)
+        try:
+            retention = self.enforce_retention()
+        except (ConductorError, OSError) as exc:
+            retention = {"error": str(exc)[:500]}
+        return {"state": "published", "key": dep_key, "generation": next_generation, "sizeBytes": size, "retention": retention}
+
+    def _scan_deps_retention(self, *, dry_run: bool) -> Dict[str, Any]:
+        limit = self._deps_retention_limit_bytes()
+        result: Dict[str, Any] = {
+            "storePath": str(self.deps_root),
+            "limitBytes": limit,
+            "remainingBytes": 0,
+            "reclaimableBytes": 0,
+            "reclaimedBytes": 0,
+            "evictedKeys": [],
+            "skippedKeys": 0,
+        }
+        if (not self._retention_scope_valid or not private_retention_directory(self.cache_root)
+                or not private_retention_directory(self.deps_root) or not private_retention_directory(self.deps_locks_dir)):
+            return result
+        rows = []
+        for child in self.deps_root.iterdir():
+            if not HASHED_STORAGE_NAME.fullmatch(child.name) or not private_retention_directory(child):
+                continue
+            seed = child / "seed"
+            meta = read_storage_record(child / "meta.json")
+            if _path_identity(seed) is None:
+                continue
+            used = meta.get("lastUsedAt")
+            size = meta.get("sizeBytes")
+            if not (
+                meta.get("key") == child.name
+                and meta.get("schemaVersion") == BUILD_CACHE_DEPS_SCHEMA_VERSION
+                and type(size) is int
+                and size >= 0
+                and type(used) in (int, float)
+                and 0 < used < float("inf")
+                and self._validate_dep_seed_at(child.name, meta, seed)
+            ):
+                result["skippedKeys"] += 1
+                continue
+            rows.append((used, child, size, meta))
+        total = sum(row[2] for row in rows)
+        cutoff = self._clock() - BUILD_CACHE_RETENTION_SECONDS
+        for used, key_dir, size, snapshot in sorted(rows, key=lambda row: (row[0] >= cutoff, row[0], row[1])):
+            key = key_dir.name
+            if used >= cutoff and total <= limit:
+                continue
+            try:
+                with existing_storage_lock(self.deps_locks_dir / f"{key}.lock"):
+                    seed = key_dir / "seed"
+                    if not (
+                        private_retention_directory(key_dir)
+                        and private_retention_directory(seed)
+                        and read_storage_record(key_dir / "meta.json") == snapshot
+                        and self._validate_dep_seed_at(key, snapshot, seed)
+                    ):
+                        result["skippedKeys"] += 1
+                        continue
+                    result["reclaimableBytes"] += size
+                    if not dry_run:
+                        retired = key_dir / f"seed.tmp-{uuid.uuid4().hex}"
+                        os.replace(seed, retired)
+                        total -= size
+                        shutil.rmtree(retired)
+                        result["reclaimedBytes"] += size
+                        result["evictedKeys"].append(key)
+                    else:
+                        total -= size
+            except OSError:
+                result["skippedKeys"] += 1
+        result["remainingBytes"] = total
+        return result
+
     def confirm_seeded_failure(self, key: str, provenance: Dict[str, Any]) -> Dict[str, Any]:
-        key_dir = self._key_dir(key)
+        is_dep_seed = provenance.get("seedKind") == "dependencies"
+        key_dir = self._dep_key_dir(key) if is_dep_seed else self._key_dir(key)
         seed_path = provenance.get("seedPath")
         # A running legacy daemon can invoke this updated wrapper with a legacy seed.
-        legacy_key_dir = self.cache_root / key
-        if seed_path == str(legacy_key_dir / "seed"):
-            key_dir = legacy_key_dir
+        if not is_dep_seed:
+            legacy_key_dir = self.cache_root / key
+            if seed_path == str(legacy_key_dir / "seed"):
+                key_dir = legacy_key_dir
         seed = key_dir / "seed"
         if seed_path != str(seed) or not all(
             private_retention_directory(path)
@@ -1850,6 +2464,7 @@ class BuildCacheManager:
         ):
             return {"suspectBookkeepingSkipped": "unrecognized seed namespace"}
         generation = provenance.get("generation")
+        validator = self._validate_dep_seed_at if is_dep_seed else self._validate_seed_at
         with self._key_lock_at(key_dir, exclusive=True):
             meta = read_storage_record(key_dir / "meta.json")
             if (
@@ -1857,7 +2472,7 @@ class BuildCacheManager:
                 or type(generation) is not int
                 or meta.get("key") != key
                 or meta.get("generation") != generation
-                or not self._validate_seed_at(key, meta, seed)
+                or not validator(key, meta, seed)
             ):
                 return {"suspectBookkeepingSkipped": "seed generation changed or was removed"}
             count = int(meta.get("suspectCount") or 0) + 1
@@ -2018,6 +2633,8 @@ class BuildCacheManager:
             except OSError:
                 result["skippedKeys"] += 1
         result["remainingBytes"] = total
+        # A missing/redirected store has no retention lock. Never mutate it.
+        result["dependencyCache"] = self._scan_deps_retention(dry_run=dry_run or not roots)
         return result
 
     def _reclaim_oversize_record(self, key_dir: Path, *, dry_run: bool) -> bool:
@@ -4527,8 +5144,9 @@ class DaemonState:
             with self.condition:
                 if desired_root not in self._observed_cache_roots:
                     self._observed_cache_roots.append(desired_root)
-        if "REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES" in os.environ:
-            desired_env["REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES"] = os.environ["REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES"]
+        for key in ("REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES", "REPOPROMPT_DEV_BUILD_CACHE_DEPS_LIMIT_BYTES"):
+            if key in os.environ:
+                desired_env[key] = os.environ[key]
         if self.build_cache is None or self.build_cache.cache_root != desired_root or self.build_cache.env != desired_env:
             self.build_cache = BuildCacheManager(self.paths.repo_root, env=desired_env)
         return self.build_cache
@@ -5311,7 +5929,7 @@ class DaemonState:
             env.pop(CONDUCTOR_JOB_TICKET_ENV, None)
             if argv_is_operation_runner(argv):
                 env[CONDUCTOR_JOB_TICKET_ENV] = job.ticket
-            if BuildCacheManager.eligible(job.operation, job.args) and (self.paths.repo_root / "Package.swift").is_file():
+            if BuildCacheManager.eligible(job.operation, job.args, env=env) and (self.paths.repo_root / "Package.swift").is_file():
                 with self.condition:
                     job.mark_phase("buildCachePrepareStarted")
                 with self._cache_write_lock:
@@ -5319,11 +5937,12 @@ class DaemonState:
                 cache_context = cache_manager.prepare(job.operation, job.args, env)
                 if cache_context is not None:
                     cache_context.outcome_path = job.log_path.with_suffix(".cache-outcome.json")
+                    seed_key = getattr(cache_context, "seed_key", None)
                     with self.condition:
                         job.build_cache = dict(cache_context.status)
                         self._append_system_line_locked(
                             job,
-                            f"build cache {cache_context.status.get('state')}: key={cache_context.status.get('key', 'unavailable')}\n",
+                            f"build cache {cache_context.status.get('state')}: key={seed_key or cache_context.status.get('key', 'unavailable')}\n",
                         )
                     if cache_context.seeded:
                         attempt_timeout = effective_timeout
@@ -5338,7 +5957,9 @@ class DaemonState:
                             {
                                 "argv": argv,
                                 "testBuildReceipt": job.operation == "test",
-                                "key": cache_context.snapshot.key,
+                                "key": seed_key or cache_context.snapshot.key,
+                                "dependencyInstallation": getattr(cache_context, "dependency_installation", None),
+                                "moduleTest": job.operation == "test" and bool(job.args.get("module")),
                                 "outcomePath": str(cache_context.outcome_path),
                                 "attemptTimeout": attempt_timeout,
                                 "cleanupTimeout": cleanup_timeout,
@@ -5613,16 +6234,29 @@ class DaemonState:
                             self._cache_write_active_ticket = job.ticket
                         try:
                             publication = cache_manager.publish(cache_context)
+                            try:
+                                if publication.get("reason") == "compatibility key changed during build":
+                                    dep_publication = publication
+                                else:
+                                    dep_publication = cache_manager.publish_dependency_seed(cache_context)
+                            except Exception as dep_exc:
+                                dep_publication = {"state": "publicationFailed", "error": str(dep_exc)[:500]}
                         finally:
                             with self.condition:
                                 self._cache_write_active_ticket = None
                                 self.condition.notify_all()
                     with self.condition:
                         job.build_cache["publication"] = publication
+                        job.build_cache["dependencyPublication"] = dep_publication
                         self._append_system_line_locked(
                             job,
                             f"build cache publication {publication.get('state')}: {publication.get('reason') or publication.get('generation', '')}\n",
                         )
+                        if dep_publication.get("state") == "published":
+                            self._append_system_line_locked(
+                                job,
+                                f"dependency cache published: key={dep_publication.get('key')}\n",
+                            )
                 except Exception as exc:
                     with self.condition:
                         job.build_cache["publication"] = {"state": "publicationFailed", "error": str(exc)[:500]}
@@ -9307,6 +9941,9 @@ def operation_cache_retry(repo_root: Path, args: Dict[str, Any]) -> int:
     if not math.isfinite(cleanup_timeout) or cleanup_timeout < 0:
         raise ConductorError("cache retry cleanup timeout must be a finite non-negative number")
 
+    build_dir = repo_root / ".build"
+    installation = args.get("dependencyInstallation")
+    original_build = _path_identity(build_dir)
     # A test invocation contains both compilation and execution. Only failures before
     # its successful build boundary are candidates for seeded-cache recovery. Use a
     # private per-attempt receipt, not log matching or an inherited/stale .build file.
@@ -9326,9 +9963,10 @@ def operation_cache_retry(repo_root: Path, args: Dict[str, Any]) -> int:
             env=attempt_env,
         )
         test_build_succeeded = test_build_receipt is not None and test_build_receipt.is_file()
+        module_not_started = bool(args.get("moduleTest") and test_build_receipt is not None
+                                  and not test_build_receipt.with_suffix(".started").is_file())
     if first_code == 0:
         return 0
-    build_dir = repo_root / ".build"
     provenance = BuildCacheManager._read_json_file(build_dir / ".conductor-cache-provenance.json")
     outcome: Dict[str, Any] = {
         "attemptTimeoutSeconds": attempt_timeout,
@@ -9338,14 +9976,19 @@ def operation_cache_retry(repo_root: Path, args: Dict[str, Any]) -> int:
         "testBuildSucceeded": test_build_succeeded,
         "coldRetryAttempted": False,
     }
-    if test_build_succeeded:
-        outcome["reason"] = "test build succeeded; post-build failure is not a seeded-cache failure"
+    if test_build_succeeded or module_not_started:
+        outcome["reason"] = ("module build never started" if module_not_started else
+                             "test build succeeded; post-build failure is not a seeded-cache failure")
         if outcome_path.parent.is_dir():
             _atomic_write_json(outcome_path, outcome)
         return first_code
     if not (
         provenance
         and provenance.get("key") == key
+        and original_build is not None
+        and _path_identity(build_dir) == original_build
+        and (provenance.get("seedKind") == "dependencies") == bool(installation)
+        and provenance.get("installation") == installation
         and build_dir.is_dir()
         and not build_dir.is_symlink()
     ):

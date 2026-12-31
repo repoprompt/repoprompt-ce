@@ -112,20 +112,26 @@ sys.exit(run_local_tests(swift_binary='fixture-swift', cwd=Path.cwd(),
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'Package.swift').touch()
-            for operation in ('test', 'swift-build', 'build', 'package', 'install-debug-cli'):
-                with self.subTest(operation=operation):
+            selectors = {k: os.environ[k] for k in ("PATH", "DEVELOPER_DIR", "TOOLCHAINS") if k in os.environ}
+            selectors["REPOPROMPT_DEFAULT_BUILD_SYSTEM"] = "swiftbuild"
+            for operation, options in (
+                ("test", {}), ("test", {"module": "CoreTests"}), ("swift-build", {}),
+                ("build", {}), ("package", {}), ("install-debug-cli", {}),
+            ):
+                with self.subTest(operation=operation, options=options):
                     state = mock.MagicMock()
                     state.lock = threading.RLock()
                     state.condition = threading.Condition(state.lock)
                     state.paths.repo_root = root
                     job = conductor.Job(
                         ticket='fixture', request_key=None, fingerprint='fixture', operation=operation,
-                        args={}, lanes=[], timeout=None, verbose=False, env={}, created_at=0,
+                        args=options, lanes=[], timeout=None, verbose=False, env=dict(selectors), created_at=0,
                         log_path=root / 'fixture.log')
                     state.jobs = {'fixture': job}
-                    state.registry.prepare.return_value = (['fixture'], [], root, {}, None)
+                    state.registry.prepare.return_value = (['fixture'], [], root, dict(selectors), None)
                     context = SimpleNamespace(
-                        seeded=True, status={}, snapshot=SimpleNamespace(key='a' * 64))
+                        seeded=True, status={}, snapshot=SimpleNamespace(key='a' * 64),
+                        seed_key='b' * 64, dependency_installation='owned')
                     state._build_cache_manager.return_value.prepare.return_value = context
                     state.registry._internal_argv.side_effect = RuntimeError('stop before launch')
                     conductor.DaemonState._run_job(state, 'fixture')
@@ -133,6 +139,9 @@ sys.exit(run_local_tests(swift_binary='fixture-swift', cwd=Path.cwd(),
                     kind, args = state.registry._internal_argv.call_args.args
                     self.assertEqual(kind, 'cache_retry')
                     self.assertIs(args['testBuildReceipt'], operation == 'test')
+                    self.assertIs(args['moduleTest'], 'module' in options)
+                    self.assertEqual(args['key'], 'b' * 64)
+                    self.assertEqual(args['dependencyInstallation'], 'owned')
 
     def test_compile_failure_retains_one_cold_retry(self):
         with tempfile.TemporaryDirectory() as directory:
