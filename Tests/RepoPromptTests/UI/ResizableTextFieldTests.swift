@@ -539,6 +539,66 @@ final class ResizableTextFieldTests: XCTestCase {
         XCTAssertEqual(conflictQueueCalls, 0)
     }
 
+    func testTabQueueShortcutRespectsActiveIdleOverlayIMEAndModifiers() throws {
+        var tabQueueCalls = 0
+        var props = AgentComposerProps.empty
+        props.canQueueWhileRunning = true
+        var shortcutsEnabled = true
+        var overlayActive = false
+        let fixture = try ResizableTextFieldHostingFixture(
+            initialText: "follow up",
+            onTabQueue: {
+                guard props.followUpAction(for: .tab, behavior: .steer, shortcutsEnabled: shortcutsEnabled) == .queue else { return false }
+                tabQueueCalls += 1
+                return true
+            }
+        )
+        defer { fixture.tearDown() }
+        fixture.textView.hasActiveOverlayProvider = { overlayActive }
+
+        // Active: bare Tab queues once; key repeat is suppressed.
+        try fixture.sendTab()
+        try fixture.sendTab(repeatKey: true)
+        XCTAssertEqual(tabQueueCalls, 1)
+
+        // Modified Tab (e.g. Shift+Tab) does not trigger bare-Tab queueing.
+        try fixture.sendTab(modifiers: .shift)
+        XCTAssertEqual(tabQueueCalls, 1)
+
+        // Active mention/slash overlay yields bare Tab without queuing.
+        overlayActive = true
+        try fixture.sendTab()
+        XCTAssertEqual(tabQueueCalls, 1)
+        overlayActive = false
+
+        // Active IME composition yields bare Tab without queuing.
+        fixture.beginMarkedText("かな")
+        try fixture.sendTab()
+        XCTAssertEqual(tabQueueCalls, 1)
+        fixture.completeMarkedText()
+
+        // Idle fallthrough: handler returns false so AppKit handles Tab normally on press and repeat.
+        shortcutsEnabled = false
+        try fixture.sendTab()
+        XCTAssertEqual(tabQueueCalls, 1, "Tab must honor the master switch")
+        shortcutsEnabled = true
+        props.canQueueWhileRunning = false
+        let textBeforeIdleTab = fixture.textView.string
+        fixture.textView.setSelectedRange(NSRange(location: textBeforeIdleTab.utf16.count, length: 0))
+        try fixture.sendTab()
+        try fixture.sendTab(repeatKey: true)
+        XCTAssertEqual(tabQueueCalls, 1)
+        XCTAssertEqual(
+            fixture.textView.string,
+            textBeforeIdleTab + "\t\t",
+            "Idle Tab initial press and key repeat must both fall through to AppKit"
+        )
+        let retained = fixture.textView
+        XCTAssertNotNil(retained.tabQueueHandler)
+        fixture.tearDown()
+        XCTAssertNil(retained.tabQueueHandler, "Dismantled editors must release their composer")
+    }
+
     func testNativeSnapshotTracksVisibleTextAndCompositionForTheRenderedIdentity() throws {
         let editor = TextFieldNativeEditor()
         let firstIdentity = AnyHashable(UUID())
@@ -654,6 +714,7 @@ private final class ResizableTextFieldHostingFixture {
     private let commandReturnMatcher: ((NSEvent) -> Bool)?
     private let onQueueReturn: (() -> Bool)?
     private let queueReturnMatcher: ((NSEvent) -> Bool)?
+    private let onTabQueue: (() -> Bool)?
     private let nativeEditor: TextFieldNativeEditor?
     private var nativeEditorIdentity: AnyHashable?
     private var isTornDown = false
@@ -672,6 +733,7 @@ private final class ResizableTextFieldHostingFixture {
         commandReturnMatcher: ((NSEvent) -> Bool)? = nil,
         onQueueReturn: (() -> Bool)? = nil,
         queueReturnMatcher: ((NSEvent) -> Bool)? = nil,
+        onTabQueue: (() -> Bool)? = nil,
         nativeEditor: TextFieldNativeEditor? = nil,
         nativeEditorIdentity: AnyHashable? = nil
     ) throws {
@@ -685,6 +747,7 @@ private final class ResizableTextFieldHostingFixture {
         self.commandReturnMatcher = commandReturnMatcher
         self.onQueueReturn = onQueueReturn
         self.queueReturnMatcher = queueReturnMatcher
+        self.onTabQueue = onTabQueue
         self.nativeEditor = nativeEditor
         self.nativeEditorIdentity = nativeEditorIdentity
 
@@ -701,6 +764,7 @@ private final class ResizableTextFieldHostingFixture {
                 commandReturnMatcher: commandReturnMatcher,
                 onQueueReturn: onQueueReturn,
                 queueReturnMatcher: queueReturnMatcher,
+                onTabQueue: onTabQueue,
                 nativeEditor: nativeEditor,
                 nativeEditorIdentity: nativeEditorIdentity
             )
@@ -755,6 +819,7 @@ private final class ResizableTextFieldHostingFixture {
             commandReturnMatcher: commandReturnMatcher,
             onQueueReturn: onQueueReturn,
             queueReturnMatcher: queueReturnMatcher,
+            onTabQueue: onTabQueue,
             nativeEditor: nativeEditor,
             nativeEditorIdentity: self.nativeEditorIdentity
         )
@@ -787,6 +852,20 @@ private final class ResizableTextFieldHostingFixture {
         window.injectedEvent = currentWindowEvent ?? event
         defer { window.injectedEvent = nil }
         if modifiers.contains(.command), textView.performKeyEquivalent(with: event) { return }
+        undoManager.beginUndoGrouping()
+        window.sendEvent(event)
+        undoManager.endUndoGrouping()
+    }
+
+    func sendTab(modifiers: NSEvent.ModifierFlags = [], repeatKey: Bool = false) throws {
+        let characters = modifiers.contains(.shift) ? "\u{19}" : "\t"
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 1,
+            windowNumber: window.windowNumber, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: repeatKey, keyCode: 48
+        ))
+        window.injectedEvent = event
+        defer { window.injectedEvent = nil }
         undoManager.beginUndoGrouping()
         window.sendEvent(event)
         undoManager.endUndoGrouping()
@@ -848,6 +927,7 @@ private final class ResizableTextFieldHostingFixture {
         commandReturnMatcher: ((NSEvent) -> Bool)?,
         onQueueReturn: (() -> Bool)?,
         queueReturnMatcher: ((NSEvent) -> Bool)?,
+        onTabQueue: (() -> Bool)?,
         nativeEditor: TextFieldNativeEditor?,
         nativeEditorIdentity: AnyHashable?
     ) -> CustomTextField {
@@ -867,6 +947,7 @@ private final class ResizableTextFieldHostingFixture {
             commandReturnMatcher: commandReturnMatcher,
             onQueueReturn: onQueueReturn,
             queueReturnMatcher: queueReturnMatcher,
+            onTabQueue: onTabQueue,
             nativeEditor: nativeEditor,
             nativeEditorIdentity: nativeEditorIdentity,
             currentHeightPresetIndex: Binding(

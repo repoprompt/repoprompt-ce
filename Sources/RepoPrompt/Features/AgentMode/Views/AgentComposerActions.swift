@@ -51,12 +51,18 @@ extension AgentComposerActions {
                 && agentModeVM.repromptUIStore.allowsAttachmentMutation(tabID: tabID, currentTabID: active ? agentModeVM.currentTabID : currentTabID)
         }
         return AgentComposerActions(
-            prepareReprompt: { target, text in
+            prepareReprompt: { target, text, allowsNewRewrite in
                 guard isCurrent() else { return false }
                 if !active { return false }
-                return agentModeVM.prepareRepromptForComposerSend(target: target, text: text)
+                return agentModeVM.prepareRepromptForComposerSend(target: target, text: text, allowsNewRewrite: allowsNewRewrite)
             },
-            queueMessage: { target, rawDraftSnapshot, onlyForFollowUp in
+            canSteerMessage: { target in
+                guard isCurrent(), let cursorSession, cursorSession === agentModeVM.sessions[target.tabID],
+                      cursorSession.persistentSessionBindingIdentity == queueBinding,
+                      agentModeVM.makeComposerSubmitTarget(tabID: target.tabID, session: cursorSession) == target else { return false }
+                return agentModeVM.canSteerComposerMessage(for: cursorSession)
+            },
+            queueMessage: { target, rawDraftSnapshot, intent in
                 let tabID = target.tabID
                 guard isCurrent(), let cursorSession, cursorSession === agentModeVM.sessions[tabID],
                       !composerUI.hasPendingSubmission(tabID: tabID),
@@ -70,9 +76,23 @@ extension AgentComposerActions {
                 if agentModeVM.repromptOperations[tabID] != nil
                     || agentModeVM.repromptUIStore.recoveries[tabID]?.draftAtInvalidation.utf8.elementsEqual(rawDraftSnapshot.utf8) == true
                 {
-                    return onlyForFollowUp ? .notEligible : .refused(message: "Use Send for a prepared rewrite.")
+                    return intent == .explicit ? .refused(message: "Use Send for a prepared rewrite.") : .notEligible
                 }
-                return agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot, onlyForFollowUp: onlyForFollowUp)
+                // Native commands and replies to waiting providers use regular Send.
+                // An unavailable queue on a busy turn must never fall through to Steer.
+                if intent == .returnPreference {
+                    let text = rawDraftSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard agentModeVM.isComposerFollowUp(for: cursorSession),
+                          agentModeVM.resolvedNativeSlashCommand(in: text, session: cursorSession) == nil
+                    else { return .notEligible }
+                }
+                let result = agentModeVM.enqueueComposerMessage(
+                    tabID: tabID, rawDraftSnapshot: rawDraftSnapshot, onlyForFollowUp: intent == .providerFollowUp
+                )
+                if intent == .returnPreference, result == .notEligible {
+                    return .refused(message: "Cannot queue this message right now. Your draft is unchanged.")
+                }
+                return result
             },
             cancelQueuedMessage: { tabID, id in
                 guard isCurrent() else { return false }

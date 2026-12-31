@@ -17,11 +17,12 @@ package struct AgentComposerSubmitTarget: Equatable {
     package let expectedPersistentBindingIdentity: AgentPersistentSessionBindingIdentity?
     package let expectedBindingTransitionGeneration: UInt64
     // Exact freshness guards for unlinked first-send targets. For an existing
-    // persistent session, these remain render-time diagnostics while live routing
-    // selects the current run and attempt at send time.
+    // persistent session, ordinary Send routes against live state. An explicit
+    // steering shortcut only targets the run and attempt the user saw.
     package let expectedRunState: AgentSessionRunState
     package let expectedRunID: UUID?
     package let expectedRunAttemptID: UUID?
+    package let expectedCodexTurn: CodexAuthoritativeTurnIdentity?
     /// One-shot render identity claimed before submission performs any async work.
     package let expectedSubmissionToken: UUID
     package let expectedInitialStartLocation: AgentInitialStartLocation?
@@ -40,7 +41,8 @@ package struct AgentComposerSubmitTarget: Equatable {
         expectedRunAttemptID: UUID?,
         expectedSubmissionToken: UUID,
         expectedInitialStartLocation: AgentInitialStartLocation?,
-        expectedWriterIdentity: AgentSessionRuntimeStore.WriterIdentity? = nil
+        expectedWriterIdentity: AgentSessionRuntimeStore.WriterIdentity? = nil,
+        expectedCodexTurn: CodexAuthoritativeTurnIdentity? = nil
     ) {
         self.tabID = tabID
         self.route = route
@@ -51,6 +53,7 @@ package struct AgentComposerSubmitTarget: Equatable {
         self.expectedRunState = expectedRunState
         self.expectedRunID = expectedRunID
         self.expectedRunAttemptID = expectedRunAttemptID
+        self.expectedCodexTurn = expectedCodexTurn
         self.expectedSubmissionToken = expectedSubmissionToken
         self.expectedInitialStartLocation = expectedInitialStartLocation
         self.expectedWriterIdentity = expectedWriterIdentity
@@ -79,6 +82,7 @@ package struct AgentComposerSubmitAttempt: Equatable {
 
     package let draftOrigin: DraftOrigin
     package let rawDraftSnapshot: String
+    package let requiresActiveSteering: Bool
 
     package init(
         id: UUID,
@@ -86,7 +90,8 @@ package struct AgentComposerSubmitAttempt: Equatable {
         inputRevision: UInt64,
         noticeRevision: UInt64,
         rawDraftSnapshot: String,
-        draftOrigin: DraftOrigin = .session
+        draftOrigin: DraftOrigin = .session,
+        requiresActiveSteering: Bool = false
     ) {
         self.id = id
         self.target = target
@@ -94,6 +99,13 @@ package struct AgentComposerSubmitAttempt: Equatable {
         self.noticeRevision = noticeRevision
         self.draftOrigin = draftOrigin
         self.rawDraftSnapshot = rawDraftSnapshot
+        self.requiresActiveSteering = requiresActiveSteering
+    }
+
+    package func permitsDelivery(runID: UUID?, runAttemptID: UUID?, routing: AgentSessionInputRouting) -> Bool {
+        guard requiresActiveSteering else { return true }
+        return target.expectedRunState == .running && runID != nil && target.expectedRunID == runID
+            && target.expectedRunAttemptID == runAttemptID && routing.supportsExplicitSteering
     }
 
     package var sourceTabID: UUID {

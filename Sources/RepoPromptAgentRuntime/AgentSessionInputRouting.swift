@@ -48,6 +48,11 @@ package struct AgentSessionInputRouting {
         return .followUp
     }
 
+    package var supportsExplicitSteering: Bool {
+        if provider == .codexExec { return state == .running && !hasApproval }
+        return activeSteering != nil
+    }
+
     package var managedSteering: ManagedSteerRoute? {
         if state == .waitingForUser, hasContinuation { return .waitingInstruction }
         guard state.isActive else { return nil }

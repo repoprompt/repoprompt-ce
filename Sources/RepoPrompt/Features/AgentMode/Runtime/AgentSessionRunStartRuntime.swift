@@ -411,6 +411,7 @@ final class AgentSessionRunStartRuntime {
                 dispatchTicket: context.dispatchTicket,
                 stopFence: context.stopFence ?? stopFence,
                 isLocalUserInput: context.isLocalUserInput,
+                requiredSteerTurn: context.requiredSteerTurn,
                 externalInputFence: context.externalInputFence ?? directStartOptions.externalInputFence
             )
         }

@@ -879,10 +879,14 @@ extension AgentComposerView {
     func sendMessage() {
         guard let tabID = currentTabID,
               let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID)), !native.hasMarkedText else { return }
-        submitMessage(rawDraftSnapshot: native.text, restoreFocus: true, manual: true)
+        submitMessage(rawDraftSnapshot: native.text, restoreFocus: true, trigger: .send)
     }
 
-    func submitMessage(rawDraftSnapshot: String, restoreFocus: Bool, manual: Bool = false) {
+    enum SubmitTrigger {
+        case automatic, send, steerOverride
+    }
+
+    func submitMessage(rawDraftSnapshot: String, restoreFocus: Bool, trigger: SubmitTrigger = .automatic) {
         retireUnownedSubmissionLatch()
         guard !isSubmissionPending else {
             logViewSubmitRejection(reason: "local_attempt_latched", target: renderedSubmitTarget)
@@ -897,7 +901,12 @@ extension AgentComposerView {
             return
         }
         let trimmed = rawDraftSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || hasPendingAttachments else { return }
+        let prefersQueue = trigger == .send && actions.submitDraft == nil && repromptPresentation == nil
+            && props.followUpAction(
+                for: .returnKey, behavior: globalSettings.agentFollowUpBehavior(), shortcutsEnabled: LocalKeyboardShortcut.isEnabled
+            ) == .queue
+        let hasContent = !trimmed.isEmpty || hasPendingAttachments
+        guard hasContent || (prefersQueue && props.hasSelectedWorkflow) else { return }
         if let submitDraft = actions.submitDraft, let tabID = currentTabID {
             draftSubmissionPending = true
             setLocalInputText(rawDraftSnapshot)
@@ -931,14 +940,17 @@ extension AgentComposerView {
         }
         setLocalInputText(rawDraftSnapshot)
         actions.storeDraft(submitTarget.tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0)
-        if actions.prepareReprompt(submitTarget, rawDraftSnapshot) {
+        if prefersQueue, queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, intent: .returnPreference) { return }
+        guard hasContent else { return }
+        if actions.prepareReprompt(submitTarget, rawDraftSnapshot, trigger != .steerOverride) {
             return
         }
-        if manual, submitTarget.route == .existingAgentSession, hasPendingAttachments || !props.queuedMessages.isEmpty,
-           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, onlyForFollowUp: true) { return }
+        if trigger == .send, submitTarget.route == .existingAgentSession, hasPendingAttachments || !props.queuedMessages.isEmpty,
+           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, intent: .providerFollowUp) { return }
         guard let attempt = submissionLatch.begin(
             target: submitTarget,
-            rawDraftSnapshot: rawDraftSnapshot
+            rawDraftSnapshot: rawDraftSnapshot,
+            requiresActiveSteering: trigger == .steerOverride
         ) else {
             logViewSubmitRejection(reason: "local_attempt_latched", target: submitTarget)
             return

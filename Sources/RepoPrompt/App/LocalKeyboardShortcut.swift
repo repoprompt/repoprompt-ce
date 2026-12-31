@@ -44,6 +44,12 @@ enum LocalKeyboardShortcut {
     }
 
     /// Return and keypad Enter are one key for these commands, whichever was recorded.
+    static func sameBinding(_ lhs: KeyboardShortcuts.Shortcut, _ rhs: KeyboardShortcuts.Shortcut) -> Bool {
+        let relevant: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+        return normalizedKeyCode(lhs.carbonKeyCode) == normalizedKeyCode(rhs.carbonKeyCode)
+            && lhs.modifiers.intersection(relevant) == rhs.modifiers.intersection(relevant)
+    }
+
     private static func normalizedKeyCode(_ keyCode: Int) -> Int {
         keyCode == kVK_ANSI_KeypadEnter ? kVK_Return : keyCode
     }

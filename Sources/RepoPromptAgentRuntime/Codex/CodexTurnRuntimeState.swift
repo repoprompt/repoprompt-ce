@@ -101,6 +101,8 @@ package final class CodexTurnRuntimeState {
         package var stopFence: AgentRunStartStopFence?
         /// Explicit composer provenance; absent/internal contexts never inherit companion access.
         package var isLocalUserInput: Bool
+        /// An explicit composer steer may neither start a new turn nor enter the fallback queue.
+        package let requiredSteerTurn: AuthoritativeTurnIdentity?
         package var externalInputFence: AgentDispatchFence?
 
         package init(
@@ -114,6 +116,7 @@ package final class CodexTurnRuntimeState {
             dispatchTicket: UInt64?,
             stopFence: AgentRunStartStopFence? = nil,
             isLocalUserInput: Bool = false,
+            requiredSteerTurn: AuthoritativeTurnIdentity? = nil,
             externalInputFence: AgentDispatchFence? = nil
         ) {
             self.queueID = queueID
@@ -126,6 +129,7 @@ package final class CodexTurnRuntimeState {
             self.dispatchTicket = dispatchTicket
             self.stopFence = stopFence
             self.isLocalUserInput = isLocalUserInput
+            self.requiredSteerTurn = requiredSteerTurn
             self.externalInputFence = externalInputFence
         }
     }

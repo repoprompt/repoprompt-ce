@@ -40,6 +40,7 @@ private final class ObservedScalarPreferences {
     var toolbarButtons = Set(OptionalToolbarButton.allCases)
     var automaticWakesPaused = false
     var claudeWakeCompactionThresholdPercent = 80
+    var agentFollowUpBehavior: AgentFollowUpBehavior = .steer
     var fileMentionPickerStyleRaw: String?
     var autoWorkflowEnabled = false
     var contextBuilder: GlobalScalarPreferences.ContextBuilderSettings?
@@ -318,6 +319,12 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
             )
             if observedScalarPreferences.claudeWakeCompactionThresholdPercent != threshold {
                 observedScalarPreferences.claudeWakeCompactionThresholdPercent = threshold
+            }
+            let followUpBehavior = Self.normalizedAgentFollowUpBehavior(
+                scalarPreferences.agentMode?.agentFollowUpBehavior
+            )
+            if observedScalarPreferences.agentFollowUpBehavior != followUpBehavior {
+                observedScalarPreferences.agentFollowUpBehavior = followUpBehavior
             }
             let fileMentionStyleRaw = scalarPreferences.ui?.fileMentionPickerStyle
             if observedScalarPreferences.fileMentionPickerStyleRaw != fileMentionStyleRaw {
@@ -1743,6 +1750,18 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     package func setClaudeWakeCompactionThresholdPercent(_ percent: Int) {
         guard percent == 0 || (70 ... 90).contains(percent) else { return }
         updateAgentModeScalar(commit: true) { $0.claudeWakeCompactionThresholdPercent = percent }
+    }
+
+    private static func normalizedAgentFollowUpBehavior(_ raw: String?) -> AgentFollowUpBehavior {
+        raw.flatMap(AgentFollowUpBehavior.init(rawValue:)) ?? .steer
+    }
+
+    package func agentFollowUpBehavior() -> AgentFollowUpBehavior {
+        observedScalarPreferences.agentFollowUpBehavior
+    }
+
+    package func setAgentFollowUpBehavior(_ behavior: AgentFollowUpBehavior, commit: Bool = true) {
+        updateAgentModeScalar(commit: commit) { $0.agentFollowUpBehavior = behavior.rawValue }
     }
 
     package func agentSessionHandoffInstructions() -> String {

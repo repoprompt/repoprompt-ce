@@ -728,8 +728,9 @@ struct AgentComposerView: View, Equatable {
                 },
                 onCommandReturn: repromptViewModel == nil ? nil : repromptAgain,
                 commandReturnMatcher: { LocalKeyboardShortcut.matches($0, .repromptDraft) },
-                onQueueReturn: queueComposerMessageFromEditor,
+                onQueueReturn: { triggerFollowUpShortcut(.alternate) },
                 queueReturnMatcher: { LocalKeyboardShortcut.matches($0, .queueMessage) },
+                onTabQueue: { triggerFollowUpShortcut(.tab) },
                 focusRestoreRequest: composerFocusRestoreRequest,
                 focusActivationRequest: composerFocusActivationRequest,
                 nativeEditor: nativeComposerEditor,
@@ -741,13 +742,16 @@ struct AgentComposerView: View, Equatable {
             .frame(height: editorTextFieldHeight)
             .focused($isFocused)
             .overlay(
-                Text(placeholderText)
-                    .font(fontPreset.standardFont)
-                    .foregroundColor(.secondary)
-                    .opacity(isInputEmpty ? 1 : 0)
-                    .padding(.leading, 5)
-                    .padding(.top, 8)
-                    .allowsHitTesting(false),
+                AgentComposerPlaceholderOverlay(
+                    basePlaceholder: placeholderText,
+                    canQueueWhileRunning: props.canQueueWhileRunning && actions.submitDraft == nil,
+                    canSteerWhileRunning: props.canSteerWhileRunning,
+                    font: fontPreset.standardFont
+                )
+                .opacity(isInputEmpty ? 1 : 0)
+                .padding(.leading, 5)
+                .padding(.top, 8)
+                .allowsHitTesting(false),
                 alignment: .topLeading
             )
         }
@@ -809,10 +813,6 @@ struct AgentComposerView: View, Equatable {
                 .hoverTooltip("Attach Files")
                 .transaction { transaction in
                     transaction.animation = nil
-                }
-
-                if props.canQueueWhileRunning {
-                    queueMessageChip
                 }
 
                 if props.isRoutingFreshTask, let tabID = props.currentTabID {
@@ -884,46 +884,35 @@ struct AgentComposerView: View, Equatable {
         .hoverTooltip("This session is controlled by an MCP agent")
     }
 
-    private var canTriggerQueueButton: Bool {
-        props.canQueueWhileRunning
-            && (!hasPendingFileAttachments || props.selectedAgent != .codexExec)
-            && (!isInputEmpty || hasPendingAttachments || props.hasSelectedWorkflow)
-    }
-
-    private var queueMessageChip: some View {
-        Button {
-            _ = queueComposerMessageFromEditor()
-        } label: {
-            Text("Queue")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(canTriggerQueueButton ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.45))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.secondary.opacity(canTriggerQueueButton ? 0.14 : 0.07), in: Capsule())
+    private func triggerFollowUpShortcut(_ key: AgentComposerProps.FollowUpKey) -> Bool {
+        guard actions.submitDraft == nil,
+              let action = props.followUpAction(
+                  for: key, behavior: globalSettings.agentFollowUpBehavior(), shortcutsEnabled: LocalKeyboardShortcut.isEnabled
+              ) else { return false }
+        retireUnownedSubmissionLatch()
+        guard let target = renderedSubmitTarget, !isSubmissionPending,
+              let native = nativeComposerEditor.snapshot(matching: AnyHashable(target.tabID)), !native.hasMarkedText else { return false }
+        let hasText = !native.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        switch action {
+        case .queue:
+            guard hasText || hasPendingAttachments || props.hasSelectedWorkflow else { return false }
+            setLocalInputText(native.text)
+            actions.storeDraft(target.tabID, native.text, acknowledgedDraftRestorationSequenceByTab[target.tabID] ?? 0)
+            return queueComposerSnapshot(target, text: native.text, intent: .explicit)
+        case .steer:
+            guard hasText || hasPendingAttachments else { return false }
+            guard actions.canSteerMessage(target) else {
+                showSteeringUnsupportedNotice("This turn can’t be steered right now. Press Return to queue the message.")
+                return true
+            }
+            submitMessage(rawDraftSnapshot: native.text, restoreFocus: true, trigger: .steerOverride)
+            return true
         }
-        .buttonStyle(.plain)
-        .disabled(!canTriggerQueueButton)
-        .localShortcutTooltip("Queue", for: .queueMessage)
-        .accessibilityLabel("Queue message")
-        .transaction { transaction in
-            transaction.animation = nil
-        }
     }
 
-    private func queueComposerMessageFromEditor() -> Bool {
-        guard let target = renderedSubmitTarget, !isSubmissionPending else { return false }
-        let tabID = target.tabID
-        let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))
-        guard native?.hasMarkedText != true else { return true }
-        let liveText = native?.text ?? localInputText
-        setLocalInputText(liveText)
-        actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        return queueComposerSnapshot(target, text: liveText, onlyForFollowUp: false)
-    }
-
-    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, onlyForFollowUp: Bool) -> Bool {
+    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, intent: AgentComposerActions.QueueIntent) -> Bool {
         let revision = submissionLatch.inputRevision
-        switch actions.queueMessage(target, text, onlyForFollowUp) {
+        switch actions.queueMessage(target, text, intent) {
         case .queued:
             if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
                 setLocalInputText("", isExternalUpdate: true)
@@ -969,5 +958,44 @@ private struct AgentComposerPendingInteractionObserver: View {
             .onChange(of: store.pendingInteractionFocusState, initial: true) { _, newValue in
                 onChange(newValue)
             }
+    }
+}
+
+/// Keeps shortcut-label and follow-up setting observation local to the placeholder
+/// so remaps or setting changes never invalidate the editor.
+private struct AgentComposerPlaceholderOverlay: View {
+    let basePlaceholder: String
+    let canQueueWhileRunning: Bool
+    let canSteerWhileRunning: Bool
+    let font: Font
+    private let globalSettings = GlobalSettingsStore.shared
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+
+    private var displayedPlaceholder: String {
+        guard canQueueWhileRunning, basePlaceholder == "Send a message..." else {
+            return basePlaceholder
+        }
+        let behavior = globalSettings.agentFollowUpBehavior()
+        guard shortcutDisplay.shortcutsEnabled else {
+            return behavior == .queue ? "Queue follow-up…" : basePlaceholder
+        }
+        let alternateKey = shortcutDisplay.localLabel(for: .queueMessage)
+        switch behavior {
+        case .steer:
+            let queueHint = alternateKey.isEmpty ? "Tab" : "Tab or \(alternateKey)"
+            let action = canSteerWhileRunning ? "Steer active run" : "Send follow-up"
+            return "\(action)… (\(queueHint) to queue)"
+        case .queue:
+            if alternateKey.isEmpty || !canSteerWhileRunning {
+                return "Queue follow-up…"
+            }
+            return "Queue follow-up… (\(alternateKey) to steer)"
+        }
+    }
+
+    var body: some View {
+        Text(displayedPlaceholder)
+            .font(font)
+            .foregroundColor(.secondary)
     }
 }

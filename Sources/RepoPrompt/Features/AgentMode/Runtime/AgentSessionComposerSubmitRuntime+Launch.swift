@@ -3,6 +3,21 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
+extension AgentComposerSubmitAttempt {
+    @MainActor
+    func permitsDelivery(to session: AgentTabSession, links: AgentSessionLinkExecutionRuntime?, hasImages: Bool) -> Bool {
+        guard requiresActiveSteering else { return true }
+        guard let links else { return false }
+        if session.selectedAgent == .codexExec {
+            guard let turn = target.expectedCodexTurn, turn == session.codexAuthoritativeActiveTurn else { return false }
+        }
+        return permitsDelivery(
+            runID: session.runID, runAttemptID: session.activeRunAttemptID,
+            routing: links.inputRouting(for: session, hasImages: hasImages)
+        )
+    }
+}
+
 extension AgentSessionComposerSubmitRuntime {
     struct CanonicalInputRequest {
         let row: AgentChatItem
@@ -113,7 +128,11 @@ extension AgentSessionComposerSubmitRuntime {
             rejectedPresentation: rejectedPresentation,
             enqueue: { turn, session, command, stop, receipt in
                 let row = turn.publication.item
-                let route = links.inputRouting(for: session, hasImages: !row.attachments.isEmpty).composer
+                let routing = links.inputRouting(for: session, hasImages: !row.attachments.isEmpty)
+                guard claim.attempt.permitsDelivery(
+                    runID: session.runID, runAttemptID: session.activeRunAttemptID, routing: routing
+                ) else { return stale }
+                let route = routing.composer
                 if route == .followUp, !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
                     return AgentSessionAttachmentRuntime.activeSendRefusalMessage
                 }
@@ -210,7 +229,8 @@ extension AgentSessionComposerSubmitRuntime {
                 queueID: UUID(), providerText: turn.message, attachments: turn.attachments,
                 taggedFileAttachments: turn.taggedFiles, draftText: turn.draftText,
                 optimisticUserItemID: turn.userItemID, origin: .manual, dispatchTicket: ticket,
-                stopFence: stop, isLocalUserInput: true
+                stopFence: stop, isLocalUserInput: true,
+                requiredSteerTurn: claim.attempt.requiresActiveSteering ? claim.attempt.target.expectedCodexTurn : nil
             )
         }
         // Active Codex input can release the composer after its immutable payload enters
@@ -235,7 +255,8 @@ extension AgentSessionComposerSubmitRuntime {
                 }
             }
             guard command.isCurrent, !claim.cancellation.isWithdrawn, session.selectedAgent == agent,
-                  stop.permitsStart(of: session), !Task.isCancelled
+                  stop.permitsStart(of: session), !Task.isCancelled,
+                  claim.attempt.permitsDelivery(to: session, links: command.writer.scope.linkExecution, hasImages: !turn.attachments.isEmpty)
             else {
                 let message = "The originating session or Stop state changed before provider dispatch."
                 receipt.settle(.notDispatched(message))

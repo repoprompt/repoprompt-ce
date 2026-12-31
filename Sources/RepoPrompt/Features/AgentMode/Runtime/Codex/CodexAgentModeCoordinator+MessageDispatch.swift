@@ -58,6 +58,13 @@ extension CodexAgentModeCoordinator {
         return .steer(identity)
     }
 
+    func steerableTurn(for session: AgentTabSession) -> AgentTabSession.CodexAuthoritativeTurnIdentity? {
+        guard session.runState == .running, session.pendingApproval == nil,
+              case let .steer(identity) = codexTurnDispatchPlan(wasRunAlreadyActive: true, session: session)
+        else { return nil }
+        return identity
+    }
+
     /// Refusal before this send frame has changed runtime state. Exact terminal ownership
     /// permits cleanup only; a reacquired writer or successor attempt permits no mutation.
     private func codexEarlySendRefusal(
@@ -107,8 +114,10 @@ extension CodexAgentModeCoordinator {
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
     ) async -> NativeSendOutcome {
+        let requiredSteerTurn = fallbackContext?.requiredSteerTurn
         let inputResourcesAreCurrent: @MainActor () -> Bool = {
-            callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
+            (requiredSteerTurn == nil || self.steerableTurn(for: session) == requiredSteerTurn)
+                && callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
                 && fallbackContext?.externalInputFence?.isCurrent() != false
         }
         guard inputResourcesAreCurrent() else { return .preDispatchRejected(message: "The input resource generation changed before Codex dispatch.") }
@@ -164,7 +173,8 @@ extension CodexAgentModeCoordinator {
         }
         var preparedSteerAuthRetryTurn: AgentTabSession.CodexPendingAuthRetryTurn?
         var unconfirmedSteerRetry = false
-        var unattemptedSteerOutcome: NativeSendOutcome = .cancelled
+        var unattemptedSteerOutcome: NativeSendOutcome = requiredSteerTurn == nil
+            ? .cancelled : .preDispatchRejected(message: "The active turn changed before Codex could steer it.")
         let sendRunAttemptIDAtEntry = session.activeRunAttemptID
         let activeSendRunID = wasRunAlreadyActive ? session.runID : nil
         let activeSendRunAttemptID = wasRunAlreadyActive ? session.activeRunAttemptID : nil
@@ -225,6 +235,7 @@ extension CodexAgentModeCoordinator {
                 return .preDispatchRejected(message: message)
             }
             guard session.runID == activeSendRunID,
+                  requiredSteerTurn == nil || inputResourcesAreCurrent(),
                   session.runState.isActive,
                   session.selectedAgent == .codexExec
             else {
@@ -1003,7 +1014,8 @@ extension CodexAgentModeCoordinator {
                         persistenceRuntime?.scheduleSave(for: session)
                         throw mismatch
                     }
-                    guard case let .expectedTurnMismatch(expectedTurnID, actualTurnID, _) = mismatch,
+                    guard requiredSteerTurn == nil,
+                          case let .expectedTurnMismatch(expectedTurnID, actualTurnID, _) = mismatch,
                           let actualTurnID = actualTurnID?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !actualTurnID.isEmpty,
                           session.codexAuthoritativeActiveTurn == identity,

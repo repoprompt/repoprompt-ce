@@ -14,6 +14,137 @@ import XCTest
 
 @MainActor
 final class AgentRepromptSubmissionTests: XCTestCase {
+    func testFollowUpKeysRespectModeAndIdleEditing() {
+        var props = AgentComposerProps.empty
+        XCTAssertNil(props.followUpAction(for: .tab, behavior: .steer, shortcutsEnabled: true))
+        XCTAssertNil(props.followUpAction(for: .returnKey, behavior: .queue, shortcutsEnabled: true))
+        props.canQueueWhileRunning = true
+        for behavior in AgentFollowUpBehavior.allCases {
+            XCTAssertEqual(props.followUpAction(for: .returnKey, behavior: behavior, shortcutsEnabled: false), behavior)
+            XCTAssertEqual(props.followUpAction(for: .alternate, behavior: behavior, shortcutsEnabled: true), behavior == .queue ? .steer : .queue)
+            XCTAssertEqual(props.followUpAction(for: .tab, behavior: behavior, shortcutsEnabled: true), .queue)
+            XCTAssertNil(props.followUpAction(for: .tab, behavior: behavior, shortcutsEnabled: false))
+            XCTAssertNil(props.followUpAction(for: .alternate, behavior: behavior, shortcutsEnabled: false))
+        }
+    }
+
+    func testReturnPreferenceUsesTheLiveSessionAndKeepsQueuedDraftsEditable() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.installRunID(UUID())
+        session.runState = .running
+        let vm = fixture.viewModel
+        let tab = session.tabID
+        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tab, session: session))
+        actions.storeDraft(tab, "held", 0)
+        XCTAssertTrue(actions.canSteerMessage(target))
+        session.runState = .waitingForApproval
+        XCTAssertEqual(
+            actions.queueMessage(target, "held", .returnPreference),
+            .refused(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
+        )
+        let waiting = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tab, session: session))
+        XCTAssertFalse(actions.canSteerMessage(waiting))
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(session.draftText, "held")
+        XCTAssertEqual(actions.queueMessage(waiting, "held", .returnPreference), .queued)
+        let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromoteUnreserved: false).first)
+        XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tab, id: row.id))
+        XCTAssertEqual(session.draftText, "held")
+        session.runState = .completed
+        let idle = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tab, session: session))
+        XCTAssertEqual(actions.queueMessage(idle, "held", .returnPreference), .notEligible)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+    }
+
+    func testQueuePreferenceDoesNotSteerWhenComputerUseBlocksTheQueue() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.selectedAgent = .codexExec
+        session.installRunID(UUID())
+        session.runState = .running
+        session.codexControllerFeatureState = .init(
+            computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false, capabilities: .disabled
+        )
+        let vm = fixture.viewModel
+        let tab = session.tabID
+        let props = AgentComposerProjection.props(vm: vm, subject: .tab(tab))
+        XCTAssertFalse(props.canQueueWhileRunning)
+        XCTAssertNil(props.followUpAction(for: .tab, behavior: .queue, shortcutsEnabled: true))
+        XCTAssertEqual(props.followUpAction(for: .returnKey, behavior: .queue, shortcutsEnabled: true), .queue)
+        let target = try XCTUnwrap(props.submitTarget)
+        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+        actions.storeDraft(tab, "keep", 0)
+        guard case .refused = actions.queueMessage(target, "keep", .returnPreference) else {
+            return XCTFail("A blocked queue must not fall back to immediate dispatch")
+        }
+        XCTAssertEqual(session.draftText, "keep")
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        actions.storeDraft(tab, "/computer-use off", 0)
+        XCTAssertEqual(actions.queueMessage(target, "/computer-use off", .returnPreference), .notEligible, "Keep local control on Send")
+    }
+
+    func testExplicitSteerAdoptsTheVisibleDraftWithoutStartingAnAutoSendRewrite() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        fixture.enableReprompt()
+        let vm = fixture.viewModel
+        vm.setRepromptMode(.sendAutomatically)
+        let session = fixture.session
+        try fixture.installPersistentWriter()
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.installRunID(UUID())
+        session.runState = .running
+        let actions = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: 1)
+        vm.storeDraftText(for: session.tabID, "Visible draft")
+        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+        XCTAssertFalse(actions.prepareReprompt(target, "Visible draft", false))
+        XCTAssertNil(vm.repromptOperation)
+        XCTAssertTrue(actions.prepareReprompt(target, "Visible draft", true))
+        XCTAssertNotNil(vm.repromptOperation, "An ordinary send still starts Re-prompt")
+    }
+
+    func testApprovalAfterExplicitSteerClaimRestoresDraftInsteadOfHidingAFollowUp() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.installRunID(UUID())
+        session.beginRunAttempt(source: "explicit-steer")
+        session.runState = .running
+        let vm = fixture.viewModel
+        let tab = session.tabID
+        vm.storeDraftText(for: tab, "steer")
+        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tab, session: session))
+        XCTAssertTrue(vm.canSteerComposerMessage(for: session))
+        var latch = AgentComposerSubmissionLatch()
+        let attempt = try XCTUnwrap(latch.begin(target: target, rawDraftSnapshot: "steer", requiresActiveSteering: true))
+        guard case let .claimed(claim) = vm.claimComposerSubmitForImmediatePresentation(attempt) else {
+            return XCTFail("Expected a live steer claim")
+        }
+        XCTAssertEqual(session.draftText, "")
+        session.runState = .waitingForApproval
+        vm.storeDraftText(for: tab, "new typing")
+        let result = await vm.executePresentedComposerSubmitAttempt(text: "steer", claim: claim)
+        guard case .blocked = result else { return XCTFail("Steering must stop at the approval") }
+        XCTAssertEqual(session.draftText, "steer\nnew typing")
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertFalse(session.items.contains { $0.kind == .user })
+        XCTAssertTrue(vm.ui.composer.pendingSubmissions.isEmpty)
+    }
+
     func testBusyFilesStayEditableAndRefusalRestoresSiblingsInOrder() async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
@@ -41,12 +172,14 @@ final class AgentRepromptSubmissionTests: XCTestCase {
             text: "first", originalDraft: "original", reason: "kept", draftAtInvalidation: "first",
             requiresDecision: false, bypassesPreparation: true
         )
-        XCTAssertEqual(actions.queueMessage(target, "first", true), .notEligible)
-        guard case .refused = actions.queueMessage(target, "first", false) else { return XCTFail("Lost rewrite ownership") }
+        XCTAssertEqual(actions.queueMessage(target, "first", .providerFollowUp), .notEligible)
+        XCTAssertEqual(actions.queueMessage(target, "first", .returnPreference), .notEligible, "Send must adopt a matching recovered rewrite")
+        XCTAssertFalse(actions.canSteerMessage(target), "Waiting for approval cannot turn an override into an invisible follow-up")
+        guard case .refused = actions.queueMessage(target, "first", .explicit) else { return XCTFail("Lost rewrite ownership") }
         XCTAssertEqual(session.pendingFileAttachments, [file])
         XCTAssertTrue(session.pendingInstructions.isEmpty)
         vm.repromptUIStore.recoveries[tab] = nil
-        XCTAssertEqual(actions.queueMessage(target, "first", true), .queued)
+        XCTAssertEqual(actions.queueMessage(target, "first", .providerFollowUp), .queued)
         let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromoteUnreserved: true).first)
         XCTAssertFalse(row.canPromoteNow)
         XCTAssertEqual(row.attachmentCount, 1)
@@ -59,7 +192,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         let restored = actions.loadDraft(tab)
         XCTAssertEqual(restored.text, "first")
         actions.storeDraft(tab, restored.text, restored.restorationSequence)
-        XCTAssertEqual(actions.queueMessage(target, restored.text, false), .queued)
+        XCTAssertEqual(actions.queueMessage(target, restored.text, .explicit), .queued)
         XCTAssertEqual(vm.enqueueComposerMessage(tabID: tab, rawDraftSnapshot: "second"), .queued)
         vm.storeDraftText(for: tab, "newer")
         let head = session.pendingInstructions.removeFirst()

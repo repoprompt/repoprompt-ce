@@ -1192,6 +1192,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var automaticWakesPaused: Bool?
         package var allowsSelfWakeConfiguration: Bool?
         package var claudeWakeCompactionThresholdPercent: Int?
+        package var agentFollowUpBehavior: String?
         package var subagentDefaultWaitSeconds: Int?
         /// App-global UI preference; skips only the confirmation dialog, never authority.
         package var suppressOversightLinkConfirmation: Bool?
@@ -1232,6 +1233,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             automaticWakesPaused: Bool? = nil,
             allowsSelfWakeConfiguration: Bool? = nil,
             claudeWakeCompactionThresholdPercent: Int? = nil,
+            agentFollowUpBehavior: String? = nil,
             subagentDefaultWaitSeconds: Int? = nil,
             suppressOversightLinkConfirmation: Bool? = nil,
             providerEnvironmentWithheldNames: [String]? = nil,
@@ -1269,10 +1271,19 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             self.automaticWakesPaused = automaticWakesPaused
             self.allowsSelfWakeConfiguration = allowsSelfWakeConfiguration
             self.claudeWakeCompactionThresholdPercent = claudeWakeCompactionThresholdPercent
+            self.agentFollowUpBehavior = agentFollowUpBehavior
             self.subagentDefaultWaitSeconds = subagentDefaultWaitSeconds
             self.suppressOversightLinkConfirmation = suppressOversightLinkConfirmation
             self.providerEnvironmentWithheldNames = providerEnvironmentWithheldNames
             self.providerEnvironmentPassthroughNames = providerEnvironmentPassthroughNames
         }
     }
+}
+
+/// Controls what pressing Return in the Agent composer does while a run is active.
+package enum AgentFollowUpBehavior: String, Codable, CaseIterable, Equatable, Hashable {
+    /// Send immediately to steer or guide the active run.
+    case steer
+    /// Hold the message in the composer queue until the active turn finishes.
+    case queue
 }

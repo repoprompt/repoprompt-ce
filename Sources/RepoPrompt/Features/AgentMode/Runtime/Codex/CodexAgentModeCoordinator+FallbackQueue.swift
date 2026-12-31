@@ -29,6 +29,12 @@ extension CodexAgentModeCoordinator {
         launchFence: AgentProviderLaunchInput.DispatchFence?
     ) -> NativeSendOutcome {
         guard stopFence.permitsStart(of: session) else { return .stale(reason: "Codex queued fallback was invalidated by Stop.") }
+        if context?.requiredSteerTurn != nil {
+            attachmentRuntime?.finalizeAttachmentsForTurn(
+                for: session, reservationID: attachmentReservationID, disposition: .restoreToPending
+            )
+            return .preDispatchRejected(message: "Codex could not steer the selected turn. Review the draft before resending.")
+        }
         guard let threadID = session.codexConversationID,
               let runID = session.runID,
               let runAttemptID = session.activeRunAttemptID

@@ -137,7 +137,8 @@ struct AgentComposerSubmissionLatch {
     mutating func begin(
         target: AgentComposerSubmitTarget,
         rawDraftSnapshot: String,
-        attemptID: UUID = UUID()
+        attemptID: UUID = UUID(),
+        requiresActiveSteering: Bool = false
     ) -> AgentComposerSubmitAttempt? {
         guard activeAttemptsByTabID[target.tabID] == nil else { return nil }
         let attempt = AgentComposerSubmitAttempt(
@@ -145,7 +146,8 @@ struct AgentComposerSubmissionLatch {
             target: target,
             inputRevision: inputRevision,
             noticeRevision: noticeRevision,
-            rawDraftSnapshot: rawDraftSnapshot
+            rawDraftSnapshot: rawDraftSnapshot,
+            requiresActiveSteering: requiresActiveSteering
         )
         activeAttemptsByTabID[target.tabID] = attempt
         return attempt
@@ -317,8 +319,27 @@ struct AgentComposerProps: Equatable {
     var draftText: String?
     var draftReplacementSequence: UInt64 = 0
     var canQueueWhileRunning: Bool = false
+    var canSteerWhileRunning: Bool = false
     var hasSelectedWorkflow: Bool = false
     var queuedMessages: [AgentQueuedComposerMessageProps] = []
+
+    enum FollowUpKey {
+        case returnKey, alternate, tab
+    }
+
+    /// A nil result leaves the keystroke with the ordinary editor or Send path.
+    func followUpAction(for key: FollowUpKey, behavior: AgentFollowUpBehavior, shortcutsEnabled: Bool) -> AgentFollowUpBehavior? {
+        guard stagedSlashCommand == nil else { return nil }
+        switch key {
+        case .returnKey:
+            // Let the live session explain a queue refusal instead of sending immediately.
+            return canQueueWhileRunning || runState.isActive || submitTarget?.expectedRunState.isActive == true ? behavior : nil
+        case .tab: return shortcutsEnabled && canQueueWhileRunning ? .queue : nil
+        case .alternate:
+            guard shortcutsEnabled, canQueueWhileRunning else { return nil }
+            return behavior == .queue ? .steer : .queue
+        }
+    }
 
     func backgroundStopTarget(inputText: String) -> OracleBackgroundCancelTarget? {
         guard cancelTarget == nil, !isRoutingFreshTask,

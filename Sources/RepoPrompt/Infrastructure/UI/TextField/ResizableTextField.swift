@@ -89,6 +89,8 @@ final class AttachmentAwareTextView: NSTextView {
     var queueReturnHandler: (() -> Bool)?
     /// Which key press triggers `queueReturnHandler`.
     var queueReturnMatcher: ((NSEvent) -> Bool)?
+    /// Bare Tab handler for queueing while a run is active; yields to overlays and IME.
+    var tabQueueHandler: (() -> Bool)?
     var hasActiveOverlayProvider: (() -> Bool)?
     var readOnlyReturnHandler: (() -> Void)?
     var beginUserEditingHandler: (() -> Void)?
@@ -105,10 +107,14 @@ final class AttachmentAwareTextView: NSTextView {
     }
 
     private var consumedQueueReturnShortcutOnInitialKeyDown = false
+    private var consumedTabQueueShortcutOnInitialKeyDown = false
 
     override func keyUp(with event: NSEvent) {
         if isQueueReturnTrigger(event) {
             consumedQueueReturnShortcutOnInitialKeyDown = false
+        }
+        if event.keyCode == 48 {
+            consumedTabQueueShortcutOnInitialKeyDown = false
         }
         super.keyUp(with: event)
     }
@@ -123,12 +129,14 @@ final class AttachmentAwareTextView: NSTextView {
            isCommandReturnTrigger(event), event.isARepeat || commandReturnHandler()
         {
             consumedQueueReturnShortcutOnInitialKeyDown = false
+            consumedTabQueueShortcutOnInitialKeyDown = false
             return
         }
         let hasActiveOverlay = hasActiveOverlayProvider?() == true
         if !hasActiveOverlay, isEditable, !hasMarkedText(), let queueReturnHandler,
            isQueueReturnTrigger(event)
         {
+            consumedTabQueueShortcutOnInitialKeyDown = false
             if event.isARepeat {
                 if consumedQueueReturnShortcutOnInitialKeyDown { return }
             } else {
@@ -139,6 +147,19 @@ final class AttachmentAwareTextView: NSTextView {
         } else if !event.isARepeat {
             consumedQueueReturnShortcutOnInitialKeyDown = false
         }
+        if !hasActiveOverlay, isEditable, !hasMarkedText(), let tabQueueHandler,
+           Self.isBareTab(event)
+        {
+            if event.isARepeat {
+                if consumedTabQueueShortcutOnInitialKeyDown { return }
+            } else {
+                let consumed = tabQueueHandler()
+                consumedTabQueueShortcutOnInitialKeyDown = consumed
+                if consumed { return }
+            }
+        } else if !event.isARepeat {
+            consumedTabQueueShortcutOnInitialKeyDown = false
+        }
         super.keyDown(with: event)
     }
 
@@ -148,6 +169,12 @@ final class AttachmentAwareTextView: NSTextView {
 
     func isQueueReturnTrigger(_ event: NSEvent) -> Bool {
         queueReturnMatcher?(event) ?? false
+    }
+
+    static func isBareTab(_ event: NSEvent) -> Bool {
+        event.type == .keyDown
+            && event.keyCode == 48
+            && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
     }
 
     /// Non-editable NSTextView does not reliably forward insertion commands to its delegate.
@@ -172,6 +199,7 @@ final class AttachmentAwareTextView: NSTextView {
         {
             if event.isARepeat || commandReturnHandler() {
                 consumedQueueReturnShortcutOnInitialKeyDown = false
+                consumedTabQueueShortcutOnInitialKeyDown = false
                 return true
             }
         }
@@ -179,6 +207,7 @@ final class AttachmentAwareTextView: NSTextView {
         if !hasActiveOverlay, isQueueReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
            let queueReturnHandler
         {
+            consumedTabQueueShortcutOnInitialKeyDown = false
             if event.isARepeat {
                 if consumedQueueReturnShortcutOnInitialKeyDown { return true }
             } else {
@@ -418,6 +447,7 @@ struct ResizableTextField: View {
     var commandReturnMatcher: ((NSEvent) -> Bool)?
     var onQueueReturn: (() -> Bool)?
     var queueReturnMatcher: ((NSEvent) -> Bool)?
+    var onTabQueue: (() -> Bool)?
     var onReadOnlyReturn: (() -> Void)?
     /// Explicit, scoped handoff after a transient composer interaction finishes.
     var focusRestoreRequest: UUID?
@@ -491,6 +521,7 @@ struct ResizableTextField: View {
             commandReturnMatcher: commandReturnMatcher,
             onQueueReturn: onQueueReturn,
             queueReturnMatcher: queueReturnMatcher,
+            onTabQueue: onTabQueue,
             onReadOnlyReturn: onReadOnlyReturn,
             focusRestoreRequest: focusRestoreRequest,
             focusActivationRequest: focusActivationRequest,
@@ -543,6 +574,7 @@ struct CustomTextField: NSViewRepresentable {
     var commandReturnMatcher: ((NSEvent) -> Bool)?
     var onQueueReturn: (() -> Bool)?
     var queueReturnMatcher: ((NSEvent) -> Bool)?
+    var onTabQueue: (() -> Bool)?
     var onReadOnlyReturn: (() -> Void)?
     /// Explicit, scoped handoff after a transient composer interaction finishes.
     var focusRestoreRequest: UUID?
@@ -622,6 +654,7 @@ struct CustomTextField: NSViewRepresentable {
         textView.commandReturnMatcher = commandReturnMatcher
         textView.queueReturnHandler = isReadOnly ? nil : onQueueReturn
         textView.queueReturnMatcher = queueReturnMatcher
+        textView.tabQueueHandler = isReadOnly ? nil : onTabQueue
         textView.hasActiveOverlayProvider = { [weak coordinator = context.coordinator] in
             coordinator?.hasActiveOverlay ?? false
         }
@@ -672,6 +705,7 @@ struct CustomTextField: NSViewRepresentable {
         textView.commandReturnMatcher = commandReturnMatcher
         textView.queueReturnHandler = isReadOnly ? nil : onQueueReturn
         textView.queueReturnMatcher = queueReturnMatcher
+        textView.tabQueueHandler = isReadOnly ? nil : onTabQueue
         textView.hasActiveOverlayProvider = { [weak coordinator = context.coordinator] in
             coordinator?.hasActiveOverlay ?? false
         }
@@ -775,6 +809,7 @@ struct CustomTextField: NSViewRepresentable {
         textView.commandReturnMatcher = nil
         textView.queueReturnHandler = nil
         textView.queueReturnMatcher = nil
+        textView.tabQueueHandler = nil
         textView.hasActiveOverlayProvider = nil
         textView.readOnlyReturnHandler = nil
         textView.beginUserEditingHandler = nil

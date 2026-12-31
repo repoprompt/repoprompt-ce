@@ -31,8 +31,13 @@ struct AgentComposerActions {
     var sendTitle: String?
     /// Retained closures must refresh when an unbound draft changes destination without changing ID.
     var presentationIdentity: AnyHashable?
-    var prepareReprompt: (AgentComposerSubmitTarget, String) -> Bool = { _, _ in false }
-    var queueMessage: (AgentComposerSubmitTarget, String, Bool) -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
+    var prepareReprompt: (AgentComposerSubmitTarget, String, _ allowsNewRewrite: Bool) -> Bool = { _, _, _ in false }
+    enum QueueIntent {
+        case explicit, returnPreference, providerFollowUp
+    }
+
+    var canSteerMessage: (AgentComposerSubmitTarget) -> Bool = { _ in false }
+    var queueMessage: (AgentComposerSubmitTarget, String, QueueIntent) -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
     var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) -> Bool = { _, _ in false }
     var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }

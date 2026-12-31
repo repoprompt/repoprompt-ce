@@ -57,10 +57,15 @@ Clear or reassign **Application → New workspace window**, then record Cmd-N fo
 | Reopen last stashed session | Shift-Cmd-T | Browser "reopen closed tab"; pairs with Cmd-W, which stashes. |
 | Next session needing attention | Shift-Cmd-A | Slack-style "all unreads". Walks unpaged, uncollapsed sidebar order, wrapping. |
 | Reset font size | Cmd-0 | macOS "Actual Size". |
-| Re-prompt draft again | Cmd-Return | Unchanged former fixed key. |
+| Re-prompt draft again | Shift-Cmd-Return | Pairs with Shift-Cmd-O and frees Cmd-Return for composer follow-up Queue/Steer override. |
 | Send original (Re-prompt) | Shift-Cmd-O | Unchanged former fixed key. |
+| Alternate follow-up while running | Cmd-Return | Flips between Queue and Steer for one message while an Agent run is active (Tab also queues). |
 
-The workflow defaults use `sessionAction`, so they yield to saved assignments on upgrade like the 2026-10-26 session defaults. The two Re-prompt keys keep their defaults unconditionally because they are not new behavior.
+In Queue mode, the Steer override uses the visible draft without starting another automatic rewrite. If the turn ends or an approval blocks steering, the draft stays available.
+
+The workflow defaults, Re-prompt draft again and Alternate follow-up yield to saved assignments. Keypad Enter and Return count as the same key. The shortcut library stores initial defaults just like manual recordings, so upgrading preserves existing choices, including cleared shortcuts. To adopt the new layout in Settings → Keyboard Shortcuts, first record Shift-Cmd-Return for Re-prompt draft again, then Cmd-Return for Alternate follow-up while running. Send original keeps Shift-Cmd-O.
+
+In Settings → Agent Mode → Overview, Follow-up Behavior controls Return during a queueable run. Steer uses normal Send and the alternate key queues. Queue holds the draft until the next turn and the alternate key asks to steer immediately when available. Tab queues in either mode while shortcuts are enabled. Idle editing, input methods, active pickers and staged commands keep their normal keys.
 
 ### Composer-local bindings
 
