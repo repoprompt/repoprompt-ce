@@ -294,7 +294,9 @@ package enum ProviderQuotaPresenter {
         return String(format: "%.1f", rounded)
     }
 
-    private final class ResetDateFormatterCache: @unchecked Sendable {
+    private struct ResetDateFormatterCache {
+        let locale = Locale.current
+        let calendar = Calendar.current
         let sameDay: DateFormatter
         let multiDay: DateFormatter
 
@@ -315,15 +317,13 @@ package enum ProviderQuotaPresenter {
         let calendar = Calendar.current
         let isSameDay = calendar.isDate(resetsAt, inSameDayAs: now)
         let currentLocale = Locale.current
-        let currentTimeZone = TimeZone.current
         return resetFormatters.withLock { cache in
+            // Calendar includes the time zone. Recreate both with the same system
+            // defaults as a fresh DateFormatter when user preferences change.
+            if cache.locale != currentLocale || cache.calendar != calendar {
+                cache = ResetDateFormatterCache()
+            }
             let formatter = isSameDay ? cache.sameDay : cache.multiDay
-            if formatter.locale != currentLocale {
-                formatter.locale = currentLocale
-            }
-            if formatter.timeZone != currentTimeZone {
-                formatter.timeZone = currentTimeZone
-            }
             return formatter.string(from: resetsAt)
         }
     }

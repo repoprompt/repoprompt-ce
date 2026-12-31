@@ -969,8 +969,6 @@ extension OracleViewModel {
 
     @MainActor
     func dropMessagesSafely() {
-        isBatchLoadingMessages = true
-        defer { isBatchLoadingMessages = false }
         let messageIds = Set(messages.map(\.id))
         clearMessagesGradually()
         for id in messageIds {
@@ -1052,8 +1050,7 @@ extension OracleViewModel {
         let shouldAffectDisplayed = session.id == currentSessionID
         if shouldAffectDisplayed, contextBuilderScope == nil {
             // Scoped background loads stage their replacement until the post-await guard, so
-            // expiry during parsing cannot leave an empty displayed transcript or loading flag.
-            isBatchLoadingMessages = true
+            // expiry during parsing cannot leave an empty displayed transcript.
             clearMessagesGradually()
         }
 
@@ -1073,9 +1070,7 @@ extension OracleViewModel {
 
         guard contextBuilderScope?.isLive != false else { return }
         installSessionMessages(parsedMessages.compactMap(\.self), for: session.id, shouldAffectDisplayed: shouldAffectDisplayed)
-        // Batch finished – re-enable token updates and do a single refresh
         if shouldAffectDisplayed {
-            isBatchLoadingMessages = false
             updateLatestTokenCounts()
             await workspaceManager.restoreChatSessionState(session, restoreSelection: false)
         }

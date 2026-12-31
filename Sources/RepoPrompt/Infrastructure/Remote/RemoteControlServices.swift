@@ -725,9 +725,13 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
         liveByTabID: [UUID: AgentModeViewModel.TabSession]
     ) -> AgentModeViewModel.TabSession? {
         guard let live = liveByTabID[tabID], live.activeAgentSessionID == entryID,
-              !live.bindingTransitionInProgress, AgentSessionRuntimeStore.shared.deletionStatus(entryID) == .live
+              canSupplyIndexedState(live, sessionID: entryID)
         else { return nil }
         return live
+    }
+
+    static func canSupplyIndexedState(_ live: AgentModeViewModel.TabSession, sessionID: UUID) -> Bool {
+        !live.bindingTransitionInProgress && AgentSessionRuntimeStore.shared.deletionStatus(sessionID) == .live
     }
 
     static func mapRunState(_ state: AgentSessionRunState) -> RemoteRunState {

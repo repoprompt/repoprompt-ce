@@ -26,14 +26,8 @@ final class OracleViewModel {
                 sessionMessageStructureRevision &+= 1
             }
         }
-        didSet {
-            if !isBatchLoadingMessages, !isSessionStreaming(currentSessionID) {
-                messagesDidChange.send()
-            }
-        }
     }
 
-    private let messagesDidChange = PassthroughSubject<Void, Never>()
     private let inputTextChanges = PassthroughSubject<String, Never>()
     private(set) var streamingSessions: Set<UUID> = []
     let transcriptChanges = PassthroughSubject<UUID, Never>()
@@ -79,9 +73,6 @@ final class OracleViewModel {
             inputTextChanges.send(inputText)
         }
     }
-
-    // NEW: flag to mute costly token recalcs while we bulk-append messages
-    @ObservationIgnored var isBatchLoadingMessages = false
 
     // NEW: Skip the *first* autosave that occurs right after a workspace
     //       switch creates its implicit "New Chat".

@@ -100,7 +100,6 @@ final class RemoteGatewayController: NSObject {
     @ObservationIgnored private var committedPass: UInt64 = 0
     @ObservationIgnored private var lastOutdatedPass: UInt64?
     @ObservationIgnored private var pairingExpiryTask: Task<Void, Never>?
-    @ObservationIgnored private var cachedDefaultAuthority: RemoteAuthorityLevel
     @ObservationIgnored private var lastPublishedSnapshot: RemoteSnapshot?
     @ObservationIgnored private var lastIdleInputs: IdlePollInputs?
     @ObservationIgnored private var cachedIndexedOwners: (
@@ -117,6 +116,10 @@ final class RemoteGatewayController: NSObject {
         @ObservationIgnored var test_beforeLiveSnapshot: (() async -> Void)?
         @ObservationIgnored var test_afterLiveSnapshot: (() -> Void)?
         @ObservationIgnored var test_baselineReaderWaiting: (() -> Void)?
+
+        var test_hasCurrentIndexedGeneration: Bool {
+            lastIdleInputs != nil && lastIdleInputs?.indexedGeneration == cachedIndexedOwners?.generation
+        }
     #endif
 
     @ObservationIgnored private lazy var requestRouter = RemoteGatewayRequestRouter(services: makeRoutingServices())
@@ -147,9 +150,6 @@ final class RemoteGatewayController: NSObject {
         self.pairingManager = pairingManager
         self.defaults = defaults
         isEnabled = defaults.bool(forKey: Self.enabledKey)
-        cachedDefaultAuthority = RemoteAuthorityLevel(
-            rawValue: defaults.integer(forKey: Self.defaultAuthorityKey)
-        ) ?? .observe
         if let legacy = defaults.data(forKey: Self.workspaceVoiceConsentKey) {
             workspaceVoiceConsents = [legacy]
         } else {
@@ -234,10 +234,12 @@ final class RemoteGatewayController: NSObject {
     var defaultAuthority: RemoteAuthorityLevel {
         get {
             access(keyPath: \.defaultAuthority)
-            return cachedDefaultAuthority
+            return RemoteAuthorityLevel(
+                rawValue: defaults.integer(forKey: Self.defaultAuthorityKey)
+            ) ?? .observe
         }
         set {
-            let previous = cachedDefaultAuthority
+            let previous = defaultAuthority
             if newValue < previous {
                 commandGeneration &+= 1
             }
@@ -247,7 +249,6 @@ final class RemoteGatewayController: NSObject {
             }
             guard newValue != previous else { return }
             withMutation(keyPath: \.defaultAuthority) {
-                cachedDefaultAuthority = newValue
                 defaults.set(newValue.rawValue, forKey: Self.defaultAuthorityKey)
             }
         }
@@ -693,6 +694,7 @@ final class RemoteGatewayController: NSObject {
         struct Run: Equatable {
             let owner: ObjectIdentifier
             let sessionID: UUID?
+            let canSupplyIndexedState: Bool
             let state: AgentSessionRunState
             let startedAt: Date?
 
@@ -700,6 +702,10 @@ final class RemoteGatewayController: NSObject {
             init(_ session: AgentTabSession) {
                 owner = ObjectIdentifier(session)
                 sessionID = session.activeAgentSessionID
+                // Binding and deletion can change independently of run state and index revisions.
+                canSupplyIndexedState = sessionID.map {
+                    AgentModeRemoteSessionQueryService.canSupplyIndexedState(session, sessionID: $0)
+                } ?? false
                 state = session.runState
                 startedAt = session.activeAgentRunStartedAt
             }
@@ -963,6 +969,9 @@ final class RemoteGatewayController: NSObject {
         if let inputs, inputs == lastIdleInputs, let previous = lastPublishedSnapshot {
             // A live tab is not necessarily the indexed owner. Reuse the same
             // authoritative sleep decision that the preceding projection made.
+            // A save can advance the generation without changing the selected owners.
+            // Adopt it so subsequent polls can skip the full dictionary comparison.
+            lastIdleInputs = inputs
             availabilityController.update(snapshot: previous)
             deferredIdleRefresh = true
             return
@@ -978,7 +987,10 @@ final class RemoteGatewayController: NSObject {
         availabilityController.update(snapshot: current)
         // Building the snapshot suspends. Reuse its sleep decision only if the inputs
         // it was keyed by still held when it finished.
-        let settledInputs = inputs.flatMap { $0 == idlePollInputs() && $0.matchesRunStates(in: current) ? $0 : nil }
+        let settledInputs = inputs.flatMap { captured in
+            let latest = idlePollInputs()
+            return captured == latest && latest.matchesRunStates(in: current) ? latest : nil
+        }
         guard let previous = lastPublishedSnapshot else {
             lastPublishedSnapshot = current
             committedPass = publicationPass
