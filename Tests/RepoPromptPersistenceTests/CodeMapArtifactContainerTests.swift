@@ -916,6 +916,75 @@ private extension NSLock {
             }
         }
 
+        func testSelectionGraphContributionCanonicalVerificationAndManifestCodecDecode() async throws {
+            // Canonical name validation: NFC, unique, strict UTF-8 order.
+            XCTAssertTrue(CodeMapSelectionGraphContribution.isCanonicalSortedUnique([]))
+            XCTAssertTrue(CodeMapSelectionGraphContribution.isCanonicalSortedUnique(["Alpha", "Beta", "caf\u{00E9}"]))
+            XCTAssertFalse(CodeMapSelectionGraphContribution.isCanonicalSortedUnique(["Beta", "Alpha"]))
+            XCTAssertFalse(CodeMapSelectionGraphContribution.isCanonicalSortedUnique(["Alpha", "Alpha"]))
+            XCTAssertFalse(CodeMapSelectionGraphContribution.isCanonicalSortedUnique(["cafe\u{0301}"]))
+
+            let fixture = try await makeFixture(recordCount: 2)
+            let sampleKey = try XCTUnwrap(fixture.records.first?.artifactKey)
+            let contribution = CodeMapSelectionGraphContribution(
+                artifactKey: sampleKey,
+                definitions: ["Zed", "Alpha", "Alpha"],
+                references: ["RefB", "RefA"]
+            )
+            XCTAssertTrue(
+                CodeMapSelectionGraphContribution.matchesDigest(
+                    contribution.contributionDigest,
+                    artifactKeyCanonicalBytes: sampleKey.canonicalBytes,
+                    definitions: contribution.sortedUniqueDefinitions,
+                    references: contribution.sortedUniqueReferences
+                )
+            )
+            XCTAssertFalse(
+                CodeMapSelectionGraphContribution.matchesDigest(
+                    contribution.contributionDigest,
+                    artifactKeyCanonicalBytes: sampleKey.canonicalBytes,
+                    definitions: ["Alpha"],
+                    references: contribution.sortedUniqueReferences
+                )
+            )
+
+            // Manifest encode + decode roundtrip exercises zero-copy readString, consumeMatchingBytes,
+            // and direct canonical contribution digest verification.
+            let snapshot = try CodeMapRootManifestSnapshot(
+                namespace: fixture.namespace,
+                authority: fixture.authority,
+                manifestGeneration: 1,
+                lastAccessEpochSeconds: 100,
+                records: fixture.records
+            )
+            let encoded = try CodeMapRootManifestCodec.encode(snapshot: snapshot)
+            let decoded = try CodeMapRootManifestCodec.decode(
+                encoded,
+                expectedNamespace: fixture.namespace,
+                filenameDigest: fixture.namespace.storageDigestHex
+            )
+            XCTAssertEqual(decoded, snapshot)
+
+            // Lazy non-ASCII canonical-duplicate detection in CodeMapRootManifestSnapshot.init.
+            let nfcPath = "caf\u{00E9}.swift"
+            let nfdPath = "cafe\u{0301}.swift"
+            let orderedPaths = [nfdPath, "caff.swift", nfcPath]
+            XCTAssertTrue(nfdPath.utf8.lexicographicallyPrecedes("caff.swift".utf8))
+            XCTAssertTrue("caff.swift".utf8.lexicographicallyPrecedes(nfcPath.utf8))
+            let duplicateFixture = try await makeFixture(paths: orderedPaths)
+            XCTAssertThrowsError(
+                try CodeMapRootManifestSnapshot(
+                    namespace: duplicateFixture.namespace,
+                    authority: duplicateFixture.authority,
+                    manifestGeneration: 1,
+                    lastAccessEpochSeconds: 100,
+                    records: duplicateFixture.records
+                )
+            ) { error in
+                XCTAssertEqual(error as? CodeMapRootManifestModelError, .invalidOrdering)
+            }
+        }
+
         private func policy(records: Int = 100_000, cacheBytes: UInt64 = 64 * 1024 * 1024) -> CodeMapRootManifestStorePolicy {
             let defaults = CodeMapRootManifestStorePolicy.default
             return CodeMapRootManifestStorePolicy(

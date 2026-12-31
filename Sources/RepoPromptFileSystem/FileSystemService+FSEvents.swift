@@ -846,21 +846,27 @@ extension FileSystemService {
             return String(cString: directUTF8)
         }
         let maxBufferSize = max(CFStringGetMaximumSizeForEncoding(length, utf8Encoding) + 1, 1)
-        var utf8Buffer = [CChar](repeating: 0, count: maxBufferSize)
-        let copiedUTF8 = utf8Buffer.withUnsafeMutableBufferPointer { buffer in
-            CFStringGetCString(source, buffer.baseAddress, buffer.count, utf8Encoding)
+        let copiedUTF8: String? = withUnsafeTemporaryAllocation(of: CChar.self, capacity: maxBufferSize) { buffer in
+            guard let baseAddress = buffer.baseAddress,
+                  CFStringGetCString(source, baseAddress, buffer.count, utf8Encoding)
+            else {
+                return nil
+            }
+            return String(cString: baseAddress)
         }
-        if copiedUTF8 {
-            return String(cString: utf8Buffer)
+        if let copiedUTF8 {
+            return copiedUTF8
         }
 
-        var utf16Buffer = [UniChar](repeating: 0, count: length)
-        CFStringGetCharacters(
-            source,
-            CFRange(location: 0, length: length),
-            &utf16Buffer
-        )
-        return String(utf16CodeUnits: utf16Buffer, count: utf16Buffer.count)
+        return withUnsafeTemporaryAllocation(of: UniChar.self, capacity: length) { buffer in
+            guard let baseAddress = buffer.baseAddress else { return "" }
+            CFStringGetCharacters(
+                source,
+                CFRange(location: 0, length: length),
+                baseAddress
+            )
+            return String(utf16CodeUnits: baseAddress, count: length)
+        }
     }
 
     package nonisolated static func buildOwnedFSEventPayload(

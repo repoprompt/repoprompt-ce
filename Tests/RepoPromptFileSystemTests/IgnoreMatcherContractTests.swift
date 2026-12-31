@@ -1,3 +1,4 @@
+import CoreServices
 import Foundation
 @testable import RepoPromptFileSystem
 import XCTest
@@ -123,6 +124,51 @@ final class IgnoreMatcherContractTests: XCTestCase {
                 "dir/added.swift": false,
                 "keep.md": false
             ])
+        }
+
+        func testWatcherEarlyFilterFastPathFallbackNegationAndControlFiles() {
+            let root = "/tmp/rp-early-filter-root"
+            let filter = FileSystemWatcherEarlyFilter(rootPath: root)
+            let rules = IgnoreRules(policy: .gitRoot(repositoryRelativeRootPrefix: IgnoreRootPrefix(value: "sub")))
+            rules.addCompiledLayer(
+                GitignoreCompiler.compile(content: "sub/.build/\nsub/ignored/\n!sub/ignored/keep.swift\n"),
+                authority: .mandatoryGit
+            )
+            filter.install(rules.snapshot(), generation: filter.currentGeneration())
+            filter.addExplicitlyManagedIgnoredFile(".build/managed.swift")
+
+            let fileFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+            let payload = FSEventCallbackPayload(entries: [
+                // Canonical fast path: ignored hidden directory & normal visible file
+                FSEventCallbackEntry(path: "\(root)/.build/arm64/Foo.o", flags: fileFlag, id: 1),
+                FSEventCallbackEntry(path: "\(root)/Sources/App.swift", flags: fileFlag, id: 2),
+                // Non-canonical paths fall back to NSString.standardizingPath
+                FSEventCallbackEntry(path: "\(root)//.build/./debug/../Foo.o", flags: fileFlag, id: 3),
+                FSEventCallbackEntry(path: "\(root)/Sources/../.build/bar.o", flags: fileFlag, id: 4),
+                // Explicitly managed ignored file must be retained
+                FSEventCallbackEntry(path: "\(root)/.build/managed.swift", flags: fileFlag, id: 5),
+                // Negation traversal keeps un-ignored file inside ignored directory
+                FSEventCallbackEntry(path: "\(root)/ignored/drop.o", flags: fileFlag, id: 6),
+                FSEventCallbackEntry(path: "\(root)/ignored/keep.swift", flags: fileFlag, id: 7)
+            ])
+
+            let result = filter.filter(payload)
+            XCTAssertEqual(result.filteredEntryCount, 4)
+            XCTAssertEqual(
+                result.payload?.entries.map(\.id),
+                [2, 5, 7],
+                "Fast path, standardizing fallback, explicit overrides, and negation traversal must all agree"
+            )
+
+            // Ignore control file (case-insensitive, with or without trailing slash) invalidates and passes through.
+            let controlPayload = FSEventCallbackPayload(entries: [
+                FSEventCallbackEntry(path: "\(root)/sub/.GITIGNORE/", flags: fileFlag, id: 8),
+                FSEventCallbackEntry(path: "\(root)/.build/should-not-filter.o", flags: fileFlag, id: 9)
+            ])
+            let controlResult = filter.filter(controlPayload)
+            XCTAssertEqual(controlResult.filteredEntryCount, 0)
+            XCTAssertEqual(controlResult.payload?.entries.map(\.id), [8, 9])
+            XCTAssertFalse(filter.snapshotForTesting().isValid)
         }
     #endif
 }

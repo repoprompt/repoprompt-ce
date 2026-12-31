@@ -462,20 +462,20 @@ package struct CodeMapRootManifestContributionEnvelope: Hashable {
         definitions: [String],
         references: [String]
     ) throws {
-        guard definitions.count <= Self.maximumNameCount,
+        guard identity.schemaVersion == CodeMapSelectionGraphContribution.currentSchemaVersion,
+              identity.policyVersion == CodeMapSelectionGraphContribution.currentPolicyVersion,
+              definitions.count <= Self.maximumNameCount,
               references.count <= Self.maximumNameCount,
               definitions.allSatisfy({ $0.utf8.count <= Self.maximumNameByteCount }),
-              references.allSatisfy({ $0.utf8.count <= Self.maximumNameByteCount })
-        else { throw CodeMapRootManifestModelError.invalidContribution }
-        let contribution = CodeMapSelectionGraphContribution(
-            artifactKey: artifactKey,
-            artifactKeyCanonicalBytes: artifactKeyCanonicalBytes,
-            definitions: definitions,
-            references: references
-        )
-        guard identity == CodeMapRootManifestContributionIdentity(contribution),
-              definitions.elementsEqual(contribution.sortedUniqueDefinitions, by: { $0.utf8.elementsEqual($1.utf8) }),
-              references.elementsEqual(contribution.sortedUniqueReferences, by: { $0.utf8.elementsEqual($1.utf8) })
+              references.allSatisfy({ $0.utf8.count <= Self.maximumNameByteCount }),
+              CodeMapSelectionGraphContribution.isCanonicalSortedUnique(definitions),
+              CodeMapSelectionGraphContribution.isCanonicalSortedUnique(references),
+              CodeMapSelectionGraphContribution.matchesDigest(
+                  identity.digest,
+                  artifactKeyCanonicalBytes: artifactKeyCanonicalBytes ?? artifactKey.canonicalBytes,
+                  definitions: definitions,
+                  references: references
+              )
         else { throw CodeMapRootManifestModelError.invalidContribution }
         self.identity = identity
         sortedUniqueDefinitions = definitions
@@ -806,9 +806,7 @@ package struct CodeMapRootManifestRecord: Hashable {
         }
         let bindingGeneration = try reader.readUInt64()
         let sourceAuthorityGeneration = try reader.readUInt64()
-        let sourceAuthorityDigest = try CodeMapSHA256Digest(
-            bytes: reader.readData(count: CodeMapSHA256Digest.byteCount)
-        )
+        let sourceAuthorityDigestMatches = try reader.consumeMatchingBytes(authority.digest.bytes)
         let record = try Self(
             namespace: namespace,
             repositoryRelativePath: path,
@@ -823,7 +821,7 @@ package struct CodeMapRootManifestRecord: Hashable {
             construction: .decodedCanonical
         )
         guard record.sourceAuthorityGeneration == sourceAuthorityGeneration,
-              record.sourceAuthorityDigest == sourceAuthorityDigest
+              sourceAuthorityDigestMatches
         else {
             throw CodeMapRootManifestModelError.invalidAuthority
         }
@@ -880,15 +878,30 @@ package struct CodeMapRootManifestSnapshot: Hashable {
             throw CodeMapRootManifestModelError.invalidAuthority
         }
         if records.count > 1 {
-            // Byte order alone cannot exclude canonically equivalent String keys.
-            // They can be separated by other paths in the stored UTF-8 order.
-            var paths = Set<String>(minimumCapacity: records.count)
+            // Byte order alone cannot exclude canonically equivalent non-ASCII String keys
+            // (which can be separated in UTF-8 order). Pure-ASCII paths in strict UTF-8 order
+            // are already canonically unique, so allocate the Set lazily only if non-ASCII appears.
+            var seenPaths: Set<String>?
             for (index, record) in records.enumerated() {
                 let path = record.repositoryRelativePath
-                guard paths.insert(path).inserted,
-                      index == 0 || records[index - 1].repositoryRelativePath.utf8.lexicographicallyPrecedes(path.utf8)
+                guard index == 0 || records[index - 1].repositoryRelativePath.utf8.lexicographicallyPrecedes(path.utf8)
                 else {
                     throw CodeMapRootManifestModelError.invalidOrdering
+                }
+                if seenPaths != nil || !path.utf8.allSatisfy({ $0 < 0x80 }) {
+                    var set: Set<String>
+                    if let existing = seenPaths {
+                        set = existing
+                    } else {
+                        set = Set<String>(minimumCapacity: records.count)
+                        for priorIndex in 0 ..< index {
+                            set.insert(records[priorIndex].repositoryRelativePath)
+                        }
+                    }
+                    guard set.insert(path).inserted else {
+                        throw CodeMapRootManifestModelError.invalidOrdering
+                    }
+                    seenPaths = set
                 }
             }
         }
@@ -1220,8 +1233,19 @@ private struct CodeMapRootManifestReader {
         guard count >= 0, count <= data.count - offset else {
             throw CodeMapRootManifestModelError.corruptRecord
         }
-        defer { offset += count }
-        return data.subdata(in: offset ..< offset + count)
+        let base = data.startIndex + offset
+        offset += count
+        return data.subdata(in: base ..< base + count)
+    }
+
+    mutating func consumeMatchingBytes(_ expected: Data) throws -> Bool {
+        let count = expected.count
+        guard count <= data.count - offset else {
+            throw CodeMapRootManifestModelError.corruptRecord
+        }
+        let base = data.startIndex + offset
+        offset += count
+        return data[base ..< base + count].elementsEqual(expected)
     }
 
     mutating func readLengthPrefixedData(maximumByteCount: Int) throws -> Data {
@@ -1233,8 +1257,21 @@ private struct CodeMapRootManifestReader {
     }
 
     mutating func readString(maximumByteCount: Int, allowEmpty: Bool = false) throws -> String {
-        let bytes = try readLengthPrefixedData(maximumByteCount: maximumByteCount)
-        guard allowEmpty || !bytes.isEmpty, let value = String(data: bytes, encoding: .utf8) else {
+        let rawCount = try readUInt32()
+        guard rawCount <= UInt32(maximumByteCount) else {
+            throw CodeMapRootManifestModelError.inputTooLarge
+        }
+        let count = Int(rawCount)
+        guard count <= data.count - offset else {
+            throw CodeMapRootManifestModelError.corruptRecord
+        }
+        let base = data.startIndex + offset
+        offset += count
+        if count == 0 {
+            guard allowEmpty else { throw CodeMapRootManifestModelError.corruptRecord }
+            return ""
+        }
+        guard let value = String(bytes: data[base ..< base + count], encoding: .utf8) else {
             throw CodeMapRootManifestModelError.corruptRecord
         }
         return value
