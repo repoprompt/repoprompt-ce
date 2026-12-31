@@ -22,7 +22,7 @@ import urllib.request
 
 MAIN_REF = "refs/heads/main"
 COMPILED_CACHE_KEY = re.compile(
-    r"((?:root-debug-build|sentry-swiftbuild)-v1-swiftpm-release-v2-[0-9a-f]{64})-[0-9a-f]{40}"
+    r"((?:root-debug-build|sentry-swiftbuild)-v1-swiftpm-(?:release-v2|ci-debug-v1)-[0-9a-f]{64})-[0-9a-f]{40}"
 )
 
 

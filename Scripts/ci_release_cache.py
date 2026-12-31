@@ -30,13 +30,26 @@ POLICY_FILES = (
     '.github/workflows/release.yml',
 )
 
+# Debug CI intermediate caches (`root-debug-build` and `sentry-swiftbuild`) only
+# depend on manifests, compiler flags, and vendored binary checksums — not on
+# conductor/release/packaging scripts or workflow metadata. Keeping those out of
+# the debug key prevents non-Swift PRs from busting the incremental build cache.
+CI_DEBUG_POLICY_FILES = (
+    'Scripts/ci_release_cache.py',
+    'Scripts/modularization_ci_build.py',
+    'Vendor/Sparkle/SHA256SUMS',
+)
+
 
 def _package_directories(source: Path):
     for name in ('Packages', 'Vendor'):
         yield from os.walk(source / name)
 
 
-def key(source: Path, tooling: Path, sentry: bool, toolchain: dict) -> str:
+def key(source: Path, tooling: Path, sentry: bool, toolchain: dict, *, scope: str = 'release') -> str:
+    if scope not in ('release', 'ci-debug'):
+        raise ValueError(f'unsupported cache scope: {scope}')
+    policy_files = POLICY_FILES if scope == 'release' else CI_DEBUG_POLICY_FILES
     files = {}
     for path in ('Package.swift', 'Package.resolved'):
         files['source/' + path] = (source / path).read_bytes().hex()
@@ -47,15 +60,19 @@ def key(source: Path, tooling: Path, sentry: bool, toolchain: dict) -> str:
             if name in names:
                 path = Path(directory) / name
                 files['source/' + path.relative_to(source).as_posix()] = path.read_bytes().hex()
-    for name in POLICY_FILES:
+    for name in policy_files:
         files['tooling/' + name] = (tooling / name).read_bytes().hex()
     for path in sorted((tooling / 'Scripts/patches').glob('*.patch')):
         files['tooling/' + path.relative_to(tooling).as_posix()] = path.read_bytes().hex()
-    identity = {'schema': 1, 'source_path': str(source.resolve()),
+    identity = {'schema': 1, 'scope': scope, 'source_path': str(source.resolve()),
                 'tooling_path': str(tooling.resolve()), 'sentry': sentry,
                 'toolchain': toolchain, 'files': files}
+    if scope == 'release':
+        # Preserve exact existing release key hash stability.
+        identity.pop('scope')
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    return 'swiftpm-release-v2-' + digest
+    prefix = 'swiftpm-release-v2-' if scope == 'release' else 'swiftpm-ci-debug-v1-'
+    return prefix + digest
 
 
 def installed_toolchain() -> dict:
@@ -75,9 +92,10 @@ def main() -> None:
     parser.add_argument('--source-root', type=Path, default=Path.cwd())
     parser.add_argument('--tooling-root', type=Path, default=Path.cwd())
     parser.add_argument('--sentry', choices=('0', '1'), required=True)
+    parser.add_argument('--scope', choices=('release', 'ci-debug'), default='release')
     args = parser.parse_args()
     print(key(args.source_root.resolve(), args.tooling_root.resolve(),
-              args.sentry == '1', installed_toolchain()))
+              args.sentry == '1', installed_toolchain(), scope=args.scope))
 
 
 if __name__ == '__main__':

@@ -139,6 +139,7 @@ def main() -> int:
             return clean.returncode
     command = [
         'swift', 'build', '--build-tests', '--explicit-target-dependency-import-check', 'error',
+        '-debug-info-format', 'none', '--disable-dead-strip',
         '-Xswiftc', '-Xfrontend', '-Xswiftc', '-warn-long-function-bodies=999',
         '-Xswiftc', '-Xfrontend', '-Xswiftc', '-warn-long-expression-type-checking=499',
     ]
