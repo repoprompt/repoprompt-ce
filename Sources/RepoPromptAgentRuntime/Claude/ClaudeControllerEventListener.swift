@@ -239,10 +239,8 @@ package final class ClaudeControllerEventListener {
                 merge: AgentStreamEventCoalescer.mergeNativeClaudeEvent
             )
             for await batch in coalescedEvents {
-                for event in batch {
-                    guard let self, !Task.isCancelled, installationID == installation, isCurrent() else { return }
-                    receive(event)
-                }
+                guard let self, !Task.isCancelled, installationID == installation else { return }
+                guard receiveBatch(batch, expectedInstallation: installation) else { return }
             }
             guard let self, !Task.isCancelled, installationID == installation, isCurrent() else { return }
             await onStreamEnd?(installation)
@@ -318,6 +316,34 @@ package final class ClaudeControllerEventListener {
 
     package func receive(_ event: NativeAgentRuntimeEvent) {
         guard isCurrent() else { return }
+        applyEvent(event)
+        publishBusyIfChanged()
+    }
+
+    @discardableResult
+    package func receiveBatch(
+        _ batch: [NativeAgentRuntimeEvent],
+        expectedInstallation: UUID? = nil
+    ) -> Bool {
+        guard !batch.isEmpty else { return true }
+        guard isCurrent() else { return false }
+        for event in batch {
+            if let expectedInstallation, Task.isCancelled || installationID != expectedInstallation {
+                publishBusyIfChanged()
+                return false
+            }
+            let routedViaSubscription = subscription != nil
+            applyEvent(event)
+            if !routedViaSubscription, !isCurrent() {
+                publishBusyIfChanged()
+                return false
+            }
+        }
+        publishBusyIfChanged()
+        return true
+    }
+
+    private func applyEvent(_ event: NativeAgentRuntimeEvent) {
         #if DEBUG
             test_onReceive?(event)
         #endif
@@ -328,7 +354,6 @@ package final class ClaudeControllerEventListener {
         default: break
         }
         route(event)
-        publishBusyIfChanged()
     }
 
     private func publishBusyIfChanged() {

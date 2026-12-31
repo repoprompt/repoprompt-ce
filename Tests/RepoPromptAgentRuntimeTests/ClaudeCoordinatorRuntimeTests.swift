@@ -399,6 +399,69 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testControllerEventListenerReceiveBatchChecksCurrentOnceAndPublishesBusyOnce() async {
+        var current = true
+        var isCurrentChecks = 0
+        var busyTransitions = 0
+        let listener = ClaudeControllerEventListener {
+            isCurrentChecks += 1
+            return current
+        }
+        listener.onBusyChanged = { busyTransitions += 1 }
+
+        guard let subscription = listener.reserve() else {
+            return XCTFail("Expected subscription reservation to succeed")
+        }
+
+        let turnID = UUID()
+        let firstBatchAccepted = listener.receiveBatch([
+            .providerTurnStarted(turnID: turnID),
+            .approvalCancelled(requestID: "req-1"),
+            .approvalCancelled(requestID: "req-2"),
+            .approvalCancelled(requestID: "req-3")
+        ])
+        XCTAssertTrue(firstBatchAccepted)
+        XCTAssertEqual(isCurrentChecks, 1, "Subscribed batch must check isCurrent once per batch, not per event")
+        XCTAssertEqual(busyTransitions, 1, "Subscribed batch must publish busy transitions once per batch")
+        XCTAssertTrue(listener.isBusy)
+
+        var delivered: [NativeAgentRuntimeEvent] = []
+        for _ in 0 ..< 4 {
+            if case let .native(event) = await subscription.next() {
+                delivered.append(event)
+            }
+        }
+        XCTAssertEqual(delivered.count, 4)
+
+        let secondBatchAccepted = listener.receiveBatch([
+            .approvalCancelled(requestID: "req-4"),
+            .turnCompleted(turnID: turnID, status: .completed)
+        ])
+        XCTAssertTrue(secondBatchAccepted)
+        XCTAssertEqual(isCurrentChecks, 2)
+        XCTAssertEqual(busyTransitions, 2)
+        XCTAssertFalse(listener.isBusy)
+
+        // When no longer current, receiveBatch rejects the batch without delivering.
+        current = false
+        XCTAssertFalse(listener.receiveBatch([.approvalCancelled(requestID: "ignored")]))
+        XCTAssertEqual(isCurrentChecks, 3)
+
+        // On the idle path, invalidation mid-batch stops subsequent events in the same batch.
+        var idleCurrent = true
+        var receivedIdleErrors: [String] = []
+        let idleListener = ClaudeControllerEventListener { idleCurrent }
+        idleListener.onIdleEvent = { event in
+            if case let .error(message) = event {
+                receivedIdleErrors.append(message)
+                idleCurrent = false
+            }
+        }
+        XCTAssertFalse(idleListener.receiveBatch([.error("first"), .error("second")]))
+        XCTAssertEqual(receivedIdleErrors, ["first"])
+    }
+
+    @MainActor
     func testDiscardedTabRejectsLateClaudeTransferWithoutBlockingItsReplacement() async {
         let tabID = UUID()
         let lifecycle = ClaudeControllerLifecycleState()

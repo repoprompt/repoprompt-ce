@@ -1116,7 +1116,7 @@ final class ClaudeIntegratedAgentModeRunner {
                 recoveryOriginAttemptID: origin
             )
         }
-        return await terminalCommitBarrier.commit(.init(
+        let revision = await terminalCommitBarrier.commit(.init(
             binding: claudeCoordinator.bindingTerminalObservations(
                 hooks.bindTerminalSession(session), session: session, owner: ownership, runID: runID
             ),
@@ -1155,6 +1155,13 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
             }
         ))
+        if revision != nil, !shouldShutdownSession, session.claudeController != nil, !session.runState.isActive {
+            claudeCoordinator.scheduleClaudeIdleShutdownIfNeeded(
+                for: session,
+                reason: "turn-\(terminalState.rawValue)"
+            )
+        }
+        return revision
     }
 
     // MARK: - Error Filtering
