@@ -196,6 +196,7 @@ final class ClaudeAgentModeCoordinator {
     private static let flagSettingsLogger = Logger(subsystem: "com.repoprompt.agents", category: "ClaudeFlagSettings")
 
     let lifecycleState = ClaudeControllerLifecycleState()
+    let idleShutdownScheduler: ClaudeIdleShutdownScheduler
     var controllerListeners: [UUID: ClaudeControllerEventListener] = [:]
     private(set) weak var providerBindingService: AgentModeProviderBindingService?
     private(set) var hostCapabilities: HostCapabilities = .noOp
@@ -203,8 +204,8 @@ final class ClaudeAgentModeCoordinator {
     private let workspacePathProvider: (AgentTabSession) throws -> String?
     private let claudeControllerFactory: ClaudeControllerFactory
     private let awaitNoActiveMCPTools: MCPToolIdleWaiter?
-    private let mcpRunActivity: MCPRunActivityProvider
-    private let hasActiveChildAgentRunWaits: ActiveAgentRunWaitQuery
+    let mcpRunActivity: MCPRunActivityProvider
+    let hasActiveChildAgentRunWaits: ActiveAgentRunWaitQuery
     private let steeringInterruptSafePointTimeoutSeconds: TimeInterval
     let autoEffortConfigurationProvider: @MainActor () -> AutoEffortConfiguration
     /// Longest single wait for the exact oversight route of a controller this send launched.
@@ -235,6 +236,7 @@ final class ClaudeAgentModeCoordinator {
         mcpRunActivity: @escaping MCPRunActivityProvider = { _ in .init(endedCount: 0, hasActiveTools: false) },
         hasActiveChildAgentRunWaits: @escaping ActiveAgentRunWaitQuery = { _ in false },
         steeringInterruptSafePointTimeoutSeconds: TimeInterval = 2.0,
+        idleShutdownDelayNanos: UInt64 = ClaudeIdleShutdownScheduler.defaultDelayNanos,
         autoEffortConfigurationProvider: @escaping @MainActor () -> AutoEffortConfiguration = { GlobalSettingsStore.shared.autoEffortConfiguration() },
         providerInputRouteWaitTimeoutSeconds: TimeInterval = 10,
         providerInputRouteTotalWaitBudgetSeconds: TimeInterval = 15
@@ -246,6 +248,7 @@ final class ClaudeAgentModeCoordinator {
         self.mcpRunActivity = mcpRunActivity
         self.hasActiveChildAgentRunWaits = hasActiveChildAgentRunWaits
         self.steeringInterruptSafePointTimeoutSeconds = steeringInterruptSafePointTimeoutSeconds
+        idleShutdownScheduler = ClaudeIdleShutdownScheduler(delayNanos: idleShutdownDelayNanos)
         self.autoEffortConfigurationProvider = autoEffortConfigurationProvider
         self.providerInputRouteWaitTimeoutSeconds = providerInputRouteWaitTimeoutSeconds
         self.providerInputRouteTotalWaitBudgetSeconds = providerInputRouteTotalWaitBudgetSeconds
@@ -300,7 +303,17 @@ final class ClaudeAgentModeCoordinator {
     }
 
     func stop() {
+        idleShutdownScheduler.cancelAll()
         lifecycleState.cancelAndClearAll()
+    }
+
+    @discardableResult
+    func scheduleClaudeIdleShutdownIfNeeded(for session: AgentTabSession, reason: String) -> Task<Void, Never>? {
+        idleShutdownScheduler.scheduleIfNeeded(for: session, reason: reason, coordinator: self)
+    }
+
+    func cancelClaudeIdleShutdown(for tabID: UUID) {
+        idleShutdownScheduler.cancel(for: tabID)
     }
 
     /// Detaches every tab-scoped Claude tool tracker from the coordinator map without blocking.
@@ -414,14 +427,22 @@ final class ClaudeAgentModeCoordinator {
         listener.routingCleanup = runID.flatMap(hostCapabilities.legacyRunRoutingCleanup)
         controllerListeners[session.tabID] = listener
         listener.onBusyChanged = { [weak self, weak session, weak listener] in
-            guard let self, let session, let listener else { return }
-            if listener.isBusy, session.activeRunOwnership == nil {
-                session.markClaudeProviderTurnPending()
+            guard let self, let session, let listener,
+                  controllerListeners[session.tabID] === listener, listener.isCurrent() else { return }
+            if listener.isBusy {
+                cancelClaudeIdleShutdown(for: session.tabID)
+                if session.activeRunOwnership == nil {
+                    session.markClaudeProviderTurnPending()
+                }
+            } else if session.activeRunOwnership == nil, !session.runState.isActive {
+                scheduleClaudeIdleShutdownIfNeeded(for: session, reason: "provider-idle")
             }
             hostCapabilities.requestUIRefresh(session, false)
         }
         listener.onProviderTurn = { [weak self, weak session, weak listener] id in
-            guard let self, let session, let listener else { return }
+            guard let self, let session, let listener,
+                  controllerListeners[session.tabID] === listener, listener.isCurrent() else { return }
+            cancelClaudeIdleShutdown(for: session.tabID)
             let fence = AgentRunStartStopFence(session: session)
             if session.activeRunOwnership == nil {
                 session.markClaudeProviderTurnPending()
@@ -528,7 +549,8 @@ final class ClaudeAgentModeCoordinator {
     }
 
     private func scheduleIdleFailure(_ session: AgentTabSession, listener: ClaudeControllerEventListener, error: String) {
-        guard listener.runtimeFailure == nil else { return }
+        guard listener.runtimeFailure == nil, controllerListeners[session.tabID] === listener else { return }
+        cancelClaudeIdleShutdown(for: session.tabID)
         listener.runtimeFailure = error
         let installation = listener.installationWitness
         Task { [weak self, weak session, weak listener] in
@@ -983,6 +1005,7 @@ final class ClaudeAgentModeCoordinator {
             controllerListeners.removeValue(forKey: session.tabID)?.retire()
         }
         session.claudeController = nil
+        cancelClaudeIdleShutdown(for: session.tabID)
         lifecycleState.controllerLaunchSettingsByTabID.removeValue(forKey: session.tabID)
         permissionUpdatesByTabID.removeValue(forKey: session.tabID)
         appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
@@ -1033,6 +1056,7 @@ final class ClaudeAgentModeCoordinator {
         }
 
         func test_discardRuntimeState(for session: AgentTabSession) {
+            cancelClaudeIdleShutdown(for: session.tabID)
             controllerListeners.removeValue(forKey: session.tabID)?.retire()
             session.claudeController = nil
             appliedAutoEffortByTabID.removeValue(forKey: session.tabID)

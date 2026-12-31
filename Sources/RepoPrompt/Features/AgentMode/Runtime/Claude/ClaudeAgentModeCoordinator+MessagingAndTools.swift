@@ -89,6 +89,7 @@ extension ClaudeAgentModeCoordinator {
         }
         guard inputResourcesAreCurrent() else { return .failed(message: "The input resource generation changed before Claude dispatch.") }
         guard intentIsCurrent(intent, for: session) else { return .superseded }
+        cancelClaudeIdleShutdown(for: session.tabID)
         let isSelfNote = selfCompactDispatchID?.stage == .note
         let proactiveCompact = providerControlCommand?.claudeWakeCompaction
         let isCooperativeSteering = cooperativeSteering != nil
@@ -1223,6 +1224,7 @@ extension ClaudeAgentModeCoordinator {
     func finishControllerForHostDrain(_ controller: any NativeAgentRuntimeControlling, session: AgentTabSession) async {
         let handler: ClaudeAgentToolTrackingHandler?
         if sessionOwnsClaudeController(controller, for: session) {
+            cancelClaudeIdleShutdown(for: session.tabID)
             if let listener = controllerListeners.removeValue(forKey: session.tabID) {
                 listener.isCurrent = { false }
                 listener.retire()
