@@ -1127,6 +1127,11 @@ final class AgentSessionLinkTranscriptSanitizerTests: XCTestCase {
         XCTAssertEqual(AgentSessionLinkTextRedactor.redact("", homeDirectory: home), "")
         XCTAssertEqual(AgentSessionLinkTextRedactor.redact("Fix build error", homeDirectory: home), "Fix build error")
 
+        let currentHome = NSHomeDirectory()
+        if currentHome.utf8.count > 1 {
+            let result = AgentSessionLinkTextRedactor.redact("file://\(currentHome)/project")
+            XCTAssertTrue(result == "~/project", "Default home path was not normalized")
+        }
         let spacedHome = "/Users/Jane Doe"
         XCTAssertEqual(
             AgentSessionLinkTextRedactor.normalizeHomePaths(
@@ -1140,10 +1145,46 @@ final class AgentSessionLinkTranscriptSanitizerTests: XCTestCase {
             "No home path here"
         )
 
+        XCTAssertEqual(
+            AgentSessionLinkTextRedactor.redact("file:///Users/Cafe%CC%81/a", homeDirectory: "/Users/Cafe\u{0301}/"),
+            "~/a"
+        )
+
         let pem = "prefix -----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY----- suffix"
         XCTAssertEqual(
             AgentSessionLinkTextRedactor.redact(pem, homeDirectory: home),
             "prefix \(AgentSessionLinkTextRedactor.placeholder) suffix"
         )
+    }
+
+    func testRedactorPrefilterPreservesExactOutputAcrossAllSecretClassesAndNearMisses() {
+        let placeholder = AgentSessionLinkTextRedactor.placeholder
+        let cases: [(input: String, expected: String)] = [
+            ("Clean sidebar title", "Clean sidebar title"),
+            ("basic info and bearer word only", "basic info and bearer word only"),
+            ("ask-12345678901234567890 ghx_1234567890123456", "ask-12345678901234567890 ghx_1234567890123456"),
+            ("Authorization: Bearer abcdef1234567890", "Authorization: \(placeholder)"),
+            ("authorization=token secretvalue123", "authorization=\(placeholder)"),
+            ("BASIC dXNlcjpwYXNzMTIzNDU=", "BASIC \(placeholder)"),
+            ("ba\u{017F}ic abcdefgh", "ba\u{017F}ic \(placeholder)"),
+            ("BeArEr abcdefgh", "BeArEr \(placeholder)"),
+            ("é b", "é b"),
+            ("OPENAI_TOKEN=\"secret-val\"", "OPENAI_TOKEN=\(placeholder)"),
+            ("sk-1234567890abcdef12", placeholder),
+            ("rk-1234567890abcdef12", placeholder),
+            ("pk-1234567890abcdef12", placeholder),
+            ("ghp_1234567890abcdef", placeholder),
+            ("ghr_1234567890abcdef", placeholder),
+            ("xoxb-12345678901", placeholder),
+            ("xoxp-12345678901", placeholder),
+            ("AKIA1234567890ABCDEF", placeholder)
+        ]
+        for testCase in cases {
+            XCTAssertEqual(
+                AgentSessionLinkTextRedactor.redact(testCase.input, homeDirectory: home),
+                testCase.expected,
+                "Unexpected redaction for: \(testCase.input)"
+            )
+        }
     }
 }

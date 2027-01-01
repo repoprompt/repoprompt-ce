@@ -371,18 +371,40 @@ package enum AgentSessionLinkTranscriptBudget {
 package enum AgentSessionLinkTextRedactor {
     package static let placeholder = "[redacted]"
 
+    private struct RuleMask: OptionSet {
+        let rawValue: UInt8
+
+        static let keyValue = RuleMask(rawValue: 1 << 0)
+        static let bearerOrBasic = RuleMask(rawValue: 1 << 1)
+        static let providerKey = RuleMask(rawValue: 1 << 2)
+        static let githubToken = RuleMask(rawValue: 1 << 3)
+        static let slackToken = RuleMask(rawValue: 1 << 4)
+        static let awsKey = RuleMask(rawValue: 1 << 5)
+        static let pemEnd = RuleMask(rawValue: 1 << 6)
+    }
+
     private struct Rule {
+        let mask: RuleMask
         let regex: NSRegularExpression
         /// Template referencing capture groups, so the *shape* survives while the value does not.
         let template: String
     }
 
+    package static let defaultHomeDirectory = NSHomeDirectory()
+    private static let defaultTrimmedHome: String = defaultHomeDirectory.hasSuffix("/")
+        ? String(defaultHomeDirectory.dropLast())
+        : defaultHomeDirectory
+    private static let defaultDistinctEncodedHome: String? = {
+        let encoded = defaultTrimmedHome.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+        return encoded != defaultTrimmedHome ? encoded : nil
+    }()
+
     private static let rules: [Rule] = {
-        let specs: [(pattern: String, template: String)] = [
+        let specs: [(mask: RuleMask, pattern: String, template: String)] = [
             // `Authorization: Bearer …` / `Authorization: Basic …` headers in pasted logs.
-            (#"(?i)\b(authorization\s*+[:=]\s*+)(?:(?:bearer|basic|token)\s*+)?\S+"#, "$1\(placeholder)"),
+            (.keyValue, #"(?i)\b(authorization\s*+[:=]\s*+)(?:(?:bearer|basic|token)\s*+)?\S+"#, "$1\(placeholder)"),
             // Bare credential schemes.
-            (#"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"#, "$1 \(placeholder)"),
+            (.bearerOrBasic, #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"#, "$1 \(placeholder)"),
             // `api_key = "…"`, `OPENAI_TOKEN=…`, `secret=…`, `password: …`, and JSON field forms.
             //
             // The keyword may carry an arbitrary identifier prefix/suffix (`OPENAI_TOKEN`,
@@ -390,6 +412,7 @@ package enum AgentSessionLinkTextRedactor {
             // deliberately over-matches benign names such as `max_tokens`: for a cross-session
             // observer, a redacted number is a much cheaper failure than a leaked credential.
             (
+                .keyValue,
                 // Start only at an identifier boundary. The lookahead checks for a credential
                 // keyword, then the possessive key consumes the identifier once. Without these
                 // fences, a long non-credential token is rescanned at every character.
@@ -400,14 +423,14 @@ package enum AgentSessionLinkTextRedactor {
                 "$1\(placeholder)"
             ),
             // Well-known provider key shapes that can appear without any assignment context.
-            (#"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}"#, placeholder),
-            (#"\bgh[pousr]_[A-Za-z0-9]{16,}"#, placeholder),
-            (#"\bxox[abposr]-[A-Za-z0-9-]{10,}"#, placeholder),
-            (#"\bAKIA[0-9A-Z]{16}\b"#, placeholder)
+            (.providerKey, #"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}"#, placeholder),
+            (.githubToken, #"\bgh[pousr]_[A-Za-z0-9]{16,}"#, placeholder),
+            (.slackToken, #"\bxox[abposr]-[A-Za-z0-9-]{10,}"#, placeholder),
+            (.awsKey, #"\bAKIA[0-9A-Z]{16}\b"#, placeholder)
         ]
         return specs.compactMap { spec in
             guard let regex = try? NSRegularExpression(pattern: spec.pattern) else { return nil }
-            return Rule(regex: regex, template: spec.template)
+            return Rule(mask: spec.mask, regex: regex, template: spec.template)
         }
     }()
 
@@ -416,30 +439,76 @@ package enum AgentSessionLinkTextRedactor {
     )
     private static let pemEndRegex = try? NSRegularExpression(pattern: #"-----END [A-Z ]*PRIVATE KEY-----"#)
 
-    /// Redacts secrets, then normalizes home-directory paths.
-    package static func redact(_ text: String, homeDirectory: String = NSHomeDirectory()) -> String {
-        guard !text.isEmpty else { return text }
-        var result = text
-        for rule in rules {
-            result = rule.regex.stringByReplacingMatches(
-                in: result,
-                range: NSRange(result.startIndex..., in: result),
-                withTemplate: rule.template
-            )
+    /// Only skip rules when a necessary marker is absent. Leave the full spelling, Unicode
+    /// case folding, word boundaries and value lengths to the regexes.
+    private static func scanCandidateSecrets(in text: String) -> (mask: RuleMask, hasSlash: Bool) {
+        var mutable = text
+        return mutable.withUTF8 { bytes in
+            var mask: RuleMask = []
+            var hasSlash = false
+            for index in bytes.indices {
+                let next = index + 1 < bytes.count ? bytes[index + 1] : 0
+                switch bytes[index] {
+                case UInt8(ascii: ":"), UInt8(ascii: "="):
+                    mask.insert(.keyValue)
+                case UInt8(ascii: "/"):
+                    hasSlash = true
+                case UInt8(ascii: "b"), UInt8(ascii: "B"):
+                    // The rest of "basic" may include a long s (ſ) under ICU case folding.
+                    switch next {
+                    case UInt8(ascii: "a"), UInt8(ascii: "A"), UInt8(ascii: "e"), UInt8(ascii: "E"):
+                        mask.insert(.bearerOrBasic)
+                    default:
+                        break
+                    }
+                case UInt8(ascii: "k") where next == UInt8(ascii: "-"):
+                    mask.insert(.providerKey)
+                case UInt8(ascii: "g") where next == UInt8(ascii: "h"):
+                    mask.insert(.githubToken)
+                case UInt8(ascii: "x") where next == UInt8(ascii: "o"):
+                    mask.insert(.slackToken)
+                case UInt8(ascii: "A") where next == UInt8(ascii: "K"):
+                    mask.insert(.awsKey)
+                case UInt8(ascii: "-") where next == UInt8(ascii: "-"):
+                    mask.insert(.pemEnd)
+                default:
+                    break
+                }
+            }
+            return (mask, hasSlash)
         }
-        if result.contains("-----END "),
-           let pemBlockRegex, let pemEndRegex,
-           let lastEnd = pemEndRegex.matches(
-               in: result, range: NSRange(result.startIndex..., in: result)
-           ).last
-        {
-            // A trailing series of unclosed BEGIN markers would otherwise rescan the remaining
-            // text from each marker. A complete block cannot end after the last closing marker.
-            result = pemBlockRegex.stringByReplacingMatches(
-                in: result,
-                range: NSRange(location: 0, length: lastEnd.range.upperBound),
-                withTemplate: placeholder
-            )
+    }
+
+    /// Redacts secrets, then normalizes home-directory paths.
+    package static func redact(_ text: String, homeDirectory: String = defaultHomeDirectory) -> String {
+        guard !text.isEmpty else { return text }
+        let (candidateMask, hasSlash) = scanCandidateSecrets(in: text)
+        var result = text
+        if !candidateMask.isEmpty {
+            for rule in rules where candidateMask.contains(rule.mask) {
+                result = rule.regex.stringByReplacingMatches(
+                    in: result,
+                    range: NSRange(result.startIndex..., in: result),
+                    withTemplate: rule.template
+                )
+            }
+            if candidateMask.contains(.pemEnd),
+               let pemBlockRegex, let pemEndRegex,
+               let lastEnd = pemEndRegex.matches(
+                   in: result, range: NSRange(result.startIndex..., in: result)
+               ).last
+            {
+                // A trailing series of unclosed BEGIN markers would otherwise rescan the remaining
+                // text from each marker. A complete block cannot end after the last closing marker.
+                result = pemBlockRegex.stringByReplacingMatches(
+                    in: result,
+                    range: NSRange(location: 0, length: lastEnd.range.upperBound),
+                    withTemplate: placeholder
+                )
+            }
+        }
+        if !hasSlash, homeDirectory.utf8.first == UInt8(ascii: "/") {
+            return result
         }
         return normalizeHomePaths(result, homeDirectory: homeDirectory)
     }
@@ -450,11 +519,24 @@ package enum AgentSessionLinkTextRedactor {
     /// The percent-encoded spelling matters only when the path needs encoding at all — a home
     /// directory containing a space appears as `%20` inside a URL — so it is computed lazily and
     /// skipped when it is identical to the bare form.
-    package static func normalizeHomePaths(_ text: String, homeDirectory: String = NSHomeDirectory()) -> String {
-        let trimmedHome = homeDirectory.hasSuffix("/") ? String(homeDirectory.dropLast()) : homeDirectory
-        guard trimmedHome.count > 1, !text.isEmpty else { return text }
-        let encoded = trimmedHome.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-        let distinctEncoded = encoded != trimmedHome ? encoded : nil
+    package static func normalizeHomePaths(_ text: String, homeDirectory: String = defaultHomeDirectory) -> String {
+        guard !text.isEmpty else { return text }
+        let trimmedHome: String
+        let distinctEncoded: String?
+        // Canonically equivalent paths can have different percent-encoded bytes.
+        if homeDirectory.utf8.elementsEqual(defaultHomeDirectory.utf8) {
+            trimmedHome = defaultTrimmedHome
+            distinctEncoded = defaultDistinctEncodedHome
+        } else {
+            trimmedHome = homeDirectory.hasSuffix("/") ? String(homeDirectory.dropLast()) : homeDirectory
+            guard trimmedHome.count > 1 else { return text }
+            let encoded = trimmedHome.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+            distinctEncoded = encoded != trimmedHome ? encoded : nil
+        }
+        guard trimmedHome.count > 1 else { return text }
+        if trimmedHome.utf8.first == UInt8(ascii: "/"), !text.utf8.contains(UInt8(ascii: "/")) {
+            return text
+        }
         let containsBare = text.contains(trimmedHome)
         let containsEncoded = distinctEncoded.map { text.contains($0) } ?? false
         guard containsBare || containsEncoded else { return text }
@@ -505,7 +587,7 @@ package enum AgentSessionLinkTranscriptSanitizer {
         row: AgentChatItem,
         isSummaryRow: Bool = false,
         readerSessionID: UUID? = nil,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = AgentSessionLinkTextRedactor.defaultHomeDirectory
     ) -> AgentSessionLinkTranscriptItem? {
         sanitizeBounded(
             row: row, isSummaryRow: isSummaryRow, readerSessionID: readerSessionID,
@@ -596,7 +678,7 @@ package enum AgentSessionLinkTranscriptSanitizer {
     package static func sanitizedNarrative(
         _ text: String,
         maxBytes: Int = AgentSessionLinkTranscriptBudget.narrativeItemMaxBytes,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = AgentSessionLinkTextRedactor.defaultHomeDirectory
     ) -> SanitizedNarrative {
         let redacted = AgentSessionLinkTextRedactor.redact(text, homeDirectory: homeDirectory)
         let bounded = AgentSessionLinkTranscriptBudget.truncatedUTF8(redacted, maxBytes: maxBytes)
@@ -779,7 +861,7 @@ package enum AgentSessionLinkTranscriptSanitizer {
         maxItems: Int,
         maxOutputBytes: Int,
         readerSessionID: UUID? = nil,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = AgentSessionLinkTextRedactor.defaultHomeDirectory
     ) -> AgentSessionLinkTranscriptPage {
         var cursorReset = false
         var resetReason: AgentSessionLinkReadCursorResetReason?

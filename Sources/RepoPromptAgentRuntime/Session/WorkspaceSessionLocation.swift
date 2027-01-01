@@ -58,15 +58,29 @@ package struct WorkspaceSessionLocation: Equatable {
         let id: UUID
     }
 
-    /// Listings validate many filenames against one registration. Reuse just one
-    /// decoded ID while the regular file, inode, size, mtime and ctime still agree.
+    /// Listings interleave many files across workspaces. Keep hits read-only and evict in
+    /// insertion order so a full cache cannot repeatedly discard the two most recent peers.
     private struct VerifiedOwner {
-        let url: URL
         let stamp: AgentSessionDiskWriter.FileStamp
         let id: UUID
     }
 
-    private static let recentOwner = OSAllocatedUnfairLock<VerifiedOwner?>(initialState: nil)
+    private struct OwnerCache {
+        private(set) var entries: [URL: VerifiedOwner] = [:]
+        private var insertionOrder: [URL] = []
+
+        mutating func store(_ owner: VerifiedOwner, for url: URL) {
+            if entries[url] == nil {
+                if insertionOrder.count == 64 {
+                    entries.removeValue(forKey: insertionOrder.removeFirst())
+                }
+                insertionOrder.append(url)
+            }
+            entries[url] = owner
+        }
+    }
+
+    private static let recentOwners = OSAllocatedUnfairLock(initialState: OwnerCache())
 
     #if DEBUG
         static let afterOwnerReadForTesting = BoxedTaskLocal<(@Sendable (URL, Data) -> Void)?>(nil)
@@ -74,11 +88,12 @@ package struct WorkspaceSessionLocation: Equatable {
 
     private func matchesDocumentOwner(_ url: URL) -> Bool {
         guard var stamp = try? AgentSessionDiskWriter.FileStamp.read(url, allowDirectory: false) else { return false }
-        if let cached = Self.recentOwner.withLock({ $0 }), cached.url == url, cached.stamp == stamp {
+        if let cached = Self.recentOwners.withLock({ $0.entries[url] }), cached.stamp == stamp {
             return cached.id == workspaceID
         }
         // A second window can atomically save the same workspace during validation.
         // Read its replacement once. Never accept an unstable or different owner.
+        // A matching ID in a truncated document must never authorize session access.
         for _ in 0 ..< 2 {
             guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe),
                   let owner = try? JSONDecoder().decode(DocumentOwner.self, from: bytes),
@@ -89,7 +104,7 @@ package struct WorkspaceSessionLocation: Equatable {
             #endif
             guard let observed = try? AgentSessionDiskWriter.FileStamp.read(url, allowDirectory: false) else { return false }
             if observed == stamp {
-                Self.recentOwner.withLock { $0 = VerifiedOwner(url: url, stamp: observed, id: owner.id) }
+                Self.recentOwners.withLock { $0.store(VerifiedOwner(stamp: observed, id: owner.id), for: url) }
                 return true
             }
             stamp = observed
