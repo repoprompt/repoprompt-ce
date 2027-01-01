@@ -2774,14 +2774,20 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             sequenceIndex: 0
         )
         session.appendItem(userItem)
+        // Use the same compacted row and retained result that a live session exposes.
+        let patch = "--- a/Foo.swift\n+++ b/Foo.swift\n@@ -1 +1 @@\n-old\n+new"
+        let encodedPatch = try String(decoding: JSONEncoder().encode(patch), as: UTF8.self)
+        let editResult = #"""
+        {"structuredContent":{"status":"success","edits_requested":1,"edits_applied":1,
+        "added_lines":1,"deleted_lines":1,"card_unified_diff":\#(encodedPatch)}}
+        """#
         let toolResultItem = AgentChatItem.toolResult(
-            name: "apply_edits",
-            resultJSON: "{\"status\":\"ok\",\"compacted\":true}",
-            isError: false,
-            sequenceIndex: 1
+            name: "apply_edits", argsJSON: #"{"path":"Foo.swift"}"#,
+            resultJSON: editResult, isError: false, sequenceIndex: 1
         )
         session.appendItem(toolResultItem)
-        session.ephemeralToolResultPayloadByItemID[toolResultItem.id] = "--- a/Foo.swift\n+++ b/Foo.swift\n@@ -1 +1 @@\n-old\n+new"
+        session.compactSummaryOnlyToolResultsAndAlignEphemeralPayloadMap()
+        XCTAssertEqual(session.ephemeralToolResultPayloadByItemID[toolResultItem.id], editResult)
         session.appendItem(.assistant("detached live output", sequenceIndex: 2))
         session.runState = .running
 
@@ -2797,7 +2803,6 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             terminalState: .completed, startedAt: .distantPast, lastActivityAt: .distantPast, completedAt: .distantPast
         )
         session.transcript.turns.insert(archivedTurn, at: 0)
-        session.derivedTranscriptSyncState = nil
 
         // 1. Zero open windows: workspace catalog, session query (bootstrap + full), and catalog service all surface the detached host.
         let workspaces = await WorkspaceManagerRemoteCatalogService(windows: []).allSavedWorkspaces()
@@ -2809,14 +2814,21 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 
         let tracker = RemoteTranscriptRevisionTracker()
         let sessionQuery = AgentModeRemoteSessionQueryService(contexts: [], windows: [], revisionTracker: tracker)
+        // Capture the pending read first. Settle canonical maintenance before the full
+        // query even on runners where the observer would normally finish later.
+        session.derivedTranscriptSyncState = nil
         let bootstrapSessions = await sessionQuery.bootstrapRemoteSessions()
         let bootstrapRecord = try XCTUnwrap(bootstrapSessions.first(where: { $0.sessionID == sessionID }))
         XCTAssertTrue(bootstrapRecord.isLive)
         XCTAssertEqual(bootstrapRecord.runState, .working)
-        XCTAssertNotNil(bootstrapRecord.transcriptRevision)
+        XCTAssertEqual(bootstrapRecord.transcriptRevision, 1)
 
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(
+            for: session, reason: .liveMutation, buildDisplayProjection: false
+        )
         let fullSessions = await sessionQuery.remoteSessions()
         XCTAssertEqual(fullSessions.count(where: { $0.sessionID == sessionID }), 1)
+        XCTAssertEqual(fullSessions.first(where: { $0.sessionID == sessionID })?.transcriptRevision, bootstrapRecord.transcriptRevision)
 
         let catalog = await DesktopRemoteCatalogService(agentModes: []).remoteCatalog()
         XCTAssertEqual(catalog.metadata?.toolCatalog?.isMutable, false)
@@ -2833,6 +2845,9 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertFalse(page.items.contains(where: { $0.text?.contains("sk-secret-12345") == true }))
         XCTAssertTrue(page.items.contains(where: { $0.text?.contains("detached live output") == true }))
         XCTAssertEqual(page.transcriptRevision, bootstrapRecord.transcriptRevision)
+        let editRow = try XCTUnwrap(page.items.first { $0.id == toolResultItem.id })
+        XCTAssertTrue(editRow.summaryOnly)
+        XCTAssertEqual(editRow.detail?.diffPreview?.files.first?.patch, patch)
         XCTAssertTrue(page.items.contains {
             $0.turnID == archivedTurn.id && $0.summaryOnly && $0.text == "archived detached answer"
         })
