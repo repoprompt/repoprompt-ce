@@ -195,6 +195,36 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         XCTAssertEqual(presentation.filter(\.isReply).count, 2)
     }
 
+    func testSavingCanonicalTranscriptRecomputesStorageCountsBeforeColdLoad() async throws {
+        let service = AgentSessionDataService()
+        let transcript = AgentTranscriptIO.persistedTranscript(fixture(interrupted: true).0)
+        let historical = AgentTranscriptProjectionBuilder.projectionCounts(for: transcript)
+        let displayed = AgentTranscriptProjectionBuilder.projectionCounts(for: transcript, replyPresentation: true)
+        XCTAssertNotEqual(historical, displayed, "The retained reply should split the visible history group")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+        for prior in [displayed, .zero] {
+            let session = AgentSession(transcript: transcript, transcriptProjectionCounts: prior)
+            let stored = await service.sessionPreparedForStorage(
+                session, fileURL: url, preparation: .alreadyCanonicalTranscript,
+                trustedCanonicalItemCount: historical.canonicalVisibleRowCount
+            )
+            XCTAssertEqual(stored.transcript, transcript)
+            XCTAssertEqual(stored.transcriptProjectionCounts, historical)
+            XCTAssertEqual(stored.effectiveCanonicalItemCount, historical.canonicalVisibleRowCount)
+
+            let loaded = await service.normalizeLoadedSession(stored, fileURL: url)
+            let restored = try XCTUnwrap(loaded.runtimeSession.transcript)
+            XCTAssertEqual(
+                loaded.runtimeSession.transcriptProjectionCounts,
+                AgentTranscriptProjectionBuilder.projectionCounts(for: restored)
+            )
+            let reloaded = await service.normalizeLoadedSession(loaded.persistedSessionToRewrite ?? stored, fileURL: url)
+            XCTAssertEqual(reloaded.runtimeSession.transcriptProjectionCounts, loaded.runtimeSession.transcriptProjectionCounts)
+            XCTAssertNil(reloaded.persistedSessionToRewrite)
+        }
+    }
+
     func testPresentationCountAndProbeMatchSplitAndUnsplit() throws {
         for interrupted in [false, true] {
             let (transcript, _) = fixture(interrupted: interrupted)

@@ -1861,6 +1861,156 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertEqual(store.snapshot.renderEntries?.entries.first?.block.rows.first?.text, "changed")
     }
 
+    private func tabSnapshot(
+        _ tabID: UUID, item: AgentChatItem, owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
+    ) -> AgentTranscriptUISnapshot {
+        let block = AgentTranscriptRenderBlock(
+            id: "block:\(item.id.uuidString)",
+            kind: .standaloneAssistant,
+            turnID: UUID(),
+            retentionTier: .full,
+            rows: [item],
+            isArchived: false,
+            primaryAnchor: nil,
+            anchorActivityID: item.id,
+            activityIDs: [item.id]
+        )
+        var snapshot = AgentTranscriptUISnapshot.empty
+        snapshot.currentTabID = tabID
+        snapshot.presentation = AgentTranscriptPresentationSnapshot(
+            tabID: tabID,
+            revision: 1,
+            visibleBlocks: [block],
+            workingBlocks: [block],
+            visibleRows: [item],
+            workingRows: [item],
+            metadata: .init(recentAssistantItemIDs: [item.id])
+        )
+        snapshot.presentationRevision = 1
+        snapshot.panePresentation = .transcript
+        snapshot.paneTarget = .init(
+            owner: .owner(owner), tabID: tabID, sessionActivationGeneration: 1,
+            scope: .init(
+                owner: owner, tabID: tabID, sessionIdentity: nil,
+                binding: .init(tabID: tabID, sessionID: UUID(), generation: UUID()),
+                bindingTransitionGeneration: 1
+            )
+        )
+        return snapshot
+    }
+
+    func testTranscriptUIStoreReusesCachedRenderEntriesAcrossTabSwitches() throws {
+        let store = AgentTranscriptUIStore()
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: UUID(), activationEpoch: 1)
+        let tab = UUID()
+        var first = tabSnapshot(tab, item: .assistant("First", sequenceIndex: 1), owner: owner)
+        let second = tabSnapshot(UUID(), item: .assistant("Second", sequenceIndex: 1), owner: owner)
+        store.update(first)
+        let original = try XCTUnwrap(store.snapshot.renderEntries)
+        store.update(second)
+        XCTAssertEqual(store.snapshot.renderEntries?.entries.first?.item?.text, "Second")
+
+        first.paneTarget = .init(owner: .owner(owner), tabID: tab, sessionActivationGeneration: 3, scope: first.paneTarget.scope)
+        store.update(first)
+        let restored = try XCTUnwrap(store.snapshot.renderEntries)
+        original.entries.withUnsafeBufferPointer { before in
+            restored.entries.withUnsafeBufferPointer { after in
+                XCTAssertEqual(before.baseAddress, after.baseAddress)
+            }
+        }
+    }
+
+    func testColdTabEvictionReleasesRowsAndRenderEntriesButProtectsReadersAndRebinds() throws {
+        let viewModel = AgentModeViewModel(
+            testWorkspacePath: NSTemporaryDirectory(),
+            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
+        )
+        let scope = viewModel.runtimeSessionStore
+        let tabs = (0 ..< 8).map { _ in scope.makeSession(tabID: UUID()) }
+        scope.replaceSessions(Dictionary(uniqueKeysWithValues: tabs.map { ($0.tabID, $0) }))
+        let peer = scope.presentation.observeTranscriptChanges(for: tabs[0]) {}
+        defer { peer.cancel() }
+        func present(_ index: Int) {
+            let tab = tabs[index]
+            viewModel.test_setCurrentTabIDOverride(tab.tabID)
+            if tab.items.isEmpty {
+                tab.setItemsSilently([.user("Question", sequenceIndex: 0), .assistant("Answer", sequenceIndex: 1)], reason: .persistedSessionHydration)
+                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: tab)
+            }
+            viewModel.evictInactiveDisplayProjections(retainingActiveTabID: tab.tabID)
+            XCTAssertFalse(tab.workingTranscriptProjection.workingBlocks.isEmpty)
+        }
+
+        present(0)
+        present(1)
+        tabs[1].beginPersistentBindingTransition()
+        present(2)
+        // Hydration can install real blocks while invalidating their reuse proof.
+        tabs[2].displayProjectionSyncState = nil
+        let store = viewModel.ui.transcript
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: UUID(), activationEpoch: 1)
+        let old = tabSnapshot(tabs[2].tabID, item: .assistant("Old", sequenceIndex: 1), owner: owner)
+        store.update(old)
+        let original = try XCTUnwrap(store.snapshot.renderEntries)
+        store.update(tabSnapshot(tabs[3].tabID, item: .assistant("Visible", sequenceIndex: 1), owner: owner))
+        for index in 3 ... 6 {
+            present(index)
+        }
+        XCTAssertFalse(tabs[0].workingTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertFalse(tabs[1].workingTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertTrue(tabs[2].workingTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertFalse(tabs[2].transcript.turns.isEmpty)
+        for index in 3 ... 6 {
+            XCTAssertFalse(tabs[index].workingTranscriptProjection.workingBlocks.isEmpty)
+        }
+
+        peer.cancel()
+        present(3)
+        present(7)
+        XCTAssertTrue(tabs[0].workingTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertTrue(tabs[4].workingTranscriptProjection.workingBlocks.isEmpty)
+        XCTAssertFalse(tabs[3].workingTranscriptProjection.workingBlocks.isEmpty)
+
+        // No additional populated snapshots were presented. The runtime eviction must
+        // still have retired this render entry before the store reached its own limit.
+        store.update(old)
+        let returned = try XCTUnwrap(store.snapshot.renderEntries)
+        original.entries.withUnsafeBufferPointer { before in
+            returned.entries.withUnsafeBufferPointer { after in
+                XCTAssertNotEqual(before.baseAddress, after.baseAddress)
+            }
+        }
+    }
+
+    func testRenderEntryCacheCannotCrossASavedSessionRebind() throws {
+        let store = AgentTranscriptUIStore()
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: UUID(), activationEpoch: 1)
+        let tab = UUID()
+        var first = tabSnapshot(tab, item: .assistant("Original", sequenceIndex: 1), owner: owner)
+        let sessionID = try XCTUnwrap(first.paneTarget.scope?.binding?.sessionID)
+        store.update(first)
+        let original = try XCTUnwrap(store.snapshot.renderEntries)
+        store.update(tabSnapshot(UUID(), item: .assistant("Another tab", sequenceIndex: 1), owner: owner))
+
+        // Keep even the backing blocks identical. Only the saved binding has changed.
+        first.paneTarget = .init(
+            owner: .owner(owner), tabID: tab, sessionActivationGeneration: 3,
+            scope: .init(
+                owner: owner, tabID: tab, sessionIdentity: nil,
+                binding: .init(tabID: tab, sessionID: sessionID, generation: UUID()),
+                bindingTransitionGeneration: 2
+            )
+        )
+        store.update(first)
+        let rebound = try XCTUnwrap(store.snapshot.renderEntries)
+        XCTAssertEqual(rebound.entries.first?.item?.text, "Original")
+        original.entries.withUnsafeBufferPointer { before in
+            rebound.entries.withUnsafeBufferPointer { after in
+                XCTAssertNotEqual(before.baseAddress, after.baseAddress)
+            }
+        }
+    }
+
     func testBulkToolDisclosureOverridesAndAllowsIndividualToggle() {
         let store = AgentTranscriptDisclosureStore()
         let workspaceID = UUID()

@@ -92,10 +92,10 @@ package enum AgentTranscriptIO {
         _ transcript: AgentTranscript,
         protection: AgentTranscriptProjectionProtection = .none
     ) -> AgentTranscript {
-        AgentTranscriptPolicyPipeline.persistedTranscript(
+        AgentTranscriptPolicyPipeline.persistedTranscriptOnly(
             from: transcript,
             protection: protection
-        ).transcript
+        )
     }
 
     package static func normalizedTranscript(_ transcript: AgentTranscript) -> AgentTranscript {

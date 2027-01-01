@@ -281,6 +281,90 @@ package enum AgentTranscriptToolStatusSemantics {
     }
 }
 
+/// Exact UTF-8 content key that avoids Swift's Unicode-normalized `String.hash(into:)`
+/// (`_StringGutsSlice._normalizedHash`) on multi-100KB bash/tool payloads.
+private struct RawUTF8CacheKey: Hashable {
+    let value: String
+
+    static func trimmed(from raw: String?) -> RawUTF8CacheKey? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let trimmed = fastTrimmed(raw)
+        guard !trimmed.isEmpty else { return nil }
+        return RawUTF8CacheKey(value: trimmed)
+    }
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || (0x09 ... 0x0D).contains(byte)
+    }
+
+    private static func fastTrimmed(_ raw: String) -> String {
+        let utf8 = raw.utf8
+        guard let first = utf8.first, let last = utf8.last else { return raw }
+        if first < 0x80, last < 0x80, !isASCIIWhitespace(first), !isASCIIWhitespace(last) {
+            return raw
+        }
+        if first >= 0x80 || last >= 0x80 {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var start = utf8.startIndex
+        while start < utf8.endIndex {
+            let byte = utf8[start]
+            if byte >= 0x80 { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if !isASCIIWhitespace(byte) { break }
+            start = utf8.index(after: start)
+        }
+        guard start < utf8.endIndex else { return "" }
+        var end = utf8.endIndex
+        while end > start {
+            let prev = utf8.index(before: end)
+            let byte = utf8[prev]
+            if byte >= 0x80 { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if !isASCIIWhitespace(byte) { break }
+            end = prev
+        }
+        if start == utf8.startIndex, end == utf8.endIndex {
+            return raw
+        }
+        return String(raw[start ..< end])
+    }
+
+    static func == (lhs: RawUTF8CacheKey, rhs: RawUTF8CacheKey) -> Bool {
+        let lhsCount = lhs.value.utf8.count
+        guard lhsCount == rhs.value.utf8.count else { return false }
+        guard lhsCount > 0 else { return true }
+        if let fastEqual = lhs.value.utf8.withContiguousStorageIfAvailable({ lb -> Bool? in
+            rhs.value.utf8.withContiguousStorageIfAvailable { rb -> Bool in
+                guard lb.count == rb.count else { return false }
+                guard let lBase = lb.baseAddress, let rBase = rb.baseAddress else { return lb.isEmpty }
+                if lBase == rBase { return true }
+                return memcmp(lBase, rBase, lb.count) == 0
+            }
+        }), let equal = fastEqual {
+            return equal
+        }
+        return lhs.value.utf8.elementsEqual(rhs.value.utf8)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        var copy = value
+        copy.withUTF8 { buffer in
+            let count = buffer.count
+            hasher.combine(count)
+            guard count > 0, let base = buffer.baseAddress else { return }
+            if count <= 4096 {
+                hasher.combine(bytes: UnsafeRawBufferPointer(start: base, count: count))
+            } else {
+                // O(1) bounded sample hash for oversized payloads; `==` verifies exact bytes.
+                let window = 1024
+                let mid = (count - window) / 2
+                hasher.combine(bytes: UnsafeRawBufferPointer(start: base, count: window))
+                hasher.combine(bytes: UnsafeRawBufferPointer(start: base.advanced(by: mid), count: window))
+                hasher.combine(bytes: UnsafeRawBufferPointer(start: base.advanced(by: count - window), count: window))
+            }
+        }
+    }
+}
+
 package enum BashToolResultParser {
     package struct Metadata: Equatable {
         package let isRunning: Bool
@@ -339,8 +423,8 @@ package enum BashToolResultParser {
     }
 
     private struct ParsedCacheKey: Hashable {
-        let raw: String
-        let argsJSON: String
+        let raw: RawUTF8CacheKey
+        let argsJSON: RawUTF8CacheKey
     }
 
     private enum CacheEntry<Value: Sendable> {
@@ -349,15 +433,20 @@ package enum BashToolResultParser {
     }
 
     private final class Cache: Sendable {
+        /// Per-pass lookups still deduplicate large logs. Keep them out of process-wide storage.
+        private static let maxEntryBytes = 128 * 1024
+
         private struct Storage {
-            var metadataByRaw: [String: CacheEntry<Metadata>] = [:]
+            var metadataByRaw: [RawUTF8CacheKey: CacheEntry<Metadata>] = [:]
             var parsedByKey: [ParsedCacheKey: CacheEntry<ParsedResult>] = [:]
         }
 
         private let storage = OSAllocatedUnfairLock(initialState: Storage())
 
         func metadata(raw: String, compute: () -> Metadata) -> Metadata {
-            if let cached = storage.withLock({ $0.metadataByRaw[raw] }) {
+            guard raw.utf8.count <= Self.maxEntryBytes else { return compute() }
+            let key = RawUTF8CacheKey(value: raw)
+            if let cached = storage.withLock({ $0.metadataByRaw[key] }) {
                 switch cached {
                 case let .value(value):
                     return value
@@ -372,13 +461,14 @@ package enum BashToolResultParser {
                 if state.metadataByRaw.count > 255 {
                     state.metadataByRaw.removeAll(keepingCapacity: true)
                 }
-                state.metadataByRaw[raw] = .value(value)
+                state.metadataByRaw[key] = .value(value)
             }
             return value
         }
 
         func parsed(raw: String, argsJSON: String, compute: () -> ParsedResult) -> ParsedResult {
-            let key = ParsedCacheKey(raw: raw, argsJSON: argsJSON)
+            guard raw.utf8.count + argsJSON.utf8.count <= Self.maxEntryBytes else { return compute() }
+            let key = ParsedCacheKey(raw: RawUTF8CacheKey(value: raw), argsJSON: RawUTF8CacheKey(value: argsJSON))
             if let cached = storage.withLock({ $0.parsedByKey[key] }) {
                 switch cached {
                 case let .value(value):
@@ -452,8 +542,7 @@ package enum BashToolResultParser {
     }
 
     package static func parseMetadata(raw: String?, context: AgentToolResultProcessingContext?) -> Metadata {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmed.isEmpty else {
+        guard let trimmed = RawUTF8CacheKey.trimmed(from: raw)?.value else {
             return Metadata(isRunning: false, statusWord: nil, exitCode: nil, processID: nil, isSummaryOnly: false)
         }
         if let context {
@@ -469,8 +558,7 @@ package enum BashToolResultParser {
     }
 
     package static func parseLivenessMetadata(raw: String?) -> Metadata {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmed.isEmpty else {
+        guard let trimmed = RawUTF8CacheKey.trimmed(from: raw)?.value else {
             return Metadata(isRunning: false, statusWord: nil, exitCode: nil, processID: nil, isSummaryOnly: false)
         }
         let scanText = livenessScanText(from: trimmed)
@@ -998,90 +1086,6 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
     package enum ToolExecutionLookup {
         case hit(AgentTranscriptToolExecution?)
         case miss
-    }
-
-    /// Exact UTF-8 content key that avoids Swift's Unicode-normalized `String.hash(into:)`
-    /// (`_StringGutsSlice._normalizedHash`) on multi-100KB bash/tool payloads.
-    private struct RawUTF8CacheKey: Hashable {
-        let value: String
-
-        static func trimmed(from raw: String?) -> RawUTF8CacheKey? {
-            guard let raw, !raw.isEmpty else { return nil }
-            let trimmed = fastTrimmed(raw)
-            guard !trimmed.isEmpty else { return nil }
-            return RawUTF8CacheKey(value: trimmed)
-        }
-
-        private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
-            byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
-        }
-
-        private static func fastTrimmed(_ raw: String) -> String {
-            let utf8 = raw.utf8
-            guard let first = utf8.first, let last = utf8.last else { return raw }
-            if first < 0x80, last < 0x80, !isASCIIWhitespace(first), !isASCIIWhitespace(last) {
-                return raw
-            }
-            if first >= 0x80 || last >= 0x80 {
-                return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            var start = utf8.startIndex
-            while start < utf8.endIndex {
-                let byte = utf8[start]
-                if byte >= 0x80 { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
-                if !isASCIIWhitespace(byte) { break }
-                start = utf8.index(after: start)
-            }
-            guard start < utf8.endIndex else { return "" }
-            var end = utf8.endIndex
-            while end > start {
-                let prev = utf8.index(before: end)
-                let byte = utf8[prev]
-                if byte >= 0x80 { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
-                if !isASCIIWhitespace(byte) { break }
-                end = prev
-            }
-            if start == utf8.startIndex, end == utf8.endIndex {
-                return raw
-            }
-            return String(raw[start ..< end])
-        }
-
-        static func == (lhs: RawUTF8CacheKey, rhs: RawUTF8CacheKey) -> Bool {
-            let lhsCount = lhs.value.utf8.count
-            guard lhsCount == rhs.value.utf8.count else { return false }
-            guard lhsCount > 0 else { return true }
-            if let fastEqual = lhs.value.utf8.withContiguousStorageIfAvailable({ lb -> Bool? in
-                rhs.value.utf8.withContiguousStorageIfAvailable { rb -> Bool in
-                    guard lb.count == rb.count else { return false }
-                    guard let lBase = lb.baseAddress, let rBase = rb.baseAddress else { return lb.isEmpty }
-                    if lBase == rBase { return true }
-                    return memcmp(lBase, rBase, lb.count) == 0
-                }
-            }), let equal = fastEqual {
-                return equal
-            }
-            return lhs.value.utf8.elementsEqual(rhs.value.utf8)
-        }
-
-        func hash(into hasher: inout Hasher) {
-            var copy = value
-            copy.withUTF8 { buffer in
-                let count = buffer.count
-                hasher.combine(count)
-                guard count > 0, let base = buffer.baseAddress else { return }
-                if count <= 4096 {
-                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base, count: count))
-                } else {
-                    // O(1) bounded sample hash for oversized payloads; `==` verifies exact bytes.
-                    let window = 1024
-                    let mid = (count - window) / 2
-                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base, count: window))
-                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base.advanced(by: mid), count: window))
-                    hasher.combine(bytes: UnsafeRawBufferPointer(start: base.advanced(by: count - window), count: window))
-                }
-            }
-        }
     }
 
     private let lock = NSLock()

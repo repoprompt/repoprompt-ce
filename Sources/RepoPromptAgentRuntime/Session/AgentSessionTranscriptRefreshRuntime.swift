@@ -34,8 +34,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let transcriptRevision: UInt64
         let active: Bool
         let cached: Bool
-        let didRepairPendingTools: Bool
-        let shouldApplyPresentation: Bool
         let canReusePreviousDisplayProjection: Bool
         let previous: AgentBuiltTranscriptPresentation?
         let inputs: AgentSessionLinkRetainedLocalInputIndex
@@ -142,14 +140,16 @@ package enum AgentSessionTranscriptRefreshRuntime {
         diagnosticPresentationID: @autoclosure () -> String,
         didRefreshDerivedState: (AgentTabSession) -> Void = { _ in }
     ) -> SavePreparation {
-        let input = captureSaveInput(
-            for: session,
-            isActiveOwnedForSave: isActiveOwnedForSave,
-            hasDisplayReadersForBackgroundSave: hasDisplayReadersForBackgroundSave,
-            allowSynchronousRefresh: true,
-            perfRecorder: perfRecorder,
-            didRefreshDerivedState: didRefreshDerivedState
-        )
+        let repaired = repairPendingToolsIfNeeded(for: session, active: isActiveOwnedForSave, perfRecorder: perfRecorder) == .repaired
+        if repaired || (!isActiveOwnedForSave && hasPendingRefresh(for: session)) {
+            refreshDerivedTranscriptState(
+                for: session,
+                reason: repaired ? .saveSession : session.pendingDerivedTranscriptRefreshReason ?? .liveMutation,
+                buildDisplayProjection: isActiveOwnedForSave || hasDisplayReadersForBackgroundSave
+            )
+            didRefreshDerivedState(session)
+        }
+        let input = captureSaveInput(for: session, isActiveOwnedForSave: isActiveOwnedForSave)
         return applySaveResult(
             buildSaveResult(input), input: input, to: session, perfRecorder: perfRecorder, diagnosticPresentationID: diagnosticPresentationID
         )
@@ -158,21 +158,37 @@ package enum AgentSessionTranscriptRefreshRuntime {
     package static func prepareSaveAsync(
         for session: AgentTabSession,
         isActiveOwnedForSave: () -> Bool,
-        hasDisplayReadersForBackgroundSave: () -> Bool = { false },
+        scope: AgentSessionRuntimeStore.Scope? = nil,
         perfRecorder: any AgentModePerfRecording,
         diagnosticPresentationID: () -> String,
         admissionIsCurrent: () -> Bool,
         didRefreshDerivedState: (AgentTabSession) -> Void = { _ in }
     ) async -> SavePreparation? {
         let binding = session.currentRestorationBindingToken
-        let input = captureSaveInput(
-            for: session,
-            isActiveOwnedForSave: isActiveOwnedForSave(),
-            hasDisplayReadersForBackgroundSave: hasDisplayReadersForBackgroundSave(),
-            allowSynchronousRefresh: false,
-            perfRecorder: perfRecorder,
-            didRefreshDerivedState: didRefreshDerivedState
-        )
+        let interruptedRepair = session.pendingDerivedTranscriptRefreshReason == .saveSession && session.derivedTranscriptRefreshTask == nil
+        let outcome = repairPendingToolsIfNeeded(for: session, active: isActiveOwnedForSave(), scope: scope, perfRecorder: perfRecorder)
+        guard outcome != .lostOwnership else { return nil }
+        if outcome == .repaired || interruptedRepair {
+            // Repair silently replaced source rows and retired their old refresh. Give the
+            // writer's observation runtime responsibility for the replacement, including
+            // canonical-only maintenance and reader changes while the worker is running.
+            if let scope {
+                guard let repair = scope.observation.schedulePendingToolRepairRefresh(for: session) else { return nil }
+                await repair.value
+                guard admissionIsCurrent(), session.currentRestorationBindingToken == binding,
+                      scope.observation.canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false)
+                else { return nil }
+            } else {
+                // A standalone session has no observation worker to finish the repair.
+                refreshDerivedTranscriptState(
+                    for: session,
+                    reason: .saveSession,
+                    buildDisplayProjection: isActiveOwnedForSave()
+                )
+                didRefreshDerivedState(session)
+            }
+        }
+        let input = captureSaveInput(for: session, isActiveOwnedForSave: isActiveOwnedForSave())
         let result: SaveResult
         if input.cached {
             result = buildSaveResult(input)
@@ -185,27 +201,20 @@ package enum AgentSessionTranscriptRefreshRuntime {
             guard active == input.active, matchesSaveInput(input, session: session) else {
                 // An admitted save must still complete if the stream advanced or the user
                 // scrolled. Take one fresh, atomic snapshot instead of chasing a moving target.
+                if let scope, !scope.observation.canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false) {
+                    return nil
+                }
                 return prepareSave(
                     for: session,
                     isActiveOwnedForSave: active,
-                    hasDisplayReadersForBackgroundSave: hasDisplayReadersForBackgroundSave(),
+                    hasDisplayReadersForBackgroundSave: scope?.presentation.hasTranscriptDisplayReaders(for: session) == true,
                     perfRecorder: perfRecorder,
                     diagnosticPresentationID: diagnosticPresentationID(),
                     didRefreshDerivedState: didRefreshDerivedState
                 )
             }
         }
-        let preparation = applySaveResult(
-            result,
-            input: input,
-            to: session,
-            perfRecorder: perfRecorder,
-            diagnosticPresentationID: diagnosticPresentationID
-        )
-        if input.didRepairPendingTools, result.presentation != nil {
-            didRefreshDerivedState(session)
-        }
-        return preparation
+        return applySaveResult(result, input: input, to: session, perfRecorder: perfRecorder, diagnosticPresentationID: diagnosticPresentationID)
     }
 
     private static func matchesSaveInput(_ input: SaveInput, session: AgentTabSession) -> Bool {
@@ -223,79 +232,60 @@ package enum AgentSessionTranscriptRefreshRuntime {
             && session.ephemeralToolResultPayloads == input.ephemeral
     }
 
-    private static func captureSaveInput(
-        for session: AgentTabSession,
-        isActiveOwnedForSave: Bool,
-        hasDisplayReadersForBackgroundSave: Bool,
-        allowSynchronousRefresh: Bool,
-        perfRecorder: any AgentModePerfRecording,
-        didRefreshDerivedState: (AgentTabSession) -> Void
-    ) -> SaveInput {
-        let tabID = session.tabID
-        var workingItemsSnapshot = session.items
-        var didRepairPendingTools = false
-        if !session.runState.isActive {
-            let repairedCount = AgentTranscriptIO.finalizePendingToolCalls(
-                in: &workingItemsSnapshot,
-                terminalState: session.runState,
-                includeExplicitRepoPromptToolCalls: session.selectedAgent == .codexExec || session.selectedAgent.acpProviderID != nil,
-                nonToolBoundary: Self.pendingToolFinalizationNonToolBoundary
-            )
-            if repairedCount > 0 {
-                didRepairPendingTools = true
-                session.setItemsSilentlyForPendingToolFinalizationRepair(workingItemsSnapshot)
-                session.isDirty = true
-                if allowSynchronousRefresh {
-                    refreshDerivedTranscriptState(
-                        for: session,
-                        reason: .saveSession,
-                        buildDisplayProjection: isActiveOwnedForSave || hasDisplayReadersForBackgroundSave
-                    )
-                    didRefreshDerivedState(session)
-                }
-                #if DEBUG
-                    perfRecorder.increment("save.session.localPendingToolRepair", tabID: tabID)
-                    perfRecorder.event(
-                        "save.session.localPendingToolRepair",
-                        tabID: tabID,
-                        fields: [
-                            "activeOwned": String(isActiveOwnedForSave),
-                            "repairedCount": String(repairedCount)
-                        ]
-                    )
-                #endif
-            }
+    private enum PendingToolRepair {
+        case unchanged, repaired, lostOwnership
+    }
+
+    private static func repairPendingToolsIfNeeded(
+        for session: AgentTabSession, active: Bool, scope: AgentSessionRuntimeStore.Scope? = nil, perfRecorder: any AgentModePerfRecording
+    ) -> PendingToolRepair {
+        guard !session.runState.isActive else { return .unchanged }
+        var items = session.items
+        let repairedCount = AgentTranscriptIO.finalizePendingToolCalls(
+            in: &items,
+            terminalState: session.runState,
+            includeExplicitRepoPromptToolCalls: session.selectedAgent == .codexExec || session.selectedAgent.acpProviderID != nil,
+            nonToolBoundary: pendingToolFinalizationNonToolBoundary
+        )
+        guard repairedCount > 0 else { return .unchanged }
+        // Workspace resolution can suspend before preparation. A competing writer must
+        // leave both the original pending calls and their scheduled work untouched.
+        if let scope, !scope.observation.canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false) {
+            return .lostOwnership
         }
-        let hasPendingBackgroundRefresh = !isActiveOwnedForSave
-            && (session.derivedTranscriptRefreshTask != nil || session.pendingDerivedTranscriptRefreshReason != nil)
-        if allowSynchronousRefresh, hasPendingBackgroundRefresh {
-            refreshDerivedTranscriptState(
-                for: session,
-                reason: session.pendingDerivedTranscriptRefreshReason ?? .liveMutation,
-                buildDisplayProjection: hasDisplayReadersForBackgroundSave
+        session.setItemsSilentlyForPendingToolFinalizationRepair(items)
+        session.isDirty = true
+        #if DEBUG
+            perfRecorder.increment("save.session.localPendingToolRepair", tabID: session.tabID)
+            perfRecorder.event(
+                "save.session.localPendingToolRepair",
+                tabID: session.tabID,
+                fields: ["activeOwned": String(active), "repairedCount": String(repairedCount)]
             )
-            didRefreshDerivedState(session)
-        }
+        #endif
+        return .repaired
+    }
+
+    private static func hasPendingRefresh(for session: AgentTabSession) -> Bool {
+        session.derivedTranscriptRefreshTask != nil || session.pendingDerivedTranscriptRefreshReason != nil
+    }
+
+    private static func captureSaveInput(for session: AgentTabSession, isActiveOwnedForSave: Bool) -> SaveInput {
         let state = AgentSessionTranscriptRuntime.syncState(
             for: session, projectionProtection: transcriptProjectionProtection(for: session)
         )
-        let shouldApplyPresentation = isActiveOwnedForSave
-            || (didRepairPendingTools && hasDisplayReadersForBackgroundSave)
         // A cached canonical snapshot is sufficient for a background save. Active saves
         // may reconcile the source and cancel catch-up, so they must also own current rows.
-        // When `allowSynchronousRefresh` is false and a background refresh is pending, keep
-        // `cached = false` so `prepareSaveAsync` computes the fresh snapshot off `@MainActor`.
-        let cached = !(hasPendingBackgroundRefresh && !allowSynchronousRefresh)
+        // An ordinary background save neither drains nor cancels pending observation work.
+        let cached = (isActiveOwnedForSave || !hasPendingRefresh(for: session))
             && session.derivedTranscriptSyncState == state
-            && (!shouldApplyPresentation || (session.displayProjectionMatchesTranscript && session.displayProjectionSyncState == state))
+            && (!isActiveOwnedForSave || (session.displayProjectionMatchesTranscript && session.displayProjectionSyncState == state))
         return SaveInput(
             state: state, items: session.items, transcript: session.transcript, viewport: session.transcriptViewportState,
             mutationGeneration: session.persistenceMutationGeneration, transcriptRevision: session.remoteTranscriptMutationRevision,
             active: isActiveOwnedForSave, cached: cached,
-            didRepairPendingTools: didRepairPendingTools,
-            shouldApplyPresentation: shouldApplyPresentation,
             canReusePreviousDisplayProjection: session.displayProjectionMatchesTranscript,
-            previous: cached || shouldApplyPresentation ? builtTranscriptPresentationSnapshot(for: session) : nil,
+            previous: cached || isActiveOwnedForSave ? builtTranscriptPresentationSnapshot(for: session) : nil,
             inputs: session.localInputIndex, ephemeral: session.ephemeralToolResultPayloads,
             compressedHistoryRevealed: session.isCompressedHistoryRevealed
         )
@@ -379,7 +369,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         )
         return SaveResult(
             snapshot: snapshot,
-            presentation: input.shouldApplyPresentation && !input.cached ? presentation : nil,
+            presentation: input.active && !input.cached ? presentation : nil,
             reconciledItems: shouldReconcile
                 ? AgentTranscriptIO.workingSourceItems(from: presentation.transcript, preservingLiveInputFrom: input.items)
                 : nil

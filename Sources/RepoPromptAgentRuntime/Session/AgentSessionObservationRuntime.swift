@@ -146,9 +146,11 @@ package final class AgentSessionObservationRuntime {
             scheduleOversightPresentation(for: session)
             // Hydration clears pending mutations. Resume an interrupted local draft or a
             // failed transition only when those source rows are still owned here.
-            if session.pendingDerivedTranscriptRefreshReason == .liveMutation,
-               session.derivedTranscriptRefreshTask == nil,
-               canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false)
+            guard session.derivedTranscriptRefreshTask == nil else { return }
+            if session.pendingDerivedTranscriptRefreshReason == .saveSession {
+                _ = schedulePendingToolRepairRefresh(for: session)
+            } else if session.pendingDerivedTranscriptRefreshReason == .liveMutation,
+                      canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false)
             {
                 scheduleDerivedTranscriptRefresh(for: session, reason: .liveMutation)
             }
@@ -314,8 +316,14 @@ package final class AgentSessionObservationRuntime {
 
     private func derivedTranscriptProjectionLooksStale(for session: AgentTabSession) -> Bool {
         guard !session.transcript.turns.isEmpty else { return false }
-        let expectedCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript, replyPresentation: true)
-        if session.transcriptProjectionCounts != expectedCounts { return true }
+        // Only an independent check against the transcript can validate the counts.
+        // A truncated projection and the counts derived from it can agree with one another.
+        let counts = session.transcriptProjectionCounts
+        if session.uiState.validatedReplyPresentationProjectionCountsRevision != session.remoteTranscriptMutationRevision {
+            let expected = AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript, replyPresentation: true)
+            guard counts == expected else { return true }
+            session.uiState.validatedReplyPresentationProjectionCountsRevision = session.remoteTranscriptMutationRevision
+        }
         let presentedWorkingCount = AgentTranscriptProjectionBuilder.presentedItemCount(
             for: session.workingTranscriptProjection.workingBlocks
         )
@@ -324,7 +332,7 @@ package final class AgentSessionObservationRuntime {
         ) + AgentTranscriptProjectionBuilder.presentedItemCount(
             for: session.transcriptProjection.workingBlocks
         )
-        return max(presentedVisibleCount, presentedWorkingCount) < expectedCounts.defaultPresentedRowCount
+        return max(presentedVisibleCount, presentedWorkingCount) < counts.defaultPresentedRowCount
     }
 
     private func scheduleOversightPresentation(for session: AgentTabSession) {
@@ -355,6 +363,14 @@ package final class AgentSessionObservationRuntime {
         mutation: AgentSourceItemsMutation? = nil
     ) {
         guard let owner = scope else { return }
+        // Finalization can change an earlier turn. A subsequent tail edit cannot
+        // narrow that work to the final turn or remove its writer checks.
+        if session.pendingDerivedTranscriptRefreshReason == .saveSession {
+            if session.derivedTranscriptRefreshTask == nil {
+                _ = schedulePendingToolRepairRefresh(for: session)
+            }
+            return
+        }
         let scheduleSignpost = EditFlowPerf.begin(
             EditFlowPerf.Stage.Transcript.scheduleRefresh,
             EditFlowPerf.Dimensions(
@@ -447,6 +463,18 @@ package final class AgentSessionObservationRuntime {
         enqueueRefresh(for: session, in: owner, readers: readers, delay: delaysForBackground)
     }
 
+    /// A silent terminal repair invalidated the previous worker. Use the same writer and
+    /// reader checks as live updates, with no delay for a completed turn.
+    func schedulePendingToolRepairRefresh(for session: AgentTabSession) -> Task<Void, Never>? {
+        guard let owner = scope, canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false) else {
+            return nil
+        }
+        let readers = owner.presentation.captureDisplayReaderSnapshot(for: session)
+        session.pendingDerivedTranscriptRefreshReason = .saveSession
+        guard enqueueRefresh(for: session, in: owner, readers: readers, delay: false) else { return nil }
+        return session.derivedTranscriptRefreshTask
+    }
+
     /// A reader opening a transcript and a source mutation share the same admission and
     /// publication checks. Neither may inherit a pending build for a retired reader.
     @discardableResult
@@ -476,6 +504,12 @@ package final class AgentSessionObservationRuntime {
             }
             let isCurrent = {
                 guard isTaskCurrent() else { return false }
+                // Membership alone cannot rule out another scope claiming the same saved session.
+                if session.pendingDerivedTranscriptRefreshReason == .saveSession,
+                   !self.canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false)
+                {
+                    return false
+                }
                 guard let readers else { return true }
                 return owner.presentation.isDisplayReaderSnapshotStillRelevant(readers, for: session)
             }

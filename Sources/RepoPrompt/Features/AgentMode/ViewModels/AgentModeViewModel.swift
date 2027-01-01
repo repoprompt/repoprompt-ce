@@ -1139,9 +1139,6 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
 
     let listeners = ListenerRegistry()
     @ObservationIgnored var isAgentModeActive = false
-    /// Most-recently presented tab IDs whose display-only transcript projections stay warm
-    /// for instant switching; older inactive tabs with zero display readers are evicted.
-    @ObservationIgnored var recentlyPresentedDisplayProjectionTabIDs: [UUID] = []
     /// Observation state feeding `AgentNotificationCoordinator` (see `+AttentionNotifications`).
     let notificationAttention = AgentModeNotificationAttentionTracker()
     #if DEBUG

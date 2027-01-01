@@ -497,7 +497,7 @@ package final class AgentSessionPersistenceRuntime {
         let preparation = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
             for: session,
             isActiveOwnedForSave: { [self] in presentation?.isActivelyPresenting(session) == true },
-            hasDisplayReadersForBackgroundSave: { [self] in scope?.presentation.hasTranscriptDisplayReaders(for: session) == true },
+            scope: scope,
             perfRecorder: perfRecorder, diagnosticPresentationID: { [self] in perfRecorder.shortID(presentation?.currentTabID()) },
             admissionIsCurrent: { membership.isCurrent && admissionFailure() == nil },
             didRefreshDerivedState: { [self] session in

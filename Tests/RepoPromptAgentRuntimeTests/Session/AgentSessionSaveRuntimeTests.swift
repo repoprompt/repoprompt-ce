@@ -644,17 +644,18 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         let f = try Fixture()
         defer { f.cleanUp() }
         f.session.pendingDerivedTranscriptRefreshReason = .liveMutation
+        let gate = AsyncStream<Void>.makeStream()
         let pendingTask = Task<Void, Never> {
-            _ = try? await Task.sleep(for: .seconds(10))
+            for await _ in gate.stream {}
         }
         f.session.derivedTranscriptRefreshTask = pendingTask
-        defer { pendingTask.cancel() }
+        defer { gate.continuation.finish() }
 
         var synchronousRefreshCallbacks = 0
         let preparation = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
             for: f.session,
             isActiveOwnedForSave: { false },
-            hasDisplayReadersForBackgroundSave: { false },
+            scope: f.scope,
             perfRecorder: NoopAgentModePerfRecorder(),
             diagnosticPresentationID: { "inactive" },
             admissionIsCurrent: { true },
@@ -668,12 +669,210 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertEqual(saved.snapshot.transcript.turns.count, 1)
     }
 
+    #if DEBUG
+        func testPendingToolRepairMaintainsCanonicalStateOffMainWithoutReaders() async throws {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let session = f.session
+            session.runState = .cancelled
+            session.setItemsSilently([
+                .user("Read the log", sequenceIndex: 0),
+                .toolCall(name: "bash", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 1)
+            ], reason: .persistedSessionHydration)
+            let builds = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { main in
+                builds.withLock { $0.append(main) }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            let prepared = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+                for: session, isActiveOwnedForSave: { false }, scope: f.scope,
+                perfRecorder: NoopAgentModePerfRecorder(), diagnosticPresentationID: { "inactive" },
+                admissionIsCurrent: { true }
+            )
+            let saved = try XCTUnwrap(prepared)
+            XCTAssertEqual(builds.withLock { $0 }, [false])
+            XCTAssertEqual(session.items.last?.kind, .toolResult)
+            XCTAssertEqual(session.transcript.turns.last?.responseSpans.last?.activities.last?.itemKind, .toolResult)
+            XCTAssertEqual(session.transcript, saved.snapshot.transcript)
+            XCTAssertEqual(session.transcriptProjectionCounts, saved.snapshot.projectionCounts)
+            XCTAssertNotNil(session.derivedTranscriptSyncState)
+            XCTAssertNil(session.displayProjectionSyncState)
+            XCTAssertTrue(session.workingTranscriptProjection.workingBlocks.isEmpty)
+        }
+
+        func testPendingToolRepairResumesWhenBindingTransitionKeepsThePayload() async throws {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let session = f.session
+            f.scope.observation.install(on: session)
+            session.setItemsSilently([
+                .user("Inspect", sequenceIndex: 0),
+                .toolCall(name: "bash", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 1)
+            ], reason: .persistedSessionHydration)
+            let builds = OSAllocatedUnfairLock<Int>(initialState: 0)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                let first = builds.withLock { count in
+                    count += 1
+                    return count == 1
+                }
+                if first { await MainActor.run { _ = session.beginPersistentBindingTransition() } }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            let stale = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+                for: session, isActiveOwnedForSave: { false }, scope: f.scope,
+                perfRecorder: NoopAgentModePerfRecorder(), diagnosticPresentationID: { "retired" },
+                admissionIsCurrent: { true }
+            )
+            XCTAssertNil(stale)
+            XCTAssertTrue(session.transcript.turns.isEmpty)
+            XCTAssertEqual(session.pendingDerivedTranscriptRefreshReason, .saveSession)
+            session.finishPersistentBindingTransition(generation: session.bindingTransitionGeneration)
+            let replacement = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+            await replacement.value
+            XCTAssertEqual(builds.withLock { $0 }, 2)
+            XCTAssertEqual(session.transcript.turns.last?.responseSpans.last?.activities.last?.itemKind, .toolResult)
+            XCTAssertNotNil(session.derivedTranscriptSyncState)
+            XCTAssertNil(session.pendingDerivedTranscriptRefreshReason)
+            XCTAssertNil(session.displayProjectionSyncState)
+        }
+
+        func testPendingToolRepairWaitsForExclusiveWriterBeforePublishing() async throws {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let session = f.session
+            session.setItemsSilently([
+                .user("Inspect", sequenceIndex: 0),
+                .toolCall(name: "bash", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 1)
+            ], reason: .persistedSessionHydration)
+            let competingScope = f.store.makeScope()
+            let competitor = AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })
+            competitor.installPersistentSessionBinding(.init(
+                tabID: session.tabID, sessionID: f.payload.id, workspaceID: f.workspace.id
+            ))
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                await MainActor.run { competingScope.replaceSessions([competitor.tabID: competitor]) }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            func save() async -> AgentSessionTranscriptRefreshRuntime.SavePreparation? {
+                await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+                    for: session, isActiveOwnedForSave: { false }, scope: f.scope,
+                    perfRecorder: NoopAgentModePerfRecorder(), diagnosticPresentationID: { "conflict" },
+                    admissionIsCurrent: { true }
+                )
+            }
+            // Losing ownership before the repair must not change even the live source.
+            competingScope.replaceSessions([competitor.tabID: competitor])
+            let untouched = session.items
+            let rejected = await save()
+            XCTAssertNil(rejected)
+            XCTAssertEqual(session.items, untouched)
+            XCTAssertEqual(session.items.last?.kind, .toolCall)
+            XCTAssertNil(session.pendingDerivedTranscriptRefreshReason)
+
+            // Losing ownership in the worker leaves an explicit full refresh to resume.
+            competingScope.replaceSessions([:])
+            let stale = await save()
+            XCTAssertNil(stale)
+            XCTAssertTrue(session.transcript.turns.isEmpty)
+            XCTAssertEqual(session.pendingDerivedTranscriptRefreshReason, .saveSession)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+            competingScope.replaceSessions([:])
+            let recovered = await save()
+            XCTAssertNotNil(recovered)
+            XCTAssertEqual(session.transcript.turns.last?.responseSpans.last?.activities.last?.itemKind, .toolResult)
+            XCTAssertNil(session.pendingDerivedTranscriptRefreshReason)
+            XCTAssertNil(session.displayProjectionSyncState)
+        }
+
+        func testTailEditDuringRepairDoesNotReuseEarlierPendingToolTurn() async throws {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let session = f.session
+            f.scope.observation.install(on: session)
+            session.setItemsSilently([
+                .user("First", sequenceIndex: 0),
+                .toolCall(name: "bash", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 1),
+                .user("Second", sequenceIndex: 2),
+                .assistant("Before", sequenceIndex: 3)
+            ], reason: .persistedSessionHydration)
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, buildDisplayProjection: false)
+            XCTAssertEqual(session.transcript.turns.count, 2)
+            XCTAssertEqual(session.transcript.turns.first?.responseSpans.first?.activities.first?.itemKind, .toolCall)
+            let builds = OSAllocatedUnfairLock<Int>(initialState: 0)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                let first = builds.withLock { count in
+                    count += 1
+                    return count == 1
+                }
+                if first {
+                    await MainActor.run {
+                        var tail = session.items[3]
+                        tail.text = "After"
+                        session.replaceItem(at: 3, with: tail)
+                        XCTAssertEqual(session.pendingDerivedTranscriptRefreshReason, .saveSession)
+                    }
+                }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+            let prepared = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+                for: session, isActiveOwnedForSave: { false }, scope: f.scope,
+                perfRecorder: NoopAgentModePerfRecorder(), diagnosticPresentationID: { "overlap" },
+                admissionIsCurrent: { true }
+            )
+            let saved = try XCTUnwrap(prepared)
+            XCTAssertEqual(builds.withLock { $0 }, 2)
+            XCTAssertEqual(saved.snapshot.transcript.turns.first?.responseSpans.first?.activities.first?.itemKind, .toolResult)
+            XCTAssertEqual(saved.snapshot.transcript.turns.last?.responseSpans.last?.activities.last?.text, "After")
+            XCTAssertEqual(session.transcript, saved.snapshot.transcript)
+            XCTAssertNil(session.displayProjectionSyncState)
+        }
+
+        func testPendingToolRepairCannotPublishForCancelledPeer() async throws {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let session = f.session
+            session.runState = .cancelled
+            session.setItemsSilently([
+                .user("Check", sequenceIndex: 0),
+                .toolCall(name: "bash", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 1)
+            ], reason: .persistedSessionHydration)
+            let reader = f.scope.presentation.observeTranscriptChanges(for: session) {
+                XCTFail("The retired peer must not receive the replacement")
+            }
+            defer { reader.cancel() }
+            let cancelPeer: @MainActor @Sendable () -> Void = { reader.cancel() }
+            let builds = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { main in
+                let first = builds.withLock { flags in
+                    flags.append(main)
+                    return flags.count == 1
+                }
+                if first { await cancelPeer() }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            let prepared = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+                for: session, isActiveOwnedForSave: { false }, scope: f.scope,
+                perfRecorder: NoopAgentModePerfRecorder(), diagnosticPresentationID: { "peer" },
+                admissionIsCurrent: { true }
+            )
+            let saved = try XCTUnwrap(prepared)
+            await session.derivedTranscriptRefreshTask?.value
+            XCTAssertEqual(builds.withLock { $0 }, [false, false])
+            XCTAssertEqual(session.transcript.turns.last?.responseSpans.last?.activities.last?.itemKind, .toolResult)
+            XCTAssertEqual(session.transcript, saved.snapshot.transcript)
+            XCTAssertNotNil(session.derivedTranscriptSyncState)
+            XCTAssertNil(session.displayProjectionSyncState)
+            XCTAssertTrue(session.workingTranscriptProjection.workingBlocks.isEmpty)
+        }
+    #endif
+
     func testEvictDisplayProjectionsPreservesCanonicalStateAndAllowsOffMainRecovery() async throws {
         let f = try Fixture()
         defer { f.cleanUp() }
-        let reader = f.scope.presentation.observeTranscriptChanges(for: f.session) {}
-        defer { reader.cancel() }
-
         AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(
             for: f.session,
             reason: .manualRefresh,
@@ -694,6 +893,8 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertEqual(f.session.transcriptProjectionCounts, originalCounts)
         XCTAssertEqual(f.session.transcriptAnalyticsSnapshot, originalAnalytics)
 
+        let reader = f.scope.presentation.observeTranscriptChanges(for: f.session) {}
+        defer { reader.cancel() }
         XCTAssertTrue(f.scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(for: f.session, reason: .liveMutation))
         if let task = f.session.derivedTranscriptRefreshTask {
             await task.value
@@ -702,11 +903,13 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertNotNil(f.session.displayProjectionSyncState)
     }
 
-    func testBashMetadataRawUTF8CacheKeyAndPersistedTurnSanitizationCacheParity() throws {
+    func testBashMetadataVerifiesBytesOutsideAllHashWindows() {
         let context = AgentToolResultProcessingContext(cachesToolExecutions: false)
-        let padding = String(repeating: "a", count: 2200)
-        let payloadA = padding + "X" + padding
-        let payloadB = padding + "Y" + padding
+        // Byte 1200 falls between the first and middle 1024-byte windows.
+        let prefix = String(repeating: "a", count: 1200)
+        let suffix = String(repeating: "a", count: 3200)
+        let payloadA = prefix + "X" + suffix
+        let payloadB = prefix + "Y" + suffix
         XCTAssertGreaterThan(payloadA.utf8.count, 4096)
 
         var calls = 0
@@ -726,7 +929,25 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertEqual(firstA.processID, "pid-A")
         XCTAssertEqual(cachedA.processID, "pid-A")
         XCTAssertEqual(firstB.processID, "pid-B")
+    }
 
+    func testToolCachesPreserveByteDistinctUnicodeAndTrimFoundationWhitespace() throws {
+        let context = AgentToolResultProcessingContext(cachesToolExecutions: false)
+        for id in ["\u{E9}", "e\u{301}"] {
+            let raw = #"{"status":"running","processId":"\#(id)"}"#
+            let json = try XCTUnwrap(context.jsonObject(from: "\u{B}" + raw + "\u{C}"))
+            let value = try XCTUnwrap(json["processId"] as? String)
+            XCTAssertEqual(Array(value.utf8), Array(id.utf8))
+            let metadata = BashToolResultParser.parseMetadata(raw: raw, context: context)
+            let metadataID = try XCTUnwrap(metadata.processID)
+            XCTAssertEqual(Array(metadataID.utf8), Array(id.utf8))
+            let parsed = BashToolResultParser.parse(raw: raw, argsJSON: nil, context: context)
+            let parsedID = try XCTUnwrap(parsed.processID)
+            XCTAssertEqual(Array(parsedID.utf8), Array(id.utf8))
+        }
+    }
+
+    func testBashStatusReusesPrecomputedMetadata() throws {
         let bashItem = AgentChatItem.toolResult(
             name: "bash",
             invocationID: UUID(),
@@ -745,8 +966,9 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             XCTAssertEqual(metrics.bashMetadataCacheMissCount, 1, "Bash metadata should parse at most once per payload")
             XCTAssertLessThanOrEqual(metrics.bashMetadataCacheHitCount, 2, "derivedStatusWord must reuse precomputed bash metadata")
         #endif
+    }
 
-        // Persistence turn sanitization cache must match repeat calls and invalidate on same-ID turn edits.
+    func testPersistenceKeepsSameIDEditsIncludingCanonicallyEquivalentRequestBytes() throws {
         let callID = UUID()
         let baseItems: [AgentChatItem] = [
             .user("Run bash", sequenceIndex: 0),
@@ -754,13 +976,20 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             .toolResult(name: "bash", invocationID: callID, resultJSON: "Process completed with exit code 0\nhi", isError: false, sequenceIndex: 2),
             .assistant("Done.", sequenceIndex: 3)
         ]
-        let transcript = AgentTranscriptIO.buildTranscript(from: baseItems, terminalState: .completed, nextSequenceIndex: 4, compact: false)
+        var transcript = AgentTranscriptIO.buildTranscript(from: baseItems, terminalState: .completed, nextSequenceIndex: 4, compact: false)
+        transcript.turns[0].request?.text = "\u{E9}"
         let pass1 = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(transcript)
         let pass2 = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistenceWithMetrics(transcript)
         XCTAssertEqual(pass1.transcript, pass2.transcript)
         XCTAssertEqual(pass1.sanitizedActivityCount, pass2.sanitizedActivityCount)
 
-        // Mutating the same turn ID must miss the cache and reflect the new exit status.
+        let edit = "e\u{301}"
+        transcript.turns[0].request?.text = edit
+        let resaved = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistence(transcript)
+        let text = try XCTUnwrap(resaved.turns.first?.request?.text)
+        XCTAssertEqual(Array(text.utf8), Array(edit.utf8))
+
+        // A changed exit code must be reflected even if the invocation ID was reused.
         var mutated = transcript
         mutated.turns[0].responseSpans[0].activities[1].text = "Process completed with exit code 1\nboom"
         mutated.turns[0].responseSpans[0].activities[1].toolExecution?.resultJSON = "Process completed with exit code 1\nboom"

@@ -528,8 +528,12 @@ extension AgentModeChatDetailView {
         )
     }
 
-    func bottomRevealScrollID(for entry: AgentTranscriptRenderEntries.Entry) -> AnyHashable {
+    static func bottomRevealScrollID(for entry: AgentTranscriptRenderEntries.Entry) -> AnyHashable {
         entry.isFirstInBlock ? AnyHashable(entry.block.id) : AnyHashable(entry.id)
+    }
+
+    func bottomRevealScrollID(for entry: AgentTranscriptRenderEntries.Entry) -> AnyHashable {
+        Self.bottomRevealScrollID(for: entry)
     }
 
     func applyBottomReveal(_ event: BottomReveal.Event) {
@@ -1078,69 +1082,54 @@ extension AgentModeChatDetailView {
             activeContextBuilderCallID: renderMetadata.activeContextBuilderCallItemID,
             activeContextBuilderResultID: renderMetadata.activeContextBuilderResultItemID,
             mostRecentEditID: renderMetadata.mostRecentEditItemID,
-
             interactionBlockerVisible: isInteractionBlockerVisible
         )
-        let renderEntries = transcriptSnapshot.renderEntries
-        TranscriptRowStack(
-            rows: renderEntries?.entries ?? [], spacing: 12, measureTail: renderEntries?.largeUnsplitReplyID != nil
-        ) { entry in
-            #if DEBUG
-                let _ = entry.isFirstInBlock ? AgentTranscriptTailRenderProbe.sink?(.block(entry.block.id)) : nil
-            #endif
-            VStack(alignment: .leading, spacing: 0) {
-                if let item = entry.item, let assistantChunk = entry.assistantChunk {
-                    let transcript = transcriptSnapshot
-                    let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
-                    let isLast = assistantChunk.isLastChunk
-                    AgentAssistantChunkRow(
-                        inputs: .init(
-                            itemID: item.id,
-                            tabID: ownerTabID,
-                            windowID: windowID,
-                            chunk: assistantChunk,
-                            isStreamingTail: isLast && item.isStreaming,
-                            footerCopyText: isLast ? item.text : "",
-                            footerTimestamp: isLast ? item.timestamp : nil,
-                            footerRuntimeFooter: isLast ? transcript.runtimeFooterByItemID[item.id] : nil,
-                            footerHandoffDefaults: isLast ? AgentRowHandoffDefaults(from: runInteractionSnapshot) : nil
-                        ),
-                        agentModeVM: agentModeVM,
-                        promptManager: promptManager
-                    )
-                    .equatable()
-                } else if let item = entry.item {
-                    let transcript = transcriptSnapshot
-                    transcriptRowView(
-                        item: item,
-                        block: entry.block,
-                        renderContext: renderContext,
-                        autoExpandEnabled: toolCardAutoExpandEnabled(
-                            for: entry.block, lockTargetID: transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-                        ),
-                        transcript: transcript,
-                        runInteraction: runInteractionSnapshot
-                    )
-                } else {
-                    transcriptBlockView(entry: entry, renderContext: renderContext)
-                }
+        let transcript = transcriptSnapshot
+        let runInteraction = runInteractionSnapshot
+        let renderEntries = transcript.renderEntries
+        let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
+        let ownerWorkspaceID = transcript.paneTarget.scope?.owner.workspaceID ?? oracleViewModel.workspaceManager.activeWorkspaceID
+        let ephemeralToolResultPayloads = ownerTabID.flatMap { agentModeVM.sessions[$0]?.ephemeralToolResultPayloadByItemID } ?? [:]
+        let rowListContext = AgentTranscriptRowListContext(
+            windowID: windowID,
+            ownerTabID: ownerTabID,
+            ownerWorkspaceID: ownerWorkspaceID,
+            lockTargetID: transcript.presentation.metadata.dynamicSummaryLockTargetTurnID,
+            renderContext: renderContext,
+            runContext: .init(from: runInteraction),
+            ephemeralToolResultPayloads: ephemeralToolResultPayloads,
+            rawToolResultPayloadRevisionByItemID: transcript.presentation.rawToolResultPayloadRenderRevisionByItemID,
+            runtimeFooterByItemID: transcript.runtimeFooterByItemID,
+            activeBashLiveExecutionByItemID: transcript.activeBashLiveExecutionByItemID,
+            codexManagedLoginAction: codexManagedLoginAction,
+            agentModeVM: agentModeVM,
+            promptManager: promptManager,
+            contextBuilderAgentVM: contextBuilderAgentVM,
+            revealEntryID: pendingBottomReveal?.request.entryID,
+            revealWitnessID: pendingBottomReveal?.request.witnessID,
+            revealRevision: currentTranscriptPresentationRevision,
+            onWitness: { witness in
+                applyBottomReveal(.row(witness, viewport: scrollEngine.viewportSize))
+            },
+            hasStressReadingProbe: {
+                #if DEBUG
+                    return stressHarness?.readingProbe != nil
+                #else
+                    return false
+                #endif
+            }(),
+            onStressReadingFrame: { blockID, frame in
+                #if DEBUG
+                    recordStressReadingFrame(blockID: blockID, frame: frame)
+                #endif
             }
-            .padding(.top, entry.assistantChunk.map { $0.isFirstChunk ? (entry.isFirstInBlock ? 0 : -4) : -12 } ?? (entry.isFirstInBlock ? 0 : -4))
-            .modifier(TranscriptBottomRevealWitness(
-                requestID: pendingBottomReveal.flatMap { $0.request.entryID == entry.id ? $0.request.witnessID : nil },
-                presentationRevision: pendingBottomReveal?.request.entryID == entry.id ? currentTranscriptPresentationRevision : 0,
-                onWitness: { witness in
-                    applyBottomReveal(.row(witness, viewport: scrollEngine.viewportSize))
-                }
-            ))
-            .id(bottomRevealScrollID(for: entry))
-            #if DEBUG
-                .modifier(AgentChatStressReadingProbeModifier(
-                    isEnabled: entry.isFirstInBlock && stressHarness?.readingProbe != nil,
-                    blockID: entry.block.id,
-                    onFrameChange: recordStressReadingFrame(blockID:frame:)
-                ))
-            #endif
+        )
+        AgentTranscriptRowList(
+            entries: renderEntries?.entries ?? [],
+            measureTail: renderEntries?.largeUnsplitReplyID != nil,
+            context: rowListContext
+        ) { entry in
+            transcriptBlockView(entry: entry, context: rowListContext)
         }
         .id(currentTabID)
         .environment(\.agentTranscriptBulkToolDisclosureRevision, transcriptUI.disclosures.revision)
@@ -1148,7 +1137,7 @@ extension AgentModeChatDetailView {
     }
 
     @ViewBuilder
-    func transcriptBlockView(entry: AgentTranscriptRenderEntries.Entry, renderContext: TranscriptRenderContext) -> some View {
+    private func transcriptBlockView(entry: AgentTranscriptRenderEntries.Entry, context: AgentTranscriptRowListContext) -> some View {
         let block = entry.block
         switch block.kind {
         case .activityCluster:
@@ -1156,7 +1145,7 @@ extension AgentModeChatDetailView {
                 clusterSummaryLabel(for: block, isExpanded: isExpanded)
             } expandedContent: {
                 expandedTranscriptSurface {
-                    transcriptBlockContent(block: block, renderContext: renderContext)
+                    transcriptBlockContent(block: block, context: context)
                 }
             }
             .accessibilityIdentifier("agentTranscript.activityCluster")
@@ -1172,115 +1161,21 @@ extension AgentModeChatDetailView {
             } expandedContent: {
                 if block.groupedHistory != nil {
                     expandedTranscriptSurface {
-                        expandedGroupedContent(entries: entry.groupedChildren, renderContext: renderContext)
+                        expandedGroupedContent(entries: entry.groupedChildren, context: context)
                     }
                 }
             }
             .accessibilityIdentifier("agentTranscript.groupedHistory")
             if showInline {
-                transcriptBlockContent(block: block, renderContext: renderContext)
+                transcriptBlockContent(block: block, context: context)
             }
         default:
             VStack(alignment: .leading, spacing: 8) {
-                let transcript = transcriptSnapshot
-                let runInteraction = runInteractionSnapshot
-                let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
                 ForEach(block.rows) { item in
-                    transcriptRowView(
-                        item: item,
-                        block: block,
-                        renderContext: renderContext,
-                        autoExpandEnabled: toolCardAutoExpandEnabled(for: block, lockTargetID: lockTargetID),
-                        transcript: transcript,
-                        runInteraction: runInteraction
-                    )
+                    context.makeRowView(item: item, block: block)
                 }
             }
         }
-    }
-
-    // MARK: - Run-Scoped Tool Cancel Context
-
-    /// Whether a tool-call item in the given block is eligible for a header cancel button.
-    /// Only shows for current-turn items in non-archived, full-retention blocks during an active run.
-    func showRunScopedToolCancel(
-        for item: AgentChatItem,
-        in block: AgentTranscriptRenderBlock,
-        runInteraction: AgentRunInteractionUISnapshot
-    ) -> Bool {
-        guard runInteraction.runState == .running,
-              runInteraction.activeRunID != nil,
-              !block.isArchived,
-              block.retentionTier == .full,
-              item.kind == .toolCall
-        else { return false }
-        // Only show cancel for items after the latest user message in this turn
-        if let latestUserSeqIndex = runInteraction.latestUserSequenceIndex,
-           item.sequenceIndex > latestUserSeqIndex
-        {
-            return true
-        }
-        return false
-    }
-
-    func transcriptRowView(
-        item: AgentChatItem,
-        block: AgentTranscriptRenderBlock,
-        renderContext: TranscriptRenderContext,
-        autoExpandEnabled: Bool,
-        transcript: AgentTranscriptUISnapshot,
-        runInteraction: AgentRunInteractionUISnapshot
-    ) -> some View {
-        let showCancel = showRunScopedToolCancel(for: item, in: block, runInteraction: runInteraction)
-        let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
-        let ownerWorkspaceID = transcript.paneTarget.scope?.owner.workspaceID ?? oracleViewModel.workspaceManager.activeWorkspaceID
-        let isToolRow = item.kind == .toolCall || item.kind == .toolResult
-        let handoffDefaults = isToolRow ? nil : AgentRowHandoffDefaults(from: runInteraction)
-        return AgentTranscriptRow(
-            inputs: .init(
-                item: item,
-                isMostRecentEditBubble: item.id == renderContext.mostRecentEditID,
-                windowID: windowID, workspaceID: ownerWorkspaceID, tabID: ownerTabID,
-                suppressAskUserTranscriptUI: renderContext.isContextBuilderQuestionActive,
-                activeContextBuilderCallID: renderContext.activeContextBuilderCallID,
-                activeContextBuilderResultID: renderContext.activeContextBuilderResultID,
-                rawToolResultPayload: agentModeVM.rawToolResultPayloadForRendering(tabID: ownerTabID, itemID: item.id),
-                rawToolResultPayloadRenderRevision: transcript.presentation.rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0,
-                cancelRunID: showCancel ? runInteraction.activeRunID : nil,
-                handoffDefaults: handoffDefaults,
-                runtimeFooter: transcript.runtimeFooterByItemID[item.id],
-                autoExpandEnabled: autoExpandEnabled,
-                liveBashExecution: transcript.activeBashLiveExecutionByItemID[item.id],
-                approvalVisible: renderContext.interactionBlockerVisible
-            ),
-            agentModeVM: agentModeVM,
-            promptManager: promptManager,
-            contextBuilderAgentVM: contextBuilderAgentVM,
-            codexManagedLoginAction: item.kind == .error && CodexManagedAuthRecoveryClassifier.preservesAsUserFacingGuidance(item.text) ? codexManagedLoginAction : nil
-        )
-        .equatable()
-        .id(item.id)
-    }
-
-    func toolCardAutoExpandEnabled(for block: AgentTranscriptRenderBlock, lockTargetID: UUID?) -> Bool {
-        block.turnID != lockTargetID
-            && !block.isArchived
-            && block.retentionTier == .full
-            && block.kind != .activityCluster
-            && block.kind != .groupedHistory
-    }
-
-    /// Per-item auto-expand policy that allows bash to auto-expand inside grouped/cluster blocks
-    /// while keeping other tools collapsed in those contexts.
-    func toolCardAutoExpandEnabled(for item: AgentChatItem, in block: AgentTranscriptRenderBlock, lockTargetID: UUID?) -> Bool {
-        guard block.turnID != lockTargetID, !block.isArchived, block.retentionTier == .full else {
-            return false
-        }
-        if block.kind == .activityCluster || block.kind == .groupedHistory {
-            // Only bash cards are allowed to auto-expand inside grouped/cluster blocks.
-            return normalizedToolCardName(item.toolName) == "bash"
-        }
-        return true
     }
 
     func expandableTranscriptBlock(
@@ -1513,39 +1408,22 @@ extension AgentModeChatDetailView {
         return labels.joined(separator: ", ")
     }
 
-    func transcriptBlockContent(block: AgentTranscriptRenderBlock, renderContext: TranscriptRenderContext) -> some View {
-        let transcript = transcriptSnapshot
-        let runInteraction = runInteractionSnapshot
-        let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return TranscriptRowStack(rows: block.rows, spacing: 6) { item in
-            transcriptRowView(
-                item: item,
-                block: block,
-                renderContext: renderContext,
-                autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: block, lockTargetID: lockTargetID),
-                transcript: transcript,
-                runInteraction: runInteraction
-            )
+    private func transcriptBlockContent(block: AgentTranscriptRenderBlock, context: AgentTranscriptRowListContext) -> some View {
+        TranscriptRowStack(rows: block.rows, spacing: 6) { item in
+            context.makeRowView(item: item, block: block)
         }
     }
 
-    func expandedGroupedContent(
-        entries: [AgentTranscriptRenderEntries.GroupEntry], renderContext: TranscriptRenderContext
+    private func expandedGroupedContent(
+        entries: [AgentTranscriptRenderEntries.GroupEntry], context: AgentTranscriptRowListContext
     ) -> some View {
-        let transcript = transcriptSnapshot
-        let runInteraction = runInteractionSnapshot
-        let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return TranscriptRowStack(rows: entries, spacing: 0) { entry in
+        TranscriptRowStack(rows: entries, spacing: 0) { entry in
             VStack(alignment: .leading, spacing: 0) {
                 switch entry.content {
                 case let .header(section):
                     groupedHistorySectionHeader(section)
                 case let .row(block, item):
-                    transcriptRowView(
-                        item: item, block: block, renderContext: renderContext,
-                        autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: block, lockTargetID: lockTargetID),
-                        transcript: transcript, runInteraction: runInteraction
-                    )
+                    context.makeRowView(item: item, block: block)
                 }
             }
             .padding(.top, entry.spacingBefore)
@@ -1618,6 +1496,214 @@ extension AgentModeChatDetailView {
 
     func summaryTitle(for summary: AgentTranscriptClusterSummary?, fallbackCount: Int) -> String {
         AgentTranscriptSummaryTextFormatter.summaryTitle(for: summary, fallbackCount: fallbackCount)
+    }
+}
+
+private struct AgentTranscriptRowRunContext {
+    let isRunning: Bool
+    let activeRunID: UUID?
+    let latestUserSequenceIndex: Int?
+    let handoffDefaults: AgentRowHandoffDefaults?
+
+    init(from runInteraction: AgentRunInteractionUISnapshot) {
+        isRunning = runInteraction.runState == .running
+        activeRunID = runInteraction.activeRunID
+        latestUserSequenceIndex = runInteraction.latestUserSequenceIndex
+        handoffDefaults = AgentRowHandoffDefaults(from: runInteraction)
+    }
+
+    func showRunScopedToolCancel(for item: AgentChatItem, in block: AgentTranscriptRenderBlock) -> Bool {
+        guard isRunning,
+              activeRunID != nil,
+              !block.isArchived,
+              block.retentionTier == .full,
+              item.kind == .toolCall
+        else { return false }
+        if let latestUserSequenceIndex, item.sequenceIndex > latestUserSequenceIndex {
+            return true
+        }
+        return false
+    }
+}
+
+/// Ordinary rows and expanded history share one snapshot of the owner and run per render.
+@MainActor
+private final class AgentTranscriptRowListContext {
+    let windowID: Int
+    let ownerTabID: UUID?
+    let ownerWorkspaceID: UUID?
+    let lockTargetID: UUID?
+    let renderContext: AgentModeChatDetailView.TranscriptRenderContext
+    let runContext: AgentTranscriptRowRunContext
+    let ephemeralToolResultPayloads: [UUID: String]
+    let rawToolResultPayloadRevisionByItemID: [UUID: Int]
+    let runtimeFooterByItemID: [UUID: AgentMessageRuntimeFooter]
+    let activeBashLiveExecutionByItemID: [UUID: AgentModeViewModel.BashLiveExecutionState]
+    let codexManagedLoginAction: CodexManagedLoginAction
+    let agentModeVM: AgentModeViewModel
+    let promptManager: PromptViewModel
+    let contextBuilderAgentVM: ContextBuilderAgentViewModel
+    let revealEntryID: AgentTranscriptRenderEntries.Entry.ID?
+    let revealWitnessID: UUID?
+    let revealRevision: Int
+    let onWitness: (TranscriptBottomRevealFrame) -> Void
+    let hasStressReadingProbe: Bool
+    let onStressReadingFrame: (String, CGRect) -> Void
+
+    init(
+        windowID: Int,
+        ownerTabID: UUID?,
+        ownerWorkspaceID: UUID?,
+        lockTargetID: UUID?,
+        renderContext: AgentModeChatDetailView.TranscriptRenderContext,
+        runContext: AgentTranscriptRowRunContext,
+        ephemeralToolResultPayloads: [UUID: String],
+        rawToolResultPayloadRevisionByItemID: [UUID: Int],
+        runtimeFooterByItemID: [UUID: AgentMessageRuntimeFooter],
+        activeBashLiveExecutionByItemID: [UUID: AgentModeViewModel.BashLiveExecutionState],
+        codexManagedLoginAction: CodexManagedLoginAction,
+        agentModeVM: AgentModeViewModel,
+        promptManager: PromptViewModel,
+        contextBuilderAgentVM: ContextBuilderAgentViewModel,
+        revealEntryID: AgentTranscriptRenderEntries.Entry.ID?,
+        revealWitnessID: UUID?,
+        revealRevision: Int,
+        onWitness: @escaping (TranscriptBottomRevealFrame) -> Void,
+        hasStressReadingProbe: Bool,
+        onStressReadingFrame: @escaping (String, CGRect) -> Void
+    ) {
+        self.windowID = windowID
+        self.ownerTabID = ownerTabID
+        self.ownerWorkspaceID = ownerWorkspaceID
+        self.lockTargetID = lockTargetID
+        self.renderContext = renderContext
+        self.runContext = runContext
+        self.ephemeralToolResultPayloads = ephemeralToolResultPayloads
+        self.rawToolResultPayloadRevisionByItemID = rawToolResultPayloadRevisionByItemID
+        self.runtimeFooterByItemID = runtimeFooterByItemID
+        self.activeBashLiveExecutionByItemID = activeBashLiveExecutionByItemID
+        self.codexManagedLoginAction = codexManagedLoginAction
+        self.agentModeVM = agentModeVM
+        self.promptManager = promptManager
+        self.contextBuilderAgentVM = contextBuilderAgentVM
+        self.revealEntryID = revealEntryID
+        self.revealWitnessID = revealWitnessID
+        self.revealRevision = revealRevision
+        self.onWitness = onWitness
+        self.hasStressReadingProbe = hasStressReadingProbe
+        self.onStressReadingFrame = onStressReadingFrame
+    }
+
+    private func autoExpandEnabled(for item: AgentChatItem, in block: AgentTranscriptRenderBlock) -> Bool {
+        guard block.turnID != lockTargetID, !block.isArchived, block.retentionTier == .full else { return false }
+        // Only bash may auto-expand inside a cluster or a history group.
+        return (block.kind != .activityCluster && block.kind != .groupedHistory) || normalizedToolCardName(item.toolName) == "bash"
+    }
+
+    func makeRowView(item: AgentChatItem, block: AgentTranscriptRenderBlock) -> some View {
+        let showCancel = runContext.showRunScopedToolCancel(for: item, in: block)
+        let isToolRow = item.kind == .toolCall || item.kind == .toolResult
+        let rawPayload: String? = if item.kind == .toolResult,
+                                     !ephemeralToolResultPayloads.isEmpty,
+                                     let payload = ephemeralToolResultPayloads[item.id],
+                                     !payload.isEmpty
+        {
+            payload
+        } else {
+            nil
+        }
+        let rawPayloadRevision = item.kind == .toolResult && !rawToolResultPayloadRevisionByItemID.isEmpty
+            ? (rawToolResultPayloadRevisionByItemID[item.id] ?? 0)
+            : 0
+        let runtimeFooter = runtimeFooterByItemID.isEmpty ? nil : runtimeFooterByItemID[item.id]
+        let liveBashExecution = isToolRow && !activeBashLiveExecutionByItemID.isEmpty
+            ? activeBashLiveExecutionByItemID[item.id]
+            : nil
+        return AgentTranscriptRow(
+            inputs: .init(
+                item: item,
+                isMostRecentEditBubble: item.id == renderContext.mostRecentEditID,
+                windowID: windowID,
+                workspaceID: ownerWorkspaceID,
+                tabID: ownerTabID,
+                suppressAskUserTranscriptUI: renderContext.isContextBuilderQuestionActive,
+                activeContextBuilderCallID: renderContext.activeContextBuilderCallID,
+                activeContextBuilderResultID: renderContext.activeContextBuilderResultID,
+                rawToolResultPayload: rawPayload,
+                rawToolResultPayloadRenderRevision: rawPayloadRevision,
+                cancelRunID: showCancel ? runContext.activeRunID : nil,
+                handoffDefaults: isToolRow ? nil : runContext.handoffDefaults,
+                runtimeFooter: runtimeFooter,
+                autoExpandEnabled: autoExpandEnabled(for: item, in: block),
+                liveBashExecution: liveBashExecution,
+                approvalVisible: renderContext.interactionBlockerVisible
+            ),
+            agentModeVM: agentModeVM,
+            promptManager: promptManager,
+            contextBuilderAgentVM: contextBuilderAgentVM,
+            codexManagedLoginAction: item.kind == .error && CodexManagedAuthRecoveryClassifier.preservesAsUserFacingGuidance(item.text) ? codexManagedLoginAction : nil
+        )
+        .equatable()
+        .id(item.id)
+    }
+}
+
+@MainActor
+private struct AgentTranscriptRowList<BlockContent: View>: View {
+    let entries: [AgentTranscriptRenderEntries.Entry]
+    let measureTail: Bool
+    let context: AgentTranscriptRowListContext
+    let renderBlock: (AgentTranscriptRenderEntries.Entry) -> BlockContent
+
+    var body: some View {
+        let rowContext = context
+        let blockContent = renderBlock
+        TranscriptRowStack(rows: entries, spacing: 12, measureTail: measureTail) { entry in
+            #if DEBUG
+                let _ = entry.isFirstInBlock ? AgentTranscriptTailRenderProbe.sink?(.block(entry.block.id)) : nil
+            #endif
+            VStack(alignment: .leading, spacing: 0) {
+                if let item = entry.item, let assistantChunk = entry.assistantChunk {
+                    let isLast = assistantChunk.isLastChunk
+                    AgentAssistantChunkRow(
+                        inputs: .init(
+                            itemID: item.id,
+                            tabID: rowContext.ownerTabID,
+                            windowID: rowContext.windowID,
+                            chunk: assistantChunk,
+                            isStreamingTail: isLast && item.isStreaming,
+                            footerCopyText: isLast ? item.text : "",
+                            footerTimestamp: isLast ? item.timestamp : nil,
+                            footerRuntimeFooter: isLast && !rowContext.runtimeFooterByItemID.isEmpty
+                                ? rowContext.runtimeFooterByItemID[item.id]
+                                : nil,
+                            footerHandoffDefaults: isLast ? rowContext.runContext.handoffDefaults : nil
+                        ),
+                        agentModeVM: rowContext.agentModeVM,
+                        promptManager: rowContext.promptManager
+                    )
+                    .equatable()
+                } else if let item = entry.item {
+                    rowContext.makeRowView(item: item, block: entry.block)
+                } else {
+                    blockContent(entry)
+                }
+            }
+            .padding(.top, entry.assistantChunk.map { $0.isFirstChunk ? (entry.isFirstInBlock ? 0 : -4) : -12 } ?? (entry.isFirstInBlock ? 0 : -4))
+            .modifier(TranscriptBottomRevealWitness(
+                requestID: rowContext.revealEntryID == entry.id ? rowContext.revealWitnessID : nil,
+                presentationRevision: rowContext.revealEntryID == entry.id ? rowContext.revealRevision : 0,
+                onWitness: rowContext.onWitness
+            ))
+            .id(AgentModeChatDetailView.bottomRevealScrollID(for: entry))
+            #if DEBUG
+                .modifier(AgentChatStressReadingProbeModifier(
+                    isEnabled: entry.isFirstInBlock && rowContext.hasStressReadingProbe,
+                    blockID: entry.block.id,
+                    onFrameChange: rowContext.onStressReadingFrame
+                ))
+            #endif
+        }
     }
 }
 

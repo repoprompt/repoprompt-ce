@@ -739,28 +739,17 @@ package enum AgentToolResultPersistencePolicy {
         }
         var sanitizedActivityCount = 0
         for turnIndex in sanitizedTranscript.turns.indices where turnIndex >= reusedTurnCount {
-            if purpose == .persistentStorage,
-               let cached = persistedTurnSanitizationCache.lookup(sanitizedTranscript.turns[turnIndex])
-            {
-                sanitizedTranscript.turns[turnIndex] = cached.sanitizedTurn
-                sanitizedActivityCount += cached.sanitizedActivityCount
+            // Skip tool-free turns before taking a mutable reference to their response spans.
+            // The current request, reasoning and attachments always belong to this save.
+            if purpose == .persistentStorage, !containsToolExecutionActivities(in: sanitizedTranscript.turns[turnIndex]) {
                 continue
             }
-            let inputTurn = purpose == .persistentStorage ? sanitizedTranscript.turns[turnIndex] : nil
-            let turnSanitizedCount = sanitizeTurn(
+            sanitizedActivityCount += sanitizeTurn(
                 &sanitizedTranscript.turns[turnIndex],
                 preservedVisibleToolResultRowIDs: preservedRowIDs,
                 context: context,
                 purpose: purpose
             )
-            sanitizedActivityCount += turnSanitizedCount
-            if let inputTurn {
-                persistedTurnSanitizationCache.store(
-                    inputTurn: inputTurn,
-                    sanitizedTurn: sanitizedTranscript.turns[turnIndex],
-                    sanitizedActivityCount: turnSanitizedCount
-                )
-            }
         }
         return AgentSanitizedTranscriptMetrics(
             transcript: sanitizedTranscript,
@@ -898,14 +887,13 @@ package enum AgentToolResultPersistencePolicy {
     }
 
     private static func containsToolExecutionActivities(in transcript: AgentTranscript) -> Bool {
-        for turn in transcript.turns {
-            for span in turn.responseSpans {
-                if span.activities.contains(where: { $0.toolExecution != nil || $0.itemKind == .toolCall || $0.itemKind == .toolResult }) {
-                    return true
-                }
-            }
+        transcript.turns.contains { containsToolExecutionActivities(in: $0) }
+    }
+
+    private static func containsToolExecutionActivities(in turn: AgentTranscriptTurn) -> Bool {
+        turn.responseSpans.contains { span in
+            span.activities.contains { $0.toolExecution != nil || $0.itemKind == .toolCall || $0.itemKind == .toolResult }
         }
-        return false
     }
 
     @discardableResult
@@ -2625,89 +2613,6 @@ package enum AgentToolResultPersistencePolicy {
             return nil
         }
         return json
-    }
-
-    private static let persistedTurnSanitizationCache = PersistedTurnSanitizationCache()
-
-    /// Bounded LRU cache of persistence-sanitized turns keyed by `turn.id` and verified by
-    /// exact `Equatable` comparison on the input turn. Repeated auto-saves of multi-turn
-    /// sessions reuse already-sanitized historical turns in O(1) while capping retained bytes.
-    private final class PersistedTurnSanitizationCache: @unchecked Sendable {
-        struct CachedTurn {
-            let inputTurn: AgentTranscriptTurn
-            let sanitizedTurn: AgentTranscriptTurn
-            let sanitizedActivityCount: Int
-            var accessSequence: UInt64
-        }
-
-        private let lock = NSLock()
-        private let maxEntries = 64
-        private let maxTurnUTF8Bytes = 131_072
-        private var entries: [UUID: CachedTurn] = [:]
-        private var accessCounter: UInt64 = 0
-
-        func lookup(_ turn: AgentTranscriptTurn) -> (sanitizedTurn: AgentTranscriptTurn, sanitizedActivityCount: Int)? {
-            guard hasToolActivities(turn) else { return nil }
-            lock.lock()
-            defer { lock.unlock() }
-            guard var entry = entries[turn.id], entry.inputTurn == turn else {
-                return nil
-            }
-            accessCounter &+= 1
-            entry.accessSequence = accessCounter
-            entries[turn.id] = entry
-            return (entry.sanitizedTurn, entry.sanitizedActivityCount)
-        }
-
-        func store(
-            inputTurn: AgentTranscriptTurn,
-            sanitizedTurn: AgentTranscriptTurn,
-            sanitizedActivityCount: Int
-        ) {
-            guard hasToolActivities(inputTurn),
-                  estimatedPayloadBytes(inputTurn) <= maxTurnUTF8Bytes
-            else {
-                return
-            }
-            lock.lock()
-            defer { lock.unlock() }
-            accessCounter &+= 1
-            entries[inputTurn.id] = CachedTurn(
-                inputTurn: inputTurn,
-                sanitizedTurn: sanitizedTurn,
-                sanitizedActivityCount: sanitizedActivityCount,
-                accessSequence: accessCounter
-            )
-            if entries.count > maxEntries,
-               let lruID = entries.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key
-            {
-                entries.removeValue(forKey: lruID)
-            }
-        }
-
-        private func hasToolActivities(_ turn: AgentTranscriptTurn) -> Bool {
-            for span in turn.responseSpans {
-                if span.activities.contains(where: { $0.toolExecution != nil || $0.itemKind == .toolCall || $0.itemKind == .toolResult }) {
-                    return true
-                }
-            }
-            return false
-        }
-
-        private func estimatedPayloadBytes(_ turn: AgentTranscriptTurn) -> Int {
-            var total = turn.request?.text.utf8.count ?? 0
-            for span in turn.responseSpans {
-                for activity in span.activities {
-                    total += activity.text.utf8.count
-                    total += activity.toolExecution?.argsJSON?.utf8.count ?? 0
-                    total += activity.toolExecution?.resultJSON?.utf8.count ?? 0
-                    if total > maxTurnUTF8Bytes {
-                        return total
-                    }
-                }
-            }
-            return total
-        }
     }
 
     private static func jsonString(from object: [String: Any]) -> String? {

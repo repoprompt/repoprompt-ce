@@ -801,6 +801,94 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(customSelection.modelRaw, "stub-model")
     }
 
+    func testValidatedProjectionCountsCacheDetectsTamperingAndResetsOnTranscriptMutation() async {
+        let (scope, session) = makeLoadedWriter()
+        let reader = scope.presentation.observeTranscriptChanges(for: session) {}
+        defer { reader.cancel() }
+
+        func catchUp() -> Bool {
+            scope.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                for: session, reason: .liveMutation, validateProjectionIntegrity: true
+            )
+        }
+
+        session.appendItem(.user("First prompt", sequenceIndex: 0))
+        session.appendItem(.assistant("First answer", sequenceIndex: 1))
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertFalse(catchUp())
+        let firstRevision = session.remoteTranscriptMutationRevision
+        XCTAssertEqual(session.uiState.validatedReplyPresentationProjectionCountsRevision, firstRevision)
+        XCTAssertFalse(catchUp())
+
+        session.uiState.transcriptProjectionCounts = .zero
+        XCTAssertNil(session.uiState.validatedReplyPresentationProjectionCountsRevision)
+        XCTAssertTrue(catchUp())
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertFalse(catchUp())
+        XCTAssertNotEqual(session.transcriptProjectionCounts, .zero)
+
+        // Working and visible projections still need checking on a cache hit.
+        session.workingTranscriptProjection = .empty
+        session.transcriptProjection = .empty
+        XCTAssertTrue(catchUp())
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertFalse(session.workingTranscriptProjection.workingBlocks.isEmpty)
+
+        let previous = session.remoteTranscriptMutationRevision
+        session.appendItem(.user("Next prompt", sequenceIndex: 2))
+        await session.derivedTranscriptRefreshTask?.value
+        XCTAssertNotEqual(session.remoteTranscriptMutationRevision, previous)
+        XCTAssertFalse(catchUp())
+        XCTAssertEqual(session.uiState.validatedReplyPresentationProjectionCountsRevision, session.remoteTranscriptMutationRevision)
+    }
+
+    func testApplyingEmptyProjectionAndMatchingCountsStillRepairsNonemptyTranscript() {
+        let (scope, session) = makeLoadedWriter()
+        session.appendItem(.user("Keep this question", sequenceIndex: 0))
+        scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        XCTAssertFalse(session.transcript.turns.isEmpty)
+        let expected = session.workingTranscriptProjection.workingRows.map(\.id)
+        XCTAssertFalse(expected.isEmpty)
+
+        session.workingTranscriptProjection = .empty
+        session.transcriptProjection = .empty
+        session.transcriptProjectionCounts = .zero
+        let incomplete = AgentSessionTranscriptRefreshRuntime.builtTranscriptPresentationSnapshot(for: session)
+        XCTAssertTrue(AgentSessionTranscriptRuntime.apply(incomplete, to: session))
+        XCTAssertTrue(session.transcriptProjection.workingBlocks.isEmpty)
+        XCTAssertTrue(scope.observation.catchUpDerivedTranscriptIfNeeded(
+            for: session, reason: .liveMutation, validateProjectionIntegrity: true
+        ))
+        XCTAssertEqual(session.workingTranscriptProjection.workingRows.map(\.id), expected)
+        XCTAssertNotEqual(session.transcriptProjectionCounts, .zero)
+    }
+
+    func testPersistedTranscriptOnlyMatchesFullPersistedPipeline() {
+        let callID = UUID()
+        let items: [AgentChatItem] = [
+            .user("Inspect the workspace", sequenceIndex: 0),
+            .toolCall(name: "read_file", invocationID: callID, argsJSON: #"{"path":"a.swift"}"#, sequenceIndex: 1),
+            .toolResult(name: "read_file", invocationID: callID, resultJSON: #"{"status":"success","content":"let x = 1"}"#, isError: false, sequenceIndex: 2),
+            .assistant("Done.", sequenceIndex: 3)
+        ]
+        let transcript = AgentTranscriptIO.buildTranscript(
+            from: items,
+            terminalState: .completed,
+            nextSequenceIndex: 4,
+            compact: true
+        )
+        let full = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript)
+        let transcriptOnly = AgentTranscriptPolicyPipeline.persistedTranscriptOnly(from: transcript)
+        XCTAssertEqual(transcriptOnly, full.transcript)
+
+        // Runtime materialization of an already-normalized transcript must match on repeat.
+        let firstRuntime = AgentTranscriptPolicyPipeline.runtimeTranscript(transcript)
+        let secondRuntime = AgentTranscriptPolicyPipeline.runtimeTranscript(firstRuntime.transcript)
+        XCTAssertEqual(secondRuntime.transcript, firstRuntime.transcript)
+        XCTAssertEqual(secondRuntime.projection, firstRuntime.projection)
+        XCTAssertEqual(secondRuntime.visibleToolResultRowIDs, firstRuntime.visibleToolResultRowIDs)
+    }
+
     @MainActor
     private final class Events {
         var activity: [Bool] = []
