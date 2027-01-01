@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -121,7 +122,12 @@ def main() -> int:
     args = parser.parse_args()
     root = args.root.resolve()
     catalog = json.loads((root / CATALOG).read_text(encoding='utf-8'))
-    package = json.loads(subprocess.check_output(['swift', 'package', 'dump-package'], cwd=root, text=True))
+    dump_json = os.environ.get('RPCE_DUMP_PACKAGE_JSON', '')
+    dump_root = os.environ.get('RPCE_DUMP_PACKAGE_ROOT', '')
+    if dump_json and dump_root and Path(dump_root).resolve() == root and Path(dump_json).is_file():
+        package = json.loads(Path(dump_json).read_text(encoding='utf-8'))
+    else:
+        package = json.loads(subprocess.check_output(['swift', 'package', 'dump-package'], cwd=root, text=True))
     errors = check(root, package, catalog)
     for error in errors:
         print(f'modules: {error}', file=sys.stderr)
