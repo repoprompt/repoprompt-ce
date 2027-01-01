@@ -89,6 +89,14 @@ final class AIModelIdentityContractTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(AIProviderType.self, from: Data("{\"newProvider\":{}}".utf8)))
     }
 
+    func testNamespacedToolClassifiersNormalizeTheLastComponent() {
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("functions.\tWebSearch"), "search")
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("tools.\u{a0}Web-Fetch."), "web_read")
+        XCTAssertTrue(AgentWebToolCanonicalNames.isExcludedNonWebName(raw: "functions.\tread_file", normalized: nil))
+        XCTAssertTrue(AgentWebToolCanonicalNames.isExcludedNonWebName(raw: nil, normalized: "tools.\nfile-search"))
+        XCTAssertEqual(AgentWebToolCanonicalNames.nameCandidates(rawToolName: "tools.\u{301}search", normalizedToolName: nil), ["tools.\u{301}search"])
+    }
+
     func testAgentWebToolCanonicalNamesFastPathMatchesAllVariants() {
         XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("search"), "search")
         XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("  Web-Search "), "search")

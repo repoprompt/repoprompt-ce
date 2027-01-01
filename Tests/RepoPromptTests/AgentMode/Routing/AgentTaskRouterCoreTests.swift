@@ -778,6 +778,39 @@ final class AgentTaskRoutingCandidateBuilderAvailabilityTests: XCTestCase {
         XCTAssertEqual(outcomes, [true, false])
     }
 
+    func testPreferredProviderProbeUsesOneCatalogReadAndFallsBackOnlyWhenUnavailable() {
+        let config = AgentTaskRouterConfiguration(
+            enabled: true, selectedBackendID: nil, selectedBackendRawValue: nil, candidateRoles: [],
+            allowedProviders: [.claudeCode, .codexExec], candidateRolesMaterialized: false,
+            allowedProvidersMaterialized: false, unknownRoleRawValues: [], unknownProviderRawValues: [],
+            primaryProvider: .claudeCode, subagentProvider: .codexExec, customInstructions: "", validity: .valid, revision: 0
+        )
+        let placeholder = AgentModelOption(
+            rawValue: "default", displayName: "Default", description: nil,
+            isPlaceholderDefault: true, isProviderDefault: false
+        )
+        let rows: [(Bool, [AgentModelOption], AgentTaskRoutingScope, Bool, [AgentProviderKind])] = [
+            (true, Self.fullClaude, .primarySession, true, [.claudeCode]),
+            (true, [Self.option("not-a-model")], .primarySession, false, [.claudeCode]),
+            (true, [placeholder], .primarySession, true, [.claudeCode, .codexExec]),
+            (true, [], .primarySession, true, [.claudeCode, .codexExec]),
+            (false, Self.fullClaude, .primarySession, true, [.codexExec]),
+            (true, Self.fullClaude, .subagent, true, [.codexExec])
+        ]
+        for (available, options, scope, expected, reads) in rows {
+            var observed: [AgentProviderKind] = []
+            let builder = AgentTaskRoutingCandidateBuilder(modelOptions: { provider, _ in
+                observed.append(provider)
+                return provider == .claudeCode ? options : Self.fullCodex
+            })
+            let availability = AgentModelCatalog.AvailabilityContext(
+                claudeCodeAvailable: available, codexAvailable: true, openCodeAvailable: false
+            )
+            XCTAssertEqual(builder.hasAvailableTarget(for: scope, configuration: config, availability: availability), expected)
+            XCTAssertEqual(observed, reads)
+        }
+    }
+
     func testHasAvailableTargetStopsAtFirstResolvedDefinitionWithoutBuildingCandidates() throws {
         let fixture = Self.optionFixtures[0]
         let opaqueKeys = Counter()

@@ -74,7 +74,16 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
     }
 
     @MainActor
-    private func exerciseTerminalCommit(preservingStaleInput preserve: Bool?, enqueue: Bool = false) async throws {
+    func testTerminalPreparationCannotSettleOrAbortAReplacementAttempt() async throws {
+        try await exerciseTerminalCommit(preservingStaleInput: nil, replaceDuringPreparation: true)
+    }
+
+    @MainActor
+    private func exerciseTerminalCommit(
+        preservingStaleInput preserve: Bool?,
+        enqueue: Bool = false,
+        replaceDuringPreparation: Bool = false
+    ) async throws {
         let expected: AgentRunTerminalPublicationResult = preserve == nil ? .accepted(successorEpoch: nil) : .stale
         var starts = 0
         var removed = 0
@@ -176,7 +185,14 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
             func cancelPendingInteractions(reviewReason _: String) {}
             func finalizeAttachments(reservationID _: UUID?, disposition _: DomainAgentRunAttachmentTurnDisposition) {}
             func setAgentRunInactive() {}
-            func prepareTerminalPublication() async {}
+            var onPrepare: () -> Void = {}
+            var onApply: () -> Void = {}
+
+            func prepareTerminalPublication(for _: AgentSessionRunState) async -> AgentRunTerminalPublicationStep? {
+                onPrepare()
+                return { self.onApply() }
+            }
+
             func makeTerminalPublicationEnvelope(
                 ownership _: AgentRunOwnership,
                 terminalState _: AgentSessionRunState,
@@ -252,7 +268,34 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
         XCTAssertEqual(publicationCount, 0)
         XCTAssertNil(lifecycle.lastTerminalCommitRevision)
 
+        var applied = 0
+        var replacement: AgentRunOwnership?
+        binding.onPrepare = {
+            XCTAssertTrue(lifecycle.isCurrentAttempt(ownership))
+            XCTAssertFalse(lifecycle.terminalCommitInProgress)
+            if replaceDuringPreparation {
+                replacement = lifecycle.beginAttempt(context: .init(tabID: tabID, persistentSessionID: UUID()))
+                XCTAssertTrue(lifecycle.beginTerminalCommit())
+            }
+        }
+        binding.onApply = {
+            applied += 1
+            XCTAssertNil(lifecycle.activeOwnership)
+            XCTAssertNil(lifecycle.lastTerminalCommitRevision)
+        }
         let firstCandidate = await barrier.commit(request(drainGeneration: providerDrainGeneration))
+        if replaceDuringPreparation {
+            let newOwner = try XCTUnwrap(replacement)
+            XCTAssertNil(firstCandidate)
+            XCTAssertEqual(applied, 0)
+            XCTAssertEqual(publicationCount, 0)
+            XCTAssertNil(lifecycle.lastTerminalCommitRevision)
+            XCTAssertTrue(lifecycle.isCurrentAttempt(newOwner))
+            XCTAssertTrue(lifecycle.terminalCommitInProgress)
+            lifecycle.abortTerminalCommit()
+            return
+        }
+        XCTAssertEqual(applied, 1)
         let firstRevision = try XCTUnwrap(firstCandidate)
         XCTAssertEqual(publicationCount, 1)
         XCTAssertEqual(selfCompactTerminalObservations, 1)

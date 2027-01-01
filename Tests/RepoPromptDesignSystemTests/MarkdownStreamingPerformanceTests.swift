@@ -202,6 +202,8 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
         XCTAssertEqual(cache.lookup(retained[0], width: 600), 1, "Recently accessed entry must survive batched eviction")
         XCTAssertEqual(cache.lookup(retained[512], width: 600), 513, "Newly stored entry must survive batched eviction")
         XCTAssertNil(cache.lookup(retained[1], width: 600), "Oldest cold entry must be evicted when capacity is exceeded")
+        XCTAssertNil(cache.lookup(retained[129], width: 600), "The batch must evict all 129 cold entries")
+        XCTAssertEqual(cache.lookup(retained[130], width: 600), 131, "The next most recent entry remains cached")
     }
 
     func testStreamingCompilePolicyAndAppendDelta() {

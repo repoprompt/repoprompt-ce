@@ -409,25 +409,17 @@ struct AgentTaskRoutingCandidateBuilder {
            AgentModelCatalog.isAgentAvailable(preferred, availability: availability)
         {
             let snapshot = capture(allowedProviders: [preferred], availability: availability, surface: surface)
-            if !Self.executableModels(in: snapshot).isEmpty {
-                return true
-            }
-            if !AgentModelCatalog.options(for: preferred, availability: availability)
-                .filter({ !$0.isPlaceholderDefault }).isEmpty
-            {
-                // Preferred provider is available (so `providers(for:)` narrows to `[preferred]`),
-                // yet produced no executable routing targets.
-                return false
+            // Match providers(for:) using the same options read as model resolution.
+            // A placeholder-only catalog falls through, a real but unsupported model does not.
+            if snapshot.hasNonPlaceholderOption {
+                return !Self.executableModels(in: snapshot).isEmpty
             }
         }
-        for provider in Self.curatedProviders where provider != preferred
-            && surface.allows(provider)
-            && AgentModelCatalog.isAgentAvailable(provider, availability: availability)
-        {
-            let snapshot = capture(allowedProviders: [provider], availability: availability, surface: surface)
-            if !Self.executableModels(in: snapshot).isEmpty { return true }
-        }
-        return false
+        return hasAvailableTarget(
+            allowedProviders: Set(Self.curatedProviders.filter { $0 != preferred }),
+            availability: availability,
+            surface: surface
+        )
     }
 
     /// Saved scope intent narrows the executable frontier only while that provider is available.

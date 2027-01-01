@@ -485,8 +485,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason,
         buildDisplayProjection: Bool = true,
-        isCurrent: () -> Bool,
-        aroundApply: (() -> Void) -> Void = { $0() }
+        isCurrent: () -> Bool
     ) async -> Bool {
         let input = captureRefreshInput(
             for: session,
@@ -524,22 +523,56 @@ package enum AgentSessionTranscriptRefreshRuntime {
         session.derivedTranscriptRefreshTask = nil
         session.pendingSourceItemsMutationSummary = nil
         session.pendingDerivedTranscriptRefreshReason = nil
-        aroundApply {
-            applyDerivedTranscriptRefreshOutput(
-                output,
-                input: input,
-                to: session,
-                refreshSignpost: refreshSignpost,
-                refreshStartedAt: refreshStartedAt
-            )
-        }
+        applyDerivedTranscriptRefreshOutput(
+            output,
+            input: input,
+            to: session,
+            refreshSignpost: refreshSignpost,
+            refreshStartedAt: refreshStartedAt
+        )
         return true
+    }
+
+    /// Compute against the proposed terminal state without changing the running session. The
+    /// result is consumed only after the barrier has validated the attempt and installed that state.
+    static func prepareTerminalRefresh(
+        for session: AgentTabSession,
+        terminalState: AgentSessionRunState,
+        buildDisplayProjection: Bool
+    ) async -> AgentDispatchCondition {
+        let generation = session.derivedTranscriptRefreshGeneration
+        let reason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
+        let input = captureRefreshInput(
+            for: session,
+            reason: reason,
+            buildDisplayProjection: buildDisplayProjection,
+            terminalState: terminalState
+        )
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let output = await computeDerivedTranscriptRefreshOffMain(input)
+        return {
+            guard session.derivedTranscriptRefreshGeneration == generation,
+                  session.pendingDerivedTranscriptRefreshReason ?? .liveMutation == reason,
+                  matchesRefreshInput(input, session: session)
+            else { return false }
+
+            session.derivedTranscriptRefreshGeneration &+= 1
+            session.derivedTranscriptRefreshTask?.cancel()
+            session.derivedTranscriptRefreshTask = nil
+            session.pendingSourceItemsMutationSummary = nil
+            session.pendingDerivedTranscriptRefreshReason = nil
+            applyDerivedTranscriptRefreshOutput(
+                output, input: input, to: session, refreshSignpost: nil, refreshStartedAt: startedAt
+            )
+            return true
+        }
     }
 
     private static func captureRefreshInput(
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason,
-        buildDisplayProjection: Bool
+        buildDisplayProjection: Bool,
+        terminalState: AgentSessionRunState? = nil
     ) -> RefreshInput {
         let existingTranscript = session.transcript
         let viewportState = session.transcriptViewportState
@@ -556,7 +589,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             workingItemsSnapshot: session.items,
             sourceItemsRevisionAtStart: session.sourceItemsRevision,
             nextSequenceIndex: session.nextSequenceIndex,
-            runState: session.runState,
+            runState: terminalState ?? session.runState,
             selectedAgent: session.selectedAgent,
             hasPendingQuestionUI: session.hasPendingQuestionUI,
             hasPendingAskUser: session.pendingAskUser != nil,

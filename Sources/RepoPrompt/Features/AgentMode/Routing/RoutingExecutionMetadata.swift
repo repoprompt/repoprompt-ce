@@ -15,6 +15,8 @@ struct RoutingExecutionMetadataSnapshot: Equatable {
 
     let scope: Scope
     let models: [RoutingExecutionModelMetadata]
+    /// The catalog can advertise a real option that has no executable routing definition.
+    let hasNonPlaceholderOption: Bool
 
     func contains(_ target: AgentRoutingExecutableTarget) -> Bool {
         models.contains { model in
@@ -47,11 +49,13 @@ struct RoutingExecutionMetadataAdapter {
             surface.allows($0) && AgentModelCatalog.isAgentAvailable($0, availability: availability)
         }
         var revision = StableCatalogRevision()
+        var hasNonPlaceholderOption = false
         var models: [RoutingExecutionModelMetadata] = []
         for provider in providers {
             let options = modelOptions(provider, availability)
             revision.append(provider.rawValue)
             for option in options {
+                if !option.isPlaceholderDefault { hasNonPlaceholderOption = true }
                 revision.append(option.rawValue)
                 revision.append(option.displayName)
                 revision.append(option.isPlaceholderDefault ? "placeholder" : "model")
@@ -75,7 +79,8 @@ struct RoutingExecutionMetadataAdapter {
                 allowedProviders: allowedProviders,
                 catalogRevision: revision.value
             ),
-            models: models
+            models: models,
+            hasNonPlaceholderOption: hasNonPlaceholderOption
         )
     }
 

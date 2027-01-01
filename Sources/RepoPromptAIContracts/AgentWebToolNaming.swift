@@ -36,11 +36,11 @@ package enum AgentWebToolCanonicalNames {
     }
 
     package static func canonicalToolCardName(_ raw: String?) -> String? {
-        guard let raw = AgentToolNamePolicy.accepted(raw) else { return nil }
-        guard let normalized = normalizedCandidateRoot(raw) else { return nil }
+        guard let raw, let normalized = normalizedCandidateRoot(raw) else { return nil }
         if isNormalizedWebSearchName(normalized) { return "search" }
         if isNormalizedWebReadName(normalized) { return "web_read" }
-        if let suffix = lastDotComponent(of: normalized) {
+        if let component = lastDotComponent(of: normalized) {
+            let suffix = normalizedName(component)
             if isNormalizedWebSearchName(suffix) { return "search" }
             if isNormalizedWebReadName(suffix) { return "web_read" }
         }
@@ -60,11 +60,11 @@ package enum AgentWebToolCanonicalNames {
     package static func isExcludedNonWebName(raw: String?, normalized: String?) -> Bool {
         if let raw, let root = normalizedCandidateRoot(raw) {
             if isNormalizedExcludedNonWebName(root) { return true }
-            if let suffix = lastDotComponent(of: root), isNormalizedExcludedNonWebName(suffix) { return true }
+            if let suffix = lastDotComponent(of: root), isNormalizedExcludedNonWebName(normalizedName(suffix)) { return true }
         }
         if let normalized, let root = normalizedCandidateRoot(normalized) {
             if isNormalizedExcludedNonWebName(root) { return true }
-            if let suffix = lastDotComponent(of: root), isNormalizedExcludedNonWebName(suffix) { return true }
+            if let suffix = lastDotComponent(of: root), isNormalizedExcludedNonWebName(normalizedName(suffix)) { return true }
         }
         return false
     }
@@ -130,6 +130,10 @@ package enum AgentWebToolCanonicalNames {
     private static func lastDotComponent(of normalized: String) -> String? {
         let utf8 = normalized.utf8
         guard utf8.contains(UInt8(ascii: ".")) else { return nil }
+        if utf8.contains(where: { $0 >= 0x80 }) {
+            // Split on complete Characters, including when a dot is part of a grapheme.
+            return normalized.split(separator: ".").last.map(String.init)
+        }
         var end = utf8.endIndex
         while end > utf8.startIndex {
             let prev = utf8.index(before: end)

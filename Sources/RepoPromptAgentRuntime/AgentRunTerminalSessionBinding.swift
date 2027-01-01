@@ -14,6 +14,10 @@ package extension AgentRunTerminalObservationDelegate {
     }
 }
 
+/// Only the immutable transcript calculation can suspend. The returned publication step runs
+/// after the active attempt ends, synchronously with capture of the terminal revision.
+package typealias AgentRunTerminalPublicationStep = AgentSessionDispatch<Void>
+
 /// Exact-object-bound capabilities used by the terminal settlement spine.
 ///
 /// This protocol carries no concrete app session class and performs no lookup by
@@ -49,7 +53,8 @@ package protocol AgentRunTerminalSessionBinding: AnyObject {
         disposition: DomainAgentRunAttachmentTurnDisposition
     )
     func setAgentRunInactive()
-    func prepareTerminalPublication() async
+    /// A nil step rejects a writer whose authority changed during preparation.
+    func prepareTerminalPublication(for terminalState: AgentSessionRunState) async -> AgentRunTerminalPublicationStep?
     func makeTerminalPublicationEnvelope(
         ownership: AgentRunOwnership,
         terminalState: AgentSessionRunState,

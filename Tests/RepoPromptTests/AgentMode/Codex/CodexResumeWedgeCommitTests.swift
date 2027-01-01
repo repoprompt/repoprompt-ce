@@ -2907,6 +2907,61 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(session.providerCleanupHandle?.rolloutPath, Self.oldRolloutPath, file: file, line: line)
     }
 
+    #if DEBUG
+        func testStopDuringCodexTerminalRefreshSettlesOneAttemptAndRunsTeardownOnce() async throws {
+            let fixture = makeFixture(restored: true, [], shouldManageCodexTooling: false)
+            let session = fixture.session
+            let owner = try XCTUnwrap(session.activeRunOwnership)
+            fixture.viewModel.test_setAllowsScheduledDerivedTranscriptRefreshWithoutPromptManager(true)
+            session.setItemsSilently([
+                .user("Complete this run", sequenceIndex: 0),
+                .assistant("Final reply", sequenceIndex: 1)
+            ], reason: .testOverride)
+            var teardowns = 0
+            session.installRunAttemptTerminalResources(ownership: owner) { _ in
+                { teardowns += 1 }
+            }
+
+            let gate = TestReleaseFence(name: "Codex completion transcript")
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                await gate.enterAndWait()
+            }
+            defer {
+                AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+                gate.release()
+            }
+            let finishing = Task {
+                await fixture.coordinator.finalizeCodexRun(session, turnStatus: .completed, reason: "test.stopOverlap")
+            }
+            guard await gate.waitUntilEntered() else {
+                gate.release()
+                await finishing.value
+                return
+            }
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+            guard !session.terminalCommitInProgress else {
+                gate.release()
+                await finishing.value
+                return XCTFail("Background preparation must not exclude Stop")
+            }
+            let drain = session.providerTerminalDrainGeneration
+            await fixture.viewModel.runService.cancelRun(
+                tabID: session.tabID, session: session, completion: .terminalTeardownCompleted, origin: .explicitStop
+            )
+            let stopped = session.lastTerminalCommitRevision
+            gate.release()
+            await finishing.value
+
+            XCTAssertGreaterThan(session.providerTerminalDrainGeneration, drain)
+            XCTAssertEqual(stopped?.terminalState, .cancelled)
+            XCTAssertEqual(stopped?.ownership, owner)
+            XCTAssertEqual(session.lastTerminalCommitRevision, stopped)
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertFalse(session.terminalCommitInProgress)
+            XCTAssertEqual(teardowns, 1)
+        }
+    #endif
+
     func testResumeTimeoutRejectsSendWithOneActionableFailureAndPreservesThread() async throws {
         let fixture = makeFixture(restored: true, [[.timeout], [.timeout], [.discoveryFailure]], authRecovery: MonitorStubCodexAuthRecovery())
         var notifications: [String?] = []
@@ -5070,7 +5125,10 @@ private final class CodexTestTerminalSessionBinding: AgentRunTerminalSessionBind
     func cancelPendingInteractions(reviewReason _: String) {}
     func finalizeAttachments(reservationID _: UUID?, disposition _: DomainAgentRunAttachmentTurnDisposition) {}
     func setAgentRunInactive() {}
-    func prepareTerminalPublication() async {}
+    func prepareTerminalPublication(for _: AgentSessionRunState) async -> AgentRunTerminalPublicationStep? {
+        {}
+    }
+
     func makeTerminalPublicationEnvelope(
         ownership _: AgentRunOwnership,
         terminalState _: AgentSessionRunState,

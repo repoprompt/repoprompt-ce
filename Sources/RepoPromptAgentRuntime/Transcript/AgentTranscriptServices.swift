@@ -697,12 +697,19 @@ package enum AgentTranscriptIO {
         guard containsUTF8Literal(utf8, "\"status\"") else {
             return false
         }
-        return containsASCIIFoldedUTF8Literal(utf8, "running")
-            || containsASCIIFoldedUTF8Literal(utf8, "in_progress")
-            || containsASCIIFoldedUTF8Literal(utf8, "pending")
+        return containsUTF8Literal(utf8, "running", foldingASCII: true)
+            || containsUTF8Literal(utf8, "in_progress", foldingASCII: true)
+            || containsUTF8Literal(utf8, "pending", foldingASCII: true)
     }
 
-    private static func containsUTF8Literal(_ haystack: String.UTF8View, _ needle: StaticString) -> Bool {
+    private static func containsUTF8Literal(
+        _ haystack: String.UTF8View,
+        _ needle: StaticString,
+        foldingASCII: Bool = false
+    ) -> Bool {
+        func normalized(_ byte: UInt8) -> UInt8 {
+            foldingASCII && byte >= 65 && byte <= 90 ? byte + 32 : byte
+        }
         let needleCount = needle.utf8CodeUnitCount
         guard needleCount > 0, haystack.count >= needleCount else { return false }
         return needle.withUTF8Buffer { needleBytes in
@@ -711,46 +718,12 @@ package enum AgentTranscriptIO {
             let lastStartOffset = haystack.count - needleCount
             var offset = 0
             while offset <= lastStartOffset {
-                if haystack[index] == first {
+                if normalized(haystack[index]) == first {
                     var h = haystack.index(after: index)
                     var matched = true
                     var n = 1
                     while n < needleCount {
-                        if haystack[h] != needleBytes[n] {
-                            matched = false
-                            break
-                        }
-                        h = haystack.index(after: h)
-                        n += 1
-                    }
-                    if matched { return true }
-                }
-                index = haystack.index(after: index)
-                offset += 1
-            }
-            return false
-        }
-    }
-
-    private static func containsASCIIFoldedUTF8Literal(_ haystack: String.UTF8View, _ loweredNeedle: StaticString) -> Bool {
-        let needleCount = loweredNeedle.utf8CodeUnitCount
-        guard needleCount > 0, haystack.count >= needleCount else { return false }
-        return loweredNeedle.withUTF8Buffer { needleBytes in
-            let first = needleBytes[0]
-            var index = haystack.startIndex
-            let lastStartOffset = haystack.count - needleCount
-            var offset = 0
-            while offset <= lastStartOffset {
-                let rawByte = haystack[index]
-                let folded = (rawByte >= 65 && rawByte <= 90) ? (rawByte + 32) : rawByte
-                if folded == first {
-                    var h = haystack.index(after: index)
-                    var matched = true
-                    var n = 1
-                    while n < needleCount {
-                        let b = haystack[h]
-                        let fb = (b >= 65 && b <= 90) ? (b + 32) : b
-                        if fb != needleBytes[n] {
+                        if normalized(haystack[h]) != needleBytes[n] {
                             matched = false
                             break
                         }

@@ -891,8 +891,9 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
     }
 
     #if DEBUG
-        func testPrepareTerminalPublicationAsyncRunsOffMainAndRefreshesCanonicalTranscript() async {
+        func testPrepareTerminalPublicationAsyncRunsOffMainAndRefreshesCanonicalTranscript() async throws {
             let (scope, session) = makeLoadedWriter()
+            session.runState = .running
             session.setItemsSilently([
                 .user("Finish turn", sequenceIndex: 0),
                 .assistant("Completed reply", sequenceIndex: 1)
@@ -906,7 +907,12 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
                 AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
             }
 
-            await scope.observation.prepareTerminalPublicationAsync(for: session)
+            let step = await scope.observation.prepareTerminalPublicationAsync(for: session, terminalState: .completed)
+            XCTAssertEqual(session.runState, .running)
+            XCTAssertTrue(session.transcript.turns.isEmpty)
+            session.runState = .completed
+            try XCTUnwrap(step)()
+            XCTAssertEqual(session.derivedTranscriptSyncState?.runState, .completed)
 
             XCTAssertEqual(
                 observedOnMain.withLock { $0 },
@@ -916,8 +922,75 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
             XCTAssertEqual(session.transcript.turns.count, 1)
             XCTAssertEqual(session.transcript.turns.first?.allActivities.last?.text, "Completed reply")
             // Second call with unchanged state must reuse the synchronized transcript with zero extra off-main work.
-            await scope.observation.prepareTerminalPublicationAsync(for: session)
+            let repeatStep = await scope.observation.prepareTerminalPublicationAsync(for: session, terminalState: .completed)
+            try XCTUnwrap(repeatStep)()
             XCTAssertEqual(observedOnMain.withLock { $0 }, [false])
+        }
+
+        func testTerminalPreparationRejectsReplacedWriterDuringComputation() async {
+            let (scope, session) = makeLoadedWriter()
+            session.runState = .running
+            session.setItemsSilently([.user("Original turn", sequenceIndex: 0)], reason: .testOverride)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                await MainActor.run {
+                    scope.removeSession(tabID: session.tabID)
+                    scope.installSession(session)
+                }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            let step = await scope.observation.prepareTerminalPublicationAsync(for: session, terminalState: .completed)
+            XCTAssertNil(step)
+            XCTAssertTrue(session.transcript.turns.isEmpty)
+        }
+
+        func testTerminalPreparationAllowsCleanupButSkipsProjectionForConflictingWriter() async throws {
+            let (scope, session) = makeLoadedWriter()
+            let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+            let peer = scope.store.makeScope()
+            let other = peer.makeSession(tabID: UUID())
+            other.installPersistentSessionBinding(.init(tabID: other.tabID, sessionID: binding.sessionID, workspaceID: binding.workspaceID))
+            session.runState = .running
+            session.setItemsSilently([.user("Original turn", sequenceIndex: 0)], reason: .testOverride)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                await MainActor.run { peer.installSession(other) }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+
+            let step = await scope.observation.prepareTerminalPublicationAsync(for: session, terminalState: .completed)
+            guard case .conflicting = scope.resolveWriter(sessionID: binding.sessionID) else {
+                return XCTFail("Expected the concurrent writer to block projection")
+            }
+            session.runState = .completed
+            try XCTUnwrap(step)()
+            XCTAssertTrue(session.transcript.turns.isEmpty)
+            XCTAssertTrue(other.transcript.turns.isEmpty)
+        }
+
+        func testTerminalPreparationRechecksDisplayDemandAtPublication() async throws {
+            let (scope, session) = makeLoadedWriter()
+            session.runState = .running
+            session.setItemsSilently([.user("Visible at settlement", sequenceIndex: 0)], reason: .testOverride)
+            let step = await scope.observation.prepareTerminalPublicationAsync(for: session, terminalState: .completed)
+            let reader = scope.presentation.observeTranscriptChanges(for: session) {}
+            defer { reader.cancel() }
+            session.runState = .completed
+            try XCTUnwrap(step)()
+            XCTAssertEqual(session.workingTranscriptProjection.workingRows.map(\.text), ["Visible at settlement"])
+            XCTAssertEqual(session.displayProjectionSyncState?.runState, .completed)
+        }
+
+        func testTerminalPreparationUsesSourceAfterFinalCleanup() async throws {
+            let (scope, session) = makeLoadedWriter()
+            session.runState = .running
+            let user = AgentChatItem.user("Run", sequenceIndex: 0)
+            session.setItemsSilently([user], reason: .testOverride)
+            let step = await scope.observation.prepareTerminalPublicationAsync(for: session, terminalState: .failed)
+            session.setItemsSilently([user, .error("Late failure", sequenceIndex: 1)], reason: .testOverride)
+            session.runState = .failed
+            try XCTUnwrap(step)()
+            XCTAssertEqual(AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: true), "Late failure")
+            XCTAssertEqual(session.derivedTranscriptSyncState?.runState, .failed)
         }
     #endif
 
