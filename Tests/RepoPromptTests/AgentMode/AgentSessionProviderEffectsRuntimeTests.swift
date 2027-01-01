@@ -1495,7 +1495,7 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
                 func cancelPendingInteractions(reviewReason _: String) {}
                 func finalizeAttachments(reservationID _: UUID?, disposition _: DomainAgentRunAttachmentTurnDisposition) {}
                 func setAgentRunInactive() {}
-                func prepareTerminalPublication() {}
+                func prepareTerminalPublication() async {}
                 func makeTerminalPublicationEnvelope(
                     ownership owner: AgentRunOwnership,
                     terminalState state: AgentSessionRunState,

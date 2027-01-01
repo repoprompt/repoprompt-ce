@@ -49,7 +49,7 @@ package protocol AgentRunTerminalSessionBinding: AnyObject {
         disposition: DomainAgentRunAttachmentTurnDisposition
     )
     func setAgentRunInactive()
-    func prepareTerminalPublication()
+    func prepareTerminalPublication() async
     func makeTerminalPublicationEnvelope(
         ownership: AgentRunOwnership,
         terminalState: AgentSessionRunState,

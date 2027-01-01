@@ -189,6 +189,21 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
         XCTAssertNil(weakTransient, "AttributedTextMeasuredHeightCache must not strongly retain NSAttributedString keys")
     }
 
+    func testMeasuredHeightCacheBatchEvictionBoundsCapacityAndPreservesHotEntries() {
+        let cache = AttributedTextMeasuredHeightCache()
+        let retained = (0 ..< 520).map { NSAttributedString(string: "Line \($0)") }
+        for index in 0 ..< 512 {
+            cache.store(CGFloat(index + 1), for: retained[index], width: 600)
+        }
+        // Touch the first entry so it becomes hot before triggering batched LRU eviction.
+        XCTAssertEqual(cache.lookup(retained[0], width: 600), 1)
+        // Storing the 513th entry triggers batched eviction down to target, keeping hot + newest entries.
+        cache.store(513, for: retained[512], width: 600)
+        XCTAssertEqual(cache.lookup(retained[0], width: 600), 1, "Recently accessed entry must survive batched eviction")
+        XCTAssertEqual(cache.lookup(retained[512], width: 600), 513, "Newly stored entry must survive batched eviction")
+        XCTAssertNil(cache.lookup(retained[1], width: 600), "Oldest cold entry must be evicted when capacity is exceeded")
+    }
+
     func testStreamingCompilePolicyAndAppendDelta() {
         let now = Date(timeIntervalSinceReferenceDate: 1000)
         let baseText = String(repeating: "a", count: 12000)

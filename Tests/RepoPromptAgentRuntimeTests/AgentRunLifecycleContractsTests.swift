@@ -176,7 +176,7 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
             func cancelPendingInteractions(reviewReason _: String) {}
             func finalizeAttachments(reservationID _: UUID?, disposition _: DomainAgentRunAttachmentTurnDisposition) {}
             func setAgentRunInactive() {}
-            func prepareTerminalPublication() {}
+            func prepareTerminalPublication() async {}
             func makeTerminalPublicationEnvelope(
                 ownership _: AgentRunOwnership,
                 terminalState _: AgentSessionRunState,

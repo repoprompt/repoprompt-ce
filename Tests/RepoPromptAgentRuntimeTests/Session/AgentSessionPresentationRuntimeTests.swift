@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -888,6 +889,37 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(secondRuntime.projection, firstRuntime.projection)
         XCTAssertEqual(secondRuntime.visibleToolResultRowIDs, firstRuntime.visibleToolResultRowIDs)
     }
+
+    #if DEBUG
+        func testPrepareTerminalPublicationAsyncRunsOffMainAndRefreshesCanonicalTranscript() async {
+            let (scope, session) = makeLoadedWriter()
+            session.setItemsSilently([
+                .user("Finish turn", sequenceIndex: 0),
+                .assistant("Completed reply", sequenceIndex: 1)
+            ], reason: .testOverride)
+
+            let observedOnMain = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { isMain in
+                observedOnMain.withLock { $0.append(isMain) }
+            }
+            defer {
+                AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+            }
+
+            await scope.observation.prepareTerminalPublicationAsync(for: session)
+
+            XCTAssertEqual(
+                observedOnMain.withLock { $0 },
+                [false],
+                "prepareTerminalPublicationAsync must compute derived refresh off MainActor"
+            )
+            XCTAssertEqual(session.transcript.turns.count, 1)
+            XCTAssertEqual(session.transcript.turns.first?.allActivities.last?.text, "Completed reply")
+            // Second call with unchanged state must reuse the synchronized transcript with zero extra off-main work.
+            await scope.observation.prepareTerminalPublicationAsync(for: session)
+            XCTAssertEqual(observedOnMain.withLock { $0 }, [false])
+        }
+    #endif
 
     @MainActor
     private final class Events {

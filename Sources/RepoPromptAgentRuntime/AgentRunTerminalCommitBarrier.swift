@@ -342,7 +342,7 @@ package final class AgentRunTerminalCommitBarrier {
             source: request.source
         )
         binding.setAgentRunInactive()
-        binding.prepareTerminalPublication()
+        await binding.prepareTerminalPublication()
         if let runID = request.expectedRunID, let terminalTurnID {
             binding.retainProcessRunIdentity(runID, terminalTurnID: terminalTurnID)
         }

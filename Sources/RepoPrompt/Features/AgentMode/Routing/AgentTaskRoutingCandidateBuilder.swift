@@ -394,6 +394,42 @@ struct AgentTaskRoutingCandidateBuilder {
         return false
     }
 
+    /// Single-pass availability probe for status pills: checks the configured preferred provider
+    /// first without eagerly enumerating model options for all other providers.
+    func hasAvailableTarget(
+        for scope: AgentTaskRoutingScope,
+        configuration: AgentTaskRouterConfiguration,
+        availability: AgentModelCatalog.AvailabilityContext,
+        surface: AgentModelCatalog.AgentSelectionSurface = .general
+    ) -> Bool {
+        let preferred = scope == .primarySession ? configuration.primaryProvider : configuration.subagentProvider
+        if let preferred,
+           Self.curatedProviders.contains(preferred),
+           surface.allows(preferred),
+           AgentModelCatalog.isAgentAvailable(preferred, availability: availability)
+        {
+            let snapshot = capture(allowedProviders: [preferred], availability: availability, surface: surface)
+            if !Self.executableModels(in: snapshot).isEmpty {
+                return true
+            }
+            if !AgentModelCatalog.options(for: preferred, availability: availability)
+                .filter({ !$0.isPlaceholderDefault }).isEmpty
+            {
+                // Preferred provider is available (so `providers(for:)` narrows to `[preferred]`),
+                // yet produced no executable routing targets.
+                return false
+            }
+        }
+        for provider in Self.curatedProviders where provider != preferred
+            && surface.allows(provider)
+            && AgentModelCatalog.isAgentAvailable(provider, availability: availability)
+        {
+            let snapshot = capture(allowedProviders: [provider], availability: availability, surface: surface)
+            if !Self.executableModels(in: snapshot).isEmpty { return true }
+        }
+        return false
+    }
+
     /// Saved scope intent narrows the executable frontier only while that provider is available.
     static func providers(
         for scope: AgentTaskRoutingScope,

@@ -225,6 +225,80 @@ package final class AgentSessionObservationRuntime {
         }
     }
 
+    /// Async terminal publication entry point used by `AgentRunTerminalCommitBarrier`.
+    /// Runs derived transcript refresh off `@MainActor` when coalesced refresh is enabled,
+    /// falling back synchronously only if the session mutated mid-flight so the terminal
+    /// publication envelope never observes a stale transcript.
+    package func prepareTerminalPublicationAsync(for session: AgentTabSession) async {
+        guard let scope, let sessionID = session.activeAgentSessionID else { return }
+        let resolution = scope.resolveWriter(sessionID: sessionID)
+        guard case let .unique(writer) = resolution, writer.scope === scope, writer.session === session else {
+            if case .conflicting = resolution, let membership = session.derivedTranscriptRefreshMembership,
+               scope.holds(membership, for: session)
+            {
+                session.derivedTranscriptRefreshTask?.cancel()
+            }
+            return
+        }
+        if session.runState == .failed || session.runState == .cancelled
+            || (session.selectedAgent.acpProviderID != nil && session.acpController == nil)
+        {
+            scope.drafts.recoverFileQueue(session, message: "Recovered queued messages after the run ended")
+            guard writer.isCurrent else { return }
+        }
+        scope.presentation.prepareTerminalPublication(session)
+        guard writer.isCurrent else { return }
+        let needsDisplay = scope.presentation.hasTranscriptDisplayReaders(for: session)
+        guard canSynchronizeDerivedTranscript(for: session) else { return }
+        guard !session.items.isEmpty || !session.transcript.turns.isEmpty
+            || session.displayProjectionTranscriptRevision != nil else { return }
+        let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session, transcript: session.transcript)
+        let canReuse = needsDisplay
+            ? AgentSessionTranscriptRefreshRuntime.canReuseDisplayProjection(for: session, projectionProtection: protection)
+            : AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(for: session, projectionProtection: protection)
+        guard !canReuse else { return }
+        guard coalescesDerivedRefresh() else {
+            scope.presentation.withActiveUISyncSuppressed {
+                _ = catchUpDerivedTranscriptIfNeeded(
+                    for: session,
+                    reason: .liveMutation,
+                    requireDisplayProjection: needsDisplay,
+                    publishPresentation: false
+                )
+            }
+            return
+        }
+
+        session.derivedTranscriptRefreshGeneration &+= 1
+        session.derivedTranscriptRefreshTask?.cancel()
+        session.derivedTranscriptRefreshTask = nil
+        let generation = session.derivedTranscriptRefreshGeneration
+        let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
+        let applied = await AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptStateOffMain(
+            for: session,
+            reason: scheduledReason,
+            buildDisplayProjection: needsDisplay,
+            isCurrent: {
+                writer.isCurrent && session.derivedTranscriptRefreshGeneration == generation
+            },
+            aroundApply: { apply in
+                scope.presentation.withActiveUISyncSuppressed {
+                    apply()
+                }
+            }
+        )
+        guard !applied, writer.isCurrent else { return }
+        let latestNeedsDisplay = scope.presentation.hasTranscriptDisplayReaders(for: session)
+        scope.presentation.withActiveUISyncSuppressed {
+            _ = catchUpDerivedTranscriptIfNeeded(
+                for: session,
+                reason: .liveMutation,
+                requireDisplayProjection: latestNeedsDisplay,
+                publishPresentation: false
+            )
+        }
+    }
+
     @discardableResult
     package func catchUpDerivedTranscriptIfNeeded(
         for session: AgentTabSession,

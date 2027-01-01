@@ -485,7 +485,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason,
         buildDisplayProjection: Bool = true,
-        isCurrent: () -> Bool
+        isCurrent: () -> Bool,
+        aroundApply: (() -> Void) -> Void = { $0() }
     ) async -> Bool {
         let input = captureRefreshInput(
             for: session,
@@ -523,13 +524,15 @@ package enum AgentSessionTranscriptRefreshRuntime {
         session.derivedTranscriptRefreshTask = nil
         session.pendingSourceItemsMutationSummary = nil
         session.pendingDerivedTranscriptRefreshReason = nil
-        applyDerivedTranscriptRefreshOutput(
-            output,
-            input: input,
-            to: session,
-            refreshSignpost: refreshSignpost,
-            refreshStartedAt: refreshStartedAt
-        )
+        aroundApply {
+            applyDerivedTranscriptRefreshOutput(
+                output,
+                input: input,
+                to: session,
+                refreshSignpost: refreshSignpost,
+                refreshStartedAt: refreshStartedAt
+            )
+        }
         return true
     }
 
