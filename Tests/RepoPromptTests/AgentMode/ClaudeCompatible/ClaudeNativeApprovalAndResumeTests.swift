@@ -1471,7 +1471,9 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let existing = try XCTUnwrap(ClaudeCLIUsageRecord.extract(Data(#"{"rate_limits":{"five_hour":{"used_percentage":14}}}"#.utf8)))
         let replacement = try XCTUnwrap(ClaudeCLIUsageRecord.extract(Data(#"{"rate_limits":{"five_hour":{"used_percentage":84}}}"#.utf8)))
         let profile = ClaudeUsageCredentialProfile.current()
-        let cache = ClaudeCLIUsageCache(root: root)
+        // Settings creates its parent with ordinary permissions. The usage cache owns a private directory.
+        let usageRoot = root.appendingPathComponent("usage", isDirectory: true)
+        let cache = ClaudeCLIUsageCache(root: usageRoot)
         try cache.save(existing, profileID: profile.id)
         settings.setUsageLimitsDisplayEnabled(true)
         var source: ClaudeCLIUsageSource?
@@ -1480,7 +1482,7 @@ final class ClaudeUsageSetupTests: XCTestCase {
             managedAuthTransitions: { AsyncStream { $0.finish() } },
             settingsStore: settings,
             claudeSourceFactory: { readConsent, advisoryConsent in
-                let value = ClaudeCLIUsageSource(root: root, collect: { _, _ in replacement }, consentProvider: readConsent, advisoryConsentProvider: advisoryConsent)
+                let value = ClaudeCLIUsageSource(root: usageRoot, collect: { _, _ in replacement }, consentProvider: readConsent, advisoryConsentProvider: advisoryConsent)
                 source = value
                 return value
             }
@@ -1491,7 +1493,7 @@ final class ClaudeUsageSetupTests: XCTestCase {
         settings.setUsageLimitsDisplayEnabled(false)
         runtime.applyAcquisitionConsent()
         try await AsyncTestWait.waitUntil("Claude cache removed after disabling usage") {
-            !FileManager.default.fileExists(atPath: root.appendingPathComponent("cache.json").path)
+            !FileManager.default.fileExists(atPath: usageRoot.appendingPathComponent("cache.json").path)
         }
         settings.setUsageLimitsDisplayEnabled(true)
         runtime.applyAcquisitionConsent()
@@ -1499,6 +1501,8 @@ final class ClaudeUsageSetupTests: XCTestCase {
         XCTAssertNil(after)
         let refreshed = try await connected.read(.init(userInitiated: true))
         XCTAssertEqual(refreshed, replacement.snapshot(profileID: profile.id))
+        let recached = await connected.cachedSnapshot()
+        XCTAssertEqual(recached, refreshed)
         withExtendedLifetime(runtime) {}
     }
 
