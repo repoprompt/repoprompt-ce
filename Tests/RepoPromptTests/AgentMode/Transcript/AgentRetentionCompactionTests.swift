@@ -1325,17 +1325,27 @@ import RepoPromptAgentRuntime
             let host: HostedCountingView
             let recorder: HostedRenderWitnessRecorder
 
-            /// Match the terminal barrier's preparation and binding update. A direct
-            /// refresh cancels pending work without publishing to the active reader
-            /// and unnecessarily constructs a display projection for every hidden tab.
+            /// Use the runtime preparation step while the replay still owns the run.
+            /// The full terminal barrier would start persistence before the scripted save hold.
             @MainActor
-            func finishReplay(_ session: AgentTabSession) {
+            func finishReplay(_ session: AgentTabSession) async -> Bool {
+                let scope = viewModel.runtimeSessionStore
+                guard let runID = session.runID, let ownership = session.activeRunOwnership,
+                      let sessionID = session.activeAgentSessionID,
+                      case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
+                      writer.scope === scope, writer.session === session
+                else { return false }
+
                 viewModel.streamRuntime.flushPendingAssistantDelta(session)
                 viewModel.streamRuntime.endActiveAssistantSegment(session)
+                guard let publish = await scope.observation.prepareTerminalPublicationAsync(for: session, terminalState: .completed),
+                      writer.isCurrent, session.runID == runID, session.activeRunOwnership == ownership, session.runState == .running
+                else { return false }
+
                 session.runState = .completed
-                let scope = viewModel.runtimeSessionStore
-                scope.observation.prepareTerminalPublication(for: session)
+                publish()
                 scope.presentation.bindingChanged(session)
+                return true
             }
 
             @MainActor
@@ -1523,6 +1533,7 @@ import RepoPromptAgentRuntime
             var lastArrival: UInt64 = 0
             var lastAdmission: UInt64 = 0
             var drained: UInt64 = 0
+            var saveStarted: UInt64 = 0
             var settled: UInt64 = 0
             var started: UInt64 = 0
 
@@ -1575,6 +1586,9 @@ import RepoPromptAgentRuntime
                     print("M10D_MISS scenario=\(scenario) run=\(run) reason=\(reason) count=\(count)")
                 }
                 if !admissionMS.isEmpty {
+                    guard drained <= saveStarted, saveStarted <= settled else {
+                        return XCTFail("Required saves must start after script drain and before durable settlement")
+                    }
                     let lag = AgentM10DResponsivenessDiagnosticsTests.percentile(producerLagMS, 0.95)
                     let delay = AgentM10DResponsivenessDiagnosticsTests.percentile(admissionMS, 0.95)
                     func elapsed(_ nanos: UInt64) -> String {
@@ -1584,7 +1598,7 @@ import RepoPromptAgentRuntime
                         "M10D_INGRESS scenario=\(scenario) run=\(run) ticks=\(admissionMS.count)",
                         "producerP95MS=\(String(format: "%.2f", lag)) admissionP95MS=\(String(format: "%.2f", delay))",
                         "lastArrivalMS=\(elapsed(lastArrival)) lastAdmissionMS=\(elapsed(lastAdmission))",
-                        "drainedMS=\(elapsed(drained)) settledMS=\(elapsed(settled))"
+                        "drainedMS=\(elapsed(drained)) saveStartedMS=\(elapsed(saveStarted)) settledMS=\(elapsed(settled))"
                     ]
                     print(fields.joined(separator: " "))
                 }
@@ -2106,7 +2120,13 @@ import RepoPromptAgentRuntime
                 state.record(ReplayTick(index: index, target: arrival, arrival: arrival, payloads: [delta]))
                 harness.viewModel.streamRuntime.enqueueAssistantDelta(delta, session: session)
             }
-            harness.finishReplay(session)
+            guard await harness.finishReplay(session) else {
+                state.done = true
+                recorder.signalWaiters()
+                await witness.value
+                await harness.teardown()
+                return XCTFail("The control lost the active run during terminal preparation")
+            }
             let final = await harness.awaitFinalWatermark(
                 itemID: session.items.last(where: { $0.kind == .assistant })?.id, sessionIndex: 0, deltaIndex: 2
             )
@@ -2120,6 +2140,32 @@ import RepoPromptAgentRuntime
             let result = await harness.viewModel.persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: harness.workspace.id)
             if case let .failure(error) = result { XCTFail("Control save failed: \(error.message)") }
             try await verifyReplay(session, seed: seed, index: 0, request: "Witness", workspace: harness.workspace, count: 3)
+            await harness.teardown()
+        }
+
+        func testHostedInputWitnessRejectsRunReplacementDuringTerminalPreparation() async throws {
+            try requireOptIn()
+            let seed = Self.makeSavedCompactedSession(turnCount: 12, sessionID: UUID(), name: "Terminal fixture")
+            let harness = try await makeViewModelHarness(
+                storageDir: makeTempDirectory("Terminal"), sessionCount: 1, seedSessions: [seed], recorder: HostedRenderWitnessRecorder()
+            )
+            let tabID = harness.tabIDs[0]
+            let session = await harness.viewModel.ensureSessionReady(tabID: tabID)
+            await session.derivedTranscriptRefreshTask?.value
+            session.runState = .running
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "m10d.terminal")
+            let replacement = UUID()
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: tabID) { isMain in
+                XCTAssertFalse(isMain)
+                await MainActor.run { session.installRunID(replacement) }
+            }
+            let published = await harness.finishReplay(session)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: tabID, nil)
+
+            XCTAssertEqual(session.runID, replacement, "The replay must use the runtime's off-main terminal preparation")
+            XCTAssertFalse(published)
+            XCTAssertEqual(session.runState, .running)
             await harness.teardown()
         }
 
@@ -2374,10 +2420,16 @@ import RepoPromptAgentRuntime
                 await replayStream(harness: harness, sessions: [session], loopState: loopState, pacer: pacer)
 
                 // Terminal completion and durable save.
-                harness.finishReplay(session)
+                guard await harness.finishReplay(session) else {
+                    await finishHostedWitness(witnessTask, pacer: pacer, loopState: loopState, recorder: recorder)
+                    _ = probe.stop()
+                    await harness.teardown()
+                    return XCTFail("The replay lost the active run during terminal preparation")
+                }
                 session.saveDebounceTask?.cancel()
                 await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSession.id)
 
+                loopState.saveStarted = DispatchTime.now().uptimeNanoseconds
                 let saveResult = await harness.viewModel.persistenceRuntime.flushSaveRequired(
                     for: harness.tabIDs[0],
                     workspaceID: harness.workspace.id
@@ -2603,11 +2655,17 @@ import RepoPromptAgentRuntime
                 for (idx, session) in sessions.enumerated() {
                     XCTAssertEqual(session.runID, originalRunIDs[idx])
                     XCTAssertEqual(session.activeRunAttemptID, originalAttemptIDs[idx])
-                    harness.finishReplay(session)
+                    guard await harness.finishReplay(session) else {
+                        await finishHostedWitness(witnessTask, pacer: pacer, loopState: loopState, recorder: recorder)
+                        _ = probe.stop()
+                        await harness.teardown()
+                        return XCTFail("The replay lost the active run during terminal preparation")
+                    }
                     session.saveDebounceTask?.cancel()
                     await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSeedIDs[idx])
                 }
 
+                loopState.saveStarted = DispatchTime.now().uptimeNanoseconds
                 if exerciseLifetimeAndDelay {
                     saveDelay.armed = true
                     let delayedSaveTask = Task { @MainActor in
