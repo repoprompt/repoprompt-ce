@@ -1142,6 +1142,36 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             XCTAssertEqual(AgentTranscriptIO.flattenFullTranscript(transcript).last?.text, "In flight")
         }
 
+        func testExplicitFlushDuringRequiredWriteWithholdsDurableAcknowledgement() async throws {
+            let f = try Fixture()
+            let session = f.session
+            let persistence = f.scope.persistence
+            let save = persistence.saver
+            defer {
+                session.saveDebounceTask?.cancel()
+                persistence.saver = save
+                persistence.composition = nil
+                f.cleanUp()
+            }
+            try await f.commitInitialSave()
+            session.isDirty = true
+            persistence.saver = { payload, workspace, count in
+                let file = try await save(payload, workspace, count)
+                await persistence.flushSave(for: session.tabID)
+                return file
+            }
+
+            var phases: [AgentSessionRequiredSavePhase] = []
+            let result = await persistence.flushSaveRequired(writer: f.writer) { phases.append($0) }
+            guard case .failure = result else { return XCTFail("A newer explicit flush must supersede the returned write") }
+            XCTAssertEqual(phases, [.beforeWrite, .writeMayHaveCommitted, .writeReturned])
+            XCTAssertTrue(session.isDirty)
+
+            persistence.saver = save
+            try await persistence.flushSaveRequired(writer: f.writer).get()
+            XCTAssertFalse(session.isDirty)
+        }
+
         func testRequiredSaveRejectsTextBufferedAsTheWriteCommits() async throws {
             let f = try Fixture()
             let session = f.session

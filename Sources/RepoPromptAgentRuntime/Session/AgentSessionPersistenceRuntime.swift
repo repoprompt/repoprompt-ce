@@ -94,6 +94,11 @@ package final class AgentSessionPersistenceRuntime {
         case exact(AgentSessionRuntimeStore.Writer)
     }
 
+    package enum SaveTrigger {
+        case explicit
+        case debounce
+    }
+
     private func permits(_ expectation: WriterExpectation, tabID: UUID) -> Bool {
         switch expectation {
         case .currentOwner: true
@@ -323,7 +328,7 @@ package final class AgentSessionPersistenceRuntime {
             guard detachedFinalSaveFailure(for: session) == nil else { return }
             // The debounce follows source changes. A timed flush can still be waiting
             // for a live refresh and will schedule its own save when that text lands.
-            _ = await saveSessionCore(for: tabID, drainPendingAssistantDelta: false)
+            _ = await saveSessionCore(for: tabID, trigger: .debounce)
         }
     }
 
@@ -388,7 +393,7 @@ package final class AgentSessionPersistenceRuntime {
     package func saveSessionCore(
         for tabID: UUID, creationSave: SessionCreationSave? = nil,
         writer expectation: WriterExpectation = .currentOwner,
-        drainPendingAssistantDelta: Bool = true,
+        trigger: SaveTrigger = .explicit,
         operationIsCurrent: (() -> Bool)? = nil, observingPhase: ((RequiredSavePhase) -> Void)? = nil
     ) async -> AgentSessionSaveCoreResult {
         #if DEBUG
@@ -437,12 +442,12 @@ package final class AgentSessionPersistenceRuntime {
             }
             return nil
         }
-        let deltaOwner = drainPendingAssistantDelta && !session.pendingAssistantDelta.isEmpty
+        let deltaOwner = trigger == .explicit && !session.pendingAssistantDelta.isEmpty
             ? scope?.membership(of: session) : nil
         if let failure = admissionFailure() { return failure }
         // A fired timer may be suspended behind the display worker. An explicit save
         // must include its bytes even if the last committed source is still clean.
-        if drainPendingAssistantDelta, !session.pendingAssistantDelta.isEmpty {
+        if trigger == .explicit, !session.pendingAssistantDelta.isEmpty {
             guard let scope, let owner = deltaOwner, owner.isCurrent else {
                 return .deferred("The session changed before buffered text could be saved.")
             }
@@ -469,12 +474,15 @@ package final class AgentSessionPersistenceRuntime {
         let sessionID = admission.sessionID
         if let creation = admission.creation { effectiveCreationSave = .configured(creation) }
         let saveQueue = queue
-        guard saveQueue.begin(sessionID: sessionID) else {
+        let admitted = saveQueue.begin(sessionID: sessionID)
+        // An explicit flush supersedes the current write even if it has to queue.
+        // A coalesced timer already advanced the generation when its edit was scheduled.
+        if admitted || trigger == .explicit {
+            session.saveRequestGeneration &+= 1
+        }
+        guard admitted else {
             return .deferred("A save for this session is already in flight.")
         }
-        // Scheduling a new edit already invalidates stale writes. If the timer for
-        // the text we just drained fires during this write, it only requests a follow-up.
-        session.saveRequestGeneration &+= 1
         let creationOwnerID = effectiveCreationSave?.handle.ownerID
         if let creationOwnerID { session.activeCreationSaveOwnerID = creationOwnerID }
         defer {
