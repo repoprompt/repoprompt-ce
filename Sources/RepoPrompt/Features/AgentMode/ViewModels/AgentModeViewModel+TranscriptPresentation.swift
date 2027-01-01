@@ -175,7 +175,7 @@ extension AgentModeViewModel {
         ) else { return false }
         if let binding = session.persistentSessionBindingIdentity,
            let workspaceManager,
-           workspaceManager.activeAgentSessionID(forTabID: session.tabID) != binding.sessionID
+           workspaceManager.activeAgentSessionID(forTabID: session.tabID, inWorkspaceID: binding.workspaceID) != binding.sessionID
         { return false }
         return true
     }
@@ -276,7 +276,8 @@ extension AgentModeViewModel {
                 ))
             }
         #endif
-        guard contentChanged || performanceChanged || forceRevision else {
+        let nextScope = sessions[session.tabID] === session ? transcriptPresentationScope(for: session) : nil
+        guard contentChanged || performanceChanged || forceRevision || activeTranscriptPresentationScope != nextScope else {
             return false
         }
         #if DEBUG || EDIT_FLOW_PERF
@@ -287,7 +288,7 @@ extension AgentModeViewModel {
         let nextRevision = (contentChanged || forceRevision)
             ? currentSnapshot.revision &+ 1
             : currentSnapshot.revision
-        activeTranscriptPresentationScope = sessions[session.tabID] === session ? transcriptPresentationScope(for: session) : nil
+        activeTranscriptPresentationScope = nextScope
         activeTranscriptPresentation = AgentTranscriptPresentationSnapshot(
             tabID: candidateSnapshot.tabID,
             revision: nextRevision,
@@ -1062,6 +1063,7 @@ extension AgentModeViewModel {
         var invalidation: ActiveUIInvalidation = []
         var shouldRefreshSidebarForRunState = false
         let previousTranscriptPresentation = activeTranscriptPresentation
+        let previousScope = activeTranscriptPresentationScope
         let previousTranscriptSnapshot = ui.transcript.snapshot
         let previousRunInteractionSnapshot = ui.runInteraction.snapshot
 
@@ -1089,7 +1091,7 @@ extension AgentModeViewModel {
             if !displayCatchUpInFlight {
                 publishTranscriptPresentation(from: session)
             }
-            if activeTranscriptPresentation != previousTranscriptPresentation {
+            if activeTranscriptPresentationScope != previousScope || activeTranscriptPresentation != previousTranscriptPresentation {
                 invalidation.formUnion([.transcript, .runtimeMetrics, .runInteraction])
             }
             let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID

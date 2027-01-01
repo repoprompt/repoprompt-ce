@@ -7,14 +7,7 @@ import SwiftUI
 
 extension AgentModeChatDetailView {
     var chatTranscript: some View {
-        GeometryReader { geometry in
-            ScrollViewReader { proxy in
-                let viewport = transcriptViewport(proxy: proxy, geometry: geometry)
-                let lifecycle = observeTranscriptLifecycle(viewport, proxy: proxy)
-                let runState = observeTranscriptRunState(lifecycle, proxy: proxy)
-                observeTranscriptRestoration(runState, proxy: proxy)
-            }
-        }
+        AppKitTranscriptSurfaceView(detail: self, tabPool: transcriptTabPool)
     }
 
     private func transcriptViewport(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
@@ -770,7 +763,7 @@ extension AgentModeChatDetailView {
                         currentScope: bottomRevealScope,
                         activeTabID: agentModeVM.currentTabID,
                         destinationTabID: agentModeVM.ui.composer.pendingSubmissions[reveal.submissionID]?.destinationTabID,
-                        lastPresented: &lastPresentedPendingSendByTab
+                        lastPresented: &transcriptTabPool.lastPresentedPendingSendByTab
                     ) else { return }
                     pinToLiveBottom()
                     requestScroll(proxy, intent: .bottom(animated: false, reason: .userSendWhileDetached), immediate: true)
@@ -864,6 +857,16 @@ extension AgentModeChatDetailView {
             sessionID: currentTabID.flatMap { agentModeVM.sessions[$0]?.activeAgentSessionID },
             runtime: AgentSessionLinkRuntimeBridge.shared.delegationScopes
         )
+        activeInteractionCardView
+        AgentPendingComposerSubmissionView(composerUI: agentModeVM.ui.composer, tabID: currentTabID) { id in
+            Task { await agentModeVM.cancelPresentedComposerSubmission(id: id) }
+        }
+        bottomTarget
+        versionedBottomSentinel
+    }
+
+    @ViewBuilder
+    var activeInteractionCardView: some View {
         if let request = runInteractionSnapshot.pendingCodexHookReview {
             let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
             let runtime = agentModeVM.interactionRuntime
@@ -1055,16 +1058,11 @@ extension AgentModeChatDetailView {
             .id("activeWorktreeMergeConflict")
             .transition(.opacity)
         }
-        AgentPendingComposerSubmissionView(composerUI: agentModeVM.ui.composer, tabID: currentTabID) { id in
-            Task { await agentModeVM.cancelPresentedComposerSubmission(id: id) }
-        }
-        bottomTarget
-        versionedBottomSentinel
     }
 
     // MARK: - Structured Transcript Rows
 
-    struct TranscriptRenderContext {
+    struct TranscriptRenderContext: Equatable {
         let isContextBuilderQuestionActive: Bool
         let activeContextBuilderCallID: UUID?
         let activeContextBuilderResultID: UUID?
@@ -1075,10 +1073,24 @@ extension AgentModeChatDetailView {
 
     @ViewBuilder
     func transcriptBlockRows(blocks: [AgentTranscriptRenderBlock]) -> some View {
-        let isContextBuilderQuestionActive = isContextBuilderQuestionPresented
+        let renderEntries = transcriptSnapshot.renderEntries
+        let rowListContext = makeTranscriptRowListContext(blocks: blocks)
+        AgentTranscriptRowList(
+            entries: renderEntries?.entries ?? [],
+            measureTail: renderEntries?.largeUnsplitReplyID != nil,
+            context: rowListContext
+        ) { entry in
+            transcriptBlockView(entry: entry, context: rowListContext)
+        }
+        .id(currentTabID)
+        .environment(\.agentTranscriptBulkToolDisclosureRevision, transcriptUI.disclosures.revision)
+        .messageTimestampEnvironment()
+    }
+
+    func makeTranscriptRowListContext(blocks: [AgentTranscriptRenderBlock]) -> AgentTranscriptRowListContext {
         let renderMetadata = transcriptRenderMetadata(for: blocks)
         let renderContext = TranscriptRenderContext(
-            isContextBuilderQuestionActive: isContextBuilderQuestionActive,
+            isContextBuilderQuestionActive: isContextBuilderQuestionPresented,
             activeContextBuilderCallID: renderMetadata.activeContextBuilderCallItemID,
             activeContextBuilderResultID: renderMetadata.activeContextBuilderResultItemID,
             mostRecentEditID: renderMetadata.mostRecentEditItemID,
@@ -1086,11 +1098,10 @@ extension AgentModeChatDetailView {
         )
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
-        let renderEntries = transcript.renderEntries
         let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
         let ownerWorkspaceID = transcript.paneTarget.scope?.owner.workspaceID ?? oracleViewModel.workspaceManager.activeWorkspaceID
         let ephemeralToolResultPayloads = ownerTabID.flatMap { agentModeVM.sessions[$0]?.ephemeralToolResultPayloadByItemID } ?? [:]
-        let rowListContext = AgentTranscriptRowListContext(
+        return AgentTranscriptRowListContext(
             windowID: windowID,
             ownerTabID: ownerTabID,
             ownerWorkspaceID: ownerWorkspaceID,
@@ -1124,20 +1135,10 @@ extension AgentModeChatDetailView {
                 #endif
             }
         )
-        AgentTranscriptRowList(
-            entries: renderEntries?.entries ?? [],
-            measureTail: renderEntries?.largeUnsplitReplyID != nil,
-            context: rowListContext
-        ) { entry in
-            transcriptBlockView(entry: entry, context: rowListContext)
-        }
-        .id(currentTabID)
-        .environment(\.agentTranscriptBulkToolDisclosureRevision, transcriptUI.disclosures.revision)
-        .messageTimestampEnvironment()
     }
 
     @ViewBuilder
-    private func transcriptBlockView(entry: AgentTranscriptRenderEntries.Entry, context: AgentTranscriptRowListContext) -> some View {
+    func transcriptBlockView(entry: AgentTranscriptRenderEntries.Entry, context: AgentTranscriptRowListContext) -> some View {
         let block = entry.block
         switch block.kind {
         case .activityCluster:
@@ -1499,7 +1500,7 @@ extension AgentModeChatDetailView {
     }
 }
 
-private struct AgentTranscriptRowRunContext {
+struct AgentTranscriptRowRunContext {
     let isRunning: Bool
     let activeRunID: UUID?
     let latestUserSequenceIndex: Int?
@@ -1528,7 +1529,7 @@ private struct AgentTranscriptRowRunContext {
 
 /// Ordinary rows and expanded history share one snapshot of the owner and run per render.
 @MainActor
-private final class AgentTranscriptRowListContext {
+final class AgentTranscriptRowListContext {
     let windowID: Int
     let ownerTabID: UUID?
     let ownerWorkspaceID: UUID?

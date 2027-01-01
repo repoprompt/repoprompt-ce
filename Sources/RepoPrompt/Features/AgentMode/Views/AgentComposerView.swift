@@ -126,6 +126,9 @@ struct AgentComposerView: View, Equatable {
     }
 
     func flushDraftOnDeparture(tabID: UUID) {
+        if pendingSubmissionStore.hasPendingSubmission(tabID: tabID), localInputText.isEmpty {
+            return
+        }
         guard repromptStore.shouldFlushDraftOnDeparture(
             tabID: tabID, acknowledged: acknowledgedRepromptPublicationsByTab[tabID]
         ) else { return }
@@ -307,10 +310,13 @@ struct AgentComposerView: View, Equatable {
     }
 
     var modelControlsDisabled: Bool {
-        props.areModelControlsDisabled
+        props.areModelControlsDisabled || isSubmissionPending
     }
 
     var modelControlsDisabledTooltip: String {
+        if isSubmissionPending {
+            return "Model and effort controls are temporarily locked while your message is being sent."
+        }
         if props.isCurrentTabMCPControlled {
             return "Model and effort controls are locked while this session is controlled by an MCP agent."
         }
@@ -325,7 +331,7 @@ struct AgentComposerView: View, Equatable {
     }
 
     var permissionControlsDisabled: Bool {
-        permissionBinding?.externallyManagedReason != nil
+        permissionBinding?.externallyManagedReason != nil || isSubmissionPending
     }
 
     var steeringUnsupportedMessage: String? {
@@ -796,6 +802,7 @@ struct AgentComposerView: View, Equatable {
                 .padding(.vertical, 2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .disabled(isSubmissionPending)
             .transaction { transaction in
                 transaction.animation = nil
             }

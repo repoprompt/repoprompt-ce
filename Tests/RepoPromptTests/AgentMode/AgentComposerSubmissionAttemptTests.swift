@@ -788,6 +788,9 @@ extension AgentComposerSubmissionAttemptTests {
             modelParameters: session.acpModelParameterSelections
         )
         XCTAssertNotEqual(selected, baseline)
+        let audit = try XCTUnwrap(session.automationTurnAudit.last?.router)
+        XCTAssertEqual(audit.decision, .selected)
+        XCTAssertEqual(audit.chosenModelRaw, selected.modelRaw)
         XCTAssertTrue(store.modelRouterConfiguration().enabled)
         XCTAssertEqual(
             viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName,
@@ -1075,6 +1078,44 @@ extension AgentComposerSubmissionAttemptTests {
         }
         let requestCount = await backend.requestCount
         XCTAssertEqual(requestCount, 1)
+    }
+
+    func testRouterToggleKeepsOwnedFirstSendButRejectsChangedDestination() async throws {
+        for destinationChanged in [true, false] {
+            let backend = SuspendedComposerRoutingBackend()
+            let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
+            addTeardownBlock { await backend.completeLateSelection() }
+            let tabID = UUID()
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            let session = viewModel.session(for: tabID)
+            session.selectedAgent = .claudeCode
+            session.selectedModelRaw = AgentModel.claudeSonnet.rawValue
+            let text = "Investigate a race"
+            let claim = try routingClaim(viewModel: viewModel, session: session, text: text)
+            let send = Task { @MainActor in
+                await viewModel.submitUserTurnAfterFreshTaskRouting(text: text, claim: claim, session: session, destinationTabID: tabID)
+            }
+            defer { send.cancel() }
+            try await AsyncTestWait.waitUntil("first send entered the router") { await backend.hasStarted }
+            if destinationChanged { session.providerSessionID = "existing-conversation" }
+            viewModel.toggleGlobalModelRouter()
+            await backend.completeLateSelection()
+            let result = await send.value
+            if destinationChanged {
+                guard case .blocked = result else { return XCTFail("A resumed conversation cannot claim the first send") }
+                XCTAssertFalse(session.items.contains { $0.kind == .user })
+            } else {
+                XCTAssertEqual(result, .submitted)
+                XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), [text])
+                let audit = try XCTUnwrap(session.automationTurnAudit.last?.router)
+                XCTAssertEqual(audit.decision, .fallback)
+                XCTAssertTrue(audit.fallbackApplied)
+                XCTAssertNil(audit.chosenModelRaw)
+                XCTAssertNil(audit.usageBalancingProviderRaw)
+            }
+            XCTAssertEqual(session.selectedAgent, .claudeCode)
+            XCTAssertEqual(session.selectedModelRaw, AgentModel.claudeSonnet.rawValue)
+        }
     }
 
     func testNewDestinationOwnsVisibleCancelAndRejectsSecondSubmit() async throws {

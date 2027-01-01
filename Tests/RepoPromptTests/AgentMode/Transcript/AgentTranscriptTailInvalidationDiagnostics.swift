@@ -819,19 +819,17 @@
             }
             let scrollView = try XCTUnwrap(witnessedScrollView)
 
-            // The fixed target is outside the lazy rows, with 16 points of padding.
-            // The macOS 14 sentinel can contribute another point and 12 points of spacing.
-            let expectedBottomGap: ClosedRange<CGFloat> = if #available(macOS 15.0, *) {
-                14 ... 18
-            } else {
-                14 ... 31
-            }
+            // The native document includes the bottom clearance. Its edge should align with the clip.
+            let document = try XCTUnwrap(scrollView.documentView as? AppKitTranscriptDocumentView)
+            let pixel = 1 / fixture.window.backingScaleFactor
             var previousProgress: RevealProgress?
             try await wait(fixture, seconds: 8, gate: "settled reveal work", diagnostics: diagnostics) {
                 let now = ProcessInfo.processInfo.systemUptime
                 let viewport = RevealViewport(scrollView: scrollView, window: fixture.window)
                 lastViewport = viewport
-                guard let viewport, expectedBottomGap.contains(viewport.bottomGap) else {
+                guard let viewport, scrollView.documentView === document,
+                      document.followState.isFollowingLiveBottom, abs(viewport.bottomGap) <= pixel
+                else {
                     previousProgress = nil
                     lastProgressAt = now
                     return false

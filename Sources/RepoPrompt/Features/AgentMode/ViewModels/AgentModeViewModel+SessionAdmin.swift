@@ -846,9 +846,18 @@ extension AgentModeViewModel {
             guard session.permitsBoundOperationAndSave, let binding = session.persistentSessionBindingIdentity,
                   binding.workspaceID == workspaceID, claim.cancellation.sourceWriterIdentity?.sessionID == binding.sessionID
             else { return }
-            _ = workspaceManager?.compareAndSetActiveAgentSessionID(
+            guard let workspaceManager else { return }
+            // The document projection may already have installed this exact carrier. A
+            // different or removed carrier cannot earn hydration from this delayed send.
+            _ = workspaceManager.compareAndSetActiveAgentSessionID(
                 expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: workspaceID
             )
+            guard runtimeHost === host, sessions[binding.tabID] === session,
+                  session.persistentSessionBindingIdentity == binding,
+                  workspaceManager.activeAgentSessionID(forTabID: binding.tabID, inWorkspaceID: workspaceID) == binding.sessionID,
+                  canPresentDerivedTranscript(for: session)
+            else { return }
+            session.markCurrentBindingHydrated()
             if currentTabID == session.tabID, sessions[session.tabID] === session {
                 updateBindingsFromSession(session)
             }
@@ -906,6 +915,9 @@ extension AgentModeViewModel {
         guard case .durablySaved = save, freshSessionCreationIsCurrent(creation) else { return nil }
         // The new row is admitted to the baseline (appended within its pin group) on the next sidebar
         // synchronization and selected immediately; existing rows keep their positions (§5.4).
+        if canPresentDerivedTranscript(for: creation.session) {
+            creation.session.markCurrentBindingHydrated()
+        }
         if currentTabID == createdTab.id {
             updateBindingsFromSession(creation.session)
             promptManager.requestUserComposerActivation(tabID: createdTab.id)

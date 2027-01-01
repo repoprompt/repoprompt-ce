@@ -392,7 +392,10 @@ extension AgentModeChatDetailView {
     }
 
     var resolvedNavigationResponseIndex: Int {
-        AgentTranscriptHistoryNavigationPolicy.resolvedNavigationResponseIndex(
+        if transcriptTabPool.activeInstance != nil {
+            return transcriptTabPool.currentResponseIndex(for: transcriptNavigation.responseIDs)
+        }
+        return AgentTranscriptHistoryNavigationPolicy.resolvedNavigationResponseIndex(
             navigation: transcriptNavigation, state: scrollEngine.historyPrepend, currentTabID: currentTabID,
             isNearBottom: isNearBottom, isPinnedToLiveBottom: isPinnedToLiveBottom, visibleMinY: scrollMetrics.visibleMinY
         )
@@ -524,7 +527,19 @@ extension AgentModeChatDetailView {
 
     func loadOlderHistoryPreservingAnchor() {
         guard hasLoadableOlderHistory else { return }
-        prepareHistoryPrepend(revealsArchivedHistory: !hasCollapsedHistoryRangeBlock)
+        if transcriptTabPool.activeInstance != nil {
+            guard let tabID = currentTabID, agentModeVM.currentTabID == tabID,
+                  let document = transcriptTabPool.activeHistory(
+                      tabID: tabID,
+                      identity: .init(
+                          scope: transcriptSnapshot.paneTarget.scope,
+                          sessionID: agentModeVM.sessions[tabID]?.activeAgentSessionID
+                      )
+                  ) else { return }
+            document.prepareHistoryPrepend()
+        } else {
+            prepareHistoryPrepend(revealsArchivedHistory: !hasCollapsedHistoryRangeBlock)
+        }
         if hasCollapsedHistoryRangeBlock {
             expandTranscriptWindowIfNeeded(preservingTopAnchor: true)
         } else if shouldShowStreamingHistoryIndicator {

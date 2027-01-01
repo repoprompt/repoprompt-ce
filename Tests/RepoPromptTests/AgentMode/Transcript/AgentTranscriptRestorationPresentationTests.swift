@@ -1670,6 +1670,17 @@ extension AgentTranscriptRestorationLifecycleTests {
 /// §4.2 provenance: a deliberately created fresh chat (bound, not yet durable) is welcome, never restoring.
 @MainActor
 extension AgentTranscriptRestorationLifecycleTests {
+    func testClearedFreshCarrierCannotPublishItsOldTranscript() async throws {
+        try await withSavedSelectedTab(bound: false) { fixture in
+            let session = fixture.viewModel.session(for: fixture.tabID)
+            let allocated = try XCTUnwrap(fixture.viewModel.test_ensureSessionBoundToTab(session))
+            fixture.viewModel.markSessionAsFreshlyCreated(session)
+            XCTAssertTrue(fixture.viewModel.canPresentDerivedTranscript(for: session))
+            XCTAssertTrue(fixture.manager.compareAndSetActiveAgentSessionID(expected: allocated, replacement: nil, forTabID: fixture.tabID))
+            XCTAssertFalse(fixture.viewModel.canPresentDerivedTranscript(for: session))
+        }
+    }
+
     func testFreshlyCreatedBoundChatIsWelcome() async throws {
         try await withSavedSelectedTab(bound: false) { fixture in
             let session = fixture.viewModel.session(for: fixture.tabID)
@@ -3039,6 +3050,18 @@ extension AgentTranscriptPaneSnapshotPublicationTests {
             XCTAssertEqual(snapshot.paneTarget.owner, .awaitingOwner(workspaceID: incoming.id), "precondition: target replaced")
             XCTAssertTrue(snapshot.presentation.workingRows.isEmpty, "outgoing working rows dropped")
             XCTAssertTrue(snapshot.presentation.visibleRows.isEmpty, "outgoing visible rows dropped")
+
+            // Make the outgoing writer refresh once more while the replacement owner is still pending.
+            let revision = fixture.viewModel.activeTranscriptPresentation.revision
+            fixture.viewModel.test_publishTranscriptPresentation(tabID: fixture.tabID, forceRevision: true)
+            XCTAssertNotEqual(fixture.viewModel.activeTranscriptPresentation.revision, revision)
+            XCTAssertFalse(fixture.viewModel.activeTranscriptPresentation.workingRows.isEmpty)
+            let refreshed = fixture.viewModel.ui.transcript.snapshot
+            XCTAssertEqual(refreshed.paneTarget.owner, .awaitingOwner(workspaceID: incoming.id))
+            XCTAssertTrue(refreshed.presentation.workingRows.isEmpty)
+            XCTAssertTrue(refreshed.presentation.visibleRows.isEmpty)
+            XCTAssertTrue(refreshed.presentation.visibleBlocks.isEmpty)
+            XCTAssertTrue(refreshed.renderEntries?.entries.isEmpty == true)
 
             await switchGate.open()
             _ = await switchTask.value

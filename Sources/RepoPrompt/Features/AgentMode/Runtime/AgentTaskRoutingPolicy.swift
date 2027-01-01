@@ -41,6 +41,31 @@ struct AgentTaskRoutingPolicy {
         var judgmentRequested = false
         var effortFallback = false
         var usageBalancingReason: String?
+
+        /// A discarded choice must never be reported as an applied target.
+        var fallbackAudit: AgentAutomationTurnAudit.Feature {
+            .init(
+                configured: true,
+                eligible: true,
+                judgmentRequested: judgmentRequested,
+                decision: .fallback,
+                fallbackApplied: true
+            )
+        }
+
+        func selectedAudit(for target: AgentRoutingExecutableTarget) -> AgentAutomationTurnAudit.Feature {
+            .init(
+                configured: true,
+                eligible: true,
+                judgmentRequested: judgmentRequested,
+                decision: .selected,
+                chosenModelRaw: target.modelRaw,
+                chosenEffortRaw: target.reasoningEffortRaw,
+                fallbackApplied: effortFallback,
+                usageBalancingReason: usageBalancingReason,
+                usageBalancingProviderRaw: usageBalancingReason == nil ? nil : target.agentRaw
+            )
+        }
     }
 
     struct SubagentRoutingDecision: Equatable {
