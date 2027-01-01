@@ -1,6 +1,7 @@
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
+import RepoPromptFoundation
 import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import SwiftUI
@@ -1487,7 +1488,9 @@ extension AgentModeChatDetailView {
     }
 
     func collapsedInlineNarrationText(_ text: String?) -> String? {
-        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        guard let trimmed = text?.sanitizedForDisplay.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
         return trimmed
     }
 
