@@ -2655,6 +2655,8 @@ final class AppKitTranscriptEngineTests: XCTestCase {
         let scroll = TranscriptNSScrollView(frame: NSRect(x: 0, y: 0, width: 580, height: 480))
         let doc = AppKitTranscriptDocumentView(scrollView: scroll)
         scroll.documentView = doc
+        // Settle the scroller gutter before comparing builds at a fixed width.
+        scroll.layoutSubtreeIfNeeded()
         let rows = makeDescriptors(count: 1)
         let id = rows[0].id
         let first = UUID()
@@ -2667,6 +2669,7 @@ final class AppKitTranscriptEngineTests: XCTestCase {
         }
         render(60, first)
         let cell = try XCTUnwrap(doc.subviews.compactMap { $0 as? TranscriptRowCellView }.first)
+        XCTAssertEqual(doc.layoutEngine.measuredWidth, doc.currentContentWidth)
         XCTAssertEqual(doc.mountedCellFrame(for: id)?.height, 60)
         render(60, first)
         XCTAssertEqual(builds, 1, "An unchanged snapshot must not rebuild the row")
@@ -2861,6 +2864,8 @@ final class AppKitTranscriptEngineTests: XCTestCase {
         let scroll = TranscriptNSScrollView(frame: NSRect(x: 0, y: 0, width: 540, height: 440))
         let doc = AppKitTranscriptDocumentView(scrollView: scroll)
         scroll.documentView = doc
+        // Settle the scroller gutter before comparing builds at a fixed width.
+        scroll.layoutSubtreeIfNeeded()
         let rows = makeDescriptors(count: 101)
         var built = Set<AppKitTranscriptRowID>()
         func update(count: Int) {
@@ -2870,6 +2875,7 @@ final class AppKitTranscriptEngineTests: XCTestCase {
             }
         }
         update(count: 100)
+        XCTAssertEqual(doc.layoutEngine.measuredWidth, doc.currentContentWidth)
         XCTAssertEqual(doc.layoutEngine.cachedHeight(for: rows[0].id), 80)
         XCTAssertNil(doc.mountedCellFrame(for: rows[0].id))
         built.removeAll()
