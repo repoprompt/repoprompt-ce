@@ -220,6 +220,18 @@ package extension AgentTabSession {
         }
     }
 
+    /// If one refresh already lost a race, let its retry publish before the timer
+    /// edits the source again. New bytes still collect in the same buffer. Explicit
+    /// boundaries (tool starts, saves, completion) drain it immediately and retire the timer.
+    func deliverTimedAssistantDelta(generation: UInt64, _ deliver: () -> Void) async {
+        guard assistantDeltaTaskGeneration == generation else { return }
+        if uiState.isRetryingLiveTranscriptRefresh, let retry = derivedTranscriptRefreshTask {
+            await retry.value
+            guard assistantDeltaTaskGeneration == generation else { return }
+        }
+        deliver()
+    }
+
     func clearPendingAssistantDelta() {
         pendingAssistantDelta = ""
         assistantDeltaTaskGeneration &+= 1
@@ -327,7 +339,11 @@ package extension AgentTabSession {
         // Submit and steer can flush the first Codex delta before the adapter timer fires.
         // Keep its item binding so completion still finds this row after an interjection.
         let applied: Bool
-        if pendingCodexAssistantScope != nil, uiState.assistantDeltaMembership == nil {
+        // Native Codex can stream without an item scope. A row rebuild can
+        // invalidate the normalization cache while its text is still pending.
+        if uiState.assistantDeltaMembership == nil,
+           pendingCodexAssistantScope != nil || uiState.hasPendingCodexText
+        {
             applied = flushPendingCodexAssistantDeltaState()
         } else {
             let delta = pendingAssistantDelta
@@ -388,12 +404,13 @@ package extension AgentSessionRuntimeStore.Scope {
                 session.clearPendingAssistantDelta()
                 return
             }
-            guard session.assistantDeltaTaskGeneration == generation else { return }
-            guard !Task.isCancelled, owner.isCurrent else {
-                session.clearPendingAssistantDelta()
-                return
+            await session.deliverTimedAssistantDelta(generation: generation) {
+                guard !Task.isCancelled, owner.isCurrent else {
+                    session.clearPendingAssistantDelta()
+                    return
+                }
+                session.flushPendingAssistantDelta(in: self, presentation: presentation)
             }
-            session.flushPendingAssistantDelta(in: self, presentation: presentation)
         }
     }
 }

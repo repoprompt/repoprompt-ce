@@ -200,6 +200,71 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             try await verifyLiveRefresh(overlaps: 2)
         }
 
+        func testTimedDeltaLetsOverlappingRefreshPublishBeforeFlushingAgain() async throws {
+            try await verifyTimedFlushDuringRetry(explicitFlush: false)
+        }
+
+        func testExplicitFlushDuringRetryRetiresTheTimerBeforeTheNextBatch() async throws {
+            try await verifyTimedFlushDuringRetry(explicitFlush: true)
+        }
+
+        private func verifyTimedFlushDuringRetry(explicitFlush: Bool) async throws {
+            let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+            let session = scope.makeSession(tabID: UUID())
+            scope.replaceSessions([session.tabID: session])
+            let attempts = OSAllocatedUnfairLock(initialState: 0)
+            let retry = AsyncStream<Void>.makeStream()
+            let timerFired = AsyncStream<Void>.makeStream()
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { isMain in
+                XCTAssertFalse(isMain)
+                let pass = attempts.withLock { count in
+                    count += 1
+                    return count
+                }
+                if pass == 1 {
+                    await MainActor.run { XCTAssertTrue(session.applyAssistantDelta("first")) }
+                } else if pass == 2 {
+                    retry.continuation.yield()
+                    for await _ in timerFired.stream {}
+                    if explicitFlush {
+                        await MainActor.run {
+                            session.flushPendingAssistantDelta(in: scope, presentation: scope.presentation)
+                            session.pendingAssistantDelta = " third"
+                        }
+                    }
+                }
+            }
+            defer { AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil) }
+            session.appendItem(.user("Explain", sequenceIndex: 0))
+            let refresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+            let timer = Task { @MainActor in
+                for await _ in retry.stream {
+                    session.pendingAssistantDelta = " second"
+                    let generation = session.assistantDeltaTaskGeneration
+                    // Signal while holding the main actor. The retry cannot commit before
+                    // the timer actually suspends, so an immediate flush fails the check.
+                    timerFired.continuation.finish()
+                    await session.deliverTimedAssistantDelta(generation: generation) {
+                        XCTAssertEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, session.sourceItemsRevision)
+                        XCTAssertFalse(explicitFlush, "An expired timer must not flush a successor batch")
+                        XCTAssertEqual(session.transcript.turns.last?.responseSpans.last?.activities.last?.id, session.items.last?.id)
+                        session.flushPendingAssistantDelta(in: scope, presentation: scope.presentation)
+                    }
+                    return
+                }
+                XCTFail("Expected a retry for the overlapping delta")
+            }
+            await refresh.value
+            retry.continuation.finish()
+            await timer.value
+            await session.derivedTranscriptRefreshTask?.value
+            XCTAssertEqual(session.items.last?.text, "first second")
+            XCTAssertEqual(session.assistantDeltaFlushGeneration, 1)
+            XCTAssertEqual(session.pendingAssistantDelta, explicitFlush ? " third" : "")
+            XCTAssertEqual(attempts.withLock { $0 }, explicitFlush ? 2 : 3)
+            XCTAssertEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, session.sourceItemsRevision)
+        }
+
         private func verifyLiveRefresh(overlaps: Int) async throws {
             let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
             let scope = store.makeScope()
@@ -416,54 +481,6 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         let workspace = f.workspace
         let sessionID = f.writer.identity.sessionID
         var reads = 0
-        final class ValidationComposition: AgentSessionPersistenceComposition {
-            let targetWorkspace: any AgentSessionWorkspaceTarget
-            let sessionID: UUID
-            var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage?
-            var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
-
-            init(
-                workspace: any AgentSessionWorkspaceTarget,
-                sessionID: UUID,
-                canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage
-            ) {
-                targetWorkspace = workspace
-                self.sessionID = sessionID
-                self.canonicalStorage = canonicalStorage
-            }
-
-            func workspace() -> (any AgentSessionWorkspaceTarget)? {
-                targetWorkspace
-            }
-
-            func workspaceWithID(_: UUID) -> (any AgentSessionWorkspaceTarget)? {
-                targetWorkspace
-            }
-
-            func displayName(_: UUID) -> String {
-                targetWorkspace.name
-            }
-
-            func isSuppressed() -> Bool {
-                false
-            }
-
-            func bypassesSuppression() -> Bool {
-                false
-            }
-
-            func isPreparedSavedHost() -> Bool {
-                false
-            }
-
-            func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
-                handle.session.creationHandleIsCurrent(handle)
-            }
-
-            func admitBinding(_: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
-                .init(sessionID: sessionID, creation: nil)
-            }
-        }
         persistence.composition = ValidationComposition(
             workspace: workspace,
             sessionID: sessionID,
@@ -1000,6 +1017,210 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertEqual(pass3.transcript.turns[0].responseSpans[0].activities[1].toolExecution?.exitCode, 1)
     }
 
+    #if DEBUG
+        func testRequiredSavePersistsTimedDeltaBeforeTheSuspendedRetryCanPublish() async throws {
+            let f = try Fixture()
+            let session = f.session
+            let workspace = f.workspace
+            let persistence = f.scope.persistence
+            let release = AgentSessionLinkStopSignal<Void>()
+            defer {
+                AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+                release.finish(())
+                persistence.composition = nil
+                f.cleanUp()
+            }
+            try await f.commitInitialSave()
+            session.hasLoadedPersistedState = true
+            session.runState = .running
+            f.scope.observation.install(on: session)
+            let retry = expectation(description: "Second live refresh suspended")
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                await MainActor.run {
+                    AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID) { _ in
+                        retry.fulfill()
+                        await release.value()
+                    }
+                    XCTAssertTrue(session.applyAssistantDelta(" during refresh"))
+                }
+            }
+            XCTAssertTrue(session.applyAssistantDelta("First"))
+            let refresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+            await fulfillment(of: [retry], timeout: 5)
+            AgentSessionTranscriptRefreshRuntime.test_setOffMainRefreshComputeGate(for: session.tabID, nil)
+
+            let expected = "First during refresh plus pending"
+            let saved = expectation(description: "Durability is independent of display progress")
+            let writes = Task { @MainActor in
+                defer { saved.fulfill() }
+                // Settle the current source first. The buffered text alone now requires a write.
+                try await persistence.flushSaveRequired(writer: f.writer).get()
+                XCTAssertFalse(session.isDirty)
+                let fired = self.expectation(description: "Flush timer fired")
+                f.scope.enqueueAssistantDelta(" plus pending", for: session, delay: { fired.fulfill() })
+                let timer = try XCTUnwrap(session.assistantDeltaFlushTask)
+                await self.fulfillment(of: [fired], timeout: 5)
+                XCTAssertEqual(session.pendingAssistantDelta, " plus pending")
+                try await persistence.flushSaveRequired(writer: f.writer).get()
+                let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: f.payload.id, for: workspace)
+                let transcript = try XCTUnwrap(loaded?.transcript)
+                XCTAssertEqual(AgentTranscriptIO.flattenFullTranscript(transcript).last?.text, expected)
+                XCTAssertTrue(session.pendingAssistantDelta.isEmpty)
+                XCTAssertTrue(timer.isCancelled)
+            }
+            await fulfillment(of: [saved], timeout: 10)
+            release.finish(())
+            try await writes.value
+            await refresh.value
+            await session.derivedTranscriptRefreshTask?.value
+            XCTAssertEqual(session.items.last?.text, expected)
+            XCTAssertEqual(session.assistantDeltaFlushGeneration, 1)
+        }
+
+        func testRequiredSaveIncludesUnscopedCodexWordBoundary() async throws {
+            let f = try Fixture()
+            let session = f.session
+            let persistence = f.scope.persistence
+            defer {
+                persistence.composition = nil
+                f.cleanUp()
+            }
+            try await f.commitInitialSave()
+            session.mutateItem(at: 1) {
+                $0.text = " done."
+                $0.isStreaming = true
+            }
+            session.enqueueCodexAssistantText("T", at: 1)
+            session.enqueueCodexAssistantText("he end.", at: 1)
+            // A structural edit invalidates row normalization, not the pending batch.
+            session.mutateItemsBatch { $0[0].text += "!" }
+            XCTAssertNil(session.pendingCodexAssistantScope)
+            XCTAssertEqual(session.pendingAssistantDelta, "The end.")
+
+            try await persistence.flushSaveRequired(writer: f.writer).get()
+            XCTAssertTrue(session.pendingAssistantDelta.isEmpty)
+            XCTAssertEqual(session.items.last?.text, " done.\nThe end.")
+            let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: f.payload.id, for: f.workspace)
+            let transcript = try XCTUnwrap(loaded?.transcript)
+            XCTAssertEqual(AgentTranscriptIO.flattenFullTranscript(transcript).last?.text, session.items.last?.text)
+        }
+
+        func testDebounceForDrainedTextDoesNotSupersedeItsOwnRequiredWrite() async throws {
+            let f = try Fixture()
+            let session = f.session
+            let persistence = f.scope.persistence
+            let save = persistence.saver
+            let release = AgentSessionLinkStopSignal<Void>()
+            defer {
+                release.finish(())
+                session.saveDebounceTask?.cancel()
+                session.clearPendingAssistantDelta()
+                persistence.saver = save
+                persistence.composition = nil
+                f.cleanUp()
+            }
+            try await f.commitInitialSave()
+            session.hasLoadedPersistedState = true
+            session.runState = .running
+            f.scope.observation.install(on: session)
+            persistence.debounce = { await release.value() }
+            f.scope.enqueueAssistantDelta("In flight", for: session, delay: { await release.value() })
+            var writes = 0
+            persistence.saver = { payload, workspace, count in
+                writes += 1
+                let debounce = try XCTUnwrap(session.saveDebounceTask)
+                release.finish(())
+                await debounce.value
+                return try await save(payload, workspace, count)
+            }
+
+            try await persistence.flushSaveRequired(writer: f.writer).get()
+            XCTAssertEqual(writes, 1)
+            XCTAssertFalse(session.isDirty)
+            let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: f.payload.id, for: f.workspace)
+            let transcript = try XCTUnwrap(loaded?.transcript)
+            XCTAssertEqual(AgentTranscriptIO.flattenFullTranscript(transcript).last?.text, "In flight")
+        }
+
+        func testRequiredSaveRejectsTextBufferedAsTheWriteCommits() async throws {
+            let f = try Fixture()
+            let session = f.session
+            let persistence = f.scope.persistence
+            let release = AgentSessionLinkStopSignal<Void>()
+            defer {
+                session.clearPendingAssistantDelta()
+                release.finish(())
+                persistence.composition = nil
+                f.cleanUp()
+            }
+            try await f.commitInitialSave()
+            session.isDirty = true
+            let result = await persistence.flushSaveRequired(writer: f.writer) { phase in
+                if case .durablySaved = phase {
+                    f.scope.enqueueAssistantDelta("Arrived during commit", for: session, delay: { await release.value() })
+                }
+            }
+            guard case .failure = result else { return XCTFail("A new batch still needs persistence") }
+            XCTAssertFalse(session.isDirty)
+            XCTAssertEqual(session.pendingAssistantDelta, "Arrived during commit")
+            try await persistence.flushSaveRequired(writer: f.writer).get()
+            XCTAssertTrue(session.pendingAssistantDelta.isEmpty)
+            let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: f.payload.id, for: f.workspace)
+            let transcript = try XCTUnwrap(loaded?.transcript)
+            XCTAssertEqual(AgentTranscriptIO.flattenFullTranscript(transcript).last?.text, "Arrived during commit")
+        }
+    #endif
+
+    @MainActor
+    private final class ValidationComposition: AgentSessionPersistenceComposition {
+        let targetWorkspace: any AgentSessionWorkspaceTarget
+        let sessionID: UUID
+        var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage?
+        var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
+
+        init(
+            workspace: any AgentSessionWorkspaceTarget,
+            sessionID: UUID,
+            canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage
+        ) {
+            targetWorkspace = workspace
+            self.sessionID = sessionID
+            self.canonicalStorage = canonicalStorage
+        }
+
+        func workspace() -> (any AgentSessionWorkspaceTarget)? {
+            targetWorkspace
+        }
+
+        func workspaceWithID(_: UUID) -> (any AgentSessionWorkspaceTarget)? {
+            targetWorkspace
+        }
+
+        func displayName(_: UUID) -> String {
+            targetWorkspace.name
+        }
+
+        func isSuppressed() -> Bool {
+            false
+        }
+
+        func bypassesSuppression() -> Bool {
+            false
+        }
+
+        func isPreparedSavedHost() -> Bool {
+            false
+        }
+
+        func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+            handle.session.creationHandleIsCurrent(handle) || handle.session.hasConfiguredCreationReceipt(handle)
+        }
+
+        func admitBinding(_: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+            .init(sessionID: sessionID, creation: nil)
+        }
+    }
+
     @MainActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9SaveRuntime-\(UUID())")
@@ -1064,6 +1285,21 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
                 storageIsCurrent: storageIsCurrent, currentName: name ?? { payload.name }, observingPhase: phases, saver: saver
             )
         }
+
+        #if DEBUG
+            func commitInitialSave() async throws {
+                let persistence = scope.persistence
+                let workspace = workspace
+                persistence.composition = ValidationComposition(
+                    workspace: workspace, sessionID: payload.id,
+                    canonicalStorage: .init(workspaceID: workspace.id) { _ in workspace }
+                )
+                guard case .durablySaved = await persistence.commitConfiguredCreation(creation, writer: writer) else {
+                    return XCTFail("Expected an acknowledged initial save")
+                }
+                persistence.debounce = { throw CancellationError() }
+            }
+        #endif
 
         func cleanUp() {
             try? FileManager.default.removeItem(at: root)

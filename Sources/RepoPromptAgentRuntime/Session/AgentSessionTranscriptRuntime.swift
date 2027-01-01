@@ -109,6 +109,11 @@ package enum AgentSessionTranscriptRuntime {
         session.transcriptProjectionProtection = update.projectionProtection
         session.transcriptCanonicalVisibleRowCount = update.canonicalVisibleRowCount
         session.transcriptProjectionCounts = update.projectionCounts
+        // A hidden refresh may have captured a display prefix before the tab was evicted.
+        session.uiState.canonicalProjection = .init(
+            revision: session.remoteTranscriptMutationRevision,
+            displayedPrefix: session.displayProjectionTranscriptRevision == nil ? nil : update.displayedPrefix
+        )
         session.transcriptAnalyticsSnapshot = update.analyticsSnapshot
         #if DEBUG || EDIT_FLOW_PERF
             session.transcriptPerformanceSnapshot = update.performanceSnapshot
