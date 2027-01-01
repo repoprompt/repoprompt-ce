@@ -35,12 +35,12 @@ telemetry uses the signed bundle's `RepoPromptSentryDSN` instead.
 
 ## Account usage limits (separate from diagnostic telemetry)
 
-**Settings → Agent Mode → Overview → Show usage limits when available** enables
-automatic checks for Codex, Claude and Google Antigravity. The switch starts off,
-including on upgrade. Prior display preferences, passive diagnostics and individual
-provider grants do not enable these checks. MCP can report the switch state through
-the display key and its legacy Codex alias. Only a person in Settings can change it.
-MCP does not expose the readings.
+Plan usage checks for Codex, Claude and Google Antigravity are on by default,
+including after an upgrade. To turn them off, disable **Settings → Agent Mode →
+Overview → Show usage limits when available**. A saved Off choice stays off.
+Individual provider preferences and passive diagnostics do not change this switch.
+MCP can report the switch state through the display key and its legacy Codex
+alias. Only a person in Settings can change it. MCP does not expose the readings.
 
 While a usage surface is visible and the app is active, RepoPrompt refreshes that
 provider's limits. Activity, including completed turns, can prompt a refresh.

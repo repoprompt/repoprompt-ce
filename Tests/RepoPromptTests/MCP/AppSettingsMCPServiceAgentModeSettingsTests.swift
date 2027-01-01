@@ -56,6 +56,7 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         var transitions: [Bool] = []
         ClaudeUsageQuotaRuntimeBridge.applyEnabled = { transitions.append($0) }
         XCTAssertFalse(store.claudeUsageQuotaEnabled())
+        store.setUsageLimitsDisplayEnabled(false)
         for enabled in [true, false] {
             _ = try await service.handleForTesting([
                 "op": .string("set"), "key": .string("agent_mode.claude_usage_quota_enabled"), "value": .bool(enabled)
@@ -91,6 +92,7 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         let original = ClaudeUsageQuotaRuntimeBridge.applyEnabled
         defer { ClaudeUsageQuotaRuntimeBridge.applyEnabled = original }
         ClaudeUsageQuotaRuntimeBridge.applyEnabled = { _ in }
+        store.setUsageLimitsDisplayEnabled(false)
 
         _ = try await service.handleForTesting([
             "op": .string("set"), "key": .string("agent_mode.claude_usage_quota_enabled"), "value": .bool(true)
@@ -112,7 +114,7 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         XCTAssertTrue(description.contains("does NOT authorize Claude account usage reads"), description)
     }
 
-    func testUsageSettingsAreReadOnlyAndDefaultOffInTheCatalog() async throws {
+    func testUsageSettingsAreReadOnlyAndDefaultOnInTheCatalog() async throws {
         let (service, _, cleanup) = try makeQuotaService()
         defer { cleanup() }
         let listed = try await service.handleForTesting([
@@ -122,7 +124,7 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         for key in [quotaSettingKey, "agent_mode.usage_limits_display_enabled"] {
             let entry = try XCTUnwrap(settings.first { $0.objectValue?["key"]?.stringValue == key })
             XCTAssertEqual(entry.objectValue?["type"]?.stringValue, "boolean")
-            XCTAssertEqual(entry.objectValue?["value"]?.boolValue, false)
+            XCTAssertEqual(entry.objectValue?["value"]?.boolValue, true)
             XCTAssertEqual(entry.objectValue?["writable"]?.boolValue, false)
         }
     }

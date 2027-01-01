@@ -875,7 +875,7 @@ private enum AppSettingsMCPRegistry {
             key: "agent_mode.usage_limits_display_enabled",
             group: "agent_mode",
             label: "Show Usage Limits When Available",
-            description: "The Overview switch shows and automatically refreshes Codex, Claude and Antigravity plan usage. Separately enabled Usage Balancing can use these readings. Change this in Settings → Agent Mode → Overview. MCP cannot read quota values.",
+            description: "On by default. Shows and automatically refreshes Codex, Claude and Antigravity plan usage. Separately enabled Usage Balancing can use these readings. Turn checks off in Settings → Agent Mode → Overview. MCP cannot read quota values.",
             read: { .bool($0.usageLimitsDisplayEnabled()) },
             write: { _, _ in throw MCPError.invalidParams("Change usage in Agent Mode → Overview.") }
         ),

@@ -1180,8 +1180,9 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         /// Legacy name. Gates passive Claude run rate-limit telemetry only; it never authorizes
         /// an account usage read and is never migrated into `claudeAccountUsageGrant`.
         package var claudeUsageQuotaEnabled: Bool?
-        /// Without the current consent version this was a presentation-only preference.
+        /// The Overview switch controls display and automatic checks. Unset defaults to on.
         package var usageLimitsDisplayEnabled: Bool?
+        /// Preserve the marker written by previous builds when saving existing profiles.
         package var usageLimitsConsentVersion: Int?
         /// Historical, profile-specific usage grants. Background balancing stays independent.
         package var claudeAccountUsageGrant: ClaudeAccountUsageGrant?

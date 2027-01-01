@@ -2,7 +2,7 @@ import Foundation
 @testable import RepoPromptSettingsCore
 import XCTest
 
-/// The historical per-provider flags must continue to round-trip without granting new reads.
+/// The historical per-provider flags round-trip independently of the Overview switch.
 @MainActor
 final class CodexUsageQuotaSettingsTests: XCTestCase {
     func testDefaultsToOffWhenUnset() {
@@ -14,7 +14,7 @@ final class CodexUsageQuotaSettingsTests: XCTestCase {
             "unset must stay unset rather than being written as false"
         )
 
-        // The accessor's default is what production reads, and it is off.
+        // Neither legacy flag needs to be populated to show provider usage.
         let settings = GlobalScalarPreferences.AgentModeSettings()
         XCTAssertEqual(settings.codexUsageQuotaEnabled ?? false, false)
         XCTAssertNil(settings.claudeUsageQuotaEnabled)
@@ -72,50 +72,87 @@ final class CodexUsageQuotaSettingsTests: XCTestCase {
     }
 }
 
-/// Master presentation switch and Claude account-usage consent are independent of each other
-/// and of the legacy per-provider flags, except for the one-way display migration.
+/// The Overview switch controls automatic checks regardless of the old provider flags.
 @MainActor
 final class UsageLimitsDisplaySettingsTests: XCTestCase {
     private typealias AgentMode = GlobalScalarPreferences.AgentModeSettings
 
-    func testOnlyCurrentUnifiedConsentAuthorizesAutomaticReads() {
+    func testUsageDefaultsOnAndHonorsSavedChoicesAcrossUpgrades() throws {
         let readyGrant = ClaudeCLIUsageGrant(credentialProfileID: "/profile", grantedAt: Date(timeIntervalSince1970: 0))
         let pendingGrant = ClaudeCLIUsageGrant(credentialProfileID: "/profile", grantedAt: Date(timeIntervalSince1970: 0), setupCompleted: false)
         let cases: [(AgentMode?, Bool)] = [
-            (nil, false),
-            (AgentMode(), false),
-            (AgentMode(codexUsageQuotaEnabled: false, claudeUsageQuotaEnabled: false), false),
-            (AgentMode(codexUsageQuotaEnabled: true), false),
-            (AgentMode(claudeUsageQuotaEnabled: true), false),
-            (AgentMode(antigravityUsageQuotaEnabled: true), false),
-            (AgentMode(claudeCLIUsageGrant: readyGrant), false),
-            (AgentMode(claudeCLIUsageGrant: pendingGrant), false),
-            (AgentMode(claudeCLIUsageGrant: ClaudeCLIUsageGrant(credentialProfileID: "/other", grantedAt: Date(), consentVersion: 99)), false),
-            (AgentMode(usageLimitsDisplayEnabled: true), false),
-            (AgentMode(usageLimitsDisplayEnabled: true, usageLimitsConsentVersion: 2), false),
-            (AgentMode(usageLimitsConsentVersion: 1), false),
+            (nil, true),
+            (AgentMode(), true),
+            (AgentMode(codexUsageQuotaEnabled: false, claudeUsageQuotaEnabled: false), true),
+            (AgentMode(codexUsageQuotaEnabled: true), true),
+            (AgentMode(claudeUsageQuotaEnabled: true), true),
+            (AgentMode(antigravityUsageQuotaEnabled: true), true),
+            (AgentMode(claudeCLIUsageGrant: readyGrant), true),
+            (AgentMode(claudeCLIUsageGrant: pendingGrant), true),
+            (AgentMode(claudeCLIUsageGrant: ClaudeCLIUsageGrant(credentialProfileID: "/other", grantedAt: Date(), consentVersion: 99)), true),
+            (AgentMode(usageLimitsDisplayEnabled: true), true),
+            (AgentMode(usageLimitsDisplayEnabled: false), false),
+            (AgentMode(usageLimitsDisplayEnabled: false, usageLimitsConsentVersion: 2), false),
+            (AgentMode(usageLimitsConsentVersion: 1), true),
             (AgentMode(codexUsageQuotaEnabled: true, usageLimitsDisplayEnabled: false, usageLimitsConsentVersion: 1), false),
             (AgentMode(usageLimitsDisplayEnabled: true, usageLimitsConsentVersion: 1), true)
         ]
         for (settings, expected) in cases {
-            XCTAssertEqual(
-                GlobalSettingsStore.resolvedUsageLimitsDisplayEnabled(settings),
-                expected,
-                String(describing: settings)
-            )
+            try withStore { store, file in
+                try file.save(GlobalSettingsDocument(scalarPreferences: GlobalScalarPreferences(agentMode: settings)))
+                XCTAssertTrue(store.reloadFromDisk())
+                XCTAssertEqual(store.usageLimitsDisplayEnabled(), expected, String(describing: settings))
+            }
         }
     }
 
-    func testReadingDerivedMasterPersistsNothingAndAuthorizesNoSource() throws {
+    func testDefaultOnPersistsNoSwitchOrProviderGrant() throws {
         try withStore { store, fileStore in
+            XCTAssertTrue(store.usageLimitsDisplayEnabled())
+            XCTAssertNil(try fileStore.load().scalarPreferences?.agentMode?.usageLimitsDisplayEnabled)
             store.setClaudeUsageQuotaEnabled(true)
-            XCTAssertFalse(store.usageLimitsDisplayEnabled(), "passive diagnostics cannot authorize account usage")
+            XCTAssertTrue(store.usageLimitsDisplayEnabled())
 
             let persisted = try fileStore.load().scalarPreferences?.agentMode
             XCTAssertNil(persisted?.usageLimitsDisplayEnabled)
             XCTAssertNil(persisted?.usageLimitsConsentVersion)
             XCTAssertNil(store.claudeAccountUsageGrant(), "legacy passive opt-in never becomes account consent")
-            XCTAssertFalse(store.codexUsageQuotaEnabled(), "presentation never enables a source")
+            XCTAssertFalse(store.codexUsageQuotaEnabled(), "the default leaves legacy flags untouched")
+            XCTAssertFalse(store.antigravityBalancingRefreshEnabled())
+            XCTAssertNil(persisted?.claudeBalancingRefreshGrant)
+        }
+    }
+
+    func testFailedSaveKeepsDefaultAndRespectsAnInMemoryOptOut() throws {
+        try withStore { _, file in
+            let suite = "UsageWriteFailure.\(UUID())"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let failing = GlobalSettingsFileStore(fileURL: file.fileURL, atomicWriter: { _, _ in
+                throw CocoaError(.fileWriteNoPermission)
+            })
+            let store = GlobalSettingsStore(defaults: defaults, fileStore: failing)
+            XCTAssertNil(store.persistenceBlockReason)
+            store.setCodexUsageQuotaEnabled(true)
+            XCTAssertEqual(store.persistenceBlockReason, .saveFailed)
+            XCTAssertTrue(store.usageLimitsDisplayEnabled())
+            store.setUsageLimitsDisplayEnabled(false)
+            XCTAssertFalse(store.usageLimitsDisplayEnabled())
+            XCTAssertNil(try file.load().scalarPreferences?.agentMode?.usageLimitsDisplayEnabled)
+        }
+    }
+
+    func testUnreadableSettingsCannotStartChecksFromProvisionalDefaults() throws {
+        try withStore { _, file in
+            let corrupt = Data("invalid settings".utf8)
+            try corrupt.write(to: file.fileURL)
+            let suite = "UsageRecovery.\(UUID())"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: file.fileURL))
+            XCTAssertEqual(store.persistenceBlockReason, .corruptUnrecoverable)
+            XCTAssertFalse(store.usageLimitsDisplayEnabled())
+            XCTAssertEqual(try Data(contentsOf: file.fileURL), corrupt)
         }
     }
 
@@ -140,7 +177,7 @@ final class UsageLimitsDisplaySettingsTests: XCTestCase {
         }
     }
 
-    func testLegacyUsageSettingsDecodeWithoutExpandingConsent() throws {
+    func testLegacyUsageSettingsDecodeWithoutChangingProviderGrants() throws {
         let old = try JSONDecoder().decode(AgentMode.self, from: Data(#"""
         {"antigravityUsageQuotaEnabled":true,"antigravityBalancingRefreshEnabled":true,
          "claudeCLIUsageGrant":{"credentialProfileID":"/profile","grantedAt":0,"consentVersion":1}}
@@ -151,28 +188,30 @@ final class UsageLimitsDisplaySettingsTests: XCTestCase {
         XCTAssertTrue(grant.isReady)
         XCTAssertTrue(grant.applies(toProfileID: "/profile"))
         XCTAssertNil(grant.automaticRefresh)
-        XCTAssertFalse(GlobalSettingsStore.resolvedUsageLimitsDisplayEnabled(old))
+        XCTAssertNil(old.usageLimitsDisplayEnabled)
+        XCTAssertNil(old.claudeBalancingRefreshGrant)
         XCTAssertEqual(old.antigravityBalancingRefreshEnabled, true)
     }
 
-    func testDisplayOnlyUpgradeRequiresOptInAndBothChoicesSurviveRelaunch() throws {
+    func testUsageOptOutAndReenableSurviveRelaunch() throws {
         try withStore { _, file in
             let suite = "UsageUpgrade.\(UUID())"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
-            let previous = AgentMode(codexUsageQuotaEnabled: true, claudeUsageQuotaEnabled: true, usageLimitsDisplayEnabled: true)
+            let previous = AgentMode(codexUsageQuotaEnabled: true, claudeUsageQuotaEnabled: true)
             try file.save(GlobalSettingsDocument(scalarPreferences: GlobalScalarPreferences(agentMode: previous)))
             let upgraded = GlobalSettingsStore(defaults: defaults, fileStore: file)
-            XCTAssertFalse(upgraded.usageLimitsDisplayEnabled())
-            XCTAssertNil(try file.load().scalarPreferences?.agentMode?.usageLimitsConsentVersion)
-            upgraded.setUsageLimitsDisplayEnabled(true)
-            let enabled = GlobalSettingsStore(defaults: defaults, fileStore: file)
-            XCTAssertTrue(enabled.usageLimitsDisplayEnabled())
-            enabled.setUsageLimitsDisplayEnabled(false)
+            XCTAssertTrue(upgraded.usageLimitsDisplayEnabled())
+            XCTAssertNil(try file.load().scalarPreferences?.agentMode?.usageLimitsDisplayEnabled)
+            upgraded.setUsageLimitsDisplayEnabled(false)
             let disabled = GlobalSettingsStore(defaults: defaults, fileStore: file)
             XCTAssertFalse(disabled.usageLimitsDisplayEnabled())
             XCTAssertTrue(disabled.claudeUsageQuotaEnabled())
             XCTAssertTrue(disabled.codexUsageQuotaEnabled(), "legacy fields round-trip independently")
+            disabled.setUsageLimitsDisplayEnabled(true)
+            XCTAssertEqual(try file.load().scalarPreferences?.agentMode?.usageLimitsDisplayEnabled, true)
+            let enabled = GlobalSettingsStore(defaults: defaults, fileStore: file)
+            XCTAssertTrue(enabled.usageLimitsDisplayEnabled())
         }
     }
 
@@ -191,12 +230,10 @@ final class UsageLimitsDisplaySettingsTests: XCTestCase {
     func testRecordingFollowsDiagnosticsOrUsageDisplaySwitch() throws {
         let profile = "/Users/fixture/.claude"
         try withStore { settings, _ in
-            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "usage off and diagnostics off: nothing recorded")
-
-            settings.setUsageLimitsDisplayEnabled(true)
+            XCTAssertTrue(settings.usageLimitsDisplayEnabled())
             XCTAssertFalse(settings.claudeUsageQuotaEnabled())
             XCTAssertTrue(settings.claudeUsageDisplayConsented(profileID: profile))
-            XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "Overview usage switch is sufficient consent")
+            XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "visible usage can use run events by default")
             XCTAssertFalse(settings.claudeUsageDisplayConsented(profileID: ""), "empty profile is never consented")
 
             settings.setUsageLimitsDisplayEnabled(false)

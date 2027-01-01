@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptShared
 
 /// Independent routing leases. Consent belongs to composition, never to observers.
 /// Decisions read memory only; leases are passive (they never drive a provider's display
@@ -60,8 +61,8 @@ final class ProviderUsageRoutingObservation {
         self.profileProvider = profileProvider
         self.sharesAntigravityRuntime = sharesAntigravityRuntime
         self.isAppActive = isAppActive
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("RepoPrompt CE/UsageRefreshBudget", isDirectory: true)
+        let directory = AppProfileLocations.current.applicationSupportRoot
+            .appendingPathComponent("UsageRefreshBudget", isDirectory: true)
         claudeBudget = ProviderUsageRefreshBudget(url: budgetURL ?? directory.appendingPathComponent("claude.json"))
         antigravityBudget = ProviderUsageRefreshBudget(url: antigravityBudgetURL ?? directory.appendingPathComponent("antigravity.json"))
         observation = settings.observeChanges { [weak self] _ in

@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import RepoPromptProcess
 import RepoPromptProviderQuota
+import RepoPromptShared
 
 /// Bounded command admission, independent of PTY IO so timing and readiness are testable.
 struct ClaudeCLIUsageCollectionState {
@@ -44,7 +45,7 @@ actor ClaudeCLIUsageSource {
     private let cache: ClaudeCLIUsageCache
 
     init(
-        root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/RepoPrompt CE/ClaudeUsage", isDirectory: true),
+        root: URL = AppProfileLocations.current.applicationSupportRoot.appendingPathComponent("ClaudeUsage", isDirectory: true),
         profileProvider: @escaping @Sendable () -> ClaudeUsageCredentialProfile = { .current() },
         collect: @escaping Collect = { profile, root in try await ClaudeCLIUsageSource.collectUsage(profile: profile, root: root) },
         consentProvider: @escaping @Sendable () async -> String?,

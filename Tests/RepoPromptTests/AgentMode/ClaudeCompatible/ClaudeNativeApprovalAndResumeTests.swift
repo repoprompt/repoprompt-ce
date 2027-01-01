@@ -8,6 +8,7 @@ import RepoPromptDomainRuntime
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 import RepoPromptSettingsUI
+import RepoPromptShared
 import XCTest
 
 final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
@@ -86,6 +87,19 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             _ = try await source.read(.init(userInitiated: true))
             XCTFail("Read without consent")
         } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
+    }
+
+    func testCLIUsageCollectorUsesCurrentAppProfileByDefault() async {
+        let profile = ClaudeUsageCredentialProfile(directory: URL(fileURLWithPath: "/fixture/profile"), isDefault: false)
+        let source = ClaudeCLIUsageSource(profileProvider: { profile }, collect: { _, root in
+            XCTAssertEqual(root.deletingLastPathComponent().path, AppProfileLocations.current.applicationSupportRoot.path)
+            XCTAssertEqual(root.lastPathComponent, "ClaudeUsage")
+            throw ProviderQuotaReadError.transport
+        }, consentProvider: { profile.id })
+        do {
+            _ = try await source.read(.init(userInitiated: true))
+            XCTFail("The fixture must stop before writing a cache")
+        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .transport) }
     }
 
     func testCLIUsageWhitelistsStatisticsAndKeepsPercentUnitsAndUnknownAccount() throws {
@@ -1402,6 +1416,7 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
+        settings.setUsageLimitsDisplayEnabled(false)
         var source: ClaudeCLIUsageSource?
         let runtime = ProviderQuotaRuntime(
             accountIDProvider: { nil },
@@ -1475,7 +1490,7 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let usageRoot = root.appendingPathComponent("usage", isDirectory: true)
         let cache = ClaudeCLIUsageCache(root: usageRoot)
         try cache.save(existing, profileID: profile.id)
-        settings.setUsageLimitsDisplayEnabled(true)
+        XCTAssertTrue(settings.usageLimitsDisplayEnabled())
         var source: ClaudeCLIUsageSource?
         let runtime = ProviderQuotaRuntime(
             accountIDProvider: { nil },
