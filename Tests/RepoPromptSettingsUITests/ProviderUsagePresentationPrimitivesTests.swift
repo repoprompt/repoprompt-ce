@@ -1,41 +1,9 @@
 import Foundation
-@testable import RepoPromptSettingsCore
 @testable import RepoPromptSettingsUI
 import XCTest
 
 /// Pure primitives behind the unified usage section and the Agent Mode usage pill.
 final class ProviderUsagePresentationPrimitivesTests: XCTestCase {
-    // MARK: Source state
-
-    func testClaudeSourceIsActiveOnlyForAGrantMatchingTheCurrentProfile() {
-        let grant = ClaudeCLIUsageGrant(credentialProfileID: "/a/.claude", grantedAt: Date())
-        XCTAssertTrue(ProviderUsageSourceState.claude(grant: grant, currentProfileID: "/a/.claude").isActive)
-
-        let otherProfile = ProviderUsageSourceState.claude(grant: grant, currentProfileID: "/b/.claude")
-        XCTAssertFalse(otherProfile.isActive)
-        guard case let .inactive(_, explanation, requiresConsent) = otherProfile else {
-            return XCTFail("expected inactive")
-        }
-        XCTAssertTrue(requiresConsent, "a profile change requires fresh consent")
-        XCTAssertTrue(explanation.contains("different Claude profile"))
-
-        // Profile not yet resolved: never treat a stored grant as active.
-        XCTAssertFalse(ProviderUsageSourceState.claude(grant: grant, currentProfileID: nil).isActive)
-
-        guard case let .inactive(_, _, noGrantConsent) = ProviderUsageSourceState.claude(grant: nil, currentProfileID: "/a/.claude") else {
-            return XCTFail("expected inactive")
-        }
-        XCTAssertTrue(noGrantConsent)
-    }
-
-    func testCodexSourceNeedsNoCredentialConsent() {
-        XCTAssertTrue(ProviderUsageSourceState.codex(enabled: true).isActive)
-        guard case let .inactive(_, _, requiresConsent) = ProviderUsageSourceState.codex(enabled: false) else {
-            return XCTFail("expected inactive")
-        }
-        XCTAssertFalse(requiresConsent)
-    }
-
     // MARK: Pill
 
     func testPillHidesUnknownAndNeverFabricatesAFigure() {

@@ -237,11 +237,9 @@ struct AgentModeGeneralSettingsView: View {
         }
     }
 
-    // MARK: - Usage limits (presentation only)
+    // MARK: - Usage limits
 
-    /// Master presentation switch. Enabling it shows usage only for sources that are already
-    /// enabled or connected per provider (CLI Providers); it never enables a source or reads
-    /// credentials by itself.
+    /// Single master switch for provider plan usage across Codex, Claude, and Antigravity.
     private var usageLimitsCard: some View {
         HStack(alignment: .top, spacing: fontPreset.scaledClamped(12, max: 18)) {
             Image(systemName: "gauge.with.dots.needle.33percent")
@@ -256,16 +254,10 @@ struct AgentModeGeneralSettingsView: View {
                 Toggle("Show usage limits when available", isOn: usageLimitsDisplayBinding)
                     .toggleStyle(.switch)
 
-                Text("Shows provider plan usage in Settings and a compact indicator in Agent Mode. Read-only; never changes which model runs. Turn on each source in CLI Providers.")
+                Text("Automatically checks plan limits through the Codex app server, Claude Code (/usage) and Google Antigravity (agy usage) while visible in the active app. Claude statistics are cached on this Mac. If you enable Usage Balancing separately, it can use these readings to select models and request additional checks.")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if let onNavigate {
-                    Button("Usage sources in CLI Providers…") { onNavigate(.cliProviders) }
-                        .buttonStyle(.link)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                }
             }
 
             Spacer(minLength: fontPreset.scaledClamped(10, max: 14))
@@ -278,7 +270,7 @@ struct AgentModeGeneralSettingsView: View {
             get: { globalSettings.usageLimitsDisplayEnabled() },
             set: { enabled in
                 globalSettings.setUsageLimitsDisplayEnabled(enabled)
-                UsageLimitsDisplayRuntimeBridge.applyEnabled(enabled)
+                SettingsProviderRuntimeAccess.quota?.applyAcquisitionConsent()
             }
         )
     }

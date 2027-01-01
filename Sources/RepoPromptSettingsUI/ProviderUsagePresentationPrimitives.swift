@@ -1,31 +1,5 @@
 import Foundation
 import RepoPromptProviderQuota
-import RepoPromptSettingsCore
-
-/// UI value semantics belong to the reusable Settings owner, not the app composition target.
-package enum ProviderUsageSourceState: Equatable {
-    case active(deactivateTitle: String)
-    case inactive(activateTitle: String, explanation: String, requiresConsent: Bool)
-    package var isActive: Bool {
-        if case .active = self { return true }
-        return false
-    }
-
-    package static func codex(enabled: Bool) -> Self {
-        enabled ? .active(deactivateTitle: "Turn off") : .inactive(
-            activateTitle: "Turn on Codex usage",
-            explanation: "Reads plan limits from the Codex app server only while usage is on screen.",
-            requiresConsent: false
-        )
-    }
-
-    package static func claude(grant: ClaudeCLIUsageGrant?, currentProfileID: String?) -> Self {
-        if let grant, let currentProfileID, grant.applies(toProfileID: currentProfileID) { return .active(deactivateTitle: "Disconnect") }
-        let explanation = grant == nil ? "Connect to read plan limits through Claude Code’s /usage command."
-            : "Connected for a different Claude profile. Connect again to use this profile."
-        return .inactive(activateTitle: "Connect Claude usage…", explanation: explanation, requiresConsent: true)
-    }
-}
 
 package struct AgentUsageLimitsPillPresentation: Equatable {
     package let label: String
@@ -133,7 +107,7 @@ package struct AgentUsageLimitsPillPresentation: Equatable {
 
     /// Neutral placeholder kept in place after the snapshot was cleared.
     private init(unavailableFor providerName: String, isUpdating: Bool) {
-        var parts = ["\(providerName) plan usage unavailable — sign in or reconnect in Settings"]
+        var parts = ["\(providerName) plan usage unavailable — sign in or check usage in Settings"]
         if isUpdating { parts.append("updating…") }
         self.init(label: "—", ringFraction: nil, sessionFraction: nil, sessionIsHot: false, isReached: false, isDimmed: true, tooltip: parts.joined(separator: " · "))
     }

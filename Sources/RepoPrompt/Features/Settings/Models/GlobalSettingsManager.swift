@@ -310,6 +310,13 @@ extension GlobalSettingsStore {
         )
     }
 
+    /// Recheck at the source as the profile or authorization may change during budget admission.
+    func claudeAdvisoryReadAllowed(profileID: String) -> Bool {
+        usageLimitsDisplayEnabled()
+            && usageBalancingConfiguration().enabled
+            && scalarPreferences.agentMode?.claudeBalancingRefreshGrant?.applies(toProfileID: profileID) == true
+    }
+
     func setUsageBalancingEnabled(_ enabled: Bool) {
         updateUsageBalancingScalar(commit: true) { $0.usageBalancingEnabled = enabled }
     }

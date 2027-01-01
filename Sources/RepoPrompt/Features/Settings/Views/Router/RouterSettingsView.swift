@@ -91,7 +91,7 @@ struct RouterSettingsView: View {
             Button("Enable") { viewModel.setClaudeBackgroundRefreshEnabled(true) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("While RepoPrompt is active and usage balancing is on, routing activity can refresh plan usage through Claude Code’s /usage command and status line. No model prompt is sent. Claude may retain normal session bookkeeping. Background checks are limited to once per 30 minutes and 12 per rolling day for this profile; there is no idle polling. Connected usage also retains its one-time startup check and manual Refresh. This CLI integration is not an official third-party usage API. You can turn it off at any time.")
+            Text("While RepoPrompt is active and usage balancing is on, routing activity can refresh plan usage through Claude Code’s /usage command and status line. No model prompt is sent. Claude may retain normal session bookkeeping. Background checks are limited to once per 30 minutes and 12 per rolling day for this profile; there is no idle polling. Visible usage refreshes separately while the app is active, or when you press Refresh. This CLI integration is not an official third-party usage API. You can turn it off at any time.")
         }
         .alert("Refresh Antigravity usage in the background?", isPresented: $showAntigravityRefreshConsent) {
             Button("Enable") { viewModel.setAntigravityBackgroundRefreshEnabled(true) }
@@ -176,10 +176,10 @@ struct RouterSettingsView: View {
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
             }
-            Button("Manage plan usage…") { onNavigate?(.cliProviders) }.buttonStyle(.bordered)
+            Button("Manage plan usage…") { onNavigate?(.agentMode) }.buttonStyle(.bordered)
             Divider()
             settingsDisclosure("What Usage Balancing shares", systemImage: "hand.raised", id: "usage-balancing:refresh-privacy", prominent: true) {
-                Text("Usage stays on this Mac.")
+                Text("Balancing compares plan limits locally. Checks use your signed-in providers. Visible usage refreshes separately while the app is active.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 10)

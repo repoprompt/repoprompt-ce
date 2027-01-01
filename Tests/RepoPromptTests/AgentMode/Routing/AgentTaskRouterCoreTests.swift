@@ -1985,8 +1985,7 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json")))
         store.setUsageBalancingEnabled(true)
-        store.setCodexUsageQuotaEnabled(true)
-        store.setAntigravityUsageQuotaEnabled(true)
+        store.setUsageLimitsDisplayEnabled(true)
 
         let now = Date()
         let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(18000))
@@ -2010,6 +2009,7 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         let agyService = ProviderAccountQuotaService(policy: .antigravityCLI, read: { _ in agySnap })
         await agyService.setEnabled(true)
 
+        var sharesRuntime = true
         let advisorParity = AgentUsageBalancer()
         let obsParity = ProviderUsageRoutingObservation(
             settings: store,
@@ -2018,7 +2018,7 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
             antigravity: agyService,
             advisor: advisorParity,
             accountID: { nil },
-            sharesAntigravityRuntime: { true },
+            sharesAntigravityRuntime: { sharesRuntime },
             isAppActive: { true },
             budgetURL: directory.appendingPathComponent("claude-budget.json"),
             antigravityBudgetURL: directory.appendingPathComponent("agy-budget.json")
@@ -2038,23 +2038,19 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         }
         XCTAssertTrue(obsParity.hasObserverDemand)
 
-        store.setCodexUsageQuotaEnabled(false)
-        let advisorManaged = AgentUsageBalancer()
-        let obsManaged = ProviderUsageRoutingObservation(
-            settings: store,
-            codex: codexService,
-            claude: claudeService,
-            antigravity: agyService,
-            advisor: advisorManaged,
-            accountID: { nil },
-            sharesAntigravityRuntime: { false },
-            isAppActive: { true },
-            budgetURL: directory.appendingPathComponent("claude-budget-2.json"),
-            antigravityBudgetURL: directory.appendingPathComponent("agy-budget-2.json")
-        )
-        XCTAssertFalse(obsManaged.hasObserverDemand, "An unrelated managed runtime cannot subscribe to CLI quota")
-        XCTAssertFalse(advisorManaged.poolDiagnostics(strategy: .evenPace, now: now).first(where: { $0.quotaPoolID == "antigravity:gemini" })?.reading.known == true)
-        withExtendedLifetime((obsParity, obsManaged)) {}
+        // Start with a known reading. Switching to managed ACP must synchronously remove
+        // that specific pool, even though Codex still has a live lease.
+        sharesRuntime = false
+        advisorParity.onRoutingActivity?()
+        let managed = advisorParity.poolDiagnostics(strategy: .evenPace, now: now)
+        XCTAssertFalse(try XCTUnwrap(managed.first { $0.quotaPoolID == "antigravity:gemini" }).reading.known)
+        XCTAssertTrue(try XCTUnwrap(managed.first { $0.quotaPoolID == "codexExec" }).reading.known)
+        XCTAssertTrue(obsParity.hasObserverDemand)
+        store.setUsageLimitsDisplayEnabled(false)
+        try await AsyncTestWait.waitUntil("Disabling usage limits drops routing observer demand", timeout: 5) {
+            !obsParity.hasObserverDemand
+        }
+        withExtendedLifetime(obsParity) {}
         await agyService.shutdown()
         await claudeService.shutdown()
         await codexService.shutdown()

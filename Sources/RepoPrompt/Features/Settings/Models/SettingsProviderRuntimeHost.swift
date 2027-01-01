@@ -11,18 +11,13 @@ protocol SettingsProviderQuotaRuntimeHost: AnyObject {
 
     func invalidateClaudeQuota() async
     func applyAcquisitionConsent()
-    func applyCodexUsageEnabled(_ enabled: Bool)
-    func applyUsageDisplayEnabled(_ enabled: Bool)
-    func applyAntigravityUsageEnabled(_ enabled: Bool)
 }
 
-/// Claude usage connection and setup lifecycle consumed by `Features/Settings`.
+/// Claude usage one-time folder-trust setup lifecycle consumed by `Features/Settings`.
 @MainActor
 protocol SettingsProviderClaudeUsageRuntimeHost: AnyObject {
     var currentClaudeUsageProfileID: String { get }
 
-    func connectClaudeUsage(startReading: Bool)
-    func disconnectClaudeUsage()
     func prepareClaudeUsageSetup() async throws -> URL
     func completeClaudeUsageSetup() async throws
 }
@@ -61,22 +56,6 @@ enum SettingsProviderRuntimeAccess {
 
     static var managedAuth: (any SettingsManagedAuthHost)? {
         host
-    }
-}
-
-/// Settings writes to the master switch must reach the one runtime shared by every window.
-/// Swappable so MCP/settings tests can assert transitions without a runtime.
-@MainActor
-enum UsageLimitsDisplayRuntimeBridge {
-    static var applyEnabled: (Bool) -> Void = { enabled in
-        SettingsProviderRuntimeAccess.quota?.applyUsageDisplayEnabled(enabled)
-    }
-}
-
-@MainActor
-enum CodexUsageQuotaRuntimeBridge {
-    static var applyEnabled: (Bool) -> Void = { enabled in
-        SettingsProviderRuntimeAccess.quota?.applyCodexUsageEnabled(enabled)
     }
 }
 

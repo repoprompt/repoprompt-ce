@@ -8,20 +8,17 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 // SEARCH-HELPER: provider usage limits settings UI, account quota section, observe-only,
-// usage limits master toggle, Connect Claude usage, Codex usage source
+// usage limits master toggle, Claude setup, Codex usage source
 //
 // One generic, observe-only plan-usage surface shared by every first-party provider card.
 //
-// Three independent settings meet here and none implies another:
-//  - The master presentation switch ("Show usage limits when available", Agent Mode Overview)
-//    only decides whether usage is shown at all.
-//  - Each provider's *source* must be enabled (Codex app server) or explicitly connected
-//    (Claude account usage, per config profile) before anything is acquired.
-//  - The legacy passive Claude run telemetry is diagnostics only and lives under Details.
+// Usage display and automatic refresh across Codex, Claude, and Google Antigravity are
+// controlled by the single "Show usage limits when available" switch in Agent Mode › Overview.
+// Claude keeps a one-time Terminal setup helper if Claude asks for folder trust or sign-in.
 //
-// The view body never switches on provider: per-provider copy and source control are resolved
-// once into a `ProviderUsageSectionConfiguration`. Account-scoped plan usage is deliberately
-// not mixed with per-session context-window usage.
+// The view body never switches on provider: per-provider copy is resolved once into a
+// `ProviderUsageSectionConfiguration`. Account-scoped plan usage is deliberately not mixed
+// with per-session context-window usage.
 
 enum ProviderQuotaSettingsTarget: Hashable {
     case codex
@@ -41,36 +38,18 @@ enum ProviderQuotaSettingsTarget: Hashable {
 
 // MARK: - Pure configuration primitives (unit-tested)
 
-struct ProviderUsageConsentCopy: Equatable {
-    let title: String
-    let message: String
-    let confirmTitle: String
-}
-
 /// Everything provider-specific the generic section needs, resolved once.
 struct ProviderUsageSectionConfiguration {
     let displayName: String
     /// One sentence shown in Details, e.g. where readings come from.
     let sourceSentence: String
     let detailLines: [String]
-    let sourceState: ProviderUsageSourceState
-    let consent: ProviderUsageConsentCopy?
-    let activateSource: @MainActor () -> Void
-    let deactivateSource: @MainActor () -> Void
     /// Optional diagnostics-only toggle rendered inside Details.
     let diagnosticsToggle: ProviderUsageDiagnosticsToggle?
     var prepareSetup: (@MainActor () async throws -> URL)?
-    var setupRequired = false
     var completeSetup: (@MainActor () async throws -> Void)?
-    var automaticRefresh: Binding<Bool>?
 
     static let observeOnlyLine = "Read-only plan limits. Used by Usage Balancing only when you turn it on."
-
-    static let claudeConsent = ProviderUsageConsentCopy(
-        title: "Connect Claude usage?",
-        message: "One-time setup opens Claude Code in Terminal so you can approve its helper folder or sign in. Quit Claude when ready, then click Check usage after setup here. After setup, RepoPrompt opens /usage in Claude Code when you click Refresh and automatically while usage is visible in the active app, about every 10 minutes and after completed turns. RepoPrompt does not read login tokens, send model prompts, or edit your Claude settings. Only usage percentages and reset times are cached on this Mac. This uses documented CLI features, but Anthropic has not explicitly approved automated usage monitoring. This is optional, and you can disconnect at any time.",
-        confirmTitle: "Connect and open setup"
-    )
 }
 
 struct ProviderUsageDiagnosticsToggle {
@@ -132,7 +111,6 @@ struct ProviderUsageQuotaSection: View {
 
     @State private var surfaceID = UUID()
     @State private var claudeProfileID: String?
-    @State private var showsConsent = false
     @State private var showsDetails = false
     @State private var showsSetup = false
     @State private var setup = ClaudeUsageSetupAction()
@@ -183,59 +161,51 @@ struct ProviderUsageQuotaSection: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if style == .popover, let openSettings {
+                    Button("Usage settings…", action: openSettings)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
             } else {
-                switch configuration.sourceState {
-                case let .inactive(activateTitle, explanation, requiresConsent):
-                    inactiveSource(
-                        configuration: configuration,
-                        activateTitle: activateTitle,
-                        explanation: explanation,
-                        requiresConsent: requiresConsent
-                    )
-                case .active:
-                    readings
-                    if style == .settings, setup.script != nil || configuration.setupRequired, let completeSetup = configuration.completeSetup {
-                        Button("Open Claude setup…") { showsSetup = true }
-                            .buttonStyle(CustomButtonStyle())
-                            .font(.caption)
-                        Text("Approve folder trust or sign in in Claude, then quit Claude and check usage here.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button("Check usage after setup") {
-                            Task { @MainActor in
-                                do { try await completeSetup()
-                                    setup.script = nil
-                                } catch {
-                                    setup.script = nil
-                                    setup.error = (error as? ProviderQuotaReadError)?.message ?? "Could not check Claude usage: \(error.localizedDescription)"
-                                }
+                readings
+                if style == .settings, setup.script != nil, let completeSetup = configuration.completeSetup {
+                    Button("Open Claude setup…") { showsSetup = true }
+                        .buttonStyle(CustomButtonStyle())
+                        .font(.caption)
+                    Text("Approve folder trust or sign in in Claude, then quit Claude and check usage here.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Check usage after setup") {
+                        Task { @MainActor in
+                            do {
+                                try await completeSetup()
+                                setup.script = nil
+                            } catch {
+                                setup.script = nil
+                                setup.error = (error as? ProviderQuotaReadError)?.message ?? "Could not check Claude usage: \(error.localizedDescription)"
                             }
                         }
-                        .buttonStyle(CustomButtonStyle())
-                        .font(.caption)
-                    } else if style == .settings, configuration.prepareSetup != nil, offersSetup {
-                        Text("If Claude needs folder trust or sign-in, finish setup once, then check usage here.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button { showsSetup = true } label: {
-                            Label("Finish Claude setup…", systemImage: "arrow.up.forward.app")
-                        }
-                        .buttonStyle(CustomButtonStyle())
-                        .font(.caption)
                     }
-                    footer(configuration: configuration)
-                    if style == .settings, let automatic = configuration.automaticRefresh {
-                        Toggle("Refresh automatically while usage is visible", isOn: automatic)
-                            .toggleStyle(.checkbox)
-                            .font(.caption)
-                        Text("Runs the CLI about every 10 minutes and after completed turns while the app is active. The CLI can contact the provider using its own sign-in.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    .buttonStyle(CustomButtonStyle())
+                    .font(.caption)
+                } else if style == .settings, configuration.prepareSetup != nil, offersSetup {
+                    Text("If Claude needs folder trust or sign-in, finish setup once, then check usage here.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button { showsSetup = true } label: {
+                        Label("Finish Claude setup…", systemImage: "arrow.up.forward.app")
                     }
+                    .buttonStyle(CustomButtonStyle())
+                    .font(.caption)
                 }
+                footer(configuration: configuration)
+            }
+            if style == .settings, let diagnostics = configuration.diagnosticsToggle {
+                Toggle(diagnostics.title, isOn: diagnostics.isOn)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
             }
         }
         .onAppear {
@@ -246,19 +216,6 @@ struct ProviderUsageQuotaSection: View {
             store.activate(surfaceID: surfaceID)
         }
         .onDisappear { store.deactivate(surfaceID: surfaceID) }
-        .confirmationDialog(
-            configuration.consent?.title ?? "",
-            isPresented: $showsConsent,
-            titleVisibility: .visible
-        ) {
-            Button(configuration.consent?.confirmTitle ?? "Connect") {
-                configuration.activateSource()
-                if configuration.prepareSetup != nil { openSetup(configuration: configuration) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(configuration.consent?.message ?? "")
-        }
         .confirmationDialog("Set up Claude usage?", isPresented: $showsSetup, titleVisibility: .visible) {
             Button("Open Terminal") { openSetup(configuration: configuration) }
             Button("Cancel", role: .cancel) {}
@@ -278,7 +235,7 @@ struct ProviderUsageQuotaSection: View {
                     }
                     Text("Approve the helper folder or sign in yourself. Do not send a model message. Quit Claude with /exit or Ctrl-C twice, then click Check usage after setup here.")
                 } else {
-                    Text("Check that Claude Code is installed and available on PATH (or in ~/.local/bin). If consent or the profile changed, reconnect Claude usage in Settings, then try setup again.")
+                    Text("Check that Claude Code is installed and available on PATH (or in ~/.local/bin). Check that usage limits are on in Agent Mode → Overview, then try setup again.")
                 }
                 Button("Done") { setup.error = nil }
             }
@@ -309,17 +266,7 @@ struct ProviderUsageQuotaSection: View {
             return ProviderUsageSectionConfiguration(
                 displayName: "Codex",
                 sourceSentence: "Reads your Codex plan limits from the Codex app server.",
-                detailLines: ["Updates from the app server while usage is on screen."],
-                sourceState: .codex(enabled: settingsStore.codexUsageQuotaEnabled()),
-                consent: nil,
-                activateSource: {
-                    settingsStore.setCodexUsageQuotaEnabled(true)
-                    CodexUsageQuotaRuntimeBridge.applyEnabled(true)
-                },
-                deactivateSource: {
-                    settingsStore.setCodexUsageQuotaEnabled(false)
-                    CodexUsageQuotaRuntimeBridge.applyEnabled(false)
-                },
+                detailLines: ["Updates automatically from the app server while usage is visible in the active app, after completed turns, and when you press Refresh."],
                 diagnosticsToggle: nil
             )
         case .antigravity:
@@ -327,65 +274,31 @@ struct ProviderUsageQuotaSection: View {
                 displayName: "Google Antigravity",
                 sourceSentence: "Reads your Google Antigravity plan limits through agy usage --json.",
                 detailLines: [
-                    "Click Refresh for an immediate check. Automatic display checks are optional.",
+                    "Refreshes automatically while usage is visible in the active app (about every 10 minutes), after completed turns, and when you press Refresh. Pauses while the app is in the background.",
                     "Requires agy 1.5.22 or newer and a Google sign-in in the CLI. Managed ACP alone cannot supply these limits.",
-                    "These readings are for the CLI’s account, which may differ from your Agent Mode account. Percentages and reset times are kept in memory until you disconnect or quit."
+                    "These readings are for the CLI’s account, which may differ from your Agent Mode account. Percentages and reset times are kept in memory until you turn off usage limits or quit."
                 ],
-                sourceState: settingsStore.antigravityUsageQuotaEnabled() ? .active(deactivateTitle: "Disconnect") : .inactive(
-                    activateTitle: "Connect Antigravity usage…",
-                    explanation: "Connect the Antigravity CLI to check its weekly and five-hour limits.",
-                    requiresConsent: true
-                ),
-                consent: ProviderUsageConsentCopy(
-                    title: "Connect Antigravity usage?",
-                    message: "RepoPrompt checks your installed agy for support and runs agy usage --json in a temporary folder while usage is shown and the app is active, after finished turns, and when you click Refresh. The CLI can load its global configuration and contact Google using its own sign-in, which may differ from Agent Mode. RepoPrompt does not read credentials, send prompts, or change CLI settings.",
-                    confirmTitle: "Connect Antigravity usage"
-                ),
-                activateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(true) },
-                deactivateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(false) },
-                diagnosticsToggle: nil,
-                automaticRefresh: Binding(
-                    get: { settingsStore.antigravityUsageAutomaticRefresh() },
-                    set: { enabled in
-                        guard settingsStore.antigravityUsageQuotaEnabled() else { return }
-                        settingsStore.setAntigravityUsageQuotaEnabled(true, automaticRefresh: enabled)
-                    }
-                )
+                diagnosticsToggle: nil
             )
         case .claude:
-            var lines = ["Click Refresh to check usage. Automatic display checks run only while the app is active.", "Cached readings may be older than your current usage. Account identity is not verified.", "If Claude asks for helper-folder trust or sign-in, use Open Claude setup. Claude may retain its own normal session bookkeeping."]
+            var lines = [
+                "Refreshes automatically while usage is visible in the active app (about every 10 minutes), after completed turns, and when you press Refresh. Pauses while the app is in the background.",
+                "Cached readings may be older than your current usage. Account identity is not verified.",
+                "If Claude asks for helper-folder trust or sign-in, use Open Claude setup. Claude may retain its own normal session bookkeeping."
+            ]
             if let claudeProfileID, !claudeProfileID.isEmpty {
                 lines.append("Profile: \((claudeProfileID as NSString).abbreviatingWithTildeInPath)")
-            }
-            if let grant = settingsStore.claudeCLIUsageGrant() {
-                lines.append("Consent granted \(grant.grantedAt.formatted(date: .abbreviated, time: .shortened))")
-                if !grant.isReady {
-                    lines.append("Setup pending. Collection stays off until you check usage after setup.")
-                } else if grant.automaticRefresh == nil {
-                    lines.append("Your existing connection checks once after launch when usage is shown. Periodic checks are off.")
-                }
             }
             return ProviderUsageSectionConfiguration(
                 displayName: "Claude",
                 sourceSentence: "Reads your Claude plan limits through Claude Code’s /usage command.",
                 detailLines: lines,
-                sourceState: .claude(
-                    grant: settingsStore.claudeCLIUsageGrant(),
-                    currentProfileID: claudeProfileID
-                ),
-                consent: ProviderUsageSectionConfiguration.claudeConsent,
-                activateSource: { SettingsProviderRuntimeAccess.claudeUsage?.connectClaudeUsage(startReading: false) },
-                deactivateSource: {
-                    setup.script = nil
-                    setup.error = nil
-                    SettingsProviderRuntimeAccess.claudeUsage?.disconnectClaudeUsage()
-                },
                 diagnosticsToggle: ProviderUsageDiagnosticsToggle(
-                    title: "Record rate-limit events from Claude runs (diagnostics)",
+                    title: "Record Claude rate-limit events even when usage limits are off (diagnostics)",
                     isOn: Binding(
-                        get: { GlobalSettingsStore.shared.claudeUsageQuotaEnabled() },
+                        get: { settingsStore.claudeUsageQuotaEnabled() },
                         set: { enabled in
-                            GlobalSettingsStore.shared.setClaudeUsageQuotaEnabled(enabled)
+                            settingsStore.setClaudeUsageQuotaEnabled(enabled)
                             ClaudeUsageQuotaRuntimeBridge.applyEnabled(enabled)
                         }
                     )
@@ -396,62 +309,13 @@ struct ProviderUsageQuotaSection: View {
                     }
                     return try await runtime.prepareClaudeUsageSetup()
                 },
-                setupRequired: settingsStore.claudeCLIUsageGrant()?.isReady == false,
                 completeSetup: {
                     guard let runtime = SettingsProviderRuntimeAccess.claudeUsage else {
                         throw ProviderQuotaReadError.needsConsent
                     }
                     try await runtime.completeClaudeUsageSetup()
-                },
-                automaticRefresh: claudeRefreshBinding
-            )
-        }
-    }
-
-    @MainActor
-    private var claudeRefreshBinding: Binding<Bool>? {
-        guard let claudeProfileID, let grant = settingsStore.claudeCLIUsageGrant(),
-              grant.isReady, grant.applies(toProfileID: claudeProfileID) else { return nil }
-        return Binding(
-            get: { settingsStore.claudeCLIUsageGrant()?.automaticRefresh == true },
-            set: { enabled in
-                guard var current = settingsStore.claudeCLIUsageGrant(),
-                      current.isReady, current.applies(toProfileID: claudeProfileID),
-                      SettingsProviderRuntimeAccess.claudeUsage?.currentClaudeUsageProfileID == claudeProfileID else { return }
-                current.automaticRefresh = enabled
-                settingsStore.setClaudeCLIUsageGrant(current)
-            }
-        )
-    }
-
-    // MARK: Inactive source
-
-    @ViewBuilder
-    private func inactiveSource(
-        configuration: ProviderUsageSectionConfiguration,
-        activateTitle: String,
-        explanation: String,
-        requiresConsent: Bool
-    ) -> some View {
-        Text(explanation)
-            .font(.caption)
-            .foregroundColor(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        if style == .settings {
-            Button(activateTitle) {
-                if requiresConsent {
-                    showsConsent = true
-                } else {
-                    configuration.activateSource()
                 }
-            }
-            .buttonStyle(CustomButtonStyle())
-            .font(.caption)
-        } else if let openSettings {
-            // Consent is only ever granted from Settings, never from a transient popover.
-            Button("Usage settings…", action: openSettings)
-                .buttonStyle(.link)
-                .font(.caption)
+            )
         }
     }
 
@@ -546,17 +410,9 @@ struct ProviderUsageQuotaSection: View {
             ForEach(configuration.detailLines, id: \.self) { line in
                 Text(line).fixedSize(horizontal: false, vertical: true)
             }
-            if let diagnosticsToggle = configuration.diagnosticsToggle {
-                Toggle(diagnosticsToggle.title, isOn: diagnosticsToggle.isOn)
-                    .toggleStyle(.checkbox)
-            }
-            if case let .active(deactivateTitle) = configuration.sourceState {
-                if configuration.prepareSetup != nil {
-                    Button("Open Claude setup…") { showsSetup = true }
-                        .buttonStyle(CustomButtonStyle())
-                }
-                Button(deactivateTitle) { configuration.deactivateSource() }
-                    .buttonStyle(.link)
+            if configuration.prepareSetup != nil {
+                Button("Open Claude setup…") { showsSetup = true }
+                    .buttonStyle(CustomButtonStyle())
             }
         }
         .font(.caption2)

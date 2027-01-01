@@ -334,32 +334,45 @@ final class ModelRouterSettingsPersistenceTests: XCTestCase {
         XCTAssertFalse(decoded.isReady, "Pending setup must not become ready on reboot")
     }
 
-    func testRoutingLeasesAreDefaultOffAndRespectSetupAndProfileConsent() throws {
+    func testRoutingLeasesAreDefaultOffAndFollowUsageLimitsDisplayAndBalancing() throws {
         try withUsageStore { store, file in
             let codex = CodexProviderQuotaService(clientFactory: { UsageNoIOClient() }, accountIDProvider: { nil })
             let claude = ProviderAccountQuotaService(policy: .claudeCLI, read: { _ in throw ProviderQuotaReadError.needsConsent })
             let advisor = AgentUsageBalancer()
-            var currentProfile = "fixture"
-            let owner = ProviderUsageRoutingObservation(settings: store, codex: codex, claude: claude, advisor: advisor, accountID: { nil }, profileProvider: { currentProfile }, isAppActive: { false }, budgetURL: file.fileURL.deletingLastPathComponent().appendingPathComponent("budget.json"))
+            let owner = ProviderUsageRoutingObservation(
+                settings: store,
+                codex: codex,
+                claude: claude,
+                advisor: advisor,
+                accountID: { nil },
+                profileProvider: { "fixture" },
+                isAppActive: { false },
+                budgetURL: file.fileURL.deletingLastPathComponent().appendingPathComponent("budget.json")
+            )
             XCTAssertFalse(owner.hasObserverDemand)
             XCTAssertFalse(store.modelRouterConfiguration().enabled)
+
+            // Balancing alone without Overview's usage toggle creates no observer demand.
             store.setUsageBalancingEnabled(true)
             XCTAssertTrue(store.setModelRouterCustomInstructions("Prefer Claude for execution"))
-            store.setClaudeCLIUsageGrant(.init(credentialProfileID: "fixture", grantedAt: Date(), setupCompleted: false), commit: false)
             advisor.onRoutingActivity?()
-            XCTAssertFalse(owner.hasObserverDemand, "Grant alone cannot bypass deferred trust/setup")
-            store.setClaudeCLIUsageGrant(.init(credentialProfileID: "fixture", grantedAt: Date()), commit: false)
+            XCTAssertFalse(owner.hasObserverDemand, "Usage limits switch must be on for routing leases")
+
+            // Turning on Overview's single switch enables passive routing leases (without starting provider IO).
+            store.setUsageLimitsDisplayEnabled(true, commit: false)
             advisor.onRoutingActivity?()
             XCTAssertTrue(owner.hasObserverDemand)
-            currentProfile = "different-profile"
+
+            // Turning Overview's switch back off drops all routing leases.
+            store.setUsageLimitsDisplayEnabled(false, commit: false)
             advisor.onRoutingActivity?()
             XCTAssertFalse(owner.hasObserverDemand)
-            currentProfile = "fixture"
+
+            // Overview's switch alone without Usage Balancing creates no routing leases.
+            store.setUsageBalancingEnabled(false)
+            store.setUsageLimitsDisplayEnabled(true, commit: false)
             advisor.onRoutingActivity?()
-            XCTAssertTrue(owner.hasObserverDemand)
-            store.setClaudeCLIUsageGrant(nil, commit: false)
-            advisor.onRoutingActivity?()
-            XCTAssertFalse(owner.hasObserverDemand, "Revocation is independent of presentation visibility")
+            XCTAssertFalse(owner.hasObserverDemand)
             withExtendedLifetime(owner) {}
         }
     }
