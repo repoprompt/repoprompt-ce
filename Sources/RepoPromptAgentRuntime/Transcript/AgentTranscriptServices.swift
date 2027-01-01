@@ -667,7 +667,8 @@ package enum AgentTranscriptIO {
     }
 
     static func runningToolResultStatusWord(from raw: String?) -> String? {
-        guard let object = AgentToolResultProcessingContext.toolResultObject(from: raw),
+        guard let raw, containsRunningToolStatusCandidate(raw),
+              let object = AgentToolResultProcessingContext.toolResultObject(from: raw),
               let rawStatus = toolResultString(object: object, key: "status")?
               .trimmingCharacters(in: .whitespacesAndNewlines)
               .lowercased()
@@ -682,6 +683,59 @@ package enum AgentTranscriptIO {
             return rawStatus
         default:
             return nil
+        }
+    }
+
+    private static func containsRunningToolStatusCandidate(_ raw: String) -> Bool {
+        let utf8 = raw.utf8
+        if utf8.count < 16 {
+            return false
+        }
+        if containsUTF8Literal(utf8, "\\u") {
+            return true
+        }
+        guard containsUTF8Literal(utf8, "\"status\"") else {
+            return false
+        }
+        return containsUTF8Literal(utf8, "running", foldingASCII: true)
+            || containsUTF8Literal(utf8, "in_progress", foldingASCII: true)
+            || containsUTF8Literal(utf8, "pending", foldingASCII: true)
+    }
+
+    private static func containsUTF8Literal(
+        _ haystack: String.UTF8View,
+        _ needle: StaticString,
+        foldingASCII: Bool = false
+    ) -> Bool {
+        func normalized(_ byte: UInt8) -> UInt8 {
+            foldingASCII && byte >= 65 && byte <= 90 ? byte + 32 : byte
+        }
+        let needleCount = needle.utf8CodeUnitCount
+        guard needleCount > 0, haystack.count >= needleCount else { return false }
+        return needle.withUTF8Buffer { needleBytes in
+            let first = needleBytes[0]
+            var index = haystack.startIndex
+            let lastStartOffset = haystack.count - needleCount
+            var offset = 0
+            while offset <= lastStartOffset {
+                if normalized(haystack[index]) == first {
+                    var h = haystack.index(after: index)
+                    var matched = true
+                    var n = 1
+                    while n < needleCount {
+                        if normalized(haystack[h]) != needleBytes[n] {
+                            matched = false
+                            break
+                        }
+                        h = haystack.index(after: h)
+                        n += 1
+                    }
+                    if matched { return true }
+                }
+                index = haystack.index(after: index)
+                offset += 1
+            }
+            return false
         }
     }
 

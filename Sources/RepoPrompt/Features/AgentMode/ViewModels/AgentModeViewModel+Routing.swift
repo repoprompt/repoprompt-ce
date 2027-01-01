@@ -623,10 +623,10 @@ extension AgentModeViewModel {
               modelRouterRuntime?.isBackendReady(backendID) == true
         else { return false }
         return AgentTaskRoutingCandidateBuilder().hasAvailableTarget(
-            allowedProviders: AgentTaskRoutingCandidateBuilder.providers(
-                for: .primarySession, configuration: configuration, availability: modelRouterAvailabilityContext, surface: .general
-            ),
-            availability: modelRouterAvailabilityContext
+            for: .primarySession,
+            configuration: configuration,
+            availability: modelRouterAvailabilityContext,
+            surface: .general
         )
     }
 

@@ -193,7 +193,10 @@ package final class AgentSessionObservationRuntime {
     /// The terminal barrier invokes this after settling attempt state and before capturing its
     /// publication revision. Use the originating writer, not new-command admission: retirement
     /// must still finish an accepted turn. Optional presentation cleanup cannot replace that writer.
-    package func prepareTerminalPublication(for session: AgentTabSession) {
+    package func prepareTerminalPublication(
+        for session: AgentTabSession,
+        preparedRefresh: (Bool) -> Bool = { _ in false }
+    ) {
         guard let scope, let sessionID = session.activeAgentSessionID else { return }
         let resolution = scope.resolveWriter(sessionID: sessionID)
         guard case let .unique(writer) = resolution, writer.scope === scope, writer.session === session else {
@@ -216,12 +219,63 @@ package final class AgentSessionObservationRuntime {
         guard writer.isCurrent else { return }
         let needsDisplay = scope.presentation.hasTranscriptDisplayReaders(for: session)
         scope.presentation.withActiveUISyncSuppressed {
-            catchUpDerivedTranscriptIfNeeded(
+            if preparedRefresh(needsDisplay) { return }
+            _ = catchUpDerivedTranscriptIfNeeded(
                 for: session,
                 reason: .liveMutation,
                 requireDisplayProjection: needsDisplay,
                 publishPresentation: false
             )
+        }
+    }
+
+    /// Build only the immutable part in advance. Recovery, presenter cleanup and the final
+    /// reader check stay in the synchronous publication step, even when computation is skipped.
+    package func prepareTerminalPublicationAsync(
+        for session: AgentTabSession,
+        terminalState: AgentSessionRunState
+    ) async -> AgentRunTerminalPublicationStep? {
+        let synchronous: AgentRunTerminalPublicationStep = { self.prepareTerminalPublication(for: session) }
+        // Cancellation takes precedence over a speculative completion. A pending assistant
+        // delta will change the input at the barrier, so avoid building a known-stale projection.
+        guard terminalState != .cancelled, session.pendingAssistantDelta.isEmpty,
+              coalescesDerivedRefresh(), let scope, let sessionID = session.activeAgentSessionID,
+              let membership = scope.membership(of: session)?.identity,
+              case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
+              writer.scope === scope, writer.session === session,
+              canSynchronizeDerivedTranscript(for: session),
+              !session.items.isEmpty || !session.transcript.turns.isEmpty || session.displayProjectionTranscriptRevision != nil
+        else { return synchronous }
+
+        let readers = scope.presentation.captureDisplayReaderSnapshot(for: session)
+        if session.runState == terminalState {
+            let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)
+            let canReuse = readers == nil
+                ? AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(for: session, projectionProtection: protection)
+                : AgentSessionTranscriptRefreshRuntime.canReuseDisplayProjection(for: session, projectionProtection: protection)
+            if canReuse { return synchronous }
+        }
+
+        let apply = await AgentSessionTranscriptRefreshRuntime.prepareTerminalRefresh(
+            for: session,
+            terminalState: terminalState,
+            buildDisplayProjection: readers != nil
+        )
+        guard writer.isCurrent else {
+            // An overlapping claim prevents projection but must not strand the original
+            // attempt. Apply the same installation fence used to seal its accepted text.
+            guard scope.canSealAssistantDelta(membership, for: session) else { return nil }
+            return synchronous
+        }
+        return {
+            guard writer.isCurrent else { return }
+            self.prepareTerminalPublication(for: session) { needsDisplay in
+                guard needsDisplay == (readers != nil), self.canSynchronizeDerivedTranscript(for: session) else { return false }
+                if let readers, !scope.presentation.isDisplayReaderSnapshotStillRelevant(readers, for: session) {
+                    return false
+                }
+                return apply()
+            }
         }
     }
 

@@ -41,4 +41,31 @@ final class AgentTranscriptToolStatusSemanticsTests: XCTestCase {
             "turns": []
         ]))
     }
+
+    func testRunningToolResultStatusWordFastPathParity() {
+        XCTAssertNil(AgentTranscriptIO.runningToolResultStatusWord(from: nil))
+        XCTAssertNil(AgentTranscriptIO.runningToolResultStatusWord(from: "{}"))
+        XCTAssertNil(AgentTranscriptIO.runningToolResultStatusWord(from: #"{"status":"completed","output":"done"}"#))
+        XCTAssertNil(AgentTranscriptIO.runningToolResultStatusWord(from: #"{"content":"running tests succeeded without a status key"}"#))
+        XCTAssertEqual(
+            AgentTranscriptIO.runningToolResultStatusWord(from: #"{"status":"running","process_id":12}"#),
+            "running"
+        )
+        XCTAssertEqual(
+            AgentTranscriptIO.runningToolResultStatusWord(from: #"{"status":"IN_PROGRESS"}"#),
+            "in_progress"
+        )
+        XCTAssertEqual(
+            AgentTranscriptIO.runningToolResultStatusWord(from: #"{"status":" Pending "}"#),
+            "pending"
+        )
+        XCTAssertEqual(
+            AgentTranscriptIO.runningToolResultStatusWord(from: #"{"status":"\u0072unning"}"#),
+            "running"
+        )
+        XCTAssertNil(
+            AgentTranscriptIO.runningToolResultStatusWord(from: #"{"status":"running","scope":"current_process","turns":[]}"#),
+            "background oracle results must remain non-running"
+        )
+    }
 }

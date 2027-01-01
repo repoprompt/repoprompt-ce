@@ -467,7 +467,7 @@ final class AgentSessionLinkRunnerHarness {
                 cancelPendingWorktreeMergeReview: { _, _ in }
             ),
             terminalSettlement: .init(
-                prepareTerminalPublication: { _ in },
+                prepareTerminalPublication: { _, _ in {} },
                 makeTerminalPublicationEnvelope: { _, _, _, _, _ in nil },
                 publishTerminalCommit: { _, _, _ in .accepted(successorEpoch: nil) }
             ),

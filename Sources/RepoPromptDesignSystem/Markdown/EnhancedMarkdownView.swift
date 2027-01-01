@@ -567,7 +567,8 @@ final class AttributedTextMeasuredHeightCache {
         var accessSequence: UInt64
     }
 
-    private let maxEntries = 256
+    private let maxEntries = 512
+    private let evictionTarget = 384
     private var entries: [Key: Entry] = [:]
     private var accessCounter: UInt64 = 0
 
@@ -605,11 +606,23 @@ final class AttributedTextMeasuredHeightCache {
     }
 
     private func pruneDeadAndEvictLRU() {
-        entries = entries.filter { $0.value.owner != nil }
-        while entries.count > maxEntries,
-              let lruKey = entries.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key
-        {
-            entries.removeValue(forKey: lruKey)
+        var deadKeys: [Key] = []
+        for (key, entry) in entries where entry.owner == nil {
+            deadKeys.append(key)
+        }
+        for key in deadKeys {
+            entries.removeValue(forKey: key)
+        }
+        guard entries.count > maxEntries else { return }
+        let removeCount = entries.count - evictionTarget
+        var liveKeys: [(key: Key, sequence: UInt64)] = []
+        liveKeys.reserveCapacity(entries.count)
+        for (key, entry) in entries {
+            liveKeys.append((key, entry.accessSequence))
+        }
+        liveKeys.sort { $0.sequence < $1.sequence }
+        for index in 0 ..< min(removeCount, liveKeys.count) {
+            entries.removeValue(forKey: liveKeys[index].key)
         }
     }
 }

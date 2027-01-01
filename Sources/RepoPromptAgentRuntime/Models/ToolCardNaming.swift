@@ -12,15 +12,16 @@ package func normalizedToolCardName(_ name: String?) -> String? {
         ?? raw
     // External tools can be namespaced (for example, "functions.bash").
     // Route by suffix so tool cards stay consistent.
-    if let webCanonical = AgentWebToolCanonicalNames.canonicalToolCardName(canonical.lowercased()) {
+    if let webCanonical = AgentWebToolCanonicalNames.canonicalToolCardName(canonical) {
         return webCanonical
     }
-    let suffix = canonical.split(separator: ".").last.map(String.init) ?? canonical
+    let hasDot = canonical.utf8.contains(UInt8(ascii: "."))
+    let suffix = hasDot ? (canonical.split(separator: ".").last.map(String.init) ?? canonical) : canonical
     let lowered = suffix.lowercased()
     if lowered == "local_shell" || lowered == "shell" || lowered == "unified_exec" || lowered == "exec_command" || lowered == "run_shell_command" {
         return "bash"
     }
-    if let webCanonical = AgentWebToolCanonicalNames.canonicalToolCardName(lowered) {
+    if hasDot, let webCanonical = AgentWebToolCanonicalNames.canonicalToolCardName(lowered) {
         return webCanonical
     }
     if lowered == "filechange" || lowered == "file_change" {

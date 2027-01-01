@@ -523,7 +523,7 @@ final class AgentSessionRuntimeHost: AgentSessionExecutableHost {
             providerInput: links.makeProviderInputHooks(environmentForSession: inputEnvironmentForSession, sessionTitle: sessionTitle),
             interactions: interactions.makeRunHooks(),
             terminalSettlement: .init(
-                prepareTerminalPublication: { observation.prepareTerminalPublication(for: $0) },
+                prepareTerminalPublication: { await observation.prepareTerminalPublicationAsync(for: $0, terminalState: $1) },
                 makeTerminalPublicationEnvelope: { session, ownership, terminalState, providerRunID, failureReason in
                     publication.makeTerminalPublicationEnvelope(
                         for: session, ownership: ownership, terminalState: terminalState,

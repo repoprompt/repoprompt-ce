@@ -394,6 +394,34 @@ struct AgentTaskRoutingCandidateBuilder {
         return false
     }
 
+    /// Single-pass availability probe for status pills: checks the configured preferred provider
+    /// first without eagerly enumerating model options for all other providers.
+    func hasAvailableTarget(
+        for scope: AgentTaskRoutingScope,
+        configuration: AgentTaskRouterConfiguration,
+        availability: AgentModelCatalog.AvailabilityContext,
+        surface: AgentModelCatalog.AgentSelectionSurface = .general
+    ) -> Bool {
+        let preferred = scope == .primarySession ? configuration.primaryProvider : configuration.subagentProvider
+        if let preferred,
+           Self.curatedProviders.contains(preferred),
+           surface.allows(preferred),
+           AgentModelCatalog.isAgentAvailable(preferred, availability: availability)
+        {
+            let snapshot = capture(allowedProviders: [preferred], availability: availability, surface: surface)
+            // Match providers(for:) using the same options read as model resolution.
+            // A placeholder-only catalog falls through, a real but unsupported model does not.
+            if snapshot.hasNonPlaceholderOption {
+                return !Self.executableModels(in: snapshot).isEmpty
+            }
+        }
+        return hasAvailableTarget(
+            allowedProviders: Set(Self.curatedProviders.filter { $0 != preferred }),
+            availability: availability,
+            surface: surface
+        )
+    }
+
     /// Saved scope intent narrows the executable frontier only while that provider is available.
     static func providers(
         for scope: AgentTaskRoutingScope,

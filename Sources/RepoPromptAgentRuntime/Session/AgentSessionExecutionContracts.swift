@@ -47,7 +47,8 @@ package enum AgentSessionRemovalReason: Equatable {
 }
 
 /// Dispatch and cleanup both consult live session state on the main actor.
-package typealias AgentDispatchCondition = @MainActor () -> Bool
+package typealias AgentSessionDispatch<Result> = @MainActor () -> Result
+package typealias AgentDispatchCondition = AgentSessionDispatch<Bool>
 
 /// Ephemeral proof over existing command and resource authorities, not another admission store.
 package final class AgentProviderInputAdmission: Equatable, Sendable {

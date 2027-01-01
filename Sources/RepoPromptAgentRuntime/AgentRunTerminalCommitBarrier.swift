@@ -232,6 +232,19 @@ package final class AgentRunTerminalCommitBarrier {
             recordRejection("provider_buffers_pending", request: request)
             return nil
         }
+        // Compute before acquiring the commit phase. Stop (or a newer provider drain) must
+        // remain free to settle this attempt while its transcript is being built. Repeat the
+        // admission checks before any mutation, then seal without another suspension.
+        guard let prepared = await binding.prepareTerminalPublication(for: request.terminalState),
+              !lifecycle.terminalCommitInProgress,
+              validatesOwnership(request),
+              binding.providerDrainGeneration == request.providerDrainGeneration,
+              request.providerBuffersAreDrained()
+        else {
+            recordRejection("superseded_during_preparation", request: request)
+            return nil
+        }
+
         let terminalTurnID: UUID? = switch request.terminalAnchor {
         case .automatic: binding.terminalTurnID
         case .none: nil
@@ -342,7 +355,7 @@ package final class AgentRunTerminalCommitBarrier {
             source: request.source
         )
         binding.setAgentRunInactive()
-        binding.prepareTerminalPublication()
+        prepared()
         if let runID = request.expectedRunID, let terminalTurnID {
             binding.retainProcessRunIdentity(runID, terminalTurnID: terminalTurnID)
         }

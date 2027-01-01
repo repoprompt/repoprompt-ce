@@ -88,4 +88,28 @@ final class AIModelIdentityContractTests: XCTestCase {
         }
         XCTAssertThrowsError(try JSONDecoder().decode(AIProviderType.self, from: Data("{\"newProvider\":{}}".utf8)))
     }
+
+    func testNamespacedToolClassifiersNormalizeTheLastComponent() {
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("functions.\tWebSearch"), "search")
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("tools.\u{a0}Web-Fetch."), "web_read")
+        XCTAssertTrue(AgentWebToolCanonicalNames.isExcludedNonWebName(raw: "functions.\tread_file", normalized: nil))
+        XCTAssertTrue(AgentWebToolCanonicalNames.isExcludedNonWebName(raw: nil, normalized: "tools.\nfile-search"))
+        XCTAssertEqual(AgentWebToolCanonicalNames.nameCandidates(rawToolName: "tools.\u{301}search", normalizedToolName: nil), ["tools.\u{301}search"])
+    }
+
+    func testAgentWebToolCanonicalNamesFastPathMatchesAllVariants() {
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("search"), "search")
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("  Web-Search "), "search")
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("functions.google_web_search"), "search")
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("functions.web_search."), "search")
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("WebFetch"), "web_read")
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("browser.open"), "web_read")
+        XCTAssertEqual(AgentWebToolCanonicalNames.canonicalToolCardName("mcp__RepoPrompt__web_read"), "web_read")
+        XCTAssertNil(AgentWebToolCanonicalNames.canonicalToolCardName("bash"))
+        XCTAssertNil(AgentWebToolCanonicalNames.canonicalToolCardName("mcp__RepoPrompt__read_file"))
+        XCTAssertNil(AgentWebToolCanonicalNames.canonicalToolCardName("   "))
+        XCTAssertTrue(AgentWebToolCanonicalNames.isExcludedNonWebName(raw: "mcp__RepoPrompt__read_file", normalized: nil))
+        XCTAssertTrue(AgentWebToolCanonicalNames.isExcludedNonWebName(raw: "functions.file-search", normalized: nil))
+        XCTAssertFalse(AgentWebToolCanonicalNames.isExcludedNonWebName(raw: "web_search", normalized: "search"))
+    }
 }

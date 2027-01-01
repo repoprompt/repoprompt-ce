@@ -224,7 +224,15 @@ package struct AgentRunInteractionHooks {
 /// Authority: canonical lifecycle command/event adaptation. The terminal
 /// commit barrier drives these exactly once per settled run attempt.
 package struct AgentRunTerminalSettlementHooks {
-    package let prepareTerminalPublication: (AgentTabSession) -> Void
+    package typealias PreparePublication = @MainActor (AgentTabSession, AgentSessionRunState) async -> AgentRunTerminalPublicationStep?
+    package typealias SelfCompactSettlement = @MainActor (
+        AgentTabSession,
+        AgentRunTerminalCommitRevision,
+        AgentRunTerminalPublicationResult,
+        @escaping AgentDispatchCondition
+    ) -> Void
+
+    package let prepareTerminalPublication: PreparePublication
     package let makeTerminalPublicationEnvelope: (
         AgentTabSession,
         AgentRunOwnership,
@@ -237,15 +245,10 @@ package struct AgentRunTerminalSettlementHooks {
         AgentRunTerminalCommitRevision,
         AgentRunEpochTransitionKind?
     ) async -> AgentRunTerminalPublicationResult
-    package var onSelfCompactTerminalSettled: @MainActor (
-        AgentTabSession,
-        AgentRunTerminalCommitRevision,
-        AgentRunTerminalPublicationResult,
-        @escaping AgentDispatchCondition
-    ) -> Void
+    package var onSelfCompactTerminalSettled: SelfCompactSettlement
 
     package init(
-        prepareTerminalPublication: @escaping (AgentTabSession) -> Void,
+        prepareTerminalPublication: @escaping PreparePublication,
         makeTerminalPublicationEnvelope: @escaping (
             AgentTabSession,
             AgentRunOwnership,
@@ -258,12 +261,7 @@ package struct AgentRunTerminalSettlementHooks {
             AgentRunTerminalCommitRevision,
             AgentRunEpochTransitionKind?
         ) async -> AgentRunTerminalPublicationResult,
-        onSelfCompactTerminalSettled: @escaping @MainActor (
-            AgentTabSession,
-            AgentRunTerminalCommitRevision,
-            AgentRunTerminalPublicationResult,
-            @escaping AgentDispatchCondition
-        ) -> Void = { _, _, _, _ in }
+        onSelfCompactTerminalSettled: @escaping SelfCompactSettlement = { _, _, _, _ in }
     ) {
         self.prepareTerminalPublication = prepareTerminalPublication
         self.makeTerminalPublicationEnvelope = makeTerminalPublicationEnvelope
@@ -500,8 +498,8 @@ private final class AgentRunBoundTerminalSession: AgentRunTerminalSessionBinding
         hooks.presentation.setAgentRunActive(session, false)
     }
 
-    func prepareTerminalPublication() {
-        hooks.terminalSettlement.prepareTerminalPublication(session)
+    func prepareTerminalPublication(for terminalState: AgentSessionRunState) async -> AgentRunTerminalPublicationStep? {
+        await hooks.terminalSettlement.prepareTerminalPublication(session, terminalState)
     }
 
     func makeTerminalPublicationEnvelope(
