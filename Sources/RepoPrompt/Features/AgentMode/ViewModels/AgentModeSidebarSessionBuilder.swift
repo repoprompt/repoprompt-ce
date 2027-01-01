@@ -23,20 +23,35 @@ struct AgentModeSidebarSessionBuilder {
     private struct BuildContext {
         let tabByID: [UUID: ComposeTabState]
         let tabNameByID: [UUID: String]
-        let tabOrder: [UUID: Int]
         let pinnedOrderByTabID: [UUID: Int]
         let sortDateByTabID: [UUID: Date]
         let resolvedSessionIDByTabID: [UUID: UUID]
         let bestEntryByTabID: [UUID: AgentSessionIndexEntry]
     }
 
-    func build() -> [SidebarSession] {
+    /// Cold builds and warm projections must agree on session membership, including
+    /// an index-only binding and a foreground draft that has no session yet.
+    enum RowScope {
+        case all
+        case sessionsAndDrafts(Set<UUID>)
+
+        func includes(tabID: UUID, sessionID: UUID?) -> Bool {
+            switch self {
+            case .all: true
+            case let .sessionsAndDrafts(drafts): sessionID != nil || drafts.contains(tabID)
+            }
+        }
+    }
+
+    func build(scope: RowScope = .all) -> [SidebarSession] {
         #if DEBUG
             let startMS = perfRecorder.timestampMSIfEnabled()
         #endif
         let context = makeBuildContext()
-        let rows = rowTabs.map { tab in
-            sidebarRow(for: tab, context: context)
+        let rows = rowTabs.compactMap { tab -> SidebarSession? in
+            let sessionID = context.resolvedSessionIDByTabID[tab.id]
+            guard scope.includes(tabID: tab.id, sessionID: sessionID) else { return nil }
+            return sidebarRow(for: tab, resolvedSessionID: sessionID, context: context)
         }
         let baseSortedSessions = sortedSidebarRows(rows, context: context)
         let result = finalizedSidebarRows(from: baseSortedSessions, context: context)
@@ -51,7 +66,7 @@ struct AgentModeSidebarSessionBuilder {
                     "hasParentMetadata": String(hasParentMetadata),
                     "mcpControlledCount": String(mcpControlledTabIDs.count),
                     "resultCount": String(result.count),
-                    "rowTabCount": String(rowTabs.count),
+                    "rowTabCount": String(rows.count),
                     "sessionlessRowCount": String(result.count(where: { $0.sessionID == nil })),
                     "sessionCount": String(sessions.count),
                     "sessionIndexCount": String(sessionIndex.count),
@@ -76,15 +91,6 @@ struct AgentModeSidebarSessionBuilder {
 
     static func sessionIndexEntryHasConversationContent(_ entry: AgentSessionIndexEntry) -> Bool {
         entry.itemCount > 0 || entry.lastUserMessageAt != nil || entry.hasUnknownConversationContent
-    }
-
-    /// Derives the session-backed sidebar subset from a warm superset row cache in O(N) without
-    /// rebuilding or re-sorting rows.
-    static func filterSessionBackedRows(
-        _ rows: [SidebarSession],
-        unsentForegroundDraftTabIDs: Set<UUID>
-    ) -> [SidebarSession] {
-        rows.filter { $0.sessionID != nil || unsentForegroundDraftTabIDs.contains($0.tabID) }
     }
 
     /// Captures a restoration baseline from persisted metadata only (§5.3): the existing pin and
@@ -123,7 +129,6 @@ struct AgentModeSidebarSessionBuilder {
             tabByID[tab.id] = tab
         }
         let tabNameByID = sidebarTabNameLookup(for: rowTabs)
-        let tabOrder = sidebarTabOrder(for: rowTabs)
         // `authoritativeSessionIDByTabID` and `rowTabs` can both contain roughly
         // one entry per persisted chat. Scanning `rowTabs` for every binding made
         // this O(tabs × bindings) during workspace restore (nearly one million
@@ -158,7 +163,6 @@ struct AgentModeSidebarSessionBuilder {
         return BuildContext(
             tabByID: tabByID,
             tabNameByID: tabNameByID,
-            tabOrder: tabOrder,
             pinnedOrderByTabID: Dictionary(uniqueKeysWithValues: rowTabs.compactMap { tab in
                 tab.pinnedOrder.map { (tab.id, $0) }
             }),
@@ -174,14 +178,6 @@ struct AgentModeSidebarSessionBuilder {
             tabNameByID[tab.id] = Self.normalizedSessionTitle(tab.name)
         }
         return tabNameByID
-    }
-
-    private func sidebarTabOrder(for tabs: [ComposeTabState]) -> [UUID: Int] {
-        var tabOrder: [UUID: Int] = [:]
-        for (index, tab) in tabs.enumerated() where tabOrder[tab.id] == nil {
-            tabOrder[tab.id] = index
-        }
-        return tabOrder
     }
 
     private func sidebarSortDateLookup(
@@ -301,9 +297,9 @@ struct AgentModeSidebarSessionBuilder {
 
     private func sidebarRow(
         for tab: ComposeTabState,
+        resolvedSessionID: UUID?,
         context: BuildContext
     ) -> SidebarSession {
-        let resolvedSessionID = context.resolvedSessionIDByTabID[tab.id]
         let boundLiveSession: TabSession? = if let resolvedSessionID,
                                                let session = sessions[tab.id],
                                                session.activeAgentSessionID == resolvedSessionID
@@ -478,25 +474,6 @@ struct AgentModeSidebarSessionBuilder {
         let pinnedOrder: Int?
         let restoreOrdinal: Int?
         let activityDate: Date
-        let tabOrder: Int
-        let tabID: UUID
-    }
-
-    private static func uuidLexicographicallyPrecedes(_ lhs: UUID, _ rhs: UUID) -> Bool {
-        let a = lhs.uuid
-        let b = rhs.uuid
-        let lhsHi = (UInt64(a.0) << 56) | (UInt64(a.1) << 48) | (UInt64(a.2) << 40) | (UInt64(a.3) << 32)
-            | (UInt64(a.4) << 24) | (UInt64(a.5) << 16) | (UInt64(a.6) << 8) | UInt64(a.7)
-        let rhsHi = (UInt64(b.0) << 56) | (UInt64(b.1) << 48) | (UInt64(b.2) << 40) | (UInt64(b.3) << 32)
-            | (UInt64(b.4) << 24) | (UInt64(b.5) << 16) | (UInt64(b.6) << 8) | UInt64(b.7)
-        if lhsHi != rhsHi {
-            return lhsHi < rhsHi
-        }
-        let lhsLo = (UInt64(a.8) << 56) | (UInt64(a.9) << 48) | (UInt64(a.10) << 40) | (UInt64(a.11) << 32)
-            | (UInt64(a.12) << 24) | (UInt64(a.13) << 16) | (UInt64(a.14) << 8) | UInt64(a.15)
-        let rhsLo = (UInt64(b.8) << 56) | (UInt64(b.9) << 48) | (UInt64(b.10) << 40) | (UInt64(b.11) << 32)
-            | (UInt64(b.12) << 24) | (UInt64(b.13) << 16) | (UInt64(b.14) << 8) | UInt64(b.15)
-        return lhsLo < rhsLo
     }
 
     private func sortedSidebarRows(
@@ -515,9 +492,7 @@ struct AgentModeSidebarSessionBuilder {
                 isPinned: isPinned,
                 pinnedOrder: isPinned ? context.pinnedOrderByTabID[tabID] : nil,
                 restoreOrdinal: isPinned ? nil : baselineEntries?[tabID]?.ordinal,
-                activityDate: rows[index].activityDate,
-                tabOrder: context.tabOrder[tabID] ?? .max,
-                tabID: tabID
+                activityDate: rows[index].activityDate
             ))
         }
         keys.sort { lhs, rhs in
@@ -531,16 +506,9 @@ struct AgentModeSidebarSessionBuilder {
                 case (.none, .some):
                     return false
                 default:
-                    if lhs.activityDate != rhs.activityDate {
-                        return lhs.activityDate > rhs.activityDate
-                    }
-                    if lhs.tabOrder != rhs.tabOrder {
-                        return lhs.tabOrder < rhs.tabOrder
-                    }
-                    return Self.uuidLexicographicallyPrecedes(lhs.tabID, rhs.tabID)
+                    break
                 }
-            }
-            if baselineEntries != nil {
+            } else if baselineEntries != nil {
                 // Uncovered rows follow covered rows so one missing entry never disables stability.
                 switch (lhs.restoreOrdinal, rhs.restoreOrdinal) {
                 case let (.some(lhsOrdinal), .some(rhsOrdinal)) where lhsOrdinal != rhsOrdinal:
@@ -556,7 +524,8 @@ struct AgentModeSidebarSessionBuilder {
             if lhs.activityDate != rhs.activityDate {
                 return lhs.activityDate > rhs.activityDate
             }
-            return lhs.tabOrder < rhs.tabOrder
+            // Filtering preserves tab order, so the row index is the final tie-breaker.
+            return lhs.index < rhs.index
         }
         var sorted: [SidebarSession] = []
         sorted.reserveCapacity(rows.count)

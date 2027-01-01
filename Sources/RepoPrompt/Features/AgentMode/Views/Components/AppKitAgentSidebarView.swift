@@ -8,7 +8,7 @@ import SwiftUI
 enum AppKitSidebarRowID: Hashable {
     case ownerPending
     case emptyTabState
-    case activeSectionHeader(AgentSidebarSectionID)
+    case activeSectionHeader(AgentSidebarSectionID, AgentSidebarActiveOccurrenceID)
     case activeDateHeader(AgentSidebarActiveOccurrenceID)
     case activeRow(AgentSidebarActiveOccurrenceID)
     case archivedDividerAndHeader
@@ -82,8 +82,9 @@ enum AppKitSidebarRowDescriptor {
             .ownerPending
         case .emptyTabState:
             .emptyTabState
-        case let .activeSectionHeader(_, sectionID):
-            .activeSectionHeader(sectionID)
+        case let .activeSectionHeader(item, sectionID):
+            // A restore can split one date bucket across several noncontiguous headers.
+            .activeSectionHeader(sectionID, item.id)
         case let .activeDateHeader(item):
             .activeDateHeader(item.id)
         case let .activeRow(item, _):
@@ -144,7 +145,9 @@ struct AppKitSidebarCellBuildResult {
 final class AppKitSidebarRowCellView: NSView {
     var rowID: AppKitSidebarRowID?
     var lastRenderKey: AppKitSidebarCellRenderKey?
-    var configuredWidth: CGFloat = 0
+    private var configuredWidth: CGFloat = 0
+    private var lifetime: UInt64 = 0
+    var contentRevision: UInt64?
     var activeOccurrenceID: AgentSidebarActiveOccurrenceID?
 
     private let hostingController: NSHostingController<AnyView>
@@ -179,11 +182,27 @@ final class AppKitSidebarRowCellView: NSView {
         view: () -> AnyView
     ) -> Bool {
         let needsUpdate = self.rowID != rowID || lastRenderKey != renderKey
+        if self.rowID != rowID { lifetime &+= 1 }
         self.rowID = rowID
         if needsUpdate {
             lastRenderKey = renderKey
             configuredWidth = width
-            hostingController.rootView = view()
+            // Preserve a press on an updated row, but never reuse its local state for a new occupant.
+            let identity = lifetime
+            hostingController.rootView = AnyView(
+                view()
+                    .id(identity)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [weak self] height in
+                        guard let self, lifetime == identity, self.rowID == rowID,
+                              height.isFinite, height > 0 else { return }
+                        // Local state (for example, an oversight error) can change independently
+                        // of the parent render key. Measure at the current width on the next layout.
+                        (superview as? AppKitSidebarDocumentView)?.contentHeightChanged(
+                            for: self, height: max(16, height.rounded(.up))
+                        )
+                    }
+            )
             return true
         }
         if abs(configuredWidth - width) >= 0.5 {
@@ -205,6 +224,7 @@ final class AppKitSidebarRowCellView: NSView {
     func resetForReuse() {
         rowID = nil
         lastRenderKey = nil
+        contentRevision = nil
         configuredWidth = 0
         activeOccurrenceID = nil
         hostingController.rootView = AnyView(EmptyView())
@@ -237,6 +257,7 @@ final class AppKitSidebarDocumentView: NSView {
     private var mountedCellsByRowID: [AppKitSidebarRowID: AppKitSidebarRowCellView] = [:]
     private var cellPool: [AppKitSidebarRowCellView] = []
     private var isReconciling = false
+    private var contentRevision: UInt64 = 0
     private(set) var needsReconcileAfterLayout = false
 
     var mountedRowCount: Int {
@@ -276,6 +297,7 @@ final class AppKitSidebarDocumentView: NSView {
             measuredHeightsByRowID.removeAll(keepingCapacity: true)
         }
         self.rows = rows
+        contentRevision &+= 1
         self.horizontalPadding = horizontalPadding
         self.rowSpacing = rowSpacing
 
@@ -291,12 +313,14 @@ final class AppKitSidebarDocumentView: NSView {
         }
 
         needsReconcileAfterLayout = false
-        rebuildLayoutFrames(viewportWidth: viewportWidth)
-        reconcileVisibleCells(in: visibleRect, viewportWidth: viewportWidth)
+        reconcileVisibleCells(in: visibleRect, viewportWidth: viewportWidth, rebuild: true)
         return workspaceChanged
     }
 
     func reconcileForViewportChange(visibleRect: CGRect, viewportWidth: CGFloat) {
+        // Resizing the document can synchronously clamp the clip view. The outer pass
+        // reads the resulting bounds after every resize.
+        guard !isReconciling else { return }
         guard viewportWidth > 0, visibleRect.height > 0 else {
             needsReconcileAfterLayout = true
             return
@@ -307,11 +331,23 @@ final class AppKitSidebarDocumentView: NSView {
             measuredWidth = contentWidth
             measuredHeightsByRowID.removeAll(keepingCapacity: true)
         }
-        if needsReconcileAfterLayout || widthChanged {
-            needsReconcileAfterLayout = false
-            rebuildLayoutFrames(viewportWidth: viewportWidth)
-        }
-        reconcileVisibleCells(in: visibleRect, viewportWidth: viewportWidth)
+        let bottom = rowFrames.last.map { $0.y + $0.height } ?? 0
+        let rebuild = needsReconcileAfterLayout || widthChanged
+            || abs(frame.height - max(bottom, visibleRect.height)) >= 0.5
+        needsReconcileAfterLayout = false
+        reconcileVisibleCells(in: visibleRect, viewportWidth: viewportWidth, rebuild: rebuild)
+    }
+
+    fileprivate func contentHeightChanged(for cell: AppKitSidebarRowCellView, height: CGFloat) {
+        guard let id = cell.rowID, mountedCellsByRowID[id] === cell,
+              let measured = measuredHeightsByRowID[id], abs(measured - height) >= 0.5 else { return }
+        measuredHeightsByRowID[id] = nil
+        requestLayout()
+    }
+
+    private func requestLayout() {
+        needsReconcileAfterLayout = true
+        enclosingScrollView?.needsLayout = true
     }
 
     func unmountAllCells() {
@@ -346,13 +382,8 @@ final class AppKitSidebarDocumentView: NSView {
 
     private func visibleIndexRange(in visibleRect: CGRect) -> Range<Int> {
         guard !rowFrames.isEmpty else { return 0 ..< 0 }
-        let effectiveRect: CGRect = if visibleRect.height > 0 {
-            visibleRect
-        } else {
-            CGRect(x: 0, y: 0, width: max(visibleRect.width, 240), height: 600)
-        }
-        let minY = max(0, effectiveRect.minY - Self.viewportOverscan)
-        let maxY = effectiveRect.maxY + Self.viewportOverscan
+        let minY = max(0, visibleRect.minY - Self.viewportOverscan)
+        let maxY = visibleRect.maxY + Self.viewportOverscan
 
         // Binary search for first row whose bottom >= minY.
         var low = 0
@@ -383,7 +414,7 @@ final class AppKitSidebarDocumentView: NSView {
         return first ..< low
     }
 
-    private func reconcileVisibleCells(in visibleRect: CGRect, viewportWidth: CGFloat) {
+    private func reconcileVisibleCells(in visibleRect: CGRect, viewportWidth: CGFloat, rebuild: Bool) {
         guard !isReconciling else { return }
         isReconciling = true
         defer { isReconciling = false }
@@ -392,10 +423,16 @@ final class AppKitSidebarDocumentView: NSView {
         let contentWidth = max(1, viewportWidth - horizontalPadding * 2)
         var appearanceDrifted = false
 
-        // At most two passes: if first-time measurement changes row heights enough to shift the
-        // visible index range, the second pass mounts newly exposed rows without blank gaps.
+        func currentRange() -> Range<Int> {
+            visibleIndexRange(in: enclosingScrollView?.contentView.bounds ?? visibleRect)
+        }
+        if rebuild {
+            rebuildLayoutFrames(viewportWidth: viewportWidth)
+        }
+        // Keep synchronous measurement bounded. A large correction can expose more rows
+        // or clamp the scroll position after either pass.
         for pass in 0 ..< 2 {
-            let range = visibleIndexRange(in: visibleRect)
+            let range = currentRange()
 
             var desiredIDs = Set<AppKitSidebarRowID>()
             desiredIDs.reserveCapacity(range.count)
@@ -426,7 +463,6 @@ final class AppKitSidebarDocumentView: NSView {
             for index in range {
                 let descriptor = rows[index]
                 let rowID = descriptor.id
-                let built = buildCell(descriptor, contentWidth)
                 let wasMounted = mountedCellsByRowID[rowID] != nil
                 let cell: AppKitSidebarRowCellView
                 if let existing = mountedCellsByRowID[rowID] {
@@ -437,28 +473,27 @@ final class AppKitSidebarDocumentView: NSView {
                     addSubview(cell)
                 }
 
-                let contentChanged = cell.configure(
-                    rowID: rowID,
-                    width: contentWidth,
-                    renderKey: built.renderKey,
-                    view: built.view
-                )
-                if !wasMounted || contentChanged {
-                    cellsNeedingLayout.insert(rowID)
-                }
-                if let activeAppearance = built.activeAppearance {
-                    cell.activeOccurrenceID = activeAppearance.occurrenceID
-                    if !wasMounted {
-                        if onActiveRowAppeared?(
-                            activeAppearance.occurrenceID,
-                            activeAppearance.session,
-                            activeAppearance.renderedFacts
-                        ) == true {
-                            appearanceDrifted = true
-                        }
+                // Scrolling does not change a mounted row's model. Resolve oversight only
+                // for new rows or a new presentation, including during a measurement pass.
+                var contentChanged = false
+                if cell.contentRevision != contentRevision {
+                    let built = buildCell(descriptor, contentWidth)
+                    contentChanged = cell.configure(
+                        rowID: rowID,
+                        width: contentWidth,
+                        renderKey: built.renderKey,
+                        view: built.view
+                    )
+                    cell.contentRevision = contentRevision
+                    if contentChanged {
+                        cellsNeedingLayout.insert(rowID)
                     }
-                } else {
-                    cell.activeOccurrenceID = nil
+                    cell.activeOccurrenceID = built.activeAppearance?.occurrenceID
+                    if !wasMounted, let appearance = built.activeAppearance,
+                       onActiveRowAppeared?(appearance.occurrenceID, appearance.session, appearance.renderedFacts) == true
+                    {
+                        appearanceDrifted = true
+                    }
                 }
 
                 if contentChanged || measuredHeightsByRowID[rowID] == nil {
@@ -502,9 +537,8 @@ final class AppKitSidebarDocumentView: NSView {
                 }
             }
 
-            if !heightChanged || pass == 1 || visibleIndexRange(in: visibleRect) == range {
-                break
-            }
+            if currentRange() == range { break }
+            if pass == 1 { requestLayout() }
         }
 
         // Prune height cache for removed rows when data shrinks significantly.
@@ -650,7 +684,13 @@ struct AppKitAgentSidebarView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ scrollView: AppKitSidebarScrollView, coordinator _: ()) {
-        scrollView.sidebarDocumentView.unmountAllCells()
+        // The clip view can still publish bounds changes while AppKit retains a removed sidebar.
+        let document = scrollView.sidebarDocumentView
+        document.buildCell = nil
+        document.unmountAllCells()
+        document.onActiveRowAppeared = nil
+        document.onActiveRowDisappeared = nil
+        document.onAppearanceDriftDetected = nil
     }
 
     private func wireCallbacks(on scrollView: AppKitSidebarScrollView) {

@@ -1268,7 +1268,34 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertEqual(derivedProjection.filteredSessions, coldProjection.filteredSessions)
     }
 
-    func testSidebarSessionBuilderIndexSortMatchesPinnedRestoreActivityOrderAndUUIDTiebreak() throws {
+    func testWarmAndColdRowsRespectIndexedChildrenAndExplicitSessionOwnership() {
+        let indexed = entry(agentModelRaw: nil, parentSessionID: id(101))
+        let workspace = WorkspaceModel(id: id(520), name: "Index", repoPaths: [])
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        func rows(warm: Bool, reassigned: Bool) -> [AgentModeViewModel.SidebarSession] {
+            let model = makeViewModel()
+            model.test_installSessionIndexSnapshot([indexed.id: indexed], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+            let tabs = [
+                ComposeTabState(id: id(1), name: "Parent", lastModified: now, activeAgentSessionID: id(101)),
+                ComposeTabState(id: id(2), name: "Original", lastModified: now),
+                ComposeTabState(id: id(3), name: "Other", lastModified: now, activeAgentSessionID: reassigned ? indexed.id : nil)
+            ]
+            if warm { _ = model.agentChatsSidebarSessions(for: tabs) }
+            let rows = model.sidebarSessions(for: tabs)
+            XCTAssertEqual(model.test_sidebarSessionRowsBuildCount, 1)
+            return rows
+        }
+
+        for reassigned in [false, true] {
+            let cold = rows(warm: false, reassigned: reassigned)
+            XCTAssertEqual(cold.map(\.tabID), [id(1), id(reassigned ? 3 : 2)])
+            XCTAssertEqual(cold.map(\.depth), [0, 1])
+            XCTAssertEqual(rows(warm: true, reassigned: reassigned), cold)
+        }
+    }
+
+    func testSidebarSessionBuilderIndexSortPreservesPinRestoreActivityAndTabOrder() throws {
         let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
 
         var pinnedSecond = ComposeTabState(id: id(10), name: "Pinned 1", lastModified: baseDate, activeAgentSessionID: id(110))
@@ -1308,7 +1335,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
             [pinnedFirst.id, pinnedSecond.id, pinnedUnordered.id, newer.id, tieB.id, tieA.id, older.id]
         )
 
-        // When tabOrder is absent/tied via identical timestamps, test explicit restore baseline ordering.
+        // A restore baseline precedes activity and sends uncovered rows to the end.
         let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: id(600), activationEpoch: 1)
         let baseline = AgentSidebarRestoreBaseline(
             owner: owner,
@@ -1459,7 +1486,7 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         XCTAssertEqual(after.first?.groups.first?.rows.map(\.tabID), [parent.tabID, pressed.tabID])
 
         try Self.assertRowLifetime(before: rows, after: updated, pressedID: pressed.tabID)
-        try Self.assertRowLifetime(before: rows, after: updated, pressedID: pressed.tabID, style: .currentLazy)
+        try Self.assertRowLifetime(before: rows, after: updated, pressedID: pressed.tabID, style: .legacyLazy)
         try Self.assertRowLifetime(
             before: rows, after: updated, pressedID: pressed.tabID,
             style: .sectionAndGroupAncestry, survives: false
@@ -1471,10 +1498,10 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         let pressedID = rows[3].tabID
         let promotedID = try XCTUnwrap(rows.last?.tabID)
         let reordered = Self.sessions(now: Self.now, promotedTabID: promotedID)
-        try Self.assertRowLifetime(before: rows, after: reordered, pressedID: pressedID, style: .currentLazy)
+        try Self.assertRowLifetime(before: rows, after: reordered, pressedID: pressedID, style: .legacyLazy)
 
         let selfPromoted = Self.sessions(now: Self.now, promotedTabID: pressedID)
-        try Self.assertRowLifetime(before: rows, after: selfPromoted, pressedID: pressedID, style: .currentLazy)
+        try Self.assertRowLifetime(before: rows, after: selfPromoted, pressedID: pressedID, style: .legacyLazy)
     }
 
     func testDateSectionIdentitySurvivesARunningResort() throws {
@@ -1524,7 +1551,51 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         XCTAssertEqual(headers.map(\.session.tabID), [rows[0].tabID, rows[2].tabID])
         XCTAssertEqual(plan.summaries[key], AgentSidebarSectionSummary(rowCount: 2, containsActive: true, attentionCount: 1))
         XCTAssertEqual(headers.map(\.sectionRowCount), [2, 2])
+        let ids = headers.map { AppKitSidebarRowDescriptor.activeSectionHeader(item: $0, sectionID: key).id }
+        XCTAssertEqual(Set(ids).count, 2, "Both headers need a cell even though they share one collapse setting")
         XCTAssertTrue(headers.allSatisfy { $0.hidesRow && $0.sectionContainsActive && $0.sectionAttentionCount == 1 })
+    }
+
+    func testDropPositionUsesLatestRootOrderAndRejectsMissingTargets() throws {
+        let workspace = UUID()
+        let actions = AgentSidebarActiveRowActions()
+        let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+        func render(_ ids: [UUID]) {
+            actions.recordRender(workspaceID: workspace, renderedSelectionOrder: [], rootTabIDsBySection: [.pinned: ids])
+        }
+        render([a, b, c, d])
+        let first = try XCTUnwrap(actions.dropPosition(in: .pinned, moving: d, relativeTo: b, edge: .before))
+        XCTAssertEqual(first.index, 1)
+        render([a, d, b, c])
+        let second = try XCTUnwrap(actions.dropPosition(in: .pinned, moving: c, relativeTo: b, edge: .after))
+        XCTAssertEqual(second.remaining, [a, d, b])
+        XCTAssertEqual(second.index, 3)
+        render([a, d, c])
+        XCTAssertNil(actions.dropPosition(in: .pinned, moving: c, relativeTo: b, edge: .after))
+        XCTAssertEqual(actions.dropPosition(in: .pinned, moving: d, relativeTo: nil, edge: .onto)?.index, 0)
+        XCTAssertNil(actions.dropPosition(in: .group("Removed"), moving: d, relativeTo: nil, edge: .onto))
+    }
+
+    func testClearConfirmationIsBoundToWorkspaceAndExactArchivedTabs() throws {
+        let workspace = UUID()
+        let actions = AgentSidebarActiveRowActions()
+        let a = StashedTab(tab: ComposeTabState())
+        let b = StashedTab(tab: ComposeTabState())
+        func render(_ tabs: [StashedTab], in id: UUID) {
+            actions.recordRender(workspaceID: id, renderedSelectionOrder: [], archivedTabsForHeader: tabs)
+        }
+        render([a, b], in: workspace)
+        let request = try XCTUnwrap(actions.archiveClearRequest())
+        render([b, a], in: workspace)
+        XCTAssertTrue(actions.isCurrent(request))
+        render([a, StashedTab(id: b.id, tab: ComposeTabState())], in: workspace)
+        XCTAssertFalse(actions.isCurrent(request))
+        render([a, StashedTab(tab: b.tab)], in: workspace)
+        XCTAssertFalse(actions.isCurrent(request))
+        render([a, b], in: UUID())
+        XCTAssertFalse(actions.isCurrent(request))
+        render([], in: workspace)
+        XCTAssertNil(actions.archiveClearRequest())
     }
 
     func testArchivedSectionIdentitySurvivesReorderingWithinADay() throws {
@@ -1744,12 +1815,111 @@ final class AgentSidebarRunningTapTests: XCTestCase {
     }
 }
 
+@MainActor
+final class AgentSidebarViewportTests: XCTestCase {
+    private final class Expansion: ObservableObject {
+        @Published var extra: CGFloat = 0
+    }
+
+    private struct HeightProbe: View {
+        @State var initialHeight: CGFloat
+        @ObservedObject var expansion: Expansion
+
+        var body: some View {
+            Color.clear.frame(height: initialHeight + expansion.extra)
+        }
+    }
+
+    private func makeScrollView(expansion: Expansion) -> AppKitSidebarScrollView {
+        let scroll = AppKitSidebarScrollView()
+        scroll.frame = CGRect(x: 0, y: 0, width: 280, height: 210)
+        scroll.layoutSubtreeIfNeeded()
+        scroll.sidebarDocumentView.buildCell = { descriptor, _ in
+            guard case let .archivedDateHeader(_, title, first) = descriptor else {
+                preconditionFailure("Expected a header")
+            }
+            return AppKitSidebarCellBuildResult(
+                renderKey: .archivedDateHeader(title: title, isFirst: first, fontPreset: .normal),
+                view: { AnyView(HeightProbe(initialHeight: first ? 24 : 36, expansion: expansion)) },
+                activeAppearance: nil
+            )
+        }
+        return scroll
+    }
+
+    private func render(_ rows: [AppKitSidebarRowDescriptor], in scroll: AppKitSidebarScrollView) {
+        let bounds = scroll.contentView.bounds
+        _ = scroll.sidebarDocumentView.update(
+            workspaceID: nil, rows: rows, fontPreset: .normal, horizontalPadding: 10, rowSpacing: 2,
+            visibleRect: bounds, viewportWidth: bounds.width
+        )
+        scroll.layoutSubtreeIfNeeded()
+    }
+
+    func testFilteringFromDeepScrollImmediatelyShowsRemainingRowAndResizesDocument() throws {
+        let scroll = makeScrollView(expansion: Expansion())
+        let document = scroll.sidebarDocumentView
+        let rows = (0 ..< 100).map {
+            AppKitSidebarRowDescriptor.archivedDateHeader(stashedID: UUID(), title: String($0), isFirst: $0 == 0)
+        }
+        render(rows, in: scroll)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: document.frame.height / 2))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        scroll.reconcileViewport()
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 800)
+        render([rows[0]], in: scroll)
+        XCTAssertEqual(document.mountedRowCount, 1)
+        let cell = try XCTUnwrap(document.subviews.compactMap { $0 as? AppKitSidebarRowCellView }.first)
+        XCTAssertEqual(cell.rowID, rows[0].id)
+        XCTAssertTrue(cell.frame.intersects(scroll.contentView.bounds))
+        scroll.setFrameSize(NSSize(width: 280, height: 340))
+        scroll.layoutSubtreeIfNeeded()
+        XCTAssertEqual(document.frame.height, scroll.contentView.bounds.height, accuracy: 0.5)
+
+        AppKitAgentSidebarView.dismantleNSView(scroll, coordinator: ())
+        scroll.reconcileViewport()
+        XCTAssertEqual(document.mountedRowCount, 0, "A retained clip view must not remount rows after teardown")
+    }
+
+    func testRecycledCellStartsFreshAndLocalHeightChangesReflowFollowingRows() async throws {
+        let expansion = Expansion()
+        let scroll = makeScrollView(expansion: expansion)
+        let document = scroll.sidebarDocumentView
+        func cell(_ row: AppKitSidebarRowDescriptor) throws -> AppKitSidebarRowCellView {
+            try XCTUnwrap(document.subviews.compactMap { $0 as? AppKitSidebarRowCellView }.first { $0.rowID == row.id })
+        }
+        let old = AppKitSidebarRowDescriptor.archivedDateHeader(stashedID: UUID(), title: "Old", isFirst: false)
+        let a = AppKitSidebarRowDescriptor.archivedDateHeader(stashedID: UUID(), title: "Today", isFirst: true)
+        let b = AppKitSidebarRowDescriptor.archivedDateHeader(stashedID: UUID(), title: "Yesterday", isFirst: false)
+        render([old], in: scroll)
+        let recycled = try cell(old)
+        XCTAssertEqual(recycled.frame.height, 36)
+        render([a, b], in: scroll)
+        let first = try cell(a)
+        let second = try cell(b)
+        XCTAssertTrue(first === recycled)
+        XCTAssertEqual(first.frame.height, 24)
+        XCTAssertEqual(second.frame.minY, 26)
+
+        for extra: CGFloat in [40, 0] {
+            expansion.extra = extra
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while first.frame.height != 24 + extra, ContinuousClock.now < deadline {
+                await Task.yield()
+                scroll.layoutSubtreeIfNeeded()
+            }
+            XCTAssertEqual(first.frame.height, 24 + extra)
+            XCTAssertEqual(second.frame.minY, first.frame.maxY + 2)
+        }
+    }
+}
+
 /// The production list supplies identity and header ancestry; only the row
 /// content is replaced with an inspectable AppKit lifetime probe.
 private struct SidebarIdentityList: View {
     enum Style {
         case current
-        case currentLazy
+        case legacyLazy
         case firstRowSectionIdentity
         case sectionAndGroupAncestry
     }
@@ -1758,49 +1928,76 @@ private struct SidebarIdentityList: View {
     let style: Style
 
     var body: some View {
+        let items = AgentSidebarDateSectionBuilder.renderedActiveRows(for: sections)
         switch style {
-        case .currentLazy:
+        case .current:
+            AppKitAgentSidebarView(
+                workspaceID: nil,
+                rows: items.flatMap { item -> [AppKitSidebarRowDescriptor] in
+                    let row = AppKitSidebarRowDescriptor.activeRow(item: item, allowsDragReorder: false)
+                    return item.showsHeader ? [.activeDateHeader(item: item), row] : [row]
+                },
+                fontPreset: .normal,
+                horizontalPadding: 0,
+                rowSpacing: 2,
+                buildCell: { descriptor, _ in identityCell(descriptor) },
+                onActiveRowAppeared: { _, _, _ in false },
+                onActiveRowDisappeared: { _ in },
+                onAppearanceDriftDetected: {}
+            )
+        case .legacyLazy:
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    AgentSidebarKeyedRowList(
-                        items: AgentSidebarDateSectionBuilder.renderedActiveRows(for: sections),
-                        showsHeader: \.showsHeader,
-                        headerTitle: \.headerTitle,
-                        isFirstHeader: \.isFirstHeader
-                    ) { item in
-                        SidebarIdentityRow(session: item.session)
+                    ForEach(items) { item in
+                        VStack(spacing: 2) {
+                            if item.showsHeader { Text(item.headerTitle) }
+                            SidebarIdentityRow(session: item.session)
+                        }
                     }
                 }
             }
-        case .current, .firstRowSectionIdentity, .sectionAndGroupAncestry:
+        case .firstRowSectionIdentity:
+            // Before ebf21f155 a section was keyed by its first row.
             VStack(spacing: 2) {
-                switch style {
-                case .current:
-                    AgentSidebarKeyedRowList(
-                        items: AgentSidebarDateSectionBuilder.renderedActiveRows(for: sections),
-                        showsHeader: \.showsHeader,
-                        headerTitle: \.headerTitle,
-                        isFirstHeader: \.isFirstHeader
-                    ) { item in
-                        SidebarIdentityRow(session: item.session)
-                    }
-                case .firstRowSectionIdentity:
-                    // Before ebf21f155, a section was keyed by its first row.
-                    // Recreate that changing ancestor even with today's builder.
-                    ForEach(sections) { section in
-                        legacySection(section)
-                            .id(section.groups.first?.id)
-                    }
-                case .sectionAndGroupAncestry:
-                    // Stable day/ordinal sections alone still replace a row when
-                    // its section ordinal or thread-group ancestry changes.
-                    ForEach(sections) { section in
-                        legacySection(section)
-                    }
-                case .currentLazy:
-                    EmptyView()
+                ForEach(sections) { section in
+                    legacySection(section)
+                        .id(section.groups.first?.id)
                 }
             }
+        case .sectionAndGroupAncestry:
+            // Stable day/ordinal sections alone still replace a row when its ancestry changes.
+            VStack(spacing: 2) {
+                ForEach(sections) { section in
+                    legacySection(section)
+                }
+            }
+        }
+    }
+
+    private func identityCell(_ descriptor: AppKitSidebarRowDescriptor) -> AppKitSidebarCellBuildResult {
+        switch descriptor {
+        case let .activeDateHeader(item):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .activeDateHeader(title: item.headerTitle, isFirst: item.isFirstHeader, fontPreset: .normal),
+                view: { AnyView(Text(item.headerTitle)) },
+                activeAppearance: nil
+            )
+        case let .activeRow(item, _):
+            let model = AgentSidebarActiveRowModel(
+                session: item.session, workspaceID: nil, isActive: false, runState: .idle,
+                attentionRunState: nil, oversight: .none, isSelected: false, showsSelectionPresentation: false,
+                isInteractionEnabled: true, commandProgressKind: nil
+            )
+            return AppKitSidebarCellBuildResult(
+                renderKey: .activeRow(
+                    model: model, allowsDragReorder: false, dropEdge: nil, fontPreset: .normal,
+                    windowIsPresentationVisible: true
+                ),
+                view: { AnyView(SidebarIdentityRow(session: item.session)) },
+                activeAppearance: nil
+            )
+        default:
+            preconditionFailure("Unexpected descriptor in the active row lifetime probe")
         }
     }
 
@@ -1977,7 +2174,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         XCTAssertGreaterThan(initialRenderedCount, 0, "Sanity: the viewport must render visible rows")
         XCTAssertLessThan(
             initialRenderedCount, Self.rowCount,
-            "LazyVStack must virtualize offscreen rows instead of rendering all \(Self.rowCount) rows on mount"
+            "The sidebar must virtualize offscreen rows instead of rendering all \(Self.rowCount) rows on mount"
         )
         // Warm both tabs: a first visit may legitimately capture live editor state into the tab.
         // The issue's acceptance target is a warm switch between already-visited sessions.
@@ -2233,7 +2430,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         XCTAssertGreaterThan(firstModels.count, 0)
         XCTAssertLessThan(
             firstModels.count, Self.rowCount,
-            "LazyVStack must materialize only viewport rows on first mount"
+            "The sidebar must materialize only viewport rows on first mount"
         )
         XCTAssertTrue(
             firstModels.values.allSatisfy { $0.oversight.copySessionIDTarget != nil },
@@ -2292,7 +2489,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         XCTAssertGreaterThan(sessionMenuCount, 0)
         XCTAssertLessThan(
             sessionMenuCount, Self.rowCount,
-            "LazyVStack should only mount native menu views for materialized viewport rows"
+            "The sidebar should only mount native menu views for materialized viewport rows"
         )
         XCTAssertEqual(before.count(where: { $0.identifier?.rawValue == "AgentSidebar.SectionMenu" }), 1)
 
@@ -2321,6 +2518,10 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             "AppKit sidebar must mount only the visible viewport slice plus overscan"
         )
 
+        var lookups = Set<UUID>()
+        AgentSidebarRowRenderProbe.onOversightLookup = { lookups.insert($0) }
+        defer { AgentSidebarRowRenderProbe.onOversightLookup = nil }
+
         // Scroll to the middle of the list and verify mounted cell count remains bounded while
         // previously offscreen rows materialize.
         renderedTitles = []
@@ -2336,6 +2537,10 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             "Scrolling must recycle offscreen cells instead of accumulating mounted views"
         )
         XCTAssertFalse(renderedTitles.isEmpty, "Scrolling to a new viewport slice must materialize newly visible rows")
+        XCTAssertFalse(lookups.isEmpty)
+        lookups.removeAll()
+        scrollView.reconcileViewport()
+        XCTAssertTrue(lookups.isEmpty, "A viewport pass over retained rows must reuse their oversight facts")
     }
 
     private func findAppKitSidebarScrollView(in view: NSView) -> AppKitSidebarScrollView? {
