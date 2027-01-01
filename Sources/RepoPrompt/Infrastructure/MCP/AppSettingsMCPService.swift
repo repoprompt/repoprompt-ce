@@ -873,7 +873,7 @@ private enum AppSettingsMCPRegistry {
             key: "agent_mode.usage_limits_display_enabled",
             group: "agent_mode",
             label: "Show Usage Limits When Available",
-            description: "Presentation only: shows provider plan usage in Settings and a compact Agent Mode indicator for sources that are already enabled or connected. Does not enable any source, read credentials, or authorize account requests by itself, and never affects routing. When unset, follows the legacy Codex/Claude usage opt-ins. Quota values are not exposed over MCP.",
+            description: "Shows and automatically refreshes Codex, Claude, and Google Antigravity plan usage in Settings and Agent Mode while visible in the active app. Read-only; never changes which model runs. When unset, follows legacy usage opt-ins. Quota values are not exposed over MCP.",
             read: { .bool($0.usageLimitsDisplayEnabled()) },
             write: { try $0.setUsageLimitsDisplayEnabled(requiredBool(from: $1)) },
             afterWrite: { _, value, _ in

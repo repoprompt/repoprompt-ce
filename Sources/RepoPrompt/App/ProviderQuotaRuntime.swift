@@ -45,12 +45,8 @@ final class ProviderQuotaRuntime {
     private var telemetryDisplayBridge: ClaudeRunTelemetryDisplayBridge?
 
     private struct AcquisitionConsent: Equatable {
-        let codex: Bool
-        let claude: Bool
-        let antigravity: Bool
+        let usageEnabled: Bool
         let claudeTelemetry: Bool
-        let claudeReads: ProviderAccountQuotaService.DisplayReads
-        let antigravityReads: ProviderAccountQuotaService.DisplayReads
     }
 
     var currentClaudeUsageProfileID: String {
@@ -83,11 +79,9 @@ final class ProviderQuotaRuntime {
             clientFactory: codexClientFactory, accountIDProvider: accountIDProvider, appActive: initiallyActive
         )
         let source = claudeSourceFactory({
-            let grant = await settingsStore.claudeCLIUsageGrant()
-            return grant?.isReady == true && grant?.applies(toProfileID: ClaudeUsageCredentialProfile.current().id) == true ? grant?.credentialProfileID : nil
+            await settingsStore.usageLimitsDisplayEnabled() ? ClaudeUsageCredentialProfile.current().id : nil
         }, {
-            let grant = await settingsStore.claudeCLIUsageGrant()
-            return grant?.applies(toProfileID: ClaudeUsageCredentialProfile.current().id) == true ? grant?.credentialProfileID : nil
+            await settingsStore.usageLimitsDisplayEnabled() ? ClaudeUsageCredentialProfile.current().id : nil
         })
         claudeSource = source
         let claude = ProviderAccountQuotaService(
@@ -98,15 +92,10 @@ final class ProviderQuotaRuntime {
         )
         self.codex = codex
         self.claude = claude
-        // Display reads use the Antigravity usage toggle; router advisory reads additionally
+        // Display reads follow the Overview usage switch; router advisory reads additionally
         // require separate balancing-refresh consent and CLI runtime parity with Agent Mode.
         let antigravity = ProviderAccountQuotaService(policy: .antigravityCLI, appActive: initiallyActive) { context in
-            guard await settingsStore.antigravityUsageQuotaEnabled() else {
-                throw ProviderQuotaReadError.needsConsent
-            }
-            if !context.userInitiated, !context.isAdvisory,
-               await settingsStore.antigravityUsageAutomaticRefresh() == false
-            {
+            guard await settingsStore.usageLimitsDisplayEnabled() else {
                 throw ProviderQuotaReadError.needsConsent
             }
             let advisoryAllowed: Bool
@@ -119,7 +108,7 @@ final class ProviderQuotaRuntime {
                 advisoryAllowed = false
             }
             let snapshot = try await AntigravityCLIUsageSource.read(context, allowAdvisoryRead: advisoryAllowed)
-            guard await settingsStore.antigravityUsageQuotaEnabled() else {
+            guard await settingsStore.usageLimitsDisplayEnabled() else {
                 throw ProviderQuotaReadError.needsConsent
             }
             if context.isAdvisory {
@@ -135,22 +124,19 @@ final class ProviderQuotaRuntime {
         data = ProviderUsageHub(sources: [.codex: codex, .claude: claude, .antigravity: antigravity])
         codexUI = ProviderQuotaUIStore(
             service: codex,
-            settingsProvider: { settingsStore.codexUsageQuotaEnabled() },
+            settingsProvider: { settingsStore.usageLimitsDisplayEnabled() },
             presentationProvider: { settingsStore.usageLimitsDisplayEnabled() }
         )
         claudeUI = ProviderQuotaUIStore(
             service: claude,
-            settingsProvider: {
-                let grant = settingsStore.claudeCLIUsageGrant()
-                return grant?.isReady == true && grant?.applies(toProfileID: ClaudeUsageCredentialProfile.current().id) == true
-            },
+            settingsProvider: { settingsStore.usageLimitsDisplayEnabled() },
             presentationProvider: { settingsStore.usageLimitsDisplayEnabled() }
         )
         codexIndicator = ProviderQuotaIndicatorStore(store: codexUI)
         claudeIndicator = ProviderQuotaIndicatorStore(store: claudeUI)
         antigravityUI = ProviderQuotaUIStore(
             service: antigravity,
-            settingsProvider: { settingsStore.antigravityUsageQuotaEnabled() },
+            settingsProvider: { settingsStore.usageLimitsDisplayEnabled() },
             presentationProvider: { settingsStore.usageLimitsDisplayEnabled() },
             detailBucketIDs: AntigravityUsageGroup.allCases.map(\.bucketID)
         )
@@ -234,37 +220,31 @@ final class ProviderQuotaRuntime {
         }
     }
 
-    /// Source authorization has one truth: persisted consent and completed setup. Routing
-    /// leases only subscribe; they cannot override a UI setup/disconnect transition.
-    /// Run telemetry recording follows the same settings (diagnostics toggle OR connected
-    /// usage display), applied in this one ordered task so toggles cannot reorder.
+    /// Source authorization follows the single Overview usage switch ("Show usage limits when
+    /// available"). Run telemetry recording follows diagnostics OR the Overview switch, applied
+    /// in this one ordered task so toggles cannot reorder.
     func applyAcquisitionConsent() {
         let profileID = currentClaudeUsageProfileID
-        let grant = settingsStore.claudeCLIUsageGrant()
-        let displayEnabled = settingsStore.usageLimitsDisplayEnabled()
+        let usageEnabled = settingsStore.usageLimitsDisplayEnabled()
         claudeUI.setDisplayOverlayAllowed(settingsStore.claudeUsageDisplayConsented(profileID: profileID))
         let consent = AcquisitionConsent(
-            codex: settingsStore.codexUsageQuotaEnabled(),
-            claude: grant?.isReady == true && grant?.applies(toProfileID: profileID) == true,
-            antigravity: settingsStore.antigravityUsageQuotaEnabled(),
-            claudeTelemetry: settingsStore.claudeRunTelemetryRecordingEnabled(profileID: profileID),
-            claudeReads: grant?.automaticRefresh.map { $0 ? .automatic : .manualOnly } ?? .once,
-            antigravityReads: settingsStore.antigravityUsageAutomaticRefresh() ? .automatic : .manualOnly
+            usageEnabled: usageEnabled,
+            claudeTelemetry: settingsStore.claudeRunTelemetryRecordingEnabled(profileID: profileID)
         )
-        codexUI.setPresentationEnabled(displayEnabled)
-        claudeUI.setPresentationEnabled(displayEnabled)
-        antigravityUI.setPresentationEnabled(displayEnabled)
-        codexUI.setEnabled(consent.codex)
-        claudeUI.setEnabled(consent.claude)
-        antigravityUI.setEnabled(consent.antigravity)
+        codexUI.setPresentationEnabled(usageEnabled)
+        claudeUI.setPresentationEnabled(usageEnabled)
+        antigravityUI.setPresentationEnabled(usageEnabled)
+        codexUI.setEnabled(usageEnabled)
+        claudeUI.setEnabled(usageEnabled)
+        antigravityUI.setEnabled(usageEnabled)
         guard consent != appliedConsent else { return }
         appliedConsent = consent
         let previous = consentTask
         consentTask = Task.detached(priority: .utility) { [codex, claude, antigravity, claudeTelemetry] in
             await previous?.value
-            await codex.setEnabled(consent.codex)
-            await claude.setEnabled(consent.claude, displayReads: consent.claudeReads)
-            await antigravity.setEnabled(consent.antigravity, displayReads: consent.antigravityReads)
+            await codex.setEnabled(consent.usageEnabled)
+            await claude.setEnabled(consent.usageEnabled)
+            await antigravity.setEnabled(consent.usageEnabled)
             await claudeTelemetry.setEnabled(consent.claudeTelemetry)
         }
     }
@@ -273,24 +253,10 @@ final class ProviderQuotaRuntime {
         if !enabled {
             claudeConnectionGeneration &+= 1
         }
-        codexUI.setPresentationEnabled(enabled)
-        claudeUI.setPresentationEnabled(enabled)
-        antigravityUI.setPresentationEnabled(enabled)
         applyAcquisitionConsent()
     }
 
-    func applyAntigravityUsageEnabled(_ enabled: Bool) {
-        // Only the Settings connection confirmation grants on-screen automatic reads.
-        settingsStore.setAntigravityUsageQuotaEnabled(enabled, automaticRefresh: enabled)
-        if !enabled {
-            settingsStore.setAntigravityBalancingRefreshEnabled(false)
-        }
-        antigravityUI.setEnabled(enabled)
-        applyAcquisitionConsent()
-    }
-
-    func applyCodexUsageEnabled(_ enabled: Bool) {
-        codexUI.setEnabled(enabled)
+    func applyCodexUsageEnabled(_: Bool) {
         applyAcquisitionConsent()
     }
 
@@ -315,38 +281,19 @@ final class ProviderQuotaRuntime {
         }
     }
 
-    /// Only called after the UI's explicit CLI usage disclosure. A prior passive
-    /// SDK setting is deliberately not migrated into this profile-scoped consent record.
-    func connectClaudeUsage(startReading: Bool = true) {
-        claudeConnectionGeneration &+= 1
-        let profileID = currentClaudeUsageProfileID
-        settingsStore.setClaudeAccountUsageGrant(nil)
-        settingsStore.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(
-            credentialProfileID: profileID, grantedAt: Date(), setupCompleted: startReading, automaticRefresh: true
-        ))
-        applyAcquisitionConsent()
-    }
-
-    /// An explicit setup-completion transition, not a bypass of ordinary Refresh throttling.
+    /// An explicit post-setup re-check after the user completes Claude's one-time Terminal
+    /// folder-trust / sign-in setup.
     func completeClaudeUsageSetup() async throws {
         claudeConnectionGeneration &+= 1
         let generation = claudeConnectionGeneration
-        let profileID = currentClaudeUsageProfileID
-        guard var grant = settingsStore.claudeCLIUsageGrant(), grant.applies(toProfileID: profileID) else { throw ProviderQuotaReadError.needsConsent }
-        let alreadyConnected = grant.isReady
-        grant.setupCompleted = true
-        settingsStore.setClaudeCLIUsageGrant(grant)
-        // Apply the now-ready grant in order before reading, instead of racing the settings sink.
+        guard settingsStore.usageLimitsDisplayEnabled() else { throw ProviderQuotaReadError.needsConsent }
         applyAcquisitionConsent()
         await consentTask?.value
-        // Enabling already resets admission. A second reset races the initial display
-        // read and can launch the CLI twice. Only a re-check needs to clear old failures.
-        if alreadyConnected, generation == claudeConnectionGeneration {
-            await claude.invalidate()
-        }
         guard generation == claudeConnectionGeneration,
-              settingsStore.claudeCLIUsageGrant()?.applies(toProfileID: profileID) == true else { throw ProviderQuotaReadError.needsConsent }
-        claudeUI.setEnabled(true)
+              settingsStore.usageLimitsDisplayEnabled() else { throw ProviderQuotaReadError.needsConsent }
+        await claude.invalidate()
+        guard generation == claudeConnectionGeneration,
+              settingsStore.usageLimitsDisplayEnabled() else { throw ProviderQuotaReadError.needsConsent }
         // The explicit setup check is a user action; the read itself never blocks the caller.
         Task.detached(priority: .userInitiated) { [claude] in
             await claude.refresh(.manual)
@@ -355,22 +302,10 @@ final class ProviderQuotaRuntime {
 
     func prepareClaudeUsageSetup() async throws -> URL {
         let generation = claudeConnectionGeneration
+        guard settingsStore.usageLimitsDisplayEnabled() else { throw ProviderQuotaReadError.needsConsent }
         let url = try await claudeSource.prepareSetup()
         guard generation == claudeConnectionGeneration,
-              settingsStore.claudeCLIUsageGrant()?.applies(toProfileID: currentClaudeUsageProfileID) == true else { throw ProviderQuotaReadError.needsConsent }
+              settingsStore.usageLimitsDisplayEnabled() else { throw ProviderQuotaReadError.needsConsent }
         return url
-    }
-
-    func disconnectClaudeUsage() {
-        claudeConnectionGeneration &+= 1
-        let generation = claudeConnectionGeneration
-        settingsStore.setClaudeAccountUsageGrant(nil)
-        settingsStore.setClaudeCLIUsageGrant(nil)
-        settingsStore.setClaudeBalancingRefreshGrant(nil)
-        claudeUI.setEnabled(false)
-        Task { [weak self, claudeSource] in
-            guard let self, claudeConnectionGeneration == generation else { return }
-            await claudeSource.clearCache()
-        }
     }
 }

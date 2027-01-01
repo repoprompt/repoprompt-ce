@@ -206,17 +206,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertNil(cleared)
     }
 
-    func testCLIUsageDisclosureExplainsMethodAndUncertaintyWithoutCredentialAccess() {
-        let copy = ProviderUsageSectionConfiguration.claudeConsent.message
-        XCTAssertTrue(copy.contains("/usage"))
-        XCTAssertTrue(copy.contains("does not read login tokens"))
-        XCTAssertTrue(copy.contains("One-time setup opens Claude Code in Terminal"))
-        XCTAssertTrue(copy.contains("Check usage after setup"))
-        XCTAssertTrue(ProviderUsageSectionConfiguration.claudeConsent.confirmTitle.contains("open setup"))
-        XCTAssertTrue(copy.contains("has not explicitly approved automated usage monitoring"))
-        XCTAssertFalse(copy.lowercased().contains("ban"))
-    }
-
     private final class UsageProfileFixture: @unchecked Sendable {
         private let lock = NSLock()
         private var value: ClaudeUsageCredentialProfile
@@ -1406,7 +1395,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
 @MainActor
 final class ClaudeUsageSetupTests: XCTestCase {
-    func testProductionConnectAndSetupActionAcceptPendingConsentButCollectionDoesNot() async throws {
+    func testSetupAndCollectionFollowUsageLimitsDisplayToggle() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let suite = "ClaudeUsageSetupTests.\(UUID())"
@@ -1427,11 +1416,19 @@ final class ClaudeUsageSetupTests: XCTestCase {
             }
         )
         let action = ClaudeUsageSetupAction()
-        // These are the production Connect confirmation and Open Terminal action, not a
-        // hand-built ready grant. Before this fix the latter failed with needsConsent.
-        runtime.connectClaudeUsage(startReading: false)
-        let grant = try XCTUnwrap(settings.claudeCLIUsageGrant())
-        XCTAssertFalse(grant.isReady)
+        let connectedSource = try XCTUnwrap(source)
+
+        // While Overview's usage toggle is off, neither setup nor collection is allowed.
+        await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { _ in XCTFail("Disabled usage opened Terminal") })
+        XCTAssertNotNil(action.error)
+        do {
+            _ = try await connectedSource.read(.init(userInitiated: true))
+            XCTFail("Disabled usage authorized collection")
+        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
+
+        // Turning on Overview's single switch authorizes both setup helper and collection.
+        settings.setUsageLimitsDisplayEnabled(true)
+        runtime.applyUsageDisplayEnabled(true)
         var launched: URL?
         await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { launched = $0 })
         XCTAssertNil(action.error)
@@ -1439,21 +1436,17 @@ final class ClaudeUsageSetupTests: XCTestCase {
         XCTAssertEqual(action.script, script)
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: script.path))
         XCTAssertTrue(try String(contentsOf: script, encoding: .utf8).contains("'--tools' ''"))
-        XCTAssertEqual(settings.claudeCLIUsageGrant(), grant, "Opening setup cannot mark consent ready")
-        let connectedSource = try XCTUnwrap(source)
-        do {
-            _ = try await connectedSource.read(.init(userInitiated: true))
-            XCTFail("Pending setup authorized collection")
-        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
+
         try await runtime.completeClaudeUsageSetup()
-        XCTAssertEqual(settings.claudeCLIUsageGrant()?.grantedAt, grant.grantedAt)
-        XCTAssertEqual(settings.claudeCLIUsageGrant()?.isReady, true)
         let reading = try await connectedSource.read(.init(userInitiated: true))
         XCTAssertFalse(reading.buckets.isEmpty)
-        runtime.disconnectClaudeUsage()
-        await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { _ in XCTFail("Revoked consent opened Terminal") })
+
+        // Turning Overview's switch back off immediately blocks setup and clears stale command.
+        settings.setUsageLimitsDisplayEnabled(false)
+        runtime.applyUsageDisplayEnabled(false)
+        await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { _ in XCTFail("Disabled usage opened Terminal") })
         XCTAssertNotNil(action.error)
-        XCTAssertNil(action.manualCommand, "Do not retain a runnable command after revocation")
+        XCTAssertNil(action.manualCommand, "Do not retain a runnable command after turning off usage")
     }
 
     func testTerminalFailureRetainsCopyableQuotedManualCommandAndSuccessClearsError() async throws {

@@ -1920,18 +1920,6 @@ extension WindowStatesManager: SettingsProviderQuotaRuntimeHost, SettingsProvide
         providerQuotaRuntime.applyUsageDisplayEnabled(enabled)
     }
 
-    func applyAntigravityUsageEnabled(_ enabled: Bool) {
-        providerQuotaRuntime.applyAntigravityUsageEnabled(enabled)
-    }
-
-    func connectClaudeUsage(startReading: Bool) {
-        providerQuotaRuntime.connectClaudeUsage(startReading: startReading)
-    }
-
-    func disconnectClaudeUsage() {
-        providerQuotaRuntime.disconnectClaudeUsage()
-    }
-
     func prepareClaudeUsageSetup() async throws -> URL {
         try await providerQuotaRuntime.prepareClaudeUsageSetup()
     }

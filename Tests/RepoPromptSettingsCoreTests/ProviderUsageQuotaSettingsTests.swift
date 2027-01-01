@@ -82,15 +82,21 @@ final class CodexUsageQuotaSettingsTests: XCTestCase {
 final class UsageLimitsDisplaySettingsTests: XCTestCase {
     private typealias AgentMode = GlobalScalarPreferences.AgentModeSettings
 
-    func testUnsetMasterFollowsEitherLegacyOptInAndOtherwiseStaysOff() {
+    func testUnsetMasterFollowsAnyLegacyOptInAndOtherwiseStaysOff() {
+        let readyGrant = ClaudeCLIUsageGrant(credentialProfileID: "/profile", grantedAt: Date(timeIntervalSince1970: 0))
+        let pendingGrant = ClaudeCLIUsageGrant(credentialProfileID: "/profile", grantedAt: Date(timeIntervalSince1970: 0), setupCompleted: false)
         let cases: [(AgentMode?, Bool)] = [
             (nil, false),
             (AgentMode(), false),
             (AgentMode(codexUsageQuotaEnabled: false, claudeUsageQuotaEnabled: false), false),
             (AgentMode(codexUsageQuotaEnabled: true), true),
             (AgentMode(claudeUsageQuotaEnabled: true), true),
+            (AgentMode(antigravityUsageQuotaEnabled: true), true),
+            (AgentMode(claudeCLIUsageGrant: readyGrant), true),
+            (AgentMode(claudeCLIUsageGrant: pendingGrant), false),
             // An explicit choice always wins over the legacy derivation.
             (AgentMode(codexUsageQuotaEnabled: true, usageLimitsDisplayEnabled: false), false),
+            (AgentMode(antigravityUsageQuotaEnabled: true, usageLimitsDisplayEnabled: false), false),
             (AgentMode(usageLimitsDisplayEnabled: true), true)
         ]
         for (settings, expected) in cases {
@@ -135,33 +141,21 @@ final class UsageLimitsDisplaySettingsTests: XCTestCase {
         }
     }
 
-    func testExistingUsageGrantsDoNotAuthorizePeriodicReads() throws {
+    func testLegacyUsageSettingsDecodeAndMigrateIntoDisplaySwitch() throws {
         let old = try JSONDecoder().decode(AgentMode.self, from: Data(#"""
         {"antigravityUsageQuotaEnabled":true,"antigravityBalancingRefreshEnabled":true,
          "claudeCLIUsageGrant":{"credentialProfileID":"/profile","grantedAt":0,"consentVersion":1}}
         """#.utf8))
         XCTAssertEqual(old.antigravityUsageQuotaEnabled, true)
         XCTAssertNil(old.antigravityUsageAutomaticRefresh)
-        var grant = try XCTUnwrap(old.claudeCLIUsageGrant)
+        let grant = try XCTUnwrap(old.claudeCLIUsageGrant)
         XCTAssertTrue(grant.isReady)
         XCTAssertTrue(grant.applies(toProfileID: "/profile"))
         XCTAssertNil(grant.automaticRefresh)
-        try withStore { store, fileStore in
-            store.setAntigravityUsageQuotaEnabled(true)
-            store.setAntigravityBalancingRefreshEnabled(true)
-            XCTAssertFalse(store.antigravityUsageAutomaticRefresh())
-            store.setAntigravityUsageQuotaEnabled(true, automaticRefresh: true)
-            grant.automaticRefresh = true
-            store.setClaudeCLIUsageGrant(grant)
-            let saved = try XCTUnwrap(fileStore.load().scalarPreferences?.agentMode)
-            XCTAssertEqual(saved.antigravityUsageAutomaticRefresh, true)
-            XCTAssertEqual(saved.claudeCLIUsageGrant?.automaticRefresh, true)
-            XCTAssertFalse(grant.applies(toProfileID: "/other"))
-            store.setAntigravityUsageQuotaEnabled(false)
-            XCTAssertNil(try fileStore.load().scalarPreferences?.agentMode?.antigravityUsageAutomaticRefresh)
-            store.setAntigravityUsageQuotaEnabled(true)
-            XCTAssertFalse(store.antigravityUsageAutomaticRefresh())
-        }
+        XCTAssertTrue(
+            GlobalSettingsStore.resolvedUsageLimitsDisplayEnabled(old),
+            "existing users with legacy provider usage opt-ins keep usage limits enabled"
+        )
     }
 
     func testCLIConsentIsVersionedAndLegacyConsentDoesNotPopulateIt() throws {
@@ -176,28 +170,24 @@ final class UsageLimitsDisplaySettingsTests: XCTestCase {
         XCTAssertNil(settings.claudeCLIUsageGrant)
     }
 
-    func testRecordingFollowsDiagnosticsOrConnectedDisplay() throws {
+    func testRecordingFollowsDiagnosticsOrUsageDisplaySwitch() throws {
         let profile = "/Users/fixture/.claude"
         try withStore { settings, _ in
-            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "nothing connected, nothing recorded")
+            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "usage off and diagnostics off: nothing recorded")
 
             settings.setUsageLimitsDisplayEnabled(true)
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
             XCTAssertFalse(settings.claudeUsageQuotaEnabled())
             XCTAssertTrue(settings.claudeUsageDisplayConsented(profileID: profile))
-            XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "connected display is sufficient consent")
-            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: "/Users/fixture/other"), "grant is profile scoped")
+            XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "Overview usage switch is sufficient consent")
+            XCTAssertFalse(settings.claudeUsageDisplayConsented(profileID: ""), "empty profile is never consented")
 
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date(), setupCompleted: false))
-            XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "unfinished setup is not consent")
-
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
             settings.setUsageLimitsDisplayEnabled(false)
+            XCTAssertFalse(settings.claudeUsageDisplayConsented(profileID: profile), "display off")
             XCTAssertFalse(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "display off")
 
             settings.setClaudeUsageQuotaEnabled(true)
             XCTAssertTrue(settings.claudeRunTelemetryRecordingEnabled(profileID: profile), "diagnostics keeps its own meaning")
-            XCTAssertFalse(settings.claudeUsageDisplayConsented(profileID: profile), "but is not display consent")
+            XCTAssertFalse(settings.claudeUsageDisplayConsented(profileID: profile), "diagnostics alone is not display consent")
         }
     }
 

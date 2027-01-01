@@ -13,16 +13,13 @@ protocol SettingsProviderQuotaRuntimeHost: AnyObject {
     func applyAcquisitionConsent()
     func applyCodexUsageEnabled(_ enabled: Bool)
     func applyUsageDisplayEnabled(_ enabled: Bool)
-    func applyAntigravityUsageEnabled(_ enabled: Bool)
 }
 
-/// Claude usage connection and setup lifecycle consumed by `Features/Settings`.
+/// Claude usage one-time folder-trust setup lifecycle consumed by `Features/Settings`.
 @MainActor
 protocol SettingsProviderClaudeUsageRuntimeHost: AnyObject {
     var currentClaudeUsageProfileID: String { get }
 
-    func connectClaudeUsage(startReading: Bool)
-    func disconnectClaudeUsage()
     func prepareClaudeUsageSetup() async throws -> URL
     func completeClaudeUsageSetup() async throws
 }

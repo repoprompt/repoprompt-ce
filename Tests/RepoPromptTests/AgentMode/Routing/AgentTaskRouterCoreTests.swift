@@ -1985,8 +1985,7 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json")))
         store.setUsageBalancingEnabled(true)
-        store.setCodexUsageQuotaEnabled(true)
-        store.setAntigravityUsageQuotaEnabled(true)
+        store.setUsageLimitsDisplayEnabled(true)
 
         let now = Date()
         let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(18000))
@@ -2038,7 +2037,6 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
         }
         XCTAssertTrue(obsParity.hasObserverDemand)
 
-        store.setCodexUsageQuotaEnabled(false)
         let advisorManaged = AgentUsageBalancer()
         let obsManaged = ProviderUsageRoutingObservation(
             settings: store,
@@ -2052,8 +2050,14 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
             budgetURL: directory.appendingPathComponent("claude-budget-2.json"),
             antigravityBudgetURL: directory.appendingPathComponent("agy-budget-2.json")
         )
-        XCTAssertFalse(obsManaged.hasObserverDemand, "An unrelated managed runtime cannot subscribe to CLI quota")
-        XCTAssertFalse(advisorManaged.poolDiagnostics(strategy: .evenPace, now: now).first(where: { $0.quotaPoolID == "antigravity:gemini" })?.reading.known == true)
+        XCTAssertFalse(
+            advisorManaged.poolDiagnostics(strategy: .evenPace, now: now).first(where: { $0.quotaPoolID == "antigravity:gemini" })?.reading.known == true,
+            "An unrelated managed runtime cannot forward CLI quota to Antigravity"
+        )
+        store.setUsageLimitsDisplayEnabled(false)
+        try await AsyncTestWait.waitUntil("Disabling usage limits drops routing observer demand", timeout: 5) {
+            !obsManaged.hasObserverDemand
+        }
         withExtendedLifetime((obsParity, obsManaged)) {}
         await agyService.shutdown()
         await claudeService.shutdown()

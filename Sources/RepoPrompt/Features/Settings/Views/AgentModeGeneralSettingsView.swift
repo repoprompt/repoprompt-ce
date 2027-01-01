@@ -237,11 +237,9 @@ struct AgentModeGeneralSettingsView: View {
         }
     }
 
-    // MARK: - Usage limits (presentation only)
+    // MARK: - Usage limits
 
-    /// Master presentation switch. Enabling it shows usage only for sources that are already
-    /// enabled or connected per provider (CLI Providers); it never enables a source or reads
-    /// credentials by itself.
+    /// Single master switch for provider plan usage across Codex, Claude, and Antigravity.
     private var usageLimitsCard: some View {
         HStack(alignment: .top, spacing: fontPreset.scaledClamped(12, max: 18)) {
             Image(systemName: "gauge.with.dots.needle.33percent")
@@ -256,16 +254,10 @@ struct AgentModeGeneralSettingsView: View {
                 Toggle("Show usage limits when available", isOn: usageLimitsDisplayBinding)
                     .toggleStyle(.switch)
 
-                Text("Shows provider plan usage in Settings and a compact indicator in Agent Mode. Read-only; never changes which model runs. Turn on each source in CLI Providers.")
+                Text("Shows Codex, Claude, and Google Antigravity plan usage in Settings and Agent Mode, refreshing automatically while visible in the active app. Read-only; never changes which model runs.")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if let onNavigate {
-                    Button("Usage sources in CLI Providers…") { onNavigate(.cliProviders) }
-                        .buttonStyle(.link)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                }
             }
 
             Spacer(minLength: fontPreset.scaledClamped(10, max: 14))

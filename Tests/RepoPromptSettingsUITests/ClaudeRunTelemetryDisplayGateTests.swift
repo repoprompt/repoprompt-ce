@@ -13,30 +13,22 @@ final class ClaudeRunTelemetryDisplayGateTests: XCTestCase {
     func testConnectedDisplayShowsRunTelemetryWithDiagnosticsOff() async throws {
         try await withAsyncStore { settings in
             settings.setUsageLimitsDisplayEnabled(true)
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
             let shown = await usedPercentAfterRunEvent(settings: settings)
-            XCTAssertEqual(shown, 61, "an SDK event updates the pill without the diagnostics toggle")
+            XCTAssertEqual(shown, 61, "an SDK event updates the pill once Overview usage display is on")
         }
     }
 
-    func testDisconnectedOrDisplayOffDoesNotUpdateThePill() async throws {
-        try await withAsyncStore { settings in
-            settings.setUsageLimitsDisplayEnabled(true)
-            let disconnected = await usedPercentAfterRunEvent(settings: settings)
-            XCTAssertEqual(disconnected, 42, "no Claude usage connection: run telemetry is not recorded")
-        }
+    func testDisplayOffDoesNotUpdateThePillEvenWithDiagnosticsOn() async throws {
         try await withAsyncStore { settings in
             settings.setUsageLimitsDisplayEnabled(false)
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
             let displayOff = await usedPercentAfterRunEvent(settings: settings)
             XCTAssertEqual(displayOff, 42, "display off: run telemetry is not recorded")
         }
         try await withAsyncStore { settings in
             settings.setUsageLimitsDisplayEnabled(false)
-            settings.setClaudeCLIUsageGrant(ClaudeCLIUsageGrant(credentialProfileID: profile, grantedAt: Date()))
             settings.setClaudeUsageQuotaEnabled(true)
             let diagnosticsOnly = await usedPercentAfterRunEvent(settings: settings)
-            XCTAssertEqual(diagnosticsOnly, 42, "diagnostics may record, but never puts telemetry on a non-consented display")
+            XCTAssertEqual(diagnosticsOnly, 42, "diagnostics may record, but never puts telemetry on a hidden display")
         }
     }
 

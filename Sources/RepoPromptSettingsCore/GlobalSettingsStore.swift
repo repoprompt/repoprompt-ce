@@ -1572,7 +1572,10 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         _ settings: GlobalScalarPreferences.AgentModeSettings?
     ) -> Bool {
         if let explicit = settings?.usageLimitsDisplayEnabled { return explicit }
-        return settings?.codexUsageQuotaEnabled == true || settings?.claudeUsageQuotaEnabled == true
+        return settings?.codexUsageQuotaEnabled == true
+            || settings?.claudeUsageQuotaEnabled == true
+            || settings?.antigravityUsageQuotaEnabled == true
+            || settings?.claudeCLIUsageGrant?.isReady == true
     }
 
     package func setUsageLimitsDisplayEnabled(_ enabled: Bool, commit: Bool = true) {
@@ -1588,12 +1591,9 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         updateAgentModeScalar(commit: commit) { $0.claudeCLIUsageGrant = grant }
     }
 
-    /// The Claude usage display the user already set up: usage display on, and a ready CLI
-    /// usage grant for this credential profile. This is the consent that lets passive run
-    /// telemetry refresh the *displayed* Claude usage.
+    /// Whether passive Claude run telemetry may refresh the displayed Claude usage pill.
     package func claudeUsageDisplayConsented(profileID: String) -> Bool {
-        guard usageLimitsDisplayEnabled(), let grant = claudeCLIUsageGrant() else { return false }
-        return grant.isReady && grant.applies(toProfileID: profileID)
+        !profileID.isEmpty && usageLimitsDisplayEnabled()
     }
 
     /// Whether first-party Claude runs record their own SDK `rate_limit_event` stream output.

@@ -135,10 +135,8 @@ final class RouterSettingsViewModel {
     @ObservationIgnored private var lastObservedAutoWorkflowConfiguration: AutoWorkflowConfiguration
     @ObservationIgnored private var lastObservedQuotaConnectionState: QuotaConnectionState
     private struct QuotaConnectionState: Equatable {
-        let codexQuota: Bool
-        let claudeGrant: ClaudeCLIUsageGrant?
+        let usageLimitsEnabled: Bool
         let claudeRefreshGrant: ClaudeCLIUsageGrant?
-        let agyQuota: Bool
         let agyRefresh: Bool
     }
 
@@ -359,8 +357,7 @@ final class RouterSettingsViewModel {
     }
 
     var claudeUsageConnected: Bool {
-        let grant = settingsStore.claudeCLIUsageGrant()
-        return grant?.isReady == true && grant?.applies(toProfileID: ClaudeUsageCredentialProfile.current().id) == true
+        settingsStore.usageLimitsDisplayEnabled()
     }
 
     var claudeBackgroundRefreshEnabled: Bool {
@@ -368,7 +365,7 @@ final class RouterSettingsViewModel {
     }
 
     var antigravityUsageConnected: Bool {
-        settingsStore.antigravityUsageQuotaEnabled()
+        settingsStore.usageLimitsDisplayEnabled()
     }
 
     var antigravitySharesCLIRuntime: Bool {
@@ -400,8 +397,8 @@ final class RouterSettingsViewModel {
         if !configuration.usageBalancing.enabled {
             return "Standalone local balancing across Codex, Claude, and Antigravity. No decision-service key required."
         }
-        if !claudeUsageConnected, !settingsStore.codexUsageQuotaEnabled(), !antigravityUsageConnected {
-            return "Connect plan usage in Models & Providers to supply fresh readings."
+        if !settingsStore.usageLimitsDisplayEnabled() {
+            return "Turn on “Show usage limits when available” in Agent Mode › Overview to supply fresh readings."
         }
         return "Works standalone or alongside Model Router. Stale or missing readings keep your starting choice."
     }
@@ -413,11 +410,10 @@ final class RouterSettingsViewModel {
         let strategy = configuration.usageBalancing.preset.strategy
         let diagnostics = runtime.usageBalancer?.poolDiagnostics(strategy: strategy, now: now) ?? []
         let byPool = Dictionary(uniqueKeysWithValues: diagnostics.map { ($0.quotaPoolID, $0) })
+        let usageEnabled = settingsStore.usageLimitsDisplayEnabled()
         return AgentUsageBalancer.diagnosticPools.map { pool in
             let connected: Bool = switch pool.provider {
-            case .codexExec: settingsStore.codexUsageQuotaEnabled()
-            case .claudeCode: claudeUsageConnected
-            case .antigravity: antigravityUsageConnected
+            case .codexExec, .claudeCode, .antigravity: usageEnabled
             default: false
             }
             if !connected {
@@ -770,10 +766,8 @@ final class RouterSettingsViewModel {
 
     private static func quotaConnectionState(from store: GlobalSettingsStore) -> QuotaConnectionState {
         QuotaConnectionState(
-            codexQuota: store.codexUsageQuotaEnabled(),
-            claudeGrant: store.claudeCLIUsageGrant(),
+            usageLimitsEnabled: store.usageLimitsDisplayEnabled(),
             claudeRefreshGrant: store.scalarPreferences.agentMode?.claudeBalancingRefreshGrant,
-            agyQuota: store.antigravityUsageQuotaEnabled(),
             agyRefresh: store.antigravityBalancingRefreshEnabled()
         )
     }

@@ -72,13 +72,6 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
     private let now: @Sendable () -> Date
 
     private var enabled = false
-    package enum DisplayReads: Equatable {
-        case manualOnly
-        case once
-        case automatic
-    }
-
-    private var displayReads: DisplayReads = .automatic
     private var appActive: Bool
     private var generation: UInt64 = 0
     private var status: ProviderQuotaStatus = .disabled
@@ -115,18 +108,9 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
     // MARK: - Lifecycle
 
     package func setEnabled(_ enabled: Bool) {
-        setEnabled(enabled, displayReads: displayReads)
-    }
-
-    package func setEnabled(_ enabled: Bool, displayReads: DisplayReads) {
-        let changed = self.displayReads != displayReads
-        self.displayReads = displayReads
-        if self.enabled != enabled {
-            self.enabled = enabled
-            invalidate()
-        } else if changed {
-            reconcileDisplayLoop()
-        }
+        guard self.enabled != enabled else { return }
+        self.enabled = enabled
+        invalidate()
     }
 
     /// Never waits for a read: becoming active schedules the foreground trigger separately.
@@ -181,19 +165,13 @@ package actor ProviderAccountQuotaService: ProviderQuotaObserving {
     }
 
     private var displayCadenceAllowed: Bool {
-        guard enabled, hasDisplayDemand, appActive else { return false }
-        switch displayReads {
-        case .manualOnly: return false
-        case .once: return admission.lastAttempt == nil
-        case .automatic: return true
-        }
+        enabled && hasDisplayDemand && appActive
     }
 
     private func allows(_ trigger: ProviderUsageRefreshTrigger) -> Bool {
         switch trigger {
         case .manual: enabled
-        case .display: displayCadenceAllowed
-        case .foreground, .activity: displayReads == .automatic && displayCadenceAllowed
+        case .display, .foreground, .activity: displayCadenceAllowed
         }
     }
 

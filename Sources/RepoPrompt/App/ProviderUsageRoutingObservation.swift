@@ -103,12 +103,12 @@ final class ProviderUsageRoutingObservation {
 
     private func reconcile() {
         let requested = settings.usageBalancingConfiguration().enabled
+        let usageEnabled = settings.usageLimitsDisplayEnabled()
         let currentProfile = profileProvider()
-        let sourceGrant = settings.claudeCLIUsageGrant()
-        let claudeAllowed = requested && sourceGrant?.isReady == true && sourceGrant?.applies(toProfileID: currentProfile) == true
+        let claudeAllowed = requested && usageEnabled
         let grant = settings.scalarPreferences.agentMode?.claudeBalancingRefreshGrant
         let claudePermitted = claudeAllowed && grant?.applies(toProfileID: currentProfile) == true
-        let agyAllowed = requested && antigravity != nil && settings.antigravityUsageQuotaEnabled() && sharesAntigravityRuntime()
+        let agyAllowed = requested && antigravity != nil && usageEnabled && sharesAntigravityRuntime()
         let agyPermitted = agyAllowed && settings.antigravityBalancingRefreshEnabled()
         if active != requested
             || profile != (claudeAllowed ? currentProfile : nil)
@@ -122,7 +122,7 @@ final class ProviderUsageRoutingObservation {
         refreshGrant = grant
         claudeBackgroundPermitted = claudePermitted
         antigravityBackgroundPermitted = agyPermitted
-        reconcileCodexLease(allowed: requested && settings.codexUsageQuotaEnabled())
+        reconcileCodexLease(allowed: requested && usageEnabled)
         reconcileClaudeLease(allowed: claudeAllowed, currentProfile: currentProfile)
         reconcileAntigravityLease(allowed: agyAllowed)
     }
@@ -146,7 +146,7 @@ final class ProviderUsageRoutingObservation {
                 }
                 let currentID = await accountID()
                 let latest = await codex.latestSnapshot()
-                guard !Task.isCancelled, active, settings.codexUsageQuotaEnabled() else { continue }
+                guard !Task.isCancelled, active, settings.usageLimitsDisplayEnabled() else { continue }
                 // Fail closed only when both sides report conflicting non-nil IDs.
                 let attributed: Bool = if latest == value, value.accountKey.lineage == .codexFirstParty {
                     if let snapshotID = value.accountKey.opaqueAccountID, let currentID {
@@ -182,9 +182,8 @@ final class ProviderUsageRoutingObservation {
                 guard !Task.isCancelled, let self else { return }
                 if case .loading = update.status { continue }
                 let value = update.status.snapshot
-                let grant = settings.claudeCLIUsageGrant()
-                guard active, profile == currentProfile, grant?.isReady == true,
-                      grant?.applies(toProfileID: currentProfile) == true, profileProvider() == currentProfile else { continue }
+                guard active, profile == currentProfile, settings.usageLimitsDisplayEnabled(),
+                      profileProvider() == currentProfile else { continue }
                 let attributed = value?.source == .claudeCLIUsage && value?.accountKey.credentialProfileID == currentProfile
                 advisor.update(attributed ? value : nil, provider: AgentProviderKind.claudeCode.rawValue)
             }
@@ -204,7 +203,7 @@ final class ProviderUsageRoutingObservation {
                 guard !Task.isCancelled, let self else { return }
                 if case .loading = update.status { continue }
                 let value = update.status.snapshot
-                guard !Task.isCancelled, active, settings.antigravityUsageQuotaEnabled(),
+                guard !Task.isCancelled, active, settings.usageLimitsDisplayEnabled(),
                       sharesAntigravityRuntime()
                 else {
                     advisor.update(nil, provider: AgentProviderKind.antigravity.rawValue)
