@@ -23,20 +23,35 @@ struct AgentModeSidebarSessionBuilder {
     private struct BuildContext {
         let tabByID: [UUID: ComposeTabState]
         let tabNameByID: [UUID: String]
-        let tabOrder: [UUID: Int]
         let pinnedOrderByTabID: [UUID: Int]
         let sortDateByTabID: [UUID: Date]
         let resolvedSessionIDByTabID: [UUID: UUID]
         let bestEntryByTabID: [UUID: AgentSessionIndexEntry]
     }
 
-    func build() -> [SidebarSession] {
+    /// Cold builds and warm projections must agree on session membership, including
+    /// an index-only binding and a foreground draft that has no session yet.
+    enum RowScope {
+        case all
+        case sessionsAndDrafts(Set<UUID>)
+
+        func includes(tabID: UUID, sessionID: UUID?) -> Bool {
+            switch self {
+            case .all: true
+            case let .sessionsAndDrafts(drafts): sessionID != nil || drafts.contains(tabID)
+            }
+        }
+    }
+
+    func build(scope: RowScope = .all) -> [SidebarSession] {
         #if DEBUG
             let startMS = perfRecorder.timestampMSIfEnabled()
         #endif
         let context = makeBuildContext()
-        let rows = rowTabs.map { tab in
-            sidebarRow(for: tab, context: context)
+        let rows = rowTabs.compactMap { tab -> SidebarSession? in
+            let sessionID = context.resolvedSessionIDByTabID[tab.id]
+            guard scope.includes(tabID: tab.id, sessionID: sessionID) else { return nil }
+            return sidebarRow(for: tab, resolvedSessionID: sessionID, context: context)
         }
         let baseSortedSessions = sortedSidebarRows(rows, context: context)
         let result = finalizedSidebarRows(from: baseSortedSessions, context: context)
@@ -51,7 +66,7 @@ struct AgentModeSidebarSessionBuilder {
                     "hasParentMetadata": String(hasParentMetadata),
                     "mcpControlledCount": String(mcpControlledTabIDs.count),
                     "resultCount": String(result.count),
-                    "rowTabCount": String(rowTabs.count),
+                    "rowTabCount": String(rows.count),
                     "sessionlessRowCount": String(result.count(where: { $0.sessionID == nil })),
                     "sessionCount": String(sessions.count),
                     "sessionIndexCount": String(sessionIndex.count),
@@ -114,7 +129,6 @@ struct AgentModeSidebarSessionBuilder {
             tabByID[tab.id] = tab
         }
         let tabNameByID = sidebarTabNameLookup(for: rowTabs)
-        let tabOrder = sidebarTabOrder(for: rowTabs)
         // `authoritativeSessionIDByTabID` and `rowTabs` can both contain roughly
         // one entry per persisted chat. Scanning `rowTabs` for every binding made
         // this O(tabs × bindings) during workspace restore (nearly one million
@@ -149,7 +163,6 @@ struct AgentModeSidebarSessionBuilder {
         return BuildContext(
             tabByID: tabByID,
             tabNameByID: tabNameByID,
-            tabOrder: tabOrder,
             pinnedOrderByTabID: Dictionary(uniqueKeysWithValues: rowTabs.compactMap { tab in
                 tab.pinnedOrder.map { (tab.id, $0) }
             }),
@@ -165,14 +178,6 @@ struct AgentModeSidebarSessionBuilder {
             tabNameByID[tab.id] = Self.normalizedSessionTitle(tab.name)
         }
         return tabNameByID
-    }
-
-    private func sidebarTabOrder(for tabs: [ComposeTabState]) -> [UUID: Int] {
-        var tabOrder: [UUID: Int] = [:]
-        for (index, tab) in tabs.enumerated() where tabOrder[tab.id] == nil {
-            tabOrder[tab.id] = index
-        }
-        return tabOrder
     }
 
     private func sidebarSortDateLookup(
@@ -292,9 +297,9 @@ struct AgentModeSidebarSessionBuilder {
 
     private func sidebarRow(
         for tab: ComposeTabState,
+        resolvedSessionID: UUID?,
         context: BuildContext
     ) -> SidebarSession {
-        let resolvedSessionID = context.resolvedSessionIDByTabID[tab.id]
         let boundLiveSession: TabSession? = if let resolvedSessionID,
                                                let session = sessions[tab.id],
                                                session.activeAgentSessionID == resolvedSessionID
@@ -463,20 +468,51 @@ struct AgentModeSidebarSessionBuilder {
         return Int(trimmed.dropFirst()) != nil
     }
 
+    private struct RowSortKey {
+        let index: Int
+        let isPinned: Bool
+        let pinnedOrder: Int?
+        let restoreOrdinal: Int?
+        let activityDate: Date
+    }
+
     private func sortedSidebarRows(
         _ rows: [SidebarSession],
         context: BuildContext
     ) -> [SidebarSession] {
-        rows.sorted { lhs, rhs in
+        guard rows.count > 1 else { return rows }
+        var keys: [RowSortKey] = []
+        keys.reserveCapacity(rows.count)
+        let baselineEntries = restoreBaseline?.entries
+        for index in rows.indices {
+            let tabID = rows[index].tabID
+            let isPinned = rows[index].isPinned
+            keys.append(RowSortKey(
+                index: index,
+                isPinned: isPinned,
+                pinnedOrder: isPinned ? context.pinnedOrderByTabID[tabID] : nil,
+                restoreOrdinal: isPinned ? nil : baselineEntries?[tabID]?.ordinal,
+                activityDate: rows[index].activityDate
+            ))
+        }
+        keys.sort { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
             if lhs.isPinned {
-                return pinnedRowPrecedes(lhs, rhs, context: context)
-            }
-            if let restoreBaseline {
+                switch (lhs.pinnedOrder, rhs.pinnedOrder) {
+                case let (.some(lhsOrder), .some(rhsOrder)) where lhsOrder != rhsOrder:
+                    return lhsOrder < rhsOrder
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                default:
+                    break
+                }
+            } else if baselineEntries != nil {
                 // Uncovered rows follow covered rows so one missing entry never disables stability.
-                switch (restoreBaseline.entries[lhs.tabID], restoreBaseline.entries[rhs.tabID]) {
-                case let (.some(lhsEntry), .some(rhsEntry)) where lhsEntry.ordinal != rhsEntry.ordinal:
-                    return lhsEntry.ordinal < rhsEntry.ordinal
+                switch (lhs.restoreOrdinal, rhs.restoreOrdinal) {
+                case let (.some(lhsOrdinal), .some(rhsOrdinal)) where lhsOrdinal != rhsOrdinal:
+                    return lhsOrdinal < rhsOrdinal
                 case (.some, .none):
                     return true
                 case (.none, .some):
@@ -488,8 +524,15 @@ struct AgentModeSidebarSessionBuilder {
             if lhs.activityDate != rhs.activityDate {
                 return lhs.activityDate > rhs.activityDate
             }
-            return (context.tabOrder[lhs.tabID] ?? .max) < (context.tabOrder[rhs.tabID] ?? .max)
+            // Filtering preserves tab order, so the row index is the final tie-breaker.
+            return lhs.index < rhs.index
         }
+        var sorted: [SidebarSession] = []
+        sorted.reserveCapacity(rows.count)
+        for key in keys {
+            sorted.append(rows[key.index])
+        }
+        return sorted
     }
 
     /// Captures the raw inputs a row needs to materialize search fields later.
@@ -621,31 +664,6 @@ struct AgentModeSidebarSessionBuilder {
                 tabID: tabID
             )
         )
-    }
-
-    private func pinnedRowPrecedes(
-        _ lhs: SidebarSession,
-        _ rhs: SidebarSession,
-        context: BuildContext
-    ) -> Bool {
-        switch (context.pinnedOrderByTabID[lhs.tabID], context.pinnedOrderByTabID[rhs.tabID]) {
-        case let (.some(lhsOrder), .some(rhsOrder)) where lhsOrder != rhsOrder:
-            return lhsOrder < rhsOrder
-        case (.some, .none):
-            return true
-        case (.none, .some):
-            return false
-        default:
-            if lhs.activityDate != rhs.activityDate {
-                return lhs.activityDate > rhs.activityDate
-            }
-            let lhsTabOrder = context.tabOrder[lhs.tabID] ?? .max
-            let rhsTabOrder = context.tabOrder[rhs.tabID] ?? .max
-            if lhsTabOrder != rhsTabOrder {
-                return lhsTabOrder < rhsTabOrder
-            }
-            return lhs.tabID.uuidString < rhs.tabID.uuidString
-        }
     }
 
     private func sidebarSavedAt(

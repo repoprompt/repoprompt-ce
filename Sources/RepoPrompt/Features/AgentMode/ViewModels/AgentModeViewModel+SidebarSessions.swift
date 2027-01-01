@@ -518,6 +518,14 @@ extension AgentModeViewModel {
         if let cachedRows, cachedRows.key == cacheKey {
             return cachedRows.rows
         }
+        let scope: AgentModeSidebarSessionBuilder.RowScope = includeComposeTabsWithoutAgentSessions
+            ? .all
+            : .sessionsAndDrafts(unsentForegroundDraftTabIDs)
+        if !includeComposeTabsWithoutAgentSessions, let superset = agentChatsSidebarRowsCache, superset.key == cacheKey {
+            let filtered = superset.rows.filter { scope.includes(tabID: $0.tabID, sessionID: $0.sessionID) }
+            sidebarSessionRowsCache = (cacheKey, filtered)
+            return filtered
+        }
         // Owner pending (§5.3): no outgoing rows and no target rows until the owner installs.
         guard !restorePresentation.isOwnerPending else {
             if includeComposeTabsWithoutAgentSessions {
@@ -534,39 +542,13 @@ extension AgentModeViewModel {
                 authoritativeSessionID(for: tab).map { (tab.id, $0) }
             }
         )
-        let rowTabs: [ComposeTabState]
-        if includeComposeTabsWithoutAgentSessions {
-            rowTabs = tabs
-        } else {
-            let indexEntriesByTabID = Dictionary(grouping: currentIndex.values, by: \.tabID)
-            let explicitTabIDBySessionID = Dictionary(
-                authoritativeSessionIDByTabID.map { ($0.value, $0.key) },
-                uniquingKeysWith: { _, latest in latest }
-            )
-            rowTabs = tabs.filter { tab in
-                if authoritativeSessionIDByTabID[tab.id] != nil
-                    || unsentForegroundDraftTabIDs.contains(tab.id)
-                {
-                    return true
-                }
-                let candidateEntries = (indexEntriesByTabID[tab.id] ?? []).filter { entry in
-                    guard let explicitTabID = explicitTabIDBySessionID[entry.id] else { return true }
-                    return explicitTabID == tab.id
-                }
-                return AgentModeSidebarSessionBuilder.preferredSidebarEntry(
-                    for: tab.id,
-                    tabName: tab.name,
-                    entries: candidateEntries
-                ) != nil
-            }
-        }
         let liveSessions = sidebarRuntimeWorkspaceID == workspaceID ? sessions : [:]
         let foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = composeMemo.foreignWriters.isEmpty
             ? [:]
             : AgentSidebarWriterObserver.projection(for: composeMemo.signatures, workspaceID: workspaceID)
         let rows = AgentModeSidebarSessionBuilder(
             allTabs: tabs,
-            rowTabs: rowTabs,
+            rowTabs: tabs,
             sessions: liveSessions,
             foreignWriters: foreignWriters,
             authoritativeSessionIDByTabID: authoritativeSessionIDByTabID,
@@ -575,7 +557,7 @@ extension AgentModeViewModel {
             restoreBaseline: ownerValidatedSidebarRestoreBaseline,
             mcpControlledTabIDs: mcpControlledTabIDs,
             perfRecorder: perfRecorder
-        ).build()
+        ).build(scope: scope)
         if includeComposeTabsWithoutAgentSessions {
             agentChatsSidebarRowsCache = (cacheKey, rows)
         } else {
