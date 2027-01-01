@@ -555,6 +555,9 @@ enum WindowStateCompositionFactory {
         let sessionRegistry = WindowStatesManager.shared
         agentModeViewModel.preparedSessionRuntimes = sessionRegistry.sessionLinkHost
         agentModeViewModel.ui.sharedSession.carrierChanges = sessionRegistry.sessionCarrierChanges
+        agentModeViewModel.onAgentTurnCompleted = { [weak sessionRegistry] agent in
+            sessionRegistry?.providerQuotaRuntime.recordTurnCompleted(for: agent)
+        }
         agentModeViewModel.providerSwitchExactOwnerProbe = { session in
             guard let id = session.activeAgentSessionID else { return false }
             if let binding = session.persistentSessionBindingIdentity,

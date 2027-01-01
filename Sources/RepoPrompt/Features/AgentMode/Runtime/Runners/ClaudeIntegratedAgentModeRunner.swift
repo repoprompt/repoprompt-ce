@@ -674,6 +674,13 @@ final class ClaudeIntegratedAgentModeRunner {
                 quotaLease = await quotaService.beginObservation(credentialProfileID: profileID)
             }
         }
+        // Ending the lease reports a finished run, which is when Claude usage actually moved;
+        // the usage service then spends one activity-admitted read off the main actor.
+        defer {
+            if let quotaLease {
+                Task { [quotaService] in await quotaService.endObservation(lease: quotaLease) }
+            }
+        }
 
         func strongest(_ current: NativeAgentRuntimeTurnStatus, _ next: NativeAgentRuntimeTurnStatus) -> NativeAgentRuntimeTurnStatus {
             switch (current, next) {

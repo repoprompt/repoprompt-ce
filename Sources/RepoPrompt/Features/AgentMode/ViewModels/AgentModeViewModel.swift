@@ -1257,6 +1257,7 @@ final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
 
     @ObservationIgnored weak var oracleViewModel: OracleViewModel?
     @ObservationIgnored var repromptService: AgentRepromptService?
+    @ObservationIgnored var onAgentTurnCompleted: (@MainActor (AgentProviderKind) -> Void)?
     let repromptUIStore = AgentRepromptUIStore()
     /// Unsaved tabs without a workspace keep activation only for this window.
     @ObservationIgnored var unscopedRepromptEnabled = false

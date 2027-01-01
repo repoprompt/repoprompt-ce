@@ -786,10 +786,10 @@ final class AntigravityCLIUsageSourceTests: XCTestCase {
         }
     }
 
-    func testAutomaticReadRefusedBeforeProviderLaunch() async throws {
+    func testAdvisoryReadWithoutConsentRefusedBeforeProviderLaunch() async throws {
         do {
-            _ = try await AntigravityCLIUsageSource.read(.init(userInitiated: false))
-            XCTFail("Expected manual refresh only")
+            _ = try await AntigravityCLIUsageSource.read(.init(userInitiated: false, isAdvisory: true), allowAdvisoryRead: false)
+            XCTFail("Expected advisory read without consent to be refused")
         } catch let error as ProviderQuotaReadError {
             XCTAssertEqual(error, .needsConsent)
         }

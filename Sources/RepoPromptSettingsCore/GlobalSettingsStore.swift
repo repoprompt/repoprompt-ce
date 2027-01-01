@@ -1533,8 +1533,15 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
         scalarPreferences.agentMode?.antigravityUsageQuotaEnabled ?? false
     }
 
-    package func setAntigravityUsageQuotaEnabled(_ enabled: Bool) {
-        updateAgentModeScalar(commit: true) { $0.antigravityUsageQuotaEnabled = enabled }
+    package func antigravityUsageAutomaticRefresh() -> Bool {
+        antigravityUsageQuotaEnabled() && scalarPreferences.agentMode?.antigravityUsageAutomaticRefresh == true
+    }
+
+    package func setAntigravityUsageQuotaEnabled(_ enabled: Bool, automaticRefresh: Bool = false) {
+        updateAgentModeScalar(commit: true) {
+            $0.antigravityUsageQuotaEnabled = enabled
+            $0.antigravityUsageAutomaticRefresh = enabled && automaticRefresh ? true : nil
+        }
     }
 
     /// UI-only, separately disclosed opt-in for budgeted background Antigravity usage refreshes.
