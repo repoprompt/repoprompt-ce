@@ -24,8 +24,19 @@ package struct AgentTabSessionUIState {
     package var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
     package var transcriptCanonicalVisibleRowCount: Int = 0
     package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero {
-        didSet { validatedReplyPresentationProjectionCountsRevision = nil }
+        didSet {
+            canonicalProjection = nil
+            validatedReplyPresentationProjectionCountsRevision = nil
+        }
     }
+
+    /// A revision qualifies the counts and any surviving display prefix together.
+    struct CanonicalProjection {
+        let revision: UInt64
+        var displayedPrefix: AgentTranscriptDisplayPrefix?
+    }
+
+    var canonicalProjection: CanonicalProjection?
 
     package var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
     package var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot = .empty
@@ -36,8 +47,10 @@ package struct AgentTabSessionUIState {
     package var pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
     package var derivedTranscriptRefreshReaders: AgentSessionPresentationRuntime.DisplayReaderSnapshot?
     package var derivedTranscriptRefreshMembership: AgentSessionRuntimeStore.MembershipIdentity?
+    var isRetryingLiveTranscriptRefresh = false
     package var derivedTranscriptRefreshTask: Task<Void, Never>? {
         didSet {
+            isRetryingLiveTranscriptRefresh = false
             if derivedTranscriptRefreshTask == nil {
                 pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
                 derivedTranscriptRefreshReaders = nil
@@ -49,7 +62,13 @@ package struct AgentTabSessionUIState {
     package var derivedTranscriptRefreshGeneration: UInt64 = 0
     package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
     package var displayProjectionSyncState: AgentDerivedTranscriptSyncState?
-    package var displayProjectionTranscriptRevision: UInt64?
+    package var displayProjectionTranscriptRevision: UInt64? {
+        didSet {
+            // Eviction retires row aliases while the canonical counts remain valid.
+            if displayProjectionTranscriptRevision == nil { canonicalProjection?.displayedPrefix = nil }
+        }
+    }
+
     /// `remoteTranscriptMutationRevision` at which `transcriptProjectionCounts` was proven to match
     /// `AgentTranscriptProjectionBuilder.projectionCounts(for: transcript, replyPresentation: true)`.
     package var validatedReplyPresentationProjectionCountsRevision: UInt64?
@@ -77,6 +96,7 @@ package struct AgentTabSessionUIState {
     }
 
     var codexAssistantCache: CodexAssistantCache?
+    fileprivate(set) var hasPendingCodexText = false
     package fileprivate(set) var pendingAssistantDelta: String = ""
     package var pendingCodexAssistantScope: CodexItemScope?
     package var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
@@ -100,6 +120,7 @@ package struct AgentTabSessionUIState {
         assistantDeltaFlushTask?.cancel()
         assistantDeltaFlushTask = nil
         pendingAssistantDelta = ""
+        hasPendingCodexText = false
         assistantDeltaMembership = nil
         codexAssistantCache = nil
     }
@@ -317,6 +338,7 @@ package extension AgentTabSession {
         if cache.includingPending == nil { state.append(pendingAssistantDelta) }
         let normalized = state.normalizedDelta(delta, row: index.map { items[$0].text } ?? "", pending: pendingAssistantDelta)
         state.append(normalized)
+        uiState.hasPendingCodexText = true
         uiState.pendingAssistantDelta += normalized
         cache.includingPending = state
         uiState.codexAssistantCache = cache
@@ -343,11 +365,13 @@ package extension AgentTabSession {
         // Invalidate on any outside write, even a same-length replacement. Keep += in place.
         set {
             uiState.codexAssistantCache?.includingPending = nil
+            uiState.hasPendingCodexText = false
             uiState.assistantDeltaMembership = nil
             uiState.pendingAssistantDelta = newValue
         }
         _modify {
             uiState.codexAssistantCache?.includingPending = nil
+            uiState.hasPendingCodexText = false
             yield &uiState.pendingAssistantDelta
         }
     }

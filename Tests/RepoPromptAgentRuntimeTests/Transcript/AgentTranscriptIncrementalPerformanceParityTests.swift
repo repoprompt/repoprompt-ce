@@ -55,6 +55,34 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         XCTAssertNil(AgentTranscriptCompactor.compact(transcript).compactionFrontier)
     }
 
+    func testHiddenCountsReuseOnlyAnUnchangedPrefixWithTheSameDetailBudget() throws {
+        var previous = AgentTranscriptIO.importLegacyItems(makeMultiTurnItems(turnCount: 32), terminalState: .running)
+        let last = try XCTUnwrap(previous.turns.indices.last)
+        previous.turns[0].retentionTier = .archived
+        let initial = AgentTranscriptProjectionBuilder.projectionCounts(for: previous, replyPresentation: true)
+        func update(_ transcript: AgentTranscript, prefix: Int) -> AgentTranscriptProjectionCounts? {
+            AgentTranscriptProjectionBuilder.finalFullTurnChange(
+                from: transcript, previous: previous, reusedTurnCount: prefix
+            ).map { initial.adjustingFullTurn(by: $0.rowDelta) }
+        }
+        var changed = previous
+        changed.turns[last].request = nil
+        let incremental = try XCTUnwrap(update(changed, prefix: last))
+        XCTAssertNotEqual(incremental, initial)
+        XCTAssertEqual(incremental, AgentTranscriptProjectionBuilder.projectionCounts(for: changed, replyPresentation: true))
+        XCTAssertEqual(incremental, AgentTranscriptProjectionBuilder.projectionCounts(
+            for: AgentTranscriptProjectionBuilder.buildWithCaches(
+                from: changed, protection: .none, turnCaches: [:], replyPresentation: true
+            ).projection
+        ))
+        XCTAssertNil(update(changed, prefix: last - 1))
+        changed.turns[last].retentionTier = .summary
+        XCTAssertNil(update(changed, prefix: last))
+        changed = previous
+        changed.turns[last].responseSpans.removeAll()
+        XCTAssertNil(update(changed, prefix: last), "Removing a tool can return detail to an earlier turn")
+    }
+
     func testBuildUpdatingFinalFullTurnMatchesFullBuildAcrossStreamingUpdates() throws {
         var items = makeMultiTurnItems(turnCount: 60)
         let streamingUserSeq = items.count
