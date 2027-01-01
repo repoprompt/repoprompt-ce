@@ -390,7 +390,7 @@ package enum AgentSessionLinkTextRedactor {
         let template: String
     }
 
-    private static let defaultHomeDirectory = NSHomeDirectory()
+    package static let defaultHomeDirectory = NSHomeDirectory()
     private static let defaultTrimmedHome: String = defaultHomeDirectory.hasSuffix("/")
         ? String(defaultHomeDirectory.dropLast())
         : defaultHomeDirectory
@@ -439,99 +439,41 @@ package enum AgentSessionLinkTextRedactor {
     )
     private static let pemEndRegex = try? NSRegularExpression(pattern: #"-----END [A-Z ]*PRIVATE KEY-----"#)
 
-    /// Single-pass zero-allocation UTF-8 prefilter identifying which secret rules could possibly
-    /// match `text`. Clean titles and summaries skip all 7 `NSRegularExpression` passes.
+    /// Only skip rules when a necessary marker is absent. Leave the full spelling, Unicode
+    /// case folding, word boundaries and value lengths to the regexes.
     private static func scanCandidateSecrets(in text: String) -> (mask: RuleMask, hasSlash: Bool) {
         var mutable = text
-        return mutable.withUTF8 { buffer -> (RuleMask, Bool) in
-            let count = buffer.count
+        return mutable.withUTF8 { bytes in
             var mask: RuleMask = []
             var hasSlash = false
-            var index = 0
-            while index < count {
-                let byte = buffer[index]
-                switch byte {
-                case 0x3A, 0x3D: // ':' or '='
+            for index in bytes.indices {
+                let next = index + 1 < bytes.count ? bytes[index + 1] : 0
+                switch bytes[index] {
+                case UInt8(ascii: ":"), UInt8(ascii: "="):
                     mask.insert(.keyValue)
-                case 0x2F: // '/'
+                case UInt8(ascii: "/"):
                     hasSlash = true
-                case 0x62, 0x42: // 'b' or 'B' (bearer / basic)
-                    if !mask.contains(.bearerOrBasic), index + 4 < count {
-                        let b1 = buffer[index + 1] | 0x20
-                        let b2 = buffer[index + 2] | 0x20
-                        let b3 = buffer[index + 3] | 0x20
-                        let b4 = buffer[index + 4] | 0x20
-                        if b1 == 0x61, b2 == 0x73, b3 == 0x69, b4 == 0x63 { // basic
-                            mask.insert(.bearerOrBasic)
-                        } else if index + 5 < count,
-                                  b1 == 0x65, b2 == 0x61, b3 == 0x72, b4 == 0x65,
-                                  (buffer[index + 5] | 0x20) == 0x72
-                        { // bearer
-                            mask.insert(.bearerOrBasic)
-                        }
+                case UInt8(ascii: "b"), UInt8(ascii: "B"):
+                    // The rest of "basic" may include a long s (ſ) under ICU case folding.
+                    switch next {
+                    case UInt8(ascii: "a"), UInt8(ascii: "A"), UInt8(ascii: "e"), UInt8(ascii: "E"):
+                        mask.insert(.bearerOrBasic)
+                    default:
+                        break
                     }
-                case 0x73, 0x72, 0x70: // 's', 'r', 'p' (sk- / rk- / pk-)
-                    if !mask.contains(.providerKey),
-                       index + 2 < count,
-                       buffer[index + 1] == 0x6B, // 'k'
-                       buffer[index + 2] == 0x2D
-                    { // '-'
-                        mask.insert(.providerKey)
-                    }
-                case 0x67: // 'g' (gh[pousr]_)
-                    if !mask.contains(.githubToken),
-                       index + 3 < count,
-                       buffer[index + 1] == 0x68, // 'h'
-                       buffer[index + 3] == 0x5F
-                    { // '_'
-                        switch buffer[index + 2] {
-                        case 0x70, 0x6F, 0x75, 0x73, 0x72: // p, o, u, s, r
-                            mask.insert(.githubToken)
-                        default:
-                            break
-                        }
-                    }
-                case 0x78: // 'x' (xox[abposr]-)
-                    if !mask.contains(.slackToken),
-                       index + 4 < count,
-                       buffer[index + 1] == 0x6F, // 'o'
-                       buffer[index + 2] == 0x78, // 'x'
-                       buffer[index + 4] == 0x2D
-                    { // '-'
-                        switch buffer[index + 3] {
-                        case 0x61, 0x62, 0x70, 0x6F, 0x73, 0x72: // a, b, p, o, s, r
-                            mask.insert(.slackToken)
-                        default:
-                            break
-                        }
-                    }
-                case 0x41: // 'A' (AKIA)
-                    if !mask.contains(.awsKey),
-                       index + 3 < count,
-                       buffer[index + 1] == 0x4B, // 'K'
-                       buffer[index + 2] == 0x49, // 'I'
-                       buffer[index + 3] == 0x41
-                    { // 'A'
-                        mask.insert(.awsKey)
-                    }
-                case 0x2D: // '-' ("-----END ")
-                    if !mask.contains(.pemEnd),
-                       index + 8 < count,
-                       buffer[index + 1] == 0x2D,
-                       buffer[index + 2] == 0x2D,
-                       buffer[index + 3] == 0x2D,
-                       buffer[index + 4] == 0x2D,
-                       buffer[index + 5] == 0x45, // 'E'
-                       buffer[index + 6] == 0x4E, // 'N'
-                       buffer[index + 7] == 0x44, // 'D'
-                       buffer[index + 8] == 0x20
-                    {
-                        mask.insert(.pemEnd)
-                    }
+                case UInt8(ascii: "k") where next == UInt8(ascii: "-"):
+                    mask.insert(.providerKey)
+                case UInt8(ascii: "g") where next == UInt8(ascii: "h"):
+                    mask.insert(.githubToken)
+                case UInt8(ascii: "x") where next == UInt8(ascii: "o"):
+                    mask.insert(.slackToken)
+                case UInt8(ascii: "A") where next == UInt8(ascii: "K"):
+                    mask.insert(.awsKey)
+                case UInt8(ascii: "-") where next == UInt8(ascii: "-"):
+                    mask.insert(.pemEnd)
                 default:
                     break
                 }
-                index += 1
             }
             return (mask, hasSlash)
         }
@@ -565,7 +507,7 @@ package enum AgentSessionLinkTextRedactor {
                 )
             }
         }
-        if !hasSlash, homeDirectory == defaultHomeDirectory, defaultTrimmedHome.utf8.first == 0x2F {
+        if !hasSlash, homeDirectory.utf8.first == UInt8(ascii: "/") {
             return result
         }
         return normalizeHomePaths(result, homeDirectory: homeDirectory)
@@ -581,7 +523,8 @@ package enum AgentSessionLinkTextRedactor {
         guard !text.isEmpty else { return text }
         let trimmedHome: String
         let distinctEncoded: String?
-        if homeDirectory == defaultHomeDirectory {
+        // Canonically equivalent paths can have different percent-encoded bytes.
+        if homeDirectory.utf8.elementsEqual(defaultHomeDirectory.utf8) {
             trimmedHome = defaultTrimmedHome
             distinctEncoded = defaultDistinctEncodedHome
         } else {
@@ -591,7 +534,7 @@ package enum AgentSessionLinkTextRedactor {
             distinctEncoded = encoded != trimmedHome ? encoded : nil
         }
         guard trimmedHome.count > 1 else { return text }
-        if trimmedHome.utf8.first == 0x2F, !text.utf8.contains(0x2F) {
+        if trimmedHome.utf8.first == UInt8(ascii: "/"), !text.utf8.contains(UInt8(ascii: "/")) {
             return text
         }
         let containsBare = text.contains(trimmedHome)
@@ -644,7 +587,7 @@ package enum AgentSessionLinkTranscriptSanitizer {
         row: AgentChatItem,
         isSummaryRow: Bool = false,
         readerSessionID: UUID? = nil,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = AgentSessionLinkTextRedactor.defaultHomeDirectory
     ) -> AgentSessionLinkTranscriptItem? {
         sanitizeBounded(
             row: row, isSummaryRow: isSummaryRow, readerSessionID: readerSessionID,
@@ -735,7 +678,7 @@ package enum AgentSessionLinkTranscriptSanitizer {
     package static func sanitizedNarrative(
         _ text: String,
         maxBytes: Int = AgentSessionLinkTranscriptBudget.narrativeItemMaxBytes,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = AgentSessionLinkTextRedactor.defaultHomeDirectory
     ) -> SanitizedNarrative {
         let redacted = AgentSessionLinkTextRedactor.redact(text, homeDirectory: homeDirectory)
         let bounded = AgentSessionLinkTranscriptBudget.truncatedUTF8(redacted, maxBytes: maxBytes)
@@ -918,7 +861,7 @@ package enum AgentSessionLinkTranscriptSanitizer {
         maxItems: Int,
         maxOutputBytes: Int,
         readerSessionID: UUID? = nil,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = AgentSessionLinkTextRedactor.defaultHomeDirectory
     ) -> AgentSessionLinkTranscriptPage {
         var cursorReset = false
         var resetReason: AgentSessionLinkReadCursorResetReason?
