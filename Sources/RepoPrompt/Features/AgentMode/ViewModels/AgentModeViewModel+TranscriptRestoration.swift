@@ -117,8 +117,12 @@ extension AgentModeViewModel {
     /// Projection ownership exists independently of classifier evidence. An unowned target
     /// authorizes no rows even though transcriptPaneInput deliberately supplies no content facts.
     func activeTranscriptContentScopeMismatches(_ target: AgentTranscriptPaneTarget) -> Bool {
-        guard let contentScope = activeTranscriptPresentationScope else { return false }
-        return contentScope != target.scope
+        if let contentScope = activeTranscriptPresentationScope { return contentScope != target.scope }
+        // A late refresh can lose its owner during a switch. Keep empty loading frames and headless projections.
+        if target.owner == .noWorkspace, workspaceManager == nil { return false }
+        let content = activeTranscriptPresentation
+        return !content.workingRows.isEmpty || !content.visibleRows.isEmpty
+            || !content.workingBlocks.isEmpty || !content.visibleBlocks.isEmpty
     }
 
     /// An emitted workspace still expects owner adoption: its own switch is in flight, or a real
