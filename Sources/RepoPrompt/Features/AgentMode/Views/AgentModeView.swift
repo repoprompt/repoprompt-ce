@@ -292,6 +292,7 @@ struct AgentModeChatDetailView: View {
     @State var transcriptScrollerStyle = NSScroller.preferredScrollerStyle
     @State var lastPresentedPendingSendByTab: [UUID: UUID] = [:]
     @StateObject var scrollEngine = AgentTranscriptScrollEngine()
+    @StateObject var transcriptTabPool = AppKitTranscriptTabPool()
 
     /// Non-grouped state
     @State var resetTextFieldTrigger = false

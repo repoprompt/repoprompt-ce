@@ -392,7 +392,10 @@ extension AgentModeChatDetailView {
     }
 
     var resolvedNavigationResponseIndex: Int {
-        AgentTranscriptHistoryNavigationPolicy.resolvedNavigationResponseIndex(
+        if transcriptTabPool.activeInstance != nil {
+            return transcriptTabPool.currentResponseIndex(for: transcriptNavigation.responseIDs)
+        }
+        return AgentTranscriptHistoryNavigationPolicy.resolvedNavigationResponseIndex(
             navigation: transcriptNavigation, state: scrollEngine.historyPrepend, currentTabID: currentTabID,
             isNearBottom: isNearBottom, isPinnedToLiveBottom: isPinnedToLiveBottom, visibleMinY: scrollMetrics.visibleMinY
         )

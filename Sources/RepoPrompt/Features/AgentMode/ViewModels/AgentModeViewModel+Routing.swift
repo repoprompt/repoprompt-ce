@@ -183,7 +183,6 @@ extension AgentModeViewModel {
         let configuration = modelRouterSettingsStore.modelRouterConfiguration()
         if configuration.enabled {
             modelRouterSettingsStore.setModelRouterEnabled(false)
-            modelRouterRuntime?.cancelRoutingRequests()
             syncAllActiveUIState()
             return
         }
@@ -343,14 +342,12 @@ extension AgentModeViewModel {
         )
 
         let currentConfiguration = modelRouterSettingsStore.modelRouterConfiguration()
-        guard claim.ownsInput(to: session),
-              currentConfiguration.revision == configuration.revision,
+        guard claim.ownsInput(to: session) else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+        guard currentConfiguration.revision == configuration.revision,
               stagedResult.usageBalancingReason == nil || currentConfiguration.usageBalancing == configuration.usageBalancing,
               currentConfiguration.selectedBackendID == backendID,
               freshTaskRoutingEligibility(session: session, text: text)
-        else {
-            return .blocked(message: "The routing request became stale before submission.")
-        }
+        else { return await submitUserTurnAfterUsageBalancing(text: text, claim: claim, session: session, destinationTabID: destinationTabID, routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText) }
 
         switch outcome {
         case let .selected(opaqueKey, _):
@@ -372,14 +369,13 @@ extension AgentModeViewModel {
             if routedAudit.usageBalancingReason != nil {
                 routedAudit.usageBalancingProviderRaw = selected.target.agentRaw
             }
-            guard claim.ownsInput(to: session),
-                  modelRouterSettingsStore.modelRouterConfiguration().revision == configuration.revision,
-                  routedAudit.usageBalancingReason == nil
-                  || modelRouterSettingsStore.usageBalancingConfiguration() == configuration.usageBalancing,
+            guard claim.ownsInput(to: session) else { restoreRoutingSelection(baseline, on: session); return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+            guard modelRouterSettingsStore.modelRouterConfiguration().revision == configuration.revision,
+                  routedAudit.usageBalancingReason == nil || modelRouterSettingsStore.usageBalancingConfiguration() == configuration.usageBalancing,
                   freshTaskRoutingEligibility(session: session, text: text)
             else {
                 restoreRoutingSelection(baseline, on: session)
-                return .blocked(message: "The routing request became stale before submission.")
+                return await submitUserTurnAfterAutoEffort(text: text, claim: claim, session: session, destinationTabID: destinationTabID, routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText)
             }
             let result = await submitClaimedOrdinaryUserTurn(
                 text: text,

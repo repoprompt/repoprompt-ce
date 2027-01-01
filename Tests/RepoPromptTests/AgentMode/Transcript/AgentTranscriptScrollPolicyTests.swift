@@ -2383,3 +2383,347 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         )
     }
 }
+
+@MainActor
+final class AppKitTranscriptEngineTests: XCTestCase {
+    private func makeDescriptors(count: Int, blockPrefix: String = "block", estimatedHeight: CGFloat = 80) -> [AppKitTranscriptRowDescriptor] {
+        (0 ..< count).map { idx in
+            let blockID = "\(blockPrefix)-\(idx)"
+            return AppKitTranscriptRowDescriptor(
+                id: .entry(.block(blockID)),
+                blockID: blockID,
+                topSpacing: 12,
+                estimatedHeight: estimatedHeight,
+                contentFingerprint: idx
+            )
+        }
+    }
+
+    func testVisibleIndexRangeVirtualizesLargeTranscriptToSmallWindow() {
+        var engine = AppKitTranscriptLayoutEngine()
+        let rows = makeDescriptors(count: 1000, estimatedHeight: 80)
+        let targetY = engine.updateRows(
+            rows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: 600,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: true
+        )
+
+        XCTAssertEqual(targetY, engine.maxScrollY(viewportHeight: 600))
+        let visible = engine.visibleIndexRange(visibleMinY: targetY, viewportHeight: 600)
+        XCTAssertGreaterThan(visible.count, 0)
+        XCTAssertLessThan(visible.count, 30, "1,000-row transcript should only mount visible + overscan rows")
+        XCTAssertEqual(visible.upperBound, rows.count, "Following bottom should mount through the final row")
+    }
+
+    func testUpwardScrollImmediatelyDetachesLiveFollowAndNeverSnapsBack() {
+        var follow = AppKitTranscriptScrollFollowState()
+        XCTAssertTrue(follow.isFollowingLiveBottom)
+
+        follow.noteUserScroll(
+            oldOriginY: 2000,
+            newOriginY: 1996,
+            wheelDeltaY: 4,
+            contentHeight: 2600,
+            viewportHeight: 600
+        )
+        XCTAssertFalse(follow.isFollowingLiveBottom, "Scrolling up by even a few points must detach immediately")
+
+        follow.noteUserScroll(
+            oldOriginY: 1500,
+            newOriginY: 1650,
+            wheelDeltaY: -150,
+            contentHeight: 2600,
+            viewportHeight: 600
+        )
+        XCTAssertFalse(follow.isFollowingLiveBottom)
+
+        follow.noteUserScroll(
+            oldOriginY: 1900,
+            newOriginY: 1992,
+            wheelDeltaY: -92,
+            contentHeight: 2600,
+            viewportHeight: 600
+        )
+        XCTAssertTrue(follow.isFollowingLiveBottom)
+    }
+
+    func testMeasuringRowAboveViewportCompensatesScrollOriginSynchronously() throws {
+        var engine = AppKitTranscriptLayoutEngine()
+        let rows = makeDescriptors(count: 50, estimatedHeight: 80)
+        _ = engine.updateRows(
+            rows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: 500,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: false
+        )
+
+        let readingOriginY: CGFloat = 1800
+        let anchorBefore = try XCTUnwrap(engine.firstVisibleAnchor(visibleMinY: readingOriginY))
+        let result = engine.recordMeasuredHeight(
+            740,
+            for: rows[5].id,
+            viewportHeight: 500,
+            currentVisibleMinY: readingOriginY,
+            isFollowingLiveBottom: false
+        )
+        XCTAssertTrue(result.didChange)
+        XCTAssertEqual(result.adjustedVisibleMinY, readingOriginY + 660, accuracy: 0.5)
+
+        let anchorAfter = try XCTUnwrap(engine.firstVisibleAnchor(visibleMinY: result.adjustedVisibleMinY))
+        XCTAssertEqual(anchorAfter.rowID, anchorBefore.rowID)
+        XCTAssertEqual(anchorAfter.offsetFromViewportTop, anchorBefore.offsetFromViewportTop, accuracy: 0.5)
+    }
+
+    func testMeasuringStraddlingRowGrowthDoesNotJumpReadingPosition() {
+        var engine = AppKitTranscriptLayoutEngine()
+        let rows = makeDescriptors(count: 20, estimatedHeight: 200)
+        _ = engine.updateRows(
+            rows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: 500,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: false
+        )
+
+        let readingOriginY = engine.rowOrigins[4] + 80
+        let result = engine.recordMeasuredHeight(
+            600,
+            for: rows[4].id,
+            viewportHeight: 500,
+            currentVisibleMinY: readingOriginY,
+            isFollowingLiveBottom: false
+        )
+        XCTAssertTrue(result.didChange)
+        XCTAssertEqual(
+            result.adjustedVisibleMinY,
+            readingOriginY,
+            accuracy: 0.5,
+            "Growing a row that straddles the top of the viewport must not shift the user's current reading position"
+        )
+    }
+
+    func testPrependingOlderHistoryPreservesExactVisualReadingAnchor() throws {
+        var engine = AppKitTranscriptLayoutEngine()
+        let initialRows = makeDescriptors(count: 30, blockPrefix: "new", estimatedHeight: 80)
+        _ = engine.updateRows(
+            initialRows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: 500,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: false
+        )
+
+        let readingY: CGFloat = 400
+        let anchorBefore = try XCTUnwrap(engine.firstVisibleAnchor(visibleMinY: readingY))
+        let olderRows = makeDescriptors(count: 20, blockPrefix: "old", estimatedHeight: 80)
+        let adjustedY = engine.updateRows(
+            olderRows + initialRows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: 500,
+            currentVisibleMinY: readingY,
+            isFollowingLiveBottom: false
+        )
+
+        XCTAssertGreaterThan(adjustedY, readingY + 1500)
+        let anchorAfter = try XCTUnwrap(engine.firstVisibleAnchor(visibleMinY: adjustedY))
+        XCTAssertEqual(anchorAfter.rowID, anchorBefore.rowID)
+        XCTAssertEqual(anchorAfter.offsetFromViewportTop, anchorBefore.offsetFromViewportTop, accuracy: 0.5)
+    }
+
+    func testStreamingTailGrowthWhileDetachedDoesNotMoveViewport() {
+        var engine = AppKitTranscriptLayoutEngine()
+        let rows = makeDescriptors(count: 40, estimatedHeight: 80)
+        _ = engine.updateRows(
+            rows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: 500,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: false
+        )
+
+        let detachedY: CGFloat = 600
+        let result = engine.recordMeasuredHeight(
+            900,
+            for: rows[39].id,
+            viewportHeight: 500,
+            currentVisibleMinY: detachedY,
+            isFollowingLiveBottom: false
+        )
+        XCTAssertTrue(result.didChange)
+        XCTAssertEqual(result.adjustedVisibleMinY, detachedY, accuracy: 0.5)
+    }
+
+    func testScrollOffsetForOffscreenBlockReturnsExactTarget() {
+        var engine = AppKitTranscriptLayoutEngine()
+        let rows = makeDescriptors(count: 200, estimatedHeight: 100)
+        _ = engine.updateRows(
+            rows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: 500,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: true
+        )
+
+        let targetOffset = engine.scrollOffsetForBlock(id: "block-10", placement: .top, viewportHeight: 500)
+        XCTAssertNotNil(targetOffset)
+        XCTAssertEqual(targetOffset ?? -1, engine.rowOrigins[10] - AppKitTranscriptLayoutMetrics.topInset, accuracy: 0.5)
+    }
+
+    func testTabPoolReusesLiveScrollViewAcrossTabSwitchesWithoutReloading() {
+        let pool = AppKitTranscriptTabPool()
+        let tabA = UUID()
+        let tabB = UUID()
+
+        let instanceA1 = pool.activateTab(tabA)
+        instanceA1.documentView.detachFromLiveBottom()
+        let instanceB = pool.activateTab(tabB)
+        XCTAssertFalse(instanceA1 === instanceB)
+
+        let instanceA2 = pool.activateTab(tabA)
+        XCTAssertTrue(instanceA1 === instanceA2, "Switching back to a recent tab must reuse the live scroll view instance")
+        XCTAssertFalse(instanceA2.documentView.followState.isFollowingLiveBottom)
+    }
+
+    func testTrailingGutterClearsNavigationRailWidth() {
+        let railOccupiedWidth: CGFloat = 28 + 10
+        XCTAssertGreaterThanOrEqual(
+            AppKitTranscriptLayoutMetrics.trailingGutter,
+            railOccupiedWidth + 12,
+            "Trailing gutter must leave clear breathing room between transcript content/buttons and navigation rail"
+        )
+    }
+
+    func testDelegationApprovalRowSupportsZeroHeightWhenEmptyAndExpandsWhenActive() {
+        var engine = AppKitTranscriptLayoutEngine()
+        let rows: [AppKitTranscriptRowDescriptor] = [
+            .init(id: .entry(.block("u-1")), blockID: "u-1", topSpacing: 12, estimatedHeight: 60, contentFingerprint: 1),
+            .init(id: .delegationApproval, blockID: nil, topSpacing: 0, estimatedHeight: 0, contentFingerprint: 2)
+        ]
+        _ = engine.updateRows(
+            rows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: 500,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: true
+        )
+        XCTAssertEqual(engine.rowHeights[1], 0, "Empty delegation approval slot must not occupy space")
+
+        let measured = engine.recordMeasuredHeight(
+            180,
+            for: .delegationApproval,
+            viewportHeight: 500,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: true
+        )
+        XCTAssertTrue(measured.didChange)
+        XCTAssertEqual(engine.rowHeights[1], 180)
+    }
+
+    func testTabPoolPreservesHistoryStateAcrossTabSwitchesAndPrunesClosedTabs() {
+        let pool = AppKitTranscriptTabPool()
+        let tabA = UUID()
+        let tabB = UUID()
+
+        _ = pool.activateTab(tabA)
+        pool.showCompressedHistoryByTabID[tabA] = true
+        pool.isTranscriptWindowExpandedByTabID[tabA] = true
+
+        _ = pool.activateTab(tabB)
+        XCTAssertNil(pool.showCompressedHistoryByTabID[tabB])
+
+        _ = pool.activateTab(tabA)
+        XCTAssertEqual(pool.showCompressedHistoryByTabID[tabA], true)
+        XCTAssertEqual(pool.isTranscriptWindowExpandedByTabID[tabA], true)
+
+        _ = pool.activateTab(tabB)
+        pool.pruneClosedTabs(keeping: [tabB])
+        XCTAssertNil(pool.showCompressedHistoryByTabID[tabA])
+        XCTAssertNil(pool.isTranscriptWindowExpandedByTabID[tabA])
+    }
+
+    func testCellMeasuresExactWrappedMultilineHeightWithoutCompressing() {
+        let longText = Array(repeating: "This is a realistic multi-line transcript bubble sentence that must wrap cleanly across multiple lines.", count: 10).joined(separator: " ")
+        let bubble = AnyView(
+            VStack(alignment: .leading, spacing: 6) {
+                Text(longText)
+                    .font(.system(size: 13))
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(12)
+        )
+        let rowID = AppKitTranscriptRowID.entry(.block("wrap-1"))
+        let cell = TranscriptRowCellView(rootView: bubble)
+        cell.configure(rowID: rowID, fingerprint: 1, width: 320, rootView: bubble)
+
+        let wideHeight = cell.measuredHeight(forWidth: 480)
+        let narrowHeight = cell.measuredHeight(forWidth: 220)
+        XCTAssertGreaterThan(wideHeight, 100, "Multi-line wrapped SwiftUI bubble must measure its full wrapped height, not a single compressed line")
+        XCTAssertGreaterThan(narrowHeight, wideHeight + 40, "Narrower width must produce a strictly taller wrapped height")
+    }
+
+    func testDocumentViewMountsMultilineCellsWithZeroFrameOverlap() throws {
+        let scrollView = TranscriptNSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 800))
+        let doc = AppKitTranscriptDocumentView(scrollView: scrollView, isFollowingLiveBottom: false)
+        scrollView.documentView = doc
+        scrollView.layoutSubtreeIfNeeded()
+
+        let paragraphs = [
+            Array(repeating: "First message paragraph with plenty of wrapping lines so height exceeds default estimates.", count: 6).joined(separator: " "),
+            Array(repeating: "Second assistant reply with markdown-like text that wraps across several lines and includes a footer.", count: 8).joined(separator: " "),
+            Array(repeating: "Third user message bubble with multi-line content.", count: 5).joined(separator: " "),
+            Array(repeating: "Fourth assistant summary block with detailed bullet points and code references.", count: 7).joined(separator: " ")
+        ]
+        let descriptors = paragraphs.enumerated().map { idx, _ in
+            AppKitTranscriptRowDescriptor(
+                id: .entry(.block("row-\(idx)")),
+                blockID: "row-\(idx)",
+                topSpacing: 12,
+                estimatedHeight: 40,
+                contentFingerprint: idx + 1
+            )
+        }
+        doc.update(
+            descriptors: descriptors,
+            bottomClearance: 60,
+            hasLoadableOlderHistory: false
+        ) { rowID in
+            guard case let .entry(.block(blockID)) = rowID,
+                  let idx = Int(blockID.replacingOccurrences(of: "row-", with: "")),
+                  paragraphs.indices.contains(idx)
+            else { return nil }
+            return AnyView(
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(paragraphs[idx])
+                        .font(.system(size: 13))
+                        .multilineTextAlignment(.leading)
+                }
+                .padding(12)
+            )
+        }
+
+        var previousMaxY: CGFloat = 0
+        for (idx, descriptor) in descriptors.enumerated() {
+            let frame = try XCTUnwrap(doc.mountedCellFrame(for: descriptor.id), "Expected row \(idx) to be mounted")
+            XCTAssertGreaterThan(frame.height, 80, "Row \(idx) should measure its real wrapped height (>80pt), got \(frame.height)")
+            if idx > 0 {
+                XCTAssertGreaterThanOrEqual(
+                    frame.minY,
+                    previousMaxY + 11.5,
+                    "Row \(idx) minY (\(frame.minY)) overlapped previous row maxY (\(previousMaxY))"
+                )
+            }
+            previousMaxY = frame.maxY
+        }
+    }
+}

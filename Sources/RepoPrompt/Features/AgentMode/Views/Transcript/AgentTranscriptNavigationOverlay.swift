@@ -385,6 +385,7 @@ struct AgentTranscriptScrollOverlayButtons: View {
     let store: AgentTranscriptScrollOverlayButtonStore
     let showsNavigationRail: Bool
     let composerBottomInset: CGFloat
+    var transcriptBottomClearance: CGFloat = 0
     let onForceDetach: () -> Void
     let onScrollToTop: () -> Void
     let onPreviousResponse: () -> Void
@@ -465,26 +466,26 @@ struct AgentTranscriptScrollOverlayButtons: View {
                         action: onScrollToBottom
                     )
                 }
-                .padding(.vertical, 4)
-                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
+                .padding(.horizontal, 3)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(
                     Capsule()
                         .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
                 )
-                .shadow(color: Color.black.opacity(0.12), radius: 6, y: 2)
+                .shadow(color: Color.black.opacity(0.12), radius: 5, y: 2)
                 .accessibilityIdentifier("agentTranscript.navigationRail")
             }
         }
-        .padding(.trailing, 24)
-        .padding(.bottom, 24 + composerBottomInset)
+        .padding(.trailing, 10)
+        .padding(.bottom, max(24 + composerBottomInset, transcriptBottomClearance + 24))
     }
 
     private var navRailDivider: some View {
         Rectangle()
             .fill(Color.primary.opacity(0.1))
-            .frame(width: 14, height: 0.5)
-            .padding(.vertical, 2)
+            .frame(width: 12, height: 0.5)
+            .padding(.vertical, 1.5)
     }
 
     private func navRailButton(
@@ -498,13 +499,13 @@ struct AgentTranscriptScrollOverlayButtons: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 11, weight: isProminent ? .bold : .semibold))
+                .font(.system(size: 10.5, weight: isProminent ? .bold : .semibold))
                 .foregroundColor(
                     isDisabled
                         ? .secondary.opacity(0.35)
                         : (isProminent ? .accentColor : .primary.opacity(0.8))
                 )
-                .frame(width: 24, height: 24)
+                .frame(width: 22, height: 22)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)

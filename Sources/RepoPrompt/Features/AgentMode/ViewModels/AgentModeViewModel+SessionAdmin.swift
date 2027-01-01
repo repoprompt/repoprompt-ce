@@ -849,6 +849,7 @@ extension AgentModeViewModel {
             _ = workspaceManager?.compareAndSetActiveAgentSessionID(
                 expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: workspaceID
             )
+            session.markCurrentBindingHydrated()
             if currentTabID == session.tabID, sessions[session.tabID] === session {
                 updateBindingsFromSession(session)
             }
@@ -906,6 +907,7 @@ extension AgentModeViewModel {
         guard case .durablySaved = save, freshSessionCreationIsCurrent(creation) else { return nil }
         // The new row is admitted to the baseline (appended within its pin group) on the next sidebar
         // synchronization and selected immediately; existing rows keep their positions (§5.4).
+        creation.session.markCurrentBindingHydrated()
         if currentTabID == createdTab.id {
             updateBindingsFromSession(creation.session)
             promptManager.requestUserComposerActivation(tabID: createdTab.id)

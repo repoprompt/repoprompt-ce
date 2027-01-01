@@ -1,43 +1,64 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
-/// An admitted send is visible immediately, while routing/worktree preparation runs.
-/// This is deliberately not a transcript item: it has not reached the agent yet.
+/// An admitted send is immediately visible as an optimistic user bubble while routing,
+/// workspace creation, or worktree preparation runs. Deliberately does not claim the
+/// global Escape shortcut so dismissing menus or popovers never cancels a send.
 struct AgentPendingComposerSubmissionView: View {
     let composerUI: AgentComposerUIStore
     let tabID: UUID?
     let onCancel: (UUID) -> Void
 
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+
     private var pending: AgentComposerPendingSubmission? {
         composerUI.pendingSubmissions.values.first { $0.destinationTabID == tabID }
     }
 
+    private var statusText: String {
+        guard let pending else { return "" }
+        if pending.isChoosingWorkflow {
+            return "Choosing workflow…"
+        }
+        if composerUI.props.isRoutingFreshTask {
+            return "Choosing model and effort…"
+        }
+        return "Sending…"
+    }
+
     var body: some View {
         if let pending {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(pending.isChoosingWorkflow ? "Sending… Choosing workflow" : composerUI.props.isRoutingFreshTask ? "Sending… Choosing model and effort" : "Sending… Preparing agent")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Cancel ⎋") { onCancel(pending.id) }
-                        .keyboardShortcut(.escape, modifiers: [])
-                        .buttonStyle(.borderless)
-                }
-                if !pending.text.isEmpty {
-                    ScrollView {
-                        Text(pending.text)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Spacer(minLength: 60)
+
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !pending.text.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(pending.text)
+                                .font(fontPreset.standardFont)
+                                .textSelection(.enabled)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        .background(BubbleColors.lightBlue.opacity(0.85))
+                        .cornerRadius(20)
                     }
-                    .frame(maxHeight: 120)
-                    .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(statusText)
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10.5))
+                            .foregroundStyle(.secondary)
+                        Button("Cancel") { onCancel(pending.id) }
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10.5, weight: .medium))
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 4)
                 }
             }
-            .padding(12)
-            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 20)
-            .padding(.vertical, 8)
             .accessibilityIdentifier("agentComposer.pendingSend")
         }
     }
