@@ -100,24 +100,25 @@ jobs:
       - name: Restore SHA-256-verified source timestamps for incremental Sentry build
         id: restore-sentry-incremental-mtimes
         if: github.event_name == 'pull_request' && steps.sentry-build-cache.outputs.cache-matched-key != ''
-        run: python3 Scripts/ci_build_cache_mtimes.py restore --input .build/swiftbuild/out/.ci-seed-mtimes.json
+        run: python3 Scripts/ci_build_cache_mtimes.py restore --input .build/swiftbuild/out/.ci-seed-mtimes.json --extra-dir .build/swiftbuild/checkouts --extra-dir .build/swiftbuild/artifacts
 
       - name: Build app with Sentry linked
         id: build-app-with-sentry-linked
         env:
           REPOPROMPT_ENABLE_SENTRY: "1"
-        run: swift build --build-system swiftbuild --scratch-path .build/swiftbuild --product RepoPrompt
+        run: swift build --build-system swiftbuild --scratch-path .build/swiftbuild -debug-info-format none --disable-dead-strip --product RepoPrompt
 
       - name: Test serialized Sentry privacy boundary
         id: test-serialized-sentry-privacy-boundary
         env:
           REPOPROMPT_ENABLE_SENTRY: "1"
+          REPOPROMPT_CI_NO_DEBUG_INFO: "1"
         run: ./conductor test --module RepoPromptSentryTests --full-log
 
       - name: Record source timestamps for Sentry build cache seed (main only)
         id: record-sentry-build-cache-mtimes
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: python3 Scripts/ci_build_cache_mtimes.py record --output .build/swiftbuild/out/.ci-seed-mtimes.json
+        run: python3 Scripts/ci_build_cache_mtimes.py record --output .build/swiftbuild/out/.ci-seed-mtimes.json --extra-dir .build/swiftbuild/checkouts --extra-dir .build/swiftbuild/artifacts
 
       - name: Save Sentry build cache (main only)
         id: save-sentry-build-cache-main-only

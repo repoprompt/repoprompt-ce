@@ -221,7 +221,7 @@ jobs:
       - name: Restore SHA-256-verified source timestamps for incremental PR build
         id: restore-incremental-mtimes
         if: github.event_name == 'pull_request' && steps.root-build-cache.outputs.cache-matched-key != ''
-        run: python3 Scripts/ci_build_cache_mtimes.py restore --input .build/arm64-apple-macosx/debug/.ci-seed-mtimes.json
+        run: python3 Scripts/ci_build_cache_mtimes.py restore --input .build/arm64-apple-macosx/debug/.ci-seed-mtimes.json --extra-dir .build/checkouts --extra-dir .build/artifacts
 
       - name: Verify macOS process supervision and platform tooling
         id: run-hosted-runner-and-admission-selftests
@@ -236,7 +236,7 @@ jobs:
         env:
           ADMISSION_RANGE: ${{ needs.candidate.outputs.range }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+          if [[ -n "$ADMISSION_RANGE" ]]; then
             ./Scripts/swift_style.sh lint --changed-range "$ADMISSION_RANGE"
           else
             make lint
@@ -386,7 +386,7 @@ jobs:
       - name: Record source timestamps for root build cache seed (main only)
         id: record-root-build-cache-mtimes
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: python3 Scripts/ci_build_cache_mtimes.py record --output .build/arm64-apple-macosx/debug/.ci-seed-mtimes.json
+        run: python3 Scripts/ci_build_cache_mtimes.py record --output .build/arm64-apple-macosx/debug/.ci-seed-mtimes.json --extra-dir .build/checkouts --extra-dir .build/artifacts
 
       - name: Save root debug build cache (main only)
         id: save-root-debug-build-cache-main-only
