@@ -94,6 +94,11 @@ package final class AgentSessionPersistenceRuntime {
         case exact(AgentSessionRuntimeStore.Writer)
     }
 
+    package enum SaveTrigger {
+        case explicit
+        case debounce
+    }
+
     private func permits(_ expectation: WriterExpectation, tabID: UUID) -> Bool {
         switch expectation {
         case .currentOwner: true
@@ -321,7 +326,9 @@ package final class AgentSessionPersistenceRuntime {
                 return
             }
             guard detachedFinalSaveFailure(for: session) == nil else { return }
-            _ = await saveSession(for: tabID)
+            // The debounce follows source changes. A timed flush can still be waiting
+            // for a live refresh and will schedule its own save when that text lands.
+            _ = await saveSessionCore(for: tabID, trigger: .debounce)
         }
     }
 
@@ -386,6 +393,7 @@ package final class AgentSessionPersistenceRuntime {
     package func saveSessionCore(
         for tabID: UUID, creationSave: SessionCreationSave? = nil,
         writer expectation: WriterExpectation = .currentOwner,
+        trigger: SaveTrigger = .explicit,
         operationIsCurrent: (() -> Bool)? = nil, observingPhase: ((RequiredSavePhase) -> Void)? = nil
     ) async -> AgentSessionSaveCoreResult {
         #if DEBUG
@@ -434,7 +442,22 @@ package final class AgentSessionPersistenceRuntime {
             }
             return nil
         }
+        let deltaOwner = trigger == .explicit && !session.pendingAssistantDelta.isEmpty
+            ? scope?.membership(of: session) : nil
         if let failure = admissionFailure() { return failure }
+        // A fired timer may be suspended behind the display worker. An explicit save
+        // must include its bytes even if the last committed source is still clean.
+        if trigger == .explicit, !session.pendingAssistantDelta.isEmpty {
+            guard let scope, let owner = deltaOwner, owner.isCurrent else {
+                return .deferred("The session changed before buffered text could be saved.")
+            }
+            session.flushPendingAssistantDelta(in: scope, presentation: scope.presentation)
+            // Publishing the delta can synchronously rebind the tab or install a successor.
+            if let failure = admissionFailure() { return failure }
+            guard owner.isCurrent, session.pendingAssistantDelta.isEmpty else {
+                return .deferred("The session changed while applying buffered text.")
+            }
+        }
         guard session.isDirty || session.activeAgentSessionID == nil else {
             #if DEBUG
                 perfRecorder.event("save.session.skipped", tabID: tabID, fields: ["reason": "clean"])
@@ -450,9 +473,14 @@ package final class AgentSessionPersistenceRuntime {
         }
         let sessionID = admission.sessionID
         if let creation = admission.creation { effectiveCreationSave = .configured(creation) }
-        session.saveRequestGeneration &+= 1
         let saveQueue = queue
-        guard saveQueue.begin(sessionID: sessionID) else {
+        let admitted = saveQueue.begin(sessionID: sessionID)
+        // An explicit flush supersedes the current write even if it has to queue.
+        // A coalesced timer already advanced the generation when its edit was scheduled.
+        if admitted || trigger == .explicit {
+            session.saveRequestGeneration &+= 1
+        }
+        guard admitted else {
             return .deferred("A save for this session is already in flight.")
         }
         let creationOwnerID = effectiveCreationSave?.handle.ownerID
@@ -713,7 +741,7 @@ package final class AgentSessionPersistenceRuntime {
     /// acknowledge durability. This is not a save result and must be rechecked after awaits.
     package func canRemoveWithoutRequiredSave(for tabID: UUID, workspaceID: UUID) -> Bool {
         guard let session = sessions[tabID], let sessionID = session.activeAgentSessionID,
-              !session.isDirty, session.saveDebounceTask == nil, session.saveDebounceRequestID == nil,
+              !session.isDirty, session.pendingAssistantDelta.isEmpty, session.saveDebounceTask == nil, session.saveDebounceRequestID == nil,
               session.creationState == nil, !session.bindingTransitionInProgress,
               !session.isInstallingHandoffWorktreeBindings, session.persistedLoadTask == nil,
               requiredSaveExpectation(.currentOwner, tabID: tabID, workspaceID: workspaceID) == nil
@@ -893,7 +921,7 @@ package final class AgentSessionPersistenceRuntime {
         }
         switch result {
         case .saved:
-            guard !capturedSession.isDirty else {
+            guard !capturedSession.isDirty, capturedSession.pendingAssistantDelta.isEmpty else {
                 return .failure(.init(
                     operation: .save,
                     tabID: tabID,
@@ -907,7 +935,7 @@ package final class AgentSessionPersistenceRuntime {
             // unbound/missing tab ingress keeps its legacy notRequired behavior until callers
             // classify no-persistence obligations and binding admission explicitly.
             if case .exact = expectation {
-                guard !capturedSession.isDirty,
+                guard !capturedSession.isDirty, capturedSession.pendingAssistantDelta.isEmpty,
                       capturedSession.qualifiedRestorationReadiness.isAuthoritative,
                       capturedSession.restorationAdmissionFailureMessage == nil
                 else {

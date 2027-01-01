@@ -586,8 +586,9 @@ package final class AgentSessionObservationRuntime {
             }
             // Coalesce one overlap off-main. If the stream outpaces both builds,
             // commit one fresh snapshot atomically rather than starve the visible turn.
-            for _ in 0 ..< 2 {
+            for attempt in 0 ..< 2 {
                 guard isCurrent(), let scheduledReason = session.pendingDerivedTranscriptRefreshReason else { return }
+                session.uiState.isRetryingLiveTranscriptRefresh = attempt > 0 && scheduledReason == .liveMutation
                 let applied = await AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptStateOffMain(
                     for: session,
                     reason: scheduledReason,

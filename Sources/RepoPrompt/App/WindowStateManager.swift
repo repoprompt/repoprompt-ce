@@ -1712,6 +1712,7 @@ final class WindowStatesManager {
         await CodexModelPollingService.shared.shutdown()
         await providerQuotaRuntime.codex.shutdown()
         await providerQuotaRuntime.claude.shutdown()
+        await providerQuotaRuntime.antigravity.shutdown()
         await providerQuotaRuntime.claudeTelemetry.shutdown()
         await OpenCodeACPModelPollingService.shared.shutdown()
         await CursorACPModelPollingService.shared.shutdown()

@@ -2006,8 +2006,8 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
             now: { now }
         )
         await codexService.setEnabled(true)
-        let claudeService = ProviderAccountQuotaService(periodicReads: false, read: { _ in throw ProviderQuotaReadError.needsConsent })
-        let agyService = ProviderAccountQuotaService(manualOnly: true, allowsAdvisoryReads: true, read: { _ in agySnap })
+        let claudeService = ProviderAccountQuotaService(policy: .claudeCLI, read: { _ in throw ProviderQuotaReadError.needsConsent })
+        let agyService = ProviderAccountQuotaService(policy: .antigravityCLI, read: { _ in agySnap })
         await agyService.setEnabled(true)
 
         let advisorParity = AgentUsageBalancer()
@@ -2023,13 +2023,16 @@ final class AgentUsageBalancingRedesignTests: XCTestCase {
             budgetURL: directory.appendingPathComponent("claude-budget.json"),
             antigravityBudgetURL: directory.appendingPathComponent("agy-budget.json")
         )
-        // Retry manual refresh once observer registration completes (subscribe runs inside an async Task).
+        // Retry manual refresh once passive observer registration completes (subscribe runs inside an async Task).
         try await AsyncTestWait.waitUntil("Codex (nil accountID) and Antigravity snapshots propagated to balancer", timeout: 5) {
             let diags = advisorParity.poolDiagnostics(strategy: .evenPace, now: now)
             let codexKnown = diags.first(where: { $0.quotaPoolID == "codexExec" })?.reading.known == true
             let agyKnown = diags.first(where: { $0.quotaPoolID == "antigravity:gemini" })?.reading.known == true
+            if !codexKnown {
+                Task { await codexService.refresh(.manual) }
+            }
             if !agyKnown {
-                Task { await agyService.refreshNow() }
+                Task { await agyService.refresh(.manual) }
             }
             return codexKnown && agyKnown
         }

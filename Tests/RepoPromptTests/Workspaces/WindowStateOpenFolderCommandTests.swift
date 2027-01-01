@@ -2104,18 +2104,26 @@ import XCTest
         }
 
         func testResolvedFolderRouteReloadsActiveWorkspaceWhenAuthorityProjectionIsNewer() async throws {
-            try await assertCommandStaleActivation(metadataPublished: false, refreshBlocked: false)
+            try await assertCommandStaleActivation(.staleMetadata)
         }
 
         func testFolderCommandReloadsStaleLoadedRootsWithCurrentMetadata() async throws {
-            try await assertCommandStaleActivation(metadataPublished: true, refreshBlocked: false)
+            try await assertCommandStaleActivation(.currentMetadata)
         }
 
         func testFolderCommandStaleSameIDRefreshBlockAppliesNoPayloadOrDuplicate() async throws {
-            try await assertCommandStaleActivation(metadataPublished: false, refreshBlocked: true)
+            try await assertCommandStaleActivation(.refreshBlocked)
         }
 
-        private func assertCommandStaleActivation(metadataPublished: Bool, refreshBlocked: Bool) async throws {
+        func testFolderCommandProtectsLocalPromptPublishedDuringStaleRootLookup() async throws {
+            try await assertCommandStaleActivation(.editDuringLookup)
+        }
+
+        private enum StaleActivationScenario {
+            case staleMetadata, currentMetadata, refreshBlocked, editDuringLookup
+        }
+
+        private func assertCommandStaleActivation(_ scenario: StaleActivationScenario) async throws {
             let runtime = try await makeDomainRuntime()
             let authorityWindow = await makeWindow(domainRuntime: runtime)
             let targetWindow = await makeWindow(domainRuntime: runtime)
@@ -2149,19 +2157,40 @@ import XCTest
             targetWindow.promptManager.promptText = "before"
             let countBeforeRoute = targetWindow.workspaceManager.workspaces.count
             let catalogBeforeRoute = await runtime.workspaceStore.snapshot()
-            targetWindow.stopDomainWorkspaceProjectionForTesting()
+            await targetWindow.joinDomainWorkspaceBridgeForTesting()
             var replacementWorkspace = oldWorkspace
             replacementWorkspace.repoPaths = [requestedFolder.path]
             replacementWorkspace.dateModified = Date()
             try await saveAuthoritativeWorkspace(replacementWorkspace, in: authorityWindow, runtime: runtime)
             XCTAssertEqual(targetWindow.workspaceManager.activeWorkspace?.repoPaths, [oldFolder.path])
-            if metadataPublished {
+            if scenario == .currentMetadata {
                 let index = try XCTUnwrap(targetWindow.workspaceManager.workspaces.firstIndex { $0.id == workspaceID })
                 targetWindow.workspaceManager.workspaces[index] = replacementWorkspace
             }
             XCTAssertTrue(targetWindow.workspaceFilesViewModel.rootFolders.contains { $0.fullPath == oldFolder.path })
-            targetWindow.workspaceManager.isRefreshing = refreshBlocked
-            defer { targetWindow.workspaceManager.isRefreshing = false }
+            // The prompt and selection observers publish asynchronously. Capture both now
+            // so the fixture cannot look like a new local edit during authority resolution.
+            let manager = targetWindow.workspaceManager
+            let tabID = try XCTUnwrap(targetWindow.promptManager.activeComposeTabID)
+            manager.publishActiveComposeTabSnapshot()
+            let stored = try XCTUnwrap(manager.activeWorkspace?.composeTabs.first { $0.id == tabID })
+            XCTAssertEqual(stored.promptText, "before")
+            XCTAssertEqual(stored.selection.selectedPaths, targetWindow.workspaceFilesViewModel.snapshotSelection().selectedPaths)
+
+            let editDuringLookup = scenario == .editDuringLookup
+            let refreshBlocked = scenario == .refreshBlocked || editDuringLookup
+            manager.isRefreshing = refreshBlocked
+            var resolutionPasses = 0
+            manager.setPersistentFolderOpenDidSnapshotHandlerForTesting {
+                resolutionPasses += 1
+                // Replay the deferred publication at the exact suspension point.
+                if editDuringLookup { targetWindow.promptManager.promptText = "edited during lookup" }
+                manager.publishActiveComposeTabSnapshot()
+            }
+            defer {
+                manager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil)
+                manager.isRefreshing = false
+            }
             targetWindow.setAutomaticCommandProcessingForTesting(false)
             let storedPromptTitle = "Same-ID Folder Payload \(UUID().uuidString)"
             var completions: [AppCommandExecutionResult] = []
@@ -2177,17 +2206,27 @@ import XCTest
             await targetWindow.processCommands()
             await targetWindow.processCommands()
 
-            XCTAssertEqual(completions, refreshBlocked ? [.failed(.workspaceSwitchBlocked)] : [.completed(workspaceID: workspaceID)])
+            XCTAssertEqual(resolutionPasses, 1)
+            let expected: AppCommandExecutionResult = switch scenario {
+            case .editDuringLookup: .failed(.workspaceUnavailable)
+            case .refreshBlocked: .failed(.workspaceSwitchBlocked)
+            case .staleMetadata, .currentMetadata: .completed(workspaceID: workspaceID)
+            }
+            XCTAssertEqual(completions, [expected])
             XCTAssertEqual(targetWindow.queuedCommandCountForTesting, 0)
             let catalogAfterRoute = await runtime.workspaceStore.snapshot()
             XCTAssertEqual(catalogAfterRoute.workspaces.count, catalogBeforeRoute.workspaces.count)
             XCTAssertEqual(catalogAfterRoute.workspaces.count(where: { $0.document.workspaceID == workspaceID }), 1)
             XCTAssertEqual(targetWindow.workspaceManager.activeWorkspaceID, workspaceID)
-            XCTAssertEqual(targetWindow.workspaceManager.activeWorkspace?.repoPaths, [requestedFolder.path])
+            XCTAssertEqual(targetWindow.workspaceManager.activeWorkspace?.repoPaths, [editDuringLookup ? oldFolder.path : requestedFolder.path])
             XCTAssertEqual(targetWindow.workspaceManager.workspaces.count, countBeforeRoute)
             XCTAssertEqual(targetWindow.workspaceManager.workspaces.count { $0.id == workspaceID }, 1)
             if refreshBlocked {
-                XCTAssertEqual(targetWindow.promptManager.promptText, "before")
+                let expectedPrompt = editDuringLookup ? "edited during lookup" : "before"
+                XCTAssertEqual(targetWindow.promptManager.promptText, expectedPrompt)
+                if editDuringLookup {
+                    XCTAssertEqual(manager.activeWorkspace?.composeTabs.first { $0.id == tabID }?.promptText, expectedPrompt)
+                }
                 XCTAssertEqual(targetWindow.workspaceFilesViewModel.selectedFiles.map(\.fullPath), [oldFile.path])
                 XCTAssertFalse(targetWindow.promptManager.storedPrompts.contains { $0.title == storedPromptTitle })
                 XCTAssertTrue(targetWindow.workspaceFilesViewModel.rootFolders.contains { $0.fullPath == oldFolder.path })

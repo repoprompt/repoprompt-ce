@@ -96,7 +96,6 @@ final class ProviderQuotaIndicatorTests: XCTestCase {
         let store = ProviderQuotaUIStore(service: source, settingsProvider: { true }, presentationProvider: { false })
         store.activate()
         store.refresh()
-        store.refreshOnForeground()
         await Task.yield()
         let subscriptions = await source.subscriptions
         let reads = await source.reads
@@ -110,18 +109,19 @@ final class ProviderQuotaIndicatorTests: XCTestCase {
     private actor CountedSource: ProviderQuotaObserving {
         var subscriptions = 0
         var reads = 0
-        func setEnabled(_ enabled: Bool) {}
-        func subscribe() -> AsyncStream<ProviderQuotaStatus> {
+        func setEnabled(_: Bool) {}
+        func setAppActive(_: Bool) {}
+        func subscribe(_: ProviderUsageDemand) -> AsyncStream<ProviderUsageUpdate> {
             subscriptions += 1
             return AsyncStream { $0.finish() }
         }
 
-        func refreshNow() {
+        func refresh(_: ProviderUsageRefreshTrigger) {
             reads += 1
         }
 
-        func refreshOnForeground() {
-            reads += 1
+        func latestSnapshot() -> ProviderQuotaSnapshot? {
+            nil
         }
     }
 }

@@ -62,12 +62,13 @@ struct ProviderUsageSectionConfiguration {
     var prepareSetup: (@MainActor () async throws -> URL)?
     var setupRequired = false
     var completeSetup: (@MainActor () async throws -> Void)?
+    var automaticRefresh: Binding<Bool>?
 
     static let observeOnlyLine = "Read-only plan limits. Used by Usage Balancing only when you turn it on."
 
     static let claudeConsent = ProviderUsageConsentCopy(
         title: "Connect Claude usage?",
-        message: "One-time setup opens Claude Code in Terminal so you can approve its helper folder or sign in. Quit Claude when ready, then click Check usage after setup here. After setup, RepoPrompt runs Claude Code in the background to open /usage. RepoPrompt does not read login tokens, send model prompts, or edit your Claude settings. Only usage percentages and reset times are cached on this Mac. This uses documented CLI features, but Anthropic has not explicitly approved automated usage monitoring. This is optional, and you can disconnect at any time.",
+        message: "One-time setup opens Claude Code in Terminal so you can approve its helper folder or sign in. Quit Claude when ready, then click Check usage after setup here. After setup, RepoPrompt opens /usage in Claude Code when you click Refresh and automatically while usage is visible in the active app, about every 10 minutes and after completed turns. RepoPrompt does not read login tokens, send model prompts, or edit your Claude settings. Only usage percentages and reset times are cached on this Mac. This uses documented CLI features, but Anthropic has not explicitly approved automated usage monitoring. This is optional, and you can disconnect at any time.",
         confirmTitle: "Connect and open setup"
     )
 }
@@ -225,6 +226,15 @@ struct ProviderUsageQuotaSection: View {
                         .font(.caption)
                     }
                     footer(configuration: configuration)
+                    if style == .settings, let automatic = configuration.automaticRefresh {
+                        Toggle("Refresh automatically while usage is visible", isOn: automatic)
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                        Text("Runs the CLI about every 10 minutes and after completed turns while the app is active. The CLI can contact the provider using its own sign-in.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }
@@ -303,11 +313,11 @@ struct ProviderUsageQuotaSection: View {
                 sourceState: .codex(enabled: settingsStore.codexUsageQuotaEnabled()),
                 consent: nil,
                 activateSource: {
-                    GlobalSettingsStore.shared.setCodexUsageQuotaEnabled(true)
+                    settingsStore.setCodexUsageQuotaEnabled(true)
                     CodexUsageQuotaRuntimeBridge.applyEnabled(true)
                 },
                 deactivateSource: {
-                    GlobalSettingsStore.shared.setCodexUsageQuotaEnabled(false)
+                    settingsStore.setCodexUsageQuotaEnabled(false)
                     CodexUsageQuotaRuntimeBridge.applyEnabled(false)
                 },
                 diagnosticsToggle: nil
@@ -315,8 +325,12 @@ struct ProviderUsageQuotaSection: View {
         case .antigravity:
             return ProviderUsageSectionConfiguration(
                 displayName: "Google Antigravity",
-                sourceSentence: "Runs agy usage --json when you click Refresh.",
-                detailLines: ["Requires agy 1.5.22 or newer and a Google sign-in in the CLI. Managed ACP alone cannot supply these limits.", "These readings are for the CLI’s account, which may differ from your Agent Mode account. Percentages and reset times are kept in memory until you disconnect or quit."],
+                sourceSentence: "Reads your Google Antigravity plan limits through agy usage --json.",
+                detailLines: [
+                    "Click Refresh for an immediate check. Automatic display checks are optional.",
+                    "Requires agy 1.5.22 or newer and a Google sign-in in the CLI. Managed ACP alone cannot supply these limits.",
+                    "These readings are for the CLI’s account, which may differ from your Agent Mode account. Percentages and reset times are kept in memory until you disconnect or quit."
+                ],
                 sourceState: settingsStore.antigravityUsageQuotaEnabled() ? .active(deactivateTitle: "Disconnect") : .inactive(
                     activateTitle: "Connect Antigravity usage…",
                     explanation: "Connect the Antigravity CLI to check its weekly and five-hour limits.",
@@ -324,21 +338,32 @@ struct ProviderUsageQuotaSection: View {
                 ),
                 consent: ProviderUsageConsentCopy(
                     title: "Connect Antigravity usage?",
-                    message: "Refresh checks your installed agy for support and runs agy usage --json in a temporary folder. The CLI can load its global configuration and contact Google using its own sign-in, which may differ from Agent Mode. RepoPrompt does not read credentials, send prompts, or change CLI settings. Nothing runs automatically.",
+                    message: "RepoPrompt checks your installed agy for support and runs agy usage --json in a temporary folder while usage is shown and the app is active, after finished turns, and when you click Refresh. The CLI can load its global configuration and contact Google using its own sign-in, which may differ from Agent Mode. RepoPrompt does not read credentials, send prompts, or change CLI settings.",
                     confirmTitle: "Connect Antigravity usage"
                 ),
                 activateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(true) },
                 deactivateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(false) },
-                diagnosticsToggle: nil
+                diagnosticsToggle: nil,
+                automaticRefresh: Binding(
+                    get: { settingsStore.antigravityUsageAutomaticRefresh() },
+                    set: { enabled in
+                        guard settingsStore.antigravityUsageQuotaEnabled() else { return }
+                        settingsStore.setAntigravityUsageQuotaEnabled(true, automaticRefresh: enabled)
+                    }
+                )
             )
         case .claude:
-            var lines = ["Checks once after launch when usage is shown, and when you press Refresh. No periodic polling.", "Cached readings may be older than your current usage. Account identity is not verified.", "If Claude asks for helper-folder trust or sign-in, use Open Claude setup. Claude may retain its own normal session bookkeeping."]
+            var lines = ["Click Refresh to check usage. Automatic display checks run only while the app is active.", "Cached readings may be older than your current usage. Account identity is not verified.", "If Claude asks for helper-folder trust or sign-in, use Open Claude setup. Claude may retain its own normal session bookkeeping."]
             if let claudeProfileID, !claudeProfileID.isEmpty {
                 lines.append("Profile: \((claudeProfileID as NSString).abbreviatingWithTildeInPath)")
             }
             if let grant = settingsStore.claudeCLIUsageGrant() {
                 lines.append("Consent granted \(grant.grantedAt.formatted(date: .abbreviated, time: .shortened))")
-                if !grant.isReady { lines.append("Setup pending. Collection stays off until you check usage after setup.") }
+                if !grant.isReady {
+                    lines.append("Setup pending. Collection stays off until you check usage after setup.")
+                } else if grant.automaticRefresh == nil {
+                    lines.append("Your existing connection checks once after launch when usage is shown. Periodic checks are off.")
+                }
             }
             return ProviderUsageSectionConfiguration(
                 displayName: "Claude",
@@ -377,9 +402,26 @@ struct ProviderUsageQuotaSection: View {
                         throw ProviderQuotaReadError.needsConsent
                     }
                     try await runtime.completeClaudeUsageSetup()
-                }
+                },
+                automaticRefresh: claudeRefreshBinding
             )
         }
+    }
+
+    @MainActor
+    private var claudeRefreshBinding: Binding<Bool>? {
+        guard let claudeProfileID, let grant = settingsStore.claudeCLIUsageGrant(),
+              grant.isReady, grant.applies(toProfileID: claudeProfileID) else { return nil }
+        return Binding(
+            get: { settingsStore.claudeCLIUsageGrant()?.automaticRefresh == true },
+            set: { enabled in
+                guard var current = settingsStore.claudeCLIUsageGrant(),
+                      current.isReady, current.applies(toProfileID: claudeProfileID),
+                      SettingsProviderRuntimeAccess.claudeUsage?.currentClaudeUsageProfileID == claudeProfileID else { return }
+                current.automaticRefresh = enabled
+                settingsStore.setClaudeCLIUsageGrant(current)
+            }
+        )
     }
 
     // MARK: Inactive source

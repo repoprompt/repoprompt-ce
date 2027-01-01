@@ -112,10 +112,18 @@ package actor ProviderUsageHub {
         return ProviderUsageSignal.readings(from: snapshot, now: now)
     }
 
-    /// Explicit demand is acquisition, unlike latest/signals. Terminating the stream releases
-    /// the source's observer lease; the last lease tears down its IO. Router demand remains off.
-    package func updates(_ provider: ProviderUsageProviderID, consumer: ProviderUsageConsumer) async -> AsyncStream<ProviderQuotaStatus>? {
-        if case .routerAdvisory = consumer, !routerAdvisoryAuthorized { return nil }
-        return await sources[provider]?.subscribe()
+    /// Explicit demand, unlike latest/signals. Display consumers drive the provider's display
+    /// cadence; router consumers observe passively. Terminating the stream releases the lease.
+    /// Router demand remains off unless authorized.
+    package func updates(_ provider: ProviderUsageProviderID, consumer: ProviderUsageConsumer) async -> AsyncStream<ProviderUsageUpdate>? {
+        let demand: ProviderUsageDemand
+        switch consumer {
+        case .routerAdvisory:
+            guard routerAdvisoryAuthorized else { return nil }
+            demand = .passive
+        case .settingsPanel, .agentIndicator:
+            demand = .display
+        }
+        return await sources[provider]?.subscribe(demand)
     }
 }
