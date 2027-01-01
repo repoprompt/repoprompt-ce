@@ -2684,7 +2684,7 @@ final class AppKitTranscriptEngineTests: XCTestCase {
             Array(repeating: "Third user message bubble with multi-line content.", count: 5).joined(separator: " "),
             Array(repeating: "Fourth assistant summary block with detailed bullet points and code references.", count: 7).joined(separator: " ")
         ]
-        let descriptors = paragraphs.enumerated().map { idx, _ in
+        let descriptors = paragraphs.indices.map { idx in
             AppKitTranscriptRowDescriptor(
                 id: .entry(.block("row-\(idx)")),
                 blockID: "row-\(idx)",

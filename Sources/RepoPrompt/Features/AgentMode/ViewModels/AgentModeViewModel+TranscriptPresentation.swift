@@ -978,9 +978,9 @@ extension AgentModeViewModel {
             // In particular an occurrence can release staged rows without adding text.
             if !session.terminalCommitInProgress, canBuildOrPublishActiveTranscriptBindings(for: session) {
                 if session.hasLoadedPersistedState, !session.bindingTransitionInProgress,
-               session.authoritativeHydratedBindingTransitionGeneration != session.bindingTransitionGeneration
-            { session.markCurrentBindingHydrated() }
-            let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
+                   session.authoritativeHydratedBindingTransitionGeneration != session.bindingTransitionGeneration
+                { session.markCurrentBindingHydrated() }
+                let displayCatchUpInFlight = runtimeSessionStore.observation.scheduleDisplayProjectionCatchUpIfNeeded(
                     for: session,
                     reason: .liveMutation
                 )

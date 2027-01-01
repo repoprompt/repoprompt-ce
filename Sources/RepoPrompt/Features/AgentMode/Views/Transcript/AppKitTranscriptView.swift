@@ -43,7 +43,9 @@ final class TranscriptRowCellView: NSView {
     private var isConfiguring = false
     private var lastReportedHeight: CGFloat = 0
 
-    override var isFlipped: Bool { true }
+    override var isFlipped: Bool {
+        true
+    }
 
     init(rootView: AnyView) {
         rawRootView = rootView
@@ -106,12 +108,12 @@ final class TranscriptRowCellView: NSView {
             width: width,
             content: rawRootView,
             onHeightChange: { [weak self] reportedID, newHeight in
-                guard let self, !self.isConfiguring, self.rowID == reportedID else { return }
+                guard let self, !self.isConfiguring, rowID == reportedID else { return }
                 let minHeight = AppKitTranscriptLayoutEngine.minimumHeight(for: reportedID)
                 let clamped = max(minHeight, newHeight.rounded(.up))
-                guard abs(clamped - self.lastReportedHeight) > AppKitTranscriptLayoutMetrics.heightChangeEpsilon else { return }
-                self.lastReportedHeight = clamped
-                self.onMeasuredHeightChanged?(reportedID, clamped)
+                guard abs(clamped - lastReportedHeight) > AppKitTranscriptLayoutMetrics.heightChangeEpsilon else { return }
+                lastReportedHeight = clamped
+                onMeasuredHeightChanged?(reportedID, clamped)
             }
         )
         hostingController.rootView = AnyView(wrapped)
@@ -172,7 +174,9 @@ final class AppKitTranscriptDocumentView: NSView {
         var needsMeasurement: Bool
     }
 
-    override var isFlipped: Bool { true }
+    override var isFlipped: Bool {
+        true
+    }
 
     private(set) var layoutEngine: AppKitTranscriptLayoutEngine
     private(set) var followState: AppKitTranscriptScrollFollowState
@@ -746,18 +750,18 @@ final class AppKitTranscriptDocumentView: NSView {
         dynamicResizeScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.dynamicResizeScheduled = false
-            let updates = self.pendingDynamicHeights
-            self.pendingDynamicHeights.removeAll(keepingCapacity: true)
+            dynamicResizeScheduled = false
+            let updates = pendingDynamicHeights
+            pendingDynamicHeights.removeAll(keepingCapacity: true)
             guard !updates.isEmpty else { return }
 
-            let viewportHeight = self.currentViewportHeight
-            let viewportWidth = self.owningScrollView?.contentView.bounds.width ?? self.frame.width
-            let contentWidth = self.currentContentWidth
+            let viewportHeight = currentViewportHeight
+            let viewportWidth = owningScrollView?.contentView.bounds.width ?? frame.width
+            let contentWidth = currentContentWidth
             var anyChanged = false
-            var latestAdjustedY = self.currentVisibleMinY
+            var latestAdjustedY = currentVisibleMinY
 
-            for (rowID, newHeight) in updates where self.mountedCells[rowID] != nil {
+            for (rowID, newHeight) in updates where mountedCells[rowID] != nil {
                 let result = self.layoutEngine.recordMeasuredHeight(
                     newHeight,
                     for: rowID,
@@ -772,13 +776,13 @@ final class AppKitTranscriptDocumentView: NSView {
             }
 
             if anyChanged {
-                self.performLayoutTransaction {
+                performLayoutTransaction {
                     self.syncDocumentFrame(viewportWidth: viewportWidth, viewportHeight: viewportHeight)
                     self.applyScrollOriginY(latestAdjustedY, animated: false)
                     self.positionMountedCells(contentWidth: contentWidth)
                 }
-                self.syncVisibleCellsAndMeasure()
-                self.publishMetricsIfNeeded()
+                syncVisibleCellsAndMeasure()
+                publishMetricsIfNeeded()
             }
         }
     }
@@ -1016,7 +1020,9 @@ final class AppKitTranscriptHostView: NSView {
     private weak var hostedDocumentView: AppKitTranscriptDocumentView?
     private var lastLayoutSize: NSSize = .zero
 
-    override var isFlipped: Bool { true }
+    override var isFlipped: Bool {
+        true
+    }
 
     /// Attaches the tab's cached `TranscriptNSScrollView` without triggering a redundant layout
     /// pass (caller performs the single authoritative `doc.update(...)` immediately after).

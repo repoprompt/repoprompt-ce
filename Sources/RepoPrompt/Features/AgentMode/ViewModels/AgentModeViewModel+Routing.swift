@@ -369,7 +369,9 @@ extension AgentModeViewModel {
             if routedAudit.usageBalancingReason != nil {
                 routedAudit.usageBalancingProviderRaw = selected.target.agentRaw
             }
-            guard claim.ownsInput(to: session) else { restoreRoutingSelection(baseline, on: session); return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+            guard claim.ownsInput(to: session) else { restoreRoutingSelection(baseline, on: session)
+                return .blocked(message: Self.staleComposerSubmitTargetMessage)
+            }
             guard modelRouterSettingsStore.modelRouterConfiguration().revision == configuration.revision,
                   routedAudit.usageBalancingReason == nil || modelRouterSettingsStore.usageBalancingConfiguration() == configuration.usageBalancing,
                   freshTaskRoutingEligibility(session: session, text: text)

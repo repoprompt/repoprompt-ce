@@ -127,7 +127,7 @@ struct AppKitTranscriptSurfaceView: View {
             tabPool.scrollToBottom(animated: false)
         }
         #if DEBUG
-            .onReceive(NotificationCenter.default.publisher(for: AgentChatStressHarness.forceDetachRequestedNotification)) { notification in
+        .onReceive(NotificationCenter.default.publisher(for: AgentChatStressHarness.forceDetachRequestedNotification)) { notification in
                 guard let stressHarness = detail.stressHarness, notification.object as AnyObject === stressHarness else { return }
                 handleStressForceDetach()
             }
