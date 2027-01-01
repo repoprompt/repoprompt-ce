@@ -1241,7 +1241,9 @@ def module_build_command(
         if scratch_path is ...
         else scratch_path
     )
-    fast_args = tuple(fast_debug_build_args(config="debug", env=effective_env))
+    fast_args = fast_debug_build_args(config="debug", env=effective_env)
+    if not fast_args and effective_env.get("REPOPROMPT_CI_NO_DEBUG_INFO") == "1":
+        fast_args.extend(["-debug-info-format", "none", "--disable-dead-strip"])
     args: list[str] = [swift_binary, "build", "--build-system", "swiftbuild"]
     if resolved_scratch is not None:
         args.extend(["--scratch-path", str(resolved_scratch)])

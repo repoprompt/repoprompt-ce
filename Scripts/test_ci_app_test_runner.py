@@ -960,6 +960,25 @@ class ModuleExecutionTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertEqual(len(calls), 3, "Swift Testing still runs after an XCTest failure")
 
+    def test_module_build_command_honors_ci_no_debug_info_when_fast_dev_disabled(self) -> None:
+        env = {
+            "CI": "true",
+            "REPOPROMPT_ENABLE_SENTRY": "1",
+            "REPOPROMPT_CI_NO_DEBUG_INFO": "1",
+            "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "native",
+        }
+        cmd = runner.module_build_command("swift", "RepoPromptSentryTests", env=env)
+        self.assertEqual(
+            cmd,
+            (
+                "swift", "build", "--build-system", "swiftbuild",
+                "--scratch-path", ".build/swiftbuild",
+                "--product", "RepoPromptSentryTests",
+                "-debug-info-format", "none",
+                "--disable-dead-strip",
+            ),
+        )
+
     def test_module_run_without_xctest_matches_runs_only_swift_testing(self) -> None:
         result, calls = self.run_mixed(statuses=[0, 0], listed=("MixedTests.Other/testA",))
         self.assertEqual(result, 0)
