@@ -1194,6 +1194,145 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertNil(viewModel.sidebarStashedTabSignaturesMemo)
     }
 
+    func testSidebarSessionsDerivesFilteredSubsetFromWarmAgentChatsSupersetCache() {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let workspaceID = id(520)
+        var draftTab = ComposeTabState(id: id(3), name: "Foreground Draft", lastModified: now.addingTimeInterval(-120))
+        draftTab.isForegroundAgentDraft = true
+        var pinnedTab = ComposeTabState(id: id(1), name: "Pinned Chat", lastModified: now.addingTimeInterval(-240), activeAgentSessionID: id(101))
+        pinnedTab.isPinned = true
+        pinnedTab.pinnedOrder = 0
+        var groupedTab = ComposeTabState(id: id(2), name: "Grouped Chat", lastModified: now.addingTimeInterval(-60), activeAgentSessionID: id(102))
+        groupedTab.sidebarGroup = "Backend"
+        let composeOnlyTab = ComposeTabState(id: id(4), name: "Plain Compose Tab", lastModified: now.addingTimeInterval(-30))
+        let tabs = [pinnedTab, groupedTab, draftTab, composeOnlyTab]
+
+        // 1. Direct `agentChatsSidebarSessions` → `sidebarSessions` path (matches toolbar button
+        //    reusing the warm superset cache without rebuilding/re-sorting rows).
+        let warmVM = makeViewModel()
+        warmVM.lastKnownWorkspaceSnapshot = WorkspaceModel(id: workspaceID, name: "Warm", repoPaths: [])
+        let superset = warmVM.agentChatsSidebarSessions(for: tabs)
+        XCTAssertEqual(superset.map(\.tabID), [id(1), id(4), id(2), id(3)])
+        XCTAssertEqual(warmVM.test_sidebarSessionRowsBuildCount, 1)
+
+        let derived = warmVM.sidebarSessions(for: tabs)
+        XCTAssertEqual(warmVM.test_sidebarSessionRowsBuildCount, 1)
+
+        let coldVM = makeViewModel()
+        coldVM.lastKnownWorkspaceSnapshot = WorkspaceModel(id: workspaceID, name: "Cold", repoPaths: [])
+        let cold = coldVM.sidebarSessions(for: tabs)
+        XCTAssertEqual(coldVM.test_sidebarSessionRowsBuildCount, 1)
+        XCTAssertEqual(derived, cold)
+
+        // 2. Explicit workspace projection path (preserves foreground drafts while filtering out
+        //    ordinary compose tabs without a second builder run).
+        let warmProjVM = makeViewModel()
+        warmProjVM.lastKnownWorkspaceSnapshot = WorkspaceModel(id: workspaceID, name: "WarmProj", repoPaths: [])
+        let storeSnapshot = warmProjVM.ui.sessionSidebar.snapshot
+        let supersetProjection = warmProjVM.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: [],
+            currentTabID: id(1),
+            sidebarSnapshot: storeSnapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: true
+        )
+        XCTAssertEqual(supersetProjection.filteredSessions.map(\.tabID), [id(1), id(2), id(4), id(3)])
+        XCTAssertEqual(warmProjVM.test_sidebarSessionRowsBuildCount, 1)
+
+        let derivedProjection = warmProjVM.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: [],
+            currentTabID: id(1),
+            sidebarSnapshot: storeSnapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(warmProjVM.test_sidebarSessionRowsBuildCount, 1)
+        XCTAssertEqual(derivedProjection.filteredSessions.map(\.tabID), [id(1), id(2), id(3)])
+
+        let coldProjVM = makeViewModel()
+        coldProjVM.lastKnownWorkspaceSnapshot = WorkspaceModel(id: workspaceID, name: "ColdProj", repoPaths: [])
+        let coldProjection = coldProjVM.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: [],
+            currentTabID: id(1),
+            sidebarSnapshot: coldProjVM.ui.sessionSidebar.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(coldProjVM.test_sidebarSessionRowsBuildCount, 1)
+        XCTAssertEqual(derivedProjection.filteredSessions, coldProjection.filteredSessions)
+    }
+
+    func testSidebarSessionBuilderIndexSortMatchesPinnedRestoreActivityOrderAndUUIDTiebreak() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+
+        var pinnedSecond = ComposeTabState(id: id(10), name: "Pinned 1", lastModified: baseDate, activeAgentSessionID: id(110))
+        pinnedSecond.isPinned = true
+        pinnedSecond.pinnedOrder = 1
+
+        var pinnedFirst = ComposeTabState(id: id(11), name: "Pinned 0", lastModified: baseDate.addingTimeInterval(-300), activeAgentSessionID: id(111))
+        pinnedFirst.isPinned = true
+        pinnedFirst.pinnedOrder = 0
+
+        var pinnedUnordered = ComposeTabState(id: id(12), name: "Pinned Auto", lastModified: baseDate.addingTimeInterval(60), activeAgentSessionID: id(112))
+        pinnedUnordered.isPinned = true
+
+        let tieAID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000000a"))
+        let tieBID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000000b"))
+        let tieA = ComposeTabState(id: tieAID, name: "Tie A", lastModified: baseDate, activeAgentSessionID: id(120))
+        let tieB = ComposeTabState(id: tieBID, name: "Tie B", lastModified: baseDate, activeAgentSessionID: id(121))
+        let newer = ComposeTabState(id: id(13), name: "Newer", lastModified: baseDate.addingTimeInterval(30), activeAgentSessionID: id(122))
+        let older = ComposeTabState(id: id(14), name: "Older", lastModified: baseDate.addingTimeInterval(-60), activeAgentSessionID: id(123))
+
+        let tabs = [older, pinnedSecond, tieB, pinnedUnordered, pinnedFirst, tieA, newer]
+        let built = AgentModeSidebarSessionBuilder(
+            allTabs: tabs,
+            rowTabs: tabs,
+            sessions: [:],
+            authoritativeSessionIDByTabID: Dictionary(uniqueKeysWithValues: tabs.compactMap { tab in
+                tab.activeAgentSessionID.map { (tab.id, $0) }
+            }),
+            sessionIndex: [:],
+            sessionListSortDates: [:],
+            restoreBaseline: nil,
+            mcpControlledTabIDs: []
+        ).build()
+
+        XCTAssertEqual(
+            built.map(\.tabID),
+            [pinnedFirst.id, pinnedSecond.id, pinnedUnordered.id, newer.id, tieB.id, tieA.id, older.id]
+        )
+
+        // When tabOrder is absent/tied via identical timestamps, test explicit restore baseline ordering.
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: id(600), activationEpoch: 1)
+        let baseline = AgentSidebarRestoreBaseline(
+            owner: owner,
+            capturedAt: baseDate,
+            calendar: Calendar(identifier: .gregorian),
+            orderedTabs: [older, newer]
+        )
+        let restored = AgentModeSidebarSessionBuilder(
+            allTabs: [newer, older, tieA],
+            rowTabs: [newer, older, tieA],
+            sessions: [:],
+            authoritativeSessionIDByTabID: [
+                newer.id: id(122),
+                older.id: id(123),
+                tieA.id: id(120)
+            ],
+            sessionIndex: [:],
+            sessionListSortDates: [:],
+            restoreBaseline: baseline,
+            mcpControlledTabIDs: []
+        ).build()
+        XCTAssertEqual(restored.map(\.tabID), [older.id, newer.id, tieA.id])
+    }
+
     private func makeViewModel() -> AgentModeViewModel {
         AgentModeViewModel(
             testWindowID: -991,
@@ -2167,6 +2306,48 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             Set(before.map(ObjectIdentifier.init)), Set(after.map(ObjectIdentifier.init)),
             "Every row, including a pressed one, must keep its native view across sidebar updates"
         )
+    }
+
+    func testAppKitSidebarMountsBoundedSubsetAndRecyclesCellsOnScroll() async throws {
+        let fixture = try await makeFixture()
+        let scrollView = try XCTUnwrap(findAppKitSidebarScrollView(in: fixture.host))
+        let document = scrollView.sidebarDocumentView
+
+        XCTAssertGreaterThanOrEqual(document.totalRowCount, Self.rowCount)
+        let initialMountedCount = document.mountedRowCount
+        XCTAssertGreaterThan(initialMountedCount, 0)
+        XCTAssertLessThan(
+            initialMountedCount, Self.rowCount / 2,
+            "AppKit sidebar must mount only the visible viewport slice plus overscan"
+        )
+
+        // Scroll to the middle of the list and verify mounted cell count remains bounded while
+        // previously offscreen rows materialize.
+        renderedTitles = []
+        let targetY = max(0, (document.frame.height - scrollView.contentView.bounds.height) / 2)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scrollView.reconcileViewport()
+
+        let scrolledMountedCount = document.mountedRowCount
+        XCTAssertGreaterThan(scrolledMountedCount, 0)
+        XCTAssertLessThan(
+            scrolledMountedCount, Self.rowCount / 2,
+            "Scrolling must recycle offscreen cells instead of accumulating mounted views"
+        )
+        XCTAssertFalse(renderedTitles.isEmpty, "Scrolling to a new viewport slice must materialize newly visible rows")
+    }
+
+    private func findAppKitSidebarScrollView(in view: NSView) -> AppKitSidebarScrollView? {
+        if let match = view as? AppKitSidebarScrollView {
+            return match
+        }
+        for subview in view.subviews {
+            if let match = findAppKitSidebarScrollView(in: subview) {
+                return match
+            }
+        }
+        return nil
     }
 
     // MARK: - Fixture

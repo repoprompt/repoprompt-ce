@@ -920,6 +920,7 @@ struct AgentModeSessionsListView: View, Equatable {
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
 
     private var listRowSpacing: CGFloat {
         fontPreset.scaledClamped(2, max: 3)
@@ -1010,6 +1011,20 @@ struct AgentModeSessionsListView: View, Equatable {
         )
         let creatorDisplayNames = archivedSessionsExpanded ? agentModeVM.sidebarCreatorDisplayNames : [:]
         let stashedRowMetrics = AgentStashedSessionRowMetrics(fontPreset: fontPreset)
+        let isSearching = !sidebarSnapshot.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let allowsDragReorder = allowsDirectMutations && !isSearching && sidebarSnapshot.sidebarTab != .overseers
+        // Observe drag hover target and clear-archived popover state at the representable boundary
+        // so `AppKitAgentSidebarView.updateNSView` updates only the affected visible cell(s).
+        let activeDropTarget = dragCoordinator.dropTarget
+        let showingClearArchived = showingClearArchivedConfirmation
+        let sidebarDescriptors = buildSidebarRowDescriptors(
+            snapshot: snapshot,
+            sidebarSnapshot: sidebarSnapshot,
+            isSearching: isSearching,
+            allowsDirectMutations: allowsDirectMutations,
+            allowsDragReorder: allowsDragReorder,
+            archivedHeaderProgressOperation: archivedHeaderProgressOperation
+        )
         VStack(spacing: 4) {
             if showsSelectionPresentation {
                 if let operation = selectionState.inFlightAction {
@@ -1032,74 +1047,42 @@ struct AgentModeSessionsListView: View, Equatable {
                     .padding(.horizontal, listHorizontalPadding)
                     .padding(.top, 4)
             }
-            ScrollView {
-                LazyVStack(spacing: listRowSpacing) {
-                    if snapshot.isOwnerPending {
-                        // Owner adoption unresolved: no outgoing rows or target headings (§5.3).
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Restoring conversations\u{2026}")
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, listMessageTextInset)
-                        .padding(.trailing, listMessageTrailingPadding)
-                        .padding(.vertical, 6)
-                        .accessibilityElement(children: .combine)
-                    }
-                    let isSearching = !sidebarSnapshot.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    if !snapshot.isOwnerPending, renderedActiveRows.isEmpty, sidebarSnapshot.sidebarTab != .all {
-                        Text(isSearching ? "No matching sessions" : sidebarSnapshot.sidebarTab.emptyTitle)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, listMessageTextInset)
-                            .padding(.trailing, listMessageTrailingPadding)
-                            .padding(.vertical, 8)
-                    }
-                    let allowsDragReorder = allowsDirectMutations && !isSearching && sidebarSnapshot.sidebarTab != .overseers
-                    AgentSidebarKeyedRowList(
-                        items: renderedActiveRows,
-                        spacing: listRowSpacing,
-                        showsHeader: \.showsHeader,
-                        headerTitle: \.headerTitle,
-                        isFirstHeader: \.isFirstHeader,
-                        customHeader: { item in
-                            unifiedSectionHeader(
-                                item,
-                                projection: snapshot,
-                                sidebarSnapshot: sidebarSnapshot,
-                                allowsDirectMutations: allowsDirectMutations,
-                                rootTabIDsBySection: sectionRootTabIDs
-                            )
-                        },
-                        showsRow: { !$0.hidesRow }
-                    ) { item in
-                        activeRowView(
-                            item: item,
-                            projection: snapshot,
-                            sidebarSnapshot: sidebarSnapshot,
-                            selectionState: selectionState,
-                            rootTabIDsBySection: sectionRootTabIDs,
-                            allowsDragReorder: allowsDragReorder
-                        )
-                    }
-
-                    if !snapshot.archivedSessionTabsForHeader.isEmpty || archivedHeaderProgressOperation != nil {
-                        archivedSessionsSectionView(
-                            projection: snapshot,
-                            selectionState: selectionState,
-                            allowsDirectMutations: allowsDirectMutations,
-                            archivedHeaderProgressOperation: archivedHeaderProgressOperation,
-                            creatorDisplayNames: creatorDisplayNames,
-                            stashedRowMetrics: stashedRowMetrics
-                        )
-                    }
+            AppKitAgentSidebarView(
+                workspaceID: snapshot.workspaceID,
+                rows: sidebarDescriptors,
+                fontPreset: fontPreset,
+                horizontalPadding: listHorizontalPadding,
+                rowSpacing: listRowSpacing,
+                buildCell: { descriptor, _ in
+                    buildSidebarCell(
+                        descriptor: descriptor,
+                        projection: snapshot,
+                        sidebarSnapshot: sidebarSnapshot,
+                        selectionState: selectionState,
+                        rootTabIDsBySection: sectionRootTabIDs,
+                        isSearching: isSearching,
+                        allowsDirectMutations: allowsDirectMutations,
+                        archivedHeaderProgressOperation: archivedHeaderProgressOperation,
+                        creatorDisplayNames: creatorDisplayNames,
+                        stashedRowMetrics: stashedRowMetrics,
+                        activeDropTarget: activeDropTarget,
+                        showingClearArchived: showingClearArchived
+                    )
+                },
+                onActiveRowAppeared: { occurrenceID, session, renderedFacts in
+                    rowActions.recordRowAppeared(
+                        occurrenceID: occurrenceID,
+                        session: session,
+                        renderedFacts: renderedFacts
+                    )
+                },
+                onActiveRowDisappeared: { occurrenceID in
+                    rowActions.recordRowDisappeared(occurrenceID: occurrenceID)
+                },
+                onAppearanceDriftDetected: {
+                    sessionLinkProjectionRevision &+= 1
                 }
-                .padding(.horizontal, listHorizontalPadding)
-            }
+            )
             .overlay(alignment: .topTrailing) {
                 if let fallbackProgressOperation {
                     ProgressView()
@@ -1190,38 +1173,337 @@ struct AgentModeSessionsListView: View, Equatable {
         }
     }
 
-    @ViewBuilder
-    private func activeRowView(
-        item: AgentSidebarRenderedActiveRow,
+    private func buildSidebarRowDescriptors(
+        snapshot: AgentModeViewModel.SidebarListProjection,
+        sidebarSnapshot: AgentSessionSidebarSnapshot,
+        isSearching: Bool,
+        allowsDirectMutations: Bool,
+        allowsDragReorder: Bool,
+        archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?
+    ) -> [AppKitSidebarRowDescriptor] {
+        var descriptors: [AppKitSidebarRowDescriptor] = []
+        let renderedActiveRows = snapshot.renderedActiveRows
+        let archivedRows = archivedSessionsExpanded ? snapshot.renderedArchivedRows : []
+        descriptors.reserveCapacity(renderedActiveRows.count + archivedRows.count + 8)
+
+        if snapshot.isOwnerPending {
+            descriptors.append(.ownerPending)
+        }
+        if !snapshot.isOwnerPending, renderedActiveRows.isEmpty, sidebarSnapshot.sidebarTab != .all {
+            descriptors.append(.emptyTabState(title: isSearching ? "No matching sessions" : sidebarSnapshot.sidebarTab.emptyTitle))
+        }
+        for item in renderedActiveRows {
+            if item.showsHeader {
+                if let sectionID = item.sectionID {
+                    descriptors.append(.activeSectionHeader(item: item, sectionID: sectionID))
+                } else {
+                    descriptors.append(.activeDateHeader(item: item))
+                }
+            }
+            if !item.hidesRow {
+                descriptors.append(.activeRow(item: item, allowsDragReorder: allowsDragReorder))
+            }
+        }
+
+        if !snapshot.archivedSessionTabsForHeader.isEmpty || archivedHeaderProgressOperation != nil {
+            let archivedCount = archivedHeaderProgressOperation?.targetCount
+                ?? snapshot.archivedSessionTabsForHeader.count
+            descriptors.append(.archivedDividerAndHeader(
+                count: archivedCount,
+                isCollapsed: !archivedSessionsExpanded,
+                isToggleDisabled: isSearchingSessions,
+                allowsDirectMutations: allowsDirectMutations,
+                isClearing: archivedHeaderProgressOperation != nil
+            ))
+            if archivedSessionsExpanded {
+                for item in archivedRows {
+                    if item.showsHeader {
+                        descriptors.append(.archivedDateHeader(
+                            stashedID: item.row.stashed.id,
+                            title: item.headerTitle,
+                            isFirst: item.isFirstHeader
+                        ))
+                    }
+                    descriptors.append(.archivedRow(item: item))
+                }
+            }
+        }
+
+        return descriptors
+    }
+
+    private func buildSidebarCell(
+        descriptor: AppKitSidebarRowDescriptor,
         projection: AgentModeViewModel.SidebarListProjection,
         sidebarSnapshot: AgentSessionSidebarSnapshot,
         selectionState: AgentSidebarSelectionState,
         rootTabIDsBySection: [AgentSidebarSectionID: [UUID]],
-        allowsDragReorder: Bool
+        isSearching: Bool,
+        allowsDirectMutations: Bool,
+        archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?,
+        creatorDisplayNames: [UUID: String],
+        stashedRowMetrics: AgentStashedSessionRowMetrics,
+        activeDropTarget: AgentSidebarDropTarget?,
+        showingClearArchived: Bool
+    ) -> AppKitSidebarCellBuildResult {
+        switch descriptor {
+        case .ownerPending:
+            return AppKitSidebarCellBuildResult(
+                renderKey: .ownerPending(fontPreset),
+                view: {
+                    AnyView(
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Restoring conversations\u{2026}")
+                                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, listMessageTextInset)
+                        .padding(.trailing, listMessageTrailingPadding)
+                        .padding(.vertical, 6)
+                        .accessibilityElement(children: .combine)
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .emptyTabState(title):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .emptyTabState(title: title, fontPreset: fontPreset),
+                view: {
+                    AnyView(
+                        Text(title)
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, listMessageTextInset)
+                            .padding(.trailing, listMessageTrailingPadding)
+                            .padding(.vertical, 8)
+                            .environment(\.repoPromptFontScalePreset, fontPreset)
+                            .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .activeSectionHeader(item, sectionID):
+            let dropEdge: AgentSidebarDropEdge? = if activeDropTarget?.targetID == .sectionHeader(sectionID) {
+                activeDropTarget?.edge
+            } else {
+                nil
+            }
+            let subtitleBadge: String? = if sectionID == .pinned, sidebarSnapshot.sortConfig.mode == .custom {
+                "Custom"
+            } else {
+                nil
+            }
+            let canDrop = allowsDirectMutations && !isSearching && sidebarSnapshot.sidebarTab != .overseers
+            let canDragGroup = canDrop && sectionID.groupName != nil
+            let renderKey = AppKitSidebarCellRenderKey.activeSectionHeader(
+                sectionID: sectionID,
+                title: item.headerTitle,
+                rowCount: item.sectionRowCount,
+                isCollapsed: item.isSectionCollapsed,
+                isFirst: item.isFirstHeader,
+                containsActive: item.sectionContainsActive,
+                attentionCount: item.sectionAttentionCount,
+                subtitleBadge: subtitleBadge,
+                dropEdge: dropEdge,
+                isToggleDisabled: isSearching,
+                allowsDirectMutations: allowsDirectMutations,
+                canDragGroup: canDragGroup,
+                canDrop: canDrop,
+                sortMode: sidebarSnapshot.sortConfig.mode,
+                hasManualOrder: projection.hasManualOrder,
+                availableSectionIDs: projection.availableSectionIDs,
+                collapsedSections: sidebarSnapshot.collapsedSections,
+                fontPreset: fontPreset
+            )
+            return AppKitSidebarCellBuildResult(
+                renderKey: renderKey,
+                view: {
+                    let content = unifiedSectionHeader(
+                        item,
+                        projection: projection,
+                        sidebarSnapshot: sidebarSnapshot,
+                        allowsDirectMutations: allowsDirectMutations,
+                        rootTabIDsBySection: rootTabIDsBySection
+                    ) ?? AnyView(EmptyView())
+                    return AnyView(
+                        content
+                            .environment(\.repoPromptFontScalePreset, fontPreset)
+                            .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .activeDateHeader(item):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .activeDateHeader(
+                    title: item.headerTitle,
+                    isFirst: item.isFirstHeader,
+                    fontPreset: fontPreset
+                ),
+                view: {
+                    AnyView(
+                        AgentSidebarDateSectionHeader(
+                            title: item.headerTitle,
+                            isFirst: item.isFirstHeader
+                        )
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .activeRow(item, allowsDragReorder):
+            let model = rowModel(
+                for: item,
+                projection: projection,
+                sidebarSnapshot: sidebarSnapshot,
+                selectionState: selectionState,
+                rootTabIDsBySection: rootTabIDsBySection
+            )
+            let canDragRow = allowsDragReorder && item.session.depth == 0 && item.containingSection != nil
+            let dropEdge: AgentSidebarDropEdge? = if canDragRow,
+                                                     activeDropTarget?.targetID == .row(item.session.tabID)
+            {
+                activeDropTarget?.edge
+            } else {
+                nil
+            }
+            let renderKey = AppKitSidebarCellRenderKey.activeRow(
+                model: model,
+                allowsDragReorder: canDragRow,
+                dropEdge: dropEdge,
+                fontPreset: fontPreset,
+                windowIsPresentationVisible: windowIsPresentationVisible
+            )
+            return AppKitSidebarCellBuildResult(
+                renderKey: renderKey,
+                view: {
+                    AnyView(
+                        hostedActiveRowView(
+                            item: item,
+                            model: model,
+                            projection: projection,
+                            rootTabIDsBySection: rootTabIDsBySection,
+                            canDragRow: canDragRow,
+                            dropEdge: dropEdge
+                        )
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: (item.id, item.session, model.oversight)
+            )
+
+        case let .archivedDividerAndHeader(count, isCollapsed, isToggleDisabled, headerAllowsDirectMutations, isClearing):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .archivedDividerAndHeader(
+                    count: count,
+                    isCollapsed: isCollapsed,
+                    isToggleDisabled: isToggleDisabled,
+                    allowsDirectMutations: headerAllowsDirectMutations,
+                    isClearing: isClearing,
+                    showingClearConfirmation: showingClearArchived,
+                    fontPreset: fontPreset
+                ),
+                view: {
+                    AnyView(
+                        VStack(spacing: listRowSpacing) {
+                            Divider()
+                                .padding(.vertical, dividerVerticalPadding)
+
+                            AgentSidebarSectionHeader(
+                                title: "Archived Sessions",
+                                rowCount: count,
+                                isCollapsed: isCollapsed,
+                                isFirst: true,
+                                isToggleDisabled: isToggleDisabled,
+                                onToggle: {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        agentModeVM.toggleSidebarSectionCollapsed(.archived)
+                                    }
+                                }
+                            ) {
+                                archivedSectionTrailingControls(
+                                    projection: projection,
+                                    allowsDirectMutations: headerAllowsDirectMutations,
+                                    archivedHeaderProgressOperation: archivedHeaderProgressOperation
+                                )
+                            }
+                            .padding(.bottom, !isCollapsed ? fontPreset.scaledClamped(4, max: 6) : 0)
+                        }
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .archivedDateHeader(_, title, isFirst):
+            return AppKitSidebarCellBuildResult(
+                renderKey: .archivedDateHeader(
+                    title: title,
+                    isFirst: isFirst,
+                    fontPreset: fontPreset
+                ),
+                view: {
+                    AnyView(
+                        AgentSidebarDateSectionHeader(title: title, isFirst: isFirst)
+                            .environment(\.repoPromptFontScalePreset, fontPreset)
+                            .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+
+        case let .archivedRow(item):
+            let model = archivedRowModel(
+                for: item,
+                projection: projection,
+                selectionState: selectionState,
+                creatorDisplayNames: creatorDisplayNames,
+                metrics: stashedRowMetrics
+            )
+            return AppKitSidebarCellBuildResult(
+                renderKey: .archivedRow(model: model),
+                view: {
+                    AnyView(
+                        AgentSidebarArchivedRow(
+                            stashed: item.row.stashed,
+                            model: model,
+                            actions: rowActions
+                        )
+                        .equatable()
+                        .environment(\.repoPromptFontScalePreset, fontPreset)
+                        .environment(\.windowIsPresentationVisible, windowIsPresentationVisible)
+                    )
+                },
+                activeAppearance: nil
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func hostedActiveRowView(
+        item: AgentSidebarRenderedActiveRow,
+        model: AgentSidebarActiveRowModel,
+        projection: AgentModeViewModel.SidebarListProjection,
+        rootTabIDsBySection: [AgentSidebarSectionID: [UUID]],
+        canDragRow: Bool,
+        dropEdge: AgentSidebarDropEdge?
     ) -> some View {
-        let model = rowModel(
-            for: item,
-            projection: projection,
-            sidebarSnapshot: sidebarSnapshot,
-            selectionState: selectionState,
-            rootTabIDsBySection: rootTabIDsBySection
-        )
         let rowView = AgentSidebarActiveRow(model: model, actions: rowActions)
             .equatable()
-            .onAppear {
-                if rowActions.recordRowAppeared(
-                    occurrenceID: item.id,
-                    session: item.session,
-                    renderedFacts: model.oversight
-                ) {
-                    sessionLinkProjectionRevision &+= 1
-                }
-            }
-            .onDisappear {
-                rowActions.recordRowDisappeared(occurrenceID: item.id)
-            }
-        if allowsDragReorder, item.session.depth == 0, let section = item.containingSection {
-            let dropEdge = dragCoordinator.dropEdge(for: .row(item.session.tabID))
+        if canDragRow, let section = item.containingSection {
             rowView
                 .overlay(alignment: .top) {
                     if dropEdge == .before {
@@ -1258,64 +1540,6 @@ struct AgentModeSessionsListView: View, Equatable {
                 )
         } else {
             rowView
-        }
-    }
-
-    @ViewBuilder
-    private func archivedSessionsSectionView(
-        projection: AgentModeViewModel.SidebarListProjection,
-        selectionState: AgentSidebarSelectionState,
-        allowsDirectMutations: Bool,
-        archivedHeaderProgressOperation: AgentSidebarBulkActionOperation?,
-        creatorDisplayNames: [UUID: String],
-        stashedRowMetrics: AgentStashedSessionRowMetrics
-    ) -> some View {
-        Divider()
-            .padding(.vertical, dividerVerticalPadding)
-
-        let archivedCount = archivedHeaderProgressOperation?.targetCount
-            ?? projection.archivedSessionTabsForHeader.count
-        AgentSidebarSectionHeader(
-            title: "Archived Sessions",
-            rowCount: archivedCount,
-            isCollapsed: !archivedSessionsExpanded,
-            isFirst: true,
-            isToggleDisabled: isSearchingSessions,
-            onToggle: {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    agentModeVM.toggleSidebarSectionCollapsed(.archived)
-                }
-            }
-        ) {
-            archivedSectionTrailingControls(
-                projection: projection,
-                allowsDirectMutations: allowsDirectMutations,
-                archivedHeaderProgressOperation: archivedHeaderProgressOperation
-            )
-        }
-        .padding(.bottom, archivedSessionsExpanded ? fontPreset.scaledClamped(4, max: 6) : 0)
-
-        if archivedSessionsExpanded {
-            AgentSidebarKeyedRowList(
-                items: projection.renderedArchivedRows,
-                spacing: listRowSpacing,
-                showsHeader: \.showsHeader,
-                headerTitle: \.headerTitle,
-                isFirstHeader: \.isFirstHeader
-            ) { item in
-                AgentSidebarArchivedRow(
-                    stashed: item.row.stashed,
-                    model: archivedRowModel(
-                        for: item,
-                        projection: projection,
-                        selectionState: selectionState,
-                        creatorDisplayNames: creatorDisplayNames,
-                        metrics: stashedRowMetrics
-                    ),
-                    actions: rowActions
-                )
-                .equatable()
-            }
         }
     }
 

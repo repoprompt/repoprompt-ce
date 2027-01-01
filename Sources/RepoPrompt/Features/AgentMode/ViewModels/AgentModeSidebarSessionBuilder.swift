@@ -78,6 +78,15 @@ struct AgentModeSidebarSessionBuilder {
         entry.itemCount > 0 || entry.lastUserMessageAt != nil || entry.hasUnknownConversationContent
     }
 
+    /// Derives the session-backed sidebar subset from a warm superset row cache in O(N) without
+    /// rebuilding or re-sorting rows.
+    static func filterSessionBackedRows(
+        _ rows: [SidebarSession],
+        unsentForegroundDraftTabIDs: Set<UUID>
+    ) -> [SidebarSession] {
+        rows.filter { $0.sessionID != nil || unsentForegroundDraftTabIDs.contains($0.tabID) }
+    }
+
     /// Captures a restoration baseline from persisted metadata only (§5.3): the existing pin and
     /// recency comparator over `persistedTabs` (first occurrence wins) with no sessions or index, so
     /// installation never reproduces raw array order. Includes persisted tabs that are not visible.
@@ -463,20 +472,79 @@ struct AgentModeSidebarSessionBuilder {
         return Int(trimmed.dropFirst()) != nil
     }
 
+    private struct RowSortKey {
+        let index: Int
+        let isPinned: Bool
+        let pinnedOrder: Int?
+        let restoreOrdinal: Int?
+        let activityDate: Date
+        let tabOrder: Int
+        let tabID: UUID
+    }
+
+    private static func uuidLexicographicallyPrecedes(_ lhs: UUID, _ rhs: UUID) -> Bool {
+        let a = lhs.uuid
+        let b = rhs.uuid
+        let lhsHi = (UInt64(a.0) << 56) | (UInt64(a.1) << 48) | (UInt64(a.2) << 40) | (UInt64(a.3) << 32)
+            | (UInt64(a.4) << 24) | (UInt64(a.5) << 16) | (UInt64(a.6) << 8) | UInt64(a.7)
+        let rhsHi = (UInt64(b.0) << 56) | (UInt64(b.1) << 48) | (UInt64(b.2) << 40) | (UInt64(b.3) << 32)
+            | (UInt64(b.4) << 24) | (UInt64(b.5) << 16) | (UInt64(b.6) << 8) | UInt64(b.7)
+        if lhsHi != rhsHi {
+            return lhsHi < rhsHi
+        }
+        let lhsLo = (UInt64(a.8) << 56) | (UInt64(a.9) << 48) | (UInt64(a.10) << 40) | (UInt64(a.11) << 32)
+            | (UInt64(a.12) << 24) | (UInt64(a.13) << 16) | (UInt64(a.14) << 8) | UInt64(a.15)
+        let rhsLo = (UInt64(b.8) << 56) | (UInt64(b.9) << 48) | (UInt64(b.10) << 40) | (UInt64(b.11) << 32)
+            | (UInt64(b.12) << 24) | (UInt64(b.13) << 16) | (UInt64(b.14) << 8) | UInt64(b.15)
+        return lhsLo < rhsLo
+    }
+
     private func sortedSidebarRows(
         _ rows: [SidebarSession],
         context: BuildContext
     ) -> [SidebarSession] {
-        rows.sorted { lhs, rhs in
+        guard rows.count > 1 else { return rows }
+        var keys: [RowSortKey] = []
+        keys.reserveCapacity(rows.count)
+        let baselineEntries = restoreBaseline?.entries
+        for index in rows.indices {
+            let tabID = rows[index].tabID
+            let isPinned = rows[index].isPinned
+            keys.append(RowSortKey(
+                index: index,
+                isPinned: isPinned,
+                pinnedOrder: isPinned ? context.pinnedOrderByTabID[tabID] : nil,
+                restoreOrdinal: isPinned ? nil : baselineEntries?[tabID]?.ordinal,
+                activityDate: rows[index].activityDate,
+                tabOrder: context.tabOrder[tabID] ?? .max,
+                tabID: tabID
+            ))
+        }
+        keys.sort { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
             if lhs.isPinned {
-                return pinnedRowPrecedes(lhs, rhs, context: context)
+                switch (lhs.pinnedOrder, rhs.pinnedOrder) {
+                case let (.some(lhsOrder), .some(rhsOrder)) where lhsOrder != rhsOrder:
+                    return lhsOrder < rhsOrder
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                default:
+                    if lhs.activityDate != rhs.activityDate {
+                        return lhs.activityDate > rhs.activityDate
+                    }
+                    if lhs.tabOrder != rhs.tabOrder {
+                        return lhs.tabOrder < rhs.tabOrder
+                    }
+                    return Self.uuidLexicographicallyPrecedes(lhs.tabID, rhs.tabID)
+                }
             }
-            if let restoreBaseline {
+            if baselineEntries != nil {
                 // Uncovered rows follow covered rows so one missing entry never disables stability.
-                switch (restoreBaseline.entries[lhs.tabID], restoreBaseline.entries[rhs.tabID]) {
-                case let (.some(lhsEntry), .some(rhsEntry)) where lhsEntry.ordinal != rhsEntry.ordinal:
-                    return lhsEntry.ordinal < rhsEntry.ordinal
+                switch (lhs.restoreOrdinal, rhs.restoreOrdinal) {
+                case let (.some(lhsOrdinal), .some(rhsOrdinal)) where lhsOrdinal != rhsOrdinal:
+                    return lhsOrdinal < rhsOrdinal
                 case (.some, .none):
                     return true
                 case (.none, .some):
@@ -488,8 +556,14 @@ struct AgentModeSidebarSessionBuilder {
             if lhs.activityDate != rhs.activityDate {
                 return lhs.activityDate > rhs.activityDate
             }
-            return (context.tabOrder[lhs.tabID] ?? .max) < (context.tabOrder[rhs.tabID] ?? .max)
+            return lhs.tabOrder < rhs.tabOrder
         }
+        var sorted: [SidebarSession] = []
+        sorted.reserveCapacity(rows.count)
+        for key in keys {
+            sorted.append(rows[key.index])
+        }
+        return sorted
     }
 
     /// Captures the raw inputs a row needs to materialize search fields later.
@@ -621,31 +695,6 @@ struct AgentModeSidebarSessionBuilder {
                 tabID: tabID
             )
         )
-    }
-
-    private func pinnedRowPrecedes(
-        _ lhs: SidebarSession,
-        _ rhs: SidebarSession,
-        context: BuildContext
-    ) -> Bool {
-        switch (context.pinnedOrderByTabID[lhs.tabID], context.pinnedOrderByTabID[rhs.tabID]) {
-        case let (.some(lhsOrder), .some(rhsOrder)) where lhsOrder != rhsOrder:
-            return lhsOrder < rhsOrder
-        case (.some, .none):
-            return true
-        case (.none, .some):
-            return false
-        default:
-            if lhs.activityDate != rhs.activityDate {
-                return lhs.activityDate > rhs.activityDate
-            }
-            let lhsTabOrder = context.tabOrder[lhs.tabID] ?? .max
-            let rhsTabOrder = context.tabOrder[rhs.tabID] ?? .max
-            if lhsTabOrder != rhsTabOrder {
-                return lhsTabOrder < rhsTabOrder
-            }
-            return lhs.tabID.uuidString < rhs.tabID.uuidString
-        }
     }
 
     private func sidebarSavedAt(

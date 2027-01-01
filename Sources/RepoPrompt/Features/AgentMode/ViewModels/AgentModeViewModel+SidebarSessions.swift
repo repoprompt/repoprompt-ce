@@ -515,16 +515,17 @@ extension AgentModeViewModel {
         let cachedRows = includeComposeTabsWithoutAgentSessions
             ? agentChatsSidebarRowsCache
             : sidebarSessionRowsCache
-        if let cachedRows, cachedRows.key == cacheKey {
-            return cachedRows.rows
+        if let cachedRows, cachedRows.key == cacheKey { return cachedRows.rows }
+        if !includeComposeTabsWithoutAgentSessions, let superset = agentChatsSidebarRowsCache, superset.key == cacheKey {
+            let filtered = AgentModeSidebarSessionBuilder.filterSessionBackedRows(
+                superset.rows,
+                unsentForegroundDraftTabIDs: unsentForegroundDraftTabIDs
+            )
+            sidebarSessionRowsCache = (cacheKey, filtered)
+            return filtered
         }
-        // Owner pending (§5.3): no outgoing rows and no target rows until the owner installs.
         guard !restorePresentation.isOwnerPending else {
-            if includeComposeTabsWithoutAgentSessions {
-                agentChatsSidebarRowsCache = (cacheKey, [])
-            } else {
-                sidebarSessionRowsCache = (cacheKey, [])
-            }
+            if includeComposeTabsWithoutAgentSessions { agentChatsSidebarRowsCache = (cacheKey, []) } else { sidebarSessionRowsCache = (cacheKey, []) }
             return []
         }
 
