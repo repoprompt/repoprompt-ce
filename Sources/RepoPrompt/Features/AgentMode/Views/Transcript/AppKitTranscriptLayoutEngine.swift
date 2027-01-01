@@ -335,6 +335,65 @@ struct AppKitTranscriptLayoutEngine {
         return bestIndex
     }
 
+    /// Resolves the previous response block that actually moves the viewport upward from
+    /// `visibleMinY`, skipping trailing responses whose clamped `.top` offset already sits
+    /// at or below `visibleMinY` (which previously caused ▲ at the bottom to no-op).
+    func previousResponseTargetIndex(
+        for responseBlockIDs: [String],
+        visibleMinY: CGFloat,
+        viewportHeight: CGFloat,
+        isNearBottom: Bool
+    ) -> Int? {
+        guard !responseBlockIDs.isEmpty else { return nil }
+        let current = currentResponseIndex(
+            for: responseBlockIDs,
+            visibleMinY: visibleMinY,
+            viewportHeight: viewportHeight,
+            isNearBottom: isNearBottom
+        )
+        var candidate = min(current - 1, responseBlockIDs.count - 1)
+        while candidate >= 0 {
+            if let offset = scrollOffsetForBlock(
+                id: responseBlockIDs[candidate],
+                placement: .top,
+                viewportHeight: viewportHeight
+            ), offset < visibleMinY - 2 {
+                return candidate
+            }
+            candidate -= 1
+        }
+        return nil
+    }
+
+    /// Resolves the next response block that actually moves the viewport downward from
+    /// `visibleMinY`, returning `nil` when scrolling to the bottom is the only remaining move.
+    func nextResponseTargetIndex(
+        for responseBlockIDs: [String],
+        visibleMinY: CGFloat,
+        viewportHeight: CGFloat,
+        isNearBottom: Bool
+    ) -> Int? {
+        guard !responseBlockIDs.isEmpty, !isNearBottom else { return nil }
+        let current = currentResponseIndex(
+            for: responseBlockIDs,
+            visibleMinY: visibleMinY,
+            viewportHeight: viewportHeight,
+            isNearBottom: false
+        )
+        var candidate = current + 1
+        while candidate < responseBlockIDs.count {
+            if let offset = scrollOffsetForBlock(
+                id: responseBlockIDs[candidate],
+                placement: .top,
+                viewportHeight: viewportHeight
+            ), offset > visibleMinY + 2 {
+                return candidate
+            }
+            candidate += 1
+        }
+        return nil
+    }
+
     // MARK: - Internals
 
     private mutating func rebuildGeometry() {

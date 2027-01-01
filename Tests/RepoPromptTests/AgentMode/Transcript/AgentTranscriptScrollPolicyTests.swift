@@ -2726,4 +2726,69 @@ final class AppKitTranscriptEngineTests: XCTestCase {
             previousMaxY = frame.maxY
         }
     }
+
+    func testPreviousResponseAtBottomSkipsShortTrailingResponsesAlreadyBelowMaxScrollY() throws {
+        var engine = AppKitTranscriptLayoutEngine()
+        // 10 rows of 200pt + 2 short trailing responses (100pt each) that both sit inside
+        // the bottom 600pt viewport (their `.top` scroll offsets clamp to `maxScrollY`).
+        var rows: [AppKitTranscriptRowDescriptor] = []
+        for idx in 0 ..< 8 {
+            rows.append(.init(
+                id: .entry(.block("resp-\(idx)")),
+                blockID: "resp-\(idx)",
+                topSpacing: 12,
+                estimatedHeight: 200,
+                contentFingerprint: idx
+            ))
+        }
+        rows.append(.init(id: .entry(.block("resp-8")), blockID: "resp-8", topSpacing: 12, estimatedHeight: 100, contentFingerprint: 8))
+        rows.append(.init(id: .entry(.block("resp-9")), blockID: "resp-9", topSpacing: 12, estimatedHeight: 100, contentFingerprint: 9))
+
+        let viewportHeight: CGFloat = 600
+        let bottomY = engine.updateRows(
+            rows,
+            bottomClearance: 60,
+            contentWidth: 600,
+            viewportHeight: viewportHeight,
+            currentVisibleMinY: 0,
+            isFollowingLiveBottom: true
+        )
+        let responseIDs = rows.compactMap(\.blockID)
+
+        // With viewportHeight=600, bottomY=1384, so resp-7 (1500), resp-8 (1712), and resp-9 (1824)
+        // all clamp to bottomY (no-op). ▲ must skip them and jump straight to resp-6 (1288).
+        let firstTarget = try XCTUnwrap(engine.previousResponseTargetIndex(
+            for: responseIDs,
+            visibleMinY: bottomY,
+            viewportHeight: viewportHeight,
+            isNearBottom: true
+        ))
+        XCTAssertEqual(firstTarget, 6)
+        let firstTargetOffset = try XCTUnwrap(engine.scrollOffsetForBlock(
+            id: responseIDs[firstTarget],
+            placement: .top,
+            viewportHeight: viewportHeight
+        ))
+        XCTAssertLessThan(firstTargetOffset, bottomY - 2)
+
+        // Repeated ▲ clicks from bottom must keep stepping upward all the way to resp-0 without sticking.
+        var currentY = firstTargetOffset
+        var visited = [firstTarget]
+        while let nextUp = engine.previousResponseTargetIndex(
+            for: responseIDs,
+            visibleMinY: currentY,
+            viewportHeight: viewportHeight,
+            isNearBottom: engine.distanceToBottom(visibleMinY: currentY, viewportHeight: viewportHeight) <= 24
+        ) {
+            let nextOffset = try XCTUnwrap(engine.scrollOffsetForBlock(
+                id: responseIDs[nextUp],
+                placement: .top,
+                viewportHeight: viewportHeight
+            ))
+            XCTAssertLessThan(nextOffset, currentY - 2)
+            currentY = nextOffset
+            visited.append(nextUp)
+        }
+        XCTAssertEqual(visited, [6, 5, 4, 3, 2, 1, 0])
+    }
 }

@@ -421,17 +421,32 @@ final class AppKitTranscriptDocumentView: NSView {
             placement: placement,
             viewportHeight: currentViewportHeight
         ) else { return }
-        applyScrollOriginY(targetY, animated: animated)
-        syncVisibleCellsAndMeasure()
-        if let refinedY = layoutEngine.scrollOffsetForBlock(
-            id: blockID,
-            placement: placement,
-            viewportHeight: currentViewportHeight
-        ), abs(refinedY - currentVisibleMinY) > 2 {
-            applyScrollOriginY(refinedY, animated: false)
+        if animated {
+            applyScrollOriginY(targetY, animated: true) { [weak self] in
+                guard let self else { return }
+                if let refinedY = layoutEngine.scrollOffsetForBlock(
+                    id: blockID,
+                    placement: placement,
+                    viewportHeight: currentViewportHeight
+                ), abs(refinedY - currentVisibleMinY) > 2 {
+                    applyScrollOriginY(refinedY, animated: false)
+                    syncVisibleCellsAndMeasure()
+                    publishMetricsIfNeeded()
+                }
+            }
+        } else {
+            applyScrollOriginY(targetY, animated: false)
             syncVisibleCellsAndMeasure()
+            if let refinedY = layoutEngine.scrollOffsetForBlock(
+                id: blockID,
+                placement: placement,
+                viewportHeight: currentViewportHeight
+            ), abs(refinedY - currentVisibleMinY) > 2 {
+                applyScrollOriginY(refinedY, animated: false)
+                syncVisibleCellsAndMeasure()
+            }
+            publishMetricsIfNeeded()
         }
-        publishMetricsIfNeeded()
     }
 
     func detachFromLiveBottom() {
@@ -469,6 +484,28 @@ final class AppKitTranscriptDocumentView: NSView {
         let distance = layoutEngine.distanceToBottom(visibleMinY: currentVisibleMinY, viewportHeight: currentViewportHeight)
         let isNearBottom = distance <= AppKitTranscriptLayoutMetrics.repinBottomThreshold + 8
         return layoutEngine.currentResponseIndex(
+            for: responseBlockIDs,
+            visibleMinY: currentVisibleMinY,
+            viewportHeight: currentViewportHeight,
+            isNearBottom: isNearBottom || followState.isFollowingLiveBottom
+        )
+    }
+
+    func previousResponseTargetIndex(for responseBlockIDs: [String]) -> Int? {
+        let distance = layoutEngine.distanceToBottom(visibleMinY: currentVisibleMinY, viewportHeight: currentViewportHeight)
+        let isNearBottom = distance <= AppKitTranscriptLayoutMetrics.repinBottomThreshold + 8
+        return layoutEngine.previousResponseTargetIndex(
+            for: responseBlockIDs,
+            visibleMinY: currentVisibleMinY,
+            viewportHeight: currentViewportHeight,
+            isNearBottom: isNearBottom || followState.isFollowingLiveBottom
+        )
+    }
+
+    func nextResponseTargetIndex(for responseBlockIDs: [String]) -> Int? {
+        let distance = layoutEngine.distanceToBottom(visibleMinY: currentVisibleMinY, viewportHeight: currentViewportHeight)
+        let isNearBottom = distance <= AppKitTranscriptLayoutMetrics.repinBottomThreshold + 8
+        return layoutEngine.nextResponseTargetIndex(
             for: responseBlockIDs,
             visibleMinY: currentVisibleMinY,
             viewportHeight: currentViewportHeight,
@@ -676,12 +713,19 @@ final class AppKitTranscriptDocumentView: NSView {
         }
     }
 
-    private func applyScrollOriginY(_ targetY: CGFloat, animated: Bool) {
+    private func applyScrollOriginY(
+        _ targetY: CGFloat,
+        animated: Bool,
+        onAnimationComplete: (@MainActor () -> Void)? = nil
+    ) {
         guard let scrollView = owningScrollView else { return }
         let maxY = layoutEngine.maxScrollY(viewportHeight: scrollView.contentView.bounds.height)
         let clampedY = max(0, min(maxY, targetY))
         let currentY = scrollView.contentView.bounds.origin.y
-        guard abs(clampedY - currentY) > 0.5 else { return }
+        guard abs(clampedY - currentY) > 0.5 else {
+            onAnimationComplete?()
+            return
+        }
 
         programmaticScrollGeneration &+= 1
         let generation = programmaticScrollGeneration
@@ -700,6 +744,7 @@ final class AppKitTranscriptDocumentView: NSView {
                     scrollView.reflectScrolledClipView(scrollView.contentView)
                     self.syncVisibleCellsAndMeasure()
                     self.publishMetricsIfNeeded()
+                    onAnimationComplete?()
                 }
             }
         } else {
@@ -709,6 +754,7 @@ final class AppKitTranscriptDocumentView: NSView {
                 lastObservedOriginY = scrollView.contentView.bounds.origin.y
             }
             isApplyingProgrammaticScroll = false
+            onAnimationComplete?()
         }
     }
 
@@ -973,6 +1019,14 @@ final class AppKitTranscriptTabPool: ObservableObject, TranscriptScrollDriver {
 
     func currentResponseIndex(for responseBlockIDs: [String]) -> Int {
         activeInstance?.documentView.currentResponseIndex(for: responseBlockIDs) ?? max(0, responseBlockIDs.count - 1)
+    }
+
+    func previousResponseTargetIndex(for responseBlockIDs: [String]) -> Int? {
+        activeInstance?.documentView.previousResponseTargetIndex(for: responseBlockIDs)
+    }
+
+    func nextResponseTargetIndex(for responseBlockIDs: [String]) -> Int? {
+        activeInstance?.documentView.nextResponseTargetIndex(for: responseBlockIDs)
     }
 
     // MARK: - LRU Management

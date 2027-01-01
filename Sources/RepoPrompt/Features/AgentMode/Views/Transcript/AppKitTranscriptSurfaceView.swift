@@ -292,31 +292,34 @@ struct AppKitTranscriptSurfaceView: View {
     private func handlePreviousResponseTap() {
         let responseIDs = detail.navigableResponseBlockIDs
         guard !responseIDs.isEmpty else { return }
-        let currentIndex = tabPool.currentResponseIndex(for: responseIDs)
-        if currentIndex == 0, detail.hasLoadableOlderHistory {
-            handleAutoLoadOlderHistory()
+        if let targetIndex = tabPool.previousResponseTargetIndex(for: responseIDs) {
+            detail.scrollEngine.historyPrepend.navigationTabID = detail.currentTabID
+            detail.scrollEngine.historyPrepend.navigationResponseID = responseIDs[targetIndex]
+            tabPool.scrollToBlock(id: responseIDs[targetIndex], placement: .top, animated: true)
+            syncOverlayButtons()
             return
         }
-        let targetIndex = max(0, currentIndex - 1)
-        detail.scrollEngine.historyPrepend.navigationTabID = detail.currentTabID
-        detail.scrollEngine.historyPrepend.navigationResponseID = responseIDs[targetIndex]
-        tabPool.scrollToBlock(id: responseIDs[targetIndex], placement: .top, animated: true)
-        syncOverlayButtons()
+        if detail.hasLoadableOlderHistory {
+            handleAutoLoadOlderHistory()
+        } else if detail.scrollEngine.scrollMetrics.visibleMinY > 2 {
+            detail.scrollEngine.historyPrepend.navigationTabID = detail.currentTabID
+            detail.scrollEngine.historyPrepend.navigationResponseID = responseIDs.first
+            tabPool.scrollToTop(animated: true)
+            syncOverlayButtons()
+        }
     }
 
     private func handleNextResponseTap() {
         let responseIDs = detail.navigableResponseBlockIDs
         guard !responseIDs.isEmpty else { return }
-        let currentIndex = tabPool.currentResponseIndex(for: responseIDs)
-        if currentIndex >= responseIDs.count - 1 {
-            handleBottomButtonTap()
+        if let targetIndex = tabPool.nextResponseTargetIndex(for: responseIDs) {
+            detail.scrollEngine.historyPrepend.navigationTabID = detail.currentTabID
+            detail.scrollEngine.historyPrepend.navigationResponseID = responseIDs[targetIndex]
+            tabPool.scrollToBlock(id: responseIDs[targetIndex], placement: .top, animated: true)
+            syncOverlayButtons()
             return
         }
-        let targetIndex = min(responseIDs.count - 1, currentIndex + 1)
-        detail.scrollEngine.historyPrepend.navigationTabID = detail.currentTabID
-        detail.scrollEngine.historyPrepend.navigationResponseID = responseIDs[targetIndex]
-        tabPool.scrollToBlock(id: responseIDs[targetIndex], placement: .top, animated: true)
-        syncOverlayButtons()
+        handleBottomButtonTap()
     }
 
     #if DEBUG
@@ -339,9 +342,11 @@ struct AppKitTranscriptSurfaceView: View {
         let showScrollToTop = detail.hasLoadableOlderHistory || metrics.visibleMinY > 120
         let responseIDs = detail.navigableResponseBlockIDs
         let hasMultipleResponses = responseIDs.count >= 2
-        let currentIndex = tabPool.currentResponseIndex(for: responseIDs)
-        let canHopPrevious = hasMultipleResponses && (currentIndex > 0 || detail.hasLoadableOlderHistory)
-        let canHopNext = hasMultipleResponses && (currentIndex < responseIDs.count - 1 || !isNearBottom)
+        let hasPreviousTarget = tabPool.previousResponseTargetIndex(for: responseIDs) != nil
+        let hasNextTarget = tabPool.nextResponseTargetIndex(for: responseIDs) != nil
+        let canHopPrevious = hasPreviousTarget
+            || (hasMultipleResponses && (detail.hasLoadableOlderHistory || metrics.visibleMinY > 2))
+        let canHopNext = hasNextTarget || (hasMultipleResponses && !isNearBottom)
         let hasFoldedContent = detail.hasFoldedTranscriptContent
         #if DEBUG
             let showForceDetach = detail.shouldShowStressForceDetachButton
