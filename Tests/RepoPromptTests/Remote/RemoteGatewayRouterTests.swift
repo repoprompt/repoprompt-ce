@@ -2175,6 +2175,22 @@ final class RemoteMutationBehaviorTests: XCTestCase {
     }
 }
 
+private extension RemoteTranscriptRevisionTracker {
+    func observeLiveAsync(sessionID: UUID, live: AgentSessionRuntimeStore.LiveTranscriptState) async -> UInt64? {
+        let observation = captureLive(beginObservation(sessionID: sessionID), live: live)
+        let prepared = await prepare([sessionID: observation])
+        guard let result = prepared[sessionID] else { return nil }
+        return commit(result)
+    }
+
+    func observePersistedAsync(sessionID: UUID, savedAt: Date, transcript: AgentTranscript) async -> UInt64? {
+        let observation = capturePersisted(beginObservation(sessionID: sessionID), savedAt: savedAt, transcript: transcript)
+        let prepared = await prepare([sessionID: observation])
+        guard let result = prepared[sessionID] else { return nil }
+        return commit(result)
+    }
+}
+
 @MainActor
 final class RemoteProducerParityTests: XCTestCase {
     func testRecordedQuestionsProjectLiveAndSavedExchangesWithoutRawToolPayloads() throws {
@@ -2278,7 +2294,7 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(legacyRows[2].detail?.resultJSON).contains("Answer\nTimed out"))
     }
 
-    func testLiveRevisionFollowsPendingQuestionVisibilityWithoutASourceEdit() {
+    func testLiveRevisionFollowsPendingQuestionVisibilityWithoutASourceEdit() async throws {
         let session = AgentTabSession(tabID: UUID())
         let sessionID = UUID()
         session.runState = .running
@@ -2287,7 +2303,8 @@ final class RemoteProducerParityTests: XCTestCase {
         AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, buildDisplayProjection: false)
         let tracker = RemoteTranscriptRevisionTracker()
         let before = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
-        let original = tracker.observeLive(sessionID: sessionID, live: before)
+        let first = await tracker.observeLiveAsync(sessionID: sessionID, live: before)
+        let original = try XCTUnwrap(first)
         XCTAssertTrue(before.transcript.allActivities.contains { $0.id == call.id })
         let revision = session.sourceItemsRevision
         let canonical = session.remoteTranscriptMutationRevision
@@ -2299,27 +2316,265 @@ final class RemoteProducerParityTests: XCTestCase {
         let pending = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
         XCTAssertFalse(pending.transcript.allActivities.contains { $0.id == call.id })
         XCTAssertEqual(pending.transcript.turns.first?.request?.text, "Choose")
-        XCTAssertEqual(tracker.observeLive(sessionID: sessionID, live: pending), original + 1)
-        XCTAssertEqual(tracker.observeLive(sessionID: sessionID, live: pending), original + 1)
+        let hidden = await tracker.observeLiveAsync(sessionID: sessionID, live: pending)
+        let unchanged = await tracker.observeLiveAsync(sessionID: sessionID, live: pending)
+        XCTAssertEqual(hidden, original + 1)
+        XCTAssertEqual(unchanged, original + 1)
         session.pendingAskUser = nil
         let restored = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
         XCTAssertTrue(restored.transcript.allActivities.contains { $0.id == call.id })
-        XCTAssertEqual(tracker.observeLive(sessionID: sessionID, live: restored), original + 2)
+        let shown = await tracker.observeLiveAsync(sessionID: sessionID, live: restored)
+        XCTAssertEqual(shown, original + 2)
     }
 
-    func testLiveTranscriptRefusesDeletionAndBindingTransitionsAndRecoversAfterRollback() async throws {
+    private func makeLiveTranscriptOwner(windowID: Int = -995) throws -> (
+        AgentModeViewModel, WorkspaceManagerViewModel, AgentTabSession, AgentPersistentSessionBindingIdentity
+    ) {
         let agentMode = AgentModeViewModel(
-            testWindowID: -995, testWorkspacePath: FileManager.default.currentDirectoryPath,
+            testWindowID: windowID, testWorkspacePath: FileManager.default.currentDirectoryPath,
             codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("No provider is needed") },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             mcpServerEnabler: { true }
         )
         let tabID = UUID(), sessionID = UUID()
         let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: agentMode, tabID: tabID, name: "Remote owner")
+        let workspaceID = try XCTUnwrap(manager.activeWorkspaceID)
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspaceID, activationEpoch: 1)
+        agentMode.sessionIndexStore.test_installOwnerState(owner: owner, latestOwner: owner)
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         agentMode.test_installLiveSession(session)
         let binding = try XCTUnwrap(agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
         session.setItemsSilently([.user("Outgoing owner", sequenceIndex: 0)], reason: .testOverride)
+        return (agentMode, manager, session, binding)
+    }
+
+    func testPageRefusesReinstalledBindingAndSupersededRowsBeforeCommit() async throws {
+        let (agentMode, manager, session, binding) = try makeLiveTranscriptOwner()
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let tracker = RemoteTranscriptRevisionTracker()
+        let service = WindowRemoteReadService(contexts: [(agentMode, manager)], revisionTracker: tracker)
+        service.test_beforePageCommit = { session.installPersistentSessionBinding(binding) }
+        do {
+            _ = try await service.transcript(
+                sessionID: sessionID, paging: .recentBackward(before: nil), limit: 20, includeDetails: false
+            )
+            XCTFail("Reinstalling the same claim must invalidate a page that was still rendering")
+        } catch RemoteReadServiceError.sessionNotFound {}
+        XCTAssertNil(tracker.revision(for: sessionID))
+
+        service.test_beforePageCommit = {
+            session.setItemsSilently([.user("Newer page", sequenceIndex: 0)], reason: .testOverride)
+            let latest = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+            let revision = await tracker.observeLiveAsync(sessionID: sessionID, live: latest)
+            XCTAssertEqual(revision, 1)
+        }
+        do {
+            _ = try await service.transcript(
+                sessionID: sessionID, paging: .recentBackward(before: nil), limit: 20, includeDetails: false
+            )
+            XCTFail("A stale page cannot advertise a newer observation's revision")
+        } catch RemoteReadServiceError.transcriptSuperseded {}
+        service.test_beforePageCommit = nil
+        let fresh = try await service.transcript(
+            sessionID: sessionID, paging: .recentBackward(before: nil), limit: 20, includeDetails: false
+        )
+        XCTAssertEqual(fresh.items.first?.text, "Newer page")
+        XCTAssertEqual(fresh.transcriptRevision, 1)
+    }
+
+    func testPageAndImageReadRejectANewIndexEpochInTheSameWorkspace() async throws {
+        let (agentMode, manager, session, _) = try makeLiveTranscriptOwner()
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let tracker = RemoteTranscriptRevisionTracker()
+        let service = WindowRemoteReadService(contexts: [(agentMode, manager)], revisionTracker: tracker)
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: manager.activeWorkspaceID, activationEpoch: 10)
+        let next = AgentModeViewModel.SessionIndexOwner(workspaceID: owner.workspaceID, activationEpoch: 11)
+        agentMode.sessionIndexStore.test_installOwnerState(owner: owner, latestOwner: owner)
+        let canRead = try WindowRemoteReadService.attachedImageReadCheck(for: session, in: agentMode, sessionID: sessionID)
+        XCTAssertTrue(canRead())
+        service.test_beforePageCommit = {
+            agentMode.sessionIndexStore.test_installOwnerState(owner: next, latestOwner: next)
+        }
+        do {
+            _ = try await service.transcript(
+                sessionID: sessionID, paging: .recentBackward(before: nil), limit: 20, includeDetails: false
+            )
+            XCTFail("A superseded presenter cannot commit a page even when the workspace ID is unchanged")
+        } catch RemoteReadServiceError.sessionNotFound {}
+        XCTAssertFalse(canRead())
+        XCTAssertNil(tracker.revision(for: sessionID))
+        service.test_beforePageCommit = nil
+        let fresh = try await service.transcript(
+            sessionID: sessionID, paging: .recentBackward(before: nil), limit: 20, includeDetails: false
+        )
+        XCTAssertEqual(fresh.items.first?.text, "Outgoing owner")
+        XCTAssertEqual(fresh.transcriptRevision, 1)
+    }
+
+    func testSnapshotReservesLiveTicketAtCaptureAndChecksBindingAfterBatch() async throws {
+        let (agentMode, manager, session, binding) = try makeLiveTranscriptOwner()
+        let id = try XCTUnwrap(session.activeAgentSessionID)
+        agentMode.upsertSessionIndex(
+            sessionID: id, tabID: session.tabID, name: "Batch", lastUserMessageAt: nil, savedAt: .distantPast,
+            lastRunStateRaw: nil, itemCount: 1, agentKindRaw: nil, agentModelRaw: nil,
+            agentReasoningEffortRaw: nil, autoEditEnabled: false
+        )
+        XCTAssertEqual(agentMode.sessionIndex[id]?.name, "Batch")
+        let tracker = RemoteTranscriptRevisionTracker()
+        let query = AgentModeRemoteSessionQueryService(
+            agentMode: agentMode, workspaceManager: manager, windows: [], revisionTracker: tracker
+        )
+        query.test_beforeRevisionBatch = {
+            session.setItemsSilently([.user("Newer read", sequenceIndex: 0)], reason: .testOverride)
+            let latest = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+            let revision = await tracker.observeLiveAsync(sessionID: id, live: latest)
+            XCTAssertEqual(revision, 1)
+        }
+        let first = await query.remoteSessions()
+        XCTAssertEqual(first.first { $0.sessionID == id }?.transcriptRevision, 1)
+        query.test_beforeRevisionBatch = nil
+        let next = await query.remoteSessions()
+        XCTAssertEqual(next.first { $0.sessionID == id }?.transcriptRevision, 1)
+
+        session.setItemsSilently([.user("Rebinding", sequenceIndex: 0)], reason: .testOverride)
+        query.test_beforeRevisionBatch = { session.installPersistentSessionBinding(binding) }
+        let stale = await query.remoteSessions()
+        XCTAssertFalse(stale.contains { $0.sessionID == id })
+        XCTAssertEqual(tracker.revision(for: id), 1)
+        query.test_beforeRevisionBatch = nil
+        let recovered = await query.remoteSessions()
+        XCTAssertEqual(recovered.first { $0.sessionID == id }?.transcriptRevision, 2)
+    }
+
+    func testSavedSnapshotRejectsReplacedIndexEntryAndReturningLiveWriter() async throws {
+        let (agentMode, manager, session, binding) = try makeLiveTranscriptOwner()
+        let id = try XCTUnwrap(session.activeAgentSessionID)
+        let tracker = RemoteTranscriptRevisionTracker()
+        let query = AgentModeRemoteSessionQueryService(
+            agentMode: agentMode, workspaceManager: manager, windows: [], revisionTracker: tracker
+        )
+        @MainActor
+        func saveIndex(_ name: String, at date: Date) {
+            agentMode.upsertSessionIndex(
+                sessionID: id, tabID: session.tabID, name: name, lastUserMessageAt: nil, savedAt: date,
+                lastRunStateRaw: AgentSessionRunState.completed.rawValue, itemCount: 1, agentKindRaw: nil, agentModelRaw: nil,
+                agentReasoningEffortRaw: nil, autoEditEnabled: false
+            )
+        }
+        let replacementDate = Date(timeIntervalSinceReferenceDate: 100)
+        saveIndex("Original", at: replacementDate)
+        XCTAssertEqual(agentMode.sessionIndex[id]?.name, "Original")
+        session.beginPersistentBindingTransition()
+        query.test_beforeRevisionBatch = { saveIndex("Replacement", at: replacementDate) }
+        let replaced = await query.remoteSessions()
+        XCTAssertFalse(replaced.contains { $0.sessionID == id })
+        XCTAssertNil(tracker.revision(for: id))
+
+        query.test_beforeRevisionBatch = nil
+        let stored = await tracker.observePersistedAsync(sessionID: id, savedAt: replacementDate, transcript: .empty)
+        XCTAssertEqual(stored, 1)
+        let held = await query.remoteSessions()
+        let row = try XCTUnwrap(held.first { $0.sessionID == id })
+        XCTAssertEqual(row.sessionName, "Replacement")
+        XCTAssertFalse(row.isLive)
+        XCTAssertEqual(row.transcriptRevision, 1)
+
+        query.test_beforeRevisionBatch = { session.installPersistentSessionBinding(binding) }
+        let stale = await query.remoteSessions()
+        XCTAssertFalse(stale.contains { $0.sessionID == id })
+        XCTAssertEqual(tracker.revision(for: id), 1)
+        query.test_beforeRevisionBatch = nil
+        let resumed = await query.remoteSessions()
+        let fresh = try XCTUnwrap(resumed.first { $0.sessionID == id })
+        XCTAssertTrue(fresh.isLive)
+        XCTAssertEqual(fresh.transcriptRevision, 2)
+    }
+
+    func testSavedWindowLosesToResumedWriterDuringProjectionButWinsTies() async throws {
+        try await checkCompetingWindow(indexLoadedDuringProjection: false)
+    }
+
+    func testNewlyLoadedWindowIndexCanSupersedeASavedSnapshot() async throws {
+        try await checkCompetingWindow(indexLoadedDuringProjection: true)
+    }
+
+    private func checkCompetingWindow(indexLoadedDuringProjection: Bool) async throws {
+        let (first, firstManager, firstTab, _) = try makeLiveTranscriptOwner(windowID: -996)
+        let (second, secondManager, writer, binding) = try makeLiveTranscriptOwner()
+        let id = try XCTUnwrap(writer.activeAgentSessionID)
+        let savedAt = Date(timeIntervalSinceReferenceDate: 50)
+        @MainActor
+        func index(_ agent: AgentModeViewModel, _ tab: AgentTabSession) {
+            agent.upsertSessionIndex(
+                sessionID: id, tabID: tab.tabID, name: "Shared", lastUserMessageAt: nil, savedAt: savedAt,
+                lastRunStateRaw: nil, itemCount: 1, agentKindRaw: nil, agentModelRaw: nil,
+                agentReasoningEffortRaw: nil, autoEditEnabled: false
+            )
+            XCTAssertEqual(agent.sessionIndex[id]?.savedAt, savedAt)
+        }
+        index(first, firstTab)
+        if indexLoadedDuringProjection {
+            second.sessionIndexStore.applyLocalRemoval(sessionID: id)
+            XCTAssertNil(second.sessionIndex[id])
+        } else {
+            index(second, writer)
+        }
+        let tracker = RemoteTranscriptRevisionTracker()
+        let query = AgentModeRemoteSessionQueryService(
+            contexts: [(first, firstManager), (second, secondManager)], windows: [], revisionTracker: tracker
+        )
+        writer.beginPersistentBindingTransition()
+        let tied = await query.remoteSessions()
+        XCTAssertEqual(tied.first { $0.sessionID == id }?.composeTabID, firstTab.tabID)
+        query.test_beforeRevisionBatch = {
+            if indexLoadedDuringProjection { index(second, writer) }
+            writer.installPersistentSessionBinding(binding)
+            writer.activeAgentRunStartedAt = savedAt.addingTimeInterval(1)
+        }
+        let superseded = await query.remoteSessions()
+        XCTAssertFalse(superseded.contains { $0.sessionID == id })
+        XCTAssertNil(tracker.revision(for: id))
+        query.test_beforeRevisionBatch = nil
+        let current = await query.remoteSessions()
+        let winner = try XCTUnwrap(current.first { $0.sessionID == id })
+        XCTAssertEqual(winner.composeTabID, writer.tabID)
+        XCTAssertTrue(winner.isLive)
+        XCTAssertEqual(winner.transcriptRevision, 1)
+    }
+
+    func testPageCursorReplaysAnUpdatePublishedDuringRenderingAndStopPurgesProjections() async throws {
+        let (agentMode, manager, session, _) = try makeLiveTranscriptOwner()
+        let id = try XCTUnwrap(session.activeAgentSessionID)
+        let pairing = RemotePairingManager(
+            desktopInstanceID: "desktop", storedState: .init(), now: { Date() },
+            randomBytes: { Data(repeating: 1, count: $0) }, persistState: { _ in }
+        )
+        let gateway = RemoteGatewayController(pairingManager: pairing, defaults: .standard)
+        let tracker = gateway.test_transcriptRevisionTracker
+        let service = WindowRemoteReadService(contexts: [(agentMode, manager)], revisionTracker: tracker)
+        _ = await gateway.publish(RemoteEvent(desktopInstanceID: "desktop", type: .sessionUpdated))
+        service.test_beforePageCommit = {
+            _ = await gateway.publish(RemoteEvent(desktopInstanceID: "desktop", type: .runStarted))
+        }
+        let page = try await gateway.transcriptPage(
+            .init(sessionID: id, paging: .recentBackward(before: nil), limit: 20, includeDetails: false),
+            using: service
+        )
+        let cursor = try XCTUnwrap(page.eventCursor)
+        let replayed = await gateway.test_replayEvents(after: cursor)
+        XCTAssertEqual(replayed.map(\.type), [.runStarted])
+        let beforeStop = await tracker.test_workerMetrics()
+        XCTAssertGreaterThan(beforeStop.cachedTurns, 0)
+        gateway.stop()
+        let afterStop = await tracker.test_workerMetrics()
+        XCTAssertEqual(afterStop.cachedTurns, 0)
+        XCTAssertEqual(tracker.revision(for: id), 1)
+    }
+
+    func testLiveTranscriptRefusesDeletionAndBindingTransitionsAndRecoversAfterRollback() async throws {
+        let (agentMode, manager, session, binding) = try makeLiveTranscriptOwner()
+        let tabID = session.tabID
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
         let service = WindowRemoteReadService(contexts: [(agentMode, manager)])
         @MainActor
         func readPage() async throws -> RemoteTranscriptPageRecord {
@@ -3207,31 +3462,24 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertThrowsError(try RemoteTranscriptCursorCodec.decode("not-a-cursor"))
     }
 
-    func testRevisionTrackerIsMonotonicAndRevisionEventContainsOnlyNumericRevision() throws {
+    func testRevisionTrackerIsMonotonicAndRevisionEventContainsOnlyNumericRevision() async throws {
         let tracker = RemoteTranscriptRevisionTracker()
         let sessionID = fixedUUID(940)
         let baseTranscript = fingerprintTranscript(firstVisibleText: "first")
         let editedEarlierRow = fingerprintTranscript(firstVisibleText: "edited")
         let live = RemoteTranscriptRevisionFingerprint.live(transcript: baseTranscript)
         let equivalentPersisted = RemoteTranscriptRevisionFingerprint.persisted(transcript: baseTranscript)
-        let changed = RemoteTranscriptRevisionFingerprint.live(transcript: editedEarlierRow)
-
         XCTAssertEqual(live, equivalentPersisted, "Live and persisted forms of the same visible transcript must normalize")
-        XCTAssertEqual(tracker.observePersisted(
-            sessionID: sessionID,
-            savedAt: Date(timeIntervalSinceReferenceDate: 1),
-            fingerprint: equivalentPersisted
-        ), 1)
-        XCTAssertEqual(tracker.observePersisted(
-            sessionID: sessionID,
-            savedAt: Date(timeIntervalSinceReferenceDate: 2),
-            fingerprint: equivalentPersisted
-        ), 1, "A metadata-only save must not increment the revision")
-        XCTAssertEqual(tracker.cachedPersistedRevision(
-            sessionID: sessionID,
-            savedAt: Date(timeIntervalSinceReferenceDate: 2)
-        ), 1)
-        XCTAssertEqual(tracker.observe(sessionID: sessionID, fingerprint: changed), 2)
+        let firstSave = Date(timeIntervalSinceReferenceDate: 1)
+        let secondSave = Date(timeIntervalSinceReferenceDate: 2)
+        let first = await tracker.observePersistedAsync(sessionID: sessionID, savedAt: firstSave, transcript: baseTranscript)
+        let second = await tracker.observePersistedAsync(sessionID: sessionID, savedAt: secondSave, transcript: baseTranscript)
+        XCTAssertEqual(first, 1)
+        XCTAssertEqual(second, 1, "A metadata-only save must not increment the revision")
+        let cached = try XCTUnwrap(tracker.captureCachedIndex(tracker.beginObservation(sessionID: sessionID), savedAt: secondSave))
+        XCTAssertEqual(tracker.commit(cached), 1)
+        let changed = await tracker.observePersistedAsync(sessionID: sessionID, savedAt: secondSave, transcript: editedEarlierRow)
+        XCTAssertEqual(changed, 2, "A freshly loaded transcript can have different bytes at the same index date")
         XCTAssertEqual(tracker.revision(for: sessionID), 2)
 
         let commonDate = Date(timeIntervalSinceReferenceDate: 3)
@@ -3337,6 +3585,257 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertGreaterThan(session.remoteTranscriptMutationRevision, afterAssignment)
     }
 
+    func testIncrementalOffMainFingerprintingMatchesCanonicalAndReusesUnchangedTurns() async {
+        let tracker = RemoteTranscriptRevisionTracker()
+        let session = AgentTabSession(tabID: fixedUUID(946))
+        let sessionID = fixedUUID(947)
+        let baseDate = Date(timeIntervalSinceReferenceDate: 1000)
+
+        func makeTurn(index: Int, answer: String, sequenceOffset: Int? = nil) -> AgentTranscriptTurn {
+            let seq = sequenceOffset ?? (index * 2)
+            let ts = baseDate.addingTimeInterval(Double(seq))
+            let req = AgentChatItem(
+                id: fixedUUID(1000 + index * 10),
+                timestamp: ts,
+                kind: .user,
+                text: "Prompt \(index)",
+                sequenceIndex: seq
+            )
+            let act = AgentTranscriptActivity(
+                id: fixedUUID(1001 + index * 10),
+                timestamp: ts.addingTimeInterval(0.5),
+                sequenceIndex: seq + 1,
+                role: .assistant,
+                itemKind: .assistant,
+                text: answer,
+                isSubstantiveAssistant: true,
+                sealsAssistantBoundary: true
+            )
+            return AgentTranscriptTurn(
+                id: fixedUUID(1002 + index * 10),
+                request: AgentTranscriptRequestAnchor(from: req),
+                responseSpans: [AgentTranscriptProviderResponseSpan(startedAt: ts, activities: [act])],
+                conclusionActivityID: act.id,
+                startedAt: ts,
+                lastActivityAt: act.timestamp
+            )
+        }
+
+        let initialTurns = (0 ..< 5).map { makeTurn(index: $0, answer: "Answer \($0)") }
+        session.transcript = AgentTranscript(turns: initialTurns, nextSequenceIndex: 10)
+        let live1 = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+
+        let rev1 = await tracker.observeLiveAsync(sessionID: sessionID, live: live1)
+        XCTAssertEqual(rev1, 1)
+        let metrics1 = await tracker.test_workerMetrics()
+        XCTAssertGreaterThanOrEqual(metrics1.offMainExecutions, 1)
+        XCTAssertEqual(metrics1.projections, 5)
+        XCTAssertEqual(metrics1.reuses, 0)
+
+        // Identical mutationRevision must hit the O(1) MainActor cache without invoking the worker.
+        let cachedRev1 = await tracker.observeLiveAsync(sessionID: sessionID, live: live1)
+        XCTAssertEqual(cachedRev1, 1)
+        let metricsAfterHit = await tracker.test_workerMetrics()
+        XCTAssertEqual(metricsAfterHit.projections, 5)
+        XCTAssertEqual(metricsAfterHit.reuses, 0)
+
+        // Mutating only the tail turn reuses the 4 unchanged historical turns.
+        var tailMutatedTurns = initialTurns
+        tailMutatedTurns[4] = makeTurn(index: 4, answer: "Answer 4 streamed")
+        session.transcript = AgentTranscript(turns: tailMutatedTurns, nextSequenceIndex: 11)
+        let live2 = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+
+        let rev2 = await tracker.observeLiveAsync(sessionID: sessionID, live: live2)
+        XCTAssertEqual(rev2, 2)
+        let metrics2 = await tracker.test_workerMetrics()
+        XCTAssertEqual(metrics2.reuses, 4)
+        XCTAssertEqual(metrics2.projections, 6)
+
+        // Incremental live fingerprint must match canonical persisted projection bit-for-bit.
+        let persistedRev2 = await tracker.observePersistedAsync(
+            sessionID: sessionID,
+            savedAt: baseDate.addingTimeInterval(50),
+            transcript: live2.transcript
+        )
+        XCTAssertEqual(persistedRev2, 2, "Persisted canonical fingerprint must match incremental live fingerprint")
+
+        // Mutating an earlier historical turn invalidates only that turn and increments revision.
+        var earlyMutatedTurns = tailMutatedTurns
+        earlyMutatedTurns[0] = makeTurn(index: 0, answer: "Answer 0 edited")
+        session.transcript = AgentTranscript(turns: earlyMutatedTurns, nextSequenceIndex: 12)
+        let live3 = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+
+        let rev3 = await tracker.observeLiveAsync(sessionID: sessionID, live: live3)
+        XCTAssertEqual(rev3, 3)
+        let metrics3 = await tracker.test_workerMetrics()
+        XCTAssertEqual(metrics3.reuses, 8)
+        XCTAssertEqual(metrics3.projections, 7)
+
+        // Out-of-order / interleaved cursors across turns must still match canonical persisted fingerprint.
+        let interleavedTurns = [
+            makeTurn(index: 10, answer: "Later sequence", sequenceOffset: 20),
+            makeTurn(index: 11, answer: "Earlier sequence", sequenceOffset: 5)
+        ]
+        let interleavedSessionID = fixedUUID(948)
+        session.transcript = AgentTranscript(turns: interleavedTurns, nextSequenceIndex: 25)
+        let liveInterleaved = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        let interleavedLiveRev = await tracker.observeLiveAsync(sessionID: interleavedSessionID, live: liveInterleaved)
+        let interleavedPersistedRev = await tracker.observePersistedAsync(
+            sessionID: interleavedSessionID,
+            savedAt: baseDate.addingTimeInterval(100),
+            transcript: liveInterleaved.transcript
+        )
+        XCTAssertEqual(interleavedLiveRev, 1)
+        XCTAssertEqual(interleavedPersistedRev, 1)
+    }
+
+    func testCanonicalEquivalentTextEditsStillAdvanceTheByteBasedRevision() async {
+        let tracker = RemoteTranscriptRevisionTracker()
+        let session = AgentTabSession(tabID: UUID())
+        let id = UUID()
+        var transcript = fingerprintTranscript(firstVisibleText: "caf\u{e9}")
+        transcript.turns[0].request?.text = "caf\u{e9}"
+        session.transcript = transcript
+        let first = await tracker.observeLiveAsync(sessionID: id, live: AgentSessionRuntimeStore.readLiveTranscriptState(for: session))
+        XCTAssertEqual(first, 1)
+
+        // Keep all IDs, timestamps, sequence numbers and the unedited activity span unchanged.
+        transcript.turns[0].request?.text = "cafe\u{301}"
+        XCTAssertEqual(transcript, session.transcript)
+        session.transcript = transcript
+        let second = await tracker.observeLiveAsync(sessionID: id, live: AgentSessionRuntimeStore.readLiveTranscriptState(for: session))
+        XCTAssertEqual(second, 2)
+
+        transcript.turns[0].responseSpans[0].activities[0].text = "cafe\u{301}"
+        XCTAssertEqual(transcript, session.transcript)
+        session.transcript = transcript
+        let third = await tracker.observeLiveAsync(sessionID: id, live: AgentSessionRuntimeStore.readLiveTranscriptState(for: session))
+        XCTAssertEqual(third, 3)
+        let saved = await tracker.observePersistedAsync(sessionID: id, savedAt: .distantPast, transcript: transcript)
+        XCTAssertEqual(saved, third)
+    }
+
+    func testDelayedBatchCannotRollBackANewerCaptureOrCrossRemoval() async throws {
+        let tracker = RemoteTranscriptRevisionTracker()
+        let id = UUID(), otherID = UUID()
+        let session = AgentTabSession(tabID: UUID())
+        session.transcript = fingerprintTranscript(firstVisibleText: "older")
+        let older = tracker.captureLive(
+            tracker.beginObservation(sessionID: id), live: AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        )
+        let savedTicket = tracker.beginObservation(sessionID: otherID)
+        // A page overtakes the snapshot while the latter is waiting for another session's disk read.
+        session.transcript = fingerprintTranscript(firstVisibleText: "newer")
+        let latest = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        let revision = await tracker.observeLiveAsync(sessionID: id, live: latest)
+        XCTAssertEqual(revision, 1)
+        let saved = tracker.capturePersisted(savedTicket, savedAt: .distantPast, transcript: latest.transcript)
+        let batch = await tracker.prepare([id: older, otherID: saved])
+        XCTAssertNil(try tracker.commit(XCTUnwrap(batch[id])))
+        XCTAssertEqual(try tracker.commit(XCTUnwrap(batch[otherID])), 1)
+        let repeated = await tracker.observeLiveAsync(sessionID: id, live: latest)
+        XCTAssertEqual(repeated, 1, "The delayed snapshot must not create two spurious revisions")
+
+        let delayed = tracker.capturePersisted(
+            tracker.beginObservation(sessionID: id), savedAt: .distantPast, transcript: .empty
+        )
+        let cached = await tracker.observeLiveAsync(sessionID: id, live: latest)
+        XCTAssertEqual(cached, 1)
+        let prepared = await tracker.prepare([id: delayed])
+        XCTAssertNil(try tracker.commit(XCTUnwrap(prepared[id])), "A cache hit must also supersede an older read")
+        tracker.remove(sessionID: otherID)
+        XCTAssertNil(try tracker.commit(XCTUnwrap(batch[otherID])))
+        XCTAssertNil(tracker.revision(for: otherID))
+    }
+
+    func testTurnCacheBoundsAndDiscardInvalidatePendingTickets() async {
+        let tracker = RemoteTranscriptRevisionTracker()
+        let session = AgentTabSession(tabID: UUID())
+        let id = UUID()
+        let timestamp = Date(timeIntervalSinceReferenceDate: 500)
+        let turns = (0 ..< 1100).map { index in
+            AgentTranscriptTurn(id: fixedUUID(index + 1000), startedAt: timestamp)
+        }
+        var oversized = fingerprintTranscript(firstVisibleText: "oversized").turns[0]
+        let activity = oversized.responseSpans[0].activities[0]
+        oversized.responseSpans[0].activities = Array(repeating: activity, count: 4100)
+        session.transcript = AgentTranscript(turns: [oversized] + turns, nextSequenceIndex: 4101)
+        let live = AgentSessionRuntimeStore.readLiveTranscriptState(for: session)
+        let first = await tracker.observeLiveAsync(sessionID: id, live: live)
+        XCTAssertEqual(first, 1)
+        let populated = await tracker.test_workerMetrics()
+        XCTAssertGreaterThan(populated.cachedTurns, 0)
+        XCTAssertLessThan(populated.cachedTurns, turns.count)
+        XCTAssertEqual(populated.cachedRows, 0, "A single oversized turn must not bypass the row budget")
+        let pending = tracker.captureLive(tracker.beginObservation(sessionID: id), live: live)
+        tracker.discardProjectionCache()
+        let cleared = await tracker.test_workerMetrics()
+        XCTAssertEqual(cleared.cachedTurns, 0)
+        XCTAssertNil(tracker.commit(pending))
+        XCTAssertEqual(tracker.revision(for: id), 1)
+    }
+
+    func testRemoteUUIDLexicographicalComparisonMatchesUUIDStringOrdering() throws {
+        let fixedHexes = [
+            "00000000-0000-0000-0000-000000000000",
+            "00000000-0000-0000-0000-000000000009",
+            "00000000-0000-0000-0000-00000000000A",
+            "00000000-0000-0000-0000-00000000009F",
+            "00000000-0000-0000-0000-0000000000A0",
+            "7FFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+            "80000000-0000-0000-0000-000000000000",
+            "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"
+        ]
+        var uuids = try fixedHexes.map { try XCTUnwrap(UUID(uuidString: $0)) }
+        uuids.append(contentsOf: (0 ..< 64).map { _ in UUID() })
+
+        let expected = uuids.sorted { $0.uuidString < $1.uuidString }
+        let actual = uuids.sorted(by: remoteUUIDLexicographicallyPrecedes)
+        XCTAssertEqual(actual, expected)
+    }
+
+    func testSanitizeTextFastPathRedactsSecretsAndBearerTokensEquivalently() {
+        let ts = Date(timeIntervalSinceReferenceDate: 2000)
+        let texts = [
+            "Plain message without quotes or colons or auth words",
+            #"Normal JSON {"title": "hello", "count": 3}"#,
+            #"Secrets {"api_key": "sk-123", "API-KEY":"abc", "authorization" : "xyz", "password": "pw", "token": "tok", "secret": "sec"}"#,
+            "Auth header Bearer abc.123_~+/=- and mixed bEaReR xyz987",
+            String(repeating: "a", count: 32050)
+        ]
+        let activities = texts.enumerated().map { index, text in
+            AgentTranscriptActivity(
+                id: fixedUUID(1200 + index),
+                timestamp: ts.addingTimeInterval(Double(index)),
+                sequenceIndex: index,
+                role: .assistant,
+                itemKind: .assistant,
+                text: text,
+                isSubstantiveAssistant: true
+            )
+        }
+        let transcript = AgentTranscript(
+            turns: [AgentTranscriptTurn(
+                id: fixedUUID(1250),
+                request: nil,
+                responseSpans: [AgentTranscriptProviderResponseSpan(startedAt: ts, activities: activities)],
+                startedAt: ts
+            )],
+            nextSequenceIndex: activities.count
+        )
+
+        let projected = WindowRemoteReadService.project(transcript: transcript, includeDetails: false)
+        XCTAssertEqual(projected.count, texts.count)
+        XCTAssertEqual(projected[0].text, texts[0])
+        XCTAssertEqual(projected[1].text, texts[1])
+        XCTAssertEqual(
+            projected[2].text,
+            #"Secrets {"api_key": "[REDACTED]", "API-KEY":"[REDACTED]", "authorization" : "[REDACTED]", "password": "[REDACTED]", "token": "[REDACTED]", "secret": "[REDACTED]"}"#
+        )
+        XCTAssertEqual(projected[3].text, "Auth header Bearer [REDACTED] and mixed Bearer [REDACTED]")
+        XCTAssertEqual(projected[4].text, String(repeating: "a", count: 32000) + "\n…")
+    }
+
     private func fingerprintTranscript(firstVisibleText: String) -> AgentTranscript {
         let timestamp = Date(timeIntervalSinceReferenceDate: 500)
         let request = AgentChatItem(
@@ -3370,6 +3869,7 @@ final class RemoteProducerParityTests: XCTestCase {
                 id: fixedUUID(973),
                 request: AgentTranscriptRequestAnchor(from: request),
                 responseSpans: [AgentTranscriptProviderResponseSpan(
+                    id: fixedUUID(974),
                     startedAt: timestamp,
                     activities: [first, unchangedTail]
                 )],
